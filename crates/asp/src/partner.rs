@@ -9,7 +9,6 @@
 
 use std::sync::Arc;
 
-use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, State};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
@@ -35,6 +34,10 @@ pub const MAX_GRACE_SECS: u64 = 7 * 24 * 3600;
 
 /// Partner bodies are small JSON.
 const MAX_BODY: usize = 64 * 1024;
+/// What one partner may create: each client has its own quotas and each key its own rate limit, so neither may
+/// multiply without bound. Clients per partner, and live keys (not revoked, or in a rotation's grace) per client.
+pub const MAX_CLIENTS: i64 = 10_000;
+pub const MAX_LIVE_KEYS: i64 = 100;
 
 // ---- authentication -----------------------------------------------------------------------------------------
 
@@ -149,13 +152,9 @@ pub fn router(st: AppState) -> Router {
         .route("/v1/partner/clients/{id}/usage", get(client_usage))
         .route("/v1/partner/usage", get(usage))
         .route("/v1/partner/webhook", put(set_webhook).delete(delete_webhook))
+        // Partner bodies are small: a larger one is refused after authentication (413). Nothing waits for a body
+        // before that: this tree runs inside the request slots (`crate::limit`).
         .layer(DefaultBodyLimit::max(MAX_BODY))
-        // Partner bodies are small: a larger declared length is refused from its header (drained at most
-        // HEADER_READ_TIMEOUT_SECS, as the listener's own check does for MAX_DOCUMENT_BYTES).
-        .layer(axum::middleware::from_fn_with_state(
-            (MAX_BODY, st.cfg.cluster.header_read_timeout),
-            crate::api::refuse_oversized,
-        ))
         .with_state(st)
 }
 
@@ -246,6 +245,18 @@ async fn create_client(
         ));
     }
     let mut tx = st.db.begin().await?;
+    // The partner's row serialises its creations, so the count is exact.
+    let clients: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM clients WHERE partner_id = (SELECT id FROM partners WHERE id = $1 FOR UPDATE)",
+    )
+    .bind(p.partner_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if clients >= MAX_CLIENTS {
+        return Err(ApiError::conflict(format!(
+            "this partner already has {MAX_CLIENTS} clients; ask the operator to remove the ones no longer used"
+        )));
+    }
     let id = create_client_in(&mut tx, &name, sandbox, Some(p.partner_id), &p.actor()).await?;
     tx.commit().await?;
     let row = owned(&st, &p, &id.to_string()).await?;
@@ -425,6 +436,19 @@ async fn issue_key(
     let scopes = grantable(&p, &b.scopes)?;
     let label = b.label.as_deref().map(|l| text(l, "label", 100)).transpose()?;
     let mut tx = st.db.begin().await?;
+    // The client's row serialises its key issues, so the count is exact.
+    let live: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM api_keys WHERE client_id = (SELECT id FROM clients WHERE id = $1 FOR UPDATE)
+            AND (revoked_at IS NULL OR revoked_at > now())",
+    )
+    .bind(c.0)
+    .fetch_one(&mut *tx)
+    .await?;
+    if live >= MAX_LIVE_KEYS {
+        return Err(ApiError::conflict(format!(
+            "this client already has {MAX_LIVE_KEYS} live keys; revoke the ones no longer used first"
+        )));
+    }
     let (key_id, key) = issue_key_in(&mut tx, &st, c.0, c.2, &scopes, label.as_deref(), &p.actor()).await?;
     tx.commit().await?;
     st.wake.notify_one();
@@ -558,7 +582,7 @@ async fn rotate_key(
     State(st): State<AppState>,
     p: Partner,
     Path((id, key_id)): Path<(String, String)>,
-    body: Bytes,
+    crate::error::RawBody(body): crate::error::RawBody,
 ) -> ApiResult<Response> {
     p.require("keys:write")?;
     let c = owned(&st, &p, &id).await?;

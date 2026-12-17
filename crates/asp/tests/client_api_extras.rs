@@ -209,6 +209,9 @@ async fn usage_counts_the_accounts_documents_per_period() {
         "from=01/12/2026&to=2027-01-01",
         "from=2026-12-01&to=2027-01-01&period=year",
         "from=2026-12-01",
+        // Years PostgreSQL cannot hold, or written in another form than YYYY-MM-DD.
+        "from=-5000-01-01&to=-4999-01-01",
+        "from=%2B2026-12-01&to=2027-01-01",
     ] {
         let (code, v) = env.get(&ka, &format!("/v1/usage?{bad}")).await;
         assert_eq!(code, 400, "{bad}: {v}");

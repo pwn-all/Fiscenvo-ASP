@@ -46,7 +46,8 @@ Endpoints (reference in [API.md](API.md)):
 * **The UUID** (BTAE-07) is optional. Without one we derive it from the issuer's endpoint, the kind and the number,
   so a retry of the same invoice gets the same UUID and is caught as a duplicate even without an `Idempotency-Key`.
 * **Size.** The body is limited to `MAX_DOCUMENT_BYTES` (20 MiB by default), and so is the UBL we write from it
-  (`413 payload_too_large` otherwise). The UBL takes about 1.5 KiB per line.
+  (`413 payload_too_large` otherwise). The UBL takes about 1.5 KiB per line. A document holds at most 250 000
+  values (objects, arrays and array elements; `json-schema` otherwise): far more than the lines its UBL can hold.
 
 ## Document types
 
@@ -600,13 +601,13 @@ A document whose UBL the PINT AE rules refuse is stored as rejected, exactly as 
 
 `path` names the field the rule is about: the first element of an array that raises it (`lines[21].unit_code`),
 or the object when the fix is to add something to it (`seller.address`). `[*]` means some element we could not
-single out (documents over 512 KiB are not searched). A rule that concerns no field of the JSON has no `path`.
+single out (documents over 512 KiB are not searched; on a large document the search may stop early). A rule that concerns no field of the JSON has no `path`.
 `POST /v1/validate` answers `200` with the same `errors`, `valid: false`, and the UBL when there is one.
 
 | `rule` | Meaning | Fix |
 | ------ | ------- | --- |
 | `json-syntax` | Not JSON, or something after it. | Send one JSON object. |
-| `json-schema` | Unknown, missing or duplicate field, wrong type, blank text, a field that does not go with another (`due_date` on a credit note, `percent` without `base_amount`, both `uri` and `content` on an attachment). | See the field reference. |
+| `json-schema` | Unknown, missing or duplicate field, wrong type, blank text, a field that does not go with another (`due_date` on a credit note, `percent` without `base_amount`, both `uri` and `content` on an attachment), more than 250 000 values in the document. | See the field reference. |
 | `json-value` | A value of the right type but impossible: an exponent or comma in a decimal, too many decimals, a date that does not exist, `base_quantity` 0, a negative price, an endpoint without its scheme, amounts too large to calculate with. | Correct the value. |
 | `json-total` | A figure you stated differs from ours. `expected` is ours. | Use our value, or fix your calculation (see above). |
 | `ibr-132-ae` | A TRN is not 15 digits starting with 1 and ending with 03. | `seller.trn`, `buyer.trn`, … |

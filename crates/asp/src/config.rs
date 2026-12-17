@@ -475,6 +475,9 @@ impl Config {
                 }
                 Directory::Static { path: d["static:".len()..].to_string() }
             }
+            Some(d) if d != "sml" => {
+                return Err(ConfigError("PEPPOL_DIRECTORY is sml (or unset) or static:<path>".into()));
+            }
             _ => Directory::Sml {
                 zone: var("PEPPOL_SML_ZONE").unwrap_or_else(|| {
                     match stage {
@@ -582,9 +585,9 @@ impl Config {
             mls_type,
             validator_url: var("VALIDATOR_URL"),
             allow_private_network: flag("ALLOW_PRIVATE_NETWORK")?,
-            http_timeout: Duration::from_secs(env.parsed("HTTP_TIMEOUT_SECS", 60)?),
+            http_timeout: secs(&env, "HTTP_TIMEOUT_SECS", 60)?,
             max_concurrent_requests: env.parsed("MAX_CONCURRENT_REQUESTS", 64)?,
-            request_timeout: Duration::from_secs(env.parsed("REQUEST_TIMEOUT_SECS", 120)?),
+            request_timeout: secs(&env, "REQUEST_TIMEOUT_SECS", 120)?,
             purge_expired: env.switch("PURGE_EXPIRED", false)?,
             pint_versions: match var("PINT_AE_VERSIONS") {
                 Some(v) => crate::pint::parse_versions(&v).map_err(ConfigError)?,
@@ -604,8 +607,15 @@ impl Config {
         if let Some(url) = &cfg.sml_api_url {
             crate::sml::check_base(url, cfg.allow_private_network).map_err(ConfigError)?;
         }
-        if cfg.retention_years < 5 {
-            return Err(ConfigError("RETENTION_YEARS must be at least 5 (UAE VAT record keeping)".into()));
+        // Retention is date arithmetic and PostgreSQL integers: a value past the year 9999 or i32 is a mistake.
+        if !(5..=100).contains(&cfg.retention_years) {
+            return Err(ConfigError(
+                "RETENTION_YEARS must be at least 5 (UAE VAT record keeping) and at most 100".into(),
+            ));
+        }
+        public_url("AP_PUBLIC_URL", &cfg.ap_public_url, stage)?;
+        if let Some(url) = &cfg.smp_public_url {
+            public_url("SMP_PUBLIC_URL", url, stage)?;
         }
         if cfg.max_document_bytes < 64 * 1024 || cfg.max_document_bytes > 100 * 1024 * 1024 {
             return Err(ConfigError("MAX_DOCUMENT_BYTES must be between 64 KiB and 100 MiB".into()));
@@ -620,6 +630,9 @@ impl Config {
             return Err(ConfigError(
                 "HTTP_TIMEOUT_SECS, REQUEST_TIMEOUT_SECS and MAX_CONCURRENT_REQUESTS must be above 0".into(),
             ));
+        }
+        if cfg.max_concurrent_requests > MAX_PERMITS {
+            return Err(ConfigError(format!("MAX_CONCURRENT_REQUESTS is at most {MAX_PERMITS}")));
         }
         if cfg.rate_limit_per_minute == 0 {
             return Err(ConfigError("RATE_LIMIT_PER_MINUTE must be above 0".into()));
@@ -640,9 +653,6 @@ impl Config {
             if !cfg.revocation_check {
                 return Err(ConfigError("revocation checking cannot be turned off in production".into()));
             }
-            if !cfg.ap_public_url.starts_with("https://") {
-                return Err(ConfigError("AP_PUBLIC_URL must be https in production".into()));
-            }
             // Without them a verified participant is recorded as registered but never reaches the SML.
             if service.runs_jobs()
                 && (cfg.sml_smp_id.is_none() || cfg.smp_cert_pem.is_none() || cfg.smp_key_pem.is_none())
@@ -656,8 +666,41 @@ impl Config {
     }
 }
 
+/// The most of anything a semaphore counts (connections, requests, bytes, jobs).
+const MAX_PERMITS: usize = tokio::sync::Semaphore::MAX_PERMITS;
+
+/// A duration setting in seconds, at most a year: a longer one is a mistake, and overflows the clock arithmetic.
 fn secs(env: &Env<'_>, name: &str, default: u64) -> Result<Duration, ConfigError> {
-    Ok(Duration::from_secs(env.parsed(name, default)?))
+    let s: u64 = env.parsed(name, default)?;
+    if s > 366 * 24 * 3600 {
+        return Err(ConfigError(format!("{name} is at most 31622400 (a year)")));
+    }
+    Ok(Duration::from_secs(s))
+}
+
+/// A URL we publish or send to: http(s) with a host, without credentials, query or fragment (they would be
+/// published or logged); https in production when `https` says so.
+fn checked_url(name: &str, url: &str, https: bool) -> Result<(), ConfigError> {
+    let u = reqwest::Url::parse(url).map_err(|_| ConfigError(format!("{name} is not a URL")))?;
+    if !matches!(u.scheme(), "http" | "https")
+        || u.host_str().is_none()
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.query().is_some()
+        || u.fragment().is_some()
+    {
+        return Err(ConfigError(format!(
+            "{name} is an http(s) URL with a host, without credentials, query or fragment"
+        )));
+    }
+    if https && u.scheme() != "https" {
+        return Err(ConfigError(format!("{name} must be https in production")));
+    }
+    Ok(())
+}
+
+fn public_url(name: &str, url: &str, stage: Stage) -> Result<(), ConfigError> {
+    checked_url(name, url, stage == Stage::Production)
 }
 
 /// The settings for running replicas (docs/CONFIGURATION.md, "Scaling").
@@ -828,6 +871,12 @@ fn cluster(env: &Env<'_>, stage: Stage, service: Service, soft_fail: bool) -> Re
             "FTA_REPORTING_DEADLINE_HOURS and TRANSMISSION_DEADLINE_BUSINESS_DAYS must be above 0".into(),
         ));
     }
+    if c.fta_reporting_deadline.as_secs() > 366 * 24 * 3600 || c.transmission_deadline_days > 366 {
+        return Err(ConfigError(
+            "FTA_REPORTING_DEADLINE_HOURS is at most 8784 and TRANSMISSION_DEADLINE_BUSINESS_DAYS at most 366 (a year)"
+                .into(),
+        ));
+    }
     if c.header_read_timeout.is_zero() || c.max_connections == 0 || c.max_connections_per_ip == 0 {
         return Err(ConfigError(
             "HEADER_READ_TIMEOUT_SECS, MAX_CONNECTIONS and MAX_CONNECTIONS_PER_IP must be above 0".into(),
@@ -835,6 +884,20 @@ fn cluster(env: &Env<'_>, stage: Stage, service: Service, soft_fail: bool) -> Re
     }
     if c.operational_retention_days < crate::partitions::JOB_HISTORY_AFTER_DAYS as u32 {
         return Err(ConfigError("RETENTION_OPERATIONAL_DAYS must be at least 7".into()));
+    }
+    // Days as a PostgreSQL integer: a larger value would wrap negative and drop every partition at once.
+    if c.operational_retention_days > 36_500 {
+        return Err(ConfigError("RETENTION_OPERATIONAL_DAYS is at most 36500".into()));
+    }
+    if [c.max_connections, c.max_body_bytes_in_flight, c.worker_concurrency].iter().any(|&n| n > MAX_PERMITS) {
+        return Err(ConfigError(format!(
+            "MAX_CONNECTIONS, MAX_BODY_BYTES_IN_FLIGHT and WORKER_CONCURRENCY are at most {MAX_PERMITS}"
+        )));
+    }
+    if c.job_lease.as_secs() > 86_400 || c.leader_lease.as_secs() > 86_400 || c.worker_poll.as_millis() > 60_000 {
+        return Err(ConfigError(
+            "JOB_LEASE_SECS and LEADER_LEASE_SECS are at most 86400 (a day), WORKER_POLL_MS at most 60000".into(),
+        ));
     }
     if c.db_max_connections == 0
         || c.worker_concurrency == 0
@@ -856,10 +919,9 @@ fn cluster(env: &Env<'_>, stage: Stage, service: Service, soft_fail: bool) -> Re
                 .into(),
         ));
     }
-    if let Some(u) = &c.otlp_endpoint
-        && !(u.starts_with("http://") || u.starts_with("https://"))
-    {
-        return Err(ConfigError("OTEL_EXPORTER_OTLP_ENDPOINT is an http(s) URL".into()));
+    // Credentials go in OTEL_EXPORTER_OTLP_HEADERS (kept secret), never in the URL (logged with the configuration).
+    if let Some(u) = &c.otlp_endpoint {
+        checked_url("OTEL_EXPORTER_OTLP_ENDPOINT", u, false)?;
     }
     Ok(c)
 }
@@ -1056,6 +1118,33 @@ mod tests {
             ("VALIDATOR_URL", Some("https://user:pass@validator.example/"), "VALIDATOR_URL"),
             ("FTA_REPORTING_DEADLINE_HOURS", Some("18446744073709551615"), "too large"),
             ("CLIENT_MAX_CONCURRENT", Some("4294967295"), "at most 2147483647"),
+            // Out of range: past the year 9999 or a PostgreSQL integer (a negative retention would drop every
+            // partition), past a semaphore's count, or a clock overflow.
+            ("RETENTION_YEARS", Some("8000"), "at most 100"),
+            ("RETENTION_OPERATIONAL_DAYS", Some("2147483648"), "at most 36500"),
+            ("MAX_CONCURRENT_REQUESTS", Some("18446744073709551615"), "MAX_CONCURRENT_REQUESTS is at most"),
+            ("MAX_BODY_BYTES_IN_FLIGHT", Some("18446744073709551615"), "MAX_BODY_BYTES_IN_FLIGHT"),
+            ("MAX_CONNECTIONS", Some("18446744073709551615"), "MAX_CONNECTIONS"),
+            ("WORKER_CONCURRENCY", Some("18446744073709551615"), "WORKER_CONCURRENCY"),
+            ("JOB_LEASE_SECS", Some("86401"), "at most 86400"),
+            ("LEADER_LEASE_SECS", Some("86401"), "at most 86400"),
+            ("WORKER_POLL_MS", Some("60001"), "WORKER_POLL_MS at most 60000"),
+            ("HEADER_READ_TIMEOUT_SECS", Some("18446744073709551615"), "at most 31622400"),
+            ("REQUEST_TIMEOUT_SECS", Some("31622401"), "REQUEST_TIMEOUT_SECS is at most"),
+            ("TRANSMISSION_DEADLINE_BUSINESS_DAYS", Some("4000000000"), "at most 366"),
+            ("FTA_REPORTING_DEADLINE_HOURS", Some("8785"), "at most 8784"),
+            // Published or logged URLs: no credentials, no query; https where peers reach us in production.
+            ("AP_PUBLIC_URL", Some("https://user:pw@ap.example.ae/as4"), "without credentials"),
+            ("AP_PUBLIC_URL", Some("not a url"), "AP_PUBLIC_URL is not a URL"),
+            ("SMP_PUBLIC_URL", Some("http://smp.example.ae"), "SMP_PUBLIC_URL must be https"),
+            ("SMP_PUBLIC_URL", Some("https://smp.example.ae/?token=x"), "SMP_PUBLIC_URL"),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", Some("https://user:token@otel.example:4318"), "without credentials"),
+            (
+                "OTEL_EXPORTER_OTLP_ENDPOINT",
+                Some("https://otel.example:4318/?api_key=x"),
+                "OTEL_EXPORTER_OTLP_ENDPOINT",
+            ),
+            ("PEPPOL_DIRECTORY", Some("statc:/tmp/d.json"), "PEPPOL_DIRECTORY is sml"),
         ];
         for (name, value, mentions) in cases {
             let mut m = base();

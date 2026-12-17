@@ -224,7 +224,7 @@ impl Rules<'_> {
         let legal = seller.group("PartyLegalEntity").value("RegistrationName");
         let same_name = names.contains(&legal);
         let distinct = if self.legacy {
-            let trading: Vec<_> = seller.path("PartyName", "Name").map(Node::text).collect();
+            let trading: HashSet<_> = seller.path("PartyName", "Name").map(Node::text).collect();
             !names.iter().any(|n| trading.contains(n)) && {
                 let ids: HashSet<_> = seller.path("PartyIdentification", "ID").map(Node::text).collect();
                 !p.path("PartyIdentification", "ID").any(|id| ids.contains(&id.text()))
@@ -239,7 +239,7 @@ impl Rules<'_> {
                     break;
                 }
             }
-            let legal: Vec<_> =
+            let legal: HashSet<_> =
                 seller.path("PartyLegalEntity", "RegistrationName").map(|n| name_key(n.text())).collect();
             different.unwrap_or_else(|| names.iter().all(|n| !legal.contains(&name_key(n.clone()))))
         };

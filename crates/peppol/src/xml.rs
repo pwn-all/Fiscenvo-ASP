@@ -171,11 +171,9 @@ impl Document {
 
     /// [`Document::parse`] with a lower node limit, for inputs whose shape is known to be small.
     pub fn parse_limited(input: &str, max_nodes: usize) -> Result<Document, XmlError> {
-        // Every element and comment begins with a "<" not followed by "/": more of those than the node budget is
-        // refused after one scan of the text, before any node is built (a flood of empty elements would otherwise
-        // cost max_nodes allocations first).
-        let opened = input.match_indices('<').filter(|(i, _)| input.as_bytes().get(i + 1) != Some(&b'/')).count();
-        if opened > max_nodes {
+        // More start tags than the node budget are refused after one scan of the text, before any node is built
+        // (a flood of empty elements would otherwise cost max_nodes allocations first).
+        if start_tags(input) > max_nodes {
             return err("too many nodes");
         }
         // XML 1.0 §2.11: CRLF and lone CR become LF before anything else.
@@ -501,6 +499,31 @@ fn resolve_in(nodes: &[Node], id: NodeId, prefix: Option<&str>) -> Result<Option
     Ok(None)
 }
 
+/// The start tags of `s`, at most one per element: a "<" not followed by "/", "!" or "?", outside comments, CDATA
+/// sections and processing instructions (whose "<" are no nodes). Never more than the elements the parser builds.
+fn start_tags(s: &str) -> usize {
+    let mut n = 0;
+    let mut rest = s;
+    while let Some(i) = rest.find('<') {
+        rest = &rest[i + 1..];
+        let end = if rest.starts_with("!--") {
+            "-->"
+        } else if rest.starts_with("![CDATA[") {
+            "]]>"
+        } else if rest.starts_with('?') {
+            "?>"
+        } else {
+            n += usize::from(!rest.starts_with(['/', '!']));
+            continue;
+        };
+        match rest.find(end) {
+            Some(j) => rest = &rest[j + end.len()..],
+            None => break,
+        }
+    }
+    n
+}
+
 fn room(nodes: &[Node], max_nodes: usize) -> Result<(), XmlError> {
     if nodes.len() >= max_nodes { err("too many nodes") } else { Ok(()) }
 }
@@ -670,6 +693,23 @@ mod tests {
         // Refused by the scan before any node is built; end tags are no nodes and do not count.
         assert!(Document::parse_limited("<r><a></a><a></a></r>", 3).is_ok());
         assert!(Document::parse_limited("<r><a/><a/><a/></r>", 3).is_err());
+    }
+
+    #[test]
+    fn markup_inside_cdata_comments_and_the_declaration_is_no_node() {
+        // Within the budget however many "<" a CDATA section, a comment or the XML declaration holds.
+        for (xml, nodes) in [
+            ("<r><![CDATA[<<<<<a<b>]]></r>", 2),
+            ("<!-- a < b < c <d/> --><r/>", 1),
+            ("<?xml version=\"1.0\" encoding=\"UTF-8\"?><r><a/><b/></r>", 3),
+            ("<r><!--<x/><y/>--><a/></r>", 3),
+        ] {
+            let d = Document::parse_limited(xml, nodes).unwrap_or_else(|e| panic!("{xml}: {e}"));
+            assert_eq!(d.nodes.len(), nodes, "{xml}");
+        }
+        // Elements are still counted after a CDATA section or a comment.
+        assert!(Document::parse_limited("<r><![CDATA[x]]><a/><a/><a/></r>", 3).is_err());
+        assert!(Document::parse_limited("<r><!--x--><a/><a/></r>", 3).is_err());
     }
 
     #[test]

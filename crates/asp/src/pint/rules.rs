@@ -1,6 +1,6 @@
 //! Namespace-aware selectors. An absent parent produces an empty path.
 //! Existence and non-empty text are different predicates in PINT.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use peppol::xml::{Document, NodeId};
 use rust_decimal::Decimal;
@@ -172,17 +172,13 @@ impl<'a> Rules<'a> {
         self.require("ibr-158-ae", self.type_code != "381" || !codes.is_empty());
         self.require("ibr-198-ae", self.legacy || codes.len() <= 1);
         // Credit note lines carry reason codes too.
-        for code in
-            self.all("DiscrepancyResponse").flat_map(|d| d.fields("ResponseCode")).map(Node::text).collect::<Vec<_>>()
-        {
-            self.require(
-                "ibr-001-ae",
-                matches!(
-                    code.trim_matches(WS),
-                    "VD" | "DL8.61.1.A" | "DL8.61.1.B" | "DL8.61.1.C" | "DL8.61.1.D" | "DL8.61.1.E"
-                ),
-            );
-        }
+        let known = self.all("DiscrepancyResponse").flat_map(|d| d.fields("ResponseCode")).all(|code| {
+            matches!(
+                code.text().trim_matches(WS),
+                "VD" | "DL8.61.1.A" | "DL8.61.1.B" | "DL8.61.1.C" | "DL8.61.1.D" | "DL8.61.1.E"
+            )
+        });
+        self.require("ibr-001-ae", known);
         self.section = "Dates and transaction flags";
         self.require("ibr-124-ae", !credit || !r.has("TaxPointDate"));
         self.require("ibr-141-ae", !r.has("TaxPointDate") || r.value("TaxPointDate") < u.issue_date);
@@ -196,11 +192,15 @@ impl<'a> Rules<'a> {
         let agents: Vec<_> = r.group("SellerSupplierParty").group("Party").path("PartyIdentification", "ID").collect();
         self.require("ibr-137-ae", !f[5] || !agents.is_empty());
         let supplier = r.group("AccountingSupplierParty").group("Party");
-        // XPath != between two sequences: some pair differs.
+        // XPath != between two sequences: some pair differs, which is anything but one value on both sides (read
+        // once each into sets: thousands of repeated ids compared pair by pair would take minutes).
         self.require(
             "ibr-176-ae",
-            !f[5]
-                || supplier.path("PartyTaxScheme", "CompanyID").any(|id| agents.iter().any(|a| a.text() != id.text())),
+            !f[5] || {
+                let ids: HashSet<String> = supplier.path("PartyTaxScheme", "CompanyID").map(Node::text).collect();
+                let agents: HashSet<String> = agents.iter().map(|a| a.text()).collect();
+                !ids.is_empty() && !agents.is_empty() && (ids.len() > 1 || ids != agents)
+            },
         );
         let exempt = credit || self.type_code == "261" || f[1];
         self.require("ibr-127-ae", exempt || u.payable.is_none_or(|x| x <= Decimal::ZERO) || r.has("DueDate"));

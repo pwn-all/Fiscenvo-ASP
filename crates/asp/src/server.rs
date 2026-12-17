@@ -2,11 +2,12 @@
 //!
 //! * the request head (and the wait for the next request on a kept-alive connection) must arrive within
 //!   `HEADER_READ_TIMEOUT_SECS` (slowloris);
-//! * a request body must keep an average of `BODY_MIN_RATE` bytes a second once the first
-//!   `HEADER_READ_TIMEOUT_SECS` have passed (slow POST; [`MinRate`]); the whole request still has
-//!   `REQUEST_TIMEOUT_SECS` (`crate::limit`);
-//! * a peer that takes none of our answer for `HEADER_READ_TIMEOUT_SECS` is cut off ([`WriteStall`]), so a
-//!   client that stops reading holds no buffered answer, request slot or export;
+//! * a request body must keep arriving at `BODY_MIN_RATE` bytes a second, never more than
+//!   `HEADER_READ_TIMEOUT_SECS` behind (slow POST, or a burst then silence; [`MinRate`]); the whole request still
+//!   has `REQUEST_TIMEOUT_SECS` (`crate::limit`);
+//! * a peer that takes none of our answer for `HEADER_READ_TIMEOUT_SECS`, or keeps us waiting longer than that
+//!   plus what it has taken at `BODY_MIN_RATE` bytes a second, is cut off ([`WriteStall`]), so a client that
+//!   stops reading, or reads a few bytes now and then, holds no answer, request slot or export for long;
 //! * at most `MAX_CONNECTIONS` open connections per listener and `MAX_CONNECTIONS_PER_IP` from one address
 //!   (more are closed at once, before anything is read);
 //! * request heads of at most 64 KiB.
@@ -110,7 +111,7 @@ pub async fn serve(
             continue;
         };
         let _ = sock.set_nodelay(true);
-        let io = WriteStall::new(sock, limits.header_read_timeout, metrics.clone());
+        let io = WriteStall::new(sock, limits.header_read_timeout, limits.body_min_rate, metrics.clone());
         let service = hyper_util::service::TowerToHyperService::new(app.clone());
         let conn = builder.serve_connection_with_upgrades(TokioIo::new(io), service).into_owned();
         let conn = graceful.watch(conn);
@@ -143,41 +144,61 @@ async fn min_rate(
     next.run(Request::from_parts(parts, body)).await
 }
 
-/// A connection whose writes may not stall: once the peer has taken none of what we write for `stall`, the
-/// write fails and the connection closes. (A slowly reading peer that still takes something is bounded by the
-/// callers: an export enforces a minimum read rate.)
-struct WriteStall {
-    io: tokio::net::TcpStream,
+/// A connection whose writes may not stall: the write fails (and the connection closes) once the peer has taken
+/// none of what we write for `stall`, or, with a `rate`, once the time spent waiting on it passes `stall` plus what
+/// it has taken at `rate` bytes a second (as `MinRate` asks of request bodies, but counting only the waits: an idle
+/// kept-alive connection owes nothing).
+struct WriteStall<T> {
+    io: T,
     stall: Duration,
+    rate: u64,
     timer: Pin<Box<Sleep>>,
-    armed: bool,
+    /// Since when the current write has been waiting on the peer.
+    waiting: Option<Instant>,
+    waited: Duration,
+    written: u64,
     metrics: Arc<Metrics>,
 }
 
-impl WriteStall {
-    fn new(io: tokio::net::TcpStream, stall: Duration, metrics: Arc<Metrics>) -> WriteStall {
-        WriteStall { io, stall, timer: Box::pin(tokio::time::sleep(stall)), armed: false, metrics }
+impl<T> WriteStall<T> {
+    fn new(io: T, stall: Duration, rate: u64, metrics: Arc<Metrics>) -> WriteStall<T> {
+        let timer = Box::pin(tokio::time::sleep(stall));
+        WriteStall { io, stall, rate, timer, waiting: None, waited: Duration::ZERO, written: 0, metrics }
     }
 
-    /// Passes a write's outcome on; a write still pending once the peer has stalled for `stall` fails.
-    fn watch<T>(&mut self, r: Poll<std::io::Result<T>>, cx: &mut Context<'_>) -> Poll<std::io::Result<T>> {
-        if r.is_ready() {
-            self.armed = false;
+    /// Passes a write's outcome on (`n`: the bytes it wrote); a write still pending past the deadline fails.
+    fn watch<R>(
+        &mut self,
+        r: Poll<std::io::Result<R>>,
+        n: fn(&R) -> usize,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<R>> {
+        let now = Instant::now();
+        if let Poll::Ready(res) = &r {
+            if let Some(since) = self.waiting.take() {
+                self.waited += now - since;
+            }
+            self.written += res.as_ref().map_or(0, n) as u64;
             return r;
         }
-        if !self.armed {
-            self.timer.as_mut().reset(Instant::now() + self.stall);
-            self.armed = true;
+        let since = *self.waiting.get_or_insert(now);
+        let mut deadline = since + self.stall;
+        if self.rate > 0 {
+            let earned = self.stall + Duration::from_secs_f64(self.written as f64 / self.rate as f64);
+            if let Some(earned) = since.checked_add(earned.saturating_sub(self.waited)) {
+                deadline = deadline.min(earned);
+            }
         }
-        if self.timer.as_mut().poll(cx).is_ready() {
+        self.timer.as_mut().reset(deadline);
+        if now >= deadline || self.timer.as_mut().poll(cx).is_ready() {
             inc(&self.metrics.slow_clients_cut);
-            return Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the peer stopped reading")));
+            return Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the peer reads too slowly")));
         }
         Poll::Pending
     }
 }
 
-impl tokio::io::AsyncRead for WriteStall {
+impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for WriteStall<T> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -187,11 +208,11 @@ impl tokio::io::AsyncRead for WriteStall {
     }
 }
 
-impl tokio::io::AsyncWrite for WriteStall {
+impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WriteStall<T> {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
         let r = Pin::new(&mut this.io).poll_write(cx, buf);
-        this.watch(r, cx)
+        this.watch(r, |n| *n, cx)
     }
 
     fn poll_write_vectored(
@@ -201,7 +222,7 @@ impl tokio::io::AsyncWrite for WriteStall {
     ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
         let r = Pin::new(&mut this.io).poll_write_vectored(cx, bufs);
-        this.watch(r, cx)
+        this.watch(r, |n| *n, cx)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -211,7 +232,7 @@ impl tokio::io::AsyncWrite for WriteStall {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
         let r = Pin::new(&mut this.io).poll_flush(cx);
-        this.watch(r, cx)
+        this.watch(r, |_| 0, cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -290,13 +311,21 @@ impl HttpBody for Budgeted {
     }
 }
 
-/// A body that keeps `held` until it has been sent or dropped.
+/// The largest piece of an answer handed to the connection at once.
+pub const ANSWER_PIECE: usize = 64 * 1024;
+
+/// A body that keeps `held` until it has been sent or dropped. It is handed over in pieces of at most
+/// [`ANSWER_PIECE`] bytes: the connection takes the next piece only once its buffer has room, so `held` lasts
+/// until all but the last pieces have reached the peer (a body given whole would be dropped, and `held` with
+/// it, as soon as the connection had queued it).
 pub fn holding<T: Send + Sync + Unpin + 'static>(body: Body, held: T) -> Body {
-    Body::new(Holding { inner: body, _held: held })
+    Body::new(Holding { inner: body, rest: Bytes::new(), _held: held })
 }
 
 struct Holding<T> {
     inner: Body,
+    /// What is left of the last data frame.
+    rest: Bytes,
     _held: T,
 }
 
@@ -308,15 +337,32 @@ impl<T: Unpin> HttpBody for Holding<T> {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<http_body::Frame<Bytes>, axum::Error>>> {
-        Pin::new(&mut self.inner).poll_frame(cx)
+        let this = &mut *self;
+        if this.rest.is_empty() {
+            match Pin::new(&mut this.inner).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
+                    Ok(data) => this.rest = data,
+                    Err(trailers) => return Poll::Ready(Some(Ok(trailers))),
+                },
+                other => return other,
+            }
+        }
+        let piece = this.rest.split_to(this.rest.len().min(ANSWER_PIECE));
+        Poll::Ready(Some(Ok(http_body::Frame::data(piece))))
     }
 
     fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
+        self.rest.is_empty() && self.inner.is_end_stream()
     }
 
     fn size_hint(&self) -> http_body::SizeHint {
-        self.inner.size_hint()
+        let (inner, rest) = (self.inner.size_hint(), self.rest.len() as u64);
+        let mut hint = http_body::SizeHint::new();
+        hint.set_lower(inner.lower() + rest);
+        if let Some(upper) = inner.upper() {
+            hint.set_upper(upper + rest);
+        }
+        hint
     }
 }
 
@@ -324,12 +370,13 @@ impl<T: Unpin> HttpBody for Holding<T> {
 #[error("the request body arrives too slowly")]
 pub struct TooSlow;
 
-/// A request body that fails once it falls behind `rate` bytes a second on average after `grace`, also while
-/// nothing arrives at all (a timer wakes it).
+/// A request body that must keep arriving at `rate` bytes a second: the first bytes within `grace`, and each byte
+/// buys `1 / rate` seconds more, but never more than `grace` beyond now (a burst cannot pay for a long silence
+/// after it, during which the body would hold its share of the listener's body budget). It fails once it is due,
+/// also while nothing arrives at all (a timer wakes it).
 pub struct MinRate {
     inner: Body,
-    start: Instant,
-    read: u64,
+    due: Instant,
     rate: u64,
     grace: Duration,
     timer: Pin<Box<Sleep>>,
@@ -338,21 +385,8 @@ pub struct MinRate {
 
 impl MinRate {
     pub fn new(inner: Body, rate: u64, grace: Duration, metrics: Arc<Metrics>) -> MinRate {
-        let start = Instant::now();
-        MinRate {
-            inner,
-            start,
-            read: 0,
-            rate,
-            grace,
-            timer: Box::pin(tokio::time::sleep_until(start + grace)),
-            metrics,
-        }
-    }
-
-    /// When what was read so far stops being enough.
-    fn due(&self) -> Instant {
-        self.start + self.grace + Duration::from_secs_f64(self.read as f64 / self.rate as f64)
+        let due = Instant::now() + grace;
+        MinRate { inner, due, rate, grace, timer: Box::pin(tokio::time::sleep_until(due)), metrics }
     }
 }
 
@@ -368,12 +402,13 @@ impl HttpBody for MinRate {
         match Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(d) = frame.data_ref() {
-                    this.read += d.len() as u64;
+                    let bought = Duration::from_secs_f64(d.len() as f64 / this.rate as f64);
+                    this.due = (this.due + bought).min(Instant::now() + this.grace);
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Pending => {
-                let due = this.due();
+                let due = this.due;
                 if Instant::now() >= due {
                     inc(&this.metrics.slow_clients_cut);
                     return Poll::Ready(Some(Err(axum::Error::new(TooSlow))));
@@ -416,11 +451,38 @@ mod tests {
         let mut s = Body::new(body).into_data_stream();
         tx.send(Ok(vec![0; 500])).await.unwrap();
         assert_eq!(s.next().await.unwrap().unwrap().len(), 500);
-        // 500 bytes at 100 B/s cover 5 s after the 10 s grace: nothing more arrives, so it fails at 15 s.
+        // 500 bytes at 100 B/s would cover 5 s, but nothing buys more than the 10 s grace from now: nothing more
+        // arrives, so it fails at 10 s.
         let started = tokio::time::Instant::now();
         assert!(s.next().await.unwrap().is_err());
-        assert_eq!(started.elapsed().as_secs(), 15);
+        assert_eq!(started.elapsed().as_secs(), 10);
         drop(tx);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_then_a_trickle_fails_a_grace_period_after_the_burst() {
+        // 32 KiB at once, then a byte every 9 s (a stall check alone never fires): at 100 B/s the burst would have
+        // bought 330 s of silence on average; it buys the 10 s grace, and the trickle far less than it uses.
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
+        let body = MinRate::new(Body::from_stream(tokio_stream_from(rx)), 100, Duration::from_secs(10), Arc::default());
+        let mut s = Body::new(body).into_data_stream();
+        tx.send(Ok(vec![0; 32 * 1024])).await.unwrap();
+        assert!(s.next().await.unwrap().is_ok());
+        let started = tokio::time::Instant::now();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(9)).await;
+                if tx.send(Ok(vec![0])).await.is_err() {
+                    break;
+                }
+            }
+        });
+        while let Some(chunk) = s.next().await {
+            if chunk.is_err() {
+                break;
+            }
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
     }
 
     #[tokio::test(start_paused = true)]
@@ -439,6 +501,41 @@ mod tests {
             n += c.unwrap().len();
         }
         assert_eq!(n, 3000);
+    }
+
+    /// Writes 100 000 bytes through a 1 KiB pipe to a peer that takes 50 bytes every `every`; when the write ended
+    /// and whether it failed. The peer must average 100 B/s after a 10 s grace.
+    async fn write_to_a_peer_taking_50_bytes(every: Duration) -> (Duration, bool) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (ours, mut peer) = tokio::io::duplex(1024);
+        let mut w = super::WriteStall::new(ours, Duration::from_secs(10), 100, Arc::default());
+        let reader = tokio::spawn(async move {
+            let mut buf = [0u8; 50];
+            loop {
+                tokio::time::sleep(every).await;
+                if peer.read_exact(&mut buf).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let started = tokio::time::Instant::now();
+        let failed = w.write_all(&[0; 100_000]).await.is_err();
+        reader.abort();
+        (started.elapsed(), failed)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_taking_the_answer_below_the_rate_is_cut_off_though_it_never_stalls() {
+        // 50 B/s, something every second: 1 024 bytes went into the pipe at once, so the waits may add up to
+        // 10 s + 10.24 s + 0.5 s for each 50 bytes taken since: cut after about 40 s, not 2 000 s.
+        let (after, failed) = write_to_a_peer_taking_50_bytes(Duration::from_secs(1)).await;
+        assert!(failed && (35..45).contains(&after.as_secs()), "{after:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_taking_the_answer_at_the_rate_gets_all_of_it() {
+        let (after, failed) = write_to_a_peer_taking_50_bytes(Duration::from_millis(250)).await;
+        assert!(!failed && after.as_secs() >= 450, "{after:?}");
     }
 
     fn tokio_stream_from(

@@ -662,9 +662,12 @@ fn hostile_json_is_refused_quickly_with_a_path() {
     assert_eq!(refusal(deep.as_bytes())[0].0, "lines[0].quantity");
     let deeper = format!("{{\"kind\":\"invoice\",\"note\":{}{}}}", "{\"a\":".repeat(100_000), "}".repeat(100_000));
     assert_eq!(refusal(deeper.as_bytes())[0].0, "note");
-    // Huge arrays: a million entries of the wrong type stop at the first.
-    let huge = format!("{{\"kind\":\"invoice\",\"transaction_type\":[{}0]}}", "0,".repeat(1_000_000));
+    // Huge arrays: 200 000 entries of the wrong type stop at the first; a million values are more than a document
+    // may hold, refused before any is read.
+    let huge = format!("{{\"kind\":\"invoice\",\"transaction_type\":[{}0]}}", "0,".repeat(200_000));
     assert_eq!(refusal(huge.as_bytes())[0].0, "transaction_type[0]");
+    let huger = format!("{{\"kind\":\"invoice\",\"transaction_type\":[{}0]}}", "0,".repeat(1_000_000));
+    assert_eq!(refusal(huger.as_bytes())[0], ("".to_string(), "json-schema".to_string()));
     // Number precision: digits beyond what a float keeps are read exactly, beyond 28 refused.
     let precise = base.replacen("\"quantity\":4", "\"quantity\":4.0000000001", 1);
     assert!(matches!(json_doc::prepare(precise.as_bytes(), usize::MAX), Ok(p) if p.xml.contains(">4.0000000001<")));

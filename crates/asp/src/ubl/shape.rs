@@ -20,7 +20,7 @@ struct Particle {
 enum Content {
     /// An aggregate: the index of its type in `Model::types`.
     Aggregate(usize),
-    /// Extension content: any one element.
+    /// Extension content: one element of another namespace, checked as the XSD's lax wildcard does ([`lax`]).
     Any,
     /// A leaf: the index of its lexical type and attributes in `Model::leaves`.
     Leaf(usize),
@@ -37,6 +37,8 @@ struct Model {
     types: Vec<Vec<Particle>>,
     leaves: Vec<Leaf>,
     roots: HashMap<&'static str, usize>,
+    /// Every element the model knows, by namespace and name (UBL declares each name once, with one type).
+    global: HashMap<(&'static str, &'static str), Content>,
 }
 
 fn model() -> &'static Model {
@@ -90,7 +92,11 @@ fn model() -> &'static Model {
             types.push(parts);
         }
         let roots = ["Invoice", "CreditNote"].into_iter().map(|r| (r, type_of[r])).collect();
-        Model { types, leaves, roots }
+        let mut global: HashMap<_, _> =
+            types.iter().flatten().map(|p: &Particle| ((p.ns, p.name), p.content)).collect();
+        global.insert((INVOICE_NS, "Invoice"), Content::Aggregate(type_of["Invoice"]));
+        global.insert((CREDIT_NOTE_NS, "CreditNote"), Content::Aggregate(type_of["CreditNote"]));
+        Model { types, leaves, roots, global }
     })
 }
 
@@ -155,15 +161,18 @@ fn base64(s: &str) -> bool {
         b'/' => Some(63),
         _ => None,
     };
-    let data: Vec<u8> = s.bytes().take_while(|&c| c != b'=').filter_map(value).collect();
+    // Counted, not collected: an attachment of many megabytes is checked without a copy.
+    let (mut len, mut last) = (0usize, 0u8);
+    for v in s.bytes().take_while(|&c| c != b'=').filter_map(value) {
+        (len, last) = (len + 1, v);
+    }
     let tail = s.find('=').map_or("", |i| &s[i..]);
     let pad = tail.bytes().filter(|&c| c == b'=').count();
-    let last = data.last().copied().unwrap_or(0);
     !tail.bytes().any(|c| value(c).is_some())
         && match pad {
-            0 => data.len().is_multiple_of(4),
-            1 => data.len() % 4 == 3 && last & !0x3c == 0,
-            2 => data.len() % 4 == 2 && last & !0x30 == 0,
+            0 => len.is_multiple_of(4),
+            1 => len % 4 == 3 && last & !0x3c == 0,
+            2 => len % 4 == 2 && last & !0x30 == 0,
             _ => false,
         }
 }
@@ -255,19 +264,42 @@ fn aggregate(doc: &Document, n: NodeId, ty: usize) -> Result<(), Violation> {
         match p.content {
             Content::Aggregate(t) => aggregate(doc, c, t)?,
             Content::Leaf(l) => leaf(doc, c, &model.leaves[l])?,
-            // Extension content: one element of any other namespace, not validated here.
-            Content::Any => {
-                plain(doc, c)?;
-                if doc.children(c).count() != 1 {
-                    return Err(fatal("asp-ubl", format!("{} holds one element", e.local)));
-                }
-            }
+            Content::Any => any(doc, c)?,
         }
     }
     if let Some(p) = parts.iter().skip(i + usize::from(seen > 0)).find(|p| p.required) {
         return Err(fatal("asp-ubl", format!("{name} requires {}", p.name)));
     }
     Ok(())
+}
+
+/// Extension content (`xsd:any namespace="##other" processContents="lax"`): exactly one element, of a namespace
+/// other than the extension components'.
+fn any(doc: &Document, n: NodeId) -> Result<(), Violation> {
+    plain(doc, n)?;
+    let name = &doc.el(n).local;
+    let mut apex = doc.children(n);
+    let (Some(apex), None) = (apex.next(), apex.next()) else {
+        return Err(fatal("asp-ubl", format!("{name} holds one element")));
+    };
+    if doc.el(apex).ns.as_deref().is_none_or(|ns| ns == EXT) {
+        return Err(fatal("asp-ubl", format!("{name} holds an element of another namespace")));
+    }
+    lax(doc, apex)
+}
+
+/// Lax validation: an element the UBL schemas declare is checked as declared (so a UBL field inside an extension
+/// is text only, as everywhere else, and the rules never read one nested in another); any other element only
+/// through its children.
+fn lax(doc: &Document, n: NodeId) -> Result<(), Violation> {
+    let model = model();
+    let e = doc.el(n);
+    match e.ns.as_deref().and_then(|ns| model.global.get(&(ns, e.local.as_str()))) {
+        Some(&Content::Aggregate(t)) => aggregate(doc, n, t),
+        Some(&Content::Leaf(l)) => leaf(doc, n, &model.leaves[l]),
+        Some(&Content::Any) => any(doc, n),
+        None => doc.children(n).try_for_each(|c| lax(doc, c)),
+    }
 }
 
 pub(super) fn validate(doc: &Document) -> Result<(), Violation> {

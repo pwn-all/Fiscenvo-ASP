@@ -63,6 +63,140 @@ fn nested_amounts_are_read_once_not_once_per_level() {
     assert!(bytes < 16 * xml.len() as u64, "{} MiB allocated for a {} MiB document", bytes >> 20, xml.len() >> 20);
 }
 
+/// The fixture invoice with `content` as the content of its one extension.
+fn with_extension(content: &str) -> String {
+    let ext = "urn:oasis:names:specification:ubl:schema:xsd:CommonExtensionComponents-2";
+    common::invoice(1).replacen(
+        "  <cbc:CustomizationID>",
+        &format!(
+            "  <ext:UBLExtensions xmlns:ext=\"{ext}\"><ext:UBLExtension><ext:ExtensionContent>{content}</ext:ExtensionContent></ext:UBLExtension></ext:UBLExtensions>\n  <cbc:CustomizationID>"
+        ),
+        1,
+    )
+}
+
+/// The structure check, then the rules of every PINT AE version (as a submission runs them).
+fn violations(xml: &str) -> Vec<ubl::Violation> {
+    match ubl::parse(xml) {
+        Ok((u, d)) => fiscenvo_asp::pint::VERSIONS.iter().flat_map(|v| fiscenvo_asp::pint::check(v, &u, &d)).collect(),
+        Err(v) => v,
+    }
+}
+
+#[test]
+fn ubl_fields_nested_in_an_extension_are_refused_before_any_rule_copies_their_text() {
+    // 60 credit reasons nested in each other inside extension content, around 1 MiB of text: extension content is
+    // checked as the XSD's lax wildcard does (a UBL field holds text only), so no rule reads the text once per level.
+    let depth = 60;
+    let content = format!(
+        "{}{}{}",
+        "<cac:DiscrepancyResponse><cbc:ResponseCode>".repeat(depth),
+        "V".repeat(1 << 20),
+        "</cbc:ResponseCode></cac:DiscrepancyResponse>".repeat(depth)
+    );
+    let xml = with_extension(&content);
+    let (out, bytes) = allocated_by(|| violations(&xml));
+    assert!(out.iter().any(|v| v.rule == "asp-ubl"), "{out:?}");
+    assert!(bytes < 16 * xml.len() as u64, "{} MiB allocated for a {} MiB document", bytes >> 20, xml.len() >> 20);
+    // Real extension content passes: an element of another namespace, with UBL fields in it as plain text.
+    let seal =
+        with_extension("<x:Seal xmlns:x=\"urn:example:seal\"><x:By>ERP</x:By><cbc:Note>sealed</cbc:Note></x:Seal>");
+    assert!(ubl::parse(&seal).is_ok(), "{:?}", ubl::parse(&seal).err());
+    // Not what the XSD allows: an element of the extension namespace itself or of none, a field holding elements.
+    for bad in [
+        "<ext:ExtensionURI>urn:x</ext:ExtensionURI>",
+        "<plain xmlns=\"\"/>",
+        "<x:Seal xmlns:x=\"urn:example:seal\"><cbc:Note><x:By/></cbc:Note></x:Seal>",
+    ] {
+        assert!(ubl::parse(&with_extension(bad)).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_json_document_with_too_many_values_is_refused_before_any_model_is_built() {
+    // 40 000 minimal lines (3.3 MB): eleven times its size as a model, refused after one scan of the text.
+    let mut doc = json_example("standard-invoice");
+    let line = serde_json::json!({"quantity": 1, "unit_code": "C62", "price": 1, "item": {"name": "a"}, "vat": {"category": "O"}});
+    doc["lines"] = serde_json::json!(vec![line; 40_000]);
+    let body = serde_json::to_vec(&doc).unwrap();
+    let (out, bytes) = allocated_by(|| fiscenvo_asp::json_doc::prepare(&body, 20 << 20));
+    match out {
+        Err(fiscenvo_asp::json_doc::Refusal::Invalid(p)) => {
+            assert!(p[0].rule == "json-schema" && p[0].path.is_empty() && p[0].message.contains("values"), "{p:?}")
+        }
+        Err(other) => panic!("{other:?}"),
+        Ok(_) => panic!("accepted"),
+    }
+    assert!(bytes < 64 << 10, "{} KiB allocated", bytes >> 10);
+    // A large real invoice is not near the cap: 10 000 lines of the example's own.
+    let mut doc = json_example("standard-invoice");
+    let first = doc["lines"][0].clone();
+    doc["lines"] = serde_json::json!(vec![first; 10_000]);
+    doc.as_object_mut().unwrap().remove("totals");
+    let body = serde_json::to_vec(&doc).unwrap();
+    assert!(fiscenvo_asp::json_doc::prepare(&body, 20 << 20).is_ok());
+}
+
+#[test]
+fn rules_comparing_repeated_identifiers_read_each_once_not_once_per_pair() {
+    // An agent's invoice (flag 6) with 3 000 tax ids for the seller and 3 000 agent ids, all the same, and a payee
+    // with 3 000 names like the seller's 3 000: ibr-176-ae and ibr-017 compare sets, not every pair.
+    let n = 3000;
+    let agent = |id: &str| format!("<cac:PartyIdentification><cbc:ID>{id}</cbc:ID></cac:PartyIdentification>");
+    let build = |last_agent: &str| {
+        let tax = "<cac:PartyTaxScheme><cbc:CompanyID>1</cbc:CompanyID><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:PartyTaxScheme>";
+        let names = "<cac:PartyName><cbc:Name>a</cbc:Name></cac:PartyName>".repeat(n);
+        let agents = agent("1").repeat(n - 1) + &agent(last_agent);
+        common::invoice(1)
+            .replace("<cbc:ProfileExecutionID>00000000<", "<cbc:ProfileExecutionID>00000100<")
+            .replacen("<cac:PartyName><cbc:Name>Falcon Trading</cbc:Name></cac:PartyName>", &names, 1)
+            .replacen(
+                "<cac:PartyTaxScheme>\n        <cbc:CompanyID>100123456700003</cbc:CompanyID>\n        <cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme>\n      </cac:PartyTaxScheme>",
+                &tax.repeat(n),
+                1,
+            )
+            .replacen(
+                "  <cac:PaymentMeans>",
+                &format!(
+                    "  <cac:PayeeParty>{names}</cac:PayeeParty><cac:SellerSupplierParty><cac:Party>{agents}</cac:Party></cac:SellerSupplierParty>\n  <cac:PaymentMeans>"
+                ),
+                1,
+            )
+    };
+    let xml = build("1");
+    let started = std::time::Instant::now();
+    let (out, bytes) = allocated_by(|| violations(&xml));
+    let took = started.elapsed();
+    let rules: Vec<_> = out.iter().map(|v| v.rule.as_str()).collect();
+    assert!(rules.contains(&"ibr-176-ae") && rules.contains(&"ibr-017"), "{rules:?}");
+    // A tree of small elements costs about 30 times its text; pair by pair it was 300 MiB and 4 s (debug build).
+    assert!(bytes < 64 * xml.len() as u64, "{} MiB allocated for a {} KiB document", bytes >> 20, xml.len() >> 10);
+    assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+    // One agent id that differs is a pair that differs.
+    assert!(!violations(&build("2")).iter().any(|v| v.rule == "ibr-176-ae"));
+}
+
+/// One of the JSON examples (crates/asp/tests/json) as a value to change.
+fn json_example(name: &str) -> serde_json::Value {
+    let path = format!("{}/tests/json/{name}.json", env!("CARGO_MANIFEST_DIR"));
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+#[test]
+fn a_json_array_that_writes_large_ubl_stops_at_the_size_limit() {
+    // 100 000 one-character credit note reasons in 0.5 MB of JSON, each a 96-byte element of UBL: writing stops
+    // once the UBL passes the limit, not at the end of the array.
+    let mut doc = json_example("credit-note");
+    doc["credit_note_reasons"] = serde_json::json!(vec!["1"; 100_000]);
+    let body = serde_json::to_vec(&doc).unwrap();
+    let limit = 256 << 10;
+    match fiscenvo_asp::json_doc::prepare(&body, limit) {
+        Err(fiscenvo_asp::json_doc::Refusal::TooLarge(n)) => assert!(n < limit + 4096, "{n} bytes written"),
+        Err(other) => panic!("{other:?}"),
+        Ok(p) => panic!("{} bytes of UBL accepted", p.xml.len()),
+    }
+}
+
 #[tokio::test]
 async fn outbound_calls_never_go_through_a_proxy_from_the_environment() {
     use std::sync::Arc;
@@ -185,6 +319,71 @@ async fn oversized_bodies_being_drained_hold_no_request_slot_and_are_cut_off() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn partner_bodies_over_their_limit_hold_no_request_slot_before_authentication() {
+    let env = need_db!(
+        common::setup_with("rb_partner_drain", |c| {
+            c.max_concurrent_requests = 2;
+            c.cluster.header_read_timeout = std::time::Duration::from_secs(2);
+        })
+        .await
+    );
+    let (_, key) = env.client("Busy", common::ALL).await;
+    // Two senders without a key declare 100 000 bytes to the partner tree (over its 64 KiB, under the listener's
+    // limit) and send 1 KiB of them.
+    let mut slow = vec![];
+    for _ in 0..2 {
+        slow.push(partial_post(&env.api, "/v1/partner/clients", 100_000, 1024).await);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // They are refused without waiting for their bodies: every request slot is free for clients.
+    for _ in 0..3 {
+        assert_eq!(env.get(&key, "/v1/me").await.0, 200);
+    }
+    for s in &mut slow {
+        let status = status_within(s, std::time::Duration::from_millis(500)).await;
+        assert!(status.as_deref().is_some_and(|l| l.contains("401")), "{status:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partners_clients_and_their_live_keys_are_capped() {
+    use fiscenvo_asp::partner::{MAX_CLIENTS, MAX_LIVE_KEYS};
+    use reqwest::Method as M;
+    let env = need_db!(common::setup_with("rb_partner_caps", |_| {}).await);
+    let (partner, pkey) = env.partner("Desert ERP", true).await;
+    // Each key has its own rate limit: a client has at most MAX_LIVE_KEYS live ones (the first came with it).
+    let (client, _) = env.sandbox_client(&pkey, "Falcon (test)").await;
+    let keys = format!("/v1/partner/clients/{client}/keys");
+    let issue = || env.pcall(&pkey, M::POST, &keys, serde_json::json!({ "scopes": ["documents:read"] }));
+    let mut last = String::new();
+    for _ in 1..MAX_LIVE_KEYS {
+        let (code, v) = issue().await;
+        assert_eq!(code, 201, "{v}");
+        last = v["id"].as_str().unwrap().to_string();
+    }
+    let (code, v) = issue().await;
+    assert_eq!(code, 409, "{v}");
+    // A revoked key makes room.
+    let (code, v) = env.call(&pkey, M::DELETE, &format!("{keys}/{last}"), None).await;
+    assert!(code < 300, "{code} {v}");
+    assert_eq!(issue().await.0, 201);
+    // Each client has its own quotas: a partner has at most MAX_CLIENTS.
+    sqlx::query(
+        "INSERT INTO clients (id, name, sandbox, partner_id)
+         SELECT gen_random_uuid(), 'c' || g, true, $1 FROM generate_series(1, $2) g",
+    )
+    .bind(partner)
+    .bind(MAX_CLIENTS - 2)
+    .execute(&env.st.db)
+    .await
+    .unwrap();
+    let new_client = || env.pcall(&pkey, M::POST, "/v1/partner/clients", serde_json::json!({ "name": "one more" }));
+    assert_eq!(new_client().await.0, 201);
+    let (code, v) = new_client().await;
+    assert_eq!(code, 409, "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn request_bodies_in_memory_at_once_stay_within_the_listener_budget() {
     let budget = 1 << 20;
     let env = need_db!(common::setup_with("rb_budget", |c| c.cluster.max_body_bytes_in_flight = budget).await);
@@ -201,6 +400,34 @@ async fn request_bodies_in_memory_at_once_stay_within_the_listener_budget() {
     assert!(status.as_deref().is_some_and(|l| !l.contains("503")), "{status:?}");
     let (code, _) = env.as4_post("application/xml", vec![b'x'; 900 << 10]).await;
     assert_ne!(code, 503);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_body_that_stops_after_a_burst_gives_its_budget_back_after_the_grace_period() {
+    let env = need_db!(common::setup_with("rb_burst", |c| c.cluster.max_body_bytes_in_flight = 1 << 20).await);
+    let limits = fiscenvo_asp::server::Limits {
+        header_read_timeout: std::time::Duration::from_secs(1),
+        max_connections: 64,
+        max_connections_per_ip: 64,
+        body_min_rate: 1000,
+    };
+    let (l, as4) = common::bind().await;
+    common::serve_with(l, fiscenvo_asp::ap::as4_router(env.st.clone()), limits, env.st.metrics.clone());
+    // 800 KiB of a body at once, then nothing: at 1000 B/s on average that would buy 800 s of silence.
+    let mut burst = partial_post(&as4, "/as4", 900 << 10, 800 << 10).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let mut second = partial_post(&as4, "/as4", 800 << 10, 800 << 10).await;
+    let status = status_within(&mut second, std::time::Duration::from_secs(1)).await;
+    assert!(
+        status.as_deref().is_some_and(|l| l.contains("503")),
+        "the budget is held while the body is due: {status:?}"
+    );
+    // It buys the one-second grace: then it is cut off and its bytes come back.
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let mut third = partial_post(&as4, "/as4", 800 << 10, 800 << 10).await;
+    let status = status_within(&mut third, std::time::Duration::from_secs(5)).await;
+    assert!(status.as_deref().is_some_and(|l| !l.contains("503")), "{status:?}");
+    let _ = status_within(&mut burst, std::time::Duration::from_millis(100)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -232,6 +459,61 @@ async fn a_peer_that_stops_reading_the_answer_is_cut_off_and_frees_its_connectio
     let r = reqwest::get(format!("http://{addr}/small")).await;
     assert_eq!(r.map(|r| r.status().as_u16()).ok(), Some(200));
     assert!(metrics.slow_clients_cut.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+    drop(stalled);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn answers_waiting_for_their_readers_stay_within_the_answer_budget_and_hold_no_request_slot() {
+    use axum::routing::get;
+    use tokio::io::AsyncWriteExt;
+    let env = need_db!(
+        common::setup_with("rb_answers", |c| {
+            c.max_concurrent_requests = 1;
+            c.cluster.max_body_bytes_in_flight = 20 << 20;
+        })
+        .await
+    );
+    let big = || async { vec![b'x'; 16 << 20] };
+    static FILE: [u8; 256 << 10] = [b'x'; 256 << 10];
+    let file = || async {
+        let mut r = axum::response::IntoResponse::into_response(&FILE[..]);
+        r.extensions_mut().insert(fiscenvo_asp::Shared);
+        r
+    };
+    let routes = axum::Router::new()
+        .route("/big", get(big).post(big))
+        .route("/small", get(|| async { "ok" }))
+        .route("/file", get(file));
+    let app = fiscenvo_asp::limit(routes, &env.st, 1024);
+    let limits = fiscenvo_asp::server::Limits {
+        header_read_timeout: std::time::Duration::from_secs(1),
+        max_connections: 64,
+        max_connections_per_ip: 64,
+        body_min_rate: 1000,
+    };
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    common::serve_with(l, app, limits, env.st.metrics.clone());
+    // A reader that asks for 16 MiB and takes none of it.
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.set_recv_buffer_size(4096).unwrap();
+    let mut stalled = sock.connect(addr).await.unwrap();
+    stalled.write_all(b"GET /big HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // Its answer is held against the 20 MiB for answers: a second one does not fit (503, retry), while the only
+    // request slot is free for anything else.
+    let get = |path: &'static str| reqwest::get(format!("http://{addr}{path}"));
+    assert_eq!(get("/big").await.unwrap().status(), 503);
+    assert_eq!(get("/small").await.unwrap().status(), 200);
+    // A static file holds no memory of its own: it needs no room.
+    assert_eq!(get("/file").await.unwrap().status(), 200);
+    // An answer to a request that may have changed something is sent all the same (holding its request slot).
+    let posted = reqwest::Client::new().post(format!("http://{addr}/big")).send().await.unwrap();
+    assert_eq!((posted.status().as_u16(), posted.bytes().await.unwrap().len()), (200, 16 << 20));
+    // Cut off after a second without progress, the stalled reader gives its 16 MiB back.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let again = get("/big").await.unwrap();
+    assert_eq!((again.status().as_u16(), again.bytes().await.unwrap().len()), (200, 16 << 20));
     drop(stalled);
 }
 

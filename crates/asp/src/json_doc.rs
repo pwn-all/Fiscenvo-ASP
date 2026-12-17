@@ -83,8 +83,41 @@ pub fn prepare(body: &[u8], limit: usize) -> Result<Prepared, Refusal> {
     Ok(Prepared { xml, totals: computed.totals(), half_cents: computed.half_cents })
 }
 
+/// Values one document may hold (objects, arrays and array elements): small array elements in a 20 MiB body
+/// would otherwise become a model about ten times its size before any limit applies. Each value becomes at least
+/// an element and its text in UBL, so a document with more would be over the XML node limit anyway.
+pub const MAX_VALUES: usize = peppol::xml::MAX_NODES / 2;
+
+/// The objects, arrays and separators between values outside strings, at most `MAX_VALUES + 1` (one scan, nothing
+/// built).
+fn values(body: &[u8]) -> usize {
+    let (mut n, mut string, mut escaped) = (0, false, false);
+    for &b in body {
+        match (string, b) {
+            (true, _) if escaped => escaped = false,
+            (true, b'\\') => escaped = true,
+            (_, b'"') => string = !string,
+            (false, b'{' | b'[' | b',') => {
+                n += 1;
+                if n > MAX_VALUES {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    n
+}
+
 /// Parses with the path of the first error; a missing, duplicate or unknown field is named in the path.
 fn parse(body: &[u8]) -> Result<Document, Problem> {
+    if values(body) > MAX_VALUES {
+        return Err(Problem::new(
+            "",
+            "json-schema",
+            format!("has more than {MAX_VALUES} values (objects, arrays and their elements): split the document"),
+        ));
+    }
     let de = &mut serde_json::Deserializer::from_slice(body);
     let parsed: Result<Document, _> = serde_path_to_error::deserialize(&mut *de);
     let failed = match parsed {

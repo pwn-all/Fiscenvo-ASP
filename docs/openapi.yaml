@@ -1448,7 +1448,7 @@ paths:
       description: >-
         `sandbox` defaults to `true`. A production client (`"sandbox": false`) needs the operator's permission for
         this partner (`production_allowed`; `403` otherwise). A client never changes between sandbox and
-        production.
+        production. A partner has at most 10 000 clients (`409` beyond).
       security:
         - partnerKey: [clients:write]
       parameters:
@@ -1471,6 +1471,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '408':
           $ref: '#/components/responses/Timeout'
         '413':
@@ -1676,7 +1678,7 @@ paths:
       description: >-
         The key is shown once. A sandbox client's keys start `fasp_test_`. The scopes are the client API's; a
         partner grants only those the operator allowed it (`grantable_scopes`): anything wider is `403`, an unknown
-        scope `400`.
+        scope `400`. A client has at most 100 live keys (not revoked, or in a rotation's grace; `409` beyond).
       security:
         - partnerKey: [keys:write]
       parameters:
@@ -1716,6 +1718,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '408':
           $ref: '#/components/responses/Timeout'
         '413':

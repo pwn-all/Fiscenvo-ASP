@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::Caller;
-use crate::error::{ApiError, ApiResult, JsonBody, Params};
+use crate::error::{ApiError, ApiResult, JsonBody, Params, RawBody};
 use crate::json_doc;
 use crate::pipeline;
 use crate::ubl;
@@ -68,8 +68,17 @@ pub async fn refuse_oversized(
             if n <= limit.saturating_mul(4) {
                 use futures_util::StreamExt;
                 let mut body = req.into_body().into_data_stream();
-                let read = async { while let Some(Ok(_)) = body.next().await {} };
-                if tokio::time::timeout(drain, read).await.is_err() {
+                // false: the body failed (too slow), so the connection cannot be read on either.
+                let read = async {
+                    loop {
+                        match body.next().await {
+                            Some(Ok(_)) => {}
+                            Some(Err(_)) => return false,
+                            None => return true,
+                        }
+                    }
+                };
+                if !tokio::time::timeout(drain, read).await.unwrap_or(false) {
                     let mut r = StatusCode::PAYLOAD_TOO_LARGE.into_response();
                     r.headers_mut().insert(header::CONNECTION, axum::http::HeaderValue::from_static("close"));
                     return r;
@@ -171,7 +180,12 @@ async fn json_errors(st: &AppState, body: Bytes, violations: Vec<ubl::Violation>
     tokio::task::spawn_blocking(move || json_doc::errors(&body, &violations, version)).await.unwrap_or(fallback)
 }
 
-async fn submit(State(st): State<AppState>, c: Caller, headers: HeaderMap, body: Bytes) -> ApiResult<Response> {
+async fn submit(
+    State(st): State<AppState>,
+    c: Caller,
+    headers: HeaderMap,
+    RawBody(body): RawBody,
+) -> ApiResult<Response> {
     c.require("documents:write")?;
     let json = is_json(&headers, &body)?;
     let key = headers.get("Idempotency-Key").and_then(|v| v.to_str().ok()).map(str::trim).filter(|k| !k.is_empty());
@@ -202,7 +216,12 @@ async fn submit(State(st): State<AppState>, c: Caller, headers: HeaderMap, body:
 /// The checks of a submission without the submission: nothing is stored, sent or reported. Who may send as the
 /// seller is not checked (that is the account's participants, at submission).
 /// A JSON document's answer also carries the generated UBL (`ubl`) and our totals (`totals`), refused or not.
-async fn validate(State(st): State<AppState>, c: Caller, headers: HeaderMap, body: Bytes) -> ApiResult<Response> {
+async fn validate(
+    State(st): State<AppState>,
+    c: Caller,
+    headers: HeaderMap,
+    RawBody(body): RawBody,
+) -> ApiResult<Response> {
     c.require("documents:write")?;
     let prepared = if is_json(&headers, &body)? {
         match prepare_json(&st, &body).await? {
@@ -237,7 +256,10 @@ async fn validate(State(st): State<AppState>, c: Caller, headers: HeaderMap, bod
         answer["ubl"] = p.xml.into();
         answer["totals"] = json!(p.totals);
     }
-    Ok(Json(answer).into_response())
+    // Nothing was stored: under memory pressure a large answer may be refused for a retry (`crate::limit`).
+    let mut res = Json(answer).into_response();
+    res.extensions_mut().insert(crate::Repeatable);
+    Ok(res)
 }
 
 /// This API's OpenAPI document: docs/openapi.yaml as JSON (kept identical by tests/openapi.rs).
@@ -245,7 +267,10 @@ pub const OPENAPI: &str = include_str!("openapi.json");
 
 /// A public document: no key, cacheable (it holds no client data).
 fn public_doc(content_type: &'static str, body: &'static str) -> Response {
-    ([(header::CONTENT_TYPE, content_type), (header::CACHE_CONTROL, "public, max-age=3600")], body).into_response()
+    let mut res =
+        ([(header::CONTENT_TYPE, content_type), (header::CACHE_CONTROL, "public, max-age=3600")], body).into_response();
+    res.extensions_mut().insert(crate::Shared);
+    res
 }
 
 async fn openapi() -> Response {

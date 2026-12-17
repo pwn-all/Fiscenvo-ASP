@@ -93,9 +93,11 @@ below.
   PrefixList entries per signature; the signature value is checked *before* any referenced content is digested;
   exactly one encrypted payload; on every listener (our own HTTP/1.1 accept loop, `asp::server`, not only a TLS
   terminator in front): request heads and idle kept-alive connections within `HEADER_READ_TIMEOUT_SECS`, request
-  bodies at `BODY_MIN_RATE` bytes a second after that, a peer that takes none of an answer for
-  `HEADER_READ_TIMEOUT_SECS` cut off, request bodies in memory at once within `MAX_BODY_BYTES_IN_FLIGHT` per
-  listener (reserved as they arrive, before authentication), oversized bodies drained outside the request slots
+  bodies at `BODY_MIN_RATE` bytes a second, never more than that time behind (a burst buys no silence after it), a peer that takes none of an answer for
+  `HEADER_READ_TIMEOUT_SECS`, or takes it below `BODY_MIN_RATE` (counting only the time we wait on it) cut off,
+  request bodies in memory at once within `MAX_BODY_BYTES_IN_FLIGHT` per listener (reserved as they arrive, before
+  authentication), and as many bytes of answers over 64 KiB waiting for their readers (held until taken: handed to
+  the connection 64 KiB at a time), oversized bodies drained outside the request slots
   and for a bounded time, at most `MAX_CONNECTIONS` connections and
   `MAX_CONNECTIONS_PER_IP` from one address, heads of 64 KiB (`crates/asp/tests/slow_clients.rs`: slowloris, slow
   POST, idle and excess connections on /v1, /as4 and the SMP; `crates/asp/tests/resource_bounds.rs`: bytes in
@@ -241,7 +243,10 @@ the cases the current release refuses for ibr-co-14).
    `ubl/model.txt` by `scripts/ubl-model.py` (a test compares the two whenever the schemas are cached), and every
    leaf's lexical type and attributes (`xs:date` with negative years but no year 0000, `xs:time` with 24:00:00 and
    zones within ±14:00, no white space around either, decimals, booleans, base64 as libxml2 reads it, required
-   `currencyID`/`unitCode`/`mimeCode`, `xs:language`). Extension content is not validated. A document the XSD would
+   `currencyID`/`unitCode`/`mimeCode`, `xs:language`). Extension content is checked as the XSD's lax wildcard
+   does: one element of a namespace other than the extension components', and inside it every element the model
+   knows (a UBL aggregate or field) checked as declared, so a field nested in a field is refused before any rule
+   copies its text once per level; other elements only through their children. A document the XSD would
    refuse is refused as `asp-ubl` (`asp-singleton` for a repeated element); amounts that are no decimal numbers
    (`1,050.00`, `1050,00`, `AED 1050.00`) first, as `asp-amount` naming each (docs/REAL-WORLD-ERRORS.md).
 2. **The PINT AE rules** (`asp::pint`: `rules`, `codes`, `parties`, `money`, `vat`, `groups`), always, for each
@@ -311,7 +316,8 @@ docs/JSON-INVOICES.md). It is a front end to the existing pipeline, not a second
 5. **Name the field** (`json_doc::locate`): the validator reports rule ids, not places. A table maps each rule a client can cause to the JSON fields it may concern; where there are several, or
    the field is in an array, the rule is reproduced on variants of the client's document (other candidates swapped
    for known-good values from `json_doc/fields.json`, arrays halved down to the first element that still raises it),
-   at most 120 validations per request and for bodies up to 512 KiB.
+   at most 120 validations and 32 MiB of UBL written per request (so the search never costs more than checking one
+   and a half of the largest documents, however long it runs on a blocking thread), for bodies up to 512 KiB.
 
 Proof: golden UBL for the guide's examples; 800 generated documents (every document type, VAT category,
 allowances and charges at both levels, foreign currency, special transaction types, self-billing) accepted by our

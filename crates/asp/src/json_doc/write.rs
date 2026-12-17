@@ -12,9 +12,16 @@ use crate::ubl::{BILLING, CAC, CBC, CREDIT_NOTE_NS, INVOICE_NS, SELF_BILLING};
 struct W {
     out: String,
     depth: usize,
+    /// Past it nothing more is written (`ubl` answers with the size so far): an array of many small values that
+    /// each become a large element stops costing memory at the limit, not at the end of the array.
+    limit: usize,
 }
 
 impl W {
+    fn full(&self) -> bool {
+        self.out.len() > self.limit
+    }
+
     fn indent(&mut self) {
         for _ in 0..self.depth {
             self.out.push_str("  ");
@@ -22,18 +29,25 @@ impl W {
     }
 
     fn open(&mut self, tag: &str) {
-        self.indent();
-        let _ = writeln!(self.out, "<{tag}>");
+        if !self.full() {
+            self.indent();
+            let _ = writeln!(self.out, "<{tag}>");
+        }
         self.depth += 1;
     }
 
     fn close(&mut self, tag: &str) {
         self.depth -= 1;
-        self.indent();
-        let _ = writeln!(self.out, "</{tag}>");
+        if !self.full() {
+            self.indent();
+            let _ = writeln!(self.out, "</{tag}>");
+        }
     }
 
     fn leaf_with(&mut self, tag: &str, attrs: &[(&str, Option<&str>)], value: &str) {
+        if self.full() {
+            return;
+        }
         self.indent();
         let _ = write!(self.out, "<{tag}");
         for (name, v) in attrs {
@@ -225,7 +239,7 @@ pub fn ubl(doc: &Document, c: &Computed, uuid: &str, limit: usize) -> Result<Str
     let invoice = doc.kind == Kind::Invoice;
     let cur = doc.currency.as_str();
     let root = if invoice { "Invoice" } else { "CreditNote" };
-    let mut w = W { out: String::with_capacity(8 * 1024), depth: 0 };
+    let mut w = W { out: String::with_capacity(8 * 1024), depth: 0, limit };
     w.out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     let _ = writeln!(
         w.out,

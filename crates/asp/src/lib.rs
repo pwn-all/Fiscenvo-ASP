@@ -387,31 +387,47 @@ pub fn api_app(st: AppState) -> Router {
     app.layer(SetResponseHeaderLayer::if_not_present(header::CACHE_CONTROL, HeaderValue::from_static("no-store")))
 }
 
+/// Marks an answer that may be replaced by `503` when the answers in memory are at their limit: its request
+/// stored nothing (as every GET and HEAD), so the client can simply ask again.
+#[derive(Clone, Copy)]
+pub struct Repeatable;
+
+/// Marks an answer whose bytes are static, shared by every request (the OpenAPI document): it holds no memory of
+/// its own, so it takes nothing from the answers' budget.
+#[derive(Clone, Copy)]
+pub struct Shared;
+
 /// The limits of a public listener, in this order:
 /// * a declared body over `max_body` is refused before anything else (`api::refuse_oversized`), holding no
 ///   request slot;
 /// * at most MAX_CONCURRENT_REQUESTS requests at once (more get 503 at once, holding no connection slot in a
-///   queue); a request keeps its slot until its answer has been sent (a streamed export holds it);
+///   queue); a streamed answer (an export) keeps its request slot until it has been sent;
 /// * at most MAX_BODY_BYTES_IN_FLIGHT bytes of request bodies in memory at once, reserved as they arrive (a
 ///   slow sender holds only what it has sent) and given back when the handler is done; a request that finds
 ///   them used up gets 503;
+/// * as many bytes of answers over 64 KiB (`server::ANSWER_PIECE`, static `Shared` ones aside) waiting for their
+///   peers, held until each has been taken; one that does not fit gets 503 when it is `Repeatable` (or answers a
+///   GET or HEAD), and otherwise keeps its request slot until it has been sent;
 /// * each request within REQUEST_TIMEOUT_SECS, body upload included (a slow sender is cut off).
 ///
-/// Slow request heads and bodies, and peers that stop reading answers, are cut off by the listener itself
-/// (`server`).
+/// Slow request heads and bodies, and peers that stop reading answers or read them too slowly, are cut off by
+/// the listener itself (`server`).
 pub fn limit<S: Clone + Send + Sync + 'static>(router: Router<S>, st: &AppState, max_body: usize) -> Router<S> {
     let permits = Arc::new(tokio::sync::Semaphore::new(st.cfg.max_concurrent_requests));
     let budget = Arc::new(tokio::sync::Semaphore::new(st.cfg.cluster.max_body_bytes_in_flight));
+    let answers = Arc::new(tokio::sync::Semaphore::new(st.cfg.cluster.max_body_bytes_in_flight));
     let timeout = st.cfg.request_timeout;
     let metrics = st.metrics.clone();
     router
         .layer(axum::middleware::from_fn(move |req: Request, next: Next| {
-            let (permits, budget, metrics) = (permits.clone(), budget.clone(), metrics.clone());
+            let (permits, budget, answers, metrics) =
+                (permits.clone(), budget.clone(), answers.clone(), metrics.clone());
             async move {
                 let Ok(permit) = permits.try_acquire_owned() else {
                     metrics::inc(&metrics.requests_shed);
                     return busy(StatusCode::SERVICE_UNAVAILABLE, "too many requests at once; retry shortly");
                 };
+                let safe = matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD);
                 let (req, reserved) = server::reserve_body(req, budget);
                 let res = match tokio::time::timeout(timeout, next.run(req)).await {
                     Ok(r) => r,
@@ -421,7 +437,21 @@ pub fn limit<S: Clone + Send + Sync + 'static>(router: Router<S>, st: &AppState,
                     metrics::inc(&metrics.requests_shed);
                     return busy(StatusCode::SERVICE_UNAVAILABLE, "too much request data at once; retry shortly");
                 }
-                res.map(|b| server::holding(b, permit))
+                let size = axum::body::HttpBody::size_hint(res.body()).exact();
+                if size.is_some_and(|n| n <= server::ANSWER_PIECE as u64) || res.extensions().get::<Shared>().is_some()
+                {
+                    return res;
+                }
+                let room =
+                    size.and_then(|n| u32::try_from(n).ok()).and_then(|n| answers.try_acquire_many_owned(n).ok());
+                match (size, room) {
+                    (Some(_), Some(room)) => res.map(|b| server::holding(b, room)),
+                    (Some(_), None) if safe || res.extensions().get::<Repeatable>().is_some() => {
+                        metrics::inc(&metrics.requests_shed);
+                        busy(StatusCode::SERVICE_UNAVAILABLE, "too much answer data at once; retry shortly")
+                    }
+                    _ => res.map(|b| server::holding(b, permit)),
+                }
             }
         }))
         .layer(axum::middleware::from_fn_with_state(

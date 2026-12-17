@@ -10,7 +10,6 @@
 //! corner-5 sender also refuse any sandbox document ([`guard`]). Sandbox data is kept SANDBOX_RETENTION_DAYS and
 //! removed by the leader ([`cleanup`]).
 
-use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
@@ -190,7 +189,7 @@ async fn simulate_inbound(
     State(st): State<AppState>,
     c: Caller,
     headers: HeaderMap,
-    body: Bytes,
+    crate::error::RawBody(body): crate::error::RawBody,
 ) -> ApiResult<Response> {
     c.require("documents:write")?;
     if !c.sandbox {

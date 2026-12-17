@@ -21,10 +21,13 @@ pub struct Range {
     to: String,
 }
 
+/// A `YYYY-MM-DD` date of the years 1 to 9999 (a signed or longer year would reach PostgreSQL as a server error).
 pub(crate) fn date(s: &str) -> ApiResult<time::OffsetDateTime> {
     time::Date::parse(s, time::macros::format_description!("[year]-[month]-[day]"))
+        .ok()
+        .filter(|d| s.len() == 10 && (1..=9999).contains(&d.year()))
         .map(|d| d.midnight().assume_utc())
-        .map_err(|_| ApiError::bad_request("from and to are YYYY-MM-DD"))
+        .ok_or_else(|| ApiError::bad_request("from and to are YYYY-MM-DD"))
 }
 
 /// Exports one client may have in progress, cluster-wide, and how long one may run (split longer ranges).
@@ -83,7 +86,7 @@ pub async fn export(State(st): State<AppState>, c: Caller, Params(r): Params<Ran
 }
 
 /// The client's side of an export: it must take what is sent at `rate` bytes a second on average, counting
-/// only the time spent waiting for it, after `grace` (as `server::MinRate` asks of request bodies).
+/// only the time spent waiting for it, after `grace` (as `server::WriteStall` asks of every answer).
 struct Pace {
     rate: u64,
     grace: std::time::Duration,

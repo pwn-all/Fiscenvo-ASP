@@ -87,6 +87,10 @@ pub struct JsonBody<T>(pub T);
 /// Query parameters, likewise.
 pub struct Params<T>(pub T);
 
+/// A raw body (a document), likewise: a body over the limit without a declared length (`413`) or one cut off for
+/// arriving too slowly (`400`) is refused in the API's JSON, not as the framework's text.
+pub struct RawBody(pub axum::body::Bytes);
+
 fn rejected(status: StatusCode, text: String) -> ApiError {
     let code = match status {
         StatusCode::UNSUPPORTED_MEDIA_TYPE => "unsupported_media_type",
@@ -104,6 +108,14 @@ impl<T: serde::de::DeserializeOwned, S: Send + Sync> axum::extract::FromRequest<
             .await
             .map(|Json(v)| JsonBody(v))
             .map_err(|e| rejected(e.status(), e.body_text()))
+    }
+}
+
+impl<S: Send + Sync> axum::extract::FromRequest<S> for RawBody {
+    type Rejection = ApiError;
+
+    async fn from_request(req: axum::extract::Request, st: &S) -> Result<Self, ApiError> {
+        axum::body::Bytes::from_request(req, st).await.map(RawBody).map_err(|e| rejected(e.status(), e.body_text()))
     }
 }
 

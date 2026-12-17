@@ -81,7 +81,7 @@ curl -sS $ASP_API/v1/partner/me -H "Authorization: Bearer $PARTNER_KEY"
 
 | Call | Scope | |
 | ---- | ----- | - |
-| `POST /v1/partner/clients` `{"name":"…","sandbox":true}` | clients:write | `201` with the client. `sandbox` defaults to `true`. A production client (`"sandbox":false`) needs the operator's permission for this partner (`403` otherwise). A client never changes between sandbox and production. |
+| `POST /v1/partner/clients` `{"name":"…","sandbox":true}` | clients:write | `201` with the client. `sandbox` defaults to `true`. A production client (`"sandbox":false`) needs the operator's permission for this partner (`403` otherwise). A client never changes between sandbox and production. A partner has at most 10 000 clients (`409` beyond). |
 | `GET /v1/partner/clients?sandbox=&status=&after=&limit=` | clients:read | Oldest first; `status` `active` or `suspended`; the next page with `after` = `next_after`; `limit` 1 to 200 (default 50). |
 | `GET /v1/partner/clients/{id}` | clients:read | |
 | `PATCH /v1/partner/clients/{id}` `{"name":"…"}` | clients:write | Only the name can change. |
@@ -103,7 +103,7 @@ Every client route answers `404` for a client of another partner, exactly as for
 
 | Call | Scope | |
 | ---- | ----- | - |
-| `POST /v1/partner/clients/{id}/keys` `{"scopes":[…],"label":"…"}` | keys:write | `201` `{"id","key","scopes","label","sandbox"}`. The key is shown **once**. A sandbox client's keys start `fasp_test_`. |
+| `POST /v1/partner/clients/{id}/keys` `{"scopes":[…],"label":"…"}` | keys:write | `201` `{"id","key","scopes","label","sandbox"}`. The key is shown **once**. A sandbox client's keys start `fasp_test_`. A client has at most 100 live keys, those in a rotation's grace counted (`409` beyond: revoke unused ones). |
 | `GET /v1/partner/clients/{id}/keys` | clients:read | Metadata only: `id`, `scopes`, `label`, `created_at`, `last_used_at`, `revoked_at`, `active`. |
 | `POST /v1/partner/clients/{id}/keys/{key_id}/rotate` `{"grace_seconds":3600}` | keys:write | A new key with the same scopes and label (`201`, `replaces`, `replaced_key_works_until`). The old key keeps working for `grace_seconds` (0 to 604 800; default 0, an empty body is fine). |
 | `DELETE /v1/partner/clients/{id}/keys/{key_id}` | keys:write | Revoked at once (`204`). |
@@ -227,7 +227,7 @@ Errors are the client API's JSON: `{"error":"<code>","message":"<text>"}`.
 | `401` | `unauthorized` | No key, a wrong or revoked key, a key of another kind, a disabled partner. Always the same answer. |
 | `403` | `forbidden` | The key lacks the scope; a production client without the operator's permission; a client-key scope the partner may not grant. |
 | `404` | `not_found` | No such client or key, or one of another partner. |
-| `409` | `conflict` | The participant is already this client's, or another company's verified participant. |
+| `409` | `conflict` | The participant is already this client's, or another company's verified participant; the partner's 10 000 clients or the client's 100 live keys are reached. |
 | `413` | `payload_too_large` | A body over 64 KiB. |
 | `415` | `unsupported_media_type` | Not `application/json`. |
 | `422` | `bad_request` | A body that is not the expected JSON, including any field the call does not name (`sandbox` or `partner_id` on a rename, `status` on a participant): nothing is set that the call does not name. |

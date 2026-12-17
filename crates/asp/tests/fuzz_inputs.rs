@@ -436,6 +436,33 @@ async fn client_errors_are_json_as_documented() {
         let v: Value = serde_json::from_str(&res.text().await.unwrap()).unwrap_or(Value::Null);
         assert!(status.is_client_error() && v["error"].is_string(), "{method} {path}: {status} {v}");
     }
+    // A document over the limit sent without a declared length (chunked) is refused in the same shape.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let chunk = vec![b' '; 1 << 20];
+    for path in ["/v1/documents", "/v1/validate"] {
+        let mut s = tokio::net::TcpStream::connect(env.api.trim_start_matches("http://")).await.unwrap();
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {key}\r\nContent-Type: application/xml\r\nTransfer-Encoding: chunked\r\n\r\n"
+        );
+        s.write_all(head.as_bytes()).await.unwrap();
+        for _ in 0..=env.st.cfg.max_document_bytes >> 20 {
+            let sent = async {
+                s.write_all(format!("{:x}\r\n", chunk.len()).as_bytes()).await?;
+                s.write_all(&chunk).await?;
+                s.write_all(b"\r\n").await
+            };
+            if sent.await.is_err() {
+                break;
+            }
+        }
+        let mut answer = Vec::new();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), s.read_to_end(&mut answer)).await;
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(
+            answer.starts_with("HTTP/1.1 413") && answer.contains("\"error\":\"payload_too_large\""),
+            "{path}: {answer}"
+        );
+    }
 }
 
 // ---- The partner API and the sandbox's own route ---------------------------------------------------------------

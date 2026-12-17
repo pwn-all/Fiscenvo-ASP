@@ -25,14 +25,18 @@ rate limits and quotas hold across all replicas.
 TLS is terminated in front of the service (cloud load balancer, or a reverse proxy such as Caddy or nginx on the
 host). Peppol's message-level security (signatures, encryption, receipts) does not depend on it. Slow clients are
 cut off by the service's own listeners as well, whatever is in front: request heads and idle kept-alive connections
-within `HEADER_READ_TIMEOUT_SECS` (10 s), request bodies at `BODY_MIN_RATE` (8 KiB/s) after that, peers that take
-none of an answer for `HEADER_READ_TIMEOUT_SECS`, at most
+within `HEADER_READ_TIMEOUT_SECS` (10 s), request bodies at `BODY_MIN_RATE` (8 KiB/s), never more than that time
+behind, peers that take
+none of an answer for `HEADER_READ_TIMEOUT_SECS` or take it slower than `BODY_MIN_RATE` (counting only the time the
+service waits on them), at most
 `MAX_CONNECTIONS` per listener and `MAX_CONNECTIONS_PER_IP` per peer address (behind a terminator every connection
 comes from its addresses: raise it accordingly, and keep the terminator's own header timeout, e.g. Caddy
 `servers { timeouts { read_header 10s } }`, nginx `client_header_timeout 10s`, and per-address limits). The service
-also limits concurrent requests per listener (`MAX_CONCURRENT_REQUESTS`; a request keeps its slot until its answer
-is sent), request body bytes in memory at once per listener (`MAX_BODY_BYTES_IN_FLIGHT`, before authentication:
-an AS4 sender is authenticated by the message itself) and the time per request, body included
+also limits concurrent requests per listener (`MAX_CONCURRENT_REQUESTS`; a streamed answer, an archive export,
+keeps its slot until it is sent), request body bytes in memory at once per listener (`MAX_BODY_BYTES_IN_FLIGHT`,
+before authentication: an AS4 sender is authenticated by the message itself), as many bytes of answers over 64 KiB
+waiting for slow readers (a document's XML, the OpenAPI file; one that does not fit gets `503` with `Retry-After`
+when its request stored nothing, and otherwise is sent holding its request slot) and the time per request, body included
 (`REQUEST_TIMEOUT_SECS`). A body declared over the size limit is refused before any of this: read and dropped
 for at most `HEADER_READ_TIMEOUT_SECS` so the client can read its `413`, holding no request slot. Only HTTP/1.1 is served (AS4 and SMP are HTTP/1.1; terminators speak it upstream).
 

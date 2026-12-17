@@ -163,9 +163,18 @@ const IDENTIFIERS: &[&str] =
     &["seller.endpoint", "buyer.endpoint", "seller.identifiers[].id", "buyer.identifiers[].id", "payee.identifier.id"];
 const CATEGORIES: &[&str] = &["lines[].vat.category", "allowances[].vat.category", "charges[].vat.category"];
 
-/// Most variants validated per request, and the largest document searched (bigger ones get `[*]`).
+/// Most variants validated per request, the UBL they may write in all (about one and a half of the largest
+/// documents: finding the fields costs no more than a document's own checks, however large the document), and the
+/// largest document searched (bigger ones get `[*]`).
 const BUDGET: usize = 120;
+const UBL_BUDGET: usize = 32 << 20;
 const MAX_SEARCHED: usize = 512 * 1024;
+
+/// What is left of a request's search: variants and bytes of UBL.
+struct Budget {
+    variants: usize,
+    ubl: usize,
+}
 
 fn candidates(rule: &str) -> &'static [&'static str] {
     CANDIDATES.iter().find(|(r, _)| *r == rule).map_or(&[], |(_, c)| c)
@@ -231,21 +240,29 @@ fn at<'v>(v: &'v mut Value, steps: &[Step]) -> Option<&'v mut Value> {
     })
 }
 
-struct Finder<'a> {
+struct Finder<'a, 'b> {
     version: &'static str,
     rule: &'a str,
-    budget: usize,
+    budget: &'b mut Budget,
 }
 
-impl Finder<'_> {
+impl Finder<'_, '_> {
     /// Does the variant raise the rule? (Its totals are not checked: they do not fit a cut-down document.)
     fn fires(&mut self, v: &Value) -> bool {
-        if self.budget == 0 {
+        if self.budget.variants == 0 || self.budget.ubl == 0 {
             return false;
         }
-        self.budget -= 1;
+        self.budget.variants -= 1;
         let Ok(bytes) = serde_json::to_vec(v) else { return false };
-        let Ok(p) = super::prepare(&bytes, usize::MAX) else { return false };
+        let p = match super::prepare(&bytes, self.budget.ubl) {
+            Ok(p) => p,
+            Err(super::Refusal::TooLarge(_)) => {
+                self.budget.ubl = 0;
+                return false;
+            }
+            Err(super::Refusal::Invalid(_)) => return false,
+        };
+        self.budget.ubl -= p.xml.len();
         match crate::ubl::parse(&p.xml) {
             Ok((u, d)) => crate::pint::check(self.version, &u, &d).iter().any(|x| x.rule == self.rule),
             Err(found) => found.iter().any(|x| x.rule == self.rule),
@@ -294,6 +311,15 @@ impl Finder<'_> {
 /// The field of each violation of a JSON submission (`body`) the table knows, validating variants under
 /// `version` (the version whose violations these are) where the field must be found.
 pub fn locate(body: &[u8], violations: &[Violation], version: &'static str) -> Vec<Option<String>> {
+    locate_within(body, violations, version, &mut Budget { variants: BUDGET, ubl: UBL_BUDGET })
+}
+
+fn locate_within(
+    body: &[u8],
+    violations: &[Violation],
+    version: &'static str,
+    budget: &mut Budget,
+) -> Vec<Option<String>> {
     // shortcut: variants go through serde_json::Value, so a JSON number longer than an f64 holds is rounded in the
     // variants (never in the document submitted); exact enough to find a field. Upgrade: arbitrary_precision.
     let parsed = if body.len() <= MAX_SEARCHED { serde_json::from_slice::<Value>(body).ok() } else { None };
@@ -304,7 +330,6 @@ pub fn locate(body: &[u8], violations: &[Violation], version: &'static str) -> V
         neutralize(&mut v, &Value::Null, &segments("lines[].net_amount"));
         v
     });
-    let mut budget = BUDGET;
     violations
         .iter()
         .map(|violation| {
@@ -315,7 +340,7 @@ pub fn locate(body: &[u8], violations: &[Violation], version: &'static str) -> V
             if cands.len() == 1 && !first.contains("[]") {
                 return Some(first.to_string());
             }
-            let mut f = Finder { version, rule: &violation.rule, budget };
+            let mut f = Finder { version, rule: &violation.rule, budget: &mut *budget };
             let mut found = None;
             for (i, template) in cands.iter().enumerate() {
                 let mut variant = v.clone();
@@ -333,7 +358,6 @@ pub fn locate(body: &[u8], violations: &[Violation], version: &'static str) -> V
                     break;
                 }
             }
-            budget = f.budget;
             Some(found.unwrap_or(fallback))
         })
         .collect()
@@ -342,6 +366,31 @@ pub fn locate(body: &[u8], violations: &[Violation], version: &'static str) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_search_writes_at_most_its_ubl_budget_however_large_the_document() {
+        // 1 200 lines (240 KB, under the size searched) and violations of rules that name several fields: each
+        // variant is megabytes of UBL, so the search stops at its byte budget, not after 120 full validations.
+        let mut doc: Value = serde_json::from_str(include_str!("../../tests/json/standard-invoice.json")).unwrap();
+        doc["lines"] = Value::Array(vec![doc["lines"][0].clone(); 1200]);
+        doc.as_object_mut().unwrap().remove("totals");
+        let body = serde_json::to_vec(&doc).unwrap();
+        assert!(body.len() <= MAX_SEARCHED);
+        let ubl = super::super::prepare(&body, usize::MAX).unwrap().xml.len();
+        let rules = ["ibr-068", "ibr-127", "ibr-069", "ibr-070", "ibr-113", "ibr-114", "ibr-115", "ibr-116"];
+        let violations: Vec<_> = rules
+            .iter()
+            .cycle()
+            .take(30)
+            .map(|r| Violation { rule: r.to_string(), severity: "fatal", message: String::new() })
+            .collect();
+        let mut budget = Budget { variants: BUDGET, ubl: UBL_BUDGET };
+        let paths = locate_within(&body, &violations, "1.0.5", &mut budget);
+        let validated = BUDGET - budget.variants;
+        assert!(validated <= UBL_BUDGET / ubl + 1, "{validated} variants of {} KiB each", ubl >> 10);
+        // Every violation still gets a field: the rule's first candidate when the search could not decide.
+        assert!(paths.iter().all(|p| p.as_deref() == Some("seller.endpoint")), "{paths:?}");
+    }
 
     #[test]
     fn every_template_names_a_field_of_the_model() {
