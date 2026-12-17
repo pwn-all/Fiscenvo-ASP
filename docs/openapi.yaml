@@ -80,7 +80,8 @@ info:
     ## Idempotency
 
     `POST /v1/documents` and `POST /v1/sandbox/inbound` take an `Idempotency-Key` header. A repeat with the same
-    key and body returns the document the first request stored (`200`); the same key with another body is `409`.
+    key and body returns the document the first request stored (`200`; `422` with it when it was rejected, as the
+    first answer was); the same key with another body is `409`.
     Repeat a request after a timeout, a broken connection, a `503` or a `502`/`504` from a load balancer with the
     same key and body. Other `4xx` answers are final.
 
@@ -686,7 +687,8 @@ paths:
       operationId: acknowledgeDocument
       summary: Acknowledge a received document
       description: >-
-        "We have it": for a received (`inbound`), `validated` document only (`409` otherwise). The sender then gets
+        "We have it": for a received (`inbound`), `validated` document only (`409` for another state; `404` for a
+        document this company sent, as for one it does not have). The sender then gets
         the MLS `AP` at once. It is a statement to the sender, so it needs the write scope. No body.
         Acknowledging twice is fine.
       security:
@@ -885,7 +887,8 @@ paths:
         * Sandbox: `registered` at once, any TIN, never published (`status_detail` says so).
 
         `409` when another company holds the TIN as a verified participant, when the participant is already this
-        company's, or when the company has 100 claims waiting for verification.
+        company's, or when the company has 100 claims waiting for verification (a sandbox company: 100
+        participants).
       security:
         - clientKey: [participants:write]
         - sandboxKey: [participants:write]
@@ -1448,7 +1451,7 @@ paths:
       description: >-
         `sandbox` defaults to `true`. A production client (`"sandbox": false`) needs the operator's permission for
         this partner (`production_allowed`; `403` otherwise). A client never changes between sandbox and
-        production. A partner has at most 10 000 clients (`409` beyond).
+        production. A partner has at most 10 000 clients, 100 of them sandbox ones (`409` beyond).
       security:
         - partnerKey: [clients:write]
       parameters:
@@ -1646,7 +1649,9 @@ paths:
       tags: [Partner clients]
       operationId: reactivateClient
       summary: Reactivate a client company
-      description: The client's keys work again. No body.
+      description: >-
+        The client's keys work again, unless the operator suspended it too: the operator's suspension is its own
+        and only the operator lifts it (403). No body.
       security:
         - partnerKey: [clients:write]
       parameters:
@@ -1811,7 +1816,9 @@ paths:
         A new key with the old one's scopes and label; the old key keeps working `grace_seconds` (0 to 604800,
         default 0). The body is optional: an empty body is a rotation without grace. The scopes are checked again,
         so a key cannot outlive a narrowing of what the partner may grant (`403`). A body that is not the expected
-        JSON is `400`.
+        JSON is `400`. A key is replaced once: while it is in its grace period another rotation is `409` and
+        changes nothing (revoke it to end the grace period at once). `replaced_key_works_until` is when the old
+        key stops working, as recorded.
       security:
         - partnerKey: [keys:write]
       parameters:
@@ -1851,6 +1858,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '408':
           $ref: '#/components/responses/Timeout'
         '413':
@@ -1982,7 +1991,9 @@ paths:
       tags: [Partner]
       operationId: getPartnerUsage
       summary: Every client's documents in a range
-      description: Every client of this partner, oldest first, with its counts in the range, and the total.
+      description: >-
+        Every client of this partner, oldest first, with its counts in the range, and the totals: `total` counts
+        the production clients only (what a bill is made from), `sandbox_total` the sandbox clients.
       security:
         - partnerKey: [clients:read]
       parameters:
@@ -2013,6 +2024,11 @@ paths:
                     inbound: 3
                     inbound_rejected: 0
                 total:
+                  outbound: 0
+                  outbound_rejected: 0
+                  inbound: 0
+                  inbound_rejected: 0
+                sandbox_total:
                   outbound: 12
                   outbound_rejected: 1
                   inbound: 3
@@ -2039,13 +2055,14 @@ paths:
       description: >-
         Sets the URL that gets events about this partner's clients and returns a new signing `secret`, shown once.
         Deliveries are signed and retried like a company's, with the partner's own secret; a company's webhook
-        never gets partner events and the reverse. Events are described under `webhooks`.
+        never gets partner events and the reverse. Events are described under `webhooks`. Any other field in the
+        body is `422`.
       security:
         - partnerKey: [webhooks:write]
       parameters:
         - $ref: '#/components/parameters/traceparent'
       requestBody:
-        $ref: '#/components/requestBodies/WebhookUrl'
+        $ref: '#/components/requestBodies/PartnerWebhookUrl'
       responses:
         '200':
           $ref: '#/components/responses/WebhookSecret'
@@ -2633,6 +2650,14 @@ components:
             $ref: '#/components/schemas/WebhookUrl'
           example:
             url: https://erp.example.com/hooks/asp
+    PartnerWebhookUrl:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/PartnerWebhookUrl'
+          example:
+            url: https://erp.example.com/hooks/asp
     ClientEvent:
       required: true
       content:
@@ -2645,6 +2670,8 @@ components:
             created_at: '2026-12-16T14:00:00.000000Z'
             data:
               client_id: 3b2f6c1e-8a4d-4f0b-9c7e-2d1a5b6c7d8e
+              by: operator
+              status: suspended
     ParticipantEvent:
       required: true
       content:
@@ -3336,6 +3363,15 @@ components:
           type: string
           format: uri
           description: A public `https` URL.
+    PartnerWebhookUrl:
+      type: object
+      required: [url]
+      additionalProperties: false
+      properties:
+        url:
+          type: string
+          format: uri
+          description: A public `https` URL.
     WebhookSecret:
       type: object
       required: [url, secret]
@@ -3707,7 +3743,7 @@ components:
           description: For the operator who verifies the participant; at most 8 KiB, kept sealed.
     PartnerUsage:
       type: object
-      required: [from, to, clients, total]
+      required: [from, to, clients, total, sandbox_total]
       properties:
         from:
           type: string
@@ -3737,7 +3773,13 @@ components:
               inbound_rejected:
                 type: integer
         total:
-          $ref: '#/components/schemas/Counts'
+          description: The production clients' documents (what a bill is made from).
+          allOf:
+            - $ref: '#/components/schemas/Counts'
+        sandbox_total:
+          description: The sandbox clients' documents, apart.
+          allOf:
+            - $ref: '#/components/schemas/Counts'
     DocumentUpdatedEvent:
       type: object
       required: [id, type, created_at, data]
@@ -3876,11 +3918,19 @@ components:
           format: date-time
         data:
           type: object
-          required: [client_id]
+          required: [client_id, by, status]
           properties:
             client_id:
               type: string
               format: uuid
+            by:
+              type: string
+              enum: [partner, operator]
+              description: Whose suspension changed; each lifts only its own.
+            status:
+              type: string
+              enum: [active, suspended]
+              description: The client's status after the change (suspended while either suspension holds).
     ParticipantEvent:
       type: object
       required: [id, type, created_at, data]

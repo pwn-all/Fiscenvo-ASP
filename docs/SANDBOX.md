@@ -150,14 +150,15 @@ curl -sS $ASP_API/v1/webhook/deliveries -H "Authorization: Bearer $KEY"
 | | Sandbox | Production |
 | - | ------- | ---------- |
 | Keys | `fasp_test_…` | `fasp_…` |
-| Participants | ready at once, any TIN, never published to the SMP or the SML | verified by the operator, then registered |
+| Participants | ready at once, any TIN, never published to the SMP or the SML; at most 100 per company | verified by the operator, then registered; at most 100 waiting for verification |
+| Companies | at most 100 per partner | as the operator allows the partner (at most 10 000 per partner in all) |
 | Sending | a simulated access point; no AS4 receipt | Peppol AS4; the signed receipt is kept |
 | FTA | a simulated corner 5; the Tax Data Document is built and kept, never sent | sent to the FTA's corner 5 |
 | Lookup | simulated (`"sandbox": true`) | the Peppol SML and the receiver's SMP |
 | Invoice numbers | unique per sandbox company | unique per issuer |
 | Peppol Reporting (TSR/EUSR) | not counted | counted |
 | Rate limit | `SANDBOX_RATE_LIMIT_PER_MINUTE` per key (default 120) | `RATE_LIMIT_PER_MINUTE` (default 600) |
-| Volume | `SANDBOX_DAILY_DOCUMENTS` per company in any 24 hours (default 1000; `429 quota_exceeded`; the partner gets `quota.reached` once a day) | no quota |
+| Volume | `SANDBOX_DAILY_DOCUMENTS` per company in any 24 hours (default 1000; `429 quota_exceeded`, also for requests sent at the same moment; the partner gets `quota.reached` once a day; a retry with the `Idempotency-Key` of a document already stored gets it, quota or not) | no quota |
 | Kept | `SANDBOX_RETENTION_DAYS` (default 30), then removed by the hourly cleanup | `RETENTION_YEARS` (at least 5): tax records |
 
 Sandbox documents are not tax records: nothing about them reaches the FTA, and they are deleted after the
@@ -168,7 +169,9 @@ retention period.
 A sandbox company's API requests and jobs run in a sandbox scope. Inside it, the outbound client for the Peppol
 network refuses to connect; the transport (AS4 send, SMP lookup, SML DNS), the SML client and the corner-5 sender
 each refuse as well. The transport and the corner-5 sender also refuse any document marked sandbox, and the SML
-client any identifier that only sandbox companies hold, so a routing mistake cannot send one anywhere either. Tests
+job and the SML migration commands any participant of a sandbox company, so a routing mistake cannot send one
+anywhere either. A sandbox company using a real company's TIN never stands in the real company's way: the check is
+on the participant's own company. Tests
 send sandbox work through each real sender with a listener standing in for the network and check it never gets a
 connection ([SECURITY-TESTS.md](SECURITY-TESTS.md), "Partners and the sandbox").
 

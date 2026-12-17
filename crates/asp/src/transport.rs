@@ -203,6 +203,10 @@ pub async fn lookup(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) ->
 /// cached like the signed metadata (SMP_LOOKUP_CACHE_SECS; still used for as long again while the SMP cannot
 /// be reached): a lookup through the client API costs no request to somebody's SMP each time.
 pub async fn registrations(st: &AppState, receiver: &Id) -> Result<(String, Vec<Id>), SendError> {
+    // Before the cache too: a cached answer is the network's as much as a fresh one.
+    if net::in_sandbox() {
+        return Err(SendError::Permanent(crate::sandbox::REFUSED.into()));
+    }
     let ttl = st.cfg.cluster.smp_lookup_cache.as_secs();
     if ttl == 0 {
         return registrations_live(st, receiver).await;
@@ -331,6 +335,16 @@ pub async fn send(
     post(st, key, &ep, sender, receiver, doctype, process, sbd).await
 }
 
+/// Remembers a receiver's signed refusal of the transmission `key` (see migration 0021).
+async fn record_refusal(st: &AppState, key: (uuid::Uuid, &str)) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO peer_refusals (ref_id, transmission) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+        .bind(key.0)
+        .bind(key.1)
+        .execute(&st.db)
+        .await
+        .map(|_| ())
+}
+
 /// Why `cert` cannot be used now (expired, not yet valid), if so.
 fn outside_validity(cert: &Cert) -> Option<String> {
     let (from, to) = cert.validity();
@@ -450,6 +464,14 @@ pub async fn post(
         Ok(Response::Error { code, detail, signed }) => {
             crate::metrics::inc(&st.metrics.as4_send_failed);
             let m = format!("receiving AP refused the message: {code} {detail}");
+            // A signed refusal: the receiver registered this MessageId without keeping the message, so a later
+            // EBMS:4001 about it means "refused" (`jobs::duplicate`). Recorded now, whatever becomes of the job.
+            // shortcut: a database that fails this one statement leaves the refusal unrecorded (logged); a later
+            // EBMS:4001 then counts as delivery. Retry the insert if that ever shows in the logs.
+            if signed && let Err(e) = record_refusal(st, key).await {
+                tracing::error!(error = %e, ref_id = %key.0, transmission = key.1, "a receiver's refusal was not recorded");
+                return Err(SendError::Transient("database unavailable".into()));
+            }
             // Only a signed refusal of this very message is final, and only when sending again cannot help; an
             // unsigned one could come from anyone on the path.
             Err(if !signed {

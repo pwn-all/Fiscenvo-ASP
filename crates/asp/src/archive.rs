@@ -269,7 +269,9 @@ pub async fn purge_expired(st: &AppState) -> Result<u64, sqlx::Error> {
             }
         }
         if !ids.is_empty() {
-            n += sqlx::query("DELETE FROM documents WHERE id = ANY($1)")
+            n += sqlx::query(
+                "WITH refusals AS (DELETE FROM peer_refusals WHERE ref_id = ANY($1)) DELETE FROM documents WHERE id = ANY($1)",
+            )
                 .bind(&ids)
                 .execute(&st.db)
                 .await?

@@ -39,7 +39,7 @@ pub async fn emit_in(
 }
 
 /// Stores an event about `client` for its partner's webhook (docs/PARTNERS.md, "Webhook"), when the client has a
-/// partner with a webhook, in the caller's transaction. `data` gets the `client_id`.
+/// partner with a webhook that is not disabled, in the caller's transaction. `data` gets the `client_id`.
 pub async fn emit_partner_in(
     conn: &mut sqlx::PgConnection,
     st: &AppState,
@@ -48,7 +48,8 @@ pub async fn emit_partner_in(
     mut data: Value,
 ) -> Result<(), sqlx::Error> {
     let partner: Option<(Uuid,)> = sqlx::query_as(
-        "SELECT p.id FROM clients c JOIN partners p ON p.id = c.partner_id WHERE c.id = $1 AND p.webhook_url IS NOT NULL",
+        "SELECT p.id FROM clients c JOIN partners p ON p.id = c.partner_id
+          WHERE c.id = $1 AND p.webhook_url IS NOT NULL AND NOT p.disabled",
     )
     .bind(client)
     .fetch_optional(&mut *conn)
@@ -104,8 +105,9 @@ fn db(e: sqlx::Error) -> String {
 }
 
 /// One delivery attempt; Ok when the receiver answered 2xx. A partner's event goes to the partner's webhook
-/// only, never to the client's (and the reverse). Two workers may deliver the same event (a lease taken over):
-/// once delivered it stays delivered, whatever the other attempt heard.
+/// only, never to the client's (and the reverse), and nowhere while the partner is disabled. Two workers may
+/// deliver the same event (a lease taken over): once delivered it stays delivered, whatever the other attempt
+/// heard.
 pub async fn deliver(st: &AppState, id: Uuid) -> Result<(), String> {
     let row: Option<(
         String,
@@ -117,7 +119,7 @@ pub async fn deliver(st: &AppState, id: Uuid) -> Result<(), String> {
         Option<time::OffsetDateTime>,
     )> = sqlx::query_as(
         "SELECT e.event, e.payload, e.client_id, e.partner_id,
-                    CASE WHEN e.partner_id IS NULL THEN c.webhook_url ELSE p.webhook_url END,
+                    CASE WHEN e.partner_id IS NULL THEN c.webhook_url WHEN NOT p.disabled THEN p.webhook_url END,
                     CASE WHEN e.partner_id IS NULL THEN c.webhook_secret ELSE p.webhook_secret END, e.delivered_at
                FROM webhook_events e JOIN clients c ON c.id = e.client_id LEFT JOIN partners p ON p.id = e.partner_id
               WHERE e.id = $1",

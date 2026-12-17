@@ -38,6 +38,9 @@ const MAX_BODY: usize = 64 * 1024;
 /// multiply without bound. Clients per partner, and live keys (not revoked, or in a rotation's grace) per client.
 pub const MAX_CLIENTS: i64 = 10_000;
 pub const MAX_LIVE_KEYS: i64 = 100;
+/// Of those clients, sandbox ones: each has its own daily quota (SANDBOX_DAILY_DOCUMENTS), so their number bounds
+/// what a partner's tests may store. Production clients are the operator's decision (`production_allowed`).
+pub const MAX_SANDBOX_CLIENTS: i64 = 100;
 
 // ---- authentication -----------------------------------------------------------------------------------------
 
@@ -203,7 +206,8 @@ async fn me(State(st): State<AppState>, p: Partner) -> ApiResult<Json<Value>> {
 
 type ClientRow = (Uuid, String, bool, bool, time::OffsetDateTime);
 
-const CLIENT_COLUMNS: &str = "id, name, sandbox, disabled, created_at";
+// Suspended by its partner (`disabled`) or by the operator (`operator_suspended`): either stops its keys.
+const CLIENT_COLUMNS: &str = "id, name, sandbox, disabled OR operator_suspended, created_at";
 
 fn client_json(r: &ClientRow) -> Value {
     json!({ "id": r.0, "name": r.1, "sandbox": r.2, "status": if r.3 { "suspended" } else { "active" },
@@ -245,9 +249,10 @@ async fn create_client(
         ));
     }
     let mut tx = st.db.begin().await?;
-    // The partner's row serialises its creations, so the count is exact.
-    let clients: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM clients WHERE partner_id = (SELECT id FROM partners WHERE id = $1 FOR UPDATE)",
+    // The partner's row serialises its creations, so the counts are exact.
+    let (clients, sandboxes): (i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(*) FILTER (WHERE sandbox) FROM clients
+          WHERE partner_id = (SELECT id FROM partners WHERE id = $1 FOR UPDATE)",
     )
     .bind(p.partner_id)
     .fetch_one(&mut *tx)
@@ -255,6 +260,11 @@ async fn create_client(
     if clients >= MAX_CLIENTS {
         return Err(ApiError::conflict(format!(
             "this partner already has {MAX_CLIENTS} clients; ask the operator to remove the ones no longer used"
+        )));
+    }
+    if sandbox && sandboxes >= MAX_SANDBOX_CLIENTS {
+        return Err(ApiError::conflict(format!(
+            "this partner has {MAX_SANDBOX_CLIENTS} sandbox clients, the most it may have; ask the operator to remove some"
         )));
     }
     let id = create_client_in(&mut tx, &name, sandbox, Some(p.partner_id), &p.actor()).await?;
@@ -308,7 +318,7 @@ async fn list_clients(State(st): State<AppState>, p: Partner, Params(q): Params<
         .map_err(|_| ApiError::bad_request("after is a client id"))?;
     let rows: Vec<ClientRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {CLIENT_COLUMNS} FROM clients WHERE partner_id = $1 AND ($2::bool IS NULL OR sandbox = $2)
-            AND ($3::bool IS NULL OR disabled = $3)
+            AND ($3::bool IS NULL OR (disabled OR operator_suspended) = $3)
             AND ($4::uuid IS NULL OR (created_at, id) > (SELECT created_at, id FROM clients WHERE id = $4 AND partner_id = $1))
           ORDER BY created_at, id LIMIT $5"
     )))
@@ -372,31 +382,45 @@ async fn set_suspended_api(st: AppState, p: Partner, id: String, suspended: bool
     p.require("clients:write")?;
     let c = owned(&st, &p, &id).await?;
     let mut tx = st.db.begin().await?;
-    set_suspended_in(&mut tx, &st, c.0, suspended, &p.actor()).await?;
+    let (held,): (bool,) = sqlx::query_as("SELECT operator_suspended FROM clients WHERE id = $1 FOR UPDATE")
+        .bind(c.0)
+        .fetch_one(&mut *tx)
+        .await?;
+    if held && !suspended {
+        return Err(ApiError::forbidden("the operator suspended this client; only the operator reactivates it"));
+    }
+    set_suspended_in(&mut tx, &st, c.0, suspended, false, &p.actor()).await?;
     tx.commit().await?;
     st.wake.notify_one();
     Ok(Json(client_json(&owned(&st, &p, &id).await?)))
 }
 
 /// Suspends or reactivates a client: its keys stop (or work again) with the next request, since every request
-/// checks the account. Documents already accepted are still sent and reported (they are tax records).
+/// checks the account. Documents already accepted are still sent and reported (they are tax records). The
+/// partner's suspension and the `operator`'s are kept apart: the keys work only when neither holds, so a partner
+/// cannot lift what the operator imposed.
 pub async fn set_suspended_in(
     conn: &mut sqlx::PgConnection,
     st: &AppState,
     client: Uuid,
     suspended: bool,
+    operator: bool,
     actor: &str,
 ) -> Result<bool, sqlx::Error> {
-    let row: Option<(Option<Uuid>,)> =
-        sqlx::query_as("UPDATE clients SET disabled = $2 WHERE id = $1 AND disabled <> $2 RETURNING partner_id")
-            .bind(client)
-            .bind(suspended)
-            .fetch_optional(&mut *conn)
-            .await?;
-    let Some((partner,)) = row else { return Ok(false) };
+    let sql = if operator {
+        "UPDATE clients SET operator_suspended = $2 WHERE id = $1 AND operator_suspended <> $2
+          RETURNING partner_id, disabled OR operator_suspended"
+    } else {
+        "UPDATE clients SET disabled = $2 WHERE id = $1 AND disabled <> $2 RETURNING partner_id, disabled OR operator_suspended"
+    };
+    let row: Option<(Option<Uuid>, bool)> =
+        sqlx::query_as(sql).bind(client).bind(suspended).fetch_optional(&mut *conn).await?;
+    let Some((partner, now_suspended)) = row else { return Ok(false) };
     let action = if suspended { "client.suspended" } else { "client.reactivated" };
-    audit(conn, actor, partner, Some(client), action, &client.to_string(), json!({})).await?;
-    crate::webhooks::emit_partner_in(conn, st, client, action, json!({})).await?;
+    let detail = json!({ "by": if operator { "operator" } else { "partner" },
+                         "status": if now_suspended { "suspended" } else { "active" } });
+    audit(conn, actor, partner, Some(client), action, &client.to_string(), detail.clone()).await?;
+    crate::webhooks::emit_partner_in(conn, st, client, action, detail).await?;
     Ok(true)
 }
 
@@ -533,7 +557,7 @@ async fn revoke_key(
     p.require("keys:write")?;
     let c = owned(&st, &p, &id).await?;
     let mut tx = st.db.begin().await?;
-    if !revoke_key_in(&mut tx, &st, Some(c.0), &key_id, 0, &p.actor()).await? {
+    if revoke_key_in(&mut tx, &st, Some(c.0), &key_id, 0, &p.actor()).await?.is_none() {
         return Err(ApiError::not_found());
     }
     tx.commit().await?;
@@ -543,7 +567,7 @@ async fn revoke_key(
 
 /// Revokes a client key now or after `grace_secs` (a rotation), only while it works, and never later than it was
 /// already due to end; `client` scopes it to one account (None: the operator, by key id). Audited and told to the
-/// partner (`key.revoked`).
+/// partner (`key.revoked`). Returns when the key stops working, as recorded; None when there was no such key.
 pub async fn revoke_key_in(
     conn: &mut sqlx::PgConnection,
     st: &AppState,
@@ -551,7 +575,7 @@ pub async fn revoke_key_in(
     key_id: &str,
     grace_secs: u64,
     actor: &str,
-) -> Result<bool, sqlx::Error> {
+) -> Result<Option<time::OffsetDateTime>, sqlx::Error> {
     let row: Option<(Uuid, time::OffsetDateTime)> = sqlx::query_as(
         "UPDATE api_keys SET revoked_at = LEAST(coalesce(revoked_at, 'infinity'), now() + make_interval(secs => $3))
           WHERE id = $1 AND ($2::uuid IS NULL OR client_id = $2) AND (revoked_at IS NULL OR revoked_at > now())
@@ -562,12 +586,12 @@ pub async fn revoke_key_in(
     .bind(grace_secs as f64)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((client, at)) = row else { return Ok(false) };
+    let Some((client, at)) = row else { return Ok(None) };
     let partner = partner_of(conn, client).await?;
     let detail = json!({ "key_id": key_id, "revoked_at": crate::rfc3339(at) });
     audit(conn, actor, partner, Some(client), "key.revoke", key_id, detail.clone()).await?;
     crate::webhooks::emit_partner_in(conn, st, client, "key.revoked", detail).await?;
-    Ok(true)
+    Ok(Some(at))
 }
 
 #[derive(Deserialize, Default)]
@@ -577,7 +601,9 @@ pub struct Rotation {
     grace_seconds: u64,
 }
 
-/// A new key with the old one's scopes and label; the old one keeps working `grace_seconds` (at most 7 days).
+/// A new key with the old one's scopes and label; the old one keeps working `grace_seconds` (at most 7 days). A key
+/// is replaced once: while it is in its grace period another rotation is refused (409), so retries and concurrent
+/// calls never leave several replacements; `DELETE` ends the grace period at once.
 async fn rotate_key(
     State(st): State<AppState>,
     p: Partner,
@@ -594,24 +620,30 @@ async fn rotate_key(
     if r.grace_seconds > MAX_GRACE_SECS {
         return Err(ApiError::bad_request(format!("grace_seconds is at most {MAX_GRACE_SECS}")));
     }
-    let old: Option<(Vec<String>, Option<String>)> = sqlx::query_as(
-        "SELECT scopes, label FROM api_keys WHERE id = $1 AND client_id = $2 AND (revoked_at IS NULL OR revoked_at > now())",
+    let mut tx = st.db.begin().await?;
+    // Locked: a concurrent rotation of the same key waits here and then finds it being replaced.
+    let old: Option<(Vec<String>, Option<String>, bool)> = sqlx::query_as(
+        "SELECT scopes, label, revoked_at IS NOT NULL FROM api_keys
+          WHERE id = $1 AND client_id = $2 AND (revoked_at IS NULL OR revoked_at > now()) FOR UPDATE",
     )
     .bind(&key_id)
     .bind(c.0)
-    .fetch_optional(&st.db)
+    .fetch_optional(&mut *tx)
     .await?;
-    let (scopes, label) = old.ok_or_else(ApiError::not_found)?;
+    let (scopes, label, ending) = old.ok_or_else(ApiError::not_found)?;
+    if ending {
+        return Err(ApiError::conflict(
+            "this key is already being replaced (it is in its grace period); revoke it to end that now",
+        ));
+    }
     // The operator may have narrowed what this partner grants since: a rotation never keeps a wider key alive.
     let scopes = grantable(&p, &scopes)?;
-    let mut tx = st.db.begin().await?;
-    if !revoke_key_in(&mut tx, &st, Some(c.0), &key_id, r.grace_seconds, &p.actor()).await? {
-        return Err(ApiError::not_found());
-    }
+    let until = revoke_key_in(&mut tx, &st, Some(c.0), &key_id, r.grace_seconds, &p.actor())
+        .await?
+        .ok_or_else(ApiError::not_found)?;
     let (new_id, key) = issue_key_in(&mut tx, &st, c.0, c.2, &scopes, label.as_deref(), &p.actor()).await?;
     tx.commit().await?;
     st.wake.notify_one();
-    let until = time::OffsetDateTime::now_utc() + time::Duration::seconds(r.grace_seconds as i64);
     Ok((
         StatusCode::CREATED,
         Json(json!({ "id": new_id, "key": key, "scopes": scopes, "label": label, "sandbox": c.2,
@@ -647,21 +679,9 @@ async fn add_participant(
         return Err(ApiError::bad_request(format!("evidence is a JSON object of at most {MAX_EVIDENCE} bytes")));
     }
     let np = NewParticipant { identifier: b.identifier, name: b.name, country: b.country };
-    let v = crate::api::create_participant(&st, c.0, c.2, np, b.evidence.as_ref()).await?;
-    // shortcut: audited right after the claim, not in its transaction (a crash between loses the audit line, not
-    // the claim, which the operator still reviews); one transaction if the audit must be complete.
-    let mut conn = st.db.acquire().await?;
-    let detail = json!({ "identifier": v["identifier"], "evidence": b.evidence.is_some() });
-    audit(
-        &mut conn,
-        &p.actor(),
-        Some(p.partner_id),
-        Some(c.0),
-        "participant.submit",
-        v["id"].as_str().unwrap_or(""),
-        detail,
-    )
-    .await?;
+    let actor = p.actor();
+    let v =
+        crate::api::create_participant(&st, c.0, c.2, np, b.evidence.as_ref(), Some((&actor, p.partner_id))).await?;
     Ok((StatusCode::CREATED, Json(v)).into_response())
 }
 
@@ -695,7 +715,8 @@ struct Range {
     to: String,
 }
 
-/// Every client's documents in the range, and the total.
+/// Every client's documents in the range, and the totals: production clients' (`total`, what a bill is made from)
+/// and sandbox clients' (`sandbox_total`) apart.
 async fn usage(State(st): State<AppState>, p: Partner, Params(q): Params<Range>) -> ApiResult<Json<Value>> {
     p.require("clients:read")?;
     let (from, to) = crate::api::usage_range(&q.from, &q.to)?;
@@ -713,13 +734,14 @@ async fn usage(State(st): State<AppState>, p: Partner, Params(q): Params<Range>)
     .bind(to)
     .fetch_all(&st.read_db)
     .await?;
-    let mut total = [0i64; 4];
+    let (mut total, mut sandbox_total) = ([0i64; 4], [0i64; 4]);
     let counts =
         |n: [i64; 4]| json!({ "outbound": n[0], "outbound_rejected": n[1], "inbound": n[2], "inbound_rejected": n[3] });
     let items: Vec<Value> = rows
         .into_iter()
         .map(|(id, name, sandbox, o, or, i, ir)| {
-            for (t, n) in total.iter_mut().zip([o, or, i, ir]) {
+            let sum = if sandbox { &mut sandbox_total } else { &mut total };
+            for (t, n) in sum.iter_mut().zip([o, or, i, ir]) {
                 *t += n;
             }
             let mut v = counts([o, or, i, ir]);
@@ -729,7 +751,8 @@ async fn usage(State(st): State<AppState>, p: Partner, Params(q): Params<Range>)
             v
         })
         .collect();
-    Ok(Json(json!({ "from": q.from, "to": q.to, "clients": items, "total": counts(total) })))
+    Ok(Json(json!({ "from": q.from, "to": q.to, "clients": items, "total": counts(total),
+                    "sandbox_total": counts(sandbox_total) })))
 }
 
 #[derive(Deserialize)]
@@ -799,35 +822,16 @@ pub async fn participant_event_in(
     crate::webhooks::emit_partner_in(conn, st, client, event, data).await
 }
 
-/// [`participant_event_in`] for the SML job's outcome, on its own connection (best effort: a notification).
-pub async fn sml_outcome(st: &AppState, participant: Uuid, registered: bool) {
-    let r = async {
-        let mut tx = st.db.begin().await?;
-        let row: Option<(Uuid, String)> = sqlx::query_as("SELECT client_id, value FROM participants WHERE id = $1")
-            .bind(participant)
-            .fetch_optional(&mut *tx)
-            .await?;
-        if let Some((client, value)) = row {
-            let event = if registered { "participant.registered" } else { "participant.failed" };
-            participant_event_in(&mut tx, st, client, participant, &value, event, None).await?;
-        }
-        tx.commit().await
-    };
-    if let Err(e) = r.await {
-        tracing::warn!(%participant, error = %e, "partner notification of an SML outcome");
-    }
-}
-
 // ---- the operator's commands ----------------------------------------------------------------------------------
 
 pub const CLI_USAGE: &str = "
   fiscenvo-asp client-create <name> [sandbox|production] [partner-id]   (default production, no partner)
-  fiscenvo-asp client-suspend <client-id>   (every key stops at once)  |  client-reactivate <client-id>
+  fiscenvo-asp client-suspend <client-id>   (every key stops at once; its partner cannot lift it)  |  client-reactivate <client-id>
   fiscenvo-asp key-create <client-id> [scope,scope,...] [label]   (fasp_test_ keys for a sandbox account)
   fiscenvo-asp key-revoke <key-id>
   fiscenvo-asp partner-create <name>   (sandbox clients only until partner-set <id> production on)
   fiscenvo-asp partner-list  |  partner-show <partner-id>
-  fiscenvo-asp partner-set <partner-id> production on|off | scopes <scope,...> | disabled on|off
+  fiscenvo-asp partner-set <partner-id> production on|off | scopes <scope,...> (its clients' keys narrowed too) | disabled on|off
   fiscenvo-asp partner-key-create <partner-id> [scope,scope,...] [label]
   fiscenvo-asp partner-key-revoke <key-id>
   fiscenvo-asp partner-audit <partner-id> [count]
@@ -895,7 +899,7 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String]) -> Result<String, St
         }
         ("client-suspend" | "client-reactivate", [id]) => {
             let suspend = cmd == "client-suspend";
-            if !set_suspended_in(&mut tx, st, uuid(id, "client id")?, suspend, OPERATOR).await.map_err(e)? {
+            if !set_suspended_in(&mut tx, st, uuid(id, "client id")?, suspend, true, OPERATOR).await.map_err(e)? {
                 return Err("no such client, or it is already so".into());
             }
             String::new()
@@ -916,7 +920,7 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String]) -> Result<String, St
                 .1
         }
         ("key-revoke", [key_id]) => {
-            if !revoke_key_in(&mut tx, st, None, key_id, 0, OPERATOR).await.map_err(e)? {
+            if revoke_key_in(&mut tx, st, None, key_id, 0, OPERATOR).await.map_err(e)?.is_none() {
                 return Err("no such active key".into());
             }
             String::new()
@@ -992,10 +996,25 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String]) -> Result<String, St
             if q.execute(&mut *tx).await.map_err(e)?.rows_affected() == 0 {
                 return Err("no such partner".into());
             }
-            let action = format!("partner.set.{what}");
-            audit(&mut tx, OPERATOR, Some(id), None, &action, &id.to_string(), json!({ "value": value }))
+            let mut detail = json!({ "value": value });
+            if what == "scopes" {
+                // No key outlives a narrowing: the partner's clients' keys lose what it may no longer grant.
+                let narrowed = sqlx::query(
+                    "UPDATE api_keys k SET scopes = ARRAY(SELECT s FROM unnest(k.scopes) WITH ORDINALITY u(s, i)
+                                                          WHERE s = ANY($2) ORDER BY i)
+                       FROM clients c WHERE c.id = k.client_id AND c.partner_id = $1
+                        AND (k.revoked_at IS NULL OR k.revoked_at > now()) AND NOT (k.scopes <@ $2)",
+                )
+                .bind(id)
+                .bind(scope_list(Some(value), &SCOPES)?)
+                .execute(&mut *tx)
                 .await
-                .map_err(e)?;
+                .map_err(e)?
+                .rows_affected();
+                detail["keys_narrowed"] = json!(narrowed);
+            }
+            let action = format!("partner.set.{what}");
+            audit(&mut tx, OPERATOR, Some(id), None, &action, &id.to_string(), detail).await.map_err(e)?;
             String::new()
         }
         ("partner-key-create", [partner, rest @ ..]) => {

@@ -378,53 +378,97 @@ async fn rw22_to_rw26_what_other_access_points_get_wrong_gets_the_right_ebms_err
 struct Refuser {
     creds: Arc<Credentials>,
     answer: Arc<Mutex<EbmsError>>,
-    /// Answers for the next requests, before `answer`: Some(error) or None for "502, no answer at all".
-    script: Arc<Mutex<std::collections::VecDeque<Option<EbmsError>>>>,
+    /// Answers for the next requests, before `answer`.
+    script: Arc<Mutex<std::collections::VecDeque<Reply>>>,
 }
 
-/// A receiving access point that verifies our message and answers with a signed ebMS error about it.
+/// One scripted answer of [`Refuser`].
+#[derive(Clone)]
+enum Reply {
+    /// HTTP 502, no ebMS answer at all.
+    Gateway,
+    /// A signed ebMS error about our message.
+    Signed(EbmsError),
+    /// An unsigned ebMS error (from something in front of the receiver, or a receiver that does not sign).
+    Unsigned(EbmsError),
+}
+
+/// A receiving access point that verifies our message and answers with an ebMS error about it (signed unless
+/// scripted otherwise).
 async fn refuse(State(r): State<Refuser>, headers: HeaderMap, body: Bytes) -> axum::response::Response {
     let ct = headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let next = r.script.lock().unwrap().pop_front();
-    let e = match next {
-        Some(None) => return (axum::http::StatusCode::BAD_GATEWAY, "upstream timed out").into_response(),
-        Some(Some(e)) => e,
-        None => r.answer.lock().unwrap().clone(),
+    let (e, signed) = match next {
+        Some(Reply::Gateway) => {
+            return (axum::http::StatusCode::BAD_GATEWAY, "upstream timed out").into_response();
+        }
+        Some(Reply::Signed(e)) => (e, true),
+        Some(Reply::Unsigned(e)) => (e, false),
+        None => (r.answer.lock().unwrap().clone(), true),
     };
     let creds = r.creds.clone();
     let xml = tokio::task::spawn_blocking(move || {
         let id = as4::receive(&ct, &body, &creds, &|_| Ok(()), Limits::default()).ok().map(|i| i.meta.message_id);
-        as4::build_error(&creds, id.as_deref(), &e, "receiver.test")
+        if signed {
+            as4::build_error(&creds, id.as_deref(), &e, "receiver.test")
+        } else {
+            as4::build_unsigned_error(id.as_deref(), &e, "receiver.test")
+        }
     })
     .await
     .unwrap();
     ([("content-type", as4::SOAP_CT)], xml).into_response()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn rw30_signed_ebms_errors_from_a_receiver_are_final_only_when_resending_cannot_help() {
+/// A [`Refuser`] at the buyer's access point (and at `also`, a participant id such as the Peppol Reporting
+/// receiver) and a test environment sending there; `tweak` changes its configuration further.
+async fn refuser_env(
+    schema: &str,
+    also: &[&str],
+    tweak: impl FnOnce(&mut fiscenvo_asp::config::Config),
+) -> Option<(Env, Refuser)> {
     let (receiver_pem, receiver_key) = peppol::testpki::self_signed("POP000222");
-    let receiver = Credentials::from_pem(&receiver_pem, &receiver_key).unwrap();
     let r = Refuser {
-        creds: Arc::new(receiver.clone()),
+        creds: Arc::new(Credentials::from_pem(&receiver_pem, &receiver_key).unwrap()),
         answer: Arc::new(Mutex::new(EbmsError::other("x"))),
         script: Default::default(),
     };
     let (l, url) = bind().await;
     serve(l, Router::new().route("/as4", post(refuse)).with_state(r.clone()));
+    let entry = serde_json::json!({ "url": format!("{url}/as4"), "cert_pem": receiver_pem });
+    let mut table = serde_json::json!({ BUYER: entry });
+    for p in also {
+        table[p.to_lowercase()] = entry.clone();
+    }
     let dir = std::env::temp_dir().join(format!("asp-rw-dir-{}.json", Uuid::new_v4()));
-    std::fs::write(
-        &dir,
-        serde_json::json!({ BUYER: { "url": format!("{url}/as4"), "cert_pem": receiver_pem } }).to_string(),
-    )
-    .unwrap();
-    let env = need_db!(
-        setup_with("rw_answers", |c| {
-            c.fta_reporting = false;
-            c.directory = fiscenvo_asp::config::Directory::Static { path: dir.to_string_lossy().into() };
-        })
-        .await
-    );
+    std::fs::write(&dir, table.to_string()).unwrap();
+    let env = setup_with(schema, |c| {
+        c.fta_reporting = false;
+        c.directory = fiscenvo_asp::config::Directory::Static { path: dir.to_string_lossy().into() };
+        tweak(c);
+    })
+    .await?;
+    Some((env, r))
+}
+
+fn duplicate_notice() -> EbmsError {
+    EbmsError::new("EBMS:4001", "DuplicateDetected", "Duplicate message")
+}
+
+/// Runs the send jobs once per scripted answer, each due at once.
+async fn attempts(env: &Env, rounds: usize) {
+    for _ in 0..rounds {
+        sqlx::query("UPDATE jobs SET run_at = now() WHERE kind IN ('send', 'peppol_report') AND done_at IS NULL")
+            .execute(&env.st.db)
+            .await
+            .unwrap();
+        let _ = fiscenvo_asp::jobs::run_due(&env.st).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rw30_signed_ebms_errors_from_a_receiver_are_final_only_when_resending_cannot_help() {
+    let (env, r) = need_db!(refuser_env("rw_answers", &[], |_| {}).await);
     let ((_, a), _) = env.seller_and_buyer().await;
     // (code, short name, detail, final?)
     let table: [(&'static str, &'static str, &str, bool); 16] = [
@@ -469,37 +513,137 @@ async fn rw30_signed_ebms_errors_from_a_receiver_are_final_only_when_resending_c
     // pull 402). After an attempt that got no answer (the receipt was lost) the receiver has the invoice: sent,
     // the signed notice kept as evidence. After an attempt it refused (EBMS:0004: phase4 registers the id even
     // when its backend failed) it does not: final, with the reason.
-    let dup = || EbmsError::new("EBMS:4001", "DuplicateDetected", "Duplicate message");
+    let dup = || Reply::Signed(duplicate_notice());
     // (The retriable cases above are done with.)
     sqlx::query("UPDATE jobs SET done_at = now() WHERE done_at IS NULL").execute(&env.st.db).await.unwrap();
     // A refusal is remembered however many other failures follow it (a timeout, a 502 between the refusal and
-    // the duplicate notice).
-    let refused = || Some(EbmsError::other("backend failure"));
-    for (n, (attempts, expected)) in [
-        (vec![None, Some(dup())], "sent"),
-        (vec![refused(), Some(dup())], "failed"),
-        (vec![refused(), None, Some(dup())], "failed"),
+    // the duplicate notice). An unsigned refusal is no refusal: anything on the path can send one.
+    let refused = || Reply::Signed(EbmsError::other("backend failure"));
+    for (n, (script, expected)) in [
+        (vec![Reply::Gateway, dup()], "sent"),
+        (vec![refused(), dup()], "failed"),
+        (vec![refused(), Reply::Gateway, dup()], "failed"),
+        (vec![Reply::Gateway, Reply::Unsigned(EbmsError::other("proxy error")), dup()], "sent"),
     ]
     .into_iter()
     .enumerate()
     {
-        let rounds = attempts.len();
-        *r.script.lock().unwrap() = attempts.into_iter().collect();
+        let rounds = script.len();
+        *r.script.lock().unwrap() = script.into_iter().collect();
         let (_, d) = env.submit(&a, &invoice(400 + n as u32), None).await;
         let id = d["id"].as_str().unwrap().to_string();
-        for _ in 0..rounds {
-            sqlx::query("UPDATE jobs SET run_at = now() WHERE kind = 'send' AND done_at IS NULL")
-                .execute(&env.st.db)
-                .await
-                .unwrap();
-            let _ = fiscenvo_asp::jobs::run_due(&env.st).await;
-        }
+        attempts(&env, rounds).await;
         let v = env.doc(&a, &id).await;
         assert_eq!(v["state"], expected, "RW-31 case {n}: {v}");
         let last = v["events"].as_array().unwrap().last().unwrap()["detail"].as_str().unwrap_or("").to_string();
         assert!(last.contains("EBMS:4001"), "RW-31: the reason names the duplicate notice: {last}");
     }
     let _ = Duration::ZERO;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rw31_a_refusal_still_counts_after_the_operators_retry_once_the_job_history_is_gone() {
+    let (env, r) = need_db!(refuser_env("rw_refused_retry", &[], |_| {}).await);
+    let ((_, a), _) = env.seller_and_buyer().await;
+    // Refused for good (a signed, final error), then retried by the operator after the job's history is gone
+    // (RETENTION_OPERATIONAL_DAYS): the receiver registered the MessageId, so its duplicate notice is no delivery.
+    *r.script.lock().unwrap() = [Reply::Signed(EbmsError::new("EBMS:0004", "Other", "PEPPOL:NOT_SERVICED"))].into();
+    let (_, d) = env.submit(&a, &invoice(1), None).await;
+    let id = d["id"].as_str().unwrap().to_string();
+    attempts(&env, 1).await;
+    assert_eq!(env.doc(&a, &id).await["state"], "failed");
+    sqlx::query("DELETE FROM jobs WHERE kind = 'send'").execute(&env.st.db).await.unwrap();
+    sqlx::query("DELETE FROM job_history").execute(&env.st.db).await.unwrap();
+    fiscenvo_asp::cli::command(&env.st, "document-retry", std::slice::from_ref(&id)).await.unwrap();
+    *r.script.lock().unwrap() = [Reply::Signed(duplicate_notice())].into();
+    attempts(&env, 1).await;
+    let v = env.doc(&a, &id).await;
+    assert_eq!(v["state"], "failed", "RW-31: {v}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rw31_a_monthly_report_the_receiver_refused_is_not_taken_as_sent_on_its_duplicate_notice() {
+    let receiver = "9925:be0848934496";
+    let (env, r) = need_db!(refuser_env("rw_report_refused", &[receiver], |_| {}).await);
+    let rid = Uuid::new_v4();
+    sqlx::query("INSERT INTO peppol_reports (id, period) VALUES ($1, '2026-11')")
+        .bind(rid)
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    fiscenvo_asp::pipeline::enqueue(&env.st, fiscenvo_asp::peppol_reporting::JOB, rid, 0).await.unwrap();
+    // The TSR is refused (a failure the receiver reports; retried), then its repeat is answered as a duplicate.
+    *r.script.lock().unwrap() =
+        [Reply::Signed(EbmsError::other("backend failure")), Reply::Signed(duplicate_notice())].into();
+    attempts(&env, 2).await;
+    assert_eq!(env.count("SELECT count(*) FROM peppol_reports WHERE sent_at IS NOT NULL").await, 0);
+    let (done, err): (bool, String) =
+        sqlx::query_as("SELECT done_at IS NOT NULL, coalesce(last_error, '') FROM jobs WHERE kind = 'peppol_report'")
+            .fetch_one(&env.st.db)
+            .await
+            .unwrap();
+    assert!(done && err.contains("EBMS:4001"), "RW-31: final, with the reason: {err}");
+    // A report whose earlier attempt got no answer (its receipt lost) is delivered on the duplicate notice: the
+    // job goes on to the next report.
+    let rid = Uuid::new_v4();
+    sqlx::query("INSERT INTO peppol_reports (id, period) VALUES ($1, '2026-10')")
+        .bind(rid)
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    fiscenvo_asp::pipeline::enqueue(&env.st, fiscenvo_asp::peppol_reporting::JOB, rid, 0).await.unwrap();
+    *r.script.lock().unwrap() = [Reply::Gateway, Reply::Signed(duplicate_notice()), Reply::Gateway].into();
+    attempts(&env, 2).await;
+    let err: String = sqlx::query_scalar("SELECT coalesce(last_error, '') FROM jobs WHERE ref_id = $1")
+        .bind(rid)
+        .fetch_one(&env.st.db)
+        .await
+        .unwrap();
+    assert!(err.contains("502"), "RW-31: the TSR counted as delivered, the EUSR is next: {err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rw31_a_refusal_is_remembered_when_the_database_fails_before_the_attempt_is_recorded() {
+    let (receiver_pem, receiver_key) = peppol::testpki::self_signed("POP000222");
+    let r = Refuser {
+        creds: Arc::new(Credentials::from_pem(&receiver_pem, &receiver_key).unwrap()),
+        answer: Arc::new(Mutex::new(EbmsError::other("x"))),
+        script: Default::default(),
+    };
+    let (l, url) = bind().await;
+    serve(l, Router::new().route("/as4", post(refuse)).with_state(r.clone()));
+    let dir = std::env::temp_dir().join(format!("asp-rw-dir-{}.json", Uuid::new_v4()));
+    let entry = serde_json::json!({ "url": format!("{url}/as4"), "cert_pem": receiver_pem });
+    std::fs::write(&dir, serde_json::json!({ BUYER: entry }).to_string()).unwrap();
+    let (env, f) = need_db!(
+        setup_faulty("rw_refused_db", |c| {
+            c.fta_reporting = false;
+            c.directory = fiscenvo_asp::config::Directory::Static { path: dir.to_string_lossy().into() };
+        })
+        .await
+    );
+    let ((_, a), _) = env.seller_and_buyer().await;
+    let (_, d) = env.submit(&a, &invoice(1), None).await;
+    let id = d["id"].as_str().unwrap().to_string();
+    // The receiver refuses; the database goes away as the worker records the failed attempt.
+    *r.script.lock().unwrap() = [Reply::Signed(EbmsError::other("backend failure"))].into();
+    let worker =
+        fiscenvo_asp::AppState::with_pool((*env.st.cfg).clone(), pool_through("rw_refused_db", &f.db).await).unwrap();
+    f.db.set(common::fault::Fault::StallAt(b"UPDATE jobs SET run_at".to_vec()));
+    let run = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&worker).await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    f.db.set(common::fault::Fault::Down);
+    let _ = tokio::time::timeout(Duration::from_secs(10), run).await.expect("the worker gives up on the database");
+    f.db.set(common::fault::Fault::None);
+    // Taken over: the repeat is answered as a duplicate, which after the refusal means the receiver lacks it.
+    sqlx::query("UPDATE jobs SET locked_until = now() - interval '1 second' WHERE done_at IS NULL")
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    *r.script.lock().unwrap() = [Reply::Signed(duplicate_notice())].into();
+    attempts(&env, 1).await;
+    let v = env.doc(&a, &id).await;
+    assert_eq!(v["state"], "failed", "RW-31: {v}");
 }
 
 // ---------------------------------------------------------------------------------------------------------------

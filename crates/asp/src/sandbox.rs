@@ -7,7 +7,8 @@
 //!
 //! Defence in depth: a sandbox account's API requests and jobs run inside `net::sandboxed`, where the Peppol
 //! client, the transport, the SML client and the corner-5 sender all refuse to act; the transport and the
-//! corner-5 sender also refuse any sandbox document ([`guard`]). Sandbox data is kept SANDBOX_RETENTION_DAYS and
+//! corner-5 sender also refuse any sandbox document ([`guard`]), the SML job and commands a sandbox participant
+//! ([`sml_guard`]). Sandbox data is kept SANDBOX_RETENTION_DAYS and
 //! removed by the leader ([`cleanup`]).
 
 use axum::extract::{DefaultBodyLimit, Request, State};
@@ -80,74 +81,97 @@ pub async fn guard(st: &AppState, document: Uuid) -> Result<(), SendError> {
     Ok(())
 }
 
-/// Refuses an SML operation for an identifier that only sandbox accounts hold (a production account's
-/// participant with the same TIN is the real one and goes ahead): the SML client calls it, whatever routed the
-/// work there.
-pub async fn sml_guard(st: &AppState, participant: &Id) -> Result<(), (bool, String)> {
-    let (sandbox_only,): (Option<bool>,) = sqlx::query_as(
-        "SELECT bool_or(c.sandbox) AND NOT bool_or(NOT c.sandbox AND p.status <> 'unverified')
-           FROM participants p JOIN clients c ON c.id = p.client_id WHERE lower(p.value) = lower($1) AND p.status <> 'deleted'",
-    )
-    .bind(&participant.value)
-    .fetch_one(&st.db)
-    .await
-    .map_err(|e| {
-        tracing::warn!(error = %e, "sandbox guard");
-        (true, "database unavailable".to_string())
-    })?;
-    if sandbox_only == Some(true) {
-        tracing::error!(participant = %participant.value, "a sandbox participant reached the SML client; refused");
-        return Err((false, REFUSED.into()));
+/// Refuses an SML operation for a participant of a sandbox account: the SML job and the migration commands call it
+/// for the participant they act for, whatever routed the work there. Decided on that participant's own account,
+/// never on who else claims the same TIN (a sandbox account may use any TIN; a company's real participant goes
+/// ahead).
+pub async fn sml_guard(st: &AppState, participant: Uuid) -> Result<(), (bool, String)> {
+    let row: Option<(bool,)> =
+        sqlx::query_as("SELECT c.sandbox FROM participants p JOIN clients c ON c.id = p.client_id WHERE p.id = $1")
+            .bind(participant)
+            .fetch_optional(&st.db)
+            .await
+            .map_err(|e| {
+                tracing::warn!(error = %e, "sandbox guard");
+                (true, "database unavailable".to_string())
+            })?;
+    match row {
+        Some((false,)) => Ok(()),
+        Some((true,)) => {
+            tracing::error!(%participant, "a sandbox participant reached the SML client; refused");
+            Err((false, REFUSED.into()))
+        }
+        None => Err((false, "participant no longer exists".into())),
     }
-    Ok(())
 }
 
 /// A sandbox account may store SANDBOX_DAILY_DOCUMENTS documents in any 24 hours (submitted and simulated
-/// inbound, refused ones too). The first refusal of a day is told to its partner (`quota.reached`).
+/// inbound, refused ones too). Checked here before any work, and again where a document is stored ([`quota_in`]),
+/// so concurrent requests never store more. The first refusal of a day is told to its partner (`quota.reached`).
 pub async fn check_quota(st: &AppState, client: Uuid) -> ApiResult<()> {
-    let quota = st.cfg.cluster.sandbox_daily_documents;
     let (n,): (i64,) =
         sqlx::query_as("SELECT count(*) FROM documents WHERE client_id = $1 AND created_at > now() - interval '1 day'")
             .bind(client)
             .fetch_one(&st.db)
             .await?;
-    if n < i64::from(quota) {
-        return Ok(());
-    }
-    let mut tx = st.db.begin().await?;
-    let first = sqlx::query(
-        "INSERT INTO audit_log (actor, partner_id, client_id, action, detail)
-         SELECT 'system', c.partner_id, c.id, 'quota.reached', $2 FROM clients c
-          WHERE c.id = $1 AND NOT EXISTS (SELECT 1 FROM audit_log a WHERE a.client_id = $1 AND a.action = 'quota.reached'
-                                            AND a.at > now() - interval '1 day')",
-    )
-    .bind(client)
-    .bind(json!({ "quota": quota }))
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    if first == 1 {
-        crate::webhooks::emit_partner_in(
-            &mut tx,
-            st,
-            client,
-            "quota.reached",
-            json!({ "quota": quota, "window_hours": 24 }),
+    if n < i64::from(st.cfg.cluster.sandbox_daily_documents) { Ok(()) } else { Err(refuse(st, client).await) }
+}
+
+/// In the transaction that stores a sandbox account's document: locks the account, so its documents are stored
+/// one at a time, and counts again. False when the quota is used up (the caller rolls back and [`refuse`]s).
+pub async fn quota_in(conn: &mut sqlx::PgConnection, st: &AppState, client: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query("SELECT 1 FROM clients WHERE id = $1 FOR NO KEY UPDATE").bind(client).execute(&mut *conn).await?;
+    let (n,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM documents WHERE client_id = $1 AND created_at > now() - interval '1 day'")
+            .bind(client)
+            .fetch_one(&mut *conn)
+            .await?;
+    Ok(n < i64::from(st.cfg.cluster.sandbox_daily_documents))
+}
+
+/// The quota refusal, told to the partner the first time in a day: under the account's lock, so refusals at the
+/// same moment tell it once.
+pub async fn refuse(st: &AppState, client: Uuid) -> ApiError {
+    let quota = st.cfg.cluster.sandbox_daily_documents;
+    let told = async {
+        let mut tx = st.db.begin().await?;
+        sqlx::query("SELECT 1 FROM clients WHERE id = $1 FOR NO KEY UPDATE").bind(client).execute(&mut *tx).await?;
+        let first = sqlx::query(
+            "INSERT INTO audit_log (actor, partner_id, client_id, action, detail)
+             SELECT 'system', c.partner_id, c.id, 'quota.reached', $2 FROM clients c
+              WHERE c.id = $1 AND NOT EXISTS (SELECT 1 FROM audit_log a WHERE a.client_id = $1 AND a.action = 'quota.reached'
+                                                AND a.at > now() - interval '1 day')",
         )
-        .await?;
+        .bind(client)
+        .bind(json!({ "quota": quota }))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        if first {
+            let data = json!({ "quota": quota, "window_hours": 24 });
+            crate::webhooks::emit_partner_in(&mut tx, st, client, "quota.reached", data).await?;
+        }
+        tx.commit().await?;
+        if first {
+            st.wake.notify_one();
+        }
+        Ok::<_, sqlx::Error>(())
+    };
+    match told.await {
+        Ok(()) => ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "quota_exceeded",
+            format!("this sandbox account stored {quota} documents in the last 24 hours (its quota); retry later"),
+        ),
+        Err(e) => e.into(),
     }
-    tx.commit().await?;
-    Err(ApiError::new(
-        StatusCode::TOO_MANY_REQUESTS,
-        "quota_exceeded",
-        format!("this sandbox account stored {quota} documents in the last 24 hours (its quota); retry later"),
-    ))
 }
 
 /// Sandbox invoice numbers are unique per account (production ones per issuer: a sandbox account may claim any
-/// TIN, so it must never block the real company's numbers). Checked before storing.
-// shortcut: no unique index, so two concurrent sandbox submissions of one number can both pass; an index if it matters.
-pub async fn check_number(st: &AppState, client: Uuid, sender: &str, u: &ubl::Ubl) -> ApiResult<()> {
+/// TIN, so it must never block the real company's numbers). Checked in the transaction that stores the document,
+/// after [`quota_in`] locked the account: two submissions of one number at once store one.
+pub async fn check_number_in(conn: &mut sqlx::PgConnection, client: Uuid, sender: &str, u: &ubl::Ubl) -> ApiResult<()> {
     let kind = match u.kind {
         ubl::Kind::Invoice => "invoice",
         ubl::Kind::CreditNote => "credit_note",
@@ -160,7 +184,7 @@ pub async fn check_number(st: &AppState, client: Uuid, sender: &str, u: &ubl::Ub
     .bind(sender)
     .bind(kind)
     .bind(&u.number)
-    .fetch_optional(&st.db)
+    .fetch_optional(conn)
     .await?;
     match existing {
         None => Ok(()),
@@ -203,7 +227,13 @@ async fn simulate_inbound(
         return Err(ApiError::bad_request("Idempotency-Key is too long"));
     }
     let keyed = |what: &str| key.map(|k| Uuid::new_v5(&c.client_id, format!("{what}:{k}").as_bytes()));
-    check_quota(&st, c.client_id).await?;
+    let message_id = format!("{}@sandbox", keyed("message").unwrap_or_else(Uuid::new_v4));
+    let digest = Sha256::digest(xml.as_bytes());
+    let m = pipeline::As4Message { message_id: &message_id, peer: SANDBOX_PEER, refs_sha256: &digest };
+    // A retry of a message already stored is answered whatever the quota (receive_for finds it).
+    if pipeline::seen_before(&st, &m).await?.is_none() {
+        check_quota(&st, c.client_id).await?;
+    }
     let unreadable = |m: String| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_document", m);
     let (u, _) = ubl::parse(xml).map_err(|v| {
         unreadable(format!(
@@ -241,15 +271,13 @@ async fn simulate_inbound(
         mls_to: None,
         mls_type: None,
     };
-    let message_id = format!("{}@sandbox", keyed("message").unwrap_or_else(Uuid::new_v4));
-    let digest = Sha256::digest(xml.as_bytes());
-    let m = pipeline::As4Message { message_id: &message_id, peer: SANDBOX_PEER, refs_sha256: &digest };
     let status = match pipeline::receive_for(&st, &h, xml, &m, c.client_id, &country, true).await {
         Ok(Received::Stored) => StatusCode::ACCEPTED,
         Ok(Received::Duplicate) => StatusCode::OK,
         Ok(Received::Conflict(_)) => {
             return Err(ApiError::conflict("this Idempotency-Key was already used for a different document"));
         }
+        Ok(Received::OverQuota) => return Err(refuse(&st, c.client_id).await),
         Ok(other) => return Err(ApiError::internal(format!("simulated inbound: {other:?}"))),
         Err(ReceiveError::Unavailable(what)) => {
             return Err(ApiError::new(
@@ -541,6 +569,12 @@ pub async fn cleanup(st: &AppState) -> Result<u64, sqlx::Error> {
         }
         let mut tx = st.db.begin().await?;
         sqlx::query("DELETE FROM document_events WHERE document_id = ANY($1)").bind(&ids).execute(&mut *tx).await?;
+        // A retry of a removed simulated inbound document is stored again, not taken for one we still have.
+        sqlx::query("DELETE FROM as4_received WHERE peer_ap = $2 AND document_id = ANY($1)")
+            .bind(&ids)
+            .bind(SANDBOX_PEER)
+            .execute(&mut *tx)
+            .await?;
         n += sqlx::query("DELETE FROM documents WHERE id = ANY($1) AND sandbox")
             .bind(&ids)
             .execute(&mut *tx)

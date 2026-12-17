@@ -367,17 +367,20 @@ async fn a_partners_clients_and_their_live_keys_are_capped() {
     let (code, v) = env.call(&pkey, M::DELETE, &format!("{keys}/{last}"), None).await;
     assert!(code < 300, "{code} {v}");
     assert_eq!(issue().await.0, 201);
-    // Each client has its own quotas: a partner has at most MAX_CLIENTS.
+    // Each client has its own quotas: a partner has at most MAX_CLIENTS (production ones here: sandbox clients
+    // have a lower bound of their own, partners::a_partner_creates_a_bounded_number_of_sandbox_clients_and_keys).
     sqlx::query(
         "INSERT INTO clients (id, name, sandbox, partner_id)
-         SELECT gen_random_uuid(), 'c' || g, true, $1 FROM generate_series(1, $2) g",
+         SELECT gen_random_uuid(), 'c' || g, false, $1 FROM generate_series(1, $2) g",
     )
     .bind(partner)
     .bind(MAX_CLIENTS - 2)
     .execute(&env.st.db)
     .await
     .unwrap();
-    let new_client = || env.pcall(&pkey, M::POST, "/v1/partner/clients", serde_json::json!({ "name": "one more" }));
+    let new_client = || {
+        env.pcall(&pkey, M::POST, "/v1/partner/clients", serde_json::json!({ "name": "one more", "sandbox": false }))
+    };
     assert_eq!(new_client().await.0, 201);
     let (code, v) = new_client().await;
     assert_eq!(code, 409, "{v}");

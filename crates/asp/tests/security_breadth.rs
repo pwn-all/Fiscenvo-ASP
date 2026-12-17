@@ -76,9 +76,9 @@ fn api8_no_session_state_so_pgbouncer_transaction_pooling_stays_correct() {
         "SET statement_timeout",
     ];
     for (file, mut src) in sources() {
-        // The migration lock alone: migrations always reach PostgreSQL itself, never PgBouncer (`asp::migrate`).
+        // The migration lock alone: migrations always reach PostgreSQL itself, never PgBouncer (`asp::migrate_with`).
         if file == "lib.rs" {
-            let start = src.find("pub async fn migrate(").expect("asp::migrate");
+            let start = src.find("pub async fn migrate_with(").expect("asp::migrate_with");
             let end = start + src[start..].find("\n}\n").unwrap();
             src.replace_range(start..end, "");
         }

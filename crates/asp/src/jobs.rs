@@ -49,31 +49,31 @@ impl From<SendError> for Outcome {
     }
 }
 
-/// How `transport::post` words a receiving access point's refusal (signed or not) of our message.
-const REFUSED: &str = "receiving AP refused the message";
-
-/// A signed EBMS:4001 DuplicateDetected answer to a repeat of our message. When our earlier attempts got no
-/// answer (the receipt was lost on the way) the receiver kept the message: it counts as delivered, the signed
-/// notice standing in for the lost receipt. When the receiver had refused an earlier attempt (a processing
-/// failure it reported), it registered the id without keeping the message: final, with the reason. Unknown
-/// (the database does not answer): retried, never taken as delivered.
-async fn duplicate(
+/// A signed EBMS:4001 DuplicateDetected answer to a repeat of our message `key` (the transmission, as its
+/// MessageId is made). When the receiver never refused the message (our earlier attempts got no answer: the receipt
+/// was lost on the way) it kept it: it counts as delivered, the signed notice standing in for the lost receipt.
+/// When it had refused the message with a signed error (a processing failure it reported, `transport::post`
+/// records it), it registered the id without keeping the message: final, with the reason. Unknown (the database
+/// does not answer): retried, never taken as delivered.
+pub(crate) async fn duplicate(
     st: &AppState,
-    job: &Job,
+    key: (Uuid, &str),
     r: Result<transport::Delivered, SendError>,
 ) -> Result<transport::Delivered, SendError> {
     let Err(SendError::Duplicate(d)) = r else { return r };
-    let refused: Result<Option<bool>, sqlx::Error> =
-        sqlx::query_scalar("SELECT peer_refused FROM jobs WHERE id = $1").bind(job.id).fetch_optional(&st.db).await;
+    let refused: Result<bool, sqlx::Error> =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM peer_refusals WHERE ref_id = $1 AND transmission = $2)")
+            .bind(key.0)
+            .bind(key.1)
+            .fetch_one(&st.db)
+            .await;
     match refused {
-        Ok(Some(false)) => Ok(d),
-        Ok(Some(true)) => Err(SendError::Permanent(
+        Ok(false) => Ok(d),
+        Ok(true) => Err(SendError::Permanent(
             "the receiving access point refused our earlier attempt and now refuses the repeat as a duplicate (EBMS:4001): it does not have the document; ask its operator".into(),
         )),
-        Ok(None) | Err(_) => {
-            if let Err(e) = refused {
-                tracing::error!(error = %e, "job database error");
-            }
+        Err(e) => {
+            tracing::error!(error = %e, "job database error");
             Err(SendError::Transient("database unavailable".into()))
         }
     }
@@ -380,12 +380,11 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
             crate::metrics::inc(&st.metrics.jobs_retried);
             tracing::warn!(job = id, kind, attempts = job.attempts, error = %msg, "job will be retried");
             let delay = backoff(job.attempts - 1).as_secs_f64();
-            sqlx::query("UPDATE jobs SET run_at = now() + make_interval(secs => $3), locked_until = NULL, last_error = $4, peer_refused = peer_refused OR $5 WHERE id = $1 AND lease = $2 AND done_at IS NULL")
+            sqlx::query("UPDATE jobs SET run_at = now() + make_interval(secs => $3), locked_until = NULL, last_error = $4 WHERE id = $1 AND lease = $2 AND done_at IS NULL")
                 .bind(id)
                 .bind(job.lease)
                 .bind(delay)
                 .bind(&msg)
-                .bind(msg.starts_with(REFUSED))
                 .execute(&st.db)
                 .await?;
         }
@@ -394,12 +393,11 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
             tracing::warn!(job = id, kind, attempts = job.attempts, error = %msg, "job failed for good");
             let mut tx = st.db.begin().await?;
             let ended = sqlx::query(
-                "UPDATE jobs SET done_at = now(), locked_until = NULL, last_error = $3, peer_refused = peer_refused OR $4 WHERE id = $1 AND lease = $2 AND done_at IS NULL",
+                "UPDATE jobs SET done_at = now(), locked_until = NULL, last_error = $3 WHERE id = $1 AND lease = $2 AND done_at IS NULL",
             )
             .bind(id)
             .bind(job.lease)
             .bind(&msg)
-            .bind(msg.starts_with(REFUSED))
             .execute(&mut *tx)
             .await?
             .rows_affected();
@@ -481,7 +479,7 @@ async fn run(st: &AppState, job: &Job) -> Outcome {
             Ok(()) => Outcome::Done,
             Err(e) => Outcome::Retry(e),
         },
-        "smp_register" | "smp_delete" => smp(st, ref_id, job.kind == "smp_register").await,
+        "smp_register" | "smp_delete" => smp(st, job, job.kind == "smp_register").await,
         "peppol_report" => crate::peppol_reporting::send(st, job).await,
         other => Outcome::Fail(format!("unknown job kind {other}")),
     }
@@ -500,7 +498,10 @@ struct Doc {
     payload: String,
     tdd: Option<String>,
     tdd_instance_id: Option<String>,
-    acknowledged: bool,
+    /// When it was stored (received, for an inbound document) and when its receiver acknowledged it: the times
+    /// its MLS states, the same on every attempt.
+    created_at: time::OffsetDateTime,
+    acknowledged_at: Option<time::OffsetDateTime>,
     /// The receiving AP's (corner 5's) receipt is recorded: the transmission is done.
     has_receipt: bool,
     has_tdd_receipt: bool,
@@ -523,6 +524,7 @@ struct Row {
     tdd: Option<Vec<u8>>,
     tdd_instance_id: Option<String>,
     acknowledged_at: Option<time::OffsetDateTime>,
+    created_at: time::OffsetDateTime,
     peer_ap: Option<String>,
     mls_to: Option<String>,
     errors: Option<Vec<u8>>,
@@ -534,7 +536,7 @@ struct Row {
 async fn load(st: &AppState, id: Uuid) -> Result<Doc, Outcome> {
     let row: Option<Row> = sqlx::query_as(
         "SELECT direction, state, kind, sender, receiver, doctype, process, sbdh_instance_id, payload, tdd, tdd_instance_id,
-                acknowledged_at, peer_ap, mls_to, errors, fta_state, receipt IS NOT NULL AS has_receipt,
+                acknowledged_at, created_at, peer_ap, mls_to, errors, fta_state, receipt IS NOT NULL AS has_receipt,
                 tdd_receipt IS NOT NULL AS has_tdd_receipt
          FROM documents WHERE id = $1",
     )
@@ -570,7 +572,8 @@ async fn load(st: &AppState, id: Uuid) -> Result<Doc, Outcome> {
         payload,
         tdd,
         tdd_instance_id: r.tdd_instance_id,
-        acknowledged: r.acknowledged_at.is_some(),
+        created_at: r.created_at,
+        acknowledged_at: r.acknowledged_at,
         has_receipt: r.has_receipt,
         has_tdd_receipt: r.has_tdd_receipt,
         peer_ap: r.peer_ap,
@@ -593,7 +596,12 @@ async fn put_blob(st: &AppState, id: Uuid, field: &str, plain: &[u8]) -> Result<
 }
 
 fn now_parts() -> (String, String, String) {
-    let t = time::OffsetDateTime::now_utc();
+    parts(time::OffsetDateTime::now_utc())
+}
+
+/// A time as RFC 3339, its UTC date and its UTC time of day (`hh:mm:ssZ`).
+fn parts(t: time::OffsetDateTime) -> (String, String, String) {
+    let t = t.to_offset(time::UtcOffset::UTC);
     (
         t.format(&time::format_description::well_known::Rfc3339).unwrap_or_default(),
         t.format(time::macros::format_description!("[year]-[month]-[day]")).unwrap_or_default(),
@@ -679,7 +687,7 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
         return db(e);
     }
     let sent = transport::post(st, (id, "document"), &ep, &h.sender, &h.receiver, &doctype, &process, sbd).await;
-    match duplicate(st, job, sent).await {
+    match duplicate(st, (id, "document"), sent).await {
         Ok(delivered) => {
             let sealed = match put_blob(st, id, "receipt", delivered.receipt.as_bytes()).await {
                 Ok(s) => s,
@@ -855,7 +863,7 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
     }
     let sbd = sbdh::wrap(&h, &xml).into_bytes();
     let sent = transport::post(st, (id, "tdd"), &ep, &h.sender, &h.receiver, &doctype, &process, sbd).await;
-    match duplicate(st, job, sent).await {
+    match duplicate(st, (id, "tdd"), sent).await {
         Ok(delivered) => {
             crate::metrics::inc(&st.metrics.tdd_reported);
             let sealed = match put_blob(st, id, "tdd_receipt", delivered.receipt.as_bytes()).await {
@@ -946,7 +954,7 @@ async fn send_mls(st: &AppState, job: &Job) -> Outcome {
             })
             .unwrap_or_default();
         (Code::Rejected, Some("The document was rejected because it failed validation".to_string()), issues)
-    } else if d.acknowledged {
+    } else if d.acknowledged_at.is_some() {
         (Code::Accepted, None, vec![])
     } else {
         (Code::AcknowledgedOnly, Some("The document was made available to the receiver.".to_string()), vec![])
@@ -955,9 +963,15 @@ async fn send_mls(st: &AppState, job: &Job) -> Outcome {
         .mls_to
         .clone()
         .unwrap_or_else(|| format!("0242:{}", pipeline::spid_from_cn(d.peer_ap.as_deref().unwrap_or(""))));
-    let (_, date, time) = now_parts();
-    // The same status of the same document is the same message on every attempt (a receiver that already has it
-    // drops the repeat); another status is another message.
+    // The same status of the same document is the same message on every attempt, to the byte (a receiver that
+    // already has it drops the repeat; one that compares content refuses another message under its MessageId):
+    // issued when the document was received (RE, AB) or acknowledged (AP), not when this attempt runs. Another
+    // status is another message.
+    let at = match code {
+        Code::Accepted => d.acknowledged_at.unwrap_or(d.created_at),
+        _ => d.created_at,
+    };
+    let (_, date, time) = parts(at);
     let m = Mls {
         id: Uuid::new_v5(&id, code.as_str().as_bytes()).to_string(),
         sender_spid: st.spid.clone(),
@@ -992,7 +1006,7 @@ async fn send_mls(st: &AppState, job: &Job) -> Outcome {
         sbdh::wrap(&h, &xml).into_bytes(),
     )
     .await;
-    match duplicate(st, job, sent).await {
+    match duplicate(st, (id, &transmission), sent).await {
         Ok(delivered) => {
             crate::metrics::inc(&st.metrics.mls_sent);
             let recorded = async {
@@ -1022,8 +1036,11 @@ async fn send_mls(st: &AppState, job: &Job) -> Outcome {
 
 /// Registers or removes a participant in the SML, only from the state that asked for it: a registration that
 /// runs after the participant was deleted does nothing (and a deletion of a participant registered again
-/// neither).
-async fn smp(st: &AppState, participant: Uuid, create: bool) -> Outcome {
+/// neither). The new state, the partner's `participant.registered` and the job's end commit together, by the
+/// lease holder only: a worker that dies or loses the database after the SML answered leaves the job to run again
+/// (the SML call is idempotent), never a registration nobody was told about.
+async fn smp(st: &AppState, job: &Job, create: bool) -> Outcome {
+    let participant = job.ref_id;
     let row: Option<(String, String)> = match sqlx::query_as("SELECT value, status FROM participants WHERE id = $1")
         .bind(participant)
         .fetch_optional(&st.db)
@@ -1040,22 +1057,33 @@ async fn smp(st: &AppState, participant: Uuid, create: bool) -> Outcome {
         tracing::info!(%participant, status, "SML job no longer wanted");
         return Outcome::Done;
     }
+    if let Err((retry, m)) = crate::sandbox::sml_guard(st, participant).await {
+        return if retry { Outcome::Retry(m) } else { Outcome::Fail(m) };
+    }
     match crate::sml::manage(st, create, &Id::participant(&value)).await {
         Ok(detail) => {
-            match sqlx::query(
-                "UPDATE participants SET status = $2, status_detail = $3, updated_at = now() WHERE id = $1 AND status = $4",
-            )
-            .bind(participant)
-            .bind(to)
-            .bind(detail)
-            .bind(from)
-            .execute(&st.db)
-            .await
-            {
-                Ok(r) => {
-                    if create && r.rows_affected() == 1 {
-                        crate::partner::sml_outcome(st, participant, true).await;
-                    }
+            let recorded = async {
+                let mut tx = st.db.begin().await?;
+                fence_done(&mut tx, job).await?;
+                let changed: Option<(Uuid, String)> = sqlx::query_as(
+                    "UPDATE participants SET status = $2, status_detail = $3, updated_at = now() WHERE id = $1 AND status = $4
+                     RETURNING client_id, value",
+                )
+                .bind(participant)
+                .bind(to)
+                .bind(detail)
+                .bind(from)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if let Some((client, value)) = changed.filter(|_| create) {
+                    let event = "participant.registered";
+                    crate::partner::participant_event_in(&mut tx, st, client, participant, &value, event, None).await?;
+                }
+                tx.commit().await
+            };
+            match recorded.await {
+                Ok(()) => {
+                    st.wake.notify_one();
                     Outcome::Done
                 }
                 Err(e) => db(e),

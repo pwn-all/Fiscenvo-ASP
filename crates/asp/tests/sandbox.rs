@@ -185,13 +185,14 @@ async fn a_sandbox_invoice_goes_the_whole_way_and_nothing_leaves() {
     let (_, inbox) = env.get(&key, "/v1/documents?direction=inbound").await;
     assert_eq!(inbox["items"].as_array().unwrap().len(), 1);
 
-    // The partner heard about the key it issued; usage counts both documents.
+    // The partner heard about the key it issued; usage counts both documents, as test documents.
     let created = hooks_of(&env, "key.created", &partner_secret);
     assert!(created.iter().any(|(ok, v)| *ok && v["data"]["client_id"] == client.as_str()), "{created:?}");
     let today = time::OffsetDateTime::now_utc().date();
     let (from, to) = (today, today.next_day().unwrap());
     let (_, u) = env.get(&pkey, &format!("/v1/partner/usage?from={from}&to={to}")).await;
-    assert_eq!((u["total"]["outbound"].as_i64(), u["total"]["inbound"].as_i64()), (Some(1), Some(1)), "{u}");
+    let counted = |t: &str| (u[t]["outbound"].as_i64(), u[t]["inbound"].as_i64());
+    assert_eq!((counted("sandbox_total"), counted("total")), ((Some(1), Some(1)), (Some(0), Some(0))), "{u}");
 
     // Nothing reached the network, and nothing counts for the Peppol Reporting.
     assert_eq!(hits.load(Ordering::SeqCst), 0, "connections to the Peppol side");
@@ -325,11 +326,21 @@ async fn nothing_of_the_sandbox_reaches_the_network_even_when_routed_to_the_real
     let looked = net::sandboxed(transport::lookup(&env.st, &r, &doctype, &process)).await;
     assert!(looked.unwrap_err().to_string().contains(REFUSED));
     assert!(net::sandboxed(transport::smp_of(&env.st, &r)).await.is_err());
-    // The SML client: inside the scope, and for an identifier only a sandbox account holds, outside it.
+    // A cached SMP answer is no way round it.
+    sqlx::query("INSERT INTO shared_cache (key, value, refresh_after, expires_at) VALUES ($1, $2, now() + interval '1 hour', now() + interval '1 hour')")
+        .bind(format!("smpgroup:{}", BUYER.to_lowercase()))
+        .bind(serde_json::to_vec(&json!([url, []])).unwrap())
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    let cached = net::sandboxed(transport::registrations(&env.st, &r)).await;
+    assert!(cached.unwrap_err().to_string().contains(REFUSED));
+    // The SML client inside the scope; outside it, the guard of the SML job and commands for a sandbox participant.
     let sml = net::sandboxed(fiscenvo_asp::sml::manage(&env.st, true, &Id::participant(BUYER))).await;
     assert!(sml.unwrap_err().1.contains(REFUSED));
-    let only_sandbox = fiscenvo_asp::sml::manage(&env.st, true, &Id::participant(SELLER)).await;
-    assert!(only_sandbox.unwrap_err().1.contains(REFUSED));
+    let guarded = fiscenvo_asp::sandbox::sml_guard(&env.st, participant).await;
+    assert!(guarded.unwrap_err().1.contains(REFUSED));
+    assert!(fiscenvo_asp::sandbox::sml_guard(&env.st, Uuid::new_v4()).await.is_err(), "no such participant");
     // The Peppol HTTP client.
     assert!(net::sandboxed(async { env.st.http.client().map(|_| ()) }).await.unwrap_err().contains("sandbox"));
     assert!(env.st.http.client().is_ok());
@@ -405,6 +416,113 @@ async fn the_daily_quota_refuses_and_tells_the_partner_once() {
     for n in 10..13 {
         submit_ok(&env, &prod, &invoice(n)).await;
     }
+}
+
+async fn simulate_inbound_keyed(env: &Env, key: &str, xml: &str, idem: &str) -> (u16, Value) {
+    let res = env
+        .http
+        .post(format!("{}/v1/sandbox/inbound", env.api))
+        .bearer_auth(key)
+        .header("Content-Type", "application/xml")
+        .header("Idempotency-Key", idem)
+        .body(xml.to_string())
+        .send()
+        .await
+        .unwrap();
+    let code = res.status().as_u16();
+    (code, serde_json::from_str(&res.text().await.unwrap()).unwrap_or(Value::Null))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retry_of_what_was_stored_is_answered_even_at_the_quota() {
+    let env = need_db!(setup_with("sb_quota_retry", |c| c.cluster.sandbox_daily_documents = 2).await);
+    let (_, pkey) = env.partner("Desert ERP", false).await;
+    let (_, key) = env.sandbox_client(&pkey, "Falcon Trading (test)").await;
+    let (xml, sub) = (inbound_from(1, BUYER), invoice(2));
+    let (code, first) = simulate_inbound_keyed(&env, &key, &xml, "in-1").await;
+    assert_eq!(code, 202, "{first}");
+    let (code, d) = env.submit(&key, &sub, Some("out-1")).await;
+    assert_eq!(code, 202, "{d}");
+    // The quota is used up; the answers were lost and the client retries with the same keys: it gets what was
+    // stored, not 429.
+    let (code, again) = simulate_inbound_keyed(&env, &key, &xml, "in-1").await;
+    assert_eq!((code, &again["id"]), (200, &first["id"]), "{again}");
+    let (code, again) = env.submit(&key, &sub, Some("out-1")).await;
+    assert_eq!((code, &again["id"]), (200, &d["id"]), "{again}");
+    assert_eq!(simulate_inbound_keyed(&env, &key, &inbound_from(3, BUYER), "in-2").await.0, 429);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_quota_and_sandbox_numbers_hold_under_concurrent_requests() {
+    let env = need_db!(setup_with("sb_quota_race", |c| c.cluster.sandbox_daily_documents = 3).await);
+    let (_, pkey) = env.partner("Desert ERP", false).await;
+    env.pcall(&pkey, M::PUT, "/v1/partner/webhook", json!({ "url": env.hook_url })).await;
+    let (client, key) = env.sandbox_client(&pkey, "Falcon Trading (test)").await;
+    // One number submitted several times at once (each under a new UUID): stored once.
+    let same: Vec<String> = (0..6).map(|_| invoice(7)).collect();
+    let codes: Vec<u16> = futures_util::future::join_all(same.iter().map(|x| env.submit(&key, x, None)))
+        .await
+        .iter()
+        .map(|r| r.0)
+        .collect();
+    assert_eq!(codes.iter().filter(|c| **c == 202).count(), 1, "{codes:?}");
+    assert!(codes.iter().all(|c| [202, 409].contains(c)), "{codes:?}");
+    // Many documents at once with room for two more: two are stored, the rest refused.
+    let many: Vec<String> = (10..22).map(invoice).collect();
+    let answers = futures_util::future::join_all(many.iter().map(|x| env.submit(&key, x, None))).await;
+    let stored = env.count(&format!("SELECT count(*) FROM documents WHERE client_id = '{client}'")).await;
+    assert_eq!(stored, 3, "{:?}", answers.iter().map(|r| r.0).collect::<Vec<_>>());
+    assert!(answers.iter().all(|(c, _)| [202, 429].contains(c)));
+    // Refusals at the same moment tell the partner once.
+    let more: Vec<String> = (30..42).map(invoice).collect();
+    futures_util::future::join_all(more.iter().map(|x| env.submit(&key, x, None))).await;
+    let told = format!("SELECT count(*) FROM audit_log WHERE client_id = '{client}' AND action = 'quota.reached'");
+    assert_eq!(env.count(&told).await, 1);
+    assert_eq!(env.count("SELECT count(*) FROM webhook_events WHERE event = 'quota.reached'").await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retry_after_its_document_was_cleaned_up_stores_it_again() {
+    let env = need_db!(setup("sb_cleanup_retry").await);
+    let (_, pkey) = env.partner("Desert ERP", false).await;
+    let (_, key) = env.sandbox_client(&pkey, "Falcon Trading (test)").await;
+    let xml = inbound_from(1, BUYER);
+    let (code, first) = simulate_inbound_keyed(&env, &key, &xml, "in-1").await;
+    assert_eq!(code, 202, "{first}");
+    // Its retention ends before its duplicate marker's would (a refused document is kept a month only).
+    sqlx::query("UPDATE documents SET retain_until = now() - interval '1 day' WHERE id = $1::uuid")
+        .bind(first["id"].as_str().unwrap())
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    assert_eq!(op(&env, "sandbox-cleanup", &[]).await, "1 sandbox documents removed");
+    assert_eq!(env.count("SELECT count(*) FROM as4_received").await, 0, "its duplicate marker went with it");
+    let (code, again) = simulate_inbound_keyed(&env, &key, &xml, "in-1").await;
+    assert_eq!(code, 202, "stored again, not a server error: {again}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sandbox_documents_stay_out_of_the_production_counters() {
+    let env = need_db!(setup_with("sb_metrics", |c| c.cluster.transmission_deadline_days = 14).await);
+    let (_, pkey) = env.partner("Desert ERP", false).await;
+    let (_, key) = env.sandbox_client(&pkey, "Falcon Trading (test)").await;
+    let m = &env.st.metrics;
+    let counters = || {
+        [&m.submitted, &m.rejected, &m.received, &m.late_transmissions]
+            .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    };
+    let issued = (time::OffsetDateTime::now_utc() - time::Duration::days(42)).date();
+    let late = |n: u32| {
+        invoice(n)
+            .replace("<cbc:IssueDate>2026-12-15</cbc:IssueDate>", &format!("<cbc:IssueDate>{issued}</cbc:IssueDate>"))
+    };
+    submit_ok(&env, &key, &late(1)).await;
+    assert_eq!(env.submit(&key, "<Invoice/>", None).await.0, 422);
+    assert_eq!(simulate_inbound(&env, &key, &inbound_from(2, BUYER)).await.0, 202);
+    assert_eq!(counters(), [0; 4], "a test document is no production document");
+    let ((_, prod), _) = env.seller_and_buyer().await;
+    submit_ok(&env, &prod, &late(3)).await;
+    assert_eq!(counters(), [1, 0, 0, 1]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

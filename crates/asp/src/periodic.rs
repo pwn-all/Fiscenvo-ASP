@@ -6,6 +6,8 @@
 
 use std::time::Duration;
 
+use tokio::time::Instant;
+
 use crate::AppState;
 
 pub const LEASE: &str = "periodic";
@@ -111,22 +113,45 @@ async fn unrecord(st: &AppState, task: &Task, token: i64, period: &str) -> Resul
         .map(|_| ())
 }
 
-/// Runs `task` while renewing the lease every third of its length (a purge or a slow revocation fetch can outlast
-/// the lease). None when the lease was lost meanwhile: the task is cancelled there (an open transaction rolls
+/// Runs `task` while the lease keeps being renewed every third of its length, counted from the term's last
+/// renewal (`renewed`, kept across tasks: a run of short tasks renews as one long one would). The renewal runs
+/// beside the task, never instead of it: the task may hold the lease row (`leader::begin_run`) until it commits.
+/// None when the lease was lost meanwhile or `stop` came: the task is cancelled there (an open transaction rolls
 /// back), so a stale leader does not go on with unfenced work (deleting objects, partition DDL) while another
-/// leader starts.
-async fn leading(st: &AppState, task: &Task, token: i64, now: u64, ttl: Duration) -> Option<Result<bool, String>> {
+/// leader starts, and a stopping one hands the lease back at once.
+async fn leading(
+    st: &AppState,
+    task: &Task,
+    token: i64,
+    now: u64,
+    ttl: Duration,
+    renewed: &mut Instant,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+) -> Option<Result<bool, String>> {
     let work = run_task(st, task, token, now);
     tokio::pin!(work);
-    let mut renewed = tokio::time::Instant::now();
+    let mut due = *renewed + ttl / 3;
     loop {
+        let renew = async move {
+            tokio::time::sleep_until(due).await;
+            let at = Instant::now();
+            (at, crate::leader::acquire(&st.db, LEASE, &st.instance, ttl).await)
+        };
+        tokio::pin!(renew);
         tokio::select! {
             r = &mut work => return Some(r),
-            _ = tokio::time::sleep(ttl / 3) => match crate::leader::acquire(&st.db, LEASE, &st.instance, ttl).await {
-                Ok(Some(t)) if t == token => renewed = tokio::time::Instant::now(),
+            Ok(_) = stop.wait_for(|stopping| *stopping) => return None,
+            (at, r) = &mut renew => match r {
+                Ok(Some(t)) if t == token => {
+                    *renewed = at;
+                    due = at + ttl / 3;
+                }
                 Ok(_) => return None,
                 // The lease may still hold: until it would have expired.
-                Err(e) if renewed.elapsed() < ttl => tracing::warn!(error = %e, "leader lease renewal"),
+                Err(e) if renewed.elapsed() < ttl => {
+                    tracing::warn!(error = %e, "leader lease renewal");
+                    due = Instant::now() + ttl / 10;
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, "leader lease not renewed for a whole lease");
                     return None;
@@ -142,9 +167,13 @@ async fn leading(st: &AppState, task: &Task, token: i64, now: u64, ttl: Duration
 pub async fn leader(st: AppState, mut stop: tokio::sync::watch::Receiver<bool>) {
     let ttl = st.cfg.cluster.leader_lease;
     let mut held: Option<i64> = None;
+    // When the last attempt to take or renew the lease started: the lease runs `ttl` from then at most.
+    let mut renewed = Instant::now();
     while !*stop.borrow() {
+        let attempt = Instant::now();
         match crate::leader::acquire(&st.db, LEASE, &st.instance, ttl).await {
             Ok(Some(token)) => {
+                renewed = attempt;
                 if held != Some(token) {
                     crate::metrics::inc(&st.metrics.leader_terms);
                     tracing::info!(token, instance = %st.instance, "leader lease taken");
@@ -156,12 +185,16 @@ pub async fn leader(st: AppState, mut stop: tokio::sync::watch::Receiver<bool>) 
                     if *stop.borrow() {
                         break;
                     }
-                    match leading(&st, task, token, now, ttl).await {
+                    match leading(&st, task, token, now, ttl, &mut renewed, &mut stop).await {
                         Some(Ok(_)) => {}
                         Some(Err(e)) => tracing::error!(task = task.name, error = %e, "periodic task"),
                         None => {
-                            tracing::warn!(task = task.name, "leader lease lost during a task; task cancelled");
                             let _ = unrecord(&st, task, token, &period(task, now)).await;
+                            if *stop.borrow() {
+                                tracing::info!(task = task.name, "stopping; task cancelled");
+                                break;
+                            }
+                            tracing::warn!(task = task.name, "leader lease lost during a task; task cancelled");
                             held = None;
                             st.metrics.is_leader.store(0, std::sync::atomic::Ordering::Relaxed);
                             break;
@@ -177,9 +210,18 @@ pub async fn leader(st: AppState, mut stop: tokio::sync::watch::Receiver<bool>) 
             }
             Err(e) => tracing::warn!(error = %e, "leader lease"),
         }
+        if *stop.borrow() {
+            break;
+        }
+        // While leading, a third of the lease after the last renewal; never at once (a database that does not
+        // answer is not asked in a loop).
+        let next = match held {
+            Some(_) => (renewed + ttl / 3).max(Instant::now() + ttl / 10),
+            None => Instant::now() + ttl / 3,
+        };
         tokio::select! {
             _ = stop.changed() => {}
-            _ = tokio::time::sleep(ttl / 3) => {}
+            _ = tokio::time::sleep_until(next) => {}
         }
     }
     if let Some(token) = held {

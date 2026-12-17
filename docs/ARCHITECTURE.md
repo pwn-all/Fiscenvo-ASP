@@ -137,7 +137,10 @@ below.
   *signed* ebMS error about our message is taken as a final refusal, and only when resending cannot help
   (EBMS:0004 other than `PEPPOL:NOT_SERVICED`, 0005, 0006, 0102, 0201, 0202 and 0301 are retried). A signed
   EBMS:4001 DuplicateDetected (phase4's answer to a repeat) counts as delivery when our earlier attempt got no
-  answer, and as final when the receiver had refused it (docs/REAL-WORLD-ERRORS.md).
+  answer, and as final when the receiver had refused it with a signed error (docs/REAL-WORLD-ERRORS.md). Such a
+  refusal is recorded when it arrives, by message (`peer_refusals`: the document or report and what was sent,
+  as the MessageId is made), so it holds across the job's failures, the operator's retries and the job history's
+  retention, and for each of the two monthly reports apart.
 * **Consistency.** ebMS `originalSender`/`finalRecipient`, Service and Action must equal the SBDH, and the SBDH
   sender, receiver, document type and process must equal the invoice's (otherwise it is rejected: MLS `RE`, TDD type
   `F`); duplicates are detected per sending access point and ebMS MessageId (with a digest of what was signed) and
@@ -377,8 +380,9 @@ are unique per issuer among production documents only (migration 0010), sandbox 
 Defence in depth, each layer on its own: a sandbox account's API requests and jobs run inside a task-local scope
 (`net::sandboxed`); inside it the Peppol HTTP client (`net::Peppol::client`), the transport's lookup and SML DNS,
 the AS4 sender, the SML client and the corner-5 sender refuse. Outside it, the AS4 sender and the corner-5 sender
-refuse any sandbox document (`sandbox::guard`) and the SML client any identifier only sandbox accounts hold
-(`sandbox::sml_guard`). Webhooks and the validation service are not Peppol and stay real. Sandbox data is kept
+refuse any sandbox document (`sandbox::guard`), and the SML job and migration commands any participant of a
+sandbox account (`sandbox::sml_guard`, decided on the participant's own account, so a sandbox account holding a
+company's TIN never blocks that company). Webhooks and the validation service are not Peppol and stay real. Sandbox data is kept
 `SANDBOX_RETENTION_DAYS` and removed by the leader's `sandbox_cleanup` task; separate rate limits and a daily
 document quota bound it.
 
@@ -446,14 +450,19 @@ idempotent so that the outcome is exactly once:
   not by its signature digests, which change every time a message is signed and encrypted again;
 * a document's Tax Data Document is built and stored once (a second worker that loses the race uses the stored
   one), so corner 5 always gets the same report under the same MessageId;
-* MLS messages have stable ids per document and status;
+* MLS messages have stable ids per document and status, and the same content on every attempt (issued when the
+  document was received, or acknowledged for AP), so a receiver that compares a repeat's content takes it as the
+  same message;
 * the receipt, the Peppol Reporting transmission record and the state change are recorded once, by the lease
   holder, in the transaction that also ends the job: a worker that dies after that COMMIT, or whose COMMIT
   answer is lost, leaves nothing to repeat or to give up; a job is done only once its receipt is recorded (a
   confirmation from corner 5 or the receiver may arrive first, when a worker died after sending);
+* an SML job's new participant state and the partner's `participant.registered` are recorded the same way, so a
+  worker that dies or loses the database after the SML answered leaves the job to run again (the SML call is
+  idempotent), never a registration the partner is not told about;
 * what a job records before sending (the access point it sends to) is written under the same lease check, so a
-  worker that lost its lease cannot overwrite it; a receiver's refusal is remembered on the job (`peer_refused`),
-  so a later EBMS:4001 after a refusal is never taken as delivery;
+  worker that lost its lease cannot overwrite it; a receiver's signed refusal is recorded by message when it
+  arrives (`peer_refusals`), so a later EBMS:4001 after a refusal is never taken as delivery;
 * an object uploaded for a row (a document, a receipt) is deleted again only when the row surely was not stored:
   after an error from COMMIT it stays (an orphan at worst), never the only copy of a stored document.
 
@@ -469,10 +478,12 @@ and an MLS; a worker stalled until its lease is taken over; a database failure w
 
 The periodic singletons (queuing the monthly TSR/EUSR, the retention purge, refreshing cached revocation answers
 before they expire, housekeeping of the shared tables) run in the workers, in whichever holds the lease row
-`leader_leases('periodic')`. The holder renews it every third of `LEADER_LEASE_SECS`, also while a task runs (a
-purge or a slow revocation fetch can outlast the lease); when a renewal finds the lease lost, or none succeeds for
-a whole lease, the running task is cancelled, so a stale leader does not purge or change partitions next to a
-new one. A takeover after expiry increases its `token`. Every run of a task records `(task, period)` in `singleton_runs` in the transaction that
+`leader_leases('periodic')`. The holder renews it every third of `LEADER_LEASE_SECS` counted from its last renewal,
+also while a task runs and across tasks (a purge or a slow revocation fetch can outlast the lease, and so can a
+run of short tasks); the renewal runs beside the task, which may hold the lease row until it commits. When a
+renewal finds the lease lost, or none succeeds for a whole lease, the running task is cancelled, so a stale leader
+does not purge or change partitions next to a new one; on shutdown the running task is cancelled and the lease
+handed back at once. A takeover after expiry increases its `token`. Every run of a task records `(task, period)` in `singleton_runs` in the transaction that
 first checks, with `FOR SHARE`, that the holder still has the lease with that token (a takeover waits for that
 transaction). A period therefore runs once, and a leader that was paused and wakes up after losing the lease can
 run nothing; the Peppol Reporting period is queued inside that same transaction. Work done after that

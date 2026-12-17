@@ -504,18 +504,20 @@ async fn add_participant(
     JsonBody(p): JsonBody<NewParticipant>,
 ) -> ApiResult<Response> {
     c.require("participants:write")?;
-    let v = create_participant(&st, c.client_id, c.sandbox, p, None).await?;
+    let v = create_participant(&st, c.client_id, c.sandbox, p, None, None).await?;
     Ok((StatusCode::CREATED, Json(v)).into_response())
 }
 
 /// A participant claim (`POST /v1/participants`, and a partner's for its client): unverified until the operator
-/// verifies it; a sandbox account's participant is usable at once and never published. `evidence` is sealed.
+/// verifies it; a sandbox account's participant is usable at once and never published. `evidence` is sealed. A
+/// partner's claim (`audit`: its key's actor name and the partner) is audited in the same transaction.
 pub(crate) async fn create_participant(
     st: &AppState,
     client: Uuid,
     sandbox: bool,
     p: NewParticipant,
     evidence: Option<&Value>,
+    audit: Option<(&str, Uuid)>,
 ) -> ApiResult<Value> {
     let value = p.identifier.trim().to_string();
     if !ubl::valid_uae_participant(&value) {
@@ -551,6 +553,7 @@ pub(crate) async fn create_participant(
     };
     let id = Uuid::new_v4();
     let sealed = evidence.map(|e| st.vault.seal(&format!("participant:{id}:evidence"), e.to_string().as_bytes()));
+    let mut tx = st.db.begin().await?;
     let inserted = sqlx::query(
         "INSERT INTO participants (id, client_id, scheme, value, name, country, status, status_detail, evidence)
          SELECT $1, $2, '0235', $3, $4, $5, $6, $7, $8
@@ -565,7 +568,7 @@ pub(crate) async fn create_participant(
     .bind(detail)
     .bind(sealed)
     .bind(MAX_UNVERIFIED_CLAIMS)
-    .execute(&st.db)
+    .execute(&mut *tx)
     .await;
     match inserted {
         Ok(r) if r.rows_affected() == 0 => {
@@ -579,6 +582,20 @@ pub(crate) async fn create_participant(
         }
         Err(e) => return Err(e.into()),
     }
+    if let Some((actor, partner)) = audit {
+        let detail = json!({ "identifier": value, "evidence": evidence.is_some() });
+        crate::partner::audit(
+            &mut tx,
+            actor,
+            Some(partner),
+            Some(client),
+            "participant.submit",
+            &id.to_string(),
+            detail,
+        )
+        .await?;
+    }
+    tx.commit().await?;
     let row = sqlx::query_as(
         "SELECT id, value, name, country, status, status_detail, created_at FROM participants WHERE id = $1",
     )

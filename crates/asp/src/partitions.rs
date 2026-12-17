@@ -145,25 +145,28 @@ pub async fn drop_expired(
 pub async fn move_finished_jobs(db: &PgPool) -> Result<u64, sqlx::Error> {
     let mut moved = 0;
     loop {
-        let n = sqlx::query(
+        // Counted by what left the queue: a batch of jobs older than the history moves none of them.
+        let (deleted, n): (i64, i64) = sqlx::query_as(
             "WITH done AS (
                DELETE FROM jobs WHERE id IN (
                  SELECT id FROM jobs WHERE done_at < now() - make_interval(days => $1) ORDER BY done_at LIMIT 5000)
                RETURNING id, kind, ref_id, client_id, priority, attempts, max_attempts, reclaims, last_error, traceparent,
                          run_at, created_at, done_at, peer_refused)
+             , ins AS (
              INSERT INTO job_history (id, kind, ref_id, client_id, priority, attempts, max_attempts, reclaims, last_error,
                                       traceparent, run_at, created_at, done_at, peer_refused)
              SELECT * FROM done
              WHERE done_at >= (SELECT CASE WHEN bool_or(lower_bound IS NULL) THEN '-infinity'::timestamptz
                                            ELSE coalesce(min(lower_bound), 'infinity') END
-                               FROM asp_partitions WHERE parent = 'job_history')",
+                               FROM asp_partitions WHERE parent = 'job_history')
+             RETURNING 1)
+             SELECT (SELECT count(*) FROM done), (SELECT count(*) FROM ins)",
         )
         .bind(JOB_HISTORY_AFTER_DAYS)
-        .execute(db)
-        .await?
-        .rows_affected();
-        moved += n;
-        if n < 5000 {
+        .fetch_one(db)
+        .await?;
+        moved += n as u64;
+        if deleted < 5000 {
             return Ok(moved);
         }
     }

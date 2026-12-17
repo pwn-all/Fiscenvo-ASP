@@ -155,6 +155,43 @@ async fn a_lost_commit_answer_after_an_mls_was_recorded_sends_and_counts_it_once
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_mls_sent_again_after_its_receipt_was_lost_is_the_same_message() {
+    let env = need_db!(setup_with("in_mls_same", quick).await);
+    let ((_, a), _) = env.seller_and_buyer().await;
+    submitted(&env, &a, 1).await;
+    env.until("the buyer has the invoice", async || {
+        env.count("SELECT count(*) FROM documents WHERE direction = 'inbound'").await == 1
+            && env.count("SELECT count(*) FROM jobs WHERE kind IN ('send', 'report') AND done_at IS NULL").await == 0
+    })
+    .await;
+    // The MLS goes to the sender's access point (ours, here) through a link that loses the first answer.
+    let link = common::fault::Proxy::to(&env.as4).await;
+    let dir = std::env::temp_dir().join(format!("asp-dir-{}.json", Uuid::new_v4()));
+    let entry = serde_json::json!({ "url": format!("{}/as4", link.url()), "cert_pem": env.ap_cert_pem });
+    std::fs::write(&dir, serde_json::json!({ "0242:000001": entry }).to_string()).unwrap();
+    let mut cfg = (*env.st.cfg).clone();
+    cfg.directory = fiscenvo_asp::config::Directory::Static { path: dir.to_string_lossy().into() };
+    let worker = AppState::with_pool(cfg, env.st.db.clone()).unwrap();
+    only_due(&env.st.db, "mls").await;
+    link.set(Fault::Truncate(0));
+    let _ = jobs::run_due(&worker).await;
+    let received = "SELECT count(*) FROM transmissions WHERE direction = 'rx' AND other_ap = 'POP000001' AND doctype LIKE '%ApplicationResponse%'";
+    assert_eq!(env.count(received).await, 1, "the receiver has the MLS; its receipt was lost");
+    // The retry comes later (the MLS's time is to the second): the receiver must see the same message again.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    link.set(Fault::None);
+    only_due(&env.st.db, "mls").await;
+    let _ = jobs::run_due(&worker).await;
+    let (done, err): (bool, Option<String>) =
+        sqlx::query_as("SELECT done_at IS NOT NULL, last_error FROM jobs WHERE kind = 'mls'")
+            .fetch_one(&env.st.db)
+            .await
+            .unwrap();
+    assert!(done && err.is_none(), "sent, not refused as another message under the same MessageId: {err:?}");
+    assert_eq!(env.count(received).await, 1, "one MLS at the receiver");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_job_given_up_by_another_worker_gets_its_final_state_with_its_end_or_not_at_all() {
     let env = need_db!(setup("in_abandoned").await);
     let ((_, a), _) = env.seller_and_buyer().await;
@@ -180,6 +217,57 @@ async fn a_job_given_up_by_another_worker_gets_its_final_state_with_its_end_or_n
     let _ = jobs::run_due(&env.st).await;
     assert_eq!(env.count(&open).await, 0);
     assert_eq!(env.doc(&a, &id.to_string()).await["fta_state"], "failed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_participant_registered_while_the_database_goes_away_is_told_to_its_partner_once() {
+    let (env, f) = need_db!(setup_faulty("in_smp_event", quick).await);
+    let (_, pkey) = env.partner("Desert ERP", true).await;
+    env.pcall(&pkey, reqwest::Method::PUT, "/v1/partner/webhook", serde_json::json!({ "url": env.hook_url })).await;
+    let (code, c) = env
+        .pcall(
+            &pkey,
+            reqwest::Method::POST,
+            "/v1/partner/clients",
+            serde_json::json!({ "name": "Falcon", "sandbox": false }),
+        )
+        .await;
+    assert_eq!(code, 201, "{c}");
+    let client = c["id"].as_str().unwrap();
+    let (code, p) = env
+        .pcall(
+            &pkey,
+            reqwest::Method::POST,
+            &format!("/v1/partner/clients/{client}/participants"),
+            serde_json::json!({ "identifier": SELLER, "name": "Falcon" }),
+        )
+        .await;
+    assert_eq!(code, 201, "{p}");
+    let participant = p["id"].as_str().unwrap().to_string();
+    fiscenvo_asp::cli::command(&env.st, "participant-verify", std::slice::from_ref(&participant)).await.unwrap();
+    only_due(&f.direct, "smp_register").await;
+    // The SML has the participant; the database goes away while the outcome is being recorded.
+    let worker = fresh_replica(&env, "in_smp_event", &f).await;
+    f.db.set(Fault::StallAt(b"participant.registered".to_vec()));
+    let run = tokio::spawn(async move { jobs::run_due(&worker).await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    f.db.set(Fault::Down);
+    let _ = tokio::time::timeout(Duration::from_secs(10), run).await.expect("the worker gives up on the database");
+    f.db.set(Fault::None);
+    // The job is taken over (its worker died, as far as the queue knows): registered, and the partner told once.
+    sqlx::query("UPDATE jobs SET locked_until = now() - interval '1 second' WHERE done_at IS NULL")
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    let told = "SELECT count(*) FROM webhook_events WHERE event = 'participant.registered'";
+    let status = format!("SELECT status FROM participants WHERE id = '{participant}'");
+    env.until("registered", async || {
+        sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(status.clone())).fetch_one(&f.direct).await.unwrap()
+            == "registered"
+            && count(&f.direct, "SELECT count(*) FROM jobs WHERE kind = 'smp_register' AND done_at IS NULL").await == 0
+    })
+    .await;
+    assert_eq!(count(&f.direct, told).await, 1, "participant.registered queued for the partner exactly once");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -367,26 +455,13 @@ async fn a_document_whose_attempts_ran_out_is_sent_and_reported_once_the_operato
     // Once is enough: nothing failed is left to retry, and an unknown document has nothing either.
     assert!(fiscenvo_asp::cli::command(&env.st, "document-retry", &[id.to_string()]).await.is_err());
     assert!(fiscenvo_asp::cli::command(&env.st, "document-retry", &[Uuid::new_v4().to_string()]).await.is_err());
+    // A report corner 5 gave its receipt for is never retried, whatever its state says (its job would end at once
+    // and leave it pending).
+    sqlx::query("UPDATE documents SET fta_state = 'failed' WHERE id = $1").bind(id).execute(&f.direct).await.unwrap();
+    assert!(fiscenvo_asp::cli::command(&env.st, "document-retry", &[id.to_string()]).await.is_err());
     let sent = format!("SELECT count(*) FROM document_events WHERE document_id = '{id}' AND state = 'sent'");
     assert_eq!(count(&f.direct, &sent).await, 1);
     assert_eq!(count(&f.direct, "SELECT count(*) FROM documents WHERE direction = 'inbound'").await, 1);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_retried_document_keeps_the_receivers_earlier_refusal() {
-    let env = need_db!(setup_with("in_retry_refused", |c| c.fta_reporting = false).await);
-    let ((_, a), _) = env.seller_and_buyer().await;
-    let id = submitted(&env, &a, 1).await;
-    // Its job ran out after the receiver had refused one attempt; then it moved to the history.
-    sqlx::query("UPDATE jobs SET done_at = now() - interval '8 days', attempts = max_attempts, peer_refused = true, last_error = 'receiving AP answered HTTP 502' WHERE kind = 'send'")
-        .execute(&env.st.db)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE documents SET state = 'failed' WHERE id = $1").bind(id).execute(&env.st.db).await.unwrap();
-    assert_eq!(fiscenvo_asp::partitions::move_finished_jobs(&env.st.db).await.unwrap(), 1);
-    fiscenvo_asp::cli::command(&env.st, "document-retry", &[id.to_string()]).await.expect("retried");
-    let open = "SELECT count(*) FROM jobs WHERE kind = 'send' AND done_at IS NULL AND peer_refused";
-    assert_eq!(env.count(open).await, 1, "a later duplicate notice still means the receiver does not have it");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -584,6 +659,62 @@ async fn a_leader_busy_with_a_long_task_keeps_its_lease_and_stops_the_task_once_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn short_tasks_one_after_another_never_let_the_leader_lease_lapse() {
+    let env = need_db!(setup_with("in_leader_short", |c| c.cluster.leader_lease = Duration::from_secs(3)).await);
+    // Each task takes just under a third of the lease (a slow database): all of them together far longer.
+    sqlx::raw_sql(
+        "CREATE FUNCTION slow_run() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(0.9); RETURN NEW; END $$;
+         CREATE TRIGGER slow_run BEFORE INSERT ON singleton_runs FOR EACH ROW EXECUTE FUNCTION slow_run();",
+    )
+    .execute(&env.st.db)
+    .await
+    .unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let leader = tokio::spawn(fiscenvo_asp::periodic::leader(env.st.clone(), stopped));
+    let all = fiscenvo_asp::periodic::TASKS.len() as i64;
+    for _ in 0..150 {
+        if env.count("SELECT count(*) FROM singleton_runs").await == all {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(env.count("SELECT count(*) FROM singleton_runs").await, all);
+    // One term from start to end: the lease was renewed across the tasks, never lost and taken again.
+    assert_eq!(env.count("SELECT count(DISTINCT token) FROM singleton_runs").await, 1);
+    assert_eq!(env.count("SELECT token FROM leader_leases WHERE name = 'periodic'").await, 1);
+    let _ = stop.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(10), leader).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_told_to_stop_during_a_long_task_hands_the_lease_back_at_once() {
+    let env = need_db!(setup_with("in_leader_stop", |c| c.cluster.leader_lease = Duration::from_secs(30)).await);
+    // Partition maintenance waits for a lock (a long transaction elsewhere).
+    let mut blocker = env.st.db.begin().await.unwrap();
+    sqlx::query("LOCK TABLE document_events IN ACCESS EXCLUSIVE MODE").execute(&mut *blocker).await.unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let leader = tokio::spawn(fiscenvo_asp::periodic::leader(env.st.clone(), stopped));
+    for _ in 0..100 {
+        if env.count("SELECT count(*) FROM singleton_runs WHERE task = 'partitions'").await == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let t0 = std::time::Instant::now();
+    let _ = stop.send(true);
+    tokio::time::timeout(Duration::from_secs(2), leader).await.expect("stopped without waiting for the task").unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(2));
+    let free: bool = sqlx::query_scalar("SELECT expires_at <= now() FROM leader_leases WHERE name = 'periodic'")
+        .fetch_one(&env.st.db)
+        .await
+        .unwrap();
+    assert!(free, "the lease is handed back, another worker takes over at once");
+    assert_eq!(env.count("SELECT count(*) FROM singleton_runs WHERE task = 'partitions'").await, 0, "runs again");
+    blocker.rollback().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_periodic_task_that_fails_runs_again_at_the_next_tick() {
     let env = need_db!(setup_with("in_leader_retry", |c| c.cluster.leader_lease = Duration::from_secs(2)).await);
     // The job history cannot be maintained for a moment (here: the table is briefly unreachable).
@@ -635,6 +766,17 @@ async fn finished_jobs_older_than_the_kept_history_never_stop_the_queue_from_dra
     assert_eq!(env.count("SELECT count(*) FROM job_history").await, 1, "the recent one is history");
     job(9).await.unwrap();
     assert_eq!(fiscenvo_asp::partitions::move_finished_jobs(&env.st.db).await.unwrap(), 1, "and keeps draining");
+    // More of them than one batch holds, before recent ones: one run drains them all.
+    sqlx::query(
+        "INSERT INTO jobs (kind, ref_id, max_attempts, done_at) SELECT 'webhook', gen_random_uuid(), 1, now() - interval '130 days'
+           FROM generate_series(1, 5001)",
+    )
+    .execute(&env.st.db)
+    .await
+    .unwrap();
+    job(9).await.unwrap();
+    assert_eq!(fiscenvo_asp::partitions::move_finished_jobs(&env.st.db).await.unwrap(), 1);
+    assert_eq!(env.count("SELECT count(*) FROM jobs").await, 0, "every batch, not the first only");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

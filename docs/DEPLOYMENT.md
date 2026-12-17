@@ -23,8 +23,9 @@ and on any inconsistent setting.
 A rolling upgrade: run `migrate` (migrations only add; the previous release keeps working on the new schema), then
 roll the services in any order. Migrations from 0009 on apply to a live database without long strong locks: each
 sets `lock_timeout` (a migration that would queue behind a long transaction fails and is run again, instead of
-blocking every query), builds indexes on existing tables `CONCURRENTLY`, and adds foreign keys `NOT VALID` first
-(`tests/partitions.rs` checks every new file). 0001-0008 are for an empty database (a fresh installation): they
+blocking every query), builds indexes on existing tables `CONCURRENTLY`, and adds foreign keys `NOT VALID` first;
+from 0019 on, a migration that runs in a transaction takes strong locks on one existing table at most, so it never
+holds one table while it waits for another (`tests/partitions.rs` checks every new file). 0001-0008 are for an empty database (a fresh installation): they
 take strong locks while they build. A service drains on SIGTERM (readiness fails, requests still served for
 `SHUTDOWN_DELAY_SECS`, then up to `SHUTDOWN_DRAIN_SECS` to finish); workers hand unfinished jobs back.
 

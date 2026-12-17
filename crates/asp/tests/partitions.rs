@@ -427,6 +427,47 @@ async fn invoice_numbers_migrate_on_top_of_0006_keeping_old_duplicates_and_refus
 /// an empty database, a fresh installation).
 const FIRST_GUARDED_MIGRATION: u32 = 9;
 
+/// From this migration on, a migration that runs in a transaction takes strong locks on one existing table at most.
+/// Locks taken one after another are all held to the end of the transaction, in the file's order: with a second
+/// table the migration holds the first while it waits for the second (every query on the first waits too), and
+/// a service that locks them the other way round (a worker: `jobs`, then `participants`) deadlocks with it. One
+/// table per file; several files apply one after another.
+const FIRST_ONE_TABLE_MIGRATION: u32 = 19;
+
+/// The existing tables a transactional migration takes strong locks on (`ALTER TABLE`, `LOCK TABLE`, `DROP` or
+/// `TRUNCATE` of a table, a trigger, and `DROP INDEX`, which locks the index's table, named here by the index).
+fn strongly_locked(sql: &str) -> Vec<String> {
+    if sql.starts_with("-- no-transaction") {
+        return vec![];
+    }
+    let code: String = sql.lines().map(|l| l.split("--").next().unwrap_or("")).collect::<Vec<_>>().join(" ");
+    let statements: Vec<String> =
+        code.to_lowercase().split(';').map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+    let word_after = |s: &str, prefix: &str| -> Option<String> {
+        let rest = s.strip_prefix(prefix)?;
+        let rest = rest.trim_start_matches("if exists ").trim_start_matches("only ");
+        rest.split([' ', '(']).next().map(str::to_string)
+    };
+    let created: Vec<String> = statements.iter().filter_map(|s| word_after(s, "create table ")).collect();
+    let mut tables: Vec<String> = Vec::new();
+    for s in &statements {
+        let table = ["alter table ", "lock table ", "drop table ", "truncate table ", "truncate "]
+            .iter()
+            .find_map(|p| word_after(s, p))
+            .or_else(|| word_after(s, "drop index ").map(|i| format!("the table of index {i}")))
+            .or_else(|| {
+                s.starts_with("create trigger ")
+                    .then(|| s.split(" on ").nth(1)?.split(' ').next().map(str::to_string))?
+            });
+        if let Some(t) = table.filter(|t| !created.contains(t))
+            && !tables.contains(&t)
+        {
+            tables.push(t);
+        }
+    }
+    tables
+}
+
 /// Why a migration would hold a strong lock for long on a live database (empty when it would not): no
 /// `lock_timeout` (a statement queued behind a long transaction blocks every query behind it), an index built
 /// without CONCURRENTLY (which needs `-- no-transaction` and a file of its own: several statements run as one
@@ -498,11 +539,27 @@ fn new_migrations_never_hold_strong_locks_for_long_on_a_live_database() {
         if number < FIRST_GUARDED_MIGRATION {
             continue;
         }
-        let hazards = live_lock_hazards(&std::fs::read_to_string(&path).unwrap());
+        let sql = std::fs::read_to_string(&path).unwrap();
+        let hazards = live_lock_hazards(&sql);
         assert!(hazards.is_empty(), "{name}: {hazards:#?}");
+        if number >= FIRST_ONE_TABLE_MIGRATION {
+            let tables = strongly_locked(&sql);
+            assert!(tables.len() <= 1, "{name} takes strong locks on several tables in one transaction: {tables:?}");
+        }
         checked += 1;
     }
     assert!(checked > 0);
+    // The pattern the one-table rule catches (0017's), and what it lets through.
+    let several = "SET LOCAL lock_timeout = '5s'; DROP INDEX participants_value; ALTER INDEX participants_value_live RENAME TO participants_value;
+                   ALTER TABLE clients VALIDATE CONSTRAINT clients_partner_id_fkey; ALTER TABLE jobs ADD COLUMN peer_refused boolean NOT NULL DEFAULT false;";
+    assert_eq!(strongly_locked(several).len(), 3, "{:?}", strongly_locked(several));
+    for one in [
+        "SET LOCAL lock_timeout = '5s'; ALTER TABLE clients ADD COLUMN x boolean NOT NULL DEFAULT false; ALTER TABLE clients ADD COLUMN y int;",
+        "SET LOCAL lock_timeout = '5s'; CREATE TABLE t (id uuid PRIMARY KEY); ALTER TABLE t ADD COLUMN c int; CREATE TRIGGER g BEFORE UPDATE ON jobs FOR EACH ROW EXECUTE FUNCTION f();",
+        "-- no-transaction\nCREATE INDEX CONCURRENTLY a ON jobs (x);\nCREATE INDEX CONCURRENTLY b ON documents (y);",
+    ] {
+        assert!(strongly_locked(one).len() <= 1, "{one}: {:?}", strongly_locked(one));
+    }
     // The patterns the rule catches.
     for (sql, finds) in [
         ("CREATE UNIQUE INDEX jobs_one_open ON jobs (kind, ref_id) WHERE done_at IS NULL;", "lock_timeout"),

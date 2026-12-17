@@ -151,17 +151,20 @@ async fn keys_are_issued_listed_rotated_and_revoked() {
     assert_eq!((r["replaces"].as_str(), r["scopes"].clone()), (Some(first_id.as_str()), k["scopes"].clone()));
     assert_eq!(env.get(&first, "/v1/me").await.0, 200, "still in its grace period");
     assert_eq!(env.get(&second, "/v1/me").await.0, 200);
-    // A key already ending is never given longer by another rotation.
-    let (code, again) =
-        env.pcall(&pkey, M::POST, &format!("{keys}/{first_id}/rotate"), json!({ "grace_seconds": 604_800 })).await;
-    assert_eq!(code, 201, "{again}");
+    // The answer says when the old key stops, as recorded (the time the key is refused from).
     let (_, list) = env.get(&pkey, &keys).await;
     let ends =
         list["items"].as_array().unwrap().iter().find(|k| k["id"] == first_id.as_str()).unwrap()["revoked_at"].clone();
-    let ends =
-        time::OffsetDateTime::parse(ends.as_str().unwrap(), &time::format_description::well_known::Rfc3339).unwrap();
-    assert!(ends < time::OffsetDateTime::now_utc() + time::Duration::hours(2), "{ends}");
-    env.call(&pkey, M::DELETE, &format!("{keys}/{}", again["id"].as_str().unwrap()), None).await;
+    assert_eq!(r["replaced_key_works_until"], ends);
+    // A key already being replaced is replaced once: another rotation (a retry, a second deployment) is refused
+    // and changes nothing; revoking it now cuts the grace period short.
+    for grace in [604_800, 0] {
+        let (code, again) =
+            env.pcall(&pkey, M::POST, &format!("{keys}/{first_id}/rotate"), json!({ "grace_seconds": grace })).await;
+        assert_eq!(code, 409, "{again}");
+    }
+    let (_, list) = env.get(&pkey, &keys).await;
+    assert_eq!(list["items"].as_array().unwrap().len(), 2, "no other replacement: {list}");
     sqlx::query("UPDATE api_keys SET revoked_at = now() - interval '1 second' WHERE id = $1")
         .bind(&first_id)
         .execute(&env.st.db)
@@ -280,7 +283,12 @@ async fn usage_per_client_and_in_total() {
     let range = format!("from={today}&to={}", today.next_day().unwrap());
     let (code, u) = env.get(&pkey, &format!("/v1/partner/usage?{range}")).await;
     assert_eq!(code, 200, "{u}");
-    assert_eq!((u["total"]["outbound"].as_i64(), u["total"]["outbound_rejected"].as_i64()), (Some(3), Some(1)));
+    // Test documents are counted apart: `total` is what a bill is made from.
+    assert_eq!(
+        (u["sandbox_total"]["outbound"].as_i64(), u["sandbox_total"]["outbound_rejected"].as_i64()),
+        (Some(3), Some(1))
+    );
+    assert_eq!((u["total"]["outbound"].as_i64(), u["total"]["outbound_rejected"].as_i64()), (Some(0), Some(0)));
     let per: Vec<(String, i64)> = u["clients"]
         .as_array()
         .unwrap()
@@ -415,4 +423,159 @@ async fn the_operator_runs_partners_and_accounts_from_the_cli() {
     // Through `fiscenvo-asp <command>` too (it prints what partner::cli returns).
     fiscenvo_asp::cli::command(&env.st, "partner-list", &[]).await.unwrap();
     assert!(fiscenvo_asp::cli::command(&env.st, "frobnicate", &[]).await.unwrap_err().contains("partner-key-create"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_operator_lifts_the_operators_suspension() {
+    let env = need_db!(setup("pt_hold").await);
+    let (_, pkey) = env.partner("Desert ERP", true).await;
+    let client = create(&env, &pkey, "Falcon Trading", false).await;
+    let key = issue(&env, &pkey, &client, &["documents:read"]).await["key"].as_str().unwrap().to_string();
+    let path = |what: &str| format!("/v1/partner/clients/{client}/{what}");
+    // The operator suspends (abuse, a legal order): the partner cannot undo it, only see it.
+    op(&env, "client-suspend", &[&client]).await;
+    assert_eq!(env.get(&key, "/v1/me").await.0, 401);
+    let (code, e) = env.pcall(&pkey, M::POST, &path("reactivate"), json!({})).await;
+    assert_eq!(code, 403, "{e}");
+    assert!(e["message"].as_str().unwrap().contains("operator"), "{e}");
+    assert_eq!(env.get(&key, "/v1/me").await.0, 401, "still suspended");
+    let (_, c) = env.get(&pkey, &format!("/v1/partner/clients/{client}")).await;
+    assert_eq!(c["status"], "suspended");
+    let (_, list) = env.get(&pkey, "/v1/partner/clients?status=suspended").await;
+    assert_eq!(list["items"][0]["id"], client.as_str());
+    // The partner's own suspension and the operator's are separate: each lifts only its own.
+    assert_eq!(env.pcall(&pkey, M::POST, &path("suspend"), json!({})).await.0, 200);
+    op(&env, "client-reactivate", &[&client]).await;
+    assert_eq!(env.get(&key, "/v1/me").await.0, 401, "the partner's suspension stands");
+    assert_eq!(env.pcall(&pkey, M::POST, &path("reactivate"), json!({})).await.0, 200);
+    assert_eq!(env.get(&key, "/v1/me").await.0, 200);
+    let audit: Vec<(String, String)> = sqlx::query_as(
+        "SELECT actor, action FROM audit_log WHERE client_id = $1 AND action LIKE 'client.%' ORDER BY id",
+    )
+    .bind(Uuid::parse_str(&client).unwrap())
+    .fetch_all(&env.st.db)
+    .await
+    .unwrap();
+    let actors: Vec<&str> = audit.iter().map(|(a, _)| a.split(':').next().unwrap()).collect();
+    assert_eq!(actors, ["partner_key", "operator", "partner_key", "operator", "partner_key"], "{audit:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_rotations_of_one_key_make_one_replacement() {
+    let env = need_db!(setup("pt_rotate_race").await);
+    let (_, pkey) = env.partner("Desert ERP", true).await;
+    let client = create(&env, &pkey, "Falcon Trading", false).await;
+    let key_id = issue(&env, &pkey, &client, &["documents:read"]).await["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/partner/clients/{client}/keys/{key_id}/rotate");
+    let tries = (0..8).map(|i| env.pcall(&pkey, M::POST, &path, json!({ "grace_seconds": 60 * (i + 1) })));
+    let codes: Vec<u16> = futures_util::future::join_all(tries).await.into_iter().map(|(c, _)| c).collect();
+    assert_eq!(codes.iter().filter(|c| **c == 201).count(), 1, "{codes:?}");
+    assert!(codes.iter().all(|c| [201, 409].contains(c)), "{codes:?}");
+    let (_, list) = env.get(&pkey, &format!("/v1/partner/clients/{client}/keys")).await;
+    assert_eq!(list["items"].as_array().unwrap().len(), 2, "{list}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disabled_partner_is_told_nothing_more() {
+    let env = need_db!(setup("pt_hook_off").await);
+    let (partner, pkey) = env.partner("Desert ERP", true).await;
+    let (_, hook) = env.pcall(&pkey, M::PUT, "/v1/partner/webhook", json!({ "url": env.hook_url })).await;
+    let secret = hook["secret"].as_str().unwrap().to_string();
+    let client = create(&env, &pkey, "Falcon Trading", false).await;
+    issue(&env, &pkey, &client, &["documents:read"]).await;
+    let queued = "SELECT count(*) FROM webhook_events WHERE partner_id IS NOT NULL";
+    assert_eq!(env.count(queued).await, 1, "key.created, not delivered yet");
+    // The operator disables the partner (a terminated contract, a compromise): what is queued is not delivered,
+    // and nothing new is queued for it, whatever happens to its clients.
+    op(&env, "partner-set", &[&partner.to_string(), "disabled", "on"]).await;
+    op(&env, "client-suspend", &[&client]).await;
+    op(&env, "key-create", &[&client, "documents:read"]).await;
+    assert_eq!(env.count(queued).await, 1, "nothing queued for a disabled partner");
+    env.run_jobs().await;
+    env.run_jobs().await;
+    assert!(hooks(&env, "key.created", &secret).is_empty(), "nothing delivered to a disabled partner");
+    // Enabled again: told again.
+    op(&env, "partner-set", &[&partner.to_string(), "disabled", "off"]).await;
+    op(&env, "client-reactivate", &[&client]).await;
+    env.until("reactivated event", async || hooks(&env, "client.reactivated", &secret).len() == 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn narrowing_what_a_partner_may_grant_narrows_its_clients_keys() {
+    let env = need_db!(setup("pt_narrow").await);
+    let (partner, pkey) = env.partner("Desert ERP", true).await;
+    let client = create(&env, &pkey, "Falcon Trading", false).await;
+    let wide =
+        issue(&env, &pkey, &client, &["documents:read", "archive:read"]).await["key"].as_str().unwrap().to_string();
+    let narrow = issue(&env, &pkey, &client, &["documents:read"]).await["key"].as_str().unwrap().to_string();
+    let other = env.partner("Gulf Ledger", true).await;
+    let elsewhere = create(&env, &other.1, "Oasis Retail", false).await;
+    let untouched = issue(&env, &other.1, &elsewhere, &["archive:read"]).await["key"].as_str().unwrap().to_string();
+    op(&env, "partner-set", &[&partner.to_string(), "scopes", "documents:read,documents:write"]).await;
+    // Existing keys lose what the partner may no longer grant, at once; other partners' keys keep theirs.
+    assert_eq!(env.get(&wide, "/v1/me").await.1["scopes"], json!(["documents:read"]));
+    assert_eq!(env.get(&narrow, "/v1/me").await.1["scopes"], json!(["documents:read"]));
+    assert_eq!(env.get(&wide, "/v1/archive/export?from=2026-01-01&to=2026-02-01").await.0, 403);
+    assert_eq!(env.get(&untouched, "/v1/me").await.1["scopes"], json!(["archive:read"]));
+    let audit = op(&env, "partner-audit", &[&partner.to_string()]).await;
+    assert!(audit.contains("partner.set.scopes") && audit.contains("\"keys_narrowed\":1"), "{audit}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_participant_is_submitted_with_its_audit_line_or_not_at_all() {
+    let env = need_db!(setup("pt_part_audit").await);
+    let (_, pkey) = env.partner("Desert ERP", true).await;
+    let client = create(&env, &pkey, "Falcon Trading", false).await;
+    let path = format!("/v1/partner/clients/{client}/participants");
+    let body = json!({ "identifier": SELLER, "name": "Falcon Trading" });
+    // The audit log cannot be written for a moment (here: a failing trigger).
+    sqlx::raw_sql(
+        "CREATE FUNCTION no_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'simulated outage'; END $$;
+         CREATE TRIGGER no_audit BEFORE INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION no_audit();",
+    )
+    .execute(&env.st.db)
+    .await
+    .unwrap();
+    let (code, _) = env.pcall(&pkey, M::POST, &path, body.clone()).await;
+    assert!(code >= 500, "{code}");
+    assert_eq!(env.count("SELECT count(*) FROM participants").await, 0, "no claim without its audit line");
+    sqlx::raw_sql("DROP TRIGGER no_audit ON audit_log").execute(&env.st.db).await.unwrap();
+    let (code, p) = env.pcall(&pkey, M::POST, &path, body).await;
+    assert_eq!(code, 201, "the retry goes through: {p}");
+    assert_eq!(env.count("SELECT count(*) FROM audit_log WHERE action = 'participant.submit'").await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partner_creates_a_bounded_number_of_sandbox_clients_and_keys() {
+    let env = need_db!(setup("pt_caps").await);
+    let (partner, pkey) = env.partner("Desert ERP", true).await;
+    // Each sandbox client has its own daily quota and each key its own rate bucket: their number is bounded.
+    sqlx::query(
+        "INSERT INTO clients (id, name, sandbox, partner_id) SELECT gen_random_uuid(), 'test ' || n, true, $1 FROM generate_series(1, $2) n",
+    )
+    .bind(partner)
+    .bind(fiscenvo_asp::partner::MAX_SANDBOX_CLIENTS - 1)
+    .execute(&env.st.db)
+    .await
+    .unwrap();
+    create(&env, &pkey, "The last one", true).await;
+    let (code, e) = env.pcall(&pkey, M::POST, "/v1/partner/clients", json!({ "name": "One more" })).await;
+    assert_eq!(code, 409, "{e}");
+    create(&env, &pkey, "A production client is not counted among them", false).await;
+    let client = create(&env, &pkey, "Falcon Trading", false).await;
+    let id = Uuid::parse_str(&client).unwrap();
+    for _ in 1..fiscenvo_asp::partner::MAX_LIVE_KEYS {
+        env.key(id, &["documents:read"]).await;
+    }
+    let last = issue(&env, &pkey, &client, &["documents:read"]).await;
+    let keys = format!("/v1/partner/clients/{client}/keys");
+    let (code, e) = env.pcall(&pkey, M::POST, &keys, json!({ "scopes": ["documents:read"] })).await;
+    assert_eq!(code, 409, "{e}");
+    // A rotation still works (it ends the old key), and a revoked key makes room.
+    let rotate = format!("{keys}/{}/rotate", last["id"].as_str().unwrap());
+    let (code, rotated) = env.pcall(&pkey, M::POST, &rotate, json!({})).await;
+    assert_eq!(code, 201, "{rotated}");
+    let revoke = format!("{keys}/{}", rotated["id"].as_str().unwrap());
+    assert_eq!(env.call(&pkey, M::DELETE, &revoke, None).await.0, 204);
+    assert_eq!(env.pcall(&pkey, M::POST, &keys, json!({ "scopes": ["documents:read"] })).await.0, 201);
 }

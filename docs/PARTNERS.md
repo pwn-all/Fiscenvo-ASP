@@ -81,12 +81,12 @@ curl -sS $ASP_API/v1/partner/me -H "Authorization: Bearer $PARTNER_KEY"
 
 | Call | Scope | |
 | ---- | ----- | - |
-| `POST /v1/partner/clients` `{"name":"…","sandbox":true}` | clients:write | `201` with the client. `sandbox` defaults to `true`. A production client (`"sandbox":false`) needs the operator's permission for this partner (`403` otherwise). A client never changes between sandbox and production. A partner has at most 10 000 clients (`409` beyond). |
+| `POST /v1/partner/clients` `{"name":"…","sandbox":true}` | clients:write | `201` with the client. `sandbox` defaults to `true`. A production client (`"sandbox":false`) needs the operator's permission for this partner (`403` otherwise). A client never changes between sandbox and production. A partner has at most 10 000 clients, 100 of them sandbox ones (`409` beyond: each client has its own quotas). |
 | `GET /v1/partner/clients?sandbox=&status=&after=&limit=` | clients:read | Oldest first; `status` `active` or `suspended`; the next page with `after` = `next_after`; `limit` 1 to 200 (default 50). |
 | `GET /v1/partner/clients/{id}` | clients:read | |
 | `PATCH /v1/partner/clients/{id}` `{"name":"…"}` | clients:write | Only the name can change. |
 | `POST /v1/partner/clients/{id}/suspend` | clients:write | Every key of the client stops with its next request. Documents already accepted are still sent and reported: they are tax records. |
-| `POST /v1/partner/clients/{id}/reactivate` | clients:write | The keys work again. |
+| `POST /v1/partner/clients/{id}/reactivate` | clients:write | The keys work again, unless the operator suspended the client too: the operator's suspension is its own, and only the operator lifts it (`403` here). |
 
 A client: `{"id","name","sandbox","status":"active|suspended","created_at"}`.
 
@@ -103,15 +103,16 @@ Every client route answers `404` for a client of another partner, exactly as for
 
 | Call | Scope | |
 | ---- | ----- | - |
-| `POST /v1/partner/clients/{id}/keys` `{"scopes":[…],"label":"…"}` | keys:write | `201` `{"id","key","scopes","label","sandbox"}`. The key is shown **once**. A sandbox client's keys start `fasp_test_`. A client has at most 100 live keys, those in a rotation's grace counted (`409` beyond: revoke unused ones). |
+| `POST /v1/partner/clients/{id}/keys` `{"scopes":[…],"label":"…"}` | keys:write | `201` `{"id","key","scopes","label","sandbox"}`. The key is shown **once**. A sandbox client's keys start `fasp_test_`. A client has at most 100 live keys, those in a rotation's grace counted (`409` beyond: revoke unused ones; a rotation is not refused for it). |
 | `GET /v1/partner/clients/{id}/keys` | clients:read | Metadata only: `id`, `scopes`, `label`, `created_at`, `last_used_at`, `revoked_at`, `active`. |
-| `POST /v1/partner/clients/{id}/keys/{key_id}/rotate` `{"grace_seconds":3600}` | keys:write | A new key with the same scopes and label (`201`, `replaces`, `replaced_key_works_until`). The old key keeps working for `grace_seconds` (0 to 604 800; default 0, an empty body is fine). |
+| `POST /v1/partner/clients/{id}/keys/{key_id}/rotate` `{"grace_seconds":3600}` | keys:write | A new key with the same scopes and label (`201`, `replaces`, `replaced_key_works_until`: when the old key stops, as recorded). The old key keeps working for `grace_seconds` (0 to 604 800; default 0, an empty body is fine). A key is replaced once: during its grace period another rotation is `409` (a retry or a concurrent call makes no second replacement); revoke it to end the grace period at once. |
 | `DELETE /v1/partner/clients/{id}/keys/{key_id}` | keys:write | Revoked at once (`204`). |
 
 Scopes are the client API's (`documents:write`, `documents:read`, `participants:write`, `participants:read`,
 `webhooks:write`, `archive:read`). A partner can grant only the scopes the operator allowed it
-(`grantable_scopes`; all six by default): anything wider is `403`, an unknown scope `400`. A rotation checks again,
-so a key cannot outlive a narrowing of what the partner may grant.
+(`grantable_scopes`; all six by default): anything wider is `403`, an unknown scope `400`. When the operator narrows
+what a partner may grant, the working keys of its clients lose the scopes it may no longer grant at once, so a key
+cannot outlive a narrowing (a rotation checks again too).
 
 ```sh
 curl -sS $ASP_API/v1/partner/clients/$SANDBOX_CLIENT_ID/keys -H "Authorization: Bearer $PARTNER_KEY" \
@@ -182,7 +183,7 @@ participant's verification. A production client without a verified participant c
 
 | Call | Scope | |
 | ---- | ----- | - |
-| `GET /v1/partner/usage?from=YYYY-MM-DD&to=YYYY-MM-DD` | clients:read | Every client's documents in the range and the total: `{"from","to","clients":[{"client_id","name","sandbox","outbound","outbound_rejected","inbound","inbound_rejected"}],"total":{…}}`. `to` exclusive, at most 366 days. |
+| `GET /v1/partner/usage?from=YYYY-MM-DD&to=YYYY-MM-DD` | clients:read | Every client's documents in the range and the totals: `{"from","to","clients":[{"client_id","name","sandbox","outbound","outbound_rejected","inbound","inbound_rejected"}],"total":{…},"sandbox_total":{…}}`. `total` counts production clients only (what a bill is made from), `sandbox_total` the sandbox clients. `to` exclusive, at most 366 days. |
 | `GET /v1/partner/clients/{id}/usage?from=&to=&period=day\|week\|month` | clients:read | One client by period, as `GET /v1/usage` answers it ([API.md](API.md)). |
 
 ```sh
@@ -202,7 +203,7 @@ Events (each `data` has the `client_id`):
 | ----- | ---- | ------ |
 | `key.created` | a key of one of your clients was issued (by you or the operator) | `key_id`, `scopes` |
 | `key.revoked` | a key was revoked, or rotated (then `revoked_at` is the end of the grace period) | `key_id`, `revoked_at` |
-| `client.suspended`, `client.reactivated` | by you or the operator | – |
+| `client.suspended`, `client.reactivated` | by you or the operator | `by` (`partner` or `operator`), `status` (`active` or `suspended`: the keys work only when neither suspension holds) |
 | `participant.verified` | the operator verified a participant | `participant_id`, `identifier`, `status`, `status_detail` |
 | `participant.registered`, `participant.failed` | the SML registration succeeded or failed for good | the same |
 | `participant.rejected` | the operator refused a participant | `participant_id`, `identifier`, `reason` |
@@ -225,9 +226,9 @@ Errors are the client API's JSON: `{"error":"<code>","message":"<text>"}`.
 | ------ | ------- | ------- |
 | `400` | `bad_request` | A malformed value: name, label or evidence too long, an unknown scope, a bad identifier, date or cursor, `grace_seconds` over 604 800. |
 | `401` | `unauthorized` | No key, a wrong or revoked key, a key of another kind, a disabled partner. Always the same answer. |
-| `403` | `forbidden` | The key lacks the scope; a production client without the operator's permission; a client-key scope the partner may not grant. |
+| `403` | `forbidden` | The key lacks the scope; a production client without the operator's permission; a client-key scope the partner may not grant; reactivating a client the operator suspended. |
 | `404` | `not_found` | No such client or key, or one of another partner. |
-| `409` | `conflict` | The participant is already this client's, or another company's verified participant; the partner's 10 000 clients or the client's 100 live keys are reached. |
+| `409` | `conflict` | The participant is already this client's, or another company's verified participant; the key is already being replaced (in its grace period); the partner's 10 000 clients (100 sandbox ones) or the client's 100 live keys are reached. |
 | `413` | `payload_too_large` | A body over 64 KiB. |
 | `415` | `unsupported_media_type` | Not `application/json`. |
 | `422` | `bad_request` | A body that is not the expected JSON, including any field the call does not name (`sandbox` or `partner_id` on a rename, `status` on a participant): nothing is set that the call does not name. |
@@ -241,11 +242,11 @@ fiscenvo-asp partner-create "Desert ERP"                       # prints the part
 fiscenvo-asp partner-key-create <partner-id> [scope,...] [label]  # prints the key once
 fiscenvo-asp partner-key-revoke <key-id>
 fiscenvo-asp partner-set <partner-id> production on|off       # may it create production clients
-fiscenvo-asp partner-set <partner-id> scopes documents:write,documents:read,participants:read
-fiscenvo-asp partner-set <partner-id> disabled on|off         # its keys stop; its clients keep working
+fiscenvo-asp partner-set <partner-id> scopes documents:write,documents:read,participants:read  # its clients' keys too
+fiscenvo-asp partner-set <partner-id> disabled on|off         # its keys and webhook stop; its clients keep working
 fiscenvo-asp partner-list | partner-show <partner-id> | partner-audit <partner-id> [count]
 fiscenvo-asp client-create <name> [sandbox|production] [partner-id]
-fiscenvo-asp client-suspend <client-id> | client-reactivate <client-id>
+fiscenvo-asp client-suspend <client-id> | client-reactivate <client-id>  # the operator's own suspension
 fiscenvo-asp key-create <client-id> [scope,...] [label] | key-revoke <key-id>
 fiscenvo-asp participant-pending                               # claims waiting, with the partner's evidence
 fiscenvo-asp participant-verify <participant-id>
@@ -253,5 +254,6 @@ fiscenvo-asp participant-reject <participant-id> <reason>
 fiscenvo-asp sandbox-cleanup
 ```
 
-Disabling a partner stops its keys, not its clients: the companies are taxable persons with documents in flight;
-suspend them one by one if that is what the contract says.
+Disabling a partner stops its keys and its webhook (events still queued are not delivered, and none are queued while
+it is disabled), not its clients: the companies are taxable persons with documents in flight; suspend them one by
+one if that is what the contract says.

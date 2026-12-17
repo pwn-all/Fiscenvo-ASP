@@ -128,30 +128,53 @@ pub async fn pool(url: &str, cfg: &config::Cluster) -> Result<PgPool, String> {
         .map_err(|e| format!("database: {e}"))
 }
 
-/// The schema migrations; run them with [`migrate`], which locks (sqlx's own lock is off, see there).
+/// The schema migrations; run them with [`migrate`], which locks (sqlx's own lock is off, see there). Migrations
+/// of a later release already applied are left alone: the previous release still starts on the newer schema (a
+/// rolling upgrade, a rollback).
 pub static MIGRATOR: sqlx::migrate::Migrator =
-    sqlx::migrate::Migrator { locking: false, ..sqlx::migrate!("./migrations") };
+    sqlx::migrate::Migrator { locking: false, ignore_missing: true, ..sqlx::migrate!("./migrations") };
 
-/// Applies the migrations (all, or up to `target`). Processes that start at once take turns under an advisory
-/// lock that is polled, not awaited: sqlx's own lock waits inside a statement, and CREATE INDEX CONCURRENTLY
-/// (0010, 0012), run while holding the lock, waits for every older statement to finish, so the two deadlocked.
+/// How long [`migrate`] waits for another process's migrations before it gives up (the process exits; a deploy
+/// starts it again).
+pub const MIGRATION_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// Applies the migrations (all, or up to `target`); see [`migrate_with`].
 pub async fn migrate(pool: &PgPool, target: Option<i64>) -> Result<(), String> {
+    migrate_with(pool, target, MIGRATION_LOCK_WAIT).await
+}
+
+/// [`migrate`], waiting at most `wait` for another process's migrations. Processes that start at once take turns
+/// under an advisory lock that is polled, not awaited: sqlx's own lock waits inside a statement, and CREATE INDEX
+/// CONCURRENTLY (0010, 0012), run while holding the lock, waits for every older statement to finish, so the two
+/// deadlocked. The wait is logged every 10 s.
+pub async fn migrate_with(pool: &PgPool, target: Option<i64>, wait: std::time::Duration) -> Result<(), String> {
     const LOCK: i64 = 0x6173_705f_6d69_6772; // "asp_migr"
     let e = |e: &dyn std::fmt::Display| format!("migrations: {e}");
     let mut conn = pool.acquire().await.map_err(|x| e(&x))?;
+    // The lock belongs to this session: the connection is closed afterwards, which releases it, and never goes
+    // back to the pool (after an error, or when this future is dropped) holding it.
+    conn.close_on_drop();
+    let started = std::time::Instant::now();
+    let mut told = started;
     while !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
         .bind(LOCK)
         .fetch_one(&mut *conn)
         .await
         .map_err(|x| e(&x))?
     {
+        if started.elapsed() >= wait {
+            return Err(e(&format!("another process held the migration lock for {} s; giving up", wait.as_secs())));
+        }
+        if told.elapsed() >= std::time::Duration::from_secs(10) {
+            told = std::time::Instant::now();
+            tracing::info!(waited_secs = started.elapsed().as_secs(), "waiting for another process's migrations");
+        }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
     let ran = match target {
         Some(v) => MIGRATOR.run_to(v, &mut *conn).await,
         None => MIGRATOR.run(&mut *conn).await,
     };
-    let _ = sqlx::query("SELECT pg_advisory_unlock($1)").bind(LOCK).execute(&mut *conn).await;
     ran.map_err(|x| e(&x))
 }
 
@@ -182,9 +205,10 @@ impl AppState {
                 .await
                 .ok()
                 .flatten();
-            if applied.map(|a| a.0) != Some(latest) {
+            // A newer schema is fine (the next release migrated first); an older one lacks what this release uses.
+            if applied.is_none_or(|a| a.0 < latest) {
                 return Err(format!(
-                    "the database schema is not at version {latest}: run `fiscenvo-asp migrate` first (docs/DEPLOYMENT.md)"
+                    "the database schema is older than version {latest}: run `fiscenvo-asp migrate` first (docs/DEPLOYMENT.md)"
                 ));
             }
         }

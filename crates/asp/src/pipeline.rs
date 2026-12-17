@@ -161,15 +161,16 @@ pub async fn transition_in(
 /// The operator's retry of a document whose sending or FTA reporting ran out of attempts (`fiscenvo-asp
 /// document-retry`), in one transaction: `failed` before any receipt goes back to `validated` with a new send job,
 /// an FTA report that `failed` back to `pending` with a new report job, each with its event and webhook. The only
-/// way out of a final `failed`. A new job keeps the receiver's earlier refusals of the same message (a duplicate
-/// notice then still means "refused", not "delivered"). Returns the job kinds queued (none: nothing to retry).
+/// way out of a final `failed`. The receiver's earlier refusals of the same message stay recorded (`peer_refusals`,
+/// by message: a duplicate notice then still means "refused", not "delivered"). Returns the job kinds queued (none:
+/// nothing to retry).
 pub async fn retry(st: &AppState, id: Uuid) -> Result<Vec<&'static str>, sqlx::Error> {
     let mut tx = st.db.begin().await?;
     let row: Option<(Uuid, bool, bool, bool)> = sqlx::query_as(
         "SELECT client_id, report_only,
                 direction = 'outbound' AND state = 'failed' AND receipt IS NULL
                   AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'send' AND ref_id = d.id AND done_at IS NULL),
-                fta_state = 'failed'
+                fta_state = 'failed' AND tdd_receipt IS NULL
                   AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'report' AND ref_id = d.id AND done_at IS NULL)
          FROM documents d WHERE id = $1 FOR UPDATE",
     )
@@ -197,15 +198,6 @@ pub async fn retry(st: &AppState, id: Uuid) -> Result<Vec<&'static str>, sqlx::E
         }
         let (state, fta): (String, String) = sqlx::query_as(sql).bind(id).fetch_one(&mut *tx).await?;
         enqueue_in(&mut tx, job, id, 0).await?;
-        sqlx::query(
-            "UPDATE jobs SET peer_refused = true WHERE kind = $1 AND ref_id = $2 AND done_at IS NULL
-               AND (EXISTS (SELECT 1 FROM jobs WHERE kind = $1 AND ref_id = $2 AND peer_refused)
-                    OR EXISTS (SELECT 1 FROM job_history WHERE kind = $1 AND ref_id = $2 AND peer_refused))",
-        )
-        .bind(job.0)
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
         let now = Current { client_id, state: &state, fta_state: &fta, report_only };
         event_in(&mut tx, st, id, label, &now, Some("retried by the operator after the attempts ran out")).await?;
         queued.push(job.0);
@@ -516,7 +508,7 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
         }
         Err(_) => Default::default(),
     };
-    if let Ok(u) = &checked {
+    if checked.is_ok() {
         // A client may only send as a participant it registered, verified and in the SML (a sandbox account: one
         // of its sandbox participants).
         let owned: Option<(Uuid,)> = sqlx::query_as(
@@ -531,9 +523,6 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
             return Err(ApiError::forbidden(format!(
                 "{sender} is not a registered participant of this account (POST /v1/participants, then the operator's verification)"
             )));
-        }
-        if sandbox {
-            crate::sandbox::check_number(st, client, &sender, u).await?;
         }
     }
     let report_only = checked.is_ok() && st.cfg.report_only_endpoints.iter().any(|e| e.eq_ignore_ascii_case(&receiver));
@@ -555,6 +544,17 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
     let mut committing = false;
     let result: Result<Option<ApiResult<(bool, Value)>>, ApiError> = async {
     let mut tx = st.db.begin().await?;
+    if sandbox {
+        if !crate::sandbox::quota_in(&mut tx, st, client).await? {
+            drop(tx);
+            return Ok(Some(Err(crate::sandbox::refuse(st, client).await)));
+        }
+        if let Some(u) = u
+            && let Err(e) = crate::sandbox::check_number_in(&mut tx, client, &sender, u).await
+        {
+            return Ok(Some(Err(e)));
+        }
+    }
     let inserted = sqlx::query(
         "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, number, doc_uuid, issue_date, sender, receiver, doctype, process, idempotency_key, request_sha256, payload, sbdh_instance_id, retain_until, report_only, pint_version, sandbox)
          VALUES ($1, $2, 'outbound', 'received', 'pending', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
@@ -645,7 +645,10 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
                 c.transmission_deadline_days,
                 &c.business_holidays,
             ) {
-                crate::metrics::inc(&st.metrics.late_transmissions);
+                // A sandbox document is no tax record: it stays out of the production counters.
+                if !sandbox {
+                    crate::metrics::inc(&st.metrics.late_transmissions);
+                }
                 let note = format!(
                     "transmitted after the deadline: issued {}, last day {last} ({} Business Days, MD 197/2026); sent and reported all the same",
                     u.issue_date, c.transmission_deadline_days
@@ -688,9 +691,11 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
         }
     }
     st.wake.notify_one();
-    crate::metrics::inc(&st.metrics.submitted);
-    if checked.is_err() {
-        crate::metrics::inc(&st.metrics.rejected);
+    if !sandbox {
+        crate::metrics::inc(&st.metrics.submitted);
+        if checked.is_err() {
+            crate::metrics::inc(&st.metrics.rejected);
+        }
     }
     Ok((true, view(st, client, id, false).await?))
 }
@@ -777,6 +782,8 @@ pub enum Received {
     NotServiced,
     /// An identifier reused for different content.
     Conflict(&'static str),
+    /// A sandbox account's daily quota is used up (simulated inbound documents only).
+    OverQuota,
 }
 
 /// An earlier receipt of this MessageId from this access point: the same message again, or a reuse.
@@ -891,6 +898,9 @@ async fn store_inbound(
         drop(tx);
         return Ok(seen_before(st, m).await?.unwrap_or(Received::Duplicate));
     }
+    if sandbox && !crate::sandbox::quota_in(&mut tx, st, client).await? {
+        return Ok(Received::OverQuota);
+    }
     let inserted = sqlx::query(
         "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, number, doc_uuid, issue_date, sender, receiver, doctype, process, request_sha256, payload, sbdh_instance_id, as4_message_id, retain_until, peer_ap, mls_to, pint_version, sandbox)
          VALUES ($1, $2, 'inbound', 'received', 'pending', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
@@ -985,7 +995,9 @@ async fn store_inbound(
     *committing = true;
     tx.commit().await?;
     st.wake.notify_one();
-    crate::metrics::inc(&st.metrics.received);
+    if !sandbox {
+        crate::metrics::inc(&st.metrics.received);
+    }
     Ok(Received::Stored)
 }
 

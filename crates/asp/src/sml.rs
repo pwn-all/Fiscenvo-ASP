@@ -178,7 +178,6 @@ pub async fn manage(st: &AppState, create: bool, p: &Id) -> Result<&'static str,
     if net::in_sandbox() {
         return Err((false, crate::sandbox::REFUSED.into()));
     }
-    crate::sandbox::sml_guard(st, p).await?;
     if st.cfg.sml_smp_id.is_none() {
         return Ok(
             "SML registration is not configured (SML_SMP_ID, SMP_CERT_PATH, SMP_KEY_PATH); recorded locally only",
@@ -299,7 +298,6 @@ pub async fn migrate(st: &AppState, p: &Id, step: Migration, key: &str) -> Resul
     if !valid_key(key) {
         return Err((false, "invalid SML migration key (see docs/OPERATIONS.md)".into()));
     }
-    crate::sandbox::sml_guard(st, p).await?;
     let client = Client::new(st).map_err(|e| (false, e))?;
     let (op, action) = match step {
         Migration::Prepare => ("PrepareMigrationRecord", "prepareMigrateIn"),

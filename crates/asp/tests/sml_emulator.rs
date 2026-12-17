@@ -331,6 +331,30 @@ async fn migration_requires_the_old_smps_key_and_switches_dns_once() {
 }
 
 #[tokio::test]
+async fn a_sandbox_account_holding_the_tin_does_not_block_the_real_companys_migration_in() {
+    let server = Server::start().await;
+    let old = need_db!(server.env("sml_from_sb", "old").await);
+    let new = server.env("sml_to_sb", "new").await.unwrap();
+    register(&old).await;
+    register(&new).await;
+    let (_, from) = pending(&old).await;
+    old.run_jobs().await;
+    // At the new provider, a sandbox account uses the same TIN (any TIN is allowed there).
+    let (_, pkey) = new.partner("Desert ERP", false).await;
+    new.sandbox_client(&pkey, "Falcon (test)").await;
+    let (b, to) = claim(&new).await;
+    command(&old, "participant-migrate-out", &[&from]).await.unwrap();
+    let key = server.state.lock().unwrap().keys[SELLER].clone();
+    let file = std::env::temp_dir().join(format!("sml-{}", Uuid::new_v4()));
+    std::fs::write(&file, format!("{key}\n")).unwrap();
+    let migrated = command(&new, "participant-migrate-in", &[&to, file.to_str().unwrap()]).await;
+    std::fs::remove_file(&file).unwrap();
+    migrated.unwrap();
+    status(&new, &b, &to, "registered", "migrated in").await;
+    assert_eq!(server.state.lock().unwrap().owners[SELLER], "new");
+}
+
+#[tokio::test]
 async fn operator_binary_uses_the_smp_identity_and_only_trusts_the_test_server_when_configured() {
     let server = Server::start().await;
     let env = need_db!(server.env("sml_binary", "old").await);

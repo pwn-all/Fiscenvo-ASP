@@ -194,6 +194,23 @@ async fn services_start_only_on_a_current_schema_and_production_refuses_developm
     AppState::connect(cfg.clone(), Service::Migrate).await.unwrap();
     AppState::connect(cfg.clone(), Service::Cli).await.unwrap();
     AppState::connect(cfg.clone(), Service::Api).await.unwrap();
+    // The next release migrated first (a rolling upgrade), or was rolled back: this release still starts and
+    // migrates on the newer schema.
+    let migrated = connect(cfg.cluster.database_direct_url.as_ref().unwrap().0.as_str()).await;
+    sqlx::query("INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (99999, 'a later release', true, '\\x00', 0)")
+        .execute(&migrated)
+        .await
+        .unwrap();
+    for s in [Service::Api, Service::Ap, Service::Smp, Service::Worker, Service::Migrate] {
+        AppState::connect(cfg.clone(), s).await.unwrap_or_else(|e| panic!("{s:?}: {e}"));
+    }
+    // A migration that waits for another process's lock says so and gives up in time.
+    let mut other = migrated.acquire().await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock(x'6173705f6d696772'::bigint)").execute(&mut *other).await.unwrap();
+    let e = fiscenvo_asp::migrate_with(&migrated, None, std::time::Duration::from_millis(500)).await.unwrap_err();
+    assert!(e.contains("migration lock"), "{e}");
+    other.close().await.unwrap();
+    fiscenvo_asp::migrate(&migrated, None).await.unwrap();
     // Production: our own certificate must chain to the configured Peppol CA (a development certificate does not).
     let mut prod = cfg.clone();
     prod.stage = fiscenvo_asp::config::Stage::Production;

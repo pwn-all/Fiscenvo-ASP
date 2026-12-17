@@ -86,7 +86,7 @@ A partner (an ERP or accounting vendor reselling the service) onboards its custo
 ```sh
 fiscenvo-asp partner-create "Desert ERP"                     # after the reseller contract; prints the id
 fiscenvo-asp partner-key-create <partner-id>                 # all partner scopes; prints the key once
-fiscenvo-asp partner-set <partner-id> scopes documents:write,documents:read,participants:read   # optional narrowing
+fiscenvo-asp partner-set <partner-id> scopes documents:write,documents:read,participants:read   # optional narrowing (its clients' keys too)
 fiscenvo-asp partner-set <partner-id> production on          # once its sandbox integration passed (go-live list)
 fiscenvo-asp partner-list ; fiscenvo-asp partner-audit <partner-id> 100
 ```
@@ -95,7 +95,8 @@ A new partner can create sandbox companies only. Allow production when its integ
 have vetted it as a reseller; each production company is still checked at its participant's verification.
 Suspected leak of a partner key: `partner-key-revoke <key-id>` (it stops at once), then read `partner-audit` for the
 keys it issued (`key.create`) and revoke those with `key-revoke`. `partner-set <id> disabled on` stops every key of
-the partner; its companies keep working (suspend them with `client-suspend` if the contract ends).
+the partner and its webhook; its companies keep working (suspend them with `client-suspend` if the contract ends;
+the partner cannot lift that suspension).
 
 Development stack (self-signed certificates, fake FTA corner 5, everything on localhost):
 
@@ -107,10 +108,15 @@ docker compose --env-file secrets/.env.dev --profile dev up --build
 ### Migrations
 
 `fiscenvo-asp migrate` applies the migrations under an advisory lock it polls, so several processes may start at
-once. Migrations 0010, 0012, 0015, 0016 and 0018 build indexes (on `documents`, `clients`, `participants`) with
+once; one that waits logs "waiting for another process's migrations" every 10 s and gives up after 15 minutes
+(start it again once the other is done). Migrations of a later release are left alone, so the previous release
+still starts on the newer schema (a rolling upgrade, a rollback). Migrations 0010, 0012, 0015, 0016 and 0018 build indexes (on `documents`, `clients`, `participants`) with
 `CREATE INDEX CONCURRENTLY`: writes go on, and the build waits for transactions older than itself (a long report
 query delays it). 0011 and 0017 then swap indexes and check a foreign key with `lock_timeout` set (a lock they wait
-for longer than 5 s fails them; run `migrate` again). If a concurrent build fails, PostgreSQL leaves an invalid
+for longer than 5 s fails them; run `migrate` again). 0017 locks several tables in one transaction, so on a live
+database it can also meet a worker locking them the other way round: PostgreSQL then cancels one of the two
+(`deadlock detected`); the migration rolls back whole, run `migrate` again. Migrations from 0019 on lock one
+existing table each (`tests/partitions.rs` checks it). If a concurrent build fails, PostgreSQL leaves an invalid
 index behind and `migrate` reports the error; then:
 
 ```sh
@@ -119,9 +125,15 @@ psql "$DATABASE_URL" -c "DROP INDEX CONCURRENTLY documents_outbound_number_live"
 fiscenvo-asp migrate
 ```
 
+A concurrent build runs outside a transaction and is recorded as applied after it: when the connection is lost
+between the two, the index is there (and valid) but the migration is not recorded, and the next `migrate` fails with
+`relation "…" already exists`. Drop that index the same way (`DROP INDEX CONCURRENTLY <name>`) and run `migrate`
+again; it builds it anew and records it.
+
 0010 makes outbound invoice numbers unique among production documents created from 2026-12-16 on (0007 makes them
 unique from the moment it is applied). It fails for a duplicate only where two accepted documents with the same
-issuer, kind and number were stored on that day before 0007 was applied; otherwise a failure means a long
+issuer, kind and number were stored from that day until 0007 was applied (a database that ran a release without
+0007 on or after that day; the published repository has 0007 to 0018 from its first commit); otherwise a failure means a long
 transaction or a lock timeout, and running `migrate` again completes it. To look for duplicates: `SELECT lower(sender), kind, number, count(*) FROM documents WHERE direction = 'outbound' AND
 state <> 'rejected' AND number IS NOT NULL AND created_at >= '2026-12-16' GROUP BY 1, 2, 3 HAVING count(*) > 1`.
 Never edit a tax record to make an index build. Before creating the first partner or sandbox account, roll every
@@ -293,7 +305,8 @@ the region per client in the contract.
   `asp_jobs_due`, `asp_jobs_ready`, `asp_jobs_running`, `asp_jobs_oldest_ready_seconds`, `asp_jobs_dead`,
   `asp_partitions_ahead_days`, `asp_fta_reports_overdue` (take the max across workers, not the sum). Every listener
   counts `asp_connections_refused_total` and `asp_slow_clients_cut_total`; `asp_documents_late_total` counts
-  submissions after the 14-Business-Day transmission deadline.
+  submissions after the 14-Business-Day transmission deadline. Sandbox documents count in none of the document
+  counters (`asp_documents_*`): they are no tax records.
 * Also: `asp_certificate_expiry_seconds{certificate="ap"|"smp"}` (seconds until our certificates expire,
   negative once expired), `asp_log_lines_dropped_total` (log lines lost to a full disk or a closed stderr: the
   service keeps running). Every failed AS4 attempt counts in `asp_as4_send_failed_total`, an unreachable or
@@ -354,9 +367,10 @@ answers again after an outage, everything waiting for it is due at once instead 
 * **A document whose attempts ran out** (`state` or `fta_state` `failed`, the job a dead letter): once the
   receiver or corner 5 answers again, `fiscenvo-asp document-retry <document-id>` moves a sending that failed
   before delivery back to `validated` and an FTA report that failed back to `pending`, with an event and a webhook,
-  and queues the job again (in one transaction). A receiver's earlier refusal of the same message is kept: if it
-  then answers EBMS:4001, the document fails again with that reason. A document already delivered, rejected by
-  its receiver's MLS after delivery, or whose job is still running is left alone (the command says so). Inserting
+  and queues the job again (in one transaction). A receiver's earlier signed refusal of the same message stays recorded
+  (`peer_refusals`, kept with the document): if it then answers EBMS:4001, the document fails again with that
+  reason. A document already delivered, an FTA report corner 5 already gave its receipt for, one rejected by its
+  receiver's MLS after delivery, or one whose job is still running is left alone (the command says so). Inserting
   a job by hand does not leave `failed`.
 * **A worker or node lost:** nothing to do; its jobs are taken over when their leases expire and the leader lease
   moves to another worker (`asp_leader_terms_total`). If every worker is down, the queue grows

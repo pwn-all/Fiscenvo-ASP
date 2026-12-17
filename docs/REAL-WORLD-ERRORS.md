@@ -94,7 +94,7 @@ service's own checks catch every one of them; the test fails if one is caught on
 | -- | ------ | ------------------ | ---- |
 | RW-30 | signed EBMS:0001, 0003, 0007, 0009, 0010, 0101, 0103, 0303, and 0004 with `PEPPOL:NOT_SERVICED` | final: the document `failed`, the code in the reason | `rw30_…` |
 | RW-30 | signed EBMS:0004 without `PEPPOL:NOT_SERVICED` (the receiver's backend failed), 0005, 0006, 0201, 0202, 0301; EBMS:0102 (usually our cached copy of its certificate after it rotated keys) | retried with backoff | `rw30_…` |
-| RW-31 | signed **EBMS:4001 DuplicateDetected** for our repeat [phase4-402] | after an attempt without an answer (the receipt was lost): `sent`, the signed notice kept as evidence; after an attempt the receiver refused: final, with the reason | `rw30_…` |
+| RW-31 | signed **EBMS:4001 DuplicateDetected** for our repeat [phase4-402] | after an attempt without an answer (the receipt was lost) or with an unsigned error: `sent`, the signed notice kept as evidence; after an attempt the receiver refused with a signed error: final, with the reason. The refusal is recorded by message when it arrives: it holds after the database failed before the attempt was recorded, after the operator's `document-retry` once the job history is gone, and for each monthly report apart | `rw30_…`, `rw31_…` |
 | RW-32 | unsigned errors, HTTP 5xx pages, HTML with 200, half answers, resets, hangs | retried with backoff, never final, never evidence | `chaos::a_receiving_access_point_that_is_down_…`, `owasp_api_top10::api10_…` |
 | RW-33 | the receiver's certificate expired (its SMP still publishes it) | retried until it renews (2–3 days of attempts), not failed at once | `chaos::a_receivers_expired_certificate_…` |
 

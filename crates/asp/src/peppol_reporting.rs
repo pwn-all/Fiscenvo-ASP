@@ -166,7 +166,7 @@ pub async fn send(st: &AppState, job: &crate::jobs::Job) -> Outcome {
             mls_to: None,
             mls_type: None,
         };
-        if let Err(e) = transport::send(
+        let sent = transport::send(
             st,
             (id, root),
             &sender,
@@ -175,10 +175,9 @@ pub async fn send(st: &AppState, job: &crate::jobs::Job) -> Outcome {
             &reporting::process(),
             sbdh::wrap(&h, &xml).into_bytes(),
         )
-        .await
-            && !matches!(e, transport::SendError::Duplicate(_))
-        {
-            // (A duplicate notice: the network already has this report.)
+        .await;
+        // A duplicate notice: the network has this report, unless the receiver refused it before (then it is final).
+        if let Err(e) = crate::jobs::duplicate(st, (id, root), sent).await {
             return e.into();
         }
     }

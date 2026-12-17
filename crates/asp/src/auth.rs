@@ -83,7 +83,7 @@ impl FromRequestParts<AppState> for Caller {
         }
         // A key revoked with a grace period (a rotation, docs/PARTNERS.md) works until then.
         let row: Option<(Uuid, Vec<u8>, Vec<String>, bool, bool)> = sqlx::query_as(
-            "SELECT k.client_id, k.hash, k.scopes, c.disabled, c.sandbox FROM api_keys k JOIN clients c ON c.id = k.client_id
+            "SELECT k.client_id, k.hash, k.scopes, c.disabled OR c.operator_suspended, c.sandbox FROM api_keys k JOIN clients c ON c.id = k.client_id
              WHERE k.id = $1 AND (k.revoked_at IS NULL OR k.revoked_at > now())",
         )
         .bind(&key_id)

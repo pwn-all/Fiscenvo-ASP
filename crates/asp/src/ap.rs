@@ -167,6 +167,8 @@ async fn handle(st: &AppState, inbound: &as4::Inbound, h: &sbdh::Header, payload
         Received::Stored | Received::Duplicate => Ok(()),
         Received::NotServiced => Err(Answer::Refuse(EbmsError::not_serviced())),
         Received::Conflict(why) => Err(Answer::Refuse(EbmsError::value_inconsistent(why))),
+        // Sandbox accounts only; never for a message from the network.
+        Received::OverQuota => Err(Answer::Unavailable("quota".into())),
     }
 }
 
