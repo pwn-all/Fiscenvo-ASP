@@ -1,0 +1,297 @@
+//! The archive: every document, report, receipt and status is kept (sealed) at least `RETENTION_YEARS`
+//! (default 5, UAE VAT record keeping; real-estate records need longer, see docs/OPERATIONS.md). Clients
+//! export their archive as NDJSON; expired documents (and their records) are purged only when
+//! `PURGE_EXPIRED=true`; operational records go after their own retention regardless.
+
+use axum::extract::State;
+use axum::http::header;
+use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use serde::Deserialize;
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::auth::Caller;
+use crate::error::{ApiError, ApiResult, Params};
+
+#[derive(Deserialize)]
+pub struct Range {
+    from: String,
+    to: String,
+}
+
+pub(crate) fn date(s: &str) -> ApiResult<time::OffsetDateTime> {
+    time::Date::parse(s, time::macros::format_description!("[year]-[month]-[day]"))
+        .map(|d| d.midnight().assume_utc())
+        .map_err(|_| ApiError::bad_request("from and to are YYYY-MM-DD"))
+}
+
+/// Exports one client may have in progress, cluster-wide, and how long one may run (split longer ranges).
+const EXPORTS_PER_CLIENT: u32 = 2;
+const EXPORT_MAX: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// GET /v1/archive/export?from=YYYY-MM-DD&to=YYYY-MM-DD (to exclusive, at most 366 days): one JSON object
+/// per line with the document, its Tax Data Document, its AS4 receipt (base64) and its events. Streamed: one
+/// document is in memory at a time, however large the archive, and no database connection is held while the
+/// client reads (each document is fetched by a short keyset query). The export keeps its request slot until
+/// it ends; it is cut off when the client reads slower than BODY_MIN_RATE (after HEADER_READ_TIMEOUT_SECS) or
+/// after an hour.
+pub async fn export(State(st): State<AppState>, c: Caller, Params(r): Params<Range>) -> ApiResult<Response> {
+    c.require("archive:read")?;
+    let (from, to) = (date(&r.from)?, date(&r.to)?);
+    if to <= from || to - from > time::Duration::days(366) {
+        return Err(ApiError::bad_request("the range must be positive and at most 366 days"));
+    }
+    let key = format!("export:{}", c.client_id);
+    let Some(slot) = crate::limits::acquire(&st, &key, EXPORTS_PER_CLIENT, EXPORT_MAX).await? else {
+        crate::metrics::inc(&st.metrics.quota_refused);
+        return Err(ApiError::new(
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "this account already has the most archive exports in progress; retry when one ends",
+        ));
+    };
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<String, std::io::Error>>(1);
+    // Set only when every document was written: otherwise the stream ends with an error, so the client sees
+    // the export is incomplete (it cannot always be told through a channel a slow client keeps full).
+    let complete = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done = complete.clone();
+    tokio::spawn(async move {
+        let _slot = slot;
+        let pace = Pace::new(st.cfg.cluster.body_min_rate, st.cfg.cluster.header_read_timeout);
+        let outcome = tokio::time::timeout(EXPORT_MAX, write_lines(&st, c.client_id, from, to, &tx, pace)).await;
+        match outcome {
+            Ok(Ok(())) => done.store(true, std::sync::atomic::Ordering::Release),
+            Ok(Err(e)) => tracing::warn!(error = %e, "archive export cut off"),
+            Err(_) => tracing::warn!("archive export cut off after an hour; a shorter range is needed"),
+        }
+    });
+    let lines = futures_util::stream::unfold(Some(rx), move |rx| {
+        let complete = complete.clone();
+        async move {
+            let mut rx = rx?;
+            match rx.recv().await {
+                Some(line) => Some((line, Some(rx))),
+                None if complete.load(std::sync::atomic::Ordering::Acquire) => None,
+                None => Some((Err(std::io::Error::other("export interrupted")), None)),
+            }
+        }
+    });
+    let body = axum::body::Body::from_stream(lines);
+    Ok(([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response())
+}
+
+/// The client's side of an export: it must take what is sent at `rate` bytes a second on average, counting
+/// only the time spent waiting for it, after `grace` (as `server::MinRate` asks of request bodies).
+struct Pace {
+    rate: u64,
+    grace: std::time::Duration,
+    sent: u64,
+    waited: std::time::Duration,
+}
+
+impl Pace {
+    fn new(rate: u64, grace: std::time::Duration) -> Pace {
+        Pace { rate, grace, sent: 0, waited: std::time::Duration::ZERO }
+    }
+
+    /// Sends one line; Ok(false) when the client went away.
+    async fn send(
+        &mut self,
+        out: &tokio::sync::mpsc::Sender<Result<String, std::io::Error>>,
+        line: String,
+    ) -> Result<bool, String> {
+        let len = line.len() as u64;
+        let allowed = match self.rate {
+            0 => EXPORT_MAX,
+            r => (self.grace + std::time::Duration::from_secs_f64(self.sent as f64 / r as f64))
+                .saturating_sub(self.waited),
+        };
+        let started = std::time::Instant::now();
+        let sent = tokio::time::timeout(allowed, out.send(Ok(line))).await;
+        self.waited += started.elapsed();
+        self.sent += len;
+        match sent {
+            Ok(Ok(())) => Ok(true),
+            Ok(Err(_)) => Ok(false),
+            Err(_) => Err("the client reads the export too slowly".into()),
+        }
+    }
+}
+
+#[allow(clippy::type_complexity)]
+type ExportRow = (
+    Uuid,
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    String,
+    Vec<u8>,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    time::OffsetDateTime,
+    Option<Vec<u8>>,
+    Option<String>,
+);
+
+async fn write_lines(
+    st: &AppState,
+    client: Uuid,
+    from: time::OffsetDateTime,
+    to: time::OffsetDateTime,
+    out: &tokio::sync::mpsc::Sender<Result<String, std::io::Error>>,
+    mut pace: Pace,
+) -> Result<(), String> {
+    let b64 = |v: Vec<u8>| base64::engine::general_purpose::STANDARD.encode(v);
+    let mut after: Option<(time::OffsetDateTime, Uuid)> = None;
+    loop {
+        // One document per query, after the last one sent: the connection goes back to the pool at once.
+        let row: Option<ExportRow> = sqlx::query_as(
+            "SELECT id, direction, state, fta_state, number, sender, receiver, payload, tdd, receipt, created_at, tdd_receipt, pint_version FROM documents
+             WHERE client_id = $1 AND created_at >= $2 AND created_at < $3
+               AND ($4::timestamptz IS NULL OR (created_at, id) > ($4, $5))
+             ORDER BY created_at, id LIMIT 1",
+        )
+        .bind(client)
+        .bind(from)
+        .bind(to)
+        .bind(after.map(|a| a.0))
+        .bind(after.map(|a| a.1))
+        .fetch_optional(&st.read_db)
+        .await
+        .map_err(|e| e.to_string())?;
+        let Some((
+            id,
+            direction,
+            state,
+            fta_state,
+            number,
+            sender,
+            receiver,
+            payload,
+            tdd,
+            receipt,
+            created,
+            tdd_receipt,
+            pint,
+        )) = row
+        else {
+            return Ok(());
+        };
+        after = Some((created, id));
+        let open = async |field: &str, s: Option<Vec<u8>>| match s {
+            Some(s) => {
+                st.blobs.get(&st.vault, &format!("doc:{id}:{field}"), &s).await.map(Some).map_err(|e| e.to_string())
+            }
+            None => Ok(None),
+        };
+        let events: Vec<(String, Option<Vec<u8>>, time::OffsetDateTime)> = sqlx::query_as(
+            // Events are never older than their document (a day of slack): only the months from its creation on
+            // are searched (document_events is partitioned by month).
+            "SELECT state, detail, created_at FROM document_events WHERE document_id = $1 AND created_at >= $2 ORDER BY id",
+        )
+        .bind(id)
+        .bind(created - time::Duration::days(1))
+        .fetch_all(&st.read_db)
+        .await
+        .map_err(|e| e.to_string())?;
+        let events: Vec<_> = events
+            .into_iter()
+            .map(|(s, d, at)| json!({ "event": s, "detail": d.and_then(|d| st.vault.open_string(&format!("event:{id}"), &d).ok()), "at": crate::rfc3339(at) }))
+            .collect();
+        let line = json!({
+            "id": id, "direction": direction, "state": state, "fta_state": fta_state, "number": number, "sender": sender, "receiver": receiver,
+            "created_at": crate::rfc3339(created),
+            "document_base64": open("payload", Some(payload)).await?.map(b64),
+            "tdd_base64": open("tdd", tdd).await?.map(b64),
+            "receipt_base64": open("receipt", receipt).await?.map(b64),
+            "tdd_receipt_base64": open("tdd_receipt", tdd_receipt).await?.map(b64),
+            "pint_version": pint,
+            "events": events,
+        });
+        if !pace.send(out, format!("{line}\n")).await? {
+            return Ok(()); // the client went away
+        }
+    }
+}
+
+/// Deletes, when `PURGE_EXPIRED=true`, documents past their retention date (their objects first, then the rows,
+/// in batches: a purge interrupted in between leaves rows whose objects are already gone, and the next run
+/// finishes them) and then whole months of their records (document events, transmissions:
+/// `partitions::drop_expired`). Always, purge or not: operational records past theirs (whole months of webhook
+/// events and job history after RETENTION_OPERATIONAL_DAYS, AS4 duplicate markers after 400 days). A periodic task
+/// of the leader; returns how many documents went.
+pub async fn purge_expired(st: &AppState) -> Result<u64, sqlx::Error> {
+    let mut n = 0;
+    // On by (retain_until, id): a document whose objects cannot be deleted now waits for the next run without
+    // holding up the ones after it.
+    let mut after: Option<(time::OffsetDateTime, Uuid)> = None;
+    loop {
+        if !st.cfg.purge_expired {
+            break;
+        }
+        #[allow(clippy::type_complexity)]
+        let batch: Vec<(
+            Uuid,
+            time::OffsetDateTime,
+            Vec<u8>,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+        )> = sqlx::query_as(
+            "SELECT id, retain_until, payload, tdd, receipt, tdd_receipt FROM documents
+                 WHERE retain_until < now() AND ($1::timestamptz IS NULL OR (retain_until, id) > ($1, $2))
+                 ORDER BY retain_until, id LIMIT 500",
+        )
+        .bind(after.map(|a| a.0))
+        .bind(after.map(|a| a.1))
+        .fetch_all(&st.db)
+        .await?;
+        let Some(last) = batch.last() else { break };
+        after = Some((last.1, last.0));
+        let mut ids = Vec::with_capacity(batch.len());
+        for (id, _, payload, tdd, receipt, tdd_receipt) in batch {
+            let mut gone = true;
+            for column in [Some(payload), tdd, receipt, tdd_receipt].into_iter().flatten() {
+                if let Err(e) = st.blobs.delete(&column).await {
+                    tracing::warn!(%id, error = %e, "retention purge: object not deleted; the document stays for the next run");
+                    gone = false;
+                }
+            }
+            if gone {
+                ids.push(id);
+            }
+        }
+        if !ids.is_empty() {
+            n += sqlx::query("DELETE FROM documents WHERE id = ANY($1)")
+                .bind(&ids)
+                .execute(&st.db)
+                .await?
+                .rows_affected();
+        }
+    }
+    // After the documents: a month of events goes only once none of its documents is left.
+    let dropped = crate::partitions::drop_expired(
+        &st.db,
+        st.cfg.retention_years,
+        st.cfg.cluster.operational_retention_days,
+        st.cfg.purge_expired,
+    )
+    .await?;
+    if !dropped.is_empty() {
+        tracing::info!(?dropped, "partitions past retention dropped");
+    }
+    while sqlx::query(
+        "DELETE FROM as4_received WHERE (peer_ap, message_id) IN
+           (SELECT peer_ap, message_id FROM as4_received WHERE received_at < now() - interval '400 days' LIMIT 5000)",
+    )
+    .execute(&st.db)
+    .await?
+    .rows_affected()
+        == 5000
+    {}
+    Ok(n)
+}

@@ -1,0 +1,103 @@
+# Default deny, then only what each service needs. Adjust the selectors of the ingress controller and the
+# monitoring namespace, and the database / object store addresses, in an overlay.
+#  - api, ap, smp: from the ingress controller on their port; ops (9090) from monitoring only.
+#  - api, ap, worker: out to the Internet on 80/443 except private ranges (other access points, SMPs, CRLs, OCSP
+#    responders, webhooks), the same rule the services enforce themselves against SSRF.
+#  - migrate: the object store's bucket (443, public addresses).
+#  - everyone: DNS and PostgreSQL (or PgBouncer); smp nothing else.
+#  - an object store on a private address (MinIO in the cluster): add a policy in an overlay that allows exactly its
+#    pods or its address, never a whole private range (docs/DEPLOYMENT.md, "Object store").
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: from-ingress-controller
+spec:
+  podSelector:
+    matchExpressions:
+      - { key: app.kubernetes.io/name, operator: In, values: [asp-api, asp-ap, asp-smp] }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: ingress-nginx } }
+      ports:
+        - { port: 8080, protocol: TCP }
+        - { port: 8081, protocol: TCP }
+        - { port: 8082, protocol: TCP }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ops-from-monitoring
+spec:
+  podSelector:
+    matchExpressions:
+      - { key: app.kubernetes.io/name, operator: In, values: [asp-api, asp-ap, asp-smp, asp-worker] }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: monitoring } }
+      ports:
+        - { port: 9090, protocol: TCP }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: to-dns-and-database
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+          podSelector: { matchLabels: { k8s-app: kube-dns } }
+      ports:
+        - { port: 53, protocol: UDP }
+        - { port: 53, protocol: TCP }
+    # PostgreSQL / PgBouncer: replace with your database's address range or its namespace.
+    - to:
+        - ipBlock: { cidr: 10.0.0.0/8 }
+      ports:
+        - { port: 5432, protocol: TCP }
+        - { port: 6432, protocol: TCP }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: to-public-internet
+spec:
+  podSelector:
+    matchExpressions:
+      - { key: app.kubernetes.io/name, operator: In, values: [asp-api, asp-ap, asp-worker] }
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10, 127.0.0.0/8]
+      ports:
+        - { port: 80, protocol: TCP }
+        - { port: 443, protocol: TCP }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: migrate-job
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/name: asp-migrate } }
+  policyTypes: [Egress]
+  egress:
+    # The object store (S3 in a public region): the bucket check. The database is in to-dns-and-database.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10, 127.0.0.0/8]
+      ports:
+        - { port: 443, protocol: TCP }

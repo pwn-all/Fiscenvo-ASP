@@ -1,0 +1,300 @@
+# Development and demonstration stacks. Production differences (TLS on 443, Peppol certificates, real SML/SMP
+# lookup, backups, UAE hosting, Kubernetes) are in docs/OPERATIONS.md and docs/DEPLOYMENT.md.
+#   scripts/dev-setup.sh            # throw-away certificates, keys, secrets/.env.dev and .env.cluster (gitignored)
+#
+# Profile "dev": PostgreSQL, MinIO, everything in one process (`fiscenvo-asp serve`) and a fake FTA corner 5
+# (scripts/quickstart.sh runs it and sends a sample invoice end to end):
+#   docker compose --env-file secrets/.env.dev --profile dev up --build
+#
+# Profile "cluster": the scaled services, each its own replicas on one database and MinIO for the documents:
+#   2x asp-api, 2x asp-ap, 1x asp-smp, 3x asp-worker, PostgreSQL, MinIO, the fake corner 5, and a one-shot
+#   `migrate` (schema and bucket) the services wait for:
+#   ASP_ENV_FILE=secrets/.env.cluster docker compose --env-file secrets/.env.cluster --profile cluster up --build
+#   (client API replicas on 127.0.0.1:18080 and 18081, the SMP on 18082; `--scale worker=N` to change workers)
+#   docker compose --env-file secrets/.env.cluster --profile cluster down -v   # removes the volumes too
+#
+# Profile "pgbouncer" (add to "cluster"): every service reaches PostgreSQL through PgBouncer in transaction-pooling
+# mode (deploy/pgbouncer/pgbouncer.ini); `migrate` still goes to PostgreSQL directly:
+#   ASP_DB_HOST=pgbouncer ASP_DB_PORT=6432 DATABASE_PGBOUNCER=on ASP_ENV_FILE=secrets/.env.cluster \
+#     docker compose --env-file secrets/.env.cluster --profile cluster --profile pgbouncer up -d --build
+#
+# Profile "prod": the scaled services on one host, with real secrets only: the environment file and the secrets
+# directory must be named (no development defaults), PEPPOL_STAGE is forced to production (which refuses every
+# test-stage setting and certificates that do not chain to the Peppol CAs), and the database and object store are
+# yours (DATABASE_URL, S3_* in that file). Put a TLS terminator in front (docs/OPERATIONS.md).
+#   ASP_PROD_ENV_FILE=/etc/fiscenvo-asp/asp.env ASP_SECRETS_DIR=/etc/fiscenvo-asp/secrets ASP_IMAGE=registry/fiscenvo-asp:0.1.0 \
+#     docker compose --profile prod up -d
+
+x-asp: &asp
+  image: fiscenvo-asp:dev
+  env_file:
+    - ${ASP_ENV_FILE:-secrets/.env.dev}
+  volumes:
+    - ./secrets:/run/secrets/asp:ro
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+x-asp-prod: &asp-prod
+  profiles: ["prod"]
+  # Your release image; never the development build (an unset ASP_IMAGE is an invalid reference: nothing starts).
+  image: ${ASP_IMAGE:-SET-ASP_IMAGE-to-your-release-image}
+  # SHUTDOWN_DELAY_SECS + SHUTDOWN_DRAIN_SECS and a margin (Docker's default of 10 s would kill running jobs).
+  stop_grace_period: 90s
+  env_file:
+    - ${ASP_PROD_ENV_FILE:-/nonexistent/set-ASP_PROD_ENV_FILE}
+  environment:
+    PEPPOL_STAGE: production
+    OPS_ADDR: 0.0.0.0:9090
+  volumes:
+    - type: bind
+      source: ${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}
+      target: /run/secrets/asp
+      read_only: true
+      bind: { create_host_path: false }
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+
+x-asp-env: &asp-env
+  # With the "pgbouncer" profile: ASP_DB_HOST=pgbouncer ASP_DB_PORT=6432 DATABASE_PGBOUNCER=on (see the header).
+  DATABASE_URL: postgres://asp:${POSTGRES_PASSWORD}@${ASP_DB_HOST:-db}:${ASP_DB_PORT:-5432}/asp
+  DATABASE_PGBOUNCER: ${DATABASE_PGBOUNCER:-off}
+  DATABASE_DIRECT_URL: postgres://asp:${POSTGRES_PASSWORD}@db:5432/asp
+  OPS_ADDR: 0.0.0.0:9090
+
+services:
+  db:
+    profiles: ["dev", "cluster"]
+    image: public.ecr.aws/docker/library/postgres:18-alpine
+    environment:
+      POSTGRES_DB: asp
+      POSTGRES_USER: asp
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    # Room for every replica's pool (DATABASE_MAX_CONNECTIONS each) in the cluster profile.
+    command: ["postgres", "-c", "max_connections=400"]
+    volumes:
+      # PostgreSQL 18 keeps the cluster in a versioned directory below this path (PGDATA=/var/lib/postgresql/18/docker).
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U asp -d asp"]
+      interval: 5s
+      retries: 20
+
+  asp:
+    <<: *asp
+    profiles: ["dev"]
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    restart: on-failure
+    environment:
+      <<: *asp-env
+      API_ADDR: 0.0.0.0:8080
+      AP_ADDR: 0.0.0.0:8081
+      SMP_ADDR: 0.0.0.0:8082
+    ports:
+      - "127.0.0.1:${ASP_API_PORT:-8080}:8080"   # client API (put TLS in front in production)
+      - "127.0.0.1:${ASP_AS4_PORT:-8081}:8081"   # AS4 (public on 443 behind TLS in production)
+      - "127.0.0.1:${ASP_SMP_PORT:-8082}:8082"   # SMP read API
+      - "127.0.0.1:${ASP_OPS_PORT:-9090}:9090"   # health and metrics, never public
+
+  fake-c5:
+    profiles: ["dev", "cluster"]
+    image: fiscenvo-asp:dev
+    command: ["fake-peer"]
+    environment:
+      FAKE_PEER_ADDR: 0.0.0.0:8090
+      FAKE_PEER_CERT_PATH: /run/secrets/asp/c5.pem
+      FAKE_PEER_KEY_PATH: /run/secrets/asp/c5.key
+      FAKE_PEER_CONFIRM_URL: ${FAKE_C5_CONFIRM_URL:-http://asp:8081/as4}
+      FAKE_PEER_CONFIRM_CERT_PATH: /run/secrets/asp/ap.pem
+    volumes:
+      - ./secrets:/run/secrets/asp:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  # --- profiles "dev" and "cluster": the object store ---
+
+  minio-perms:
+    profiles: ["dev", "cluster"]
+    image: public.ecr.aws/docker/library/alpine:3
+    command: ["chown", "-R", "65532:65532", "/data"]
+    volumes:
+      - miniodata:/data
+
+  minio:
+    profiles: ["dev", "cluster"]
+    image: cgr.dev/chainguard/minio:latest
+    command: ["server", "/data", "--address", ":9000"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-unset}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-unset-unset}
+    volumes:
+      - miniodata:/data
+    depends_on:
+      minio-perms:
+        condition: service_completed_successfully
+    cap_drop: [ALL]
+
+  # --- profile "pgbouncer" (with "cluster"): PgBouncer in transaction-pooling mode in front of PostgreSQL ---
+
+  pgbouncer:
+    profiles: ["pgbouncer"]
+    image: edoburu/pgbouncer:v1.26.1-p1@sha256:9a5a4be613e56b8f6aebe3af91bab83b730108832fa902b82e4c3ff534842680   # PgBouncer 1.26.1
+    volumes:
+      - ./deploy/pgbouncer/pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini:ro
+      - ./secrets/pgbouncer-userlist.txt:/etc/pgbouncer/userlist.txt:ro   # scripts/dev-setup.sh
+    depends_on:
+      db:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    deploy:
+      resources:
+        limits: { cpus: "1", memory: 128M }
+
+  # --- profile "cluster" ---
+
+  migrate:
+    <<: *asp
+    profiles: ["cluster"]
+    build: .
+    command: ["migrate"]
+    restart: on-failure
+    environment:
+      <<: *asp-env
+      # Migrations take a session lock: always to PostgreSQL itself.
+      DATABASE_URL: postgres://asp:${POSTGRES_PASSWORD}@db:5432/asp
+      DATABASE_PGBOUNCER: "off"
+    depends_on:
+      db:
+        condition: service_healthy
+      minio:
+        condition: service_started
+
+  api:
+    <<: *asp
+    profiles: ["cluster"]
+    entrypoint: ["/usr/local/bin/asp-api"]
+    command: []
+    deploy:
+      replicas: 2
+    environment:
+      <<: *asp-env
+      API_ADDR: 0.0.0.0:8080
+    ports:
+      - "127.0.0.1:${ASP_API_PORTS:-18080-18081}:8080"
+      - "127.0.0.1:${ASP_API_OPS_PORTS:-19080-19081}:9090"   # metrics (benchmark), never public
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  ap:
+    <<: *asp
+    profiles: ["cluster"]
+    entrypoint: ["/usr/local/bin/asp-ap"]
+    command: []
+    deploy:
+      replicas: 2
+    environment:
+      <<: *asp-env
+      AP_ADDR: 0.0.0.0:8081
+    ports:
+      - "127.0.0.1:${ASP_AP_PORTS:-18181-18182}:8081"       # AS4 (benchmark of inbound messages)
+      - "127.0.0.1:${ASP_AP_OPS_PORTS:-19181-19182}:9090"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  smp:
+    <<: *asp
+    profiles: ["cluster"]
+    entrypoint: ["/usr/local/bin/asp-smp"]
+    command: []
+    environment:
+      <<: *asp-env
+      SMP_ADDR: 0.0.0.0:8082
+    ports:
+      - "127.0.0.1:${ASP_SMP_PORT:-18082}:8082"
+      - "127.0.0.1:${ASP_SMP_OPS_PORT:-19082}:9090"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  worker:
+    <<: *asp
+    profiles: ["cluster"]
+    entrypoint: ["/usr/local/bin/asp-worker"]
+    command: []
+    deploy:
+      replicas: 3
+      resources:
+        limits:
+          cpus: "${WORKER_CPUS:-8}"   # the benchmark limits workers to show how the worker tier scales
+    environment:
+      <<: *asp-env
+      # About one connection per running job at peak.
+      DATABASE_MAX_CONNECTIONS: ${WORKER_DB_CONNECTIONS:-32}
+    ports:
+      - "127.0.0.1:${ASP_WORKER_OPS_PORTS:-19281-19290}:9090"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  # --- profile "prod" ---
+
+  prod-migrate:
+    <<: *asp-prod
+    command: ["migrate"]
+    restart: on-failure
+
+  prod-api:
+    <<: *asp-prod
+    entrypoint: ["/usr/local/bin/asp-api"]
+    command: []
+    environment:
+      PEPPOL_STAGE: production
+      API_ADDR: 0.0.0.0:8080
+      OPS_ADDR: 0.0.0.0:9090
+    ports: ["127.0.0.1:8080:8080"]
+    depends_on: { prod-migrate: { condition: service_completed_successfully } }
+
+  prod-ap:
+    <<: *asp-prod
+    entrypoint: ["/usr/local/bin/asp-ap"]
+    command: []
+    environment:
+      PEPPOL_STAGE: production
+      AP_ADDR: 0.0.0.0:8081
+      OPS_ADDR: 0.0.0.0:9090
+    ports: ["127.0.0.1:8081:8081"]
+    depends_on: { prod-migrate: { condition: service_completed_successfully } }
+
+  prod-smp:
+    <<: *asp-prod
+    entrypoint: ["/usr/local/bin/asp-smp"]
+    command: []
+    environment:
+      PEPPOL_STAGE: production
+      SMP_ADDR: 0.0.0.0:8082
+      OPS_ADDR: 0.0.0.0:9090
+    ports: ["127.0.0.1:8082:8082"]
+    depends_on: { prod-migrate: { condition: service_completed_successfully } }
+
+  prod-worker:
+    <<: *asp-prod
+    entrypoint: ["/usr/local/bin/asp-worker"]
+    command: []
+    deploy: { replicas: 2 }
+    depends_on: { prod-migrate: { condition: service_completed_successfully } }
+
+volumes:
+  pgdata:
+  miniodata:

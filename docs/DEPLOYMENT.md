@@ -1,0 +1,213 @@
+# Deployment
+
+How to run Fiscenvo ASP at scale: the services, the docker compose `cluster` profile, Kubernetes, the database,
+and what was measured. The design behind it is in [ARCHITECTURE.md](ARCHITECTURE.md), "Scaling"; every variable is
+in [CONFIGURATION.md](CONFIGURATION.md); day-to-day operation in [OPERATIONS.md](OPERATIONS.md).
+
+## The services
+
+| Binary | Listens on | Needs | Replicas |
+| ------ | ---------- | ----- | -------- |
+| `asp-api` | `API_ADDR` (client API), `OPS_ADDR` | database, object store, archive keys, API key pepper; the AP certificate (not its key) | 2 or more behind a load balancer |
+| `asp-ap` | `AP_ADDR` (`POST /as4`), `OPS_ADDR` | database, object store, archive keys, the AP certificate and key | 2 or more behind TLS on 443 (`AP_PUBLIC_URL`) |
+| `asp-smp` | `SMP_ADDR`, `OPS_ADDR` | database, the SMP certificate and key, the AP certificate; no archive keys, pepper or object store | 2 behind TLS on 443 (`SMP_PUBLIC_URL`) |
+| `asp-worker` | `OPS_ADDR` only | database, object store, archive keys, the AP and SMP certificates and keys | 2 or more; scale on queue depth |
+| `fiscenvo-asp migrate` | – | the database directly (not through PgBouncer), the object store | once per release, before the services |
+
+Each binary reads only the secrets in its row (CONFIGURATION.md, "Scaling"): give it no others.
+
+All binaries are in one image (`docker build -t fiscenvo-asp .`, distroless, non-root, read-only); the command picks
+the service (`/usr/local/bin/asp-api` …). Each refuses to start on a schema older than its own (run `migrate` first)
+and on any inconsistent setting.
+
+A rolling upgrade: run `migrate` (migrations only add; the previous release keeps working on the new schema), then
+roll the services in any order. Migrations from 0009 on apply to a live database without long strong locks: each
+sets `lock_timeout` (a migration that would queue behind a long transaction fails and is run again, instead of
+blocking every query), builds indexes on existing tables `CONCURRENTLY`, and adds foreign keys `NOT VALID` first
+(`tests/partitions.rs` checks every new file). 0001-0008 are for an empty database (a fresh installation): they
+take strong locks while they build. A service drains on SIGTERM (readiness fails, requests still served for
+`SHUTDOWN_DELAY_SECS`, then up to `SHUTDOWN_DRAIN_SECS` to finish); workers hand unfinished jobs back.
+
+Upgrading to partners and the sandbox (migrations 0009–0017): roll **every** worker to this release before you
+create the first partner or sandbox account. An older worker knows neither: it would run a sandbox account's jobs
+on the real network and deliver a partner's events to the client's webhook. Migrations 0010, 0012, 0015 and 0016
+build indexes with `CREATE INDEX CONCURRENTLY` (writes go on meanwhile; each waits for transactions older than
+itself). The services
+migrate under an advisory lock that they poll, so two processes starting at once take turns (`asp::migrate`).
+
+## docker compose: the `cluster` profile
+
+On one machine, for testing the scaled setup and for the benchmark: PostgreSQL, MinIO, 2× `asp-api`, 2× `asp-ap`,
+1× `asp-smp`, 3× `asp-worker`, the fake corner 5, and the one-shot `migrate` (schema and bucket) the services wait
+for. Test stage, self-signed certificates, a static directory routing every participant to the cluster's own AP.
+
+```sh
+scripts/dev-setup.sh                      # secrets/ (gitignored): test certificates, keys, .env.dev, .env.cluster
+export ASP_ENV_FILE=secrets/.env.cluster
+docker compose --env-file secrets/.env.cluster --profile cluster up -d --build
+docker compose --env-file secrets/.env.cluster --profile cluster up -d --scale worker=5   # more workers
+# client API replicas: 127.0.0.1:18080 and :18081; AS4 replicas: :18181, :18182; SMP: :18082; ops: 1908x, 1918x, 1928x
+docker compose --env-file secrets/.env.cluster --profile cluster run --rm migrate client-create "Falcon Trading"
+docker compose --env-file secrets/.env.cluster --profile cluster down -v                  # everything, volumes too
+```
+
+`scripts/bench-cluster.sh` does all of it, creates two clients with registered participants, runs the load test
+for 1, 2 and 3 workers and cleans up ([BENCHMARK.md](BENCHMARK.md)).
+
+## Kubernetes
+
+`deploy/k8s/` is a kustomize base: `kubectl apply -k deploy/k8s` after the Secrets exist. It has:
+
+* namespace `fiscenvo-asp` with the `restricted` Pod Security Standard;
+* `asp-config` (ConfigMap) with the non-secret settings — set the real public URLs, bucket and region in an overlay;
+* the `asp-migrate` Job (direct database URL, creates the bucket);
+* Deployments `asp-api`, `asp-ap`, `asp-smp`, `asp-worker`: non-root, read-only root filesystem, no capabilities,
+  seccomp `RuntimeDefault`, no service account token, startup/liveness (`/healthz`) and readiness (`/readyz`)
+  probes on the ops port, requests and limits, spread over zones and nodes, `maxUnavailable: 0` rolling updates,
+  `terminationGracePeriodSeconds: 90` (> 15 s delay + 60 s drain; the delay outlasts the readiness probe's
+  10 s to notice); each mounts only the certificates and keys its service uses (the AP private key is in `asp-ap`
+  and `asp-worker` pods only) and gets only its own secrets (the SMP no archive keys, pepper or object store);
+  Secret files are mounted `root:65532` mode `0440` (`fsGroup` and `defaultMode`): production refuses a key
+  every user can read, and Kubernetes' default (`0644`) is that. No `replicas` in the Deployments: the
+  autoscalers own them;
+* Services, an Ingress for the `nginx` class (TLS ends there: a public CA, TLS 1.2+, short header timeouts; the
+  AS4 host must allow bodies of 2 × `MAX_DOCUMENT_BYTES` + 1 MiB; proxy timeouts 130 s, above
+  `REQUEST_TIMEOUT_SECS`); behind it every connection comes from the ingress pods, so `MAX_CONNECTIONS_PER_IP` is
+  raised to 4096;
+* PodDisruptionBudgets (`minAvailable: 1`);
+* HorizontalPodAutoscalers: CPU for all; for the workers also the queue (`asp_jobs_ready` per worker, and
+  `asp_jobs_oldest_ready_seconds`, one worker per minute of waiting, both `AverageValue`) as External metrics — this needs an external metrics adapter, e.g.
+  prometheus-adapter with rules exposing `max(asp_jobs_ready)` and `max(asp_jobs_oldest_ready_seconds)` (every worker
+  reports the same cluster-wide value); without it the HPA scales on CPU. Or use KEDA ("Autoscaling" below);
+* NetworkPolicies: default deny; ingress only from the ingress controller (to 8080/8081/8082) and monitoring (to
+  9090); egress to DNS and the database for all, to public addresses on 80/443 (other access points, SMPs,
+  OCSP/CRL, webhooks; private ranges excluded) for `asp-api`, `asp-ap`, `asp-worker`, and on 443 only for the
+  migrate Job (the bucket). `asp-smp` reaches nothing but DNS and the database. An object store on a private
+  address (MinIO in the cluster) needs a policy of its own in an overlay that names exactly its pods or address,
+  never a whole private range (that would open the cluster's API server and every internal service):
+
+  ```yaml
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata: { name: to-minio }
+  spec:
+    podSelector:
+      matchExpressions:
+        - { key: app.kubernetes.io/name, operator: In, values: [asp-api, asp-ap, asp-worker, asp-migrate] }
+    policyTypes: [Egress]
+    egress:
+      - to: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: minio } },
+               podSelector: { matchLabels: { app: minio } } }]
+        ports: [{ port: 9000, protocol: TCP }]
+  ```
+
+The manifests are validated with kubeconform (Kubernetes 1.31 schemas, strict) and on a kind cluster (Kubernetes
+1.37: a server-side dry run of every object, and `asp-ap` started with `PEPPOL_STAGE=production` and real Secret
+volumes; without `fsGroup` and `defaultMode` Kubernetes mounts them `0644` and the service refuses the key).
+
+### Secrets (never in git)
+
+Create them from your secrets manager (or with sealed-secrets / external-secrets); names and keys the manifests use:
+
+```sh
+kubectl -n fiscenvo-asp create secret generic asp-db --from-literal=url='postgres://…@pgbouncer:6432/asp' \
+  --from-literal=direct-url='postgres://…@postgres:5432/asp?sslmode=require'
+kubectl -n fiscenvo-asp create secret generic asp-keys --from-literal=archive-keys='k1:…' --from-literal=api-key-pepper='…'
+kubectl -n fiscenvo-asp create secret generic asp-s3 --from-literal=access-key-id='…' --from-literal=secret-access-key='…'
+kubectl -n fiscenvo-asp create secret generic asp-peppol --from-literal=spid='…' --from-literal=sml-smp-id='…' \
+  --from-literal=fta-c5-participant='0242:…'
+kubectl -n fiscenvo-asp create secret tls asp-peppol-ap --cert=ap.pem --key=ap.key        # Peppol AP certificate
+kubectl -n fiscenvo-asp create secret tls asp-peppol-smp --cert=smp.pem --key=smp.key     # Peppol SMP certificate
+kubectl -n fiscenvo-asp create secret generic asp-peppol-trust --from-file=peppol-ap-ca.pem --from-file=peppol-smp-ca.pem
+kubectl -n fiscenvo-asp create secret tls asp-public-tls --cert=public.pem --key=public.key  # the hosts' TLS
+```
+
+## Autoscaling the workers on the queue (KEDA)
+
+`deploy/k8s-keda` is the base with the workers scaled by [KEDA](https://keda.sh) 2.x instead of the base's HPA:
+`kubectl apply -k deploy/k8s-keda` once KEDA is installed and the Secret `asp-db` has the key `keda-url` (a
+read-only database role is enough; through PgBouncer or direct). The ScaledObject has three triggers, the largest
+answer wins: the jobs that are due (ready or running; target 64 per worker, each worker runs 32 at once), the age
+of the oldest ready job (target 60 s per worker, catches a small but stuck backlog) and CPU (70 %, needs
+metrics-server). Scale-up doubles at most every 15 s; scale-down waits 5 minutes and removes two workers a minute.
+Both queries use the partial index `jobs_lanes` and read no document data.
+
+Tested on a local kind cluster (`make keda-kind`, `scripts/keda-kind.sh`; KEDA 2.21.2,
+Kubernetes 1.34 in kind 0.33, the cluster limited to 4 CPUs): the real manifests through the test overlay
+`deploy/k8s-kind-test` (test stage, PostgreSQL and the fake corner 5 beside it, small workers: 0.3 CPU and 4 jobs
+at once each, 16 due jobs per worker as target, 30 s scale-down window). 600 invoices submitted in 1.3 s
+through the API; every invoice delivered, acknowledged and FTA-accepted (600/600):
+
+| Seconds | Workers | Jobs due | Running | Invoices done |
+| ------: | ------: | -------: | ------: | ------------: |
+| 120 | 1 | 0 | 0 | 0 |
+| 136 | 1 | 3 444 | 4 | 15 |
+| 152 | 2 | 5 649 | 5 | 600 |
+| 169 | 4 | 2 013 | 8 | 600 |
+| 184 | 4 | 0 | 0 | 600 |
+| 233 | 2 | 0 | 0 | 600 |
+| 280 | 1 | 0 | 0 | 600 |
+
+The workers scaled out from one to four within about 35 s of the backlog and back to one about 100 s after it
+drained (the script fails unless the workers went above one and back to one).
+
+## PgBouncer
+
+`deploy/pgbouncer/pgbouncer.ini` is the tested configuration (PgBouncer 1.26.1): transaction pooling,
+`max_prepared_statements = 200` (required: the services' statements are named and PgBouncer prepares them on
+whichever server connection a client gets), `default_pool_size` 40 per database and user, `max_client_conn` 2000
+(the sum of `DATABASE_MAX_CONNECTIONS` over every replica, with room for a rolling update), no reset query,
+`query_wait_timeout` 30 s. Services: `DATABASE_URL` through PgBouncer, `DATABASE_PGBOUNCER=on`; the migrations go
+to PostgreSQL itself (`fiscenvo-asp migrate` with the direct URL, or `DATABASE_DIRECT_URL`).
+
+* docker compose: add the profile `pgbouncer` to `cluster` (`ASP_DB_HOST=pgbouncer ASP_DB_PORT=6432
+  DATABASE_PGBOUNCER=on`, see the header of docker-compose.yml); `scripts/dev-setup.sh` writes its password file.
+* Tests: `make test-pgbouncer` runs every suite through a PgBouncer container (each test in a database of its own;
+  `migrate` directly); what it covers is in [SECURITY-TESTS.md](SECURITY-TESTS.md#pgbouncer-and-transaction-pooling).
+* Kubernetes: run PgBouncer as its own Deployment (or the managed database's pooler) with the same settings;
+  the Secret `asp-db` keeps `url` (PgBouncer) and `direct-url` (PostgreSQL, for the migrate Job).
+
+## Database
+
+* One PostgreSQL primary (managed, UAE region), optionally a streaming replica for `DATABASE_READ_URL`.
+* PgBouncer in transaction mode in front of the services is supported and tested ("PgBouncer" above); `migrate`
+  goes to the database directly.
+* Sizing: the sum of `DATABASE_MAX_CONNECTIONS` over all replicas (default 10 each) must fit PostgreSQL's (or
+  PgBouncer's) limit. Workers use about one connection per two running jobs at peak.
+* Backups and point-in-time recovery: docs/OPERATIONS.md. The object store needs its own versioning/backup policy
+  (S3 versioning or replication within the UAE region); objects are useless without `ARCHIVE_KEYS`.
+* The large append-only tables are monthly partitions, created ahead and dropped whole after retention:
+  ARCHITECTURE.md, "Database"; OPERATIONS.md, "Retention".
+
+## Measured performance
+
+The methodology, per-stage latencies, inbound AS4 throughput, micro-benchmarks, memory per service and the runs on
+separate hosts are in [BENCHMARK.md](BENCHMARK.md). Summary of the compose cluster (2 API, 2 AP, 1 SMP, N workers,
+PostgreSQL 17, MinIO, all on one shared 8-vCPU machine), end to end = submitted through the API → sent over AS4 → stored by the receiving AP →
+acknowledged by the buyer → MLS back → both Tax Data Documents accepted by corner 5:
+
+| Workers (CPU each) | Invoices | End to end (docs/min) | Scaling | e2e p50 | e2e p95 | Submit (docs/min) | Submit p50 / p95 | Machine CPU busy |
+| -----------------: | -------: | --------------------: | ------: | ------: | ------: | ----------------: | ---------------: | ---------------: |
+| 1 (unlimited) | 1000/1000 | 2364 | ×1.00 | 23.2 s | 24.7 s | 12669 | 136 ms / 279 ms | 84 % |
+| 2 (unlimited) | 1000/1000 | 1973 | ×0.83 | 27.8 s | 29.5 s | 9264 | 203 ms / 425 ms | 91 % |
+| 3 (unlimited) | 1000/1000 | 2277 | ×0.96 | 22.6 s | 25.4 s | 7591 | 235 ms / 490 ms | 89 % |
+
+About 2 000–2 400 invoices per minute end to end; on one machine more workers only compete for the same cores. With each worker held to half
+a CPU, the worker tier scales until the machine saturates (1 472 → 1 854 → 1 971 invoices per minute). Inbound AS4
+on two AP replicas: about 6 500 signed, encrypted messages a minute, each stored before its receipt. Services use
+25–35 MiB of memory each. For sizing: one unrestricted worker (32 concurrent jobs)
+carries about 2 400 invoices a minute end to end; one AP replica about 3 000 inbound messages a minute. Details and per-stage latencies:
+[BENCHMARK.md](BENCHMARK.md).
+
+## Continuous integration and hardening checks
+
+`.github/workflows/ci.yml` (any CI can run the same commands): `cargo fmt --check`, `cargo clippy -D warnings`,
+every suite with throw-away PostgreSQL and MinIO (`scripts/test.sh`, chaos suites included), `cargo audit` and
+`cargo deny check` (`scripts/audit.sh`, `deny.toml`), a short fuzzing run (`scripts/fuzz.sh short`; ten minutes
+per target nightly), the image check (`scripts/check-image.sh`: non-root, no shell, runs read-only without
+capabilities) and the official OpenPeppol artefacts. `crates/asp/tests/hardening.rs` keeps docker-compose.yml
+and deploy/k8s at the restricted level (read-only root, no capabilities, no privilege escalation, seccomp,
+no service account token, resource limits). `.github/workflows/security.yml` runs CodeQL on the Rust code and the
+workflows; `.github/dependabot.yml` proposes dependency, action and image updates weekly. Alerting rules:
+`deploy/prometheus/alerts.yml`.
+

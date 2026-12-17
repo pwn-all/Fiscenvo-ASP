@@ -1,0 +1,55 @@
+[package]
+name = "fiscenvo-asp"
+version = "0.1.0"
+description = "UAE e-invoicing Accredited Service Provider: client API, Peppol access point, SMP, FTA reporting"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+peppol = { path = "../peppol" }
+axum = "0.8"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time", "sync"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "uuid", "time", "migrate", "json", "macros"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_path_to_error = "0.1"
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
+time = { version = "0.3", features = ["serde", "formatting", "parsing", "macros"] }
+rust_decimal = { version = "1", features = ["serde-str"] }
+chacha20poly1305 = "0.11"
+hmac = "0.13"
+sha2 = "0.11"
+subtle = "2"
+base64 = "0.23"
+getrandom = "0.4"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tower-http = { version = "0.7", features = ["limit", "set-header"] }
+thiserror = "2"
+url = "2"
+hickory-resolver = { version = "0.26", default-features = false, features = ["tokio", "system-config"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["server", "server-auto", "server-graceful", "service", "tokio", "http1"] }
+http-body = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+peppol = { path = "../peppol", features = ["testutil"] }
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+proptest = "1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "crypto"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
+# docs/openapi.yaml: read in tests, examples and real answers checked against its schemas.
+serde_norway = "0.9"
+boon = "0.6"

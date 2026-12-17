@@ -1,0 +1,132 @@
+# Continuous integration (also the reference for any other CI system): formatting, lints, every test suite with
+# throw-away PostgreSQL and MinIO (also through PgBouncer), dependency audit, a short fuzzing run, container
+# hardening, and the official OpenPeppol artefacts (nightly also the whole PINT corpus). The Oxalis interop and
+# the chaos scripts with Docker run on demand (Makefile).
+name: ci
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 3 * * *"   # nightly: new advisories, longer fuzzing
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843); the job token reads the repo.
+      - name: Check out
+        env: { TOKEN: "${{ github.token }}" }
+        run: |
+          git init -q --object-format=sha256 .
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" \
+            fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -j 3 -- -D warnings
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843); the job token reads the repo.
+      - name: Check out
+        env: { TOKEN: "${{ github.token }}" }
+        run: |
+          git init -q --object-format=sha256 .
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" \
+            fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get install -y libfaketime
+      - run: CHAOS_FAKETIME_LIB=/usr/lib/x86_64-linux-gnu/faketime/libfaketimeMT.so.1 scripts/test.sh --locked
+  test-pgbouncer:
+    runs-on: ubuntu-24.04
+    steps:
+      # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843); the job token reads the repo.
+      - name: Check out
+        env: { TOKEN: "${{ github.token }}" }
+        run: |
+          git init -q --object-format=sha256 .
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" \
+            fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get install -y postgresql-client
+      - run: TEST_PGBOUNCER=1 scripts/test.sh --locked
+  audit:
+    runs-on: ubuntu-24.04
+    steps:
+      # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843); the job token reads the repo.
+      - name: Check out
+        env: { TOKEN: "${{ github.token }}" }
+        run: |
+          git init -q --object-format=sha256 .
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" \
+            fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit,cargo-deny
+          fallback: none
+      - run: cargo audit --deny warnings
+      - run: cargo deny check
+  fuzz:
+    runs-on: ubuntu-24.04
+    steps:
+      # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843); the job token reads the repo.
+      - name: Check out
+        env: { TOKEN: "${{ github.token }}" }
+        run: |
+          git init -q --object-format=sha256 .
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" \
+            fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - run: rustup toolchain install nightly --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - run: cargo install --locked cargo-fuzz
+      - run: scripts/fuzz.sh short
+        if: github.event_name != 'schedule'
+      - run: FUZZ_SECONDS=600 scripts/fuzz.sh
+        if: github.event_name == 'schedule'
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with: { name: fuzz-artifacts, path: fuzz/artifacts }
+  image:
+    runs-on: ubuntu-24.04
+    steps:
+      # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843); the job token reads the repo.
+      - name: Check out
+        env: { TOKEN: "${{ github.token }}" }
+        run: |
+          git init -q --object-format=sha256 .
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" \
+            fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - run: docker build -t fiscenvo-asp:ci .
+      - run: scripts/check-image.sh fiscenvo-asp:ci
+  official:
+    runs-on: ubuntu-24.04
+    steps:
+      # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843); the job token reads the repo.
+      - name: Check out
+        env: { TOKEN: "${{ github.token }}" }
+        run: |
+          git init -q --object-format=sha256 .
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" \
+            fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get install -y default-jre-headless libxml2-utils
+      - run: cargo test -p fiscenvo-asp --locked --test official --test official_real_world --test json_documents -- --ignored
+      - run: make pint-diff
+        if: github.event_name == 'schedule'

@@ -1,0 +1,192 @@
+# Client API (`/v1`)
+
+The client API is what a company's software (an ERP, an accounting app such as Fiscenvo) uses to send invoices
+and credit notes, follow them to the receiver and the FTA, and receive documents. Partners manage their client
+companies with the partner API under `/v1/partner` ([PARTNERS.md](PARTNERS.md)); a sandbox company uses the same
+calls on a simulated network ([SANDBOX.md](SANDBOX.md)).
+
+This page explains how the API works. **The reference is [openapi.yaml](openapi.yaml)**: every operation with its
+key, scope, parameters, bodies, answers, error codes, headers and examples, and every webhook. Step by step for a
+new integration: [CONNECTING.md](CONNECTING.md).
+
+## The reference
+
+* [openapi.yaml](openapi.yaml) is an OpenAPI 3.1 document. Open it in any OpenAPI viewer, or generate a client from
+  it. The JSON document's body refers to [json-document.schema.json](json-document.schema.json).
+* The service serves the same document as JSON at `GET /v1/openapi.json`, without a key, cacheable for an hour.
+  The schema it refers to is beside it, at `GET /v1/json-document.schema.json`, so the reference resolves on the
+  service as it does in the repository.
+* Why `/v1/openapi.json`: it describes `/v1`, so it sits under `/v1`; software configured with the base URL
+  `https://<host>/v1` finds it at `<base URL>/openapi.json`; and the root of the host stays free.
+* Tests keep it true. Every route the service has is an operation in the document and the reverse; each
+  operation needs the key kind and scope it names; every example validates against its schema; the error codes
+  are the code's; and real answers of a test server, every operation at least once, and real webhook deliveries
+  validate against the documented status, media type, headers and schema
+  ([SECURITY-TESTS.md](SECURITY-TESTS.md), API5 and API9; `crates/asp/tests/openapi.rs`).
+
+## Try it
+
+After `make quickstart` (see the [README](../README.md)), from the repository, with the sandbox company it made:
+
+```sh
+source secrets/quickstart.env
+curl -s $ASP_API/v1/openapi.json | head -c 300; echo           # the reference, no key
+curl -s $ASP_API/v1/me -H "Authorization: Bearer $SANDBOX_KEY"
+curl -s "$ASP_API/v1/documents?limit=5" -H "Authorization: Bearer $SANDBOX_KEY"
+curl -s $ASP_API/v1/documents/$SANDBOX_DOCUMENT_ID -H "Authorization: Bearer $SANDBOX_KEY"
+# Check a JSON invoice without submitting it: the verdict, the UBL we would write and our totals.
+curl -s $ASP_API/v1/validate -H "Authorization: Bearer $SANDBOX_KEY" \
+  -H 'Content-Type: application/json' --data-binary @crates/asp/tests/json/standard-invoice.json
+# Submit it to the simulated network; the same request again answers 200 with the same document.
+curl -s $ASP_API/v1/documents -H "Authorization: Bearer $SANDBOX_KEY" -H 'Idempotency-Key: try-it-1' \
+  -H 'Content-Type: application/json' --data-binary @crates/asp/tests/json/standard-invoice.json
+```
+
+[SANDBOX.md](SANDBOX.md) goes on from there: statuses, test triggers, received documents, webhooks.
+
+## Keys and scopes
+
+Every call except the public ones needs `Authorization: Bearer <key>`. A production company's key starts `fasp_`, a
+sandbox company's `fasp_test_`, a partner's `fasp_partner_`; each kind works only where it belongs. Keys are
+created by the operator (`fiscenvo-asp key-create`) or by the company's partner, shown once and stored only as a
+keyed hash. A key has scopes (`documents:write`, `documents:read`, `participants:write`, `participants:read`,
+`webhooks:write`, `archive:read`); the reference names the one each operation needs. Give each installation its
+own key with the scopes it uses.
+
+## A document's life
+
+`POST /v1/documents` takes a PINT AE invoice or credit note, as UBL 2.1 (`application/xml`) or as our JSON
+document (`application/json`, [JSON-INVOICES.md](JSON-INVOICES.md)). The service validates it against PINT AE (the
+current release first, then the legacy one; `pint_version` says which one it satisfied), stores it, sends it over
+Peppol and reports it to the FTA. The document, its events and its jobs are stored together or not at all: an
+accepted document is always sent and reported. A refused one is answered `422` with the rule ids and kept 30 days
+for troubleshooting; it is no tax record.
+
+Three fields follow it:
+
+* `state`, the Peppol side: `received`, `validated` (or `rejected`), `sent` (the receiving access point signed a
+  receipt; `GET /v1/documents/{id}/evidence`), `delivered` (its MLS said accepted) or `failed`.
+* `fta_state`, the report: `pending`, `reported` (the Tax Data Document reached the FTA's corner 5;
+  `GET /v1/documents/{id}/tdd`), `accepted`, `rejected` or `failed`.
+* `status`, one word for software that wants one: `submitted`, `accepted`, `delivered`, `rejected` or `failed`. It
+  is the vocabulary of Fiscenvo's generic `http` ASP connector, so Fiscenvo works with endpoint `https://<host>/v1`
+  and no code change.
+
+`GET /v1/documents/{id}` adds every event with its time and detail. The stored tax record is the UBL
+(`GET /v1/documents/{id}/xml`); for a JSON submission that is the UBL written from it, and the JSON is not kept.
+`POST /v1/validate` runs the same checks and stores nothing.
+
+The same UUID (BTAE-07) cannot be submitted twice, nor the same invoice or credit note number of the same seller
+under another UUID: an ERP that exports an invoice again after a timeout must not create a second tax invoice.
+
+### Why JSON uses the same calls
+
+A JSON document is one more representation of the same resource, so it keeps the same scope, idempotency key,
+duplicate rules, answers and follow-up; the media type says which one you send. An `Idempotency-Key` repeat
+compares the UBL written from the body, so a repeat of the same JSON is the same request. A JSON document that
+cannot become UBL is `422 invalid_document` and nothing is stored; errors of a stored one also name the JSON field.
+
+## Retrying safely
+
+Send an `Idempotency-Key` with every submission (Fiscenvo sends the document's UUID). A `503`, a `502` or `504`
+from a load balancer, a timeout or a broken connection are temporary: repeat the request with the same key and
+body, back off, and honour `Retry-After`. A repeat that reaches a stored submission gets `200` with that document,
+never a second one; concurrent repeats get the same document. The same key with another body is `409`. Other `4xx`
+answers are final.
+
+## Receiving
+
+Documents for your participants arrive with `direction` `inbound`. Poll
+`GET /v1/documents?direction=inbound&acknowledged=false`, or wait for the `document.received` webhook. Fetch the
+UBL, then `POST /v1/documents/{id}/acknowledge`: the sender's access point then gets the MLS `AP` ("delivered, and
+the receiver has it"). Without an acknowledgement it gets `AB` after ten minutes.
+
+## Participants
+
+A company sends and receives as a Peppol participant: `0235:` and the first 10 digits of its TRN. Claim it with
+`POST /v1/participants`; the operator checks that the company owns the TIN, then the participant is registered in
+our SMP and the Peppol SML. Only a `registered` participant sends and receives. `GET /v1/lookup` tells whether a
+receiver can get a PINT AE document over Peppol, and at which access point.
+
+## Webhooks
+
+`PUT /v1/webhook` sets a public `https` URL and returns a signing secret, shown once. Every state change
+(`document.updated`) and every received document (`document.received`) is then posted to it; the reference
+describes each payload under `webhooks`. `POST /v1/webhook/test` sends a test event now;
+`GET /v1/webhook/deliveries` shows what was sent, failed or is waiting, to find what your endpoint missed.
+
+Each delivery is signed:
+
+```
+X-ASP-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>
+```
+
+Verify the HMAC over the exact bytes received, compare in constant time, and reject a `t` more than 5 minutes
+from your clock (the replay window). In Python:
+
+```python
+import hmac, hashlib, time
+
+def verify(secret: str, header: str, raw_body: bytes, window: int = 300) -> bool:
+    parts = dict(p.split("=", 1) for p in header.split(",") if "=" in p)
+    t, sig = parts.get("t"), parts.get("v1")
+    if not t or not sig or not t.isdigit() or abs(time.time() - int(t)) > window:
+        return False
+    expected = hmac.new(secret.encode(), f"{t}.".encode() + raw_body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, sig)
+```
+
+In Node.js:
+
+```js
+const crypto = require("node:crypto");
+function verify(secret, header, rawBody, windowSecs = 300) {
+  const parts = Object.fromEntries(header.split(",").map((p) => p.split("=", 2)));
+  const t = Number(parts.t);
+  if (!parts.v1 || !Number.isInteger(t) || Math.abs(Date.now() / 1000 - t) > windowSecs) return false;
+  const expected = crypto.createHmac("sha256", secret).update(`${t}.`).update(rawBody).digest();
+  const given = Buffer.from(parts.v1, "hex");
+  return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+}
+```
+
+(The service's own check is `fiscenvo_asp::crypto::verify_webhook`.) A delivery looks like:
+
+```http
+POST /hooks/asp HTTP/1.1
+Content-Type: application/json
+X-ASP-Event: document.updated
+X-ASP-Delivery: 9a0b…
+X-ASP-Signature: t=1765879200,v1=5d41…
+traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-…-01
+
+{"id":"9a0b…","type":"document.updated","created_at":"2026-12-16T10:00:03Z",
+ "data":{"id":"0d8c…","event":"fta_accepted","state":"sent","fta_state":"accepted","status":"accepted","detail":"MLS AP"}}
+```
+
+Answer `2xx` within 15 seconds; anything else is retried with backoff (30 seconds doubling to 6 hours, up to 15
+attempts: about a day and a half). When your endpoint answers again after an outage, the waiting deliveries follow
+at once. Deliveries may arrive out of order and, rarely, twice: use `X-ASP-Delivery` (the body's `id`) to drop
+repeats, and `GET /v1/documents/{id}` for the current state.
+
+## Archive and usage
+
+`GET /v1/archive/export?from=&to=` streams every document of a range as NDJSON, one line per document with the
+UBL, the Tax Data Document, both receipts (base64) and every event: your own copy of the archive the service keeps
+for at least `RETENTION_YEARS`. A range is at most 366 days. `GET /v1/usage` counts documents sent, refused and
+received per day, week or month.
+
+## Errors and limits
+
+Errors are JSON, `{"error": "<code>", "message": "<text>"}`, malformed bodies and query strings included; the
+reference lists the codes and which answer can carry which. Every answer has an `X-Request-Id` (and a W3C
+`traceparent`; send your own to join our trace): quote it when you report a problem. Each key has a rate limit per
+minute across every replica, each company a limit of requests in progress, and bodies a size limit; the reference's
+"Limits" gives the settings and their defaults.
+
+## Not this API
+
+Other access points reach the service over Peppol AS4 (at `/as4`) and look up our participants in our SMP; those
+listeners speak the Peppol protocols, not this API ([ARCHITECTURE.md](ARCHITECTURE.md),
+[CONFIGURATION.md](CONFIGURATION.md)). Health, readiness and metrics are on an internal listener
+([OPERATIONS.md](OPERATIONS.md)); the client API answers `GET /healthz` too, for load balancers.

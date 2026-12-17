@@ -1,0 +1,55 @@
+# Fiscenvo-ASP shortcuts (Docker required; see README.md).
+.PHONY: quickstart dev cluster test test-pgbouncer bench micro-bench interop official pint-diff keda-kind bench-hosts prod down lint
+
+quickstart:            ## dev PKI + secrets, build, start the dev stack, a sample invoice end to end, a demo partner and sandbox company
+	scripts/quickstart.sh
+
+dev:                   ## start the dev stack (one process with every service, PostgreSQL, MinIO, fake corner 5)
+	scripts/dev-setup.sh >/dev/null
+	docker compose --env-file secrets/.env.dev --profile dev up -d --build
+
+cluster:               ## start the scaled services: 2x api, 2x ap, 1x smp, 3x worker, PostgreSQL, MinIO
+	scripts/dev-setup.sh >/dev/null
+	ASP_ENV_FILE=secrets/.env.cluster docker compose -p fiscenvo-asp-cluster --env-file secrets/.env.cluster --profile cluster up -d --build
+
+test:                  ## every suite with throw-away PostgreSQL and MinIO containers
+	scripts/test.sh
+
+test-pgbouncer:        ## every suite through PgBouncer in transaction-pooling mode
+	TEST_PGBOUNCER=1 scripts/test.sh
+
+keda-kind:             ## KEDA scales the workers out under a backlog and back in, on a local kind cluster
+	scripts/keda-kind.sh
+
+bench-hosts:           ## end to end on 1, 2, 3 simulated hosts (or real servers: DOCKER_HOSTS, docs/BENCHMARK.md)
+	scripts/bench-hosts.sh
+
+bench:                 ## the cluster benchmark (1..3 workers) and the micro-benchmarks (docs/BENCHMARK.md)
+	scripts/bench-cluster.sh
+	cargo bench -p peppol -j 3
+
+micro-bench:
+	cargo bench -p peppol -j 3
+
+interop:               ## AS4 interop with Oxalis-NG in Docker, both directions
+	tests/interop/oxalis-env.sh up
+	cargo test -p peppol --test interop_oxalis -- --ignored; status=$$?; \
+	  cargo test -p fiscenvo-asp --test interop_oxalis_inbound -- --ignored; status=$$((status + $$?)); \
+	  tests/interop/oxalis-env.sh down; exit $$status
+
+pint-diff:            ## compare the generated PINT corpus with both pinned releases
+	cargo test -p fiscenvo-asp -j 3 --test pint_differential -- --ignored --test-threads=3 --nocapture
+
+official:              ## the official OpenPeppol artefacts (both PINT AE versions; needs Java, xmllint)
+	cargo test -p fiscenvo-asp -j 3 --test official --test json_documents -- --ignored
+
+prod:                  ## the production profile: real secrets only (ASP_PROD_ENV_FILE, ASP_SECRETS_DIR, ASP_IMAGE)
+	docker compose --profile prod up -d
+
+lint:
+	cargo fmt --all --check
+	cargo clippy --workspace --all-targets -j 3 -- -D warnings
+
+down:                  ## stop the dev and cluster stacks and remove their containers and volumes
+	-docker compose -p $${PROJECT:-fiscenvo-asp} --env-file secrets/.env.dev --profile dev down -v --remove-orphans
+	-ASP_ENV_FILE=secrets/.env.cluster docker compose -p fiscenvo-asp-cluster --env-file secrets/.env.cluster --profile cluster down -v --remove-orphans

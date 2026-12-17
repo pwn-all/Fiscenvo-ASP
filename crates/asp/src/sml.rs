@@ -1,0 +1,366 @@
+//! Peppol SML 1.3.0 management over mutual TLS. Both BusDox bindings use SOAP 1.1 document/literal.
+//! Without an SMP ID, participant jobs record development registrations locally.
+
+use std::net::IpAddr;
+
+use peppol::sbdh::Id;
+use peppol::xml::{Document, Kind, NodeId, esc, esc_attr};
+
+use crate::{AppState, net};
+
+const NS: &str = "http://busdox.org/serviceMetadata/locator/1.0/";
+const IDS: &str = "http://busdox.org/transport/identifiers/1.0/";
+const SOAP11: &str = "http://schemas.xmlsoap.org/soap/envelope/";
+/// All seven participant actions have nine blanks before the colon.
+const ACTION_BASE: &str = "http://busdox.org/serviceMetadata/ManageBusinessIdentifierService/1.0/         :";
+const MAX_ANSWER: usize = 1024 * 1024;
+
+pub(crate) fn check_base(base: &str, private: bool) -> Result<(), String> {
+    let url = net::check_target(base, private).map_err(|e| format!("SML_API_URL: {e}"))?;
+    if (!private && url.scheme() != "https") || url.query().is_some() || url.fragment().is_some() {
+        return Err("SML_API_URL must be an HTTPS base URL without query or fragment".into());
+    }
+    Ok(())
+}
+
+fn envelope(payload: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><soap:Envelope xmlns:soap="{SOAP11}" xmlns:lrs="{NS}" xmlns:ids="{IDS}"><soap:Body>{payload}</soap:Body></soap:Envelope>"#
+    )
+}
+
+fn publisher(id: &str) -> String {
+    format!("<lrs:ServiceMetadataPublisherID>{}</lrs:ServiceMetadataPublisherID>", esc(id))
+}
+
+fn participant(op: &str, id: &str, p: &Id, key: Option<&str>) -> String {
+    let key = key.map(|k| format!("<lrs:MigrationKey>{}</lrs:MigrationKey>", esc(k))).unwrap_or_default();
+    format!(
+        r#"<lrs:{op}>{}<ids:ParticipantIdentifier scheme="{}">{}</ids:ParticipantIdentifier>{key}</lrs:{op}>"#,
+        publisher(id),
+        esc_attr(&p.scheme),
+        esc(&p.value)
+    )
+}
+
+#[derive(Debug)]
+enum Error {
+    Fault(String, String),
+    Other(bool, String),
+}
+
+impl Error {
+    fn outcome(self) -> (bool, String) {
+        match self {
+            Self::Other(retry, msg) => (retry, msg),
+            Self::Fault(kind, msg) => (kind == "InternalErrorFault", format!("SML refused ({kind}): {msg}")),
+        }
+    }
+}
+
+enum Service {
+    Participants,
+    Publishers,
+}
+
+struct Client<'a> {
+    base: &'a str,
+    id: &'a str,
+    http: &'a reqwest::Client,
+}
+
+impl<'a> Client<'a> {
+    fn new(st: &'a AppState) -> Result<Self, String> {
+        // Sandbox participants are never published, however a request for it got here.
+        if net::in_sandbox() {
+            return Err(crate::sandbox::REFUSED.into());
+        }
+        let (Some(base), Some(id), Some(http)) = (&st.cfg.sml_api_url, &st.cfg.sml_smp_id, &st.sml_http) else {
+            return Err("SML management requires SML_API_URL, SML_SMP_ID, SMP_CERT_PATH and SMP_KEY_PATH".into());
+        };
+        check_base(base, st.cfg.allow_private_network)?;
+        Ok(Self { base: base.trim_end_matches('/'), id, http })
+    }
+
+    async fn call(&self, service: Service, action: &str, payload: String) -> Result<Option<Endpoint>, Error> {
+        let (path, prefix) = match service {
+            Service::Participants => ("manageparticipantidentifier", ACTION_BASE),
+            Service::Publishers => {
+                ("manageservicemetadata", "http://busdox.org/serviceMetadata/ManageServiceMetadataService/1.0/:")
+            }
+        };
+        let res = self
+            .http
+            .post(format!("{}/{path}", self.base))
+            .header("Content-Type", "text/xml; charset=UTF-8")
+            .header("SOAPAction", format!("\"{prefix}{action}\""))
+            .body(envelope(&payload))
+            .send()
+            .await
+            .map_err(|e| Error::Other(true, format!("SML unreachable: {}", e.without_url())))?;
+        let status = res.status();
+        let body = net::capped(res, MAX_ANSWER).await.map_err(|e| Error::Other(true, format!("SML answer: {e}")))?;
+        let doc = std::str::from_utf8(&body).ok().and_then(|s| Document::parse_limited(s, 2000).ok());
+        if let Some(d) = doc
+            && let Some(b) = soap_body(&d)
+        {
+            if let Some(f) = fault(&d, b) {
+                return Err(f);
+            }
+            // WSDL outputs without message parts still have a SOAP envelope and an empty Body.
+            if status.is_success() {
+                if action == "readIn" {
+                    if let Some(record) = read_endpoint(&d, b, self.id) {
+                        return Ok(Some(record));
+                    }
+                } else if d.children(b).next().is_none() {
+                    return Ok(None);
+                }
+            }
+        }
+        if status.is_success() {
+            Err(Error::Other(true, "invalid SML SOAP response".into()))
+        } else {
+            Err(Error::Other(status.is_server_error(), format!("SML answered HTTP {status} without a SOAP fault")))
+        }
+    }
+}
+
+fn elements_only(d: &Document, n: NodeId) -> bool {
+    d.el(n).children.iter().all(|&c| !matches!(&d.nodes[c].kind,Kind::Text(s) if !s.trim().is_empty()))
+}
+
+fn soap_body(d: &Document) -> Option<NodeId> {
+    if !d.is(d.root, SOAP11, "Envelope") || !elements_only(d, d.root) {
+        return None;
+    }
+    let body = match d.children(d.root).collect::<Vec<_>>()[..] {
+        [b] => b,
+        [h, b] if d.is(h, SOAP11, "Header") => b,
+        _ => return None,
+    };
+    (d.is(body, SOAP11, "Body") && elements_only(d, body)).then_some(body)
+}
+
+/// Only a single, namespace-qualified WSDL fault detail identifies the error. A server may
+/// put the useful explanation in FaultMessage or just in the SOAP faultstring.
+fn fault(d: &Document, b: NodeId) -> Option<Error> {
+    let [f] = d.children(b).collect::<Vec<_>>()[..] else { return None };
+    if !d.is(f, SOAP11, "Fault") {
+        return None;
+    }
+    let named = |n, name| d.el(n).ns.is_none() && d.el(n).local == name;
+    let (code, text, detail) = match d.children(f).collect::<Vec<_>>()[..] {
+        [c, t, det] => (c, t, det),
+        [c, t, a, det] if named(a, "faultactor") => (c, t, det),
+        _ => return None,
+    };
+    if !named(code, "faultcode") || !named(text, "faultstring") || !named(detail, "detail") {
+        return None;
+    }
+    let [k] = d.children(detail).collect::<Vec<_>>()[..] else { return None };
+    let kind = &d.el(k).local;
+    if d.el(k).ns.as_deref() != Some(NS)
+        || !matches!(kind.as_str(), "BadRequestFault" | "NotFoundFault" | "UnauthorizedFault" | "InternalErrorFault")
+    {
+        return None;
+    }
+    let msg = match d.children(k).collect::<Vec<_>>()[..] {
+        [] => d.leaf_text(text).ok()?,
+        [m] if d.is(m, NS, "FaultMessage") || named(m, "FaultMessage") => d.leaf_text(m).ok()?,
+        _ => return None,
+    };
+    Some(Error::Fault(kind.clone(), msg))
+}
+
+/// Outcome of an SML job: Ok, or (retryable, message).
+pub async fn manage(st: &AppState, create: bool, p: &Id) -> Result<&'static str, (bool, String)> {
+    if net::in_sandbox() {
+        return Err((false, crate::sandbox::REFUSED.into()));
+    }
+    crate::sandbox::sml_guard(st, p).await?;
+    if st.cfg.sml_smp_id.is_none() {
+        return Ok(
+            "SML registration is not configured (SML_SMP_ID, SMP_CERT_PATH, SMP_KEY_PATH); recorded locally only",
+        );
+    }
+    let client = Client::new(st).map_err(|e| (false, e))?;
+    let (op, action) =
+        if create { ("CreateParticipantIdentifier", "createIn") } else { ("DeleteParticipantIdentifier", "deleteIn") };
+    match client.call(Service::Participants, action, participant(op, client.id, p, None)).await {
+        Ok(_) => Ok(if create { "registered in the SML" } else { "removed from the SML" }),
+        Err(Error::Fault(kind, _)) if !create && kind == "NotFoundFault" => Ok("not in the SML (already removed)"),
+        // There is no separate duplicate fault. Reconcile BadRequest with the published record,
+        // without depending on the language or wording of either message.
+        Err(Error::Fault(kind, text)) if create && kind == "BadRequestFault" => {
+            let ours =
+                st.cfg.smp_public_url.as_deref().and_then(|url| reqwest::Url::parse(url.trim_end_matches('/')).ok());
+            match crate::transport::smp_of(st, p).await {
+                Ok(Some(url)) if ours.is_some() && reqwest::Url::parse(&url).ok() == ours => {
+                    Ok("already registered in the SML for this SMP")
+                }
+                Ok(Some(_)) if ours.is_some() => {
+                    Err((false, format!("the SML holds {} for another SMP: {text}", p.value)))
+                }
+                Ok(_) => Err(Error::Fault(kind, text).outcome()),
+                Err(e) => Err((true, format!("SML rejected registration; DNS check failed: {e}"))),
+            }
+        }
+        Err(e) => Err(e.outcome()),
+    }
+}
+
+pub struct Endpoint {
+    pub logical: String,
+    pub physical: IpAddr,
+}
+
+fn read_endpoint(d: &Document, body: NodeId, expected: &str) -> Option<Endpoint> {
+    let [record] = d.children(body).collect::<Vec<_>>()[..] else { return None };
+    let [ep, id] = d.children(record).collect::<Vec<_>>()[..] else { return None };
+    let [logical, physical] = d.children(ep).collect::<Vec<_>>()[..] else { return None };
+    if !d.is(record, NS, "ServiceMetadataPublisherService")
+        || !elements_only(d, record)
+        || !d.is(ep, NS, "PublisherEndpoint")
+        || !elements_only(d, ep)
+        || !d.is(id, NS, "ServiceMetadataPublisherID")
+        || d.leaf_text(id).ok()? != expected
+        || !d.is(logical, NS, "LogicalAddress")
+        || !d.is(physical, NS, "PhysicalAddress")
+    {
+        return None;
+    }
+    let logical = d.leaf_text(logical).ok()?;
+    net::check_target(&logical, true).ok()?;
+    Some(Endpoint { logical, physical: d.leaf_text(physical).ok()?.parse().ok()? })
+}
+
+pub enum Smp {
+    Create(IpAddr),
+    Read(IpAddr),
+    Update(IpAddr),
+    Delete,
+}
+
+/// ManageServiceMetadataService. The Read input has the same required PublisherEndpoint as
+/// Create and Update in peppol-sml-types-v1.xsd. The returned addresses may differ.
+pub async fn smp(st: &AppState, op: Smp) -> Result<Option<Endpoint>, (bool, String)> {
+    let client = Client::new(st).map_err(|e| (false, e))?;
+    let request = |name: &str, ip: IpAddr| {
+        let url = st.cfg.smp_public_url.as_deref().ok_or_else(|| (false, "SMP_PUBLIC_URL is required".to_string()))?;
+        let u = net::check_target(url, st.cfg.allow_private_network)
+            .map_err(|e| (false, format!("SMP_PUBLIC_URL: {e}")))?;
+        if u.scheme() != "https" || u.query().is_some() || u.fragment().is_some() {
+            return Err((false, "SMP_PUBLIC_URL must be an HTTPS base URL".into()));
+        }
+        Ok(format!(
+            "<lrs:{name}><lrs:PublisherEndpoint><lrs:LogicalAddress>{}</lrs:LogicalAddress><lrs:PhysicalAddress>{ip}</lrs:PhysicalAddress></lrs:PublisherEndpoint>{}</lrs:{name}>",
+            esc(url.trim_end_matches('/')),
+            publisher(client.id)
+        ))
+    };
+    let (action, payload) = match op {
+        Smp::Create(ip) => ("createIn", request("CreateServiceMetadataPublisherService", ip)?),
+        Smp::Read(ip) => ("readIn", request("ReadServiceMetadataPublisherService", ip)?),
+        Smp::Update(ip) => ("updateIn", request("UpdateServiceMetadataPublisherService", ip)?),
+        Smp::Delete => ("deleteIn", publisher(client.id)),
+    };
+    client.call(Service::Publishers, action, payload).await.map_err(Error::outcome)
+}
+
+/// Peppol SML 1.3.0, section 2, migration key requirements.
+fn valid_key(key: &str) -> bool {
+    (8..=24).contains(&key.chars().count())
+        && !key.contains(char::is_whitespace)
+        && !key.contains(char::is_control)
+        && key.bytes().filter(u8::is_ascii_lowercase).count() >= 2
+        && key.bytes().filter(u8::is_ascii_uppercase).count() >= 2
+        && key.bytes().filter(u8::is_ascii_digit).count() >= 2
+        && key.chars().filter(|&c| "@#$%()[]{}*^-!~|+=".contains(c)).count() >= 2
+}
+
+pub fn migration_key() -> String {
+    const ALPHABET: &[u8; 64] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-";
+    loop {
+        let key: String =
+            crate::crypto::random_bytes::<24>().iter().map(|b| ALPHABET[(b & 63) as usize] as char).collect();
+        if valid_key(&key) {
+            return key;
+        }
+    }
+}
+
+pub enum Migration {
+    Prepare,
+    Complete,
+}
+
+pub async fn migrate(st: &AppState, p: &Id, step: Migration, key: &str) -> Result<(), (bool, String)> {
+    if !valid_key(key) {
+        return Err((false, "invalid SML migration key (see docs/OPERATIONS.md)".into()));
+    }
+    crate::sandbox::sml_guard(st, p).await?;
+    let client = Client::new(st).map_err(|e| (false, e))?;
+    let (op, action) = match step {
+        Migration::Prepare => ("PrepareMigrationRecord", "prepareMigrateIn"),
+        Migration::Complete => ("CompleteMigrationRecord", "migrateIn"),
+    };
+    client.call(Service::Participants, action, participant(op, client.id, p, Some(key))).await.map(|_| ()).map_err(
+        |e| match e {
+            // A fault can echo the request. Never pass a migration key through to logs.
+            Error::Fault(kind, _) => Error::Fault(kind, "migration refused".into()).outcome(),
+            other => other.outcome(),
+        },
+    )
+}
+
+/// The fault of an SML answer as the client reads it: the detail kind and the message (public for fuzzing).
+pub fn answer_fault(body: &str) -> Option<(String, String)> {
+    let d = Document::parse_limited(body, 2000).ok()?;
+    match fault(&d, soap_body(&d)?)? {
+        Error::Fault(kind, msg) => Some((kind, msg)),
+        Error::Other(..) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn migration_keys_follow_the_sml_rules() {
+        for _ in 0..32 {
+            let k = super::migration_key();
+            assert!(super::valid_key(&k) && k.len() == 24);
+        }
+        assert!(super::valid_key("azAZ12@="));
+        for bad in ["azAZ12@", "azAZ12@= ", "azAZ12@?", "azA112@=", "aaAA1@==", "azAZ12@=azAZ12@=azAZ12@=a"] {
+            assert!(!super::valid_key(bad));
+        }
+    }
+
+    #[test]
+    fn envelope_shape() {
+        let x = super::envelope(&super::participant(
+            "CreateParticipantIdentifier",
+            "SMP-1",
+            &peppol::sbdh::Id::participant("0235:1000000001"),
+            None,
+        ));
+        let d = peppol::xml::Document::parse(&x).unwrap();
+        let body = d.children(d.root).next().unwrap();
+        let op = d.children(body).next().unwrap();
+        assert!(d.is(op, super::NS, "CreateParticipantIdentifier"));
+        let fields: Vec<_> = d.children(op).collect();
+        assert_eq!(fields.len(), 2);
+        assert!(d.is(fields[0], super::NS, "ServiceMetadataPublisherID"));
+        assert!(d.is(fields[1], super::IDS, "ParticipantIdentifier"));
+    }
+
+    #[test]
+    fn soap_action_is_the_one_the_sml_wsdl_names() {
+        // ManageBusinessIdentifierService-1.0.wsdl: nine blanks before the colon, as the SML implements it.
+        assert_eq!(
+            format!("{}createIn", super::ACTION_BASE),
+            "http://busdox.org/serviceMetadata/ManageBusinessIdentifierService/1.0/         :createIn"
+        );
+    }
+}

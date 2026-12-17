@@ -1,0 +1,1254 @@
+//! Every operator-specific or secret value comes from the environment (or a file whose path does).
+//! docs/CONFIGURATION.md documents each variable: meaning, format, who issues it and how to verify it.
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+#[derive(Debug, thiserror::Error)]
+#[error("configuration: {0}")]
+pub struct ConfigError(pub String);
+
+/// Where settings come from: the environment in production, a map in tests.
+type Source<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+struct Env<'a>(Source<'a>);
+
+impl Env<'_> {
+    fn var(&self, name: &str) -> Option<String> {
+        (self.0)(name).map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    }
+
+    fn required(&self, name: &str) -> Result<String, ConfigError> {
+        self.var(name).ok_or_else(|| ConfigError(format!("{name} is required (see docs/CONFIGURATION.md)")))
+    }
+
+    fn parsed<T: std::str::FromStr>(&self, name: &str, default: T) -> Result<T, ConfigError> {
+        match self.var(name) {
+            Some(v) => v.parse().map_err(|_| ConfigError(format!("{name} has an invalid value"))),
+            None => Ok(default),
+        }
+    }
+
+    /// on/true or off/false; anything else refuses to start (a misspelt "of" must not mean "on").
+    fn switch(&self, name: &str, default: bool) -> Result<bool, ConfigError> {
+        match self.var(name).as_deref() {
+            None => Ok(default),
+            Some("on" | "true") => Ok(true),
+            Some("off" | "false") => Ok(false),
+            Some(_) => Err(ConfigError(format!("{name} must be on or off"))),
+        }
+    }
+
+    fn file(&self, name: &str) -> Result<Option<String>, ConfigError> {
+        match self.var(name) {
+            Some(path) => std::fs::read_to_string(&path)
+                .map(Some)
+                .map_err(|e| ConfigError(format!("{name}: cannot read {path}: {e}"))),
+            None => Ok(None),
+        }
+    }
+
+    /// A private key file: refused in production when every user on the host can read it.
+    fn secret_file(&self, name: &str, stage: Stage) -> Result<Option<String>, ConfigError> {
+        #[cfg(unix)]
+        if let Some(path) = self.var(name) {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path)
+                .map_err(|e| ConfigError(format!("{name}: cannot read {path}: {e}")))?
+                .permissions()
+                .mode();
+            if mode & 0o004 != 0 {
+                if stage == Stage::Production {
+                    return Err(ConfigError(format!(
+                        "{name}: {path} is readable by every user on this host; restrict it (chmod 600 or 640)"
+                    )));
+                }
+                tracing::warn!(file = %path, "{name} is world-readable (allowed in the test stage only)");
+            }
+        }
+        self.file(name)
+    }
+}
+
+fn b64_key(name: &str, v: &str) -> Result<Vec<u8>, ConfigError> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .decode(v.trim())
+        .map_err(|_| ConfigError(format!("{name} must be base64")))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Test,
+    Production,
+}
+
+/// Where receivers are looked up.
+#[derive(Debug, Clone)]
+pub enum Directory {
+    /// SML (BDXL U-NAPTR) then SMP, as the Peppol network requires.
+    Sml { zone: String },
+    /// A fixed table (JSON file) of participant -> endpoint URL and certificate. Development and tests only.
+    Static { path: String },
+}
+
+/// Which part of the system a process runs. Every service scales on its own and shares the database (and the
+/// object store); `All` is the single-process development and small-installation mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Service {
+    All,
+    Api,
+    Ap,
+    Smp,
+    Worker,
+    /// The operator's commands.
+    Cli,
+    /// `fiscenvo-asp migrate`: the schema and the object store's bucket, nothing else.
+    Migrate,
+}
+
+impl Service {
+    pub fn name(self) -> &'static str {
+        match self {
+            Service::All => "all",
+            Service::Api => "api",
+            Service::Ap => "ap",
+            Service::Smp => "smp",
+            Service::Worker => "worker",
+            Service::Cli => "cli",
+            Service::Migrate => "migrate",
+        }
+    }
+
+    /// Services that sign or decrypt AS4 messages need the access point's private key; the others never see it.
+    pub fn needs_ap_key(self) -> bool {
+        matches!(self, Service::All | Service::Ap | Service::Worker)
+    }
+
+    pub fn runs_jobs(self) -> bool {
+        matches!(self, Service::All | Service::Worker)
+    }
+
+    /// The SMP's key signs SMP answers and authenticates us to the SML (the worker's jobs, the SML commands).
+    pub fn needs_smp_key(self) -> bool {
+        matches!(self, Service::All | Service::Smp | Service::Worker | Service::Cli)
+    }
+
+    /// Seals and opens documents (ARCHIVE_KEYS): everything but the SMP (participants only) and the migration.
+    pub fn seals(self) -> bool {
+        !matches!(self, Service::Smp | Service::Migrate)
+    }
+
+    /// Reaches the object store: everything but the SMP.
+    pub fn stores(self) -> bool {
+        self != Service::Smp
+    }
+
+    /// Takes request bodies on a public listener (the client API, the AS4 endpoint): MAX_BODY_BYTES_IN_FLIGHT
+    /// bounds them.
+    pub fn takes_bodies(self) -> bool {
+        matches!(self, Service::All | Service::Api | Service::Ap)
+    }
+
+    /// Checks or creates client API keys (API_KEY_PEPPER).
+    pub fn checks_api_keys(self) -> bool {
+        matches!(self, Service::All | Service::Api | Service::Cli)
+    }
+}
+
+/// Where document payloads, Tax Data Documents and AS4 receipts are kept (sealed before they leave the process).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlobStore {
+    /// In PostgreSQL (BYTEA columns): development and small installations.
+    Db,
+    /// In an S3-compatible object store.
+    S3(S3Config),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct S3Config {
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub session_token: Option<String>,
+    /// `https://endpoint/bucket/key` (MinIO and most S3-compatible stores) instead of `https://bucket.endpoint/key`.
+    pub path_style: bool,
+    pub prefix: String,
+}
+
+impl std::fmt::Debug for S3Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3Config")
+            .field("endpoint", &self.endpoint)
+            .field("region", &self.region)
+            .field("bucket", &self.bucket)
+            .field("path_style", &self.path_style)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Revocation checking: methods in order (the first that gives an answer decides) and what happens when none
+/// can answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevocationMethod {
+    Ocsp,
+    Crl,
+}
+
+/// A value that carries a credential (a database URL with its password, OTLP headers with an API key): kept out of
+/// `Debug`, so out of the logs.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Secret<T>(pub T);
+
+impl<T> std::fmt::Debug for Secret<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+/// Settings for running several replicas of each service (docs/DEPLOYMENT.md).
+#[derive(Debug, Clone)]
+pub struct Cluster {
+    pub db_max_connections: u32,
+    /// A read replica for queries that may lag (lists, exports, Peppol Reporting, the SMP read API).
+    pub database_read_url: Option<Secret<String>>,
+    /// Behind PgBouncer's transaction pooling: migrations go to `database_direct_url` (PgBouncer 1.21+ with
+    /// `max_prepared_statements` > 0 required; `crate::pool`).
+    pub pgbouncer: bool,
+    /// The database itself, not PgBouncer: what migrations use (they take a session lock) when `pgbouncer` is on.
+    pub database_direct_url: Option<Secret<String>>,
+    pub worker_concurrency: usize,
+    pub worker_batch: i64,
+    pub worker_poll: Duration,
+    pub job_lease: Duration,
+    pub leader_lease: Duration,
+    /// After SIGTERM: readiness fails at once, requests are still served this long (load balancers notice), then
+    /// the listeners drain.
+    pub shutdown_delay: Duration,
+    /// How long requests and running jobs may take to finish after a shutdown signal.
+    pub shutdown_drain: Duration,
+    pub blob_store: BlobStore,
+    /// Outbound SMP lookups are cached this long (0: never).
+    pub smp_lookup_cache: Duration,
+    pub cache_local_entries: usize,
+    /// Cluster-wide: API requests one client may have in progress, inbound AS4 messages one access point may
+    /// have in progress, outbound AS4 messages to one access point at once.
+    pub client_max_concurrent: u32,
+    pub peer_max_concurrent: u32,
+    pub peer_send_max_concurrent: u32,
+    pub revocation_methods: Vec<RevocationMethod>,
+    /// No revocation status obtainable: accept with a warning (test stage only) instead of "try again later".
+    pub revocation_soft_fail: bool,
+    pub ocsp_nonce: bool,
+    pub ocsp_require_nonce: bool,
+    pub ocsp_max_age: Duration,
+    pub ocsp_timeout: Duration,
+    /// OpenTelemetry: OTLP/HTTP endpoint for spans (unset: no export; trace ids are still logged and propagated).
+    pub otlp_endpoint: Option<String>,
+    pub otlp_headers: Secret<Vec<(String, String)>>,
+    pub service_name: Option<String>,
+    /// Webhook events and finished jobs are kept this long (whole monthly partitions are dropped after it).
+    pub operational_retention_days: u32,
+    /// Slow clients (`server`): time for a request head (and between requests on a kept-alive connection),
+    /// connections per listener and per peer address, average bytes a second a request body must keep.
+    pub header_read_timeout: Duration,
+    pub max_connections: usize,
+    pub max_connections_per_ip: usize,
+    pub body_min_rate: u64,
+    /// Per listener: bytes of request bodies held in memory at once (reserved as they arrive); a request that
+    /// finds them used up gets 503.
+    pub max_body_bytes_in_flight: usize,
+    /// How corner 5 confirms a Tax Data Document (not published: the PASR): with an MLS, or by its signed AS4
+    /// receipt alone.
+    pub c5_confirmation: C5Confirmation,
+    /// Our service level for a confirmed report (no legal deadline is published; `deadlines`).
+    pub fta_reporting_deadline: Duration,
+    /// MD 197/2026: issue and transmit within this many Business Days; and the official holidays.
+    pub transmission_deadline_days: u32,
+    pub business_holidays: Vec<time::Date>,
+    /// Partner keys: requests a minute per key (`/v1/partner`).
+    pub partner_rate_limit_per_minute: u32,
+    /// Sandbox accounts (docs/SANDBOX.md): requests a minute per key, documents a day per account (submitted
+    /// and simulated inbound), how long their documents are kept, and the pause between simulated network steps.
+    pub sandbox_rate_limit_per_minute: u32,
+    pub sandbox_daily_documents: u32,
+    pub sandbox_retention_days: u32,
+    pub sandbox_step: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum C5Confirmation {
+    /// Corner 5 answers with an MLS (AP/AB: accepted, RE: rejected); the AS4 receipt means "reported".
+    Mls,
+    /// The signed AS4 receipt from corner 5 is the confirmation ("accepted"); an MLS, if one comes, still counts.
+    Receipt,
+}
+
+impl Default for Cluster {
+    fn default() -> Cluster {
+        Cluster {
+            db_max_connections: 10,
+            database_read_url: None,
+            pgbouncer: false,
+            database_direct_url: None,
+            worker_concurrency: 32,
+            worker_batch: 16,
+            worker_poll: Duration::from_millis(500),
+            job_lease: Duration::from_secs(60),
+            leader_lease: Duration::from_secs(30),
+            shutdown_delay: Duration::from_secs(0),
+            shutdown_drain: Duration::from_secs(60),
+            blob_store: BlobStore::Db,
+            smp_lookup_cache: Duration::from_secs(600),
+            cache_local_entries: 10_000,
+            client_max_concurrent: 32,
+            peer_max_concurrent: 32,
+            peer_send_max_concurrent: 16,
+            revocation_methods: vec![RevocationMethod::Ocsp, RevocationMethod::Crl],
+            revocation_soft_fail: false,
+            ocsp_nonce: true,
+            ocsp_require_nonce: false,
+            operational_retention_days: 90,
+            header_read_timeout: Duration::from_secs(10),
+            max_connections: 4096,
+            max_connections_per_ip: 256,
+            body_min_rate: 8192,
+            max_body_bytes_in_flight: 64 * 1024 * 1024,
+            c5_confirmation: C5Confirmation::Mls,
+            fta_reporting_deadline: Duration::from_secs(24 * 3600),
+            transmission_deadline_days: 14,
+            business_holidays: vec![],
+            ocsp_max_age: Duration::from_secs(7 * 24 * 3600),
+            ocsp_timeout: Duration::from_secs(10),
+            otlp_endpoint: None,
+            otlp_headers: Secret(vec![]),
+            service_name: None,
+            partner_rate_limit_per_minute: 300,
+            sandbox_rate_limit_per_minute: 120,
+            sandbox_daily_documents: 1000,
+            sandbox_retention_days: 30,
+            sandbox_step: Duration::from_secs(2),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Config {
+    pub stage: Stage,
+    pub database_url: String,
+    pub api_addr: SocketAddr,
+    pub ap_addr: SocketAddr,
+    pub smp_addr: Option<SocketAddr>,
+    pub ops_addr: SocketAddr,
+    /// Key ring for encryption at rest: (id, 32-byte key); the first one encrypts.
+    pub archive_keys: Vec<(String, [u8; 32])>,
+    pub api_key_pepper: Vec<u8>,
+    pub retention_years: u32,
+    pub max_document_bytes: usize,
+    pub rate_limit_per_minute: u32,
+
+    pub ap_cert_pem: String,
+    /// Only services that sign or decrypt AS4 messages load it ([`Service::needs_ap_key`]).
+    pub ap_key_pem: Option<String>,
+    pub ap_public_url: String,
+    pub ap_trust_roots_pem: Option<String>,
+    pub smp_trust_roots_pem: Option<String>,
+    pub revocation_check: bool,
+    pub directory: Directory,
+    pub dns_servers: Vec<SocketAddr>,
+    pub message_domain: String,
+
+    /// Without trust roots in the test stage: accept any certificate (PEPPOL_TRUST_ANY=true, never production).
+    pub trust_any: bool,
+
+    pub smp_public_url: Option<String>,
+    pub smp_cert_pem: Option<String>,
+    pub smp_key_pem: Option<String>,
+    pub sml_api_url: Option<String>,
+    pub sml_test_ca_pem: Option<String>,
+    pub sml_smp_id: Option<String>,
+
+    /// The FTA's corner-5 Peppol participant (scheme 0242, the SPIS of the FTA's service provider).
+    pub fta_c5_participant: Option<String>,
+    pub fta_reporting: bool,
+    /// MoF/PINT AE "report only" buyer endpoints: no Peppol delivery, TDD only.
+    pub report_only_endpoints: Vec<String>,
+
+    pub peppol_reporting_receiver: String,
+    pub mls_type: String,
+    pub validator_url: Option<String>,
+    /// Outbound calls may reach private and loopback addresses (test stage only: ALLOW_PRIVATE_NETWORK=true).
+    pub allow_private_network: bool,
+    pub http_timeout: Duration,
+    /// Per listener: requests handled at once (more are answered 503) and the time one may take.
+    pub max_concurrent_requests: usize,
+    pub request_timeout: Duration,
+    /// Delete documents past their retention date (and old delivery records).
+    pub purge_expired: bool,
+    /// Accepted PINT AE versions (`pint::VERSIONS`; default all: the current and the previous one).
+    pub pint_versions: Vec<&'static str>,
+    pub cluster: Cluster,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("stage", &self.stage)
+            .field("api_addr", &self.api_addr)
+            .field("ap_addr", &self.ap_addr)
+            .field("smp_addr", &self.smp_addr)
+            .field("ops_addr", &self.ops_addr)
+            .field("archive_keys", &self.archive_keys.iter().map(|(id, _)| id).collect::<Vec<_>>())
+            .field("ap_public_url", &self.ap_public_url)
+            .field("directory", &self.directory)
+            .field("fta_c5_participant", &self.fta_c5_participant)
+            .field("fta_reporting", &self.fta_reporting)
+            .field("cluster", &self.cluster)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Config {
+    pub fn from_env() -> Result<Config, ConfigError> {
+        Self::from_env_for(Service::All)
+    }
+
+    pub fn from_env_for(service: Service) -> Result<Config, ConfigError> {
+        Self::from_lookup_for(&|name| std::env::var(name).ok(), service)
+    }
+
+    pub fn from_lookup(source: Source<'_>) -> Result<Config, ConfigError> {
+        Self::from_lookup_for(source, Service::All)
+    }
+
+    pub fn from_lookup_for(source: Source<'_>, service: Service) -> Result<Config, ConfigError> {
+        let env = Env(source);
+        let (var, required) = (|n: &str| env.var(n), |n: &str| env.required(n));
+        // No default: a forgotten variable must not mean "test stage, trust everyone".
+        let stage = match required("PEPPOL_STAGE")?.as_str() {
+            "production" => Stage::Production,
+            "test" => Stage::Test,
+            _ => {
+                return Err(ConfigError("PEPPOL_STAGE must be test or production".into()));
+            }
+        };
+        let flag = |name: &str| -> Result<bool, ConfigError> {
+            match var(name).as_deref() {
+                None | Some("false") => Ok(false),
+                Some("true") if stage == Stage::Test => Ok(true),
+                Some("true") => {
+                    Err(ConfigError(format!("{name}=true is a test-stage setting; not allowed in production")))
+                }
+                Some(_) => Err(ConfigError(format!("{name} must be true or false"))),
+            }
+        };
+        // Each service reads only the secrets it uses (docs/DEPLOYMENT.md lists them per service).
+        let mut archive_keys: Vec<(String, [u8; 32])> = Vec::new();
+        let keys = if service.seals() { required("ARCHIVE_KEYS")? } else { String::new() };
+        for entry in keys.split(',').filter(|_| service.seals()) {
+            let (id, key) =
+                entry.split_once(':').ok_or_else(|| ConfigError("ARCHIVE_KEYS entries are id:base64key".into()))?;
+            let id = id.trim().to_string();
+            // The id is stored in one length byte in front of every sealed value.
+            if id.is_empty() || id.len() > 255 || archive_keys.iter().any(|(k, _)| *k == id) {
+                return Err(ConfigError("ARCHIVE_KEYS ids must be 1 to 255 bytes and unique".into()));
+            }
+            let key: [u8; 32] = b64_key("ARCHIVE_KEYS", key)?
+                .try_into()
+                .map_err(|_| ConfigError("ARCHIVE_KEYS keys must be 32 bytes".into()))?;
+            archive_keys.push((id, key));
+        }
+        let pepper = if service.checks_api_keys() {
+            b64_key("API_KEY_PEPPER", &required("API_KEY_PEPPER")?)?
+        } else {
+            Vec::new()
+        };
+        if service.checks_api_keys() && pepper.len() < 32 {
+            return Err(ConfigError("API_KEY_PEPPER must be at least 32 random bytes".into()));
+        }
+        let directory = match var("PEPPOL_DIRECTORY") {
+            Some(d) if d.starts_with("static:") => {
+                if stage == Stage::Production {
+                    return Err(ConfigError("a static Peppol directory is not allowed in production".into()));
+                }
+                Directory::Static { path: d["static:".len()..].to_string() }
+            }
+            _ => Directory::Sml {
+                zone: var("PEPPOL_SML_ZONE").unwrap_or_else(|| {
+                    match stage {
+                        Stage::Test => "participant.sml.test.tech.peppol.org",
+                        Stage::Production => "participant.sml.prod.tech.peppol.org",
+                    }
+                    .into()
+                }),
+            },
+        };
+        let ap_public_url = required("AP_PUBLIC_URL")?;
+        let message_domain = var("AP_MESSAGE_DOMAIN").unwrap_or_else(|| {
+            ap_public_url
+                .split("://")
+                .nth(1)
+                .and_then(|r| r.split(['/', ':']).next())
+                .unwrap_or("localhost")
+                .to_string()
+        });
+        let dns_servers = var("PEPPOL_DNS_SERVERS")
+            .map(|v| {
+                v.split(',')
+                    .map(|s| {
+                        s.trim().parse::<SocketAddr>().map_err(|_| ConfigError("PEPPOL_DNS_SERVERS are ip:port".into()))
+                    })
+                    .collect()
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let fta_reporting = env.switch("FTA_REPORTING", true)?;
+        if !fta_reporting && stage == Stage::Production {
+            return Err(ConfigError("FTA_REPORTING=off is a test-stage setting; not allowed in production".into()));
+        }
+        let fta_c5_participant = var("FTA_C5_PARTICIPANT");
+        if fta_reporting && stage == Stage::Production && fta_c5_participant.is_none() {
+            return Err(ConfigError("FTA_C5_PARTICIPANT is required in production".into()));
+        }
+        if fta_c5_participant.as_deref().is_some_and(|p| p.strip_prefix("0242:").is_none_or(str::is_empty)) {
+            return Err(ConfigError("FTA_C5_PARTICIPANT must be 0242:<SPID>".into()));
+        }
+        let mls_type = var("MLS_TYPE").unwrap_or_else(|| "ALWAYS_SEND".into());
+        if !matches!(mls_type.as_str(), "ALWAYS_SEND" | "FAILURE_ONLY") {
+            return Err(ConfigError("MLS_TYPE must be ALWAYS_SEND or FAILURE_ONLY".into()));
+        }
+        let cfg = Config {
+            stage,
+            database_url: required("DATABASE_URL")?,
+            api_addr: env.parsed("API_ADDR", "0.0.0.0:8080".parse().unwrap())?,
+            ap_addr: env.parsed("AP_ADDR", "0.0.0.0:8081".parse().unwrap())?,
+            smp_addr: var("SMP_ADDR")
+                .map(|v| v.parse().map_err(|_| ConfigError("SMP_ADDR is ip:port".into())))
+                .transpose()?,
+            ops_addr: env.parsed("OPS_ADDR", "127.0.0.1:9090".parse().unwrap())?,
+            archive_keys,
+            api_key_pepper: pepper,
+            retention_years: env.parsed("RETENTION_YEARS", 5)?,
+            max_document_bytes: env.parsed("MAX_DOCUMENT_BYTES", 20 * 1024 * 1024)?,
+            rate_limit_per_minute: env.parsed("RATE_LIMIT_PER_MINUTE", 600)?,
+            ap_cert_pem: env
+                .file("PEPPOL_AP_CERT_PATH")?
+                .ok_or_else(|| ConfigError("PEPPOL_AP_CERT_PATH is required".into()))?,
+            ap_key_pem: match service.needs_ap_key() {
+                true => Some(
+                    env.secret_file("PEPPOL_AP_KEY_PATH", stage)?
+                        .ok_or_else(|| ConfigError("PEPPOL_AP_KEY_PATH is required".into()))?,
+                ),
+                false => None,
+            },
+            ap_public_url,
+            ap_trust_roots_pem: env.file("PEPPOL_AP_TRUST_ROOTS_PATH")?,
+            smp_trust_roots_pem: env.file("PEPPOL_SMP_TRUST_ROOTS_PATH")?,
+            revocation_check: env.switch("PEPPOL_REVOCATION_CHECK", true)?,
+            trust_any: flag("PEPPOL_TRUST_ANY")?,
+            directory,
+            dns_servers,
+            message_domain,
+            smp_public_url: var("SMP_PUBLIC_URL"),
+            smp_cert_pem: env.file("SMP_CERT_PATH")?,
+            smp_key_pem: if service.needs_smp_key() { env.secret_file("SMP_KEY_PATH", stage)? } else { None },
+            sml_test_ca_pem: match stage {
+                Stage::Test => env.file("SML_TEST_CA_PATH")?,
+                Stage::Production if var("SML_TEST_CA_PATH").is_some() => {
+                    return Err(ConfigError("SML_TEST_CA_PATH is a test-stage setting".into()));
+                }
+                Stage::Production => None,
+            },
+            sml_api_url: var("SML_API_URL").or_else(|| {
+                Some(
+                    match stage {
+                        Stage::Test => "https://api.sml.test.tech.peppol.org/edelivery-sml",
+                        Stage::Production => "https://api.sml.prod.tech.peppol.org/edelivery-sml",
+                    }
+                    .into(),
+                )
+            }),
+            sml_smp_id: var("SML_SMP_ID"),
+            fta_c5_participant,
+            fta_reporting,
+            report_only_endpoints: var("REPORT_ONLY_ENDPOINTS")
+                .unwrap_or_else(|| "0235:9900000097,0235:9900000098,0235:9900000099".into())
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .collect(),
+            peppol_reporting_receiver: var("PEPPOL_REPORTING_RECEIVER").unwrap_or_else(|| "9925:be0848934496".into()),
+            mls_type,
+            validator_url: var("VALIDATOR_URL"),
+            allow_private_network: flag("ALLOW_PRIVATE_NETWORK")?,
+            http_timeout: Duration::from_secs(env.parsed("HTTP_TIMEOUT_SECS", 60)?),
+            max_concurrent_requests: env.parsed("MAX_CONCURRENT_REQUESTS", 64)?,
+            request_timeout: Duration::from_secs(env.parsed("REQUEST_TIMEOUT_SECS", 120)?),
+            purge_expired: env.switch("PURGE_EXPIRED", false)?,
+            pint_versions: match var("PINT_AE_VERSIONS") {
+                Some(v) => crate::pint::parse_versions(&v).map_err(ConfigError)?,
+                None => crate::pint::VERSIONS.to_vec(),
+            },
+            cluster: cluster(&env, stage, service, flag("PEPPOL_REVOCATION_SOFT_FAIL")?)?,
+        };
+        if let Some(url) = &cfg.validator_url {
+            crate::net::check_target(url, true).map_err(|e| ConfigError(format!("VALIDATOR_URL: {e}")))?;
+        }
+        // The SMP answers with our participants' signed metadata: it needs its address, certificate and key.
+        if service == Service::Smp
+            && (cfg.smp_public_url.is_none() || cfg.smp_cert_pem.is_none() || cfg.smp_key_pem.is_none())
+        {
+            return Err(ConfigError("the SMP service needs SMP_PUBLIC_URL, SMP_CERT_PATH and SMP_KEY_PATH".into()));
+        }
+        if let Some(url) = &cfg.sml_api_url {
+            crate::sml::check_base(url, cfg.allow_private_network).map_err(ConfigError)?;
+        }
+        if cfg.retention_years < 5 {
+            return Err(ConfigError("RETENTION_YEARS must be at least 5 (UAE VAT record keeping)".into()));
+        }
+        if cfg.max_document_bytes < 64 * 1024 || cfg.max_document_bytes > 100 * 1024 * 1024 {
+            return Err(ConfigError("MAX_DOCUMENT_BYTES must be between 64 KiB and 100 MiB".into()));
+        }
+        if service.takes_bodies() && cfg.cluster.max_body_bytes_in_flight < 2 * cfg.max_document_bytes + 1024 * 1024 {
+            return Err(ConfigError(
+                "MAX_BODY_BYTES_IN_FLIGHT must hold the largest AS4 message: at least 2 x MAX_DOCUMENT_BYTES + 1 MiB"
+                    .into(),
+            ));
+        }
+        if cfg.http_timeout.is_zero() || cfg.request_timeout.is_zero() || cfg.max_concurrent_requests == 0 {
+            return Err(ConfigError(
+                "HTTP_TIMEOUT_SECS, REQUEST_TIMEOUT_SECS and MAX_CONCURRENT_REQUESTS must be above 0".into(),
+            ));
+        }
+        if cfg.rate_limit_per_minute == 0 {
+            return Err(ConfigError("RATE_LIMIT_PER_MINUTE must be above 0".into()));
+        }
+        if cfg.stage == Stage::Test && cfg.ap_trust_roots_pem.is_none() && !cfg.trust_any {
+            return Err(ConfigError(
+                "PEPPOL_AP_TRUST_ROOTS_PATH is not set: set it, or PEPPOL_TRUST_ANY=true to accept any access point \
+                 certificate (test stage only)"
+                    .into(),
+            ));
+        }
+        if cfg.stage == Stage::Production {
+            if cfg.ap_trust_roots_pem.is_none() || cfg.smp_trust_roots_pem.is_none() {
+                return Err(ConfigError(
+                    "PEPPOL_AP_TRUST_ROOTS_PATH and PEPPOL_SMP_TRUST_ROOTS_PATH are required in production".into(),
+                ));
+            }
+            if !cfg.revocation_check {
+                return Err(ConfigError("revocation checking cannot be turned off in production".into()));
+            }
+            if !cfg.ap_public_url.starts_with("https://") {
+                return Err(ConfigError("AP_PUBLIC_URL must be https in production".into()));
+            }
+            // Without them a verified participant is recorded as registered but never reaches the SML.
+            if service.runs_jobs()
+                && (cfg.sml_smp_id.is_none() || cfg.smp_cert_pem.is_none() || cfg.smp_key_pem.is_none())
+            {
+                return Err(ConfigError(
+                    "SML_SMP_ID, SMP_CERT_PATH and SMP_KEY_PATH are required in production (SML registration)".into(),
+                ));
+            }
+        }
+        Ok(cfg)
+    }
+}
+
+fn secs(env: &Env<'_>, name: &str, default: u64) -> Result<Duration, ConfigError> {
+    Ok(Duration::from_secs(env.parsed(name, default)?))
+}
+
+/// The settings for running replicas (docs/CONFIGURATION.md, "Scaling").
+fn cluster(env: &Env<'_>, stage: Stage, service: Service, soft_fail: bool) -> Result<Cluster, ConfigError> {
+    let d = Cluster::default();
+    let on_off = |name: &str, default: bool| env.switch(name, default);
+    let blob_store = match env.var("BLOB_STORE").as_deref() {
+        None | Some("db") => BlobStore::Db,
+        // The SMP never reads documents: no object store credentials.
+        Some(_) if !service.stores() => BlobStore::Db,
+        Some("s3") => {
+            let endpoint = env.required("S3_ENDPOINT")?;
+            if !(endpoint.starts_with("https://") || endpoint.starts_with("http://")) {
+                return Err(ConfigError("S3_ENDPOINT is an http(s) URL".into()));
+            }
+            // Requests go to the host itself: a path, credentials or a query would be dropped or leak.
+            match reqwest::Url::parse(&endpoint) {
+                Ok(u)
+                    if u.host_str().is_some()
+                        && u.username().is_empty()
+                        && u.password().is_none()
+                        && u.query().is_none()
+                        && u.fragment().is_none()
+                        && u.path() == "/" => {}
+                _ => {
+                    return Err(ConfigError(
+                        "S3_ENDPOINT is a scheme and host (and port) only, without a path, credentials or query".into(),
+                    ));
+                }
+            }
+            if stage == Stage::Production && !endpoint.starts_with("https://") {
+                return Err(ConfigError("S3_ENDPOINT must be https in production".into()));
+            }
+            let bucket = env.required("S3_BUCKET")?;
+            if bucket.len() < 3
+                || bucket.len() > 63
+                || !bucket.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+            {
+                return Err(ConfigError("S3_BUCKET is not a valid bucket name".into()));
+            }
+            let prefix = env.var("S3_PREFIX").unwrap_or_default();
+            if !prefix.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_/.".contains(&b)) {
+                return Err(ConfigError("S3_PREFIX may contain letters, digits, - _ / . only".into()));
+            }
+            // A URL normalises these away: the request would be signed for one path and sent to another.
+            if prefix.starts_with('/') || prefix.contains("//") || prefix.split('/').any(|s| s == "." || s == "..") {
+                return Err(ConfigError("S3_PREFIX must not start with /, nor contain //, . or .. segments".into()));
+            }
+            let region = env.var("S3_REGION").unwrap_or_else(|| "us-east-1".into());
+            if region.is_empty() || !region.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+                return Err(ConfigError("S3_REGION is a region name like me-central-1".into()));
+            }
+            BlobStore::S3(S3Config {
+                endpoint: endpoint.trim_end_matches('/').to_string(),
+                region,
+                bucket,
+                access_key_id: env.required("S3_ACCESS_KEY_ID")?,
+                secret_access_key: env.required("S3_SECRET_ACCESS_KEY")?,
+                session_token: env.var("S3_SESSION_TOKEN"),
+                path_style: on_off("S3_PATH_STYLE", true)?,
+                prefix,
+            })
+        }
+        Some(_) => return Err(ConfigError("BLOB_STORE must be db or s3".into())),
+    };
+    let revocation_methods = match env.var("PEPPOL_REVOCATION_METHODS") {
+        None => d.revocation_methods.clone(),
+        Some(v) => {
+            let mut out = Vec::new();
+            for m in v.split(',').map(str::trim) {
+                let m = match m {
+                    "ocsp" => RevocationMethod::Ocsp,
+                    "crl" => RevocationMethod::Crl,
+                    _ => {
+                        return Err(ConfigError("PEPPOL_REVOCATION_METHODS is ocsp, crl, ocsp,crl or crl,ocsp".into()));
+                    }
+                };
+                if out.contains(&m) {
+                    return Err(ConfigError("PEPPOL_REVOCATION_METHODS lists a method twice".into()));
+                }
+                out.push(m);
+            }
+            out
+        }
+    };
+    let (ocsp_nonce, ocsp_require_nonce) = match env.var("OCSP_NONCE").as_deref() {
+        None | Some("on") => (true, false),
+        Some("off") => (false, false),
+        Some("required") => (true, true),
+        Some(_) => return Err(ConfigError("OCSP_NONCE is on, off or required".into())),
+    };
+    let otlp_headers = match env.var("OTEL_EXPORTER_OTLP_HEADERS") {
+        None => vec![],
+        Some(v) => v
+            .split(',')
+            .map(|kv| {
+                kv.split_once('=')
+                    .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+                    .filter(|(k, _)| !k.is_empty())
+                    .ok_or_else(|| ConfigError("OTEL_EXPORTER_OTLP_HEADERS is key=value,key=value".into()))
+            })
+            .collect::<Result<_, _>>()?,
+    };
+    let otlp_headers = Secret(otlp_headers);
+    let c = Cluster {
+        db_max_connections: env.parsed("DATABASE_MAX_CONNECTIONS", d.db_max_connections)?,
+        database_read_url: env.var("DATABASE_READ_URL").map(Secret),
+        pgbouncer: on_off("DATABASE_PGBOUNCER", false)?,
+        database_direct_url: env.var("DATABASE_DIRECT_URL").map(Secret),
+        worker_concurrency: env.parsed("WORKER_CONCURRENCY", d.worker_concurrency)?,
+        worker_batch: env.parsed("WORKER_BATCH", d.worker_batch)?,
+        worker_poll: Duration::from_millis(env.parsed("WORKER_POLL_MS", 500)?),
+        job_lease: secs(env, "JOB_LEASE_SECS", 60)?,
+        leader_lease: secs(env, "LEADER_LEASE_SECS", 30)?,
+        shutdown_delay: secs(env, "SHUTDOWN_DELAY_SECS", 5)?,
+        shutdown_drain: secs(env, "SHUTDOWN_DRAIN_SECS", 60)?,
+        blob_store,
+        smp_lookup_cache: secs(env, "SMP_LOOKUP_CACHE_SECS", 600)?,
+        cache_local_entries: env.parsed("CACHE_LOCAL_ENTRIES", d.cache_local_entries)?,
+        client_max_concurrent: env.parsed("CLIENT_MAX_CONCURRENT", d.client_max_concurrent)?,
+        peer_max_concurrent: env.parsed("PEER_MAX_CONCURRENT", d.peer_max_concurrent)?,
+        peer_send_max_concurrent: env.parsed("PEER_SEND_MAX_CONCURRENT", d.peer_send_max_concurrent)?,
+        revocation_methods,
+        revocation_soft_fail: soft_fail,
+        ocsp_nonce,
+        ocsp_require_nonce,
+        ocsp_max_age: secs(env, "OCSP_MAX_AGE_SECS", 7 * 24 * 3600)?,
+        ocsp_timeout: secs(env, "OCSP_TIMEOUT_SECS", 10)?,
+        otlp_endpoint: env.var("OTEL_EXPORTER_OTLP_ENDPOINT").map(|e| e.trim_end_matches('/').to_string()),
+        otlp_headers,
+        service_name: env.var("OTEL_SERVICE_NAME"),
+        operational_retention_days: env.parsed("RETENTION_OPERATIONAL_DAYS", d.operational_retention_days)?,
+        header_read_timeout: secs(env, "HEADER_READ_TIMEOUT_SECS", 10)?,
+        max_connections: env.parsed("MAX_CONNECTIONS", d.max_connections)?,
+        max_connections_per_ip: env.parsed("MAX_CONNECTIONS_PER_IP", d.max_connections_per_ip)?,
+        body_min_rate: env.parsed("BODY_MIN_RATE", d.body_min_rate)?,
+        max_body_bytes_in_flight: env.parsed("MAX_BODY_BYTES_IN_FLIGHT", d.max_body_bytes_in_flight)?,
+        c5_confirmation: match env.var("FTA_C5_CONFIRMATION").as_deref() {
+            None | Some("mls") => C5Confirmation::Mls,
+            Some("receipt") => C5Confirmation::Receipt,
+            Some(_) => return Err(ConfigError("FTA_C5_CONFIRMATION is mls or receipt".into())),
+        },
+        fta_reporting_deadline: Duration::from_secs(
+            env.parsed::<u64>("FTA_REPORTING_DEADLINE_HOURS", 24)?
+                .checked_mul(3600)
+                .ok_or_else(|| ConfigError("FTA_REPORTING_DEADLINE_HOURS is too large".into()))?,
+        ),
+        transmission_deadline_days: env.parsed("TRANSMISSION_DEADLINE_BUSINESS_DAYS", 14)?,
+        business_holidays: crate::deadlines::parse_holidays(&env.var("BUSINESS_HOLIDAYS").unwrap_or_default())
+            .map_err(ConfigError)?,
+        partner_rate_limit_per_minute: env.parsed("PARTNER_RATE_LIMIT_PER_MINUTE", d.partner_rate_limit_per_minute)?,
+        sandbox_rate_limit_per_minute: env.parsed("SANDBOX_RATE_LIMIT_PER_MINUTE", d.sandbox_rate_limit_per_minute)?,
+        sandbox_daily_documents: env.parsed("SANDBOX_DAILY_DOCUMENTS", d.sandbox_daily_documents)?,
+        sandbox_retention_days: env.parsed("SANDBOX_RETENTION_DAYS", d.sandbox_retention_days)?,
+        sandbox_step: secs(env, "SANDBOX_STEP_SECS", 2)?,
+    };
+    if c.partner_rate_limit_per_minute == 0 || c.sandbox_rate_limit_per_minute == 0 || c.sandbox_daily_documents == 0 {
+        return Err(ConfigError(
+            "PARTNER_RATE_LIMIT_PER_MINUTE, SANDBOX_RATE_LIMIT_PER_MINUTE and SANDBOX_DAILY_DOCUMENTS must be above 0"
+                .into(),
+        ));
+    }
+    if !(1..=366).contains(&c.sandbox_retention_days) || c.sandbox_step.as_secs() > 3600 {
+        return Err(ConfigError("SANDBOX_RETENTION_DAYS is 1 to 366, SANDBOX_STEP_SECS at most 3600".into()));
+    }
+    if c.fta_reporting_deadline.is_zero() || c.transmission_deadline_days == 0 {
+        return Err(ConfigError(
+            "FTA_REPORTING_DEADLINE_HOURS and TRANSMISSION_DEADLINE_BUSINESS_DAYS must be above 0".into(),
+        ));
+    }
+    if c.header_read_timeout.is_zero() || c.max_connections == 0 || c.max_connections_per_ip == 0 {
+        return Err(ConfigError(
+            "HEADER_READ_TIMEOUT_SECS, MAX_CONNECTIONS and MAX_CONNECTIONS_PER_IP must be above 0".into(),
+        ));
+    }
+    if c.operational_retention_days < crate::partitions::JOB_HISTORY_AFTER_DAYS as u32 {
+        return Err(ConfigError("RETENTION_OPERATIONAL_DAYS must be at least 7".into()));
+    }
+    if c.db_max_connections == 0
+        || c.worker_concurrency == 0
+        || c.worker_batch <= 0
+        || c.worker_poll.is_zero()
+        || c.job_lease.as_secs() < 3
+        || c.leader_lease.as_secs() < 3
+        || c.client_max_concurrent == 0
+        || c.peer_max_concurrent == 0
+        || c.peer_send_max_concurrent == 0
+        // Stored as PostgreSQL integers (quota slots).
+        || [c.client_max_concurrent, c.peer_max_concurrent, c.peer_send_max_concurrent].iter().any(|&n| n > i32::MAX as u32)
+        || c.cache_local_entries == 0
+        || c.ocsp_timeout.is_zero()
+    {
+        return Err(ConfigError(
+            "DATABASE_MAX_CONNECTIONS, WORKER_*, *_MAX_CONCURRENT, CACHE_LOCAL_ENTRIES and OCSP_TIMEOUT_SECS must be \
+             above 0 (*_MAX_CONCURRENT at most 2147483647); JOB_LEASE_SECS and LEADER_LEASE_SECS at least 3"
+                .into(),
+        ));
+    }
+    if let Some(u) = &c.otlp_endpoint
+        && !(u.starts_with("http://") || u.starts_with("https://"))
+    {
+        return Err(ConfigError("OTEL_EXPORTER_OTLP_ENDPOINT is an http(s) URL".into()));
+    }
+    Ok(c)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    /// A complete production configuration with readable certificate files.
+    fn base() -> HashMap<&'static str, String> {
+        let dir = std::env::temp_dir().join(format!("asp-cfg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert, key) = peppol::testpki::self_signed("POP000001");
+        let write = |name: &str, body: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        let k = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        HashMap::from([
+            ("PEPPOL_STAGE", "production".into()),
+            ("DATABASE_URL", "postgres://u:p@db/asp".into()),
+            ("ARCHIVE_KEYS", format!("k1:{k}")),
+            ("API_KEY_PEPPER", k.into()),
+            ("AP_PUBLIC_URL", "https://ap.example.ae/as4".into()),
+            ("PEPPOL_AP_CERT_PATH", write("ap.pem", &cert)),
+            ("PEPPOL_AP_KEY_PATH", write("ap.key", &key)),
+            ("PEPPOL_AP_TRUST_ROOTS_PATH", write("ap-ca.pem", &cert)),
+            ("PEPPOL_SMP_TRUST_ROOTS_PATH", write("smp-ca.pem", &cert)),
+            ("FTA_C5_PARTICIPANT", "0242:000773".into()),
+            ("SML_SMP_ID", "FISCENVO-SMP".into()),
+            ("SMP_PUBLIC_URL", "https://smp.example.ae".into()),
+            ("SMP_CERT_PATH", write("smp.pem", &cert)),
+            ("SMP_KEY_PATH", write("smp.key", &key)),
+        ])
+    }
+
+    fn load(m: &HashMap<&'static str, String>) -> Result<Config, ConfigError> {
+        Config::from_lookup(&|n| m.get(n).cloned())
+    }
+
+    fn refused(m: &HashMap<&'static str, String>, mentions: &str) {
+        let e = load(m).err().unwrap_or_else(|| panic!("must refuse to start ({mentions})"));
+        assert!(e.0.contains(mentions), "{e}");
+    }
+
+    #[test]
+    fn a_stage_must_be_chosen_and_trusting_everyone_must_be_explicit() {
+        let mut m = base();
+        m.remove("PEPPOL_STAGE");
+        refused(&m, "PEPPOL_STAGE");
+        // The test stage without trust roots trusts any certificate: only when asked for in so many words.
+        let mut m = base();
+        m.insert("PEPPOL_STAGE", "test".into());
+        m.remove("PEPPOL_AP_TRUST_ROOTS_PATH");
+        refused(&m, "PEPPOL_TRUST_ANY");
+        m.insert("PEPPOL_TRUST_ANY", "true".into());
+        assert!(load(&m).is_ok());
+    }
+
+    #[test]
+    fn debug_output_carries_no_database_password_and_no_telemetry_credential() {
+        let mut m = base();
+        m.insert("DATABASE_READ_URL", "postgres://u:read-secret@replica/asp".into());
+        m.insert("DATABASE_DIRECT_URL", "postgres://u:direct-secret@db/asp".into());
+        m.insert("DATABASE_PGBOUNCER", "on".into());
+        m.insert("OTEL_EXPORTER_OTLP_HEADERS", "authorization=Bearer otlp-secret".into());
+        let c = load(&m).unwrap();
+        assert_eq!(
+            c.cluster.database_direct_url.as_ref().map(|u| u.0.as_str()),
+            Some("postgres://u:direct-secret@db/asp")
+        );
+        assert_eq!(c.cluster.otlp_headers.0[0].1, "Bearer otlp-secret");
+        // Formatted on their own too, not only inside the configuration.
+        for d in [format!("{c:?}"), format!("{:?}", c.cluster)] {
+            assert!(!d.contains("secret") && d.contains("pgbouncer: true"), "{d}");
+        }
+    }
+
+    #[test]
+    fn the_new_limits_have_safe_defaults_and_refuse_zero() {
+        let c = load(&base()).unwrap().cluster;
+        assert_eq!(
+            (c.header_read_timeout.as_secs(), c.max_connections, c.max_connections_per_ip, c.body_min_rate),
+            (10, 4096, 256, 8192)
+        );
+        assert_eq!(c.operational_retention_days, 90);
+        for (k, v) in [("HEADER_READ_TIMEOUT_SECS", "0"), ("MAX_CONNECTIONS", "0"), ("MAX_CONNECTIONS_PER_IP", "0")] {
+            let mut m = base();
+            m.insert(k, v.into());
+            refused(&m, "above 0");
+        }
+        let mut m = base();
+        m.insert("RETENTION_OPERATIONAL_DAYS", "3".into());
+        refused(&m, "at least 7");
+        assert_eq!(c.max_body_bytes_in_flight, 64 << 20);
+        let mut m = base();
+        m.insert("MAX_DOCUMENT_BYTES", (40 << 20).to_string());
+        refused(&m, "MAX_BODY_BYTES_IN_FLIGHT");
+        // Only the services that take request bodies need room for one; the others never read it.
+        for s in [Service::Worker, Service::Smp, Service::Cli, Service::Migrate] {
+            let mut ms = m.clone();
+            ms.insert("SMP_ADDR", "0.0.0.0:8082".into());
+            assert!(Config::from_lookup_for(&|n| ms.get(n).cloned(), s).is_ok(), "{s:?}");
+        }
+        m.insert("MAX_BODY_BYTES_IN_FLIGHT", (81 << 20).to_string());
+        assert!(load(&m).is_ok());
+    }
+
+    #[test]
+    fn archive_key_ids_are_usable() {
+        let k = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        for bad in [format!(":{k}"), format!("a:{k},a:{k}"), format!("{}:{k}", "x".repeat(256))] {
+            let mut m = base();
+            m.insert("ARCHIVE_KEYS", bad.clone());
+            refused(&m, "ARCHIVE_KEYS");
+        }
+    }
+
+    #[test]
+    fn a_complete_production_configuration_loads_with_safe_defaults() {
+        let c = load(&base()).unwrap();
+        assert_eq!(c.stage, Stage::Production);
+        assert!(matches!(&c.directory, Directory::Sml { zone } if zone == "participant.sml.prod.tech.peppol.org"));
+        assert_eq!(c.message_domain, "ap.example.ae");
+        assert!(c.revocation_check && !c.allow_private_network && !c.trust_any && !c.purge_expired);
+        assert_eq!(
+            (c.retention_years, c.max_document_bytes, c.mls_type.as_str()),
+            (5, 20 * 1024 * 1024, "ALWAYS_SEND")
+        );
+        assert!(format!("{c:?}").contains("k1") && !format!("{c:?}").contains("AAECAw"), "no key material in logs");
+        let mut m = base();
+        m.insert("PEPPOL_DNS_SERVERS", "1.1.1.1:53, 9.9.9.9:5353".into());
+        m.insert("REPORT_ONLY_ENDPOINTS", "0235:9900000099".into());
+        let c = load(&m).unwrap();
+        assert_eq!(c.dns_servers.len(), 2);
+        assert_eq!(c.report_only_endpoints, vec!["0235:9900000099".to_string()]);
+    }
+
+    #[test]
+    fn missing_invalid_or_dangerous_settings_refuse_to_start_with_a_clear_message() {
+        let cases: Vec<(&str, Option<&str>, &str)> = vec![
+            ("DATABASE_URL", None, "DATABASE_URL is required"),
+            ("ARCHIVE_KEYS", None, "ARCHIVE_KEYS is required"),
+            ("ARCHIVE_KEYS", Some("k1"), "id:base64key"),
+            ("ARCHIVE_KEYS", Some("k1:AAAA"), "32 bytes"),
+            ("ARCHIVE_KEYS", Some("k1:@@@"), "base64"),
+            ("API_KEY_PEPPER", Some("AAAA"), "at least 32"),
+            ("AP_PUBLIC_URL", None, "AP_PUBLIC_URL is required"),
+            ("AP_PUBLIC_URL", Some("http://ap.example.ae/as4"), "https"),
+            ("PEPPOL_STAGE", Some("prod"), "test or production"),
+            ("PEPPOL_AP_CERT_PATH", None, "PEPPOL_AP_CERT_PATH is required"),
+            ("PEPPOL_AP_KEY_PATH", Some("/nonexistent/ap.key"), "cannot read"),
+            ("PEPPOL_AP_TRUST_ROOTS_PATH", None, "required in production"),
+            ("PEPPOL_REVOCATION_CHECK", Some("off"), "revocation"),
+            ("PEPPOL_DIRECTORY", Some("static:/tmp/d.json"), "static"),
+            ("PEPPOL_TRUST_ANY", Some("true"), "test-stage setting"),
+            ("ALLOW_PRIVATE_NETWORK", Some("true"), "test-stage setting"),
+            ("ALLOW_PRIVATE_NETWORK", Some("yes"), "true or false"),
+            ("PEPPOL_DNS_SERVERS", Some("1.1.1.1"), "ip:port"),
+            ("FTA_C5_PARTICIPANT", None, "FTA_C5_PARTICIPANT is required"),
+            ("FTA_C5_PARTICIPANT", Some("000773"), "0242:"),
+            ("MLS_TYPE", Some("SOMETIMES"), "MLS_TYPE"),
+            ("RETENTION_YEARS", Some("3"), "at least 5"),
+            ("RETENTION_YEARS", Some("five"), "RETENTION_YEARS has an invalid value"),
+            ("MAX_DOCUMENT_BYTES", Some("10"), "MAX_DOCUMENT_BYTES"),
+            ("HTTP_TIMEOUT_SECS", Some("0"), "above 0"),
+            ("MAX_CONCURRENT_REQUESTS", Some("0"), "above 0"),
+            ("RATE_LIMIT_PER_MINUTE", Some("0"), "above 0"),
+            ("PARTNER_RATE_LIMIT_PER_MINUTE", Some("0"), "above 0"),
+            ("SANDBOX_RATE_LIMIT_PER_MINUTE", Some("0"), "above 0"),
+            ("SANDBOX_DAILY_DOCUMENTS", Some("0"), "above 0"),
+            ("SANDBOX_RETENTION_DAYS", Some("0"), "SANDBOX_RETENTION_DAYS is 1 to 366"),
+            ("SANDBOX_RETENTION_DAYS", Some("400"), "SANDBOX_RETENTION_DAYS is 1 to 366"),
+            ("SANDBOX_STEP_SECS", Some("3601"), "at most 3600"),
+            ("SANDBOX_STEP_SECS", Some("soon"), "SANDBOX_STEP_SECS has an invalid value"),
+            ("SML_API_URL", Some("https://127.0.0.1/"), "SML_API_URL"),
+            ("SML_API_URL", Some("http://sml.example/"), "SML_API_URL"),
+            ("SML_TEST_CA_PATH", Some("unused"), "test-stage setting"),
+            ("SMP_ADDR", Some("nowhere"), "SMP_ADDR"),
+            ("API_ADDR", Some("nowhere"), "API_ADDR"),
+            // Fail closed: switches are on or off, nothing else; reporting is never off in production.
+            ("FTA_REPORTING", Some("off"), "test-stage setting"),
+            ("FTA_REPORTING", Some("of"), "FTA_REPORTING must be on or off"),
+            ("PEPPOL_REVOCATION_CHECK", Some("Off"), "PEPPOL_REVOCATION_CHECK must be on or off"),
+            ("PURGE_EXPIRED", Some("yes"), "PURGE_EXPIRED must be on or off"),
+            ("SML_SMP_ID", None, "SML_SMP_ID, SMP_CERT_PATH and SMP_KEY_PATH are required in production"),
+            ("SMP_KEY_PATH", None, "SML_SMP_ID, SMP_CERT_PATH and SMP_KEY_PATH are required in production"),
+            ("VALIDATOR_URL", Some("ftp://validator.example"), "VALIDATOR_URL"),
+            ("VALIDATOR_URL", Some("https://user:pass@validator.example/"), "VALIDATOR_URL"),
+            ("FTA_REPORTING_DEADLINE_HOURS", Some("18446744073709551615"), "too large"),
+            ("CLIENT_MAX_CONCURRENT", Some("4294967295"), "at most 2147483647"),
+        ];
+        for (name, value, mentions) in cases {
+            let mut m = base();
+            match value {
+                Some(v) => m.insert(name, v.into()),
+                None => m.remove(name),
+            };
+            refused(&m, mentions);
+        }
+    }
+
+    #[test]
+    fn a_world_readable_private_key_is_refused_in_production() {
+        use std::os::unix::fs::PermissionsExt;
+        let m = base();
+        std::fs::set_permissions(&m["PEPPOL_AP_KEY_PATH"], std::fs::Permissions::from_mode(0o644)).unwrap();
+        refused(&m, "readable by every user");
+        let mut m = m;
+        m.insert("PEPPOL_STAGE", "test".into());
+        assert!(load(&m).is_ok(), "a warning only in the test stage");
+    }
+
+    #[test]
+    fn test_stage_settings() {
+        let mut m = base();
+        m.insert("PEPPOL_STAGE", "test".into());
+        m.insert("PEPPOL_DIRECTORY", "static:/tmp/directory.json".into());
+        m.insert("ALLOW_PRIVATE_NETWORK", "true".into());
+        m.insert("FTA_REPORTING", "off".into());
+        m.remove("FTA_C5_PARTICIPANT");
+        m.insert("PEPPOL_REVOCATION_CHECK", "off".into());
+        let c = load(&m).unwrap();
+        assert!(matches!(&c.directory, Directory::Static { path } if path == "/tmp/directory.json"));
+        assert!(c.allow_private_network && !c.fta_reporting && !c.revocation_check);
+        assert_eq!(c.sml_api_url.as_deref(), Some("https://api.sml.test.tech.peppol.org/edelivery-sml"));
+        // A development stack serving only partners and sandbox accounts: no SML registration, no corner 5, and no
+        // production refusal in its way.
+        for k in ["SML_SMP_ID", "SMP_KEY_PATH", "SMP_CERT_PATH", "SMP_PUBLIC_URL"] {
+            m.remove(k);
+        }
+        m.insert("SANDBOX_STEP_SECS", "0".into());
+        for s in [Service::All, Service::Api, Service::Worker, Service::Cli] {
+            let c = Config::from_lookup_for(&|n| m.get(n).cloned(), s).unwrap_or_else(|e| panic!("{s:?}: {e}"));
+            assert!(c.sml_smp_id.is_none() && c.cluster.sandbox_step.is_zero());
+        }
+    }
+
+    #[test]
+    fn scaling_settings_and_their_refusals() {
+        let mut m = base();
+        let c = load(&m).unwrap();
+        assert_eq!(c.cluster.blob_store, BlobStore::Db);
+        assert_eq!(c.cluster.revocation_methods, vec![RevocationMethod::Ocsp, RevocationMethod::Crl]);
+        assert!(!c.cluster.revocation_soft_fail && c.cluster.ocsp_nonce && !c.cluster.ocsp_require_nonce);
+        assert_eq!(c.pint_versions, crate::pint::VERSIONS.to_vec());
+        for (k, v) in [
+            ("BLOB_STORE", "s3"),
+            ("S3_ENDPOINT", "https://s3.me-central-1.amazonaws.com"),
+            ("S3_BUCKET", "asp-archive"),
+            ("S3_ACCESS_KEY_ID", "AKIA"),
+            ("S3_SECRET_ACCESS_KEY", "secret"),
+            ("S3_REGION", "me-central-1"),
+            ("S3_PATH_STYLE", "off"),
+            ("PEPPOL_REVOCATION_METHODS", "crl, ocsp"),
+            ("OCSP_NONCE", "required"),
+            ("DATABASE_PGBOUNCER", "on"),
+            ("DATABASE_READ_URL", "postgres://ro@replica/asp"),
+            ("WORKER_CONCURRENCY", "64"),
+            ("JOB_LEASE_SECS", "30"),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otel:4318/"),
+            ("OTEL_EXPORTER_OTLP_HEADERS", "api-key=abc, x-tenant=1"),
+            ("PINT_AE_VERSIONS", "1.0.5"),
+        ] {
+            m.insert(k, v.into());
+        }
+        let c = load(&m).unwrap();
+        let BlobStore::S3(s3) = &c.cluster.blob_store else { panic!("s3") };
+        assert_eq!((s3.bucket.as_str(), s3.region.as_str(), s3.path_style), ("asp-archive", "me-central-1", false));
+        assert!(!format!("{c:?}").contains("secret"), "no S3 secret in logs");
+        assert_eq!(c.cluster.revocation_methods, vec![RevocationMethod::Crl, RevocationMethod::Ocsp]);
+        assert!(c.cluster.ocsp_require_nonce && c.cluster.pgbouncer);
+        assert_eq!(c.cluster.otlp_endpoint.as_deref(), Some("http://otel:4318"));
+        assert_eq!(c.cluster.otlp_headers.0.len(), 2);
+        assert_eq!(c.pint_versions, vec!["1.0.5"]);
+        let cases: Vec<(&str, &str, &str)> = vec![
+            ("BLOB_STORE", "disk", "BLOB_STORE"),
+            ("S3_ENDPOINT", "http://minio:9000", "https in production"),
+            ("S3_ENDPOINT", "minio:9000", "http(s) URL"),
+            ("S3_BUCKET", "No_Such", "bucket name"),
+            ("S3_PREFIX", "a b", "S3_PREFIX"),
+            ("S3_PREFIX", "prod/./", "S3_PREFIX"),
+            ("S3_PREFIX", "../x/", "S3_PREFIX"),
+            ("S3_PREFIX", "/prod/", "S3_PREFIX"),
+            ("S3_PREFIX", "prod//x/", "S3_PREFIX"),
+            ("S3_ENDPOINT", "https://s3.example.ae/base", "without a path"),
+            ("S3_ENDPOINT", "https://user:pw@s3.example.ae", "without a path"),
+            ("S3_ENDPOINT", "https://s3.example.ae/?x=1", "without a path"),
+            ("S3_REGION", "me central 1", "S3_REGION"),
+            ("S3_REGION", "x</LocationConstraint>", "S3_REGION"),
+            ("PEPPOL_REVOCATION_METHODS", "ocsp,ocsp", "twice"),
+            ("PEPPOL_REVOCATION_METHODS", "scvp", "PEPPOL_REVOCATION_METHODS"),
+            ("PEPPOL_REVOCATION_SOFT_FAIL", "true", "test-stage setting"),
+            ("OCSP_NONCE", "maybe", "OCSP_NONCE"),
+            ("DATABASE_PGBOUNCER", "yes", "on or off"),
+            ("JOB_LEASE_SECS", "1", "at least 3"),
+            ("WORKER_CONCURRENCY", "0", "above 0"),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "otel:4318", "OTEL_EXPORTER_OTLP_ENDPOINT"),
+            ("OTEL_EXPORTER_OTLP_HEADERS", "novalue", "key=value"),
+            ("PINT_AE_VERSIONS", "1.0.3", "not a supported"),
+            ("PINT_AE_VERSIONS", "1.0.5,1.0.5", "twice"),
+        ];
+        for (k, v, mentions) in cases {
+            let mut bad = m.clone();
+            bad.insert(k, v.into());
+            refused(&bad, mentions);
+        }
+        let mut no_secret = m.clone();
+        no_secret.remove("S3_SECRET_ACCESS_KEY");
+        refused(&no_secret, "S3_SECRET_ACCESS_KEY");
+        // Soft-fail is a test-stage setting.
+        let mut t = base();
+        t.insert("PEPPOL_STAGE", "test".into());
+        t.insert("PEPPOL_REVOCATION_SOFT_FAIL", "true".into());
+        assert!(load(&t).unwrap().cluster.revocation_soft_fail);
+    }
+
+    #[test]
+    fn each_service_reads_only_the_secrets_it_uses() {
+        let for_service =
+            |m: &HashMap<&'static str, String>, s: Service| Config::from_lookup_for(&|n| m.get(n).cloned(), s);
+        let mut m = base();
+        for (k, v) in [
+            ("BLOB_STORE", "s3"),
+            ("S3_ENDPOINT", "https://s3.me-central-1.amazonaws.com"),
+            ("S3_BUCKET", "asp-archive"),
+            ("S3_ACCESS_KEY_ID", "AKIA"),
+            ("S3_SECRET_ACCESS_KEY", "secret"),
+            ("SMP_ADDR", "0.0.0.0:8082"),
+        ] {
+            m.insert(k, v.into());
+        }
+        // The SMP: no archive keys, no API key pepper, no object store, no access point key.
+        let mut smp = m.clone();
+        for k in ["ARCHIVE_KEYS", "API_KEY_PEPPER", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY", "PEPPOL_AP_KEY_PATH"] {
+            smp.remove(k);
+        }
+        let c = for_service(&smp, Service::Smp).unwrap();
+        assert!(c.archive_keys.is_empty() && c.api_key_pepper.is_empty() && c.cluster.blob_store == BlobStore::Db);
+        assert!(c.smp_key_pem.is_some() && c.ap_key_pem.is_none());
+        // ... but its own address, certificate and key.
+        for k in ["SMP_PUBLIC_URL", "SMP_CERT_PATH", "SMP_KEY_PATH"] {
+            let mut bad = smp.clone();
+            bad.remove(k);
+            let e = for_service(&bad, Service::Smp).err().unwrap();
+            assert!(e.0.contains("the SMP service needs"), "{k}: {e}");
+        }
+        // The migration: the object store (its bucket), nothing it does not use.
+        let mut migrate = m.clone();
+        for k in ["ARCHIVE_KEYS", "API_KEY_PEPPER", "PEPPOL_AP_KEY_PATH", "SMP_KEY_PATH"] {
+            migrate.remove(k);
+        }
+        let c = for_service(&migrate, Service::Migrate).unwrap();
+        assert!(matches!(c.cluster.blob_store, BlobStore::S3(_)) && c.archive_keys.is_empty());
+        // The access point and the worker: no pepper; a key file they do not use is never read.
+        let mut ap = m.clone();
+        ap.remove("API_KEY_PEPPER");
+        ap.insert("SMP_KEY_PATH", "/nonexistent/smp.key".into());
+        assert!(for_service(&ap, Service::Ap).unwrap().smp_key_pem.is_none());
+        let e = for_service(&ap, Service::Api).err().unwrap();
+        assert!(e.0.contains("API_KEY_PEPPER is required"), "{e}");
+        let mut api = m.clone();
+        api.insert("PEPPOL_AP_KEY_PATH", "/nonexistent/ap.key".into());
+        api.insert("SMP_KEY_PATH", "/nonexistent/smp.key".into());
+        let c = for_service(&api, Service::Api).unwrap();
+        assert!(c.ap_key_pem.is_none() && c.smp_key_pem.is_none() && !c.archive_keys.is_empty());
+        assert_eq!(Service::Migrate.name(), "migrate");
+    }
+
+    #[test]
+    fn only_services_that_sign_or_decrypt_need_the_access_point_key() {
+        let mut m = base();
+        m.remove("PEPPOL_AP_KEY_PATH");
+        for s in [Service::Api, Service::Smp, Service::Cli, Service::Migrate] {
+            assert!(Config::from_lookup_for(&|n| m.get(n).cloned(), s).is_ok(), "{s:?}");
+        }
+        for s in [Service::Ap, Service::Worker, Service::All] {
+            let e = Config::from_lookup_for(&|n| m.get(n).cloned(), s).err().unwrap();
+            assert!(e.0.contains("PEPPOL_AP_KEY_PATH"), "{s:?}");
+        }
+        assert_eq!(
+            [Service::All, Service::Api, Service::Ap, Service::Smp, Service::Worker, Service::Cli].map(Service::name),
+            ["all", "api", "ap", "smp", "worker", "cli"]
+        );
+        assert!(Service::Worker.runs_jobs() && !Service::Api.runs_jobs());
+    }
+}

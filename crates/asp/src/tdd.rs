@@ -1,0 +1,268 @@
+//! The Peppol AE Tax Data Document (TDD) 1.0.5 (<https://docs.peppol.eu/poac/ae/v1.0.5/ae-tdd/>): what corner 2
+//! (role 01, sender) and corner 3 (role 02, receiver) report to the FTA's corner 5 over Peppol. Type `S`
+//! submits a document; type `F` (the "TDS") reports an invoice that failed validation at corner 3.
+
+use peppol::xml::{Document, esc, esc_attr};
+
+use crate::ubl::{CAC, CBC, Ubl};
+
+pub const TDD_NS: &str = "urn:peppol:schema:taxdata:1.0";
+pub const CEC: &str = "urn:oasis:names:specification:ubl:schema:xsd:CommonExtensionComponents-2";
+pub const CUSTOMIZATION_ID: &str = "urn:peppol:taxdata:ae-1";
+pub const PROFILE_ID: &str = "urn:peppol:taxreporting";
+/// Peppol code list: AE Tax Data Document v1.0.
+pub const DOCUMENT_TYPE: &str = "urn:peppol:schema:taxdata:1.0::TaxData##urn:peppol:taxdata:ae-1::1.0";
+pub const DOCUMENT_TYPE_SCHEME: &str = "busdox-docid-qns";
+pub const SPIS: &str = "0242";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// 01: the party that issued and sent the document.
+    Sender,
+    /// 02: the party that received it.
+    Receiver,
+}
+
+#[derive(Debug, Clone)]
+pub struct Reporting<'a> {
+    pub role: Role,
+    /// `S` submit, `F` failed validation (C3 only).
+    pub type_code: &'a str,
+    /// Tax Data Document scope: `D` domestic, `IP` international Peppol, `INP` international non-Peppol.
+    pub scope: &'a str,
+    /// The reporting taxable person's Peppol participant (`0235:…`).
+    pub reporter: &'a str,
+    /// The FTA's corner 5, SPIS value (scheme 0242).
+    pub c5_id: &'a str,
+    /// Our own SPIS id (the AP's seat id), as the reporter's representative.
+    pub representative_id: &'a str,
+    /// SBDH InstanceIdentifier of the invoice's transmission.
+    pub transport_header_id: Option<&'a str>,
+    /// `YYYY-MM-DD` and `HH:MM:SSZ` of the report.
+    pub date: &'a str,
+    pub time: &'a str,
+}
+
+fn split_participant(p: &str) -> (&str, &str) {
+    p.split_once(':').unwrap_or(("0235", p))
+}
+
+/// The invoice as it goes into SourceDocument: no XML declaration and no attachment content
+/// (TDD BIS §2.2: EmbeddedDocumentBinaryObject is not part of the inserted source document).
+pub fn source_without_attachments(doc: &Document) -> String {
+    let (root_start, root_end) = doc.el(doc.root).span;
+    let mut cuts: Vec<(usize, usize)> = (0..doc.nodes.len())
+        .filter(|&i| doc.is(i, CBC, "EmbeddedDocumentBinaryObject"))
+        .map(|i| doc.el(i).span)
+        .collect();
+    cuts.sort();
+    let mut out = String::new();
+    let mut pos = root_start;
+    for (s, e) in cuts {
+        // An attachment element nested in one already cut out goes with it.
+        if s < pos {
+            continue;
+        }
+        out.push_str(&doc.source[pos..s]);
+        pos = e;
+    }
+    out.push_str(&doc.source[pos..root_end]);
+    out
+}
+
+fn tax_scheme(company_id: &str, scheme: &str) -> String {
+    format!(
+        "<cac:PartyTaxScheme><cbc:CompanyID>{}</cbc:CompanyID><cac:TaxScheme><cbc:ID>{}</cbc:ID></cac:TaxScheme></cac:PartyTaxScheme>",
+        esc(company_id),
+        esc(scheme)
+    )
+}
+
+fn legal_name(name: &str) -> String {
+    format!("<cac:PartyLegalEntity><cbc:RegistrationName>{}</cbc:RegistrationName></cac:PartyLegalEntity>", esc(name))
+}
+
+fn amount(tag: &str, currency: &str, v: &rust_decimal::Decimal) -> String {
+    format!("<cbc:{tag} currencyID=\"{}\">{}</cbc:{tag}>", esc_attr(currency), v)
+}
+
+/// The REPORTED DOCUMENT group extracted from the invoice.
+fn reported_document(u: &Ubl) -> String {
+    let mut x = format!(
+        "<pxs:ReportedDocument><cbc:CustomizationID>{}</cbc:CustomizationID><cbc:ProfileID>{}</cbc:ProfileID><cbc:ID>{}</cbc:ID><cbc:UUID>{}</cbc:UUID><cbc:IssueDate>{}</cbc:IssueDate>",
+        esc(&u.customization_id),
+        esc(&u.profile_id),
+        esc(&u.number),
+        esc(&u.uuid),
+        esc(&u.issue_date)
+    );
+    if let Some(t) = &u.issue_time {
+        x += &format!("<cbc:IssueTime>{}</cbc:IssueTime>", esc(t));
+    }
+    x += &format!(
+        "<pxs:DocumentTypeCode>{}</pxs:DocumentTypeCode><cbc:DocumentCurrencyCode>{}</cbc:DocumentCurrencyCode>",
+        esc(&u.type_code),
+        esc(&u.currency)
+    );
+    if let Some(tc) = u.tax_currency.as_deref().filter(|t| *t != u.currency) {
+        x += &format!("<cbc:TaxCurrencyCode>{}</cbc:TaxCurrencyCode>", esc(tc));
+    }
+    // Seller: VAT identifier and/or tax registration identifier, then the name (ibr-tdd-42, ibr-tdd-58).
+    x += "<cac:AccountingSupplierParty><cac:Party>";
+    if let Some(vat) = &u.seller.vat_id {
+        x += &tax_scheme(vat, "VAT");
+    }
+    if let Some((reg, scheme)) = &u.seller.tax_registration_id {
+        x += &tax_scheme(reg, scheme);
+    }
+    x += &legal_name(u.seller.name.as_deref().unwrap_or_default());
+    x += "</cac:Party></cac:AccountingSupplierParty>";
+    if let Some(name) = &u.buyer.name {
+        x += "<cac:AccountingCustomerParty><cac:Party>";
+        if let Some((id, scheme)) = &u.buyer.identifier {
+            match scheme {
+                Some(s) => {
+                    x += &format!(
+                        "<cac:PartyIdentification><cbc:ID schemeID=\"{}\">{}</cbc:ID></cac:PartyIdentification>",
+                        esc_attr(s),
+                        esc(id)
+                    )
+                }
+                None => {
+                    x += &format!("<cac:PartyIdentification><cbc:ID>{}</cbc:ID></cac:PartyIdentification>", esc(id))
+                }
+            }
+        }
+        if let Some(vat) = &u.buyer.vat_id {
+            x += &tax_scheme(vat, "VAT");
+        }
+        x += &legal_name(name);
+        x += "</cac:Party></cac:AccountingCustomerParty>";
+    }
+    // One tax total per currency, the first the invoice gives (PINT AE 1.0.4 allows more): the document
+    // currency, then the tax accounting currency (ibr-tdd-34..36).
+    let tax_currency = u.tax_currency.as_deref().filter(|t| *t != u.currency);
+    for cur in std::iter::once(u.currency.as_str()).chain(tax_currency) {
+        if let Some((c, v)) = u.tax_totals.iter().find(|(c, _)| c == cur) {
+            x += &format!("<cac:TaxTotal>{}</cac:TaxTotal>", amount("TaxAmount", c, v));
+        }
+    }
+    x += &format!(
+        "<pxs:MonetaryTotal>{}</pxs:MonetaryTotal></pxs:ReportedDocument>",
+        amount("TaxExclusiveAmount", &u.currency, &u.tax_exclusive)
+    );
+    x
+}
+
+/// Builds a TDD. A TDS (type F) carries the source document only, whatever `ubl` holds: a document that failed
+/// validation cannot fill a valid ReportedDocument (an empty currency, a missing tax total or seller name fail
+/// ibr-tdd-24..61), and ibr-tdd-22 lets a TDS leave it out.
+pub fn build(r: &Reporting<'_>, ubl: Option<&Ubl>, source: &Document) -> String {
+    let ubl = ubl.filter(|_| r.type_code != "F");
+    let (rep_scheme, rep_value) = split_participant(r.reporter);
+    let role = match r.role {
+        Role::Sender => "01",
+        Role::Receiver => "02",
+    };
+    let mut x = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<pxs:TaxData xmlns:pxs=\"{TDD_NS}\" xmlns:cbc=\"{CBC}\" xmlns:cac=\"{CAC}\" xmlns:cec=\"{CEC}\"><cbc:CustomizationID>{CUSTOMIZATION_ID}</cbc:CustomizationID><cbc:ProfileID>{PROFILE_ID}</cbc:ProfileID><cbc:IssueDate>{}</cbc:IssueDate><cbc:IssueTime>{}</cbc:IssueTime><pxs:DocumentTypeCode>{}</pxs:DocumentTypeCode><pxs:DocumentScope>{}</pxs:DocumentScope><pxs:ReporterRole>{role}</pxs:ReporterRole><pxs:ReportingParty><cbc:EndpointID schemeID=\"{}\">{}</cbc:EndpointID></pxs:ReportingParty><pxs:ReceivingParty><cbc:EndpointID schemeID=\"{SPIS}\">{}</cbc:EndpointID></pxs:ReceivingParty><pxs:ReportersRepresentative><cac:PartyIdentification><cbc:ID schemeID=\"{SPIS}\">{}</cbc:ID></cac:PartyIdentification></pxs:ReportersRepresentative><pxs:ReportedTransaction>",
+        esc(r.date),
+        esc(r.time),
+        esc(r.type_code),
+        esc(r.scope),
+        esc_attr(rep_scheme),
+        esc(rep_value),
+        esc(r.c5_id),
+        esc(r.representative_id),
+    );
+    if let Some(t) = r.transport_header_id {
+        x += &format!("<pxs:TransportHeaderID>{}</pxs:TransportHeaderID>", esc(t));
+    }
+    if let Some(u) = ubl {
+        x += &reported_document(u);
+        if u.currency != "AED"
+            && let Some(aed) = &u.aed_total_incl_vat
+        {
+            x += &format!(
+                "<pxs:CustomContent><cbc:ID>BTAE-20</cbc:ID><cbc:Value>{}</cbc:Value></pxs:CustomContent>",
+                esc(aed)
+            );
+        }
+    }
+    x += &format!(
+        "<pxs:SourceDocument><cec:ExtensionContent>{}</cec:ExtensionContent></pxs:SourceDocument></pxs:ReportedTransaction></pxs:TaxData>\n",
+        source_without_attachments(source)
+    );
+    x
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_attachment_elements_do_not_panic_the_source_copy() {
+        // An attachment element inside another one (any client or peer can send it; nothing checks the schema).
+        let x = format!(
+            "<Invoice xmlns=\"urn:oasis:names:specification:ubl:schema:xsd:Invoice-2\" xmlns:cbc=\"{CBC}\"><cbc:ID>1</cbc:ID><cbc:EmbeddedDocumentBinaryObject>A<cbc:EmbeddedDocumentBinaryObject>B</cbc:EmbeddedDocumentBinaryObject>C</cbc:EmbeddedDocumentBinaryObject><cbc:Note>kept</cbc:Note></Invoice>"
+        );
+        let out = source_without_attachments(&Document::parse(&x).unwrap());
+        assert!(out.contains("<cbc:ID>1</cbc:ID>") && out.contains("<cbc:Note>kept</cbc:Note>"), "{out}");
+        assert!(!out.contains("EmbeddedDocumentBinaryObject"), "{out}");
+    }
+
+    fn report(r: Role, type_code: &str) -> Reporting<'static> {
+        Reporting {
+            role: r,
+            type_code: if type_code == "F" { "F" } else { "S" },
+            scope: "D",
+            reporter: "0235:1007654321",
+            c5_id: "000773",
+            representative_id: "000001",
+            transport_header_id: Some("tx-1"),
+            date: "2026-12-16",
+            time: "10:00:00Z",
+        }
+    }
+
+    #[test]
+    fn a_foreign_currency_invoice_reports_both_tax_totals_and_the_aed_total() {
+        let x = include_str!("../tests/fixtures/invoice-usd.xml");
+        let (u, doc) = crate::ubl::read(x).unwrap();
+        let t = build(&report(Role::Sender, "S"), Some(&u), &doc);
+        assert!(t.contains("<pxs:ReporterRole>01</pxs:ReporterRole>"));
+        assert!(t.contains("<cbc:TaxCurrencyCode>AED</cbc:TaxCurrencyCode>"));
+        assert!(t.contains("<cbc:ID>BTAE-20</cbc:ID><cbc:Value>3856.13</cbc:Value>"));
+        let reported = &t[..t.find("<pxs:SourceDocument>").unwrap()];
+        assert_eq!(reported.matches("<cac:TaxTotal>").count(), 2, "{t}");
+        // Repeated tax totals (PINT AE 1.0.4 has no ibr-sr-65/66): still one per currency, the first.
+        let mut twice = u.clone();
+        twice.tax_totals.extend(u.tax_totals.iter().map(|(c, v)| (c.clone(), v + rust_decimal::Decimal::ONE)));
+        let t2 = build(&report(Role::Sender, "S"), Some(&twice), &doc);
+        let reported2 = &t2[..t2.find("<pxs:SourceDocument>").unwrap()];
+        assert_eq!(reported2, reported, "the same Reported Document");
+        assert!(t.contains("<cbc:IssueTime>10:30:00+04:00</cbc:IssueTime>"));
+        assert!(Document::parse(&t).is_ok());
+    }
+
+    #[test]
+    fn buyer_identifiers_with_and_without_a_scheme_and_a_failed_document_without_fields() {
+        let x = include_str!("../tests/fixtures/invoice.xml");
+        let (mut u, doc) = crate::ubl::read(x).unwrap();
+        u.buyer.identifier = Some(("B-1".into(), Some("0088".into())));
+        let t = build(&report(Role::Receiver, "S"), Some(&u), &doc);
+        assert!(t.contains("<cbc:ID schemeID=\"0088\">B-1</cbc:ID>") && t.contains("<pxs:ReporterRole>02<"), "{t}");
+        u.buyer.identifier = Some(("B&2".into(), None));
+        assert!(build(&report(Role::Receiver, "S"), Some(&u), &doc).contains("<cbc:ID>B&amp;2</cbc:ID>"));
+        u.buyer.name = None;
+        let t = build(&report(Role::Receiver, "S"), Some(&u), &doc);
+        assert!(!t[..t.find("<pxs:SourceDocument>").unwrap()].contains("AccountingCustomerParty"));
+        // A TDS (type F) carries the source only, read or not.
+        for ubl in [None, Some(&u)] {
+            let t = build(&report(Role::Receiver, "F"), ubl, &doc);
+            assert!(t.contains("<pxs:DocumentTypeCode>F<") && !t.contains("ReportedDocument"), "{t}");
+            assert!(!t.contains("BTAE-20") && t.contains("<pxs:SourceDocument>"), "{t}");
+        }
+        assert_eq!(split_participant("1007654321"), ("0235", "1007654321"));
+    }
+}

@@ -1,0 +1,602 @@
+//! The sandbox (docs/SANDBOX.md): a sandbox account's documents go through the whole pipeline to a simulated
+//! receiver and a simulated corner 5, its participants are never published, its data is cleaned up, and nothing
+//! of it reaches the network, even when its work is routed to the real transport, SML client or corner-5 sender.
+//!
+//! Needs DATABASE_URL_TEST (an asp_test_* database); skipped when unset.
+
+mod common;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use common::*;
+use fiscenvo_asp::config::Directory;
+use fiscenvo_asp::sandbox::{FTA_REJECTS, RECEIVER_REJECTS, REFUSED, UNREACHABLE};
+use fiscenvo_asp::{net, transport};
+use peppol::sbdh::Id;
+use peppol::testpki::self_signed;
+use reqwest::Method as M;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+/// A listener that only counts connections: any traffic at all to it is a failure of the sandbox.
+async fn canary() -> (String, Arc<AtomicUsize>) {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let n = Arc::new(AtomicUsize::new(0));
+    let n2 = n.clone();
+    tokio::spawn(async move {
+        while let Ok((s, _)) = l.accept().await {
+            n2.fetch_add(1, Ordering::SeqCst);
+            drop(s);
+        }
+    });
+    (url, n)
+}
+
+/// An environment whose every Peppol-side target (any receiver, corner 5, the SML) is the canary.
+async fn trapped(schema: &str) -> Option<(Env, Arc<AtomicUsize>, String)> {
+    let (url, hits) = canary().await;
+    let (cert, _) = self_signed("POP000999");
+    let (smp_cert, smp_key) = self_signed("SMP-1");
+    let dir = std::env::temp_dir().join(format!("asp-sandbox-dir-{}.json", Uuid::new_v4()));
+    let entry = json!({ "url": format!("{url}/as4"), "cert_pem": cert });
+    std::fs::write(&dir, json!({ "*": entry, "0242:000773": entry, "0242:000001": entry }).to_string()).unwrap();
+    let canary_url = url.clone();
+    let env = setup_with(schema, move |c| {
+        c.directory = Directory::Static { path: dir.to_string_lossy().into_owned() };
+        c.smp_cert_pem = Some(smp_cert);
+        c.smp_key_pem = Some(smp_key);
+        c.sml_smp_id = Some("SMP-1".into());
+        c.sml_api_url = Some(canary_url);
+        c.smp_public_url = Some("https://smp.example".into());
+        c.cluster.sandbox_step = std::time::Duration::ZERO;
+    })
+    .await?;
+    Some((env, hits, url))
+}
+
+async fn submit_ok(env: &Env, key: &str, xml: &str) -> String {
+    let (code, d) = env.submit(key, xml, None).await;
+    assert_eq!(code, 202, "{d}");
+    d["id"].as_str().unwrap().to_string()
+}
+
+async fn events(env: &Env, key: &str, id: &str) -> Vec<String> {
+    env.doc(key, id).await["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["event"].as_str().unwrap().to_string())
+        .collect()
+}
+
+async fn simulate_inbound(env: &Env, key: &str, xml: &str) -> (u16, Value) {
+    let res = env
+        .http
+        .post(format!("{}/v1/sandbox/inbound", env.api))
+        .bearer_auth(key)
+        .header("Content-Type", "application/xml")
+        .body(xml.to_string())
+        .send()
+        .await
+        .unwrap();
+    let code = res.status().as_u16();
+    (code, serde_json::from_str(&res.text().await.unwrap()).unwrap_or(Value::Null))
+}
+
+/// An invoice from `sender` (a counterparty) to our sandbox participant SELLER: the fixture with the parties'
+/// endpoints swapped.
+fn inbound_from(n: u32, sender: &str) -> String {
+    let (_, value) = sender.split_once(':').unwrap();
+    invoice(n)
+        .replace(">1001234567</cbc:EndpointID>", ">SELLER_TMP</cbc:EndpointID>")
+        .replace(">1007654321</cbc:EndpointID>", ">1001234567</cbc:EndpointID>")
+        .replace(">SELLER_TMP</cbc:EndpointID>", &format!(">{value}</cbc:EndpointID>"))
+}
+
+fn signed_by(secret: &str, sig: &str, body: &[u8]) -> bool {
+    fiscenvo_asp::crypto::verify_webhook(
+        secret.as_bytes(),
+        sig,
+        body,
+        time::OffsetDateTime::now_utc().unix_timestamp(),
+        300,
+    )
+}
+
+/// The webhook deliveries of one event type, with whether each verifies under `secret`.
+fn hooks_of(env: &Env, kind: &str, secret: &str) -> Vec<(bool, Value)> {
+    env.hooks
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(sig, body)| {
+            let v: Value = serde_json::from_slice(body).ok()?;
+            (v["type"] == kind).then(|| (signed_by(secret, sig, body), v))
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sandbox_invoice_goes_the_whole_way_and_nothing_leaves() {
+    let (env, hits, _) = need_db!(trapped("sb_e2e").await);
+    // The operator creates the partner; the partner does the rest through its API.
+    let (_, pkey) = env.partner("Desert ERP", false).await;
+    let (code, hook) = env.pcall(&pkey, M::PUT, "/v1/partner/webhook", json!({ "url": env.hook_url })).await;
+    assert_eq!(code, 200, "{hook}");
+    let partner_secret = hook["secret"].as_str().unwrap().to_string();
+    let (client, key) = env.sandbox_client(&pkey, "Falcon Trading (test)").await;
+    let (code, me) = env.get(&key, "/v1/me").await;
+    assert_eq!((code, me["client_id"].as_str()), (200, Some(client.as_str())), "{me}");
+    let (_, h) = env.call(&key, M::PUT, "/v1/webhook", Some(json!({ "url": env.hook_url }))).await;
+    let client_secret = h["secret"].as_str().unwrap().to_string();
+
+    // The lookup answers from the simulated network.
+    let (code, l) = env.get(&key, &format!("/v1/lookup?participant={BUYER}")).await;
+    assert_eq!((code, l["reachable"].as_bool(), l["sandbox"].as_bool()), (200, Some(true), Some(true)), "{l}");
+    let (_, l) = env.get(&key, &format!("/v1/lookup?participant={UNREACHABLE}")).await;
+    assert_eq!(l["reachable"], false, "{l}");
+
+    // Submit: validated, then sent, delivered (the receiver's MLS), reported and accepted (corner 5's MLS).
+    let id = submit_ok(&env, &key, &invoice(1)).await;
+    env.until("delivered and accepted", async || {
+        let d = env.doc(&key, &id).await;
+        d["state"] == "delivered" && d["fta_state"] == "accepted"
+    })
+    .await;
+    let d = env.doc(&key, &id).await;
+    assert_eq!(d["status"], "delivered", "{d}");
+    // Delivery and reporting run side by side, each in its order.
+    let ev = events(&env, &key, &id).await;
+    let at = |e: &str| ev.iter().position(|x| x == e).unwrap_or_else(|| panic!("{e} in {ev:?}"));
+    assert_eq!(ev.len(), 6, "{ev:?}");
+    assert!(at("received") < at("validated") && at("validated") < at("sent") && at("sent") < at("delivered"));
+    assert!(at("validated") < at("fta_reported") && at("fta_reported") < at("fta_accepted"));
+    // The Tax Data Document is built and kept (and nobody got it); there is no AS4 receipt.
+    let tdd = env.http.get(format!("{}/v1/documents/{id}/tdd", env.api)).bearer_auth(&key).send().await.unwrap();
+    assert_eq!(tdd.status(), 200);
+    assert!(tdd.text().await.unwrap().contains("TaxData"));
+    assert_eq!(env.get(&key, &format!("/v1/documents/{id}/evidence")).await.0, 404);
+    // Every change was a signed webhook to the client.
+    env.until("six signed updates", async || hooks_of(&env, "document.updated", &client_secret).len() >= 6).await;
+    assert!(hooks_of(&env, "document.updated", &client_secret).iter().all(|(ok, _)| *ok));
+
+    // A simulated inbound document flows like a real one: validated, document.received, MLS, TDD to corner 5.
+    let (code, inbound) = simulate_inbound(&env, &key, &inbound_from(2, BUYER)).await;
+    assert_eq!(code, 202, "{inbound}");
+    assert_eq!((inbound["direction"].as_str(), inbound["state"].as_str()), (Some("inbound"), Some("validated")));
+    let bid = inbound["id"].as_str().unwrap().to_string();
+    let received = hooks_of(&env, "document.received", &client_secret);
+    env.until("document.received webhook", async || !hooks_of(&env, "document.received", &client_secret).is_empty())
+        .await;
+    assert!(received.iter().all(|(ok, _)| *ok));
+    assert_eq!(env.call(&key, M::POST, &format!("/v1/documents/{bid}/acknowledge"), None).await.0, 200);
+    env.until("inbound MLS and FTA", async || {
+        let d = env.doc(&key, &bid).await;
+        d["fta_state"] == "accepted"
+            && d["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["detail"].as_str().is_some_and(|t| t.starts_with("MLS AP")))
+    })
+    .await;
+    let (_, inbox) = env.get(&key, "/v1/documents?direction=inbound").await;
+    assert_eq!(inbox["items"].as_array().unwrap().len(), 1);
+
+    // The partner heard about the key it issued; usage counts both documents.
+    let created = hooks_of(&env, "key.created", &partner_secret);
+    assert!(created.iter().any(|(ok, v)| *ok && v["data"]["client_id"] == client.as_str()), "{created:?}");
+    let today = time::OffsetDateTime::now_utc().date();
+    let (from, to) = (today, today.next_day().unwrap());
+    let (_, u) = env.get(&pkey, &format!("/v1/partner/usage?from={from}&to={to}")).await;
+    assert_eq!((u["total"]["outbound"].as_i64(), u["total"]["inbound"].as_i64()), (Some(1), Some(1)), "{u}");
+
+    // Nothing reached the network, and nothing counts for the Peppol Reporting.
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "connections to the Peppol side");
+    assert_eq!(env.count("SELECT count(*) FROM transmissions").await, 0);
+    assert_eq!(env.count("SELECT count(*) FROM documents WHERE NOT sandbox").await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_triggers_force_a_delivery_failure_a_rejection_and_an_fta_refusal() {
+    let (env, hits, _) = need_db!(trapped("sb_triggers").await);
+    let (_, pkey) = env.partner("Desert ERP", false).await;
+    let (_, key) = env.sandbox_client(&pkey, "Falcon Trading (test)").await;
+    let unreachable = submit_ok(&env, &key, &invoice_to(1, UNREACHABLE)).await;
+    let rejects = submit_ok(&env, &key, &invoice_to(2, RECEIVER_REJECTS)).await;
+    let fta = submit_ok(&env, &key, &invoice_to(3, FTA_REJECTS)).await;
+    env.until("all final", async || {
+        let (a, b, c) = (env.doc(&key, &unreachable).await, env.doc(&key, &rejects).await, env.doc(&key, &fta).await);
+        a["state"] == "failed" && b["state"] == "failed" && c["fta_state"] == "rejected" && c["state"] == "delivered"
+    })
+    .await;
+    let detail = |d: &Value, event: &str| -> String {
+        d["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["event"] == event)
+            .filter_map(|e| e["detail"].as_str())
+            .collect()
+    };
+    let a = env.doc(&key, &unreachable).await;
+    assert!(detail(&a, "failed").contains("not registered in the Peppol SML"), "{a}");
+    assert_eq!(a["status"], "failed");
+    let b = env.doc(&key, &rejects).await;
+    let ev: Vec<String> = events(&env, &key, &rejects).await.into_iter().filter(|e| !e.starts_with("fta_")).collect();
+    assert_eq!(ev, ["received", "validated", "sent", "failed"].map(String::from));
+    assert!(detail(&b, "failed").contains("MLS RE"), "{b}");
+    let c = env.doc(&key, &fta).await;
+    assert_eq!(c["status"], "failed", "an FTA refusal needs the client's attention: {c}");
+    assert!(detail(&c, "fta_rejected").contains("MLS RE"), "{c}");
+
+    // Inbound: from the FTA trigger, the report is refused; an invalid document is rejected (MLS RE, TDD type F).
+    let (code, i) = simulate_inbound(&env, &key, &inbound_from(4, FTA_REJECTS)).await;
+    assert_eq!(code, 202, "{i}");
+    let bad = inbound_from(5, BUYER).replace(">1050.00</cbc:TaxInclusiveAmount>", ">1051.00</cbc:TaxInclusiveAmount>");
+    let (code, r) = simulate_inbound(&env, &key, &bad).await;
+    assert_eq!((code, r["state"].as_str()), (202, Some("rejected")), "{r}");
+    let (iid, rid) = (i["id"].as_str().unwrap().to_string(), r["id"].as_str().unwrap().to_string());
+    env.until("inbound final", async || {
+        let (x, y) = (env.doc(&key, &iid).await, env.doc(&key, &rid).await);
+        x["fta_state"] == "rejected"
+            && y["fta_state"] == "accepted"
+            && y["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["detail"].as_str().is_some_and(|t| t.starts_with("MLS RE")))
+    })
+    .await;
+    let tdd = env.http.get(format!("{}/v1/documents/{rid}/tdd", env.api)).bearer_auth(&key).send().await.unwrap();
+    assert!(tdd.text().await.unwrap().contains(">F<"), "type F for a document that failed validation");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_of_the_sandbox_reaches_the_network_even_when_routed_to_the_real_senders() {
+    let (env, hits, url) = need_db!(trapped("sb_misroute").await);
+    let (_, pkey) = env.partner("Desert ERP", false).await;
+    let (client, key) = env.sandbox_client(&pkey, "Falcon Trading (test)").await;
+    let id = submit_ok(&env, &key, &invoice(1)).await;
+    let (_, inbound) = simulate_inbound(&env, &key, &inbound_from(2, BUYER)).await;
+    let inbound = inbound["id"].as_str().unwrap().to_string();
+    // Stop the sandbox's own jobs; then queue jobs whose lane is no sandbox account, so the worker routes them to
+    // the real transport, corner-5 sender, MLS sender and SML client (as a routing mistake would).
+    sqlx::query("UPDATE jobs SET done_at = now() WHERE done_at IS NULL").execute(&env.st.db).await.unwrap();
+    let (participant,): (Uuid,) = sqlx::query_as("SELECT id FROM participants WHERE client_id = $1")
+        .bind(Uuid::parse_str(&client).unwrap())
+        .fetch_one(&env.st.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE participants SET status = 'pending' WHERE id = $1")
+        .bind(participant)
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    for (kind, r) in [("send", &id), ("report", &id), ("mls", &inbound), ("report", &inbound)] {
+        sqlx::query("INSERT INTO jobs (kind, ref_id, max_attempts, client_id) VALUES ($1, $2, 1, '00000000-0000-0000-0000-000000000000')")
+            .bind(kind)
+            .bind(Uuid::parse_str(r).unwrap())
+            .execute(&env.st.db)
+            .await
+            .unwrap();
+    }
+    sqlx::query("INSERT INTO jobs (kind, ref_id, max_attempts, client_id) VALUES ('smp_register', $1, 1, '00000000-0000-0000-0000-000000000000')")
+        .bind(participant)
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+    let errors: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT kind, last_error FROM jobs WHERE client_id = '00000000-0000-0000-0000-000000000000' ORDER BY id",
+    )
+    .fetch_all(&env.st.db)
+    .await
+    .unwrap();
+    assert_eq!(errors.len(), 5);
+    for (kind, e) in &errors {
+        assert!(e.as_deref().is_some_and(|e| e.contains(REFUSED)), "{kind}: {e:?}");
+    }
+    let (status,): (String,) = sqlx::query_as("SELECT status FROM participants WHERE id = $1")
+        .bind(participant)
+        .fetch_one(&env.st.db)
+        .await
+        .unwrap();
+    assert_eq!(status, "failed", "never registered");
+
+    // Each layer on its own. The transport: a sandbox document, outside any sandbox scope.
+    let ep = transport::Endpoint {
+        url: format!("{url}/as4"),
+        cert: peppol::cert::Cert::from_pem(&self_signed("POP000999").0).unwrap(),
+    };
+    let (s, r) = (Id::participant(SELLER), Id::participant(BUYER));
+    let doctype = Id::new("peppol-doctype-wildcard", "x");
+    let process = Id::new("cenbii-procid-ubl", "urn:peppol:bis:billing");
+    let post =
+        |doc: Uuid| transport::post(&env.st, (doc, "document"), &ep, &s, &r, &doctype, &process, b"<x/>".to_vec());
+    let e = post(Uuid::parse_str(&id).unwrap()).await.unwrap_err();
+    assert!(e.to_string().contains(REFUSED), "{e}");
+    // Inside a sandbox account's work: the transport refuses any document, the lookup and the SML DNS too.
+    let other = Uuid::new_v4();
+    assert!(net::sandboxed(post(other)).await.unwrap_err().to_string().contains(REFUSED));
+    let looked = net::sandboxed(transport::lookup(&env.st, &r, &doctype, &process)).await;
+    assert!(looked.unwrap_err().to_string().contains(REFUSED));
+    assert!(net::sandboxed(transport::smp_of(&env.st, &r)).await.is_err());
+    // The SML client: inside the scope, and for an identifier only a sandbox account holds, outside it.
+    let sml = net::sandboxed(fiscenvo_asp::sml::manage(&env.st, true, &Id::participant(BUYER))).await;
+    assert!(sml.unwrap_err().1.contains(REFUSED));
+    let only_sandbox = fiscenvo_asp::sml::manage(&env.st, true, &Id::participant(SELLER)).await;
+    assert!(only_sandbox.unwrap_err().1.contains(REFUSED));
+    // The Peppol HTTP client.
+    assert!(net::sandboxed(async { env.st.http.client().map(|_| ()) }).await.unwrap_err().contains("sandbox"));
+    assert!(env.st.http.client().is_ok());
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "no connection from any of it");
+
+    // The canary is real: a production account's invoice does reach it.
+    let (prod, prod_key) = env.client("Real company", ALL).await;
+    env.registered(prod, "0235:1000000003").await;
+    let xml = invoice_to(3, "0235:1000000002").replace(">1001234567</cbc:EndpointID>", ">1000000003</cbc:EndpointID>");
+    let pid = submit_ok(&env, &prod_key, &xml).await;
+    env.until("a production send attempt", async || hits.load(Ordering::SeqCst) > 0).await;
+    assert_eq!(env.doc(&prod_key, &pid).await["state"], "validated");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sandbox_participants_are_never_published_and_block_no_real_company() {
+    let env = need_db!(setup_with("sb_publish", |c| c.smp_public_url = Some("https://smp.example".into())).await);
+    let (_, pkey) = env.partner("Desert ERP", false).await;
+    let (_, key) = env.sandbox_client(&pkey, "Falcon Trading (test)").await;
+    // Another sandbox account may claim the same TIN; the real company still can, and is verified.
+    let (_, other) = env.sandbox_client(&pkey, "Falcon Trading (test 2)").await;
+    let (real, real_key) = env.client("Falcon Trading", ALL).await;
+    let (code, p) =
+        env.call(&real_key, M::POST, "/v1/participants", Some(json!({"identifier": SELLER, "name": "x"}))).await;
+    assert_eq!((code, p["status"].as_str()), (201, Some("unverified")), "{p}");
+    // The SMP does not serve a TIN only sandbox accounts hold.
+    let smp = fiscenvo_asp::ap::smp_router(env.st.clone());
+    let get = |path: String| {
+        let smp = smp.clone();
+        async move {
+            use tower::ServiceExt;
+            let req = axum::http::Request::get(path).body(axum::body::Body::empty()).unwrap();
+            smp.oneshot(req).await.unwrap().status().as_u16()
+        }
+    };
+    let path = format!("/iso6523-actorid-upis%3A%3A{}", SELLER.replace(':', "%3A"));
+    assert_eq!(get(path.clone()).await, 404);
+    fiscenvo_asp::cli::verify_participant(&env.st, Uuid::parse_str(p["id"].as_str().unwrap()).unwrap()).await.unwrap();
+    env.run_jobs().await;
+    assert_eq!(get(path).await, 200, "the real company is published");
+    // A sandbox invoice number never blocks the real company's, and sandbox numbers are unique per account.
+    let n = invoice(7);
+    submit_ok(&env, &key, &n).await;
+    let (code, dup) = env.submit(&key, &invoice(7), None).await;
+    assert_eq!(code, 409, "same number, another UUID: {dup}");
+    assert!(dup["message"].as_str().unwrap().contains("already submitted"), "{dup}");
+    submit_ok(&env, &other, &n).await;
+    submit_ok(&env, &real_key, &n).await;
+    assert_eq!(env.count(&format!("SELECT count(*) FROM documents WHERE client_id = '{real}'")).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_daily_quota_refuses_and_tells_the_partner_once() {
+    let env = need_db!(setup_with("sb_quota", |c| c.cluster.sandbox_daily_documents = 2).await);
+    let (_, pkey) = env.partner("Desert ERP", false).await;
+    let (_, hook) = env.pcall(&pkey, M::PUT, "/v1/partner/webhook", json!({ "url": env.hook_url })).await;
+    let secret = hook["secret"].as_str().unwrap().to_string();
+    let (client, key) = env.sandbox_client(&pkey, "Falcon Trading (test)").await;
+    submit_ok(&env, &key, &invoice(1)).await;
+    let (code, _) = simulate_inbound(&env, &key, &inbound_from(2, BUYER)).await;
+    assert_eq!(code, 202);
+    for n in 3..6 {
+        let (code, e) = env.submit(&key, &invoice(n), None).await;
+        assert_eq!((code, e["error"].as_str()), (429, Some("quota_exceeded")), "{e}");
+    }
+    assert_eq!(simulate_inbound(&env, &key, &inbound_from(6, BUYER)).await.0, 429);
+    env.until("quota.reached", async || !hooks_of(&env, "quota.reached", &secret).is_empty()).await;
+    let reached = hooks_of(&env, "quota.reached", &secret);
+    assert_eq!(reached.len(), 1, "once a day: {reached:?}");
+    assert!(reached[0].0 && reached[0].1["data"]["client_id"] == client.as_str());
+    // Production accounts have no such quota.
+    let ((_, prod), _) = env.seller_and_buyer().await;
+    for n in 10..13 {
+        submit_ok(&env, &prod, &invoice(n)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_cleanup_removes_expired_sandbox_data_and_nothing_else() {
+    let env = need_db!(setup("sb_cleanup").await);
+    let (_, pkey) = env.partner("Desert ERP", false).await;
+    let (_, key) = env.sandbox_client(&pkey, "Falcon Trading (test)").await;
+    let ((_, prod), _) = env.seller_and_buyer().await;
+    let old = submit_ok(&env, &key, &invoice(1)).await;
+    let (_, inbound) = simulate_inbound(&env, &key, &inbound_from(2, BUYER)).await;
+    let fresh = submit_ok(&env, &key, &invoice(3)).await;
+    let live = submit_ok(&env, &prod, &invoice(4)).await;
+    env.until("reported", async || env.doc(&key, &old).await["fta_state"] == "accepted").await;
+    // Sandbox documents are kept SANDBOX_RETENTION_DAYS, not years.
+    let (days,): (f64,) = sqlx::query_as(
+        "SELECT (extract(epoch FROM retain_until - created_at) / 86400)::float8 FROM documents WHERE id = $1::uuid",
+    )
+    .bind(&fresh)
+    .fetch_one(&env.st.db)
+    .await
+    .unwrap();
+    assert!((days - 30.0).abs() < 0.01, "{days}");
+    // Two sandbox documents and the production one are past their date; only the sandbox ones go.
+    for d in [&old, inbound["id"].as_str().unwrap(), &live] {
+        sqlx::query("UPDATE documents SET retain_until = now() - interval '1 day' WHERE id = $1::uuid")
+            .bind(d)
+            .execute(&env.st.db)
+            .await
+            .unwrap();
+    }
+    let production = env.count("SELECT count(*) FROM documents WHERE NOT sandbox").await;
+    assert_eq!(op(&env, "sandbox-cleanup", &[]).await, "2 sandbox documents removed");
+    assert_eq!(env.get(&key, &format!("/v1/documents/{old}")).await.0, 404);
+    assert_eq!(env.get(&key, &format!("/v1/documents/{fresh}")).await.0, 200);
+    assert_eq!(env.get(&prod, &format!("/v1/documents/{live}")).await.0, 200, "a tax record stays");
+    assert_eq!(env.count(&format!("SELECT count(*) FROM document_events WHERE document_id = '{old}'")).await, 0);
+    // The leader runs it as a periodic task.
+    sqlx::query("UPDATE documents SET retain_until = now() - interval '1 day' WHERE id = $1::uuid")
+        .bind(&fresh)
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    let task = fiscenvo_asp::periodic::TASKS.iter().find(|t| t.name == "sandbox_cleanup").unwrap();
+    let token = fiscenvo_asp::leader::acquire(
+        &env.st.db,
+        fiscenvo_asp::periodic::LEASE,
+        &env.st.instance,
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(fiscenvo_asp::periodic::run_task(&env.st, task, token, fiscenvo_asp::now_secs()).await.unwrap());
+    assert_eq!(env.get(&key, &format!("/v1/documents/{fresh}")).await.0, 404);
+    assert_eq!(env.count("SELECT count(*) FROM documents WHERE sandbox").await, 0);
+    assert_eq!(env.count("SELECT count(*) FROM documents WHERE NOT sandbox").await, production);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sandbox_and_production_keys_never_cross() {
+    let env = need_db!(setup_with("sb_keys", |c| c.cluster.sandbox_rate_limit_per_minute = 5).await);
+    let (_, pkey) = env.partner("Desert ERP", false).await;
+    let (client, key) = env.sandbox_client(&pkey, "Falcon Trading (test)").await;
+    let ((_, prod), _) = env.seller_and_buyer().await;
+    // A key's kind is part of it: edited to the other kind, it is no key.
+    assert_eq!(env.get(&key.replacen("fasp_test_", "fasp_", 1), "/v1/me").await.0, 401);
+    assert_eq!(env.get(&prod.replacen("fasp_", "fasp_test_", 1), "/v1/me").await.0, 401);
+    // Only a sandbox account simulates inbound documents.
+    let (code, e) = simulate_inbound(&env, &prod, &inbound_from(1, BUYER)).await;
+    assert_eq!(code, 403, "{e}");
+    // A sandbox account is never converted, by the API or in the database.
+    let (code, e) = env
+        .pcall(&pkey, M::PATCH, &format!("/v1/partner/clients/{client}"), json!({ "name": "x", "sandbox": false }))
+        .await;
+    assert_eq!(code, 422, "{e}");
+    let converted =
+        sqlx::query("UPDATE clients SET sandbox = false WHERE id = $1::uuid").bind(&client).execute(&env.st.db).await;
+    assert!(converted.unwrap_err().to_string().contains("never change"));
+    // Its own rate limit (SANDBOX_RATE_LIMIT_PER_MINUTE), apart from production keys'.
+    let mut limited = false;
+    for _ in 0..10 {
+        limited |= env.get(&key, "/v1/me").await.0 == 429;
+    }
+    assert!(limited);
+    for _ in 0..10 {
+        assert_eq!(env.get(&prod, "/v1/me").await.0, 200);
+    }
+}
+
+/// A sandbox account's participant (or an unverified claim) with a real company's TIN never stands in for it: the
+/// country in the real company's Peppol Reporting record is its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sandbox_participant_never_stands_in_for_the_real_company() {
+    let env = need_db!(setup("sb_country").await);
+    let (_, pkey) = env.partner("Desert ERP", false).await;
+    let (sandbox, _) = env.sandbox_client(&pkey, "Falcon (test)").await;
+    let (squatter, _) = env.client("Squatter", ALL).await;
+    for (client, status) in [(Uuid::parse_str(&sandbox).unwrap(), "sandbox"), (squatter, "unverified")] {
+        sqlx::query("UPDATE participants SET country = 'SA' WHERE client_id = $1 AND status = $2")
+            .bind(client)
+            .bind(status)
+            .execute(&env.st.db)
+            .await
+            .unwrap();
+    }
+    sqlx::query("INSERT INTO participants (id, client_id, scheme, value, name, country, status) VALUES ($1, $2, '0235', $3, 'x', 'SA', 'unverified')")
+        .bind(Uuid::new_v4())
+        .bind(squatter)
+        .bind(SELLER)
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    let ((_, key), _) = env.seller_and_buyer().await;
+    let id = submit_ok(&env, &key, &invoice(1)).await;
+    env.until("sent", async || env.doc(&key, &id).await["state"] == "sent").await;
+    let (c1,): (Option<String>,) =
+        sqlx::query_as("SELECT c1_country FROM transmissions WHERE direction = 'tx' AND end_user = $1 AND doctype LIKE '%::Invoice##%'")
+            .bind(SELLER)
+            .fetch_one(&env.st.db)
+            .await
+            .unwrap();
+    assert_eq!(c1.as_deref(), Some("AE"));
+    let (c1,): (Option<String>,) =
+        sqlx::query_as("SELECT c1_country FROM transmissions WHERE direction = 'rx' AND doctype LIKE '%::Invoice##%'")
+            .fetch_one(&env.st.db)
+            .await
+            .unwrap();
+    assert_eq!(c1.as_deref(), Some("AE"), "the envelope's COUNTRY_C1 too");
+}
+
+/// A JSON document from a sandbox account takes the sandbox path, as UBL does: validated, sent to the simulated
+/// receiver, delivered by its MLS, reported to the simulated corner 5 and accepted; nothing reaches the network. A
+/// partner key gets none of the JSON calls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sandbox_json_invoice_goes_the_whole_way_and_nothing_leaves() {
+    let (env, hits, _) = need_db!(trapped("sb_json").await);
+    let (_, pkey) = env.partner("Desert ERP", false).await;
+    let (_, key) = env.sandbox_client(&pkey, "Falcon Trading (test)").await;
+    let doc: Value = serde_json::from_str(&fixture("../json/standard-invoice.json")).unwrap();
+    let post = |key: &str, path: &str, body: String| {
+        env.http
+            .post(format!("{}{path}", env.api))
+            .bearer_auth(key)
+            .header("Content-Type", "application/json")
+            .header("Idempotency-Key", format!("{:x}", key_for(&body)))
+            .body(body)
+            .send()
+    };
+    let res = post(&key, "/v1/validate", doc.to_string()).await.unwrap();
+    let v: Value = res.json().await.unwrap();
+    assert_eq!((v["valid"].as_bool(), v["totals"]["amount_due"].as_str()), (Some(true), Some("1050.00")), "{v}");
+    let res = post(&key, "/v1/documents", doc.to_string()).await.unwrap();
+    assert_eq!(res.status(), 202);
+    let d: Value = res.json().await.unwrap();
+    let id = d["id"].as_str().unwrap().to_string();
+    env.until("delivered and accepted", async || {
+        let d = env.doc(&key, &id).await;
+        d["state"] == "delivered" && d["fta_state"] == "accepted"
+    })
+    .await;
+    let ev = events(&env, &key, &id).await;
+    for e in ["received", "validated", "sent", "delivered", "fta_reported", "fta_accepted"] {
+        assert!(ev.contains(&e.to_string()), "{e} in {ev:?}");
+    }
+    // The stored record is the UBL written from the JSON; the document is a sandbox one.
+    let xml = env.http.get(format!("{}/v1/documents/{id}/xml", env.api)).bearer_auth(&key).send().await.unwrap();
+    let expected = fiscenvo_asp::json_doc::prepare(doc.to_string().as_bytes(), usize::MAX).unwrap().xml;
+    assert_eq!(xml.text().await.unwrap(), expected);
+    assert_eq!(env.count("SELECT count(*) FROM documents WHERE sandbox AND direction = 'outbound'").await, 1);
+    // A refused JSON document is refused for the sandbox as for production, with its field.
+    let mut bad = doc.clone();
+    bad["seller"]["trn"] = json!("123");
+    bad["number"] = json!("INV-2026-0002");
+    bad["uuid"] = json!(Uuid::new_v4().to_string());
+    let res = post(&key, "/v1/documents", bad.to_string()).await.unwrap();
+    assert_eq!(res.status(), 422);
+    let r: Value = res.json().await.unwrap();
+    assert_eq!(r["errors"][0]["path"], "seller.trn", "{r}");
+    // The partner key reaches no JSON call.
+    for path in ["/v1/documents", "/v1/validate"] {
+        assert_eq!(post(&pkey, path, doc.to_string()).await.unwrap().status(), 401, "{path}");
+    }
+    assert_eq!(env.get(&pkey, "/v1/schemas/document").await.0, 401);
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "connections to the Peppol side");
+    assert_eq!(env.count("SELECT count(*) FROM transmissions").await, 0);
+    assert_eq!(env.count("SELECT count(*) FROM documents WHERE NOT sandbox").await, 0);
+}
+
+/// An Idempotency-Key per body (a repeat of the same body is the same request).
+fn key_for(body: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    body.hash(&mut h);
+    h.finish()
+}

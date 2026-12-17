@@ -1,0 +1,17 @@
+# The base with the workers scaled by KEDA on the work queue (PostgreSQL scaler) instead of the base's
+# HorizontalPodAutoscaler, whose queue metrics need an external metrics adapter. Needs KEDA 2.x in the cluster
+# and the Secret asp-db key keda-url (a read-only database role is enough). docs/DEPLOYMENT.md, "Autoscaling".
+#   kubectl apply -k deploy/k8s-keda
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: fiscenvo-asp
+resources:
+  - ../k8s
+  - scaledobject.yaml
+patches:
+  # KEDA creates and owns the workers' HorizontalPodAutoscaler.
+  - patch: |-
+      $patch: delete
+      apiVersion: autoscaling/v2
+      kind: HorizontalPodAutoscaler
+      metadata: { name: asp-worker }

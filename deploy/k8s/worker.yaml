@@ -1,0 +1,143 @@
+# asp-worker: the workers: sending, FTA reporting, MLS, webhooks, SML jobs from the PostgreSQL queue (leases, fair per-client lanes), and under leader election the periodic tasks (Peppol Reporting, retention purge, revocation refresh).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: asp-worker
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: asp-worker
+  labels: { app.kubernetes.io/name: asp-worker }
+spec:
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  selector:
+    matchLabels: { app.kubernetes.io/name: asp-worker }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: asp-worker }
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: /metrics
+    spec:
+      serviceAccountName: asp-worker
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 90
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        # Secret files are mounted root:65532 0440 (defaultMode below): readable by the service, not by other
+        # users, as production requires of private keys.
+        fsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector: { matchLabels: { app.kubernetes.io/name: asp-worker } }
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector: { matchLabels: { app.kubernetes.io/name: asp-worker } }
+      containers:
+        - name: asp-worker
+          image: fiscenvo-asp
+          command: ["/usr/local/bin/asp-worker"]
+          envFrom: [{ configMapRef: { name: asp-config } }]
+          env:
+            - { name: HOSTNAME, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
+            - { name: DATABASE_URL, valueFrom: { secretKeyRef: { name: asp-db, key: url } } }
+            - { name: ARCHIVE_KEYS, valueFrom: { secretKeyRef: { name: asp-keys, key: archive-keys } } }
+            - { name: FTA_C5_PARTICIPANT, valueFrom: { secretKeyRef: { name: asp-peppol, key: fta-c5-participant } } }
+            - { name: S3_ACCESS_KEY_ID, valueFrom: { secretKeyRef: { name: asp-s3, key: access-key-id } } }
+            - { name: S3_SECRET_ACCESS_KEY, valueFrom: { secretKeyRef: { name: asp-s3, key: secret-access-key } } }
+            - { name: PEPPOL_SPID, valueFrom: { secretKeyRef: { name: asp-peppol, key: spid } } }
+            - { name: SML_SMP_ID, valueFrom: { secretKeyRef: { name: asp-peppol, key: sml-smp-id } } }
+            - { name: PEPPOL_AP_KEY_PATH, value: /run/secrets/asp/ap/tls.key }
+            - { name: SMP_CERT_PATH, value: /run/secrets/asp/smp/tls.crt }
+            - { name: SMP_KEY_PATH, value: /run/secrets/asp/smp/tls.key }
+            # WORKER_CONCURRENCY (32) jobs at once, the lease heartbeats and the leader's tasks share this pool.
+            - { name: DATABASE_MAX_CONNECTIONS, value: "20" }
+          ports:
+            - { name: ops, containerPort: 9090 }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          resources:
+            requests: { cpu: 500m, memory: 256Mi }
+            limits: { cpu: "2", memory: 1Gi }
+          startupProbe:
+            httpGet: { path: /healthz, port: ops }
+            periodSeconds: 2
+            failureThreshold: 30
+          livenessProbe:
+            httpGet: { path: /healthz, port: ops }
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: { path: /readyz, port: ops }
+            periodSeconds: 5
+            failureThreshold: 2
+          volumeMounts:
+            - { name: ap-cert, mountPath: /run/secrets/asp/ap, readOnly: true }
+            - { name: trust, mountPath: /run/secrets/asp/trust, readOnly: true }
+            - { name: smp-cert, mountPath: /run/secrets/asp/smp, readOnly: true }
+      volumes:
+        - name: ap-cert
+          secret:
+            secretName: asp-peppol-ap
+            defaultMode: 288   # 0440
+            items:
+              - { key: tls.crt, path: tls.crt }
+              - { key: tls.key, path: tls.key }
+        - name: trust
+          secret: { secretName: asp-peppol-trust, defaultMode: 288 }
+        - name: smp-cert
+          secret: { secretName: asp-peppol-smp, defaultMode: 288 }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: asp-worker
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: asp-worker }
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: asp-worker
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: asp-worker }
+  minReplicas: 2
+  maxReplicas: 20
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: { type: Utilization, averageUtilization: 70 }
+    # The queue as every worker reports it (asp_jobs_ready: jobs that could run now; the same cluster-wide value
+    # on every worker, so the adapter takes the max). Needs an external metrics adapter, e.g. prometheus-adapter
+    # with a rule exposing max(asp_jobs_ready) as "asp_jobs_ready" (docs/DEPLOYMENT.md); without it the HPA
+    # scales on CPU alone.
+    - type: External
+      external:
+        metric: { name: asp_jobs_ready }
+        target: { type: AverageValue, averageValue: "40" }
+    # AverageValue: one worker per minute of waiting (Value would multiply the current replicas by the age / 60).
+    - type: External
+      external:
+        metric: { name: asp_jobs_oldest_ready_seconds }
+        target: { type: AverageValue, averageValue: "60" }
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies: [{ type: Pods, value: 2, periodSeconds: 60 }]

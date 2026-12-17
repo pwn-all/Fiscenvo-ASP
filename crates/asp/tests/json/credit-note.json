@@ -1,0 +1,41 @@
+{
+  "kind": "credit_note",
+  "number": "CN-2026-0001",
+  "uuid": "0c8e5a2b-7d41-4f6e-9a3b-5e2d1c0b9a87",
+  "issue_date": "2026-12-15",
+  "issue_time": "10:30:00+04:00",
+  "currency": "AED",
+  "buyer_reference": "PO-7781",
+  "credit_note_reasons": ["DL8.61.1.E"],
+  "preceding_invoices": [{ "number": "INV-2026-0001", "issue_date": "2026-12-15" }],
+  "seller": {
+    "name": "Falcon Trading L.L.C",
+    "trade_name": "Falcon Trading",
+    "endpoint": "0235:1001234567",
+    "trn": "100123456700003",
+    "legal_registration": { "id": "1234567", "type": "TL", "authority": "Dubai Department of Economy and Tourism" },
+    "address": { "street": "Sheikh Zayed Road", "city": "Dubai", "subdivision": "DXB", "country": "AE" }
+  },
+  "buyer": {
+    "name": "Oasis Retail LLC",
+    "endpoint": "0235:1007654321",
+    "trn": "100765432100003",
+    "legal_registration": { "id": "CN-998877", "type": "TL", "authority": "Abu Dhabi DED" },
+    "address": { "street": "Corniche Road", "city": "Abu Dhabi", "subdivision": "AUH", "country": "AE" }
+  },
+  "payment_means": [{ "code": "30", "account": { "id": "AE070331234567890123456" } }],
+  "lines": [
+    {
+      "quantity": "4",
+      "unit_code": "HUR",
+      "price": "250",
+      "item": {
+        "name": "Installation service",
+        "description": "Installation service (credited)",
+        "type": "S",
+        "service_accounting_code": "998313"
+      },
+      "vat": { "category": "S", "rate": "5" }
+    }
+  ]
+}

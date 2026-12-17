@@ -1,0 +1,50 @@
+# Test only (scripts/keda-kind.sh): the KEDA overlay on a local kind cluster, test stage, development PKI from
+# scripts/dev-setup.sh, PostgreSQL and the fake corner 5 in the namespace asp-kind-infra, documents in the database,
+# one replica of each service, small workers (so a backlog builds) and short KEDA windows (so the test sees the
+# workers scale out and back in within minutes).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: fiscenvo-asp
+resources:
+  - ../k8s-keda
+  - test-network.yaml
+images:
+  - name: registry.example.ae/fiscenvo-asp
+    newName: fiscenvo-asp
+    newTag: kind
+patches:
+  - patch: |-
+      apiVersion: v1
+      kind: ConfigMap
+      metadata: { name: asp-config }
+      data:
+        PEPPOL_STAGE: "test"
+        AP_PUBLIC_URL: "http://asp-ap.fiscenvo-asp.svc:8081/as4"
+        SMP_PUBLIC_URL: "http://asp-smp.fiscenvo-asp.svc:8082"
+        PEPPOL_DIRECTORY: "static:/run/secrets/asp/trust/directory.json"
+        PEPPOL_REVOCATION_CHECK: "off"
+        ALLOW_PRIVATE_NETWORK: "true"
+        BLOB_STORE: "db"
+        DATABASE_PGBOUNCER: "off"
+        WORKER_CONCURRENCY: "4"
+        CLIENT_MAX_CONCURRENT: "128"
+        PEER_MAX_CONCURRENT: "128"
+        PEER_SEND_MAX_CONCURRENT: "64"
+        RATE_LIMIT_PER_MINUTE: "1000000"
+        SHUTDOWN_DELAY_SECS: "1"
+  - target: { kind: Deployment, name: "asp-(api|ap|smp)" }
+    patch: |-
+      - { op: add, path: /spec/replicas, value: 1 }
+  - target: { kind: Deployment, name: asp-worker }
+    patch: |-
+      - { op: add, path: /spec/replicas, value: 1 }
+      - { op: replace, path: /spec/template/spec/containers/0/resources, value: { requests: { cpu: 100m, memory: 64Mi }, limits: { cpu: 300m, memory: 256Mi } } }
+  - target: { kind: Deployment, name: "asp-(api|ap|smp)" }
+    patch: |-
+      - { op: replace, path: /spec/template/spec/containers/0/resources, value: { requests: { cpu: 100m, memory: 64Mi }, limits: { cpu: "1", memory: 256Mi } } }
+  - target: { kind: ScaledObject, name: asp-worker }
+    patch: |-
+      - { op: replace, path: /spec/minReplicaCount, value: 1 }
+      - { op: replace, path: /spec/maxReplicaCount, value: 6 }
+      - { op: replace, path: /spec/advanced/horizontalPodAutoscalerConfig/behavior/scaleDown/stabilizationWindowSeconds, value: 30 }
+      - { op: replace, path: /spec/triggers/0/metadata/targetQueryValue, value: "16" }

@@ -1,0 +1,30 @@
+# TLS ends here (Peppol: a public CA, TLS 1.2+, SSL Labs grade A; docs/OPERATIONS.md). Hosts and the TLS
+# Secret names are placeholders; the ingress controller must allow request bodies of 2 x MAX_DOCUMENT_BYTES + 1 MiB
+# on the AS4 host and keep header-read timeouts short (slowloris).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: asp
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: "41m"
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    # Connections per client address: the services count the ingress's (MAX_CONNECTIONS_PER_IP in config.yaml).
+    nginx.ingress.kubernetes.io/limit-connections: "256"
+    # Above REQUEST_TIMEOUT_SECS (120): the service answers (or times out) before the ingress gives up.
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "130"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "130"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: [api.example.ae, ap.example.ae, smp.example.ae]
+      secretName: asp-public-tls
+  rules:
+    - host: api.example.ae
+      http:
+        paths: [{ path: /, pathType: Prefix, backend: { service: { name: asp-api, port: { name: api } } } }]
+    - host: ap.example.ae
+      http:
+        paths: [{ path: /as4, pathType: Exact, backend: { service: { name: asp-ap, port: { name: as4 } } } }]
+    - host: smp.example.ae
+      http:
+        paths: [{ path: /, pathType: Prefix, backend: { service: { name: asp-smp, port: { name: smp } } } }]

@@ -1,0 +1,13 @@
+# Test only: the services reach each other, the fake corner 5 and the load generator on the host (webhooks) on
+# private addresses, which the base's egress policy keeps for the database and the object store.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kind-test-private-traffic
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from: [{ ipBlock: { cidr: 10.0.0.0/8 } }, { ipBlock: { cidr: 172.16.0.0/12 } }]
+  egress:
+    - to: [{ ipBlock: { cidr: 10.0.0.0/8 } }, { ipBlock: { cidr: 172.16.0.0/12 } }]

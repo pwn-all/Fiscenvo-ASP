@@ -1,0 +1,52 @@
+# Run once per release before rolling the services out (they refuse to start on an older schema):
+#   kubectl -n fiscenvo-asp delete job asp-migrate --ignore-not-found && kubectl apply -k deploy/k8s
+# It connects to PostgreSQL directly (migrations take a session lock, which PgBouncer's transaction mode cannot
+# hold) and creates the object store bucket when missing.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: asp-migrate
+  labels: { app.kubernetes.io/name: asp-migrate }
+spec:
+  backoffLimit: 6
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: asp-migrate }
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        # Secret files are mounted root:65532 0440 (defaultMode below): readable by the service, not by other
+        # users, as production requires of private keys.
+        fsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: migrate
+          image: fiscenvo-asp
+          command: ["/usr/local/bin/fiscenvo-asp", "migrate"]
+          envFrom: [{ configMapRef: { name: asp-config } }]
+          env:
+            - { name: DATABASE_URL, valueFrom: { secretKeyRef: { name: asp-db, key: direct-url } } }
+            - { name: DATABASE_PGBOUNCER, value: "off" }
+            - { name: FTA_C5_PARTICIPANT, valueFrom: { secretKeyRef: { name: asp-peppol, key: fta-c5-participant } } }
+            - { name: S3_ACCESS_KEY_ID, valueFrom: { secretKeyRef: { name: asp-s3, key: access-key-id } } }
+            - { name: S3_SECRET_ACCESS_KEY, valueFrom: { secretKeyRef: { name: asp-s3, key: secret-access-key } } }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { cpu: 500m, memory: 256Mi }
+          volumeMounts:
+            - { name: ap-cert, mountPath: /run/secrets/asp/ap, readOnly: true }
+            - { name: trust, mountPath: /run/secrets/asp/trust, readOnly: true }
+      volumes:
+        - name: ap-cert
+          secret: { secretName: asp-peppol-ap, defaultMode: 288, items: [{ key: tls.crt, path: tls.crt }] }
+        - name: trust
+          secret: { secretName: asp-peppol-trust, defaultMode: 288 }

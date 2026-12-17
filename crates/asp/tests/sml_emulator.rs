@@ -1,0 +1,431 @@
+//! SML management over mutual TLS. Only loopback HTTPS and DNS. Requires DATABASE_URL_TEST.
+mod common;
+#[path = "common/dns.rs"]
+mod dns;
+mod sml;
+
+use common::*;
+use fiscenvo_asp::{cli, transport};
+use peppol::sbdh::Id;
+use reqwest::Method;
+use serde_json::json;
+use sml::contract::*;
+use sml::{Failure, Server};
+use uuid::Uuid;
+
+const IP: &str = "192.0.2.1";
+
+async fn command(env: &Env, name: &str, args: &[&str]) -> Result<(), String> {
+    cli::command(&env.st, name, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>()).await
+}
+
+async fn register(env: &Env) {
+    command(env, "sml-smp-register", &[IP]).await.unwrap();
+}
+
+async fn claim(env: &Env) -> (String, String) {
+    let (_, key) = env.client("Seller", ALL).await;
+    let (code, p) =
+        env.call(&key, Method::POST, "/v1/participants", Some(json!({"identifier":SELLER,"name":"Seller"}))).await;
+    assert_eq!(code, 201, "{p}");
+    (key, p["id"].as_str().unwrap().to_string())
+}
+
+async fn pending(env: &Env) -> (String, String) {
+    let (key, id) = claim(env).await;
+    command(env, "participant-verify", &[&id]).await.unwrap();
+    (key, id)
+}
+
+async fn status(env: &Env, key: &str, id: &str, expected: &str, detail: &str) {
+    let (code, p) = env.get(key, &format!("/v1/participants/{id}")).await;
+    assert_eq!(code, 200);
+    assert_eq!(p["status"], expected, "{p}");
+    if detail.is_empty() {
+        assert!(p["status_detail"].is_null(), "{p}");
+    } else {
+        assert!(p["status_detail"].as_str().is_some_and(|s| s.contains(detail)), "{p}");
+    }
+}
+
+async fn remove(env: &Env, key: &str, id: &str) {
+    assert_eq!(env.call(key, Method::DELETE, &format!("/v1/participants/{id}"), None).await.0, 202);
+    env.run_jobs().await;
+}
+
+async fn target(env: &Env) -> Option<String> {
+    transport::smp_of(&env.st, &Id::participant(SELLER)).await.unwrap()
+}
+
+#[tokio::test]
+async fn smp_lifecycle_and_participant_jobs() {
+    let server = Server::start().await;
+    let env = need_db!(server.env("sml_jobs", "old").await);
+    register(&env).await;
+    assert!(command(&env, "sml-smp-register", &[IP]).await.unwrap_err().contains("BadRequestFault"));
+    command(&env, "sml-smp-read", &[IP]).await.unwrap();
+    let wrong = format!(
+        "<l:ServiceMetadataPublisherService>{}{}</l:ServiceMetadataPublisherService>",
+        server.state.lock().unwrap().smps["old"].xml(),
+        publisher("new")
+    );
+    server.state.lock().unwrap().next = Some(Failure::Reply(200, envelope(&wrong)));
+    assert!(command(&env, "sml-smp-read", &[IP]).await.unwrap_err().contains("SOAP"));
+    let (key, id) = pending(&env).await;
+    env.run_jobs().await;
+    status(&env, &key, &id, "registered", "registered in the SML").await;
+    assert_eq!(server.state.lock().unwrap().owners[SELLER], "old");
+    assert_eq!(target(&env).await.as_deref(), Some("https://old.example"));
+    assert!(command(&env, "sml-smp-delete", &[]).await.is_err());
+
+    let mut updated = env.st.cfg.as_ref().clone();
+    updated.smp_public_url = Some("https://changed.example".into());
+    let st = fiscenvo_asp::AppState::with_pool(updated, env.st.db.clone()).unwrap();
+    cli::command(&st, "sml-smp-update", &["192.0.2.2".into()]).await.unwrap();
+    assert_eq!(
+        server.state.lock().unwrap().smps["old"],
+        Endpoint { logical: "https://changed.example".into(), physical: "192.0.2.2".into() }
+    );
+    let record =
+        fiscenvo_asp::sml::smp(&env.st, fiscenvo_asp::sml::Smp::Read(IP.parse().unwrap())).await.unwrap().unwrap();
+    assert_eq!(record.logical, "https://changed.example");
+    assert_eq!(record.physical.to_string(), "192.0.2.2");
+    // A fresh resolver avoids the positive cache of the first query.
+    assert_eq!(
+        transport::smp_of(&st, &Id::participant(SELLER)).await.unwrap().as_deref(),
+        Some("https://changed.example")
+    );
+
+    remove(&env, &key, &id).await;
+    status(&env, &key, &id, "deleted", "removed from the SML").await;
+    assert!(server.state.lock().unwrap().owners.is_empty());
+    command(&env, "sml-smp-delete", &[]).await.unwrap();
+    assert!(server.state.lock().unwrap().smps.is_empty());
+    assert!(command(&env, "sml-smp-read", &[IP]).await.unwrap_err().contains("NotFoundFault"));
+}
+
+#[tokio::test]
+async fn retries_after_lost_create_and_delete_answers_are_idempotent() {
+    let server = Server::start().await;
+    let env = need_db!(server.env("sml_repeat", "old").await);
+    register(&env).await;
+    let (key, id) = pending(&env).await;
+    let p = Id::participant(SELLER);
+    // The SML applied the first call, but the worker died before recording it.
+    fiscenvo_asp::sml::manage(&env.st, true, &p).await.unwrap();
+    env.run_jobs().await;
+    status(&env, &key, &id, "registered", "already registered").await;
+    assert_eq!(server.state.lock().unwrap().owners[SELLER], "old");
+    fiscenvo_asp::sml::manage(&env.st, false, &p).await.unwrap();
+    remove(&env, &key, &id).await;
+    status(&env, &key, &id, "deleted", "already removed").await;
+    assert!(server.state.lock().unwrap().owners.is_empty());
+}
+
+#[tokio::test]
+async fn another_smps_participant_cannot_be_claimed_or_deleted() {
+    let server = Server::start().await;
+    let old = need_db!(server.env("sml_owner", "old").await);
+    let new = server.env("sml_other", "new").await.unwrap();
+    register(&old).await;
+    register(&new).await;
+    let (k, p) = pending(&old).await;
+    old.run_jobs().await;
+    let (key, id) = pending(&new).await;
+    new.run_jobs().await;
+    status(&new, &key, &id, "failed", "another SMP").await;
+    remove(&new, &key, &id).await;
+    status(&new, &key, &id, "delete_failed", "UnauthorizedFault").await;
+    status(&old, &k, &p, "registered", "registered in the SML").await;
+    assert_eq!(server.state.lock().unwrap().owners[SELLER], "old");
+    assert_eq!(target(&new).await.as_deref(), Some("https://old.example"));
+}
+
+#[tokio::test]
+async fn mutual_tls_and_certificate_mapping_are_required() {
+    let server = Server::start().await;
+    let old = need_db!(server.env("sml_auth", "old").await);
+    register(&old).await;
+    let anonymous = reqwest::Client::builder()
+        .add_root_certificate(reqwest::Certificate::from_pem(server.ca.as_bytes()).unwrap())
+        .build()
+        .unwrap();
+    assert!(anonymous.post(format!("{}/manageservicemetadata", server.url)).send().await.is_err());
+    let mut stranger = server.env("sml_unknown", "unknown").await.unwrap();
+    std::sync::Arc::make_mut(&mut stranger.st.cfg).sml_smp_id = Some("old".into());
+    let (key, id) = pending(&stranger).await;
+    stranger.run_jobs().await;
+    status(&stranger, &key, &id, "failed", "UnauthorizedFault").await;
+    let mut other = server.env("sml_impostor", "new").await.unwrap();
+    std::sync::Arc::make_mut(&mut other.st.cfg).sml_smp_id = Some("old".into());
+    assert!(command(&other, "sml-smp-delete", &[]).await.unwrap_err().contains("UnauthorizedFault"));
+    let state = server.state.lock().unwrap();
+    assert!(state.owners.is_empty());
+    assert_eq!(state.smps.len(), 1);
+}
+
+#[tokio::test]
+async fn transient_failures_leave_the_job_pending_until_an_acknowledgement() {
+    let server = Server::start().await;
+    let env = need_db!(server.env("sml_retry", "old").await);
+    register(&env).await;
+    let (key, id) = pending(&env).await;
+    for (failure, reason) in [
+        (Failure::Internal, "Service unavailable"),
+        (
+            Failure::Reply(
+                200,
+                envelope(
+                    "<s:Fault><faultcode>s:Server</faultcode><faultstring>temporary</faultstring><detail><l:InternalErrorFault/></detail></s:Fault>",
+                ),
+            ),
+            "InternalErrorFault",
+        ),
+        (Failure::Reply(500, "proxy error".into()), "HTTP 500"),
+        (Failure::Reply(200, "broken XML".into()), "SOAP"),
+        (Failure::Reply(200, envelope("<l:Unexpected/>")), "SOAP"),
+        (Failure::Reply(200, "x".repeat(1024 * 1024 + 1)), "too large"),
+        (Failure::Slow, "unreachable"),
+    ] {
+        server.state.lock().unwrap().next = Some(failure);
+        env.run_jobs().await;
+        status(&env, &key, &id, "pending", "verified by the operator").await;
+        let error: String =
+            sqlx::query_scalar("SELECT last_error FROM jobs WHERE ref_id=$1 AND done_at IS NULL AND run_at > now()")
+                .bind(Uuid::parse_str(&id).unwrap())
+                .fetch_one(&env.st.db)
+                .await
+                .unwrap();
+        assert!(error.contains(reason), "{error}");
+        assert!(server.state.lock().unwrap().owners.is_empty());
+    }
+    env.run_jobs().await;
+    status(&env, &key, &id, "registered", "registered in the SML").await;
+    assert_eq!(server.state.lock().unwrap().owners[SELLER], "old");
+}
+
+async fn raw(env: &Env, action: &str, body: &str) -> (u16, String) {
+    let resp = env
+        .st
+        .sml_http
+        .as_ref()
+        .unwrap()
+        .post(format!("{}/manageparticipantidentifier", env.st.cfg.sml_api_url.as_deref().unwrap()))
+        .header("Content-Type", "text/xml")
+        .header(
+            "SOAPAction",
+            format!("\"http://busdox.org/serviceMetadata/ManageBusinessIdentifierService/1.0/{action}\""),
+        )
+        .body(envelope(body))
+        .send()
+        .await
+        .unwrap();
+    (resp.status().as_u16(), resp.text().await.unwrap())
+}
+
+#[tokio::test]
+async fn malformed_requests_never_change_the_registry() {
+    let server = Server::start().await;
+    let env = need_db!(server.env("sml_shape", "old").await);
+    let (api_key, local_id) = claim(&env).await;
+    register(&env).await;
+    let p = participant(SELLER);
+    let id = publisher("old");
+    let wrap = |s: String| format!("<l:CreateParticipantIdentifier>{s}</l:CreateParticipantIdentifier>");
+    let valid = wrap(format!("{id}{p}"));
+    for (action, body) in [
+        (":createIn", valid.clone()),
+        ("        :createIn", valid.clone()),
+        ("         :deleteIn", valid.clone()),
+        ("         :createIn", wrap(format!("{p}{id}"))),
+        ("         :createIn", wrap(format!("{id}{p}{p}"))),
+        ("         :createIn", valid.replace("i:", "l:")),
+        ("         :createIn", valid.replace("scheme=", "l:scheme=")),
+        ("         :createIn", valid.replace("scheme=", "extra='x' scheme=")),
+        ("         :createIn", valid.replace("l:Create", "l:create")),
+        ("         :createIn", valid.clone() + &valid),
+    ] {
+        let (code, fault) = raw(&env, action, &body).await;
+        assert_eq!(code, 500, "{body}");
+        assert!(fault.contains("<l:BadRequestFault><l:FaultMessage>"), "{fault}");
+    }
+    assert!(server.state.lock().unwrap().owners.is_empty());
+    assert_eq!(target(&env).await, None);
+    status(&env, &api_key, &local_id, "unverified", "").await;
+}
+
+#[tokio::test]
+async fn bulk_changes_are_atomic_and_list_is_paged() {
+    let server = Server::start().await;
+    let env = need_db!(server.env("sml_page", "old").await);
+    let (api_key, local_id) = claim(&env).await;
+    register(&env).await;
+    let id = publisher("old");
+    let entries = [SELLER, BUYER, "0235:1999999999"].map(participant);
+    let all = entries.concat();
+    let create = format!("<l:CreateList>{all}{id}</l:CreateList>");
+    assert_eq!(raw(&env, "         :createListIn", &create).await, (200, envelope("")));
+    let next = "<l:NextPageIdentifier>2</l:NextPageIdentifier>";
+    for (token, page, more) in [("", entries[..2].concat(), next), (next, entries[2].clone(), "")] {
+        let request = format!("<l:PageRequest>{id}{token}</l:PageRequest>");
+        let expected =
+            envelope(&format!("<l:ParticipantIdentifierPage>{page}{id}{more}</l:ParticipantIdentifierPage>"));
+        assert_eq!(raw(&env, "         :listIn", &request).await, (200, expected));
+    }
+    let delete = format!("<l:DeleteList>{all}{id}</l:DeleteList>");
+    let bad = delete.replace(BUYER, "0235:1000000000");
+    assert!(raw(&env, "         :deleteListIn", &bad).await.1.contains("<l:NotFoundFault>"));
+    assert_eq!(server.state.lock().unwrap().owners.len(), 3);
+    assert_eq!(raw(&env, "         :deleteListIn", &delete).await, (200, envelope("")));
+    assert!(server.state.lock().unwrap().owners.is_empty());
+    assert_eq!(target(&env).await, None);
+    status(&env, &api_key, &local_id, "unverified", "").await;
+}
+
+#[tokio::test]
+async fn migration_requires_the_old_smps_key_and_switches_dns_once() {
+    let server = Server::start().await;
+    let old = need_db!(server.env("sml_from", "old").await);
+    let new = server.env("sml_to", "new").await.unwrap();
+    register(&old).await;
+    register(&new).await;
+    let (a, from) = pending(&old).await;
+    old.run_jobs().await;
+    let (b, to) = claim(&new).await;
+    let file = std::env::temp_dir().join(format!("sml-{}", Uuid::new_v4()));
+    let path = file.to_str().unwrap();
+    std::fs::write(&file, "AAaa99##").unwrap();
+    assert!(command(&new, "participant-migrate-out", &[&to]).await.is_err());
+    command(&old, "participant-migrate-out", &[&from]).await.unwrap();
+    let key = server.state.lock().unwrap().keys[SELLER].clone();
+    assert_eq!(key.len(), 24);
+    status(&old, &a, &from, "registered", "migration prepared").await;
+    assert_eq!(server.state.lock().unwrap().owners[SELLER], "old");
+    let wrong = command(&new, "participant-migrate-in", &[&to, path]).await.unwrap_err();
+    assert!(wrong.contains("BadRequestFault") && !wrong.contains("AAaa99##"));
+    status(&new, &b, &to, "unverified", "").await;
+    assert_eq!(server.state.lock().unwrap().owners[SELLER], "old");
+    assert_eq!(server.state.lock().unwrap().keys[SELLER], key);
+    assert_eq!(target(&old).await.as_deref(), Some("https://old.example"));
+    assert!(command(&old, "participant-migrate-finish", &[&from, "https://new.example"]).await.is_err());
+
+    std::fs::write(&file, format!("{key}\n")).unwrap();
+    command(&new, "participant-migrate-in", &[&to, path]).await.unwrap();
+    std::fs::remove_file(&file).unwrap();
+    status(&new, &b, &to, "registered", "migrated in").await;
+    assert_eq!(target(&new).await.as_deref(), Some("https://new.example"));
+    assert!(server.state.lock().unwrap().keys.is_empty());
+    assert_eq!(server.state.lock().unwrap().owners[SELLER], "new");
+    // A replay at the former SMP cannot migrate the participant back.
+    let replay = format!(
+        "<l:CompleteMigrationRecord>{}{}<l:MigrationKey>{key}</l:MigrationKey></l:CompleteMigrationRecord>",
+        publisher("old"),
+        participant(SELLER)
+    );
+    assert!(raw(&old, "         :migrateIn", &replay).await.1.contains("BadRequestFault"));
+    let fresh = fiscenvo_asp::AppState::with_pool((*old.st.cfg).clone(), old.st.db.clone()).unwrap();
+    cli::command(&fresh, "participant-migrate-finish", &[from.clone(), "https://new.example".into()]).await.unwrap();
+    status(&old, &a, &from, "deleted", "migrated out").await;
+    assert_eq!(old.count("SELECT count(*) FROM jobs WHERE kind='smp_delete'").await, 0);
+    assert_eq!(server.state.lock().unwrap().owners[SELLER], "new");
+}
+
+#[tokio::test]
+async fn operator_binary_uses_the_smp_identity_and_only_trusts_the_test_server_when_configured() {
+    let server = Server::start().await;
+    let env = need_db!(server.env("sml_binary", "old").await);
+    let (api_key, local_id) = claim(&env).await;
+    let cfg = &env.st.cfg;
+    let dir = std::env::temp_dir().join(format!("sml-cli-{}", Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let write = |name: &str, body: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        path
+    };
+    let secret = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+    // The test database as a service reaches it (through PgBouncer: its own database, migrations direct).
+    let (db, direct) = url_for("sml_binary").unwrap();
+    let mut cli = std::process::Command::new(env!("CARGO_BIN_EXE_fiscenvo-asp"));
+    cli.env_clear();
+    if let Some(direct) = direct {
+        cli.env("DATABASE_PGBOUNCER", "on").env("DATABASE_DIRECT_URL", direct);
+    }
+    cli.env("PEPPOL_STAGE", "test")
+        .env("DATABASE_URL", db)
+        .env("ARCHIVE_KEYS", format!("k1:{secret}"))
+        .env("API_KEY_PEPPER", secret)
+        .env("AP_PUBLIC_URL", &cfg.ap_public_url)
+        .env("PEPPOL_AP_CERT_PATH", write("ap.pem", &cfg.ap_cert_pem))
+        .env("PEPPOL_TRUST_ANY", "true")
+        .env("ALLOW_PRIVATE_NETWORK", "true")
+        .env("SML_API_URL", &server.url)
+        .env("SML_SMP_ID", "old")
+        .env("SMP_PUBLIC_URL", "https://old.example")
+        .env("SMP_CERT_PATH", write("smp.pem", cfg.smp_cert_pem.as_ref().unwrap()))
+        .env("SMP_KEY_PATH", write("smp.key", cfg.smp_key_pem.as_ref().unwrap()))
+        .args(["sml-smp-register", IP]);
+    let ca = write("server.pem", &server.ca);
+    let (denied, ok) = tokio::task::spawn_blocking(move || {
+        let denied = cli.output().unwrap();
+        let ok = cli.env("SML_TEST_CA_PATH", ca).output().unwrap();
+        (denied, ok)
+    })
+    .await
+    .unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(
+        !denied.status.success() && String::from_utf8_lossy(&denied.stderr).contains("SML unreachable"),
+        "{denied:?}"
+    );
+    assert!(ok.status.success(), "{ok:?}");
+    assert_eq!(server.state.lock().unwrap().smps["old"].logical, "https://old.example");
+    status(&env, &api_key, &local_id, "unverified", "").await;
+}
+
+/// The production flow of a partner (docs/PARTNERS.md): its request for a participant reaches the SML only after
+/// the operator's verification; a sandbox client's participant never does.
+#[tokio::test]
+async fn a_partners_participant_reaches_the_sml_only_after_the_operators_verification() {
+    let server = Server::start().await;
+    let env = need_db!(server.env("sml_partner", "old").await);
+    register(&env).await;
+    let (_, pkey) = env.partner("Desert ERP", true).await;
+    let (_, hook) = env.call(&pkey, Method::PUT, "/v1/partner/webhook", Some(json!({ "url": env.hook_url }))).await;
+    let secret = hook["secret"].as_str().unwrap().to_string();
+    let (_, c) =
+        env.call(&pkey, Method::POST, "/v1/partner/clients", Some(json!({ "name": "Falcon", "sandbox": false }))).await;
+    let client = c["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/partner/clients/{client}/participants");
+    let body = json!({ "identifier": SELLER, "name": "Falcon", "evidence": { "emaratax_reference": "ER-1" } });
+    let (code, p) = env.call(&pkey, Method::POST, &path, Some(body)).await;
+    assert_eq!((code, p["status"].as_str()), (201, Some("unverified")), "{p}");
+    let id = p["id"].as_str().unwrap().to_string();
+    env.run_jobs().await;
+    assert!(server.state.lock().unwrap().owners.is_empty(), "nothing registered before the verification");
+    // There is no way for a partner (or its client) to verify a participant.
+    for path in [format!("{path}/{id}/verify"), format!("/v1/partner/participants/{id}/verify")] {
+        assert_eq!(env.call(&pkey, Method::POST, &path, None).await.0, 404, "{path}");
+    }
+    // A sandbox client's participant is never registered.
+    let (_, sb) = env.call(&pkey, Method::POST, "/v1/partner/clients", Some(json!({ "name": "Falcon (test)" }))).await;
+    let sb_path = format!("/v1/partner/clients/{}/participants", sb["id"].as_str().unwrap());
+    env.call(&pkey, Method::POST, &sb_path, Some(json!({ "identifier": BUYER, "name": "Oasis" }))).await;
+    // The operator verifies: the SML gets it, the partner hears both steps.
+    command(&env, "participant-verify", &[&id]).await.unwrap();
+    env.run_jobs().await;
+    let (_, l) = env.get(&pkey, &path).await;
+    assert_eq!(l["items"][0]["status"], "registered", "{l}");
+    assert!(l["items"][0]["status_detail"].as_str().unwrap().contains("registered in the SML"));
+    let owners = server.state.lock().unwrap().owners.clone();
+    assert_eq!(owners.get(SELLER).map(String::as_str), Some("old"));
+    assert!(!owners.contains_key(BUYER), "{owners:?}");
+    env.until("participant.registered", async || {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        env.hooks.lock().unwrap().iter().any(|(sig, b)| {
+            fiscenvo_asp::crypto::verify_webhook(secret.as_bytes(), sig, b, now, 300)
+                && String::from_utf8_lossy(b).contains("participant.registered")
+        })
+    })
+    .await;
+}

@@ -1,0 +1,405 @@
+# Operations runbook
+
+## Components
+
+| Component | Port | Exposure |
+| --------- | ---- | -------- |
+| Client API (`/v1`) | `API_ADDR` (8080) | Public over https (behind a TLS terminator / load balancer) |
+| AS4 access point (`POST /as4`) | `AP_ADDR` (8081) | Public on **443** with a publicly trusted TLS certificate (Peppol Policy for Transport Security 1.1.0: TLS 1.2+, Mozilla NSS root, SSL Labs grade A) |
+| SMP read API | `SMP_ADDR` (8082) | Public on **443** (SMP 1.4.0: TLS mandatory) |
+| Ops (`/healthz`, `/readyz`, `/metrics`) | `OPS_ADDR` (9090) | Internal only |
+| PostgreSQL | 5432 | Internal only |
+| Object store (`BLOB_STORE=s3`) | 443 | Internal / private endpoint, UAE region |
+
+The client API answers three paths without a key: `/healthz` (liveness, for load balancers), `/v1/openapi.json`
+(the API reference) and `/v1/json-document.schema.json` (the JSON document's schema). The last two are static,
+hold no client data and may be cached for an hour (`Cache-Control: public, max-age=3600`); every other answer is
+`no-store`.
+
+In production each part runs as its own service with its own replicas (`asp-api`, `asp-ap`, `asp-smp`,
+`asp-worker`; [DEPLOYMENT.md](DEPLOYMENT.md)); `fiscenvo-asp serve` runs them all in one process for development
+and small installations. Any replica can serve any request, workers share the queue (a document is sent and
+reported once whatever the number of workers), one worker at a time runs the periodic tasks (leader lease), and
+rate limits and quotas hold across all replicas.
+
+TLS is terminated in front of the service (cloud load balancer, or a reverse proxy such as Caddy or nginx on the
+host). Peppol's message-level security (signatures, encryption, receipts) does not depend on it. Slow clients are
+cut off by the service's own listeners as well, whatever is in front: request heads and idle kept-alive connections
+within `HEADER_READ_TIMEOUT_SECS` (10 s), request bodies at `BODY_MIN_RATE` (8 KiB/s) after that, peers that take
+none of an answer for `HEADER_READ_TIMEOUT_SECS`, at most
+`MAX_CONNECTIONS` per listener and `MAX_CONNECTIONS_PER_IP` per peer address (behind a terminator every connection
+comes from its addresses: raise it accordingly, and keep the terminator's own header timeout, e.g. Caddy
+`servers { timeouts { read_header 10s } }`, nginx `client_header_timeout 10s`, and per-address limits). The service
+also limits concurrent requests per listener (`MAX_CONCURRENT_REQUESTS`; a request keeps its slot until its answer
+is sent), request body bytes in memory at once per listener (`MAX_BODY_BYTES_IN_FLIGHT`, before authentication:
+an AS4 sender is authenticated by the message itself) and the time per request, body included
+(`REQUEST_TIMEOUT_SECS`). A body declared over the size limit is refused before any of this: read and dropped
+for at most `HEADER_READ_TIMEOUT_SECS` so the client can read its `413`, holding no request slot. Only HTTP/1.1 is served (AS4 and SMP are HTTP/1.1; terminators speak it upstream).
+
+Stopping: `SIGTERM` (what container runtimes send) or `SIGINT` makes `/readyz` fail at once, keeps serving for
+`SHUTDOWN_DELAY_SECS` (load balancers stop sending), then stops accepting connections and lets running requests
+and jobs finish within `SHUTDOWN_DRAIN_SECS`; a worker hands unfinished jobs back (another worker takes them at
+once, the attempt not counted) and gives up the leader lease, then the process exits 0. A job cut off by a hard
+kill is taken over when its lease expires (`JOB_LEASE_SECS`, 60 s; the lease is renewed while the job runs), also
+on its last attempt.
+
+## First start
+
+```sh
+fiscenvo-asp keygen                       # twice: ARCHIVE_KEYS (as k1:<value>) and API_KEY_PEPPER
+fiscenvo-asp migrate                      # validates the configuration, applies database migrations (only this
+                                          # and `serve` migrate; the other commands need a current schema)
+fiscenvo-asp client-create "Falcon Trading L.L.C"          # prints the client id
+fiscenvo-asp key-create <client-id> documents:write,documents:read,participants:write,participants:read,webhooks:write,archive:read "Fiscenvo"
+                                          # prints the API key once; give it to the client over a secure channel
+fiscenvo-asp serve
+```
+
+### Verifying participants
+
+A client registers its company with `POST /v1/participants`; the participant is `unverified` and can do nothing
+until the operator has checked that the client really is that taxable person (TRN certificate from EmaraTax, trade
+licence, the person signing the contract), because whoever holds a participant sends invoices and Tax Data Documents
+under that TIN and receives its invoices. Then:
+
+```sh
+fiscenvo-asp participant-pending                   # id, TIN, name, client, partner, when, the partner's evidence
+fiscenvo-asp participant-verify <participant-id>   # pending -> registered in the SML by the job worker
+fiscenvo-asp participant-reject <participant-id> <reason>   # the claim is removed; the client and partner see why
+```
+
+Another client's unverified claim on the same TIN does not block a verified one; a TIN can be verified for one
+client only. A partner's submission carries its evidence (EmaraTax reference, trade licence, contact); check it
+against the source, not against the partner's word, before verifying: the partner hears `participant.verified`,
+then `participant.registered` ([PARTNERS.md](PARTNERS.md)). Sandbox participants never come here: they are never
+verified or published.
+
+### Partners
+
+A partner (an ERP or accounting vendor reselling the service) onboards its customers through `/v1/partner`
+([PARTNERS.md](PARTNERS.md)). The operator:
+
+```sh
+fiscenvo-asp partner-create "Desert ERP"                     # after the reseller contract; prints the id
+fiscenvo-asp partner-key-create <partner-id>                 # all partner scopes; prints the key once
+fiscenvo-asp partner-set <partner-id> scopes documents:write,documents:read,participants:read   # optional narrowing
+fiscenvo-asp partner-set <partner-id> production on          # once its sandbox integration passed (go-live list)
+fiscenvo-asp partner-list ; fiscenvo-asp partner-audit <partner-id> 100
+```
+
+A new partner can create sandbox companies only. Allow production when its integration passed the sandbox and you
+have vetted it as a reseller; each production company is still checked at its participant's verification.
+Suspected leak of a partner key: `partner-key-revoke <key-id>` (it stops at once), then read `partner-audit` for the
+keys it issued (`key.create`) and revoke those with `key-revoke`. `partner-set <id> disabled on` stops every key of
+the partner; its companies keep working (suspend them with `client-suspend` if the contract ends).
+
+Development stack (self-signed certificates, fake FTA corner 5, everything on localhost):
+
+```sh
+scripts/dev-setup.sh
+docker compose --env-file secrets/.env.dev --profile dev up --build
+```
+
+### Migrations
+
+`fiscenvo-asp migrate` applies the migrations under an advisory lock it polls, so several processes may start at
+once. Migrations 0010, 0012, 0015, 0016 and 0018 build indexes (on `documents`, `clients`, `participants`) with
+`CREATE INDEX CONCURRENTLY`: writes go on, and the build waits for transactions older than itself (a long report
+query delays it). 0011 and 0017 then swap indexes and check a foreign key with `lock_timeout` set (a lock they wait
+for longer than 5 s fails them; run `migrate` again). If a concurrent build fails, PostgreSQL leaves an invalid
+index behind and `migrate` reports the error; then:
+
+```sh
+psql "$DATABASE_URL" -c "SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid"   # e.g. documents_outbound_number_live
+psql "$DATABASE_URL" -c "DROP INDEX CONCURRENTLY documents_outbound_number_live"
+fiscenvo-asp migrate
+```
+
+0010 makes outbound invoice numbers unique among production documents created from 2026-12-16 on (0007 makes them
+unique from the moment it is applied). It fails for a duplicate only where two accepted documents with the same
+issuer, kind and number were stored on that day before 0007 was applied; otherwise a failure means a long
+transaction or a lock timeout, and running `migrate` again completes it. To look for duplicates: `SELECT lower(sender), kind, number, count(*) FROM documents WHERE direction = 'outbound' AND
+state <> 'rejected' AND number IS NOT NULL AND created_at >= '2026-12-16' GROUP BY 1, 2, 3 HAVING count(*) > 1`.
+Never edit a tax record to make an index build. Before creating the first partner or sandbox account, roll every
+worker to this release (docs/DEPLOYMENT.md).
+
+## Connecting Fiscenvo
+
+In Fiscenvo, Settings → E-invoicing: provider `http` (generic bridge), endpoint `https://<api host>/v1`, API key
+from `key-create`. Fiscenvo's `POST {endpoint}/documents` with `Idempotency-Key` and `GET {endpoint}/documents/{id}`
+map to this API one to one (docs/API.md).
+
+## Peppol onboarding (test network, then production)
+
+1. Join OpenPeppol and sign the Peppol Service Provider Agreement with the UAE Peppol Authority (the Ministry of
+   Finance). You receive a seat ID (`PAE…`).
+2. Enrol for a **test** AP certificate and a **test** SMP certificate (Peppol PKI 2025, G3). Download the Peppol
+   **test** AP CA and SMP CA certificates; set `PEPPOL_AP_TRUST_ROOTS_PATH` and `PEPPOL_SMP_TRUST_ROOTS_PATH` to
+   them (the issuing CAs, not the root).
+3. Publish the AS4 endpoint and the SMP on https/443 (`AP_PUBLIC_URL`, `SMP_PUBLIC_URL`).
+4. [Register the SMP in the SMK](#sml-management) with the test SMP certificate and `SML_SMP_ID`.
+   Our own SPID participant (`0242:<SPID>`) is served by the SMP automatically for MLS.
+5. Register a test participant through the API, verify it (`fiscenvo-asp participant-verify`) and check: `dig NAPTR <bdxl name>` resolves to your SMP; `GET
+   /v1/lookup?participant=…` finds your own endpoint.
+6. **Peppol Testbed** ([testbed.peppol.org](https://www.testbed.peppol.org)): import the test AP certificate in the
+   browser as a client certificate; run the "Accreditation (eDelivery)" suite. Receiving tests post to your
+   `AP_PUBLIC_URL`; for sending tests, look up the Testbed participant through the SML yourself (the service does
+   that for every send). Also run the "Reporting Specification Conformance" self-assessment:
+   `fiscenvo-asp report-preview YYYY-MM` shows the TSR and EUSR the service will send.
+7. Submit the Testbed report to OpenPeppol for the **production** certificates; switch `PEPPOL_STAGE=production`
+   and the CA files to the production CAs; register the SMP in the production SML.
+8. MoF accreditation testing (MD 168/2026 Art. 12): PINT AE interoperability, TDD reporting tests with the FTA
+   (`FTA_C5_PARTICIPANT` for the FTA's test environment), production trial. See docs/ACCREDITATION.md.
+
+Interoperability self-tests that need no Peppol certificate (Docker): `tests/interop/oxalis-env.sh up`, then the
+two ignored tests named in docs/ARCHITECTURE.md; `tests/interop/oxalis-env.sh down` removes the peer.
+
+### SML management
+
+Start with the test SML (SMK). Set `PEPPOL_STAGE=test`, the test SMP certificate and key
+(`SMP_CERT_PATH`, `SMP_KEY_PATH`), `SML_SMP_ID` and `SMP_PUBLIC_URL` on the operator host and workers.
+Use the management URL and DNS zone for the same network. Confirm the SMP ID and certificate mapping
+with the network operator. The SMP certificate authenticates the client. The SML server must present a
+trusted HTTPS certificate.
+
+1. Set `SMP_IP` in the shell to the public IP of the SMP. Run `fiscenvo-asp sml-smp-register "$SMP_IP"`
+   once. Run `fiscenvo-asp sml-smp-read "$SMP_IP"` to print the stored logical URL and physical IP.
+   Read includes the configured endpoint because the published schema requires it. Confirm this request
+   against the SMK during onboarding.
+2. Have the client create its claim with `POST /v1/participants`. Check the TIN as described under
+   [Verifying participants](#verifying-participants). Run `fiscenvo-asp participant-verify "$ID"`
+   with the local participant UUID. Check `status` and `status_detail` with `GET /v1/participants/{id}`.
+   Expect `registered` and an SML confirmation. A local-only registration means the worker lacks SML
+   configuration. Verify the NAPTR target and the signed SMP answer after DNS propagation.
+3. When the SMP moves, change `SMP_PUBLIC_URL` and `SMP_IP` as applicable. Run
+   `fiscenvo-asp sml-smp-update "$SMP_IP"`, then Read and check existing participants' NAPTR records.
+4. For a permanent removal, the client calls `DELETE /v1/participants/{id}`. Wait for `deleted`.
+   Inspect `delete_failed` before retrying. Only run `fiscenvo-asp sml-smp-delete` when retiring an empty SMP.
+
+The CLI reports errors immediately. The worker retries transport failures, invalid success responses,
+server errors without a recognized SOAP fault and `InternalErrorFault`. For an ownership conflict,
+arrange migration with the current provider. Repeat onboarding separately for production with the
+production certificates, stage, SMP ID and addresses. Clear any test overrides first.
+
+### Migrating a participant between SMPs
+
+Use each provider's local participant UUID. Agree on the destination URL and verify the customer's
+authority on both sides. Avoid ordinary participant deletion during migration.
+
+1. On the old SMP, keep the participant registered. Generate a single-use key and prepare the move in
+   the SML. Use a fresh file in a private directory.
+
+   ```sh
+   umask 077
+   fiscenvo-asp participant-migrate-out "$OLD_ID" > migration.key
+   ```
+
+   Alternatively supply an existing key with `participant-migrate-out "$OLD_ID" migration.key`.
+   The SML requires 8–24 characters, no whitespace, at least two each of lowercase letters, uppercase
+   letters, digits and symbols from `@#$%()[]{}*^-!~|+=`. Send the key securely to the new operator after
+   success. Keep it out of command arguments and logs.
+2. On the new SMP, prepare the endpoint and create the claim via `POST /v1/participants`. After the TIN
+   check, run `fiscenvo-asp participant-migrate-in "$NEW_ID" migration.key` in place of
+   `participant-verify`. An earlier failed registration can also be migrated. This command activates the
+   local participant when Migrate succeeds. Check `registered`, the new SMP's signed answer and DNS.
+   Remove both copies of the key after success.
+3. Once the new operator confirms service and old DNS records have expired, run
+   `fiscenvo-asp participant-migrate-finish "$OLD_ID" https://new-smp.example.ae` on the old SMP.
+   This checks DNS and retires the prepared record locally without sending an SML Delete.
+
+The database and SML cannot commit together. After a timeout or local commit error, check the SML
+record, DNS and both local statuses before retrying. If ownership has switched but the new claim is
+still unverified, confirm the new NAPTR target and use `participant-verify` to reconcile the registration.
+
+## Certificate rotation
+
+Peppol AP and SMP certificates are valid for a limited time and must be renewed before expiry.
+
+1. Get the new certificate (same seat ID) from the Peppol PKI.
+2. **SMP first**: our SMP answers embed the AP certificate (`Endpoint/Certificate`) and are signed with the SMP
+   certificate. Senders encrypt to whatever our SMP publishes, so the AP certificate in the SMP and the key that
+   decrypts must change at the same moment: replace `PEPPOL_AP_CERT_PATH` and `PEPPOL_AP_KEY_PATH` together and
+   restart all replicas in one rolling restart (minutes). Senders that looked us up shortly before may still
+   encrypt to the old certificate for the lifetime of their SMP cache; keep the window short (rolling restart at
+   a quiet hour). shortcut: the service holds one AP key at a time; accepting the old key for a grace period
+   would need a key list in `Credentials`, add it if senders' caches cause failures.
+3. SMP certificate: replace `SMP_CERT_PATH`/`SMP_KEY_PATH`; it also authenticates us to the SML.
+4. CA rollovers (a new Peppol CA generation): put old and new issuing CAs in the trust files during the overlap.
+5. Check: `openssl x509 -noout -dates` on the new files; `GET /v1/lookup` for one of our participants shows the
+   new certificate's CN; send a test document.
+
+## Encryption key rotation (`ARCHIVE_KEYS`)
+
+Prepend a new key (`k2:<new>,k1:<old>`) and restart: new data is sealed with `k2`, old data still opens with `k1`.
+Keep every key as long as data sealed with it is retained (5+ years). Re-sealing old rows with the new key is not
+automated yet. `API_KEY_PEPPER` cannot rotate without reissuing every API key.
+
+## Backups and restore
+
+* PostgreSQL holds everything (sealed), or, with `BLOB_STORE=s3`, everything but the documents and receipts, which
+  are sealed objects in the bucket. Use continuous archiving (WAL) plus daily base backups, encrypted, kept in a
+  UAE region, retention at least the document retention; for the bucket, versioning (deletes recoverable for the
+  backup window) and replication within the UAE. Restore both from the same point in time. Test a restore monthly
+  into an `asp_restore_*` database and run `fiscenvo-asp migrate` against it. The UNLOGGED tables (rate buckets,
+  quota slots, shared cache) are not in backups and need not be.
+* Back up the **keys separately** from the database (secrets manager / KMS): a database backup is useless without
+  `ARCHIVE_KEYS`, and leaked backups are useless without them.
+* Clients can export their own archive at any time (`GET /v1/archive/export`), e.g. for their own 5-year storage.
+
+## Retention
+
+`RETENTION_YEARS` (default 5) sets `retain_until`. UAE rules: Tax Procedures Executive Regulation (Cabinet
+Decision 74/2023) Art. 3: 5 years after the tax period, 7 for real estate, longer during audits or disputes; the
+VAT Executive Regulation Art. 71(2) keeps **15 years** for real-estate records. MD 243/2025 Art. 11 (as amended by
+MD 197/2026) ties e-invoice retention to the Tax Procedures Law period. Purging (`PURGE_EXPIRED=true`) deletes
+documents after `retain_until`; leave it off until the retention policy per client is settled.
+
+Sandbox documents are no tax records: they are kept `SANDBOX_RETENTION_DAYS` (default 30) and the leader removes
+them every hour with their objects and events, whatever `PURGE_EXPIRED` says (`fiscenvo-asp sandbox-cleanup` runs it
+at once and prints how many it removed). Production documents are never touched by it.
+
+The append-only tables are monthly partitions (docs/ARCHITECTURE.md, "Database"). The leader creates three months
+ahead every hour (and `fiscenvo-asp migrate` does on every release); `SELECT * FROM asp_partitions` lists them with
+their bounds. Whole months of webhook events and finished jobs (`job_history`, where finished jobs move a week
+after they finished) are dropped after `RETENTION_OPERATIONAL_DAYS` (90), and AS4 duplicate markers after 400
+days, whether purging is on or not. With purging on, document events and transmissions go too, after
+`RETENTION_YEARS` (a month of events only once none of its documents is left).
+After the upgrade to migration 0005 everything older sits in `<table>_legacy` partitions; they go as a whole once
+their newest row is past retention. If the leader was down for months (`asp_partitions_ahead_days` below 0),
+inserts into those tables fail: run `fiscenvo-asp migrate` (it creates the missing months) and investigate the
+workers.
+
+## Data residency
+
+MD 168/2026 Art. 8(5) requires compliance with end-user-specific hosting, storage, archival and residency rules
+(national cloud security policy, critical information infrastructure policy). MD 197/2026 dropped "within the
+State" from the e-invoice storage rule. Recommended: host the service, PostgreSQL, backups, logs and the KMS in a
+UAE cloud region (e.g. a UAE region of a major cloud, or a UAE sovereign cloud for government clients), and record
+the region per client in the contract.
+
+## Monitoring
+
+* `/readyz` (database, object store; `503 draining` during shutdown) for load balancers and Kubernetes; `/metrics`
+  for Prometheus on every service (`asp_service_info{service=…}`): submitted, rejected, received, AS4 sent and
+  failed, inbound refused, TDDs reported, MLS sent, webhooks delivered and failed; jobs done, failed, retried,
+  deferred; lease expiries (`asp_job_lease_expiries_total`: a worker died), leases lost and handed back; rate-limit
+  and quota refusals; leadership (`asp_leader`, `asp_leader_terms_total`, `asp_singleton_runs_total`); revocation by
+  OCSP, by CRL, soft-failed; latency histograms (`asp_validate_seconds`, `asp_as4_build_seconds`,
+  `asp_as4_send_seconds`, `asp_as4_receive_seconds`, `asp_job_seconds{kind}`). Workers add the cluster-wide queue:
+  `asp_jobs_due`, `asp_jobs_ready`, `asp_jobs_running`, `asp_jobs_oldest_ready_seconds`, `asp_jobs_dead`,
+  `asp_partitions_ahead_days`, `asp_fta_reports_overdue` (take the max across workers, not the sum). Every listener
+  counts `asp_connections_refused_total` and `asp_slow_clients_cut_total`; `asp_documents_late_total` counts
+  submissions after the 14-Business-Day transmission deadline.
+* Also: `asp_certificate_expiry_seconds{certificate="ap"|"smp"}` (seconds until our certificates expire,
+  negative once expired), `asp_log_lines_dropped_total` (log lines lost to a full disk or a closed stderr: the
+  service keeps running). Every failed AS4 attempt counts in `asp_as4_send_failed_total`, an unreachable or
+  hung receiver too.
+* Ready-made rules: `deploy/prometheus/alerts.yml` (every metric they read is exported; a test checks it).
+  `AspNotReady` matches scrape jobs named `asp-*` or, for pods found by their annotations, the pod label
+  `app_kubernetes_io_name` (keep the usual `labelmap` of `__meta_kubernetes_pod_label_(.+)`).
+* Alert on: `asp_jobs_dead > 0`; `asp_jobs_oldest_ready_seconds > 300` (workers too few or stuck); `sum(asp_leader)
+  != 1` for 5 minutes; `asp_job_lease_expiries_total` rising (workers dying); `asp_as4_send_failed_total` rising;
+  `asp_revocation_soft_failed_total > 0` in production (should be impossible); `fta_state = failed` documents;
+  `asp_fta_reports_overdue > 0` (reports not confirmed within `FTA_REPORTING_DEADLINE_HOURS`);
+  `asp_partitions_ahead_days < 31` (the leader has not created partitions ahead); `asp_slow_clients_cut_total` or
+  `asp_connections_refused_total` rising fast (a slow-client or connection flood);
+  certificates expiring within 30 days; MLS not received for sent documents after 25 minutes (Peppol MLS SLA,
+  mandatory from 2027-03-31).
+* JSON submissions (docs/JSON-INVOICES.md) need nothing to configure. They cost CPU in the API: reading the JSON
+  and writing its UBL (bounded by `MAX_DOCUMENT_BYTES` and `REQUEST_TIMEOUT_SECS`, off the async runtime), and for a
+  document the rules refuse, up to 120 validations of cut-down copies to name the field (only for bodies up to
+  512 KiB). `asp_validate_seconds` and the API's CPU show it; refused JSON documents count in `asp_documents_rejected_total`
+  only when their UBL was stored, as for XML.
+* Logs are JSON on stderr with the `trace_id` and `span_id` of the request or job; they never contain document
+  contents, keys or API keys. Every API answer carries `X-Request-Id` (the trace id) and `traceparent`; quote it
+  when a client reports a problem. With `OTEL_EXPORTER_OTLP_ENDPOINT` set, spans go to your OpenTelemetry
+  collector and one trace shows a document's request, its jobs and the AS4 exchange.
+
+## Incidents
+
+What the service does by itself during each outage is tested (docs/SECURITY-TESTS.md, "Outages"; `make test`
+runs the in-process faults, `scripts/chaos.sh` the ones with real PostgreSQL and MinIO containers). In short:
+nothing accepted is lost or sent twice; clients get `503` with `Retry-After` and retry with their
+Idempotency-Key; peers get HTTP 503 and retry; jobs back off (30 s doubling to 6 h) and are taken over from dead
+workers when their leases expire; and when a receiver (an access point, corner 5, a client's webhook endpoint)
+answers again after an outage, everything waiting for it is due at once instead of on its backoff schedule.
+
+* **PostgreSQL down, restarting or failing over:** the API answers `503 unavailable` (also for writes that reach
+  a standby after a failover), `/readyz` fails, the AS4 endpoint answers 503; workers retry. Nothing to do
+  after it is back. Through PgBouncer the same: its own errors are SQLSTATE `08P01` (the first requests wait up
+  to `query_wait_timeout`, 30 s, then `server_login_retry` answers at once), which the services treat as an
+  outage (checked against PgBouncer 1.26.1 with PostgreSQL stopped).
+* **A receiving access point down for hours:** its documents stay `submitted`/`accepted` with the reason in the
+  document's events and `jobs.last_error`; they are sent within seconds of its first successful answer. Its
+  expired certificate is retried for about two days (14 attempts) before the document fails. Once it answers
+  again, `fiscenvo-asp document-retry <document-id>` sends a failed document again (below).
+* **Our access point certificate expired:** nothing is sent (jobs wait with "our access point certificate …
+  expired"); renew it (above); the waiting jobs go out on their next attempt. The `asp_certificate_expiry_seconds`
+  alert should have fired 30 days before.
+* **Log disk full:** the service keeps working and counts the lost lines (`asp_log_lines_dropped_total`); free
+  the disk.
+* **Receiving AP answers EBMS:4001 DuplicateDetected (phase4):** when our earlier attempt got no answer, the
+  document counts as sent (the signed notice is the evidence, see its events); when the receiver had refused the
+  earlier attempt, the document fails with the reason: ask the receiver's operator, it does not have it.
+
+* **FTA corner 5 unreachable:** reports are retried with backoff for days. Per the MoF guidelines (V2.1 §15.4),
+  notify affected clients and the FTA (e-invoicingsupport@tax.gov.ae) of the disruption, and make sure delayed
+  documents are reported once service is restored (check `fta_state = pending` and the jobs table).
+* **Our AP down:** senders retry; after restore, check `jobs` for `send` jobs that ran out of attempts
+  (`last_error`, `done_at`).
+* **A document whose attempts ran out** (`state` or `fta_state` `failed`, the job a dead letter): once the
+  receiver or corner 5 answers again, `fiscenvo-asp document-retry <document-id>` moves a sending that failed
+  before delivery back to `validated` and an FTA report that failed back to `pending`, with an event and a webhook,
+  and queues the job again (in one transaction). A receiver's earlier refusal of the same message is kept: if it
+  then answers EBMS:4001, the document fails again with that reason. A document already delivered, rejected by
+  its receiver's MLS after delivery, or whose job is still running is left alone (the command says so). Inserting
+  a job by hand does not leave `failed`.
+* **A worker or node lost:** nothing to do; its jobs are taken over when their leases expire and the leader lease
+  moves to another worker (`asp_leader_terms_total`). If every worker is down, the queue grows
+  (`asp_jobs_oldest_ready_seconds`) and drains when they return.
+* **OCSP responder or CRL point down:** OCSP falls back to the CRL; with neither, deliveries and inbound messages
+  are retried (hard-fail), never accepted unchecked. Cached answers keep working until their `nextUpdate`.
+* **Object store down:** submissions answer `503 storage_unavailable`, inbound senders get 503 and retry,
+  `/readyz` fails; nothing is half-stored.
+* **Key compromise (AP or SMP):** revoke at the Peppol PKI, get a new certificate, rotate as above.
+* **API key leak:** `fiscenvo-asp key-revoke <key-id>`; issue a new one.
+
+## Across hosts, zones and regions
+
+Measured on separate hosts (docs/BENCHMARK.md, "Real hosts"):
+
+* **Keep the services next to the database.** A submission makes about 26 database round trips one after the
+  other, a read about 9: with the database 117 ms away a submission takes 3.3 s, on the same machine milliseconds.
+  Every millisecond between the API (or a worker) and PostgreSQL adds about 26 ms to a submission. Put the API,
+  the access points and the workers in the database's zone (UAE region); across zones expect 1-2 ms per round
+  trip, across regions do not split them.
+* **Pool sizing for a database that is not local:** the pool does not ping before each query (a connection idle
+  for a second or more is checked first), but sqlx still pings each connection when it is released, in the
+  background, so a connection is busy for two round trips per query. Allow for it in `DATABASE_MAX_CONNECTIONS`.
+* **Webhooks to distant clients** hold a worker slot for the whole exchange (p50 426 ms to a client 209 ms away),
+  about a dozen per invoice: raise `WORKER_CONCURRENCY` (I/O, not CPU) rather than adding cores.
+* **Clients retry with an `Idempotency-Key`:** a submission whose answer is lost (an API replica or host gone) is
+  sent again under the same key and answered `200` with the same document; the load test does exactly that.
+* **CPU limits and runtime threads:** a service held to one CPU or less by a quota should not run eight runtime
+  threads; set `TOKIO_WORKER_THREADS` to the quota (two for up to two CPUs). Bursts of runnable threads otherwise
+  raise the host's load and the service's own CPU waiting without any more work done.
+* **After an outage, catch-up takes about a minute** on the real hosts (37-70 s after the fault ends, for 300
+  invoices in flight): a host killed (each role), PostgreSQL stopped and started, MinIO restarted, two hosts cut
+  apart, a slow and lossy link. Nothing is lost or doubled in any of them; leases of the dead or cut-off worker are
+  taken over when they expire (`JOB_LEASE_SECS`, 30 s in the runs), the leader lease moves to a worker on another
+  host and every periodic task runs once per period. The time is mostly the jobs' backoff (30 s,
+  then doubling): shorten `JOB_LEASE_SECS` if a dead worker's jobs should move faster.
+* Between hosts use the database's and object store's own TLS (`sslmode=verify-full`, an `https` S3 endpoint) on
+  a private network; the benchmark on separate hosts uses `asp-link` tunnels instead, because its services listen
+  on 127.0.0.1 only.
+
+## Running tests on hosts shared with other services
+
+`scripts/hosts/asp-hosts.sh` runs the benchmark on hosts that also run other services, without changing anything
+else on them: an unprivileged user and one directory (`/opt/asp-test`), transient systemd units with CPU and memory
+limits, a read-only system and private `/tmp`, ports 18000-18999 only (checked free first), no packages, firewall,
+sysctl or service changes, a PostgreSQL cluster of its own from the host's binaries on its own port, and a
+before/after snapshot of every host (services with their main PIDs, ports, users, crontabs, timers, disk, firewall
+and sysctl hashes). Its watchdog stops every test unit when a configured health page changes or another service's
+cgroup waits for CPU, I/O or memory more than 10 % of the time; a host's load average or host-wide pressure is not
+used, because it counts the test's own throttled threads too.

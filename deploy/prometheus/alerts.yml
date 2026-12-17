@@ -1,0 +1,77 @@
+# Prometheus alerting rules for Fiscenvo-ASP (docs/OPERATIONS.md, "Monitoring"). Load with `rule_files:` or wrap
+# in a PrometheusRule for the Prometheus operator. Every metric named here is exported by the services
+# (crates/asp/tests/security_breadth.rs checks it). Queue gauges are cluster-wide: take max across workers.
+groups:
+  - name: fiscenvo-asp
+    rules:
+      # Scrape jobs named asp-* (static configurations), or pods found by their annotations: Kubernetes service
+      # discovery names the job after the scrape configuration ("kubernetes-pods"), so match the pod label too
+      # (the usual relabelling maps __meta_kubernetes_pod_label_app_kubernetes_io_name to app_kubernetes_io_name).
+      - alert: AspNotReady
+        expr: up{job=~"asp-.*"} == 0 or up{app_kubernetes_io_name=~"asp-.*"} == 0
+        for: 2m
+        labels: { severity: page }
+        annotations: { summary: "an ASP service is down or not scraped" }
+      - alert: AspJobsDead
+        expr: max(asp_jobs_dead) > 0
+        labels: { severity: page }
+        annotations: { summary: "jobs ran out of attempts (documents failed, webhooks given up): see jobs.last_error" }
+      - alert: AspQueueStuck
+        expr: max(asp_jobs_oldest_ready_seconds) > 300
+        for: 5m
+        labels: { severity: page }
+        annotations: { summary: "work waits for more than 5 minutes: too few or stuck workers" }
+      - alert: AspNoLeader
+        expr: sum(asp_leader) != 1
+        for: 5m
+        labels: { severity: warn }
+        annotations: { summary: "no (or more than one) leader for the periodic tasks" }
+      - alert: AspWorkersDying
+        expr: increase(asp_job_lease_expiries_total[15m]) > 0
+        labels: { severity: warn }
+        annotations: { summary: "jobs were taken over from workers that stopped renewing their leases" }
+      - alert: AspSendingFails
+        expr: sum(rate(asp_as4_send_failed_total[10m])) > 0 and sum(rate(asp_as4_sent_total[10m])) == 0
+        for: 10m
+        labels: { severity: page }
+        annotations: { summary: "every AS4 transmission fails: receivers, corner 5, our certificate or the network" }
+      - alert: AspSendRetries
+        expr: sum(rate(asp_jobs_retried_total[15m])) > 1
+        for: 15m
+        labels: { severity: warn }
+        annotations: { summary: "many jobs are being retried: a receiver, corner 5 or a webhook endpoint is down" }
+      - alert: AspCertificateExpiring
+        expr: min(asp_certificate_expiry_seconds) < 30 * 86400
+        labels: { severity: warn }
+        annotations: { summary: "the AP or SMP certificate expires within 30 days: renew it (OPERATIONS.md)" }
+      - alert: AspCertificateExpired
+        expr: min(asp_certificate_expiry_seconds) <= 0
+        labels: { severity: page }
+        annotations: { summary: "our certificate has expired: nothing is sent until it is renewed" }
+      - alert: AspRevocationSoftFail
+        expr: sum(increase(asp_revocation_soft_failed_total[1h])) > 0
+        labels: { severity: page }
+        annotations: { summary: "certificates accepted without a revocation status (soft-fail): never in production" }
+      - alert: AspLogsLost
+        expr: sum(increase(asp_log_lines_dropped_total[10m])) > 0
+        labels: { severity: warn }
+        annotations: { summary: "log lines could not be written (full disk or closed stderr)" }
+      - alert: AspShedding
+        expr: sum(rate(asp_requests_shed_total[5m])) > 1
+        for: 10m
+        labels: { severity: warn }
+        annotations: { summary: "requests are shed: scale the API or AP tier" }
+      - alert: AspFtaReportsOverdue
+        expr: max(asp_fta_reports_overdue) > 0
+        labels: { severity: page }
+        annotations: { summary: "FTA reports not confirmed within FTA_REPORTING_DEADLINE_HOURS: check corner 5" }
+      - alert: AspPartitionsAhead
+        expr: min(asp_partitions_ahead_days) < 31
+        for: 1h
+        labels: { severity: page }
+        annotations: { summary: "the leader has not created partitions ahead: new rows will fail within a month" }
+      - alert: AspConnectionFlood
+        expr: sum(rate(asp_connections_refused_total[5m])) + sum(rate(asp_slow_clients_cut_total[5m])) > 1
+        for: 10m
+        labels: { severity: warn }
+        annotations: { summary: "connections refused or slow clients cut: a flood or too low connection caps" }

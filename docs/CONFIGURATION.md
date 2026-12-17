@@ -1,0 +1,214 @@
+# Configuration
+
+Everything that is secret or specific to the operator comes from environment variables, or from files whose
+paths are in environment variables. Nothing of the kind is in the repository: `.env*`, `*.pem`, `*.key`, `*.p12`
+and `secrets/` are ignored by git, and `.env.example` holds placeholders only.
+
+The service reads its configuration once at start and refuses to start on anything inconsistent. To check a
+configuration without serving, run `fiscenvo-asp migrate`: it loads and validates every setting, opens every
+certificate and key, connects to the database and applies the migrations.
+
+Sources were checked on 16 December 2026. Where a value depends on a document that is not public (for example the
+UAE Peppol Authority Specific Requirements, PASR), this page says so; never guess such a value in code.
+
+## Who issues what
+
+| What | Issued by | How to get it |
+| ---- | --------- | ------------- |
+| Peppol Service Provider status, the **seat ID** (`PXX000000`) and with it the SPID (the six digits, scheme `0242`) | OpenPeppol, after the Service Provider Agreement is signed with a Peppol Authority. For the UAE the Peppol Authority is the **Ministry of Finance** ([peppol.org, Peppol Authorities](https://peppol.org/about/peppol-authorities/)) | Join OpenPeppol, sign the Service Provider Agreement with the MoF as Peppol Authority (it is also document 6 of the MoF accreditation file, see [ACCREDITATION.md](ACCREDITATION.md)). |
+| Peppol **AP certificate** (test, then production) | The Peppol PKI. Since 2025 the CAs are "PEPPOL Root CA - G3" with an Access Point CA and an SMP CA, operated through DigiCert ([Peppol PKI 2025 – Certificate Authorities](https://openpeppol.atlassian.net/wiki/spaces/OPMA/pages/4344053761/Peppol+PKI+2025+-+Certificate+Authorities)). G2 certificates were revoked in April 2026. | Enrol per OpenPeppol's "Peppol PKI 2025 – Issuing and Enrolment Process". A **test** certificate comes first; it is needed for the [Peppol Testbed](https://peppol.org/tools-support/testbed/). The **production** certificate is issued after the Testbed accreditation (eDelivery) report is accepted. RSA-2048, SHA-256. |
+| Peppol **SMP certificate** | Same PKI, SMP CA | Same enrolment; one per SMP. It signs SMP answers and authenticates the SMP to the SML (mutual TLS). |
+| **SML registration** of our SMP (the SMP ID) | OpenPeppol's SML (insourced from the European Commission on 2 September 2026) | Registered once with the SMP certificate through the SML's ManageServiceMetadata service; the SMP ID is chosen by us. |
+| FTA **corner 5** Peppol participant (`0242:…`) | The FTA / MoF, through the PASR and the accreditation testing (MD 168/2026 Art. 12) | Ask the MoF eInvoicing Office (einvoicingoffice@mof.gov.ae) during onboarding. The OpenPeppol TDD examples use `000773`; that is an example, not a confirmed value. |
+| TLS server certificate for the AS4 and SMP hosts | Any CA in the Mozilla NSS root store (Peppol Policy for Transport Security 1.1.0: no self-signed TLS, SSL Labs grade A or better) | Your usual public CA; terminate TLS on 443 in front of the service (docs/OPERATIONS.md). This is *not* the Peppol certificate. |
+| Encryption keys, API key pepper, database password | The operator | `fiscenvo-asp keygen` prints 32 random bytes in base64. Keep them in a secrets manager or KMS in a UAE region. |
+
+## Variables
+
+Paths are paths inside the container. "Test" and "production" refer to `PEPPOL_STAGE`.
+
+### Service
+
+| Variable | Meaning | Format and default | Test vs production | How to verify |
+| -------- | ------- | ------------------ | ------------------ | ------------- |
+| `DATABASE_URL` | PostgreSQL connection | `postgres://user:pass@host:5432/db`; required. Use `?sslmode=require` when the database is not local. | Production: a managed PostgreSQL in a UAE region (docs/OPERATIONS.md, data residency). | `fiscenvo-asp migrate` exits 0. |
+| `API_ADDR` | Client API listener | `ip:port`, default `0.0.0.0:8080` | Behind TLS in production. | `curl http://ADDR/healthz` → `ok` |
+| `AP_ADDR` | AS4 receiving endpoint listener (`POST /as4`) | default `0.0.0.0:8081` | Must be reachable as `AP_PUBLIC_URL` on port 443 with TLS. | An AS4 POST without a body answers with an ebMS error. |
+| `SMP_ADDR` | SMP read API listener; unset = no SMP | e.g. `0.0.0.0:8082` | Production: reachable as `SMP_PUBLIC_URL` on 443 with TLS (SMP 1.4.0 makes TLS mandatory). | `curl $SMP_PUBLIC_URL/iso6523-actorid-upis%3A%3A0235%3A<tin>` returns a ServiceGroup for a registered participant. |
+| `OPS_ADDR` | Health, readiness, metrics | default `127.0.0.1:9090`; never expose publicly | – | `/healthz`, `/readyz` (checks the database), `/metrics` (Prometheus). |
+| `ARCHIVE_KEYS` | Keys that seal documents, events, receipts, webhook payloads and webhook secrets at rest (XChaCha20-Poly1305) | `id:base64key[,id:base64key…]`, each key 32 bytes; the **first** seals new data, the others still open old data. Not read by `asp-smp` and `fiscenvo-asp migrate` ("Scaling" below) | Different keys per environment. | Start the service; a wrong or missing key for existing data shows as errors reading documents. Rotation: docs/OPERATIONS.md. |
+| `API_KEY_PEPPER` | HMAC key for hashing client, sandbox and partner API keys | base64, at least 32 bytes. Read by `asp-api`, `serve` and the operator commands only (partner webhooks are signed with each partner's own secret, sealed with `ARCHIVE_KEYS`, which the worker opens) | Different per environment; changing it invalidates every API key. | `fiscenvo-asp key-create …` then `GET /v1/me` with the key. |
+| `RETENTION_YEARS` | How long documents are kept | integer, default `5` | Real-estate records: 15 years (VAT Executive Regulation Art. 71(2)); see docs/OPERATIONS.md. | `retain_until` of new documents. |
+| `PURGE_EXPIRED` | Delete documents past their retention, then drop whole monthly partitions of their records past retention (document events and transmissions after `RETENTION_YEARS`; a month of events only once none of its documents is left). Operational records go regardless of this switch (`RETENTION_OPERATIONAL_DAYS`, AS4 duplicate markers after 400 days) | `true`/`on` to enable; default off; any other value than on/off/true/false refuses to start | Leave off until legal review. | Log lines "expired documents purged", "partitions past retention dropped". |
+| `RETENTION_OPERATIONAL_DAYS` | How long webhook events and finished jobs (`job_history`) are kept; whole months go after it, with or without `PURGE_EXPIRED` | days, default `90`, at least `7` | – | `SELECT * FROM asp_partitions` |
+| `MAX_DOCUMENT_BYTES` | Largest accepted document (API: a UBL document, a JSON document, and the UBL written from a JSON document) and AS4 payload (twice this for the MIME message) | bytes, default 20 MiB, 64 KiB to 100 MiB | – | `413` above the limit. |
+| `RATE_LIMIT_PER_MINUTE` | Requests per API key per minute, across all replicas ("Scaling" below). Only requests with the key's right secret count (the key id is not secret: wrong secrets cannot use up somebody's limit); a key over its limit on a replica is refused there without a database query | default `600` | – | `429 rate_limited`. |
+| `MAX_CONCURRENT_REQUESTS` | Requests handled at once per public listener (client API, AS4, SMP); more are answered `503` with `Retry-After` at once. A request keeps its slot until its answer has been sent (a streamed archive export holds one) | default `64` | Size to the database pool and CPU. | `503` under a flood. |
+| `MAX_BODY_BYTES_IN_FLIGHT` | The services that take request bodies (`asp-api`, `asp-ap`, the all-in-one process), per public listener: bytes of request bodies held in memory at once, reserved as they arrive (a slow sender holds only what it has sent) and given back when the request is handled; a request that finds them used up gets `503` with `Retry-After` | bytes, default 64 MiB; at least `2 × MAX_DOCUMENT_BYTES + 1 MiB` (the largest AS4 message) | Handling a body takes a few times its size in memory: keep about 4 × this value below the pod's memory limit (64 MiB fits the 512 Mi and 768 Mi of `deploy/k8s`). | `503` while large bodies are in progress; `asp_requests_shed_total`. |
+| `REQUEST_TIMEOUT_SECS` | Time one request may take, body upload included | default `120` | – | `408` for a sender that trickles its body. |
+| `HEADER_READ_TIMEOUT_SECS` | Every listener: time for a request's head, and for the next request on a kept-alive connection (slowloris, idle connections); also how long a peer may take none of our answer (a client that stops reading), and how long a declared body over the size limit is read and dropped before its `413` | default `10` | – | The connection is closed; `asp_slow_clients_cut_total`. |
+| `BODY_MIN_RATE` | Every listener: bytes per second a request body must average once `HEADER_READ_TIMEOUT_SECS` have passed (slow POST); `0` = no minimum | default `8192` | Keep above 0. | The request fails and its slot is freed; `asp_slow_clients_cut_total`. |
+| `MAX_CONNECTIONS` | Every listener: open connections at most; more are closed at once | default `4096` | – | `asp_connections_refused_total` |
+| `MAX_CONNECTIONS_PER_IP` | Every listener: open connections from one peer address; more are closed at once. Behind a TLS terminator or load balancer every connection comes from its addresses: raise it to cover them and limit per client there (`deploy/k8s`: 4096 here, `limit-connections` on the ingress) | default `256` | – | `asp_connections_refused_total` |
+| `HTTP_TIMEOUT_SECS` | Outbound HTTP timeout (AS4, SMP, CRL, SML, validator) | default `60` | – | – |
+| `RUST_LOG` | Log filter | default `info,sqlx=warn`; logs are JSON and never contain document contents or secrets | – | – |
+
+### Peppol access point
+
+| Variable | Meaning | Format and default | Test vs production | How to verify |
+| -------- | ------- | ------------------ | ------------------ | ------------- |
+| `PEPPOL_STAGE` | Network | `test` or `production`; **required** (a forgotten variable must not mean "test stage") | Production enforces: CA files set, revocation on, FTA reporting on, https AP URL, no static directory, `FTA_C5_PARTICIPANT` set, SML registration configured (worker), private keys not world-readable, no test-stage flags. | Start-up refuses inconsistent settings with a message naming the variable. |
+| `PEPPOL_AP_CERT_PATH` | Our AP certificate, then its chain | PEM; the certificate's CN is our seat ID and the AS4 PartyId | Test certificate from the Peppol test CA; production from the production CA. | `openssl x509 -in FILE -noout -subject -issuer -dates`; CN must match `P[A-Z]{2}[0-9]{6}`. |
+| `PEPPOL_AP_KEY_PATH` | Its private key | unencrypted PKCS#8 PEM. From a `.p12`: `openssl pkcs12 -in ap.p12 -nocerts -nodes \| openssl pkcs8 -topk8 -nocrypt -out ap.key` | Mount read-only, owner-only: production refuses to start when every user can read it. | Start-up checks the key matches the certificate. |
+| `AP_PUBLIC_URL` | Our AS4 endpoint as published in our SMP | `https://ap.example.ae/as4` (port 443) | Must be https in production. | It appears in our SignedServiceMetadata; the Testbed's receiving tests post to it. |
+| `AP_MESSAGE_DOMAIN` | Right-hand side of ebMS message ids | default: host of `AP_PUBLIC_URL` | – | – |
+| `PEPPOL_SPID` | Our Service Provider ID (scheme `0242`) for MLS and the TDD representative | default: the digits of the certificate CN (`PAE000123` → `000123`) | – | `GET $SMP_PUBLIC_URL/iso6523-actorid-upis%3A%3A0242%3A<spid>` lists the MLS document type. |
+| `PEPPOL_AP_TRUST_ROOTS_PATH` | The Peppol **Access Point CA** certificate(s) other APs' certificates must chain to | PEM. Put the AP CA (G3) here, **not** the root, so that SMP certificates are not accepted as AP certificates. | Test AP CA vs production AP CA. Required in production; in the test stage required unless `PEPPOL_TRUST_ANY=true`. | `fiscenvo-asp migrate`; a message signed by a non-Peppol certificate is refused with `EBMS:0101`. |
+| `PEPPOL_TRUST_ANY` | Run without trust roots: accept any access point certificate | `true` only in the test stage (refused in production); default `false` | Development and self-signed interop tests only. | A warning at start. |
+| `PEPPOL_SMP_TRUST_ROOTS_PATH` | The Peppol **SMP CA** certificate(s) SMP signatures must chain to | PEM | Test vs production SMP CA. Required in production. | `GET /v1/lookup?participant=0235:…` succeeds for a known participant. |
+| `PEPPOL_REVOCATION_CHECK` | Check the revocation status of every peer certificate (other access points, SMP signers), by the methods below. A downloaded CRL is used only once it verifies against the issuer and is current (CRLs travel over plain HTTP); refreshed every 6 h at most, and kept in use until its `nextUpdate` when a refresh fails. | `on` (default) / `off`; anything else refuses to start | `off` only in the test stage. | A revoked certificate is refused. |
+| `PEPPOL_REVOCATION_METHODS` | Which methods, in which order: the first that gives an answer decides ("revoked" is final whichever method says it; OCSP "unknown", an unusable OCSP answer or an unreachable responder go on to the next method) | `ocsp,crl` (default), `crl,ocsp`, `ocsp`, `crl` | Same in both. The Peppol PKI G3 certificates name both an OCSP responder and a CRL. | `asp_revocation_ocsp_total` / `asp_revocation_crl_total` count which method decided. |
+| `PEPPOL_REVOCATION_SOFT_FAIL` | When no method can answer: `false` = hard-fail, "try again later" (a sending job retries with backoff; an inbound message gets HTTP 503 and the sender retries); `true` = accept with a warning | `false` (default); `true` only in the test stage (refused in production) | Production is always hard-fail. | `asp_revocation_soft_failed_total`; the log line "accepted without a revocation status". |
+| `OCSP_NONCE` | Send a nonce (id-pkix-ocsp-nonce) with OCSP requests; an answer that carries one must echo ours | `on` (default) / `off` / `required` (an answer without our nonce is refused; most CA responders send pre-signed answers without one, so with `required` the CRL usually decides) | – | – |
+| `OCSP_MAX_AGE_SECS` | Freshness: an answer whose `thisUpdate` is older is stale; no answer is reused past it (one without `nextUpdate` five minutes at most) | default `604800` (7 days) | – | A stale answer is never used (the CRL decides). |
+| `OCSP_TIMEOUT_SECS` | Time one OCSP request may take; a responder that failed is skipped by that replica for a minute | default `10` | – | – |
+| `PEPPOL_DIRECTORY` | How receivers are found | unset = SML (BDXL U-NAPTR) then SMP; `static:/path/directory.json` = fixed table (development only) | Static refused in production. | `GET /v1/lookup?participant=…` |
+| `PEPPOL_SML_ZONE` | SML DNS zone | default `participant.sml.test.tech.peppol.org` / `participant.sml.prod.tech.peppol.org` (OpenPeppol SML since 2026-09-02) | – | `dig NAPTR <hash>.iso6523-actorid-upis.<zone>` (the hash is base32 SHA-256 of the lower-cased participant value; `peppol::smp::bdxl_name`). |
+| `PEPPOL_DNS_SERVERS` | DNS servers for NAPTR lookups | `ip:port,…` (the port is used); default: the system resolver | – | – |
+| `MLS_TYPE` | What MLS we ask receivers for (SBDH `MLS_TYPE`) | `ALWAYS_SEND` (default) or `FAILURE_ONLY` | – | Outbound documents reach `delivered` when the receiving AP sends MLS `AP`/`AB`. |
+
+### SMP and SML
+
+| Variable | Meaning | Format and default | Test vs production | How to verify |
+| -------- | ------- | ------------------ | ------------------ | ------------- |
+| `SMP_PUBLIC_URL` | Base URL of our SMP, the target of our participants' NAPTR records | `https://smp.example.ae` | https on 443. | `curl` a ServiceGroup (see `SMP_ADDR`). |
+| `SMP_CERT_PATH`, `SMP_KEY_PATH` | Peppol SMP certificate and key (PEM, PKCS#8). The key is read by `asp-smp` (signs its answers), `asp-worker`, `serve` and the operator commands (SML client) only; `asp-smp` refuses to start without `SMP_PUBLIC_URL`, the certificate and the key | as for the AP | Test vs production SMP CA. | Our SignedServiceMetadata verifies in any Peppol AP (and in our own `GET /v1/lookup`). |
+| `SML_API_URL` | SML management endpoint | default `https://api.sml.test.tech.peppol.org/edelivery-sml` / `https://api.sml.prod.tech.peppol.org/edelivery-sml` | – | A participant registered by the client (`POST /v1/participants`) and verified by the operator (`fiscenvo-asp participant-verify`) ends `registered` with detail "registered in the SML". |
+| `SML_TEST_CA_PATH` | Extra TLS trust anchor for the SML server only | One PEM certificate, unset by default | Local emulator only, refused in production. Leave unset for the live SMK and SML. | Use `sml-smp-read` against the emulator. |
+| `SML_SMP_ID` | Our SMP's ID in the SML | chosen when the SMP is registered in the SML; unset = participants are only recorded locally (test stage only) | Production: required, with `SMP_CERT_PATH` and `SMP_KEY_PATH`, for `asp-worker` and `serve` (otherwise a verified participant would look registered without being in the SML). | `dig NAPTR` for a new participant returns our `SMP_PUBLIC_URL`. |
+
+The SML client uses SOAP 1.1 and the SMP certificate for mutual TLS. The base URL has no credentials, query
+or fragment. Use HTTPS. Plain HTTP is permitted only with `ALLOW_PRIVATE_NETWORK=true` in development.
+The client appends `/manageservicemetadata` for SMP registration and `/manageparticipantidentifier` for
+participant jobs and migration. Configure the same identity and public URL on the CLI and worker. If
+`SML_SMP_ID` is set, missing credentials fail the job. See [SML management](OPERATIONS.md#sml-management).
+
+The client validates the SOAP envelope and the namespace of the fault detail. A participant Delete returning
+`NotFoundFault` is complete. On Create, `BadRequestFault` counts as a duplicate for this SMP only when the
+participant's NAPTR target matches `SMP_PUBLIC_URL`. An HTTP success needs a valid SOAP answer.
+
+The wire contract is [SML 1.3.0](https://docs.peppol.eu/edelivery/sml/Peppol-EDN-Service-Metadata-Locator-1.3.0-2025-02-06.pdf)
+with the v1.2.0 [participant WSDL](https://docs.peppol.eu/edelivery/sml/peppol-sml-manage-business-identifier-service-v1.wsdl),
+[SMP WSDL](https://docs.peppol.eu/edelivery/sml/peppol-sml-manage-service-metadata-service-v1.wsdl),
+[SML types](https://docs.peppol.eu/edelivery/sml/peppol-sml-types-v1.xsd) and
+[identifier types](https://docs.peppol.eu/edelivery/sml/peppol-identifiers-v1.xsd), accessed 2026-12-16.
+Every participant SOAPAction includes nine spaces before the colon. The SMP actions have none.
+
+### FTA reporting (corner 5)
+
+| Variable | Meaning | Format and default | Test vs production | How to verify |
+| -------- | ------- | ------------------ | ------------------ | ------------- |
+| `FTA_C5_PARTICIPANT` | The FTA's corner-5 service provider on Peppol; Tax Data Documents are sent there and its SPID is the TDD `ReceivingParty` | `0242:<SPID>` | Required in production; may differ between the FTA's test and production environments (ask the MoF). | Documents reach `fta_state: reported` (AS4 receipt from C5); `accepted` once C5's confirmation arrives. |
+| `FTA_REPORTING` | Report Tax Data Documents | `on` (default) / `off`; anything else refuses to start | `off` only in the test stage (production refuses to start). | – |
+| `REPORT_ONLY_ENDPOINTS` | Buyer endpoints that are reported to the FTA but not sent over Peppol | default `0235:9900000097,0235:9900000098,0235:9900000099` (MoF: deemed supply, buyer outside the system, export) | – | Such documents stay `validated` and become `delivered` once reported. |
+| `FTA_C5_CONFIRMATION` | How corner 5 confirms a Tax Data Document: `mls` = with a Peppol MLS (the AS4 receipt means `reported`, the MLS `accepted`/`rejected`); `receipt` = its signed AS4 receipt is the confirmation (`accepted` at once; an MLS that still comes counts, and its RE turns `accepted` into `rejected`) | `mls` (default) / `receipt` | Not published: the PASR (from the MoF) says which; set it per environment. | `fta_state` after the report job; the event says which. |
+| `FTA_REPORTING_DEADLINE_HOURS` | Our service level for a confirmed report: documents not `accepted`/`rejected` by the FTA this long after submission count as overdue. No legal deadline is published (MD 243/2025 Art. 6(6): "within the timeline prescribed by the Minister"); the MoF Guidelines v2.1 ask for reporting in parallel with the exchange | hours, default `24` | Set it to the Minister's timeline once published. | Gauge `asp_fta_reports_overdue`; alert above 0. |
+| `TRANSMISSION_DEADLINE_BUSINESS_DAYS` | MD 197/2026 (MD 243/2025 Art. 6(5)): issue and transmit within this many Business Days of the transaction. A later submission is still sent and reported, with a note in its events | default `14` | – | `asp_documents_late_total`; event `note` "transmitted after the deadline". |
+| `BUSINESS_HOLIDAYS` | Official holidays of the Federal Government (not Business Days; Saturdays and Sundays never are) | `YYYY-MM-DD,…`, default none | Update yearly from the official calendar. | – |
+
+Not implemented, pending the FTA's documentation: the **EmaraTax end-user verification API** that MD 168/2026
+Art. 12(2)(d) requires in testing and production. Its endpoint and credentials will be further variables here once
+the FTA provides them.
+
+### Peppol Reporting, validation, webhooks
+
+| Variable | Meaning | Format and default | How to verify |
+| -------- | ------- | ------------------ | ------------- |
+| `PEPPOL_REPORTING_RECEIVER` | Where the monthly TSR and EUSR go | default `9925:be0848934496` (OpenPeppol) | `fiscenvo-asp report-preview YYYY-MM`; `peppol_reports.sent_at`. |
+| `VALIDATOR_URL` | Optional second validation stage with the official XSD and Schematron (docs/ARCHITECTURE.md, "Validation"); the operator's own service, so it may be on a private network | an http(s) URL without credentials (checked at start); `POST` XML → `{"errors":[{"rule","severity","message"}]}` (answer at most 4 MiB). When it cannot answer, submissions get `503` and inbound messages HTTP 503 (the sender retries): an outage never rejects a document. | A known-bad document is rejected with the official rule id. |
+| `ALLOW_PRIVATE_NETWORK` | Let outbound calls (AS4, SMP, CRL, SML, webhooks) reach loopback and private addresses, and webhooks use http | `true` only in the test stage (refused in production); default `false`: every outbound call to an address someone else chose must resolve to public addresses only (checked at connection time, so DNS rebinding does not help). With `true`, SML NAPTR records may also point at plain-http SMPs. | Development stacks where peers run on a private network. | `GET /v1/lookup` for an SMP that publishes a private endpoint answers "not a public address". |
+
+### PINT AE versions
+
+| Variable | Meaning | Format and default | Test vs production | How to verify |
+| -------- | ------- | ------------------ | ------------------ | ------------- |
+| `PINT_AE_VERSIONS` | The PINT AE releases accepted for submitted and received documents. Each document is checked against them, current first, and recorded with the first one it satisfies (`pint_version` in the API and the archive); it is refused only when it fails all of them, with the rule ids of the first one tried. The supported releases are listed in one place, `asp::pint::VERSIONS` (current first); see [ARCHITECTURE.md](ARCHITECTURE.md), "PINT AE versions". | comma-separated; default `1.0.5,1.0.4` (current and legacy) | Same. Drop the legacy version once the UAE Peppol Authority ends its transition. | A 1.0.4-only document is answered `pint_version: "1.0.4"`; with `PINT_AE_VERSIONS=1.0.5` it is refused with `ibr-…` rule ids. |
+
+### Scaling: services, database, queue, storage, caches, limits
+
+A deployment runs the services separately (`asp-api`, `asp-ap`, `asp-smp`, `asp-worker`), each with as many
+replicas as it needs; [DEPLOYMENT.md](DEPLOYMENT.md) explains the design. Each reads only the secrets it uses (one
+that is set but not used is never read, so give each service only its own):
+
+| Secret | `asp-api` | `asp-ap` | `asp-smp` | `asp-worker` | `migrate` | `serve`, other commands |
+| ------ | --------- | -------- | --------- | ------------ | --------- | ----------------------- |
+| `ARCHIVE_KEYS` | yes | yes | – | yes | – | yes |
+| `API_KEY_PEPPER` | yes | – | – | – | – | yes |
+| `S3_*` (with `BLOB_STORE=s3`) | yes | yes | – | yes | yes (the bucket) | yes |
+| `PEPPOL_AP_KEY_PATH` | – | yes | – | yes | – | `serve` |
+| `SMP_KEY_PATH` | – | – | yes | yes | – | yes |
+
+Outbound HTTP never uses a proxy from `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` (a proxy resolves host names itself,
+past the public-address check); give the services direct egress (Kubernetes: the network policies).
+
+| Variable | Meaning | Format and default | How to verify |
+| -------- | ------- | ------------------ | ------------- |
+| `DATABASE_MAX_CONNECTIONS` | Connections this process keeps open (per replica: size `max_connections` of PostgreSQL or PgBouncer to the sum over all replicas) | default `10` | `SELECT count(*) FROM pg_stat_activity` |
+| `DATABASE_PGBOUNCER` | The database URL goes through PgBouncer in transaction mode. The services hold no session state (no `SET`, `LISTEN`, advisory locks, temporary tables); their prepared statements are named and need PgBouncer 1.21+ with `max_prepared_statements` > 0 (deploy/pgbouncer/pgbouncer.ini). Migrations (`serve` and `fiscenvo-asp migrate`; no other command migrates) go to `DATABASE_DIRECT_URL` | `on` / `off` (default) | `make test-pgbouncer` runs every suite through PgBouncer. |
+| `DATABASE_DIRECT_URL` | PostgreSQL itself, not PgBouncer: used for migrations when `DATABASE_PGBOUNCER=on` (they take a session lock that transaction pooling cannot keep) | URL; required with `DATABASE_PGBOUNCER=on` for `serve` and the operator commands | `fiscenvo-asp migrate` refuses without it when PgBouncer is on. |
+| `DATABASE_READ_URL` | A read replica for queries that may lag: document lists, archive exports, the SMP read API (Peppol Reporting counts on the primary) | URL; unset = the primary | Lists keep working when the primary is busy; replica lag shows as documents appearing a moment later in lists. |
+| `WORKER_CONCURRENCY` | Jobs one worker runs at once | default `32` | `asp_jobs_running` |
+| `WORKER_BATCH` | Most jobs claimed in one round (fair shares are cut from it) | default `16` | – |
+| `WORKER_POLL_MS` | How often an idle worker looks for work (work queued in the same process wakes it at once) | default `500` | – |
+| `JOB_LEASE_SECS` | A claimed job's lease: renewed every third of it while the job runs; when a worker dies, its jobs are taken over this long after its last renewal | default `60`, at least 3 | `asp_job_lease_expiries_total` |
+| `LEADER_LEASE_SECS` | The leader lease for the periodic tasks: another worker takes over at most this long (plus a third) after the leader died; at once after a graceful stop | default `30`, at least 3 | `asp_leader` is 1 on exactly one worker |
+| `SHUTDOWN_DELAY_SECS` | After SIGTERM: readiness fails at once and requests are still served this long, so load balancers stop sending | default `5` (Kubernetes: keep it below `terminationGracePeriodSeconds` minus `SHUTDOWN_DRAIN_SECS`) | `/readyz` answers `503 draining` |
+| `SHUTDOWN_DRAIN_SECS` | Then requests and running jobs get this long to finish; unfinished jobs are handed back (their attempt not counted) | default `60` | `asp_job_leases_released_total` |
+| `BLOB_STORE` | Where document payloads, Tax Data Documents and AS4 receipts are kept, sealed with `ARCHIVE_KEYS` before they leave the process | `db` (default: in PostgreSQL) or `s3` (an S3-compatible object store); a database can hold both (moving to `s3` needs no rewrite) | `fiscenvo-asp migrate` creates the bucket when missing; `/readyz` checks it |
+| `S3_ENDPOINT` | The object store | `https://s3.me-central-1.amazonaws.com` (AWS, UAE region) or your store's URL: scheme, host and port only (no path, credentials or query); https in production | – |
+| `S3_REGION`, `S3_BUCKET`, `S3_PREFIX` | Region (SigV4), bucket, optional key prefix | default region `us-east-1` (lower-case letters, digits, `-`); bucket required; prefix default empty, letters, digits, `- _ / .`, not starting with `/`, without `//`, `.` or `..` segments | – |
+| `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_SESSION_TOKEN` | Credentials, from the operator's secrets manager; a key that can read, write and delete objects in that bucket only | required with `BLOB_STORE=s3`; session token optional (temporary credentials) | – |
+| `S3_PATH_STYLE` | `https://endpoint/bucket/key` (MinIO and most S3-compatible stores) instead of `https://bucket.endpoint/key` | `on` (default) / `off` | – |
+| `SMP_LOOKUP_CACHE_SECS` | How long a receiver's signed SMP answer is reused (per replica and shared by all replicas); while its SMP cannot be reached, for as long again. The signature is checked on every use. | default `600`; `0` = no cache | – |
+| `CACHE_LOCAL_ENTRIES` | Entries each replica keeps in memory in front of the shared cache table | default `10000` | – |
+| `CLIENT_MAX_CONCURRENT` | Cluster-wide: API requests one client may have in progress (more: `429 rate_limited`) | default `32`; at most 2147483647, like `PEER_MAX_CONCURRENT` and `PEER_SEND_MAX_CONCURRENT` | – |
+| `PEER_MAX_CONCURRENT` | Cluster-wide: inbound AS4 messages from one access point being stored at once (more: HTTP 503, the sender retries) | default `32` | `asp_quota_refused_total` |
+| `PEER_SEND_MAX_CONCURRENT` | Cluster-wide: our AS4 messages in flight to one access point (more wait their turn, no attempt counted). Corner 5 receives two reports per document (sender's and receiver's), so at high volume this is what bounds reporting: raise it once the FTA states what its access point accepts. | default `16` | `asp_jobs_deferred_total` |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | OpenTelemetry collector (OTLP/HTTP, JSON) for request and job spans; trace ids are logged and propagated (`traceparent`) whether or not this is set | URL, e.g. `http://otel-collector:4318`; unset = no export | Spans named `POST /v1/documents`, `job send`, `POST /as4` in one trace |
+| `OTEL_EXPORTER_OTLP_HEADERS` | Headers for the collector (e.g. an API key); never in the logs, like the database URLs | `key=value,key=value` | – |
+| `OTEL_SERVICE_NAME` | Service name on exported spans | default `asp-api`, `asp-ap`, `asp-smp`, `asp-worker`, `asp-all` | – |
+
+`RATE_LIMIT_PER_MINUTE` holds cluster-wide: a token bucket per API key in PostgreSQL (capacity and refill per
+minute = the setting), behind a per-replica check that refuses a key already over the limit without asking the
+database. The answer is unchanged: `429` with `{"error":"rate_limited"}`.
+
+### Partners and the sandbox
+
+Partners and sandbox accounts are created by the operator and the partner API ([PARTNERS.md](PARTNERS.md),
+[SANDBOX.md](SANDBOX.md)); these settings only bound them. Nothing here is secret.
+
+| Variable | Meaning | Format and default | Test vs production | How to verify |
+| -------- | ------- | ------------------ | ------------------ | ------------- |
+| `PARTNER_RATE_LIMIT_PER_MINUTE` | Requests per partner key per minute on `/v1/partner`, across all replicas; only requests with the key's right secret count, as for API keys | default `300`, above 0 | Same. | `429 rate_limited` on the next request. |
+| `SANDBOX_RATE_LIMIT_PER_MINUTE` | Requests per sandbox key (`fasp_test_`) per minute; production keys keep `RATE_LIMIT_PER_MINUTE` | default `120`, above 0 | Same. | `429 rate_limited`. |
+| `SANDBOX_DAILY_DOCUMENTS` | Documents one sandbox company may store in any 24 hours (submitted and simulated inbound, refused ones too) | default `1000`, above 0 | Same. | `429 quota_exceeded`; the partner's webhook gets `quota.reached` once a day. |
+| `SANDBOX_RETENTION_DAYS` | How long sandbox documents are kept (refused ones at most 30 days); the leader removes them hourly, with their objects and events, whatever `PURGE_EXPIRED` says (they are no tax records) | days, `1` to `366`, default `30` | Same. | `retain_until` of a sandbox document; `fiscenvo-asp sandbox-cleanup` prints how many it removed. |
+| `SANDBOX_STEP_SECS` | Pause between the simulated network's steps (delivery, then the receiver's MLS; the report, then corner 5's verdict) | seconds, `0` to `3600`, default `2` | Same. | A sandbox document's `events` times. |
+
+### Development only
+
+`fiscenvo-asp fake-peer` (a stand-in corner 5 / access point) reads `FAKE_PEER_ADDR`, `FAKE_PEER_CERT_PATH`,
+`FAKE_PEER_KEY_PATH` and, to confirm Tax Data Documents with an MLS, `FAKE_PEER_CONFIRM_URL` and
+`FAKE_PEER_CONFIRM_CERT_PATH`. `scripts/dev-setup.sh` writes all of it for `docker compose --profile dev`.
+
+## The static directory file (development only)
+
+```json
+{
+  "0235:1007654321": { "url": "http://asp:8081/as4", "cert_path": "/run/secrets/asp/ap.pem" },
+  "0242:000773":     { "url": "http://fake-c5:8090/as4", "cert_pem": "-----BEGIN CERTIFICATE-----\n…" },
+  "*":               { "url": "http://asp:8081/as4", "cert_pem": "…" }
+}
+```
+
+Keys are participant values (scheme `iso6523-actorid-upis`); `*` matches any other.

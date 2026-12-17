@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+members = ["crates/peppol", "crates/asp", "crates/asp-api", "crates/asp-ap", "crates/asp-smp", "crates/asp-worker", "crates/asp-load", "crates/asp-link"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.94"
+license = "AGPL-3.0-or-later"
+publish = false
+
+# sqlx row tuples and job helpers are long by nature; keep clippy -D warnings for everything else.
+[workspace.lints.clippy]
+type_complexity = "allow"
+too_many_arguments = "allow"
+large_enum_variant = "allow"

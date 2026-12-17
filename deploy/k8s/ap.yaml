@@ -1,0 +1,130 @@
+# asp-ap: the Peppol AS4 access point (POST /as4): verifies, decrypts and stores inbound messages; duplicates are detected in PostgreSQL across replicas.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: asp-ap
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: asp-ap
+  labels: { app.kubernetes.io/name: asp-ap }
+spec:
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  selector:
+    matchLabels: { app.kubernetes.io/name: asp-ap }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: asp-ap }
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: /metrics
+    spec:
+      serviceAccountName: asp-ap
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 90
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        # Secret files are mounted root:65532 0440 (defaultMode below): readable by the service, not by other
+        # users, as production requires of private keys.
+        fsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector: { matchLabels: { app.kubernetes.io/name: asp-ap } }
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector: { matchLabels: { app.kubernetes.io/name: asp-ap } }
+      containers:
+        - name: asp-ap
+          image: fiscenvo-asp
+          command: ["/usr/local/bin/asp-ap"]
+          envFrom: [{ configMapRef: { name: asp-config } }]
+          env:
+            - { name: HOSTNAME, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
+            - { name: DATABASE_URL, valueFrom: { secretKeyRef: { name: asp-db, key: url } } }
+            - { name: ARCHIVE_KEYS, valueFrom: { secretKeyRef: { name: asp-keys, key: archive-keys } } }
+            - { name: FTA_C5_PARTICIPANT, valueFrom: { secretKeyRef: { name: asp-peppol, key: fta-c5-participant } } }
+            - { name: S3_ACCESS_KEY_ID, valueFrom: { secretKeyRef: { name: asp-s3, key: access-key-id } } }
+            - { name: S3_SECRET_ACCESS_KEY, valueFrom: { secretKeyRef: { name: asp-s3, key: secret-access-key } } }
+            - { name: PEPPOL_SPID, valueFrom: { secretKeyRef: { name: asp-peppol, key: spid } } }
+            - { name: PEPPOL_AP_KEY_PATH, value: /run/secrets/asp/ap/tls.key }
+            - { name: AP_ADDR, value: "0.0.0.0:8081" }
+          ports:
+            - { name: as4, containerPort: 8081 }
+            - { name: ops, containerPort: 9090 }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          resources:
+            requests: { cpu: 250m, memory: 128Mi }
+            limits: { cpu: "2", memory: 768Mi }
+          startupProbe:
+            httpGet: { path: /healthz, port: ops }
+            periodSeconds: 2
+            failureThreshold: 30
+          livenessProbe:
+            httpGet: { path: /healthz, port: ops }
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: { path: /readyz, port: ops }
+            periodSeconds: 5
+            failureThreshold: 2
+          volumeMounts:
+            - { name: ap-cert, mountPath: /run/secrets/asp/ap, readOnly: true }
+            - { name: trust, mountPath: /run/secrets/asp/trust, readOnly: true }
+      volumes:
+        - name: ap-cert
+          secret:
+            secretName: asp-peppol-ap
+            defaultMode: 288   # 0440
+            items:
+              - { key: tls.crt, path: tls.crt }
+              - { key: tls.key, path: tls.key }
+        - name: trust
+          secret: { secretName: asp-peppol-trust, defaultMode: 288 }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: asp-ap
+  labels: { app.kubernetes.io/name: asp-ap }
+spec:
+  selector: { app.kubernetes.io/name: asp-ap }
+  ports:
+    - { name: as4, port: 8081, targetPort: as4 }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: asp-ap
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: asp-ap }
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: asp-ap
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: asp-ap }
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: { type: Utilization, averageUtilization: 70 }

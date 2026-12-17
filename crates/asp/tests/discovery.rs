@@ -1,0 +1,386 @@
+//! Finding receivers the way the Peppol network does: the SML's DNS (BDXL U-NAPTR, served here by a small fake
+//! DNS server on a non-standard port) points at an SMP, whose signed answer (under a test SMP CA) gives the AS4
+//! endpoint and certificate. Our own SMP read API plays the receiver's SMP.
+//!
+//! Needs DATABASE_URL_TEST (an asp_test_* database); skipped when unset.
+
+mod common;
+
+#[path = "common/dns.rs"]
+mod dns;
+use dns::*;
+
+use axum::Router;
+use axum::routing::post;
+use common::*;
+use fiscenvo_asp::config::Directory;
+use peppol::sbdh::Id;
+use peppol::testpki::TestCa;
+use serde_json::Value;
+
+struct Net {
+    env: Env,
+    zone: Zone,
+    smp_url: String,
+}
+
+/// Our access point with its own SMP (certificate under a test SMP CA) found through the fake SML DNS.
+async fn network(schema: &str, smp_signer: Option<(String, String)>) -> Option<Net> {
+    network_with(schema, smp_signer, |_| {}).await
+}
+
+async fn network_with(
+    schema: &str,
+    smp_signer: Option<(String, String)>,
+    tweak: impl FnOnce(&mut fiscenvo_asp::config::Config),
+) -> Option<Net> {
+    let smp_ca = TestCa::new("Test Peppol SMP CA");
+    let (smp_cert, smp_key) = smp_signer.unwrap_or_else(|| smp_ca.issue_with("PAE000009", 21, None, None));
+    let zone: Zone = Default::default();
+    let dns_addr = dns(zone.clone()).await;
+    let (smp_l, smp_url) = bind().await;
+    let env = setup_with(schema, |c| {
+        c.directory = Directory::Sml { zone: ZONE.into() };
+        c.dns_servers = vec![dns_addr];
+        c.smp_cert_pem = Some(smp_cert.clone());
+        c.smp_key_pem = Some(smp_key.clone());
+        c.smp_public_url = Some(smp_url.clone());
+        c.smp_trust_roots_pem = Some(smp_ca.pem.clone());
+        c.fta_reporting = false;
+        tweak(c);
+    })
+    .await?;
+    serve(smp_l, fiscenvo_asp::ap::smp_router(env.st.clone()));
+    Some(Net { env, zone, smp_url })
+}
+
+async fn lookup(env: &Env, key: &str, participant: &str) -> (u16, Value) {
+    env.get(key, &format!("/v1/lookup?participant={participant}")).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_receiver_is_found_through_the_sml_dns_and_its_signed_smp_answer() {
+    let net = need_db!(network("dsc_found", None).await);
+    let ((_, ka), _) = net.env.seller_and_buyer().await;
+    net.zone.lock().unwrap().insert(bdxl(BUYER), net.smp_url.clone());
+    let (code, v) = lookup(&net.env, &ka, BUYER).await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["reachable"], true, "{v}");
+    assert_eq!(v["endpoint"], net.env.as4.as_str());
+    assert_eq!(v["access_point"], "POP000001");
+    // What the SML and the SMP say besides: the SMP, every registered document type, the certificate.
+    assert_eq!(v["smp"], net.smp_url.as_str(), "{v}");
+    let types: Vec<&str> = v["document_types"].as_array().unwrap().iter().map(|t| t.as_str().unwrap()).collect();
+    assert_eq!(types.len(), 4, "{v}");
+    assert!(types.iter().all(|t| t.starts_with("peppol-doctype-wildcard::") && t.contains("@ae-1*::2.1")), "{v}");
+    assert!(v["document_type"].as_str().unwrap().ends_with("Invoice##urn:peppol:pint:billing-1@ae-1::2.1"), "{v}");
+    let cert = &v["certificate"];
+    assert!(cert["subject"].as_str().unwrap().contains("POP000001"), "{v}");
+    assert!(cert["issuer"].is_string() && cert["serial"].is_string(), "{v}");
+    assert!(cert["not_before"].as_str().unwrap() < cert["not_after"].as_str().unwrap(), "{v}");
+    // Self-billed documents go to the seller's self-billing registration.
+    for doc in ["self_billing_invoice", "self_billing_credit_note", "credit_note"] {
+        let (code, v) = net.env.get(&ka, &format!("/v1/lookup?participant={BUYER}&document={doc}")).await;
+        assert_eq!((code, v["reachable"].as_bool()), (200, Some(true)), "{doc}: {v}");
+    }
+    let (code, _) = net.env.get(&ka, &format!("/v1/lookup?participant={BUYER}&document=order")).await;
+    assert_eq!(code, 400);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invoice_is_delivered_and_confirmed_through_sml_discovery() {
+    let net = need_db!(network("dsc_send", None).await);
+    let ((_, ka), (_, kb)) = net.env.seller_and_buyer().await;
+    for p in [BUYER, "0242:000001"] {
+        net.zone.lock().unwrap().insert(bdxl(p), net.smp_url.clone());
+    }
+    let (_, d) = net.env.submit(&ka, &invoice(1), None).await;
+    let id = d["id"].as_str().unwrap().to_string();
+    let env = &net.env;
+    env.until("sent", async || env.doc(&ka, &id).await["state"] == "sent").await;
+    // The buyer acknowledges; its MLS finds our SPID participant through the same SML and SMP.
+    let (_, inbox) = env.get(&kb, "/v1/documents?direction=inbound").await;
+    let bid = inbox["items"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(env.call(&kb, reqwest::Method::POST, &format!("/v1/documents/{bid}/acknowledge"), None).await.0, 200);
+    sqlx::query("UPDATE jobs SET run_at = now() WHERE kind = 'mls'").execute(&env.st.db).await.unwrap();
+    env.until("delivered", async || env.doc(&ka, &id).await["state"] == "delivered").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unknown_unserved_and_unreachable_receivers_are_told_apart() {
+    let net = need_db!(network("dsc_unknown", None).await);
+    let ((_, ka), _) = net.env.seller_and_buyer().await;
+    // Not in the SML at all.
+    let (code, v) = lookup(&net.env, &ka, "0235:1000000099").await;
+    assert_eq!((code, v["reachable"].as_bool()), (200, Some(false)), "{v}");
+    assert!(v["reason"].as_str().unwrap().contains("not registered in the Peppol SML"), "{v}");
+    assert!(v.get("smp").is_none() && v.get("document_types").is_none() && v.get("certificate").is_none(), "{v}");
+    // In the SML, but its SMP does not know it (our SMP serves registered participants only).
+    net.zone.lock().unwrap().insert(bdxl("0235:1000000088"), net.smp_url.clone());
+    let (_, v) = lookup(&net.env, &ka, "0235:1000000088").await;
+    assert!(v["reason"].as_str().unwrap().contains("unknown to its SMP"), "{v}");
+    // The DNS fails: a temporary problem, not a verdict.
+    net.zone.lock().unwrap().insert(bdxl("0235:1000000077"), "servfail".into());
+    let (code, v) = lookup(&net.env, &ka, "0235:1000000077").await;
+    assert_eq!(code, 502, "{v}");
+    // A NAPTR record that points nowhere useful.
+    net.zone.lock().unwrap().insert(bdxl("0235:1000000066"), "ftp://smp.example".into());
+    let (_, v) = lookup(&net.env, &ka, "0235:1000000066").await;
+    assert_eq!(v["reachable"], false, "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_smp_answer_signed_outside_the_peppol_smp_ca_is_refused() {
+    let net = need_db!(network("dsc_untrusted", Some(peppol::testpki::self_signed("PAE000666"))).await);
+    let ((_, ka), _) = net.env.seller_and_buyer().await;
+    net.zone.lock().unwrap().insert(bdxl(BUYER), net.smp_url.clone());
+    let (_, v) = lookup(&net.env, &ka, BUYER).await;
+    assert_eq!(v["reachable"], false, "{v}");
+    assert!(v["reason"].as_str().unwrap().contains("SMP signature"), "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_sml_already_exists_answer_counts_only_when_dns_points_at_our_smp() {
+    let fault = "<S:Envelope xmlns:S=\"http://schemas.xmlsoap.org/soap/envelope/\"><S:Body><S:Fault><faultcode>S:Client</faultcode><faultstring>Duplicate identifier</faultstring><detail><ns2:BadRequestFault xmlns:ns2=\"http://busdox.org/serviceMetadata/locator/1.0/\"><FaultMessage>Duplicate identifier</FaultMessage></ns2:BadRequestFault></detail></S:Fault></S:Body></S:Envelope>";
+    let (l, sml_url) = bind().await;
+    serve(
+        l,
+        Router::new().route(
+            "/manageparticipantidentifier",
+            post(move || async move { (axum::http::StatusCode::INTERNAL_SERVER_ERROR, fault) }),
+        ),
+    );
+    let smp_ca = TestCa::new("Test Peppol SMP CA");
+    let (smp_cert, smp_key) = smp_ca.issue_with("PAE000009", 21, None, None);
+    let zone: Zone = Default::default();
+    let dns_addr = dns(zone.clone()).await;
+    let env = need_db!(
+        setup_with("dsc_sml_exists", |c| {
+            c.directory = Directory::Sml { zone: ZONE.into() };
+            c.dns_servers = vec![dns_addr];
+            c.smp_cert_pem = Some(smp_cert.clone());
+            c.smp_key_pem = Some(smp_key.clone());
+            c.smp_public_url = Some("http://smp.ours.test".into());
+            c.sml_smp_id = Some("SMP-1".into());
+            c.sml_api_url = Some(sml_url.clone());
+        })
+        .await
+    );
+    let p = Id::participant(SELLER);
+    zone.lock().unwrap().insert(bdxl(SELLER), "http://smp.other.test".into());
+    assert!(fiscenvo_asp::sml::manage(&env.st, true, &p).await.is_err(), "held by another SMP");
+    // (Another participant: the resolver caches the first answer.)
+    zone.lock().unwrap().insert(bdxl(BUYER), "http://smp.ours.test".into());
+    assert!(fiscenvo_asp::sml::manage(&env.st, true, &Id::participant(BUYER)).await.is_ok(), "ours already");
+}
+
+/// Sends one invoice to BUYER and runs one worker round as production would; the send job's state.
+async fn one_send(env: &Env, key: &str, n: u32) -> (String, i32, f64, String, bool) {
+    let (code, d) = env.submit(key, &invoice(n), None).await;
+    assert_eq!(code, 202, "{d}");
+    let id = d["id"].as_str().unwrap().to_string();
+    let _ = fiscenvo_asp::jobs::run_due(&env.st).await;
+    let (attempts, next, err, done): (i32, f64, String, bool) = sqlx::query_as(
+        "SELECT attempts, extract(epoch FROM run_at - now())::float8, coalesce(last_error, ''), done_at IS NOT NULL FROM jobs WHERE kind = 'send' AND ref_id = $1::uuid",
+    )
+    .bind(&id)
+    .fetch_one(&env.st.db)
+    .await
+    .unwrap();
+    (id, attempts, next, err, done)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn while_the_receivers_smp_is_down_its_cached_signed_answer_keeps_invoices_flowing() {
+    use common::fault::{Fault, Proxy};
+    let net = need_db!(network("dsc_smp_cached", None).await);
+    let ((_, ka), _) = net.env.seller_and_buyer().await;
+    let smp = Proxy::to(&net.smp_url).await;
+    net.zone.lock().unwrap().insert(bdxl(BUYER), smp.url());
+    let env = &net.env;
+    let (first, ..) = one_send(env, &ka, 1).await;
+    env.until("sent", async || env.doc(&ka, &first).await["state"] == "sent").await;
+    let lookups = smp.accepted.load(std::sync::atomic::Ordering::Relaxed);
+    smp.set(Fault::Down);
+    let (second, ..) = one_send(env, &ka, 2).await;
+    env.until("sent from the cached answer", async || env.doc(&ka, &second).await["state"] == "sent").await;
+    assert_eq!(smp.accepted.load(std::sync::atomic::Ordering::Relaxed), lookups, "no SMP call: the cache served");
+    // The client's lookup answers from the caches too, its detail included.
+    let (code, v) = lookup(env, &ka, BUYER).await;
+    assert_eq!((code, v["reachable"].as_bool()), (200, Some(true)), "{v}");
+    assert!(
+        v["document_types"].as_array().is_some_and(|t| t.len() == 4) && v["certificate"]["subject"].is_string(),
+        "{v}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_smp_that_is_down_hung_failing_or_cut_off_delays_sending_and_never_fails_it() {
+    use common::fault::{Fault, Proxy, http};
+    let net = need_db!(
+        network_with("dsc_smp_down", None, |c| {
+            c.cluster.smp_lookup_cache = std::time::Duration::ZERO;
+            c.http_timeout = std::time::Duration::from_secs(2);
+        })
+        .await
+    );
+    let ((_, ka), _) = net.env.seller_and_buyer().await;
+    let smp = Proxy::to(&net.smp_url).await;
+    net.zone.lock().unwrap().insert(bdxl(BUYER), smp.url());
+    let env = &net.env;
+    let mut ids = vec![];
+    for (i, (what, fault)) in [
+        ("down", Fault::Down),
+        ("hung", Fault::Hang),
+        ("500", http("500 Internal Server Error", "text/plain", "error")),
+        ("half an answer", Fault::Truncate(200)),
+        ("an HTML maintenance page with 200", http("200 OK", "text/html", "<html>maintenance</html>")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        smp.set(fault);
+        let (id, attempts, next, err, done) = one_send(env, &ka, 10 + i as u32).await;
+        assert!(!done, "{what}: not failed: {err}");
+        assert_eq!(attempts, 1, "{what}");
+        assert!(next > 25.0, "{what}: backs off ({next})");
+        assert!(err.contains("SMP"), "{what}: {err}");
+        ids.push(id);
+    }
+    smp.set(Fault::None);
+    for id in &ids {
+        env.until("sent after the SMP is back", async || env.doc(&ka, id).await["state"] == "sent").await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failing_or_silent_sml_dns_delays_sending_and_never_fails_it() {
+    let net = need_db!(network("dsc_dns_down", None).await);
+    let ((_, ka), _) = net.env.seller_and_buyer().await;
+    let env = &net.env;
+    for (i, what) in ["servfail", "hang"].into_iter().enumerate() {
+        net.zone.lock().unwrap().insert(bdxl(BUYER), what.into());
+        let started = std::time::Instant::now();
+        let (_, attempts, next, err, done) = one_send(env, &ka, 20 + i as u32).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(60), "{what}: bounded");
+        assert!(!done, "{what}: not failed: {err}");
+        assert_eq!(attempts, 1, "{what}");
+        assert!(next > 25.0, "{what}");
+        assert!(err.contains("SML lookup"), "{what}: {err}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn our_smp_says_retry_later_when_its_database_does_not_answer_and_is_not_ready() {
+    let net = need_db!(network("dsc_replica_down", None).await);
+    net.env.seller_and_buyer().await;
+    // The SMP service with a read replica that does not answer.
+    let dead = sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_secs(1))
+        .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+        .unwrap();
+    let cfg = (*net.env.st.cfg).clone();
+    let st =
+        fiscenvo_asp::AppState::build(cfg, fiscenvo_asp::config::Service::Smp, net.env.st.db.clone(), dead).unwrap();
+    let (l, smp) = bind().await;
+    serve(l, fiscenvo_asp::ap::smp_router(st.clone()));
+    let (l, ops) = bind().await;
+    serve(l, fiscenvo_asp::ops_router(st));
+    // Senders take a 404 as "not registered here"; an outage must be a 503 they retry.
+    let url = peppol::smp::service_group_url(&smp, &Id::participant(BUYER));
+    let res = reqwest::get(&url).await.unwrap();
+    assert_eq!(res.status().as_u16(), 503);
+    assert!(res.headers().contains_key("retry-after"));
+    assert_eq!(reqwest::get(format!("{ops}/readyz")).await.unwrap().status().as_u16(), 503);
+    // Unknown participants are still a 404 when the database answers.
+    let up = fiscenvo_asp::AppState::build(
+        (*net.env.st.cfg).clone(),
+        fiscenvo_asp::config::Service::Smp,
+        net.env.st.db.clone(),
+        net.env.st.db.clone(),
+    )
+    .unwrap();
+    let (l, smp) = bind().await;
+    serve(l, fiscenvo_asp::ap::smp_router(up));
+    let url = peppol::smp::service_group_url(&smp, &Id::participant("0235:1000000077"));
+    assert_eq!(reqwest::get(&url).await.unwrap().status().as_u16(), 404);
+}
+
+/// Another replica of our SMP that names `ap_cert_pem` as the access point's certificate.
+async fn smp_naming(net: &Net, ap_cert_pem: &str) -> String {
+    let mut cfg = (*net.env.st.cfg).clone();
+    cfg.ap_cert_pem = ap_cert_pem.to_string();
+    cfg.ap_key_pem = None;
+    let db = net.env.st.db.clone();
+    let st = fiscenvo_asp::AppState::build(cfg, fiscenvo_asp::config::Service::Smp, db.clone(), db).unwrap();
+    let (l, url) = bind().await;
+    serve(l, fiscenvo_asp::ap::smp_router(st));
+    url
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_receiver_that_replaced_its_certificate_is_asked_again_before_a_final_refusal() {
+    use common::fault::{Proxy, addr_of};
+    let ca = TestCa::new("Test Peppol AP CA");
+    let (cert, key) = ca.issue_with("POP000001", 31, None, None);
+    let net = need_db!(
+        network_with("dsc_rotation", None, move |c| {
+            c.ap_cert_pem = cert;
+            c.ap_key_pem = Some(key);
+            c.ap_trust_roots_pem = Some(ca.pem.clone());
+            c.trust_any = false;
+        })
+        .await
+    );
+    let ((_, ka), _) = net.env.seller_and_buyer().await;
+    // The receiver's SMP still names a certificate the Peppol CA never issued: not reachable (the lookup
+    // checks the certificate as a sending job would).
+    let (old, _) = peppol::testpki::self_signed("POP000001");
+    let smp = Proxy::to(&smp_naming(&net, &old).await).await;
+    net.zone.lock().unwrap().insert(bdxl(BUYER), smp.url());
+    let (code, v) = lookup(&net.env, &ka, BUYER).await;
+    assert_eq!((code, v["reachable"].as_bool()), (200, Some(false)), "{v}");
+    assert!(v["reason"].as_str().unwrap().contains("receiver AP certificate"), "{v}");
+    // It publishes its new certificate: the cached answer naming the old one does not refuse for good.
+    sqlx::query("DELETE FROM shared_cache WHERE key LIKE 'smpserve:%'").execute(&net.env.st.db).await.unwrap();
+    *smp.upstreams.lock().unwrap() = vec![addr_of(&net.smp_url)];
+    smp.cut();
+    // A pooled connection the cut closed may make one attempt a 502 (retry later); never a final "no".
+    let mut answer = lookup(&net.env, &ka, BUYER).await;
+    for _ in 0..4 {
+        if answer.0 != 502 {
+            break;
+        }
+        answer = lookup(&net.env, &ka, BUYER).await;
+    }
+    let (code, v) = answer;
+    assert_eq!((code, v["reachable"].as_bool()), (200, Some(true)), "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lookups_ask_the_receivers_smp_once_and_tell_clients_no_internal_detail() {
+    use common::fault::{Fault, Proxy};
+    let net = need_db!(network("dsc_lookup_cached", None).await);
+    let ((_, ka), _) = net.env.seller_and_buyer().await;
+    let smp = Proxy::to(&net.smp_url).await;
+    net.zone.lock().unwrap().insert(bdxl(BUYER), smp.url());
+    let (_, v) = lookup(&net.env, &ka, BUYER).await;
+    assert!(v["reachable"] == true && v["document_types"].as_array().is_some_and(|t| t.len() == 4), "{v}");
+    // Later lookups answer from the caches: the receiver's SMP sees no request (it is down now).
+    smp.set(Fault::Down);
+    let before = smp.accepted.load(std::sync::atomic::Ordering::Relaxed);
+    for _ in 0..5 {
+        let (_, again) = lookup(&net.env, &ka, BUYER).await;
+        assert_eq!(again, v);
+    }
+    assert_eq!(smp.accepted.load(std::sync::atomic::Ordering::Relaxed), before);
+    // A failing directory is a 502 with a fixed message: no resolver address or upstream text.
+    net.zone.lock().unwrap().insert(bdxl("0235:1000000077"), "servfail".into());
+    let (code, v) = lookup(&net.env, &ka, "0235:1000000077").await;
+    assert_eq!(code, 502, "{v}");
+    let text = v.to_string();
+    assert!(!text.contains("127.0.0.1") && !text.contains("SML lookup") && !text.contains("ServFail"), "{text}");
+    // Participants are bounded.
+    let (code, _) = lookup(&net.env, &ka, &format!("0235:{}", "1".repeat(300))).await;
+    assert_eq!(code, 400);
+}

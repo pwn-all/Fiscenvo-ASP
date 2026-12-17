@@ -1,0 +1,50 @@
+# Workers follow the queue. Every worker runs WORKER_CONCURRENCY (32) jobs at once; the target is 64 jobs that
+# are due (ready or running) per worker, and the age of the oldest ready job (60 s per worker) catches a backlog
+# that is small but stuck. CPU stays a third trigger (needs metrics-server). Both queries use the partial index
+# jobs_lanes (done_at IS NULL) and read no document data.
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: asp-queue
+spec:
+  secretTargetRef:
+    - { parameter: connection, name: asp-db, key: keda-url }
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: asp-worker
+spec:
+  scaleTargetRef: { name: asp-worker }
+  minReplicaCount: 2
+  maxReplicaCount: 20
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:
+          stabilizationWindowSeconds: 0
+          policies: [{ type: Percent, value: 100, periodSeconds: 15 }]
+        scaleDown:
+          stabilizationWindowSeconds: 300
+          policies: [{ type: Pods, value: 2, periodSeconds: 60 }]
+  triggers:
+    - type: postgresql
+      name: queue-depth
+      metadata:
+        query: >-
+          SELECT count(*) FROM jobs WHERE done_at IS NULL AND run_at <= now() AND attempts < max_attempts
+        targetQueryValue: "64"
+        activationTargetQueryValue: "0"
+      authenticationRef: { name: asp-queue }
+    - type: postgresql
+      name: queue-age
+      metadata:
+        query: >-
+          SELECT coalesce(extract(epoch FROM now() - min(run_at)), 0)::bigint FROM jobs WHERE done_at IS NULL
+          AND run_at <= now() AND attempts < max_attempts AND (locked_until IS NULL OR locked_until < now())
+        targetQueryValue: "60"
+        activationTargetQueryValue: "30"
+      authenticationRef: { name: asp-queue }
+    - type: cpu
+      metricType: Utilization
+      metadata: { value: "70" }

@@ -1,0 +1,3957 @@
+openapi: 3.1.0
+info:
+  title: Fiscenvo-ASP API
+  version: '1'
+  summary: UAE e-invoicing over Peppol with FTA reporting, for client software and partners.
+  description: |
+    The HTTP API of Fiscenvo-ASP, a UAE e-invoicing Accredited Service Provider service. Client software submits
+    PINT AE invoices and credit notes (UBL 2.1, or a JSON document from which the service writes the UBL); the
+    service validates them, sends them over Peppol and reports them to the FTA, and receives documents for the
+    client's Peppol participants. Partners (ERP and accounting vendors) manage their client companies under
+    `/v1/partner`. A sandbox company runs the same calls on a simulated network.
+
+    This document is the reference for every operation, answer and webhook. The guides are in the repository's
+    `docs/` directory: `API.md` (overview and a first call), `CONNECTING.md`, `JSON-INVOICES.md`, `PARTNERS.md`
+    and `SANDBOX.md`. The service serves this document at `GET /v1/openapi.json`.
+
+    ## Authentication
+
+    Every call except the three public ones (`/healthz`, `/v1/openapi.json`, `/v1/json-document.schema.json`)
+    needs `Authorization: Bearer <key>`. There are three kinds of key, told apart by their prefix. Each works only
+    where it belongs; a key of another kind, a wrong or revoked key, or a key of a suspended company all get the
+    same `401`.
+
+    | Key | Prefix | Works on |
+    | --- | ------ | -------- |
+    | Production client key | `fasp_` | the client API, for one production company |
+    | Sandbox client key | `fasp_test_` | the client API, for one sandbox company |
+    | Partner key | `fasp_partner_` | `/v1/partner/*` only |
+
+    A key is `<prefix><key id>_<secret>`: a 12-character hex key id and a 64-character hex secret. Keys are shown
+    once and kept only as a keyed hash.
+
+    Client key scopes: `documents:write`, `documents:read`, `participants:write`, `participants:read`,
+    `webhooks:write`, `archive:read`. Partner key scopes: `clients:read`, `clients:write`, `keys:write`,
+    `webhooks:write`. Each operation lists the scope it needs; a key without it gets `403`.
+
+    ## Errors
+
+    Errors are JSON: `{"error": "<code>", "message": "<text>"}`. A JSON document refused before any UBL exists
+    adds `errors`, one entry per problem. Malformed bodies and query strings get the same format.
+
+    | `error` | Status | Meaning |
+    | ------- | ------ | ------- |
+    | `bad_request` | 400, 422 | A malformed value, query string or body. `422` when a JSON body is well-formed but not the expected object (a missing or unknown field, a wrong type). |
+    | `unauthorized` | 401 | No key, or a key that does not work here. Always the same answer. |
+    | `forbidden` | 403 | The key lacks the scope, or the account may not do this. |
+    | `not_found` | 404 | No such resource in this account (another account's resources too). |
+    | `conflict` | 409 | The request conflicts with what is stored. |
+    | `payload_too_large` | 413 | The body is over its limit. Not worth retrying. |
+    | `unsupported_media_type` | 415 | Another `Content-Type` than the call takes. |
+    | `invalid_document` | 422 | A JSON document that cannot become UBL, or a simulated inbound document that cannot be read. Nothing was stored. |
+    | `rate_limited` | 429 | Over the key's per-minute limit, or too many requests in progress. |
+    | `quota_exceeded` | 429 | A sandbox company stored its daily number of documents. |
+    | `internal` | 500 | An unexpected failure. Quote `X-Request-Id`. |
+    | `lookup_failed` | 502 | The Peppol SML, a receiver's SMP or a revocation service did not answer. |
+    | `unavailable`, `storage_unavailable`, `validation_unavailable` | 503 | A dependency is down: the database, the document store or the validation service. Nothing was stored. |
+
+    The listener's own refusals are plain text, not JSON: `503` when the service has too many requests or too
+    much request data at once, and `408` when a request takes longer than `REQUEST_TIMEOUT_SECS`. Every `503` and
+    `408` carries `Retry-After`. An unknown path or method gets `404` or `405` without a body.
+
+    ## Limits
+
+    * Requests per key per minute, across every replica: `RATE_LIMIT_PER_MINUTE` for production client keys
+      (default 600), `SANDBOX_RATE_LIMIT_PER_MINUTE` for sandbox keys (default 120),
+      `PARTNER_RATE_LIMIT_PER_MINUTE` for partner keys (default 300). Over it: `429 rate_limited`, without
+      `Retry-After`; wait and retry.
+    * Requests of one company (or one partner) in progress at once: `CLIENT_MAX_CONCURRENT` (default 32); more get
+      `429 rate_limited`.
+    * A sandbox company stores at most `SANDBOX_DAILY_DOCUMENTS` documents in any 24 hours (default 1000; `429
+      quota_exceeded`).
+    * Bodies: documents up to `MAX_DOCUMENT_BYTES` (default 20 MiB), every other body up to 64 KiB; a larger one
+      gets `413`.
+
+    ## Request ids and tracing
+
+    Every answer carries `X-Request-Id` (the trace id) and a W3C `traceparent`. Send your own `traceparent` to
+    join our trace. Quote the request id when you report a problem.
+
+    ## Idempotency
+
+    `POST /v1/documents` and `POST /v1/sandbox/inbound` take an `Idempotency-Key` header. A repeat with the same
+    key and body returns the document the first request stored (`200`); the same key with another body is `409`.
+    Repeat a request after a timeout, a broken connection, a `503` or a `502`/`504` from a load balancer with the
+    same key and body. Other `4xx` answers are final.
+
+    ## Pages
+
+    Lists are pages with a cursor. Documents and webhook deliveries are newest first: pass `next_before` and
+    `next_before_id` of one page as `before` and `before_id` for the next. A partner's clients are oldest first:
+    pass `next_after` as `after`. A page with fewer items than `limit` is the last one.
+
+    ## Not part of this API
+
+    The Peppol protocol endpoints are for other access points and the Peppol network, not for client software:
+    the access point's AS4 endpoint (`POST /as4`, on its own listener) and the SMP (`GET /{participant}` and
+    `GET /{participant}/services/{document type}`, on its own listener). Health, readiness and metrics
+    (`/healthz`, `/readyz`, `/metrics`) are on an internal listener. See `docs/ARCHITECTURE.md`,
+    `docs/CONFIGURATION.md` and `docs/OPERATIONS.md` in the repository.
+  license:
+    name: AGPL-3.0-or-later
+    identifier: AGPL-3.0-or-later
+servers:
+  - url: /
+    description: The host that serves this document.
+  - url: http://127.0.0.1:8080
+    description: A local stack started with `make quickstart`.
+tags:
+  - name: Service
+    description: Public calls without a key.
+  - name: Account
+    description: The calling company and its key.
+  - name: Documents
+    description: Invoices and credit notes, sent and received.
+  - name: Participants
+    description: The company's Peppol participants and receiver lookups.
+  - name: Webhooks
+    description: Signed notifications of document events, and their history.
+  - name: Archive and usage
+    description: Every document with its records, and counts per period.
+  - name: Sandbox
+    description: Calls that exist only for sandbox keys.
+  - name: Partner
+    description: The partner key and its webhook.
+  - name: Partner clients
+    description: A partner's client companies, their keys and participants.
+paths:
+  /healthz:
+    get:
+      tags: [Service]
+      operationId: getHealth
+      summary: Liveness
+      description: >-
+        Answers `ok` while the process runs, for load balancers in front of the client API. It does not check the
+        database; readiness (`/readyz`) is on the internal listener.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      responses:
+        '200':
+          description: The process runs.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            traceparent:
+              $ref: '#/components/headers/traceparent'
+          content:
+            text/plain:
+              schema:
+                type: string
+                const: ok
+              example: ok
+  /v1/openapi.json:
+    get:
+      tags: [Service]
+      operationId: getOpenApi
+      summary: This document
+      description: >-
+        This OpenAPI document as JSON, without a key. It is the repository's `docs/openapi.yaml`, built into the
+        service. It sits under `/v1` because it describes `/v1`: a client whose base URL is `https://<host>/v1`
+        finds it at `<base URL>/openapi.json`. Cacheable for an hour.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      responses:
+        '200':
+          description: The OpenAPI 3.1 document.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            traceparent:
+              $ref: '#/components/headers/traceparent'
+            Cache-Control:
+              $ref: '#/components/headers/Cache-Control-public'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [openapi, info, paths]
+                properties:
+                  openapi:
+                    type: string
+                  info:
+                    type: object
+                  paths:
+                    type: object
+                additionalProperties: true
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/json-document.schema.json:
+    get:
+      tags: [Service]
+      operationId: getJsonDocumentSchemaFile
+      summary: The JSON document's schema (public)
+      description: >-
+        The JSON Schema of the JSON document (`docs/json-document.schema.json`), without a key. This document refers
+        to it by this relative name, so the reference resolves both in the repository and on the service. The same
+        schema as `GET /v1/schemas/document`. Cacheable for an hour.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      responses:
+        '200':
+          description: The JSON Schema (draft 2020-12).
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            traceparent:
+              $ref: '#/components/headers/traceparent'
+            Cache-Control:
+              $ref: '#/components/headers/Cache-Control-public'
+          content:
+            application/schema+json:
+              schema:
+                type: object
+                required: [$schema]
+                properties:
+                  $schema:
+                    type: string
+                additionalProperties: true
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/me:
+    get:
+      tags: [Account]
+      operationId: getMe
+      summary: The calling company and key
+      description: The company, the key id, its scopes and the webhook URL. Any client key; use it as a connection test.
+      security:
+        - clientKey: []
+        - sandboxKey: []
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      responses:
+        '200':
+          description: The company and the key.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            traceparent:
+              $ref: '#/components/headers/traceparent'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Me'
+              example:
+                client_id: 3b2f6c1e-8a4d-4f0b-9c7e-2d1a5b6c7d8e
+                name: Falcon Trading L.L.C
+                key_id: 9f3c2a1b4d5e
+                scopes: [documents:write, documents:read, participants:write, participants:read, webhooks:write, archive:read]
+                webhook_url: null
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/documents:
+    post:
+      tags: [Documents]
+      operationId: submitDocument
+      summary: Submit an invoice or credit note
+      description: |
+        Validates the document against PINT AE (the current release first, then the legacy one), stores it, and
+        queues its sending over Peppol and its report to the FTA. The document, its events and its jobs are stored
+        together or not at all: an accepted document is always sent and reported.
+
+        * The seller's endpoint (the buyer's, for self-billing) must be a registered participant of this company
+          (`403` otherwise); in the sandbox, one of its sandbox participants.
+        * The same UUID (BTAE-07) cannot be submitted twice (`409`), nor the same invoice or credit note number of
+          the same seller under another UUID (`409` naming the first document).
+        * A refused document is stored as `rejected` and answered `422` with its `errors`. It is kept 30 days for
+          troubleshooting; it is no tax record.
+        * A JSON document (`application/json`) is read strictly, its amounts and totals are calculated as PINT AE
+          defines them, and the UBL written from it goes through the same steps. One that cannot become UBL is
+          `422 invalid_document` and nothing is stored. Its stored errors also name the JSON field (`path`).
+          The body and the UBL written from it are each limited to `MAX_DOCUMENT_BYTES`.
+      security:
+        - clientKey: [documents:write]
+        - sandboxKey: [documents:write]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+        - $ref: '#/components/parameters/Idempotency-Key'
+      requestBody:
+        $ref: '#/components/requestBodies/Document'
+      responses:
+        '202':
+          description: Accepted and validated; sending and FTA reporting are queued.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            traceparent:
+              $ref: '#/components/headers/traceparent'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Document'
+              example:
+                id: 0d8c5e7a-1b2c-4d3e-8f9a-0b1c2d3e4f5a
+                status: submitted
+                message: null
+                direction: outbound
+                state: validated
+                fta_state: pending
+                kind: invoice
+                number: INV-2026-0001
+                uuid: 6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d
+                issue_date: '2026-12-15'
+                sender: '0235:1001234567'
+                receiver: '0235:1007654321'
+                document_type: 'peppol-doctype-wildcard::urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:peppol:pint:billing-1@ae-1::2.1'
+                pint_version: 1.0.5
+                errors: []
+                acknowledged_at: null
+                created_at: '2026-12-16T10:00:00.123456Z'
+                updated_at: '2026-12-16T10:00:00.123456Z'
+        '200':
+          description: >-
+            A repeat with the same `Idempotency-Key` and body: the document the first request stored, in its current
+            state.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            traceparent:
+              $ref: '#/components/headers/traceparent'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Document'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          description: >-
+            Refused. A document that PINT AE refuses is stored as `rejected` and answered with its view (`status`
+            `rejected`, `errors`). A JSON document that cannot become UBL is `invalid_document` with `errors` and
+            nothing is stored.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            traceparent:
+              $ref: '#/components/headers/traceparent'
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Document'
+                  - $ref: '#/components/schemas/Error'
+              examples:
+                rejected:
+                  summary: Refused by PINT AE (stored as rejected)
+                  value:
+                    id: 7a1e2b3c-4d5e-4f60-8a1b-2c3d4e5f6a7b
+                    status: rejected
+                    message: 'Rejected: Monetary totals failed PINT AE rule ibr-co-15'
+                    direction: outbound
+                    state: rejected
+                    fta_state: not_required
+                    kind: unknown
+                    number: null
+                    uuid: null
+                    issue_date: null
+                    sender: ''
+                    receiver: ''
+                    document_type: ''
+                    pint_version: null
+                    errors:
+                      - rule: ibr-co-15
+                        severity: fatal
+                        message: Monetary totals failed PINT AE rule ibr-co-15
+                    acknowledged_at: null
+                    created_at: '2026-12-16T10:00:00.123456Z'
+                    updated_at: '2026-12-16T10:00:00.123456Z'
+                invalid_json:
+                  summary: A JSON document that cannot become UBL (nothing stored)
+                  value:
+                    error: invalid_document
+                    message: the JSON document is not valid (1 error); nothing was stored
+                    errors:
+                      - rule: json-total
+                        severity: fatal
+                        message: totals.amount_due is 1050.01, but it is 1050.00
+                        path: totals.amount_due
+                        expected: '1050.00'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    get:
+      tags: [Documents]
+      operationId: listDocuments
+      summary: List documents
+      description: >-
+        This company's documents, sent and received, newest first, without their events. Filters are optional and
+        combine. Answers come from the read replica when there is one, so a document submitted a moment ago may
+        show up a moment later.
+      security:
+        - clientKey: [documents:read]
+        - sandboxKey: [documents:read]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+        - name: direction
+          in: query
+          schema:
+            type: string
+            enum: [outbound, inbound]
+        - name: state
+          in: query
+          schema:
+            $ref: '#/components/schemas/State'
+        - name: fta_state
+          in: query
+          schema:
+            $ref: '#/components/schemas/FtaState'
+        - name: acknowledged
+          in: query
+          description: Received documents that this company has acknowledged (`true`) or not (`false`).
+          schema:
+            type: boolean
+        - name: kind
+          in: query
+          schema:
+            type: string
+            enum: [invoice, credit_note]
+        - name: counterparty
+          in: query
+          description: A participant id that is the sender or the receiver (case-insensitive).
+          schema:
+            type: string
+            maxLength: 200
+          example: '0235:1007654321'
+        - name: number
+          in: query
+          description: The invoice or credit note number.
+          schema:
+            type: string
+            maxLength: 200
+        - name: issued_from
+          in: query
+          description: The issue date, inclusive.
+          schema:
+            type: string
+            format: date
+          example: '2026-12-01'
+        - name: issued_to
+          in: query
+          description: The issue date, inclusive.
+          schema:
+            type: string
+            format: date
+          example: '2026-12-31'
+        - $ref: '#/components/parameters/before'
+        - $ref: '#/components/parameters/before_id'
+        - $ref: '#/components/parameters/limit'
+      responses:
+        '200':
+          description: One page.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            traceparent:
+              $ref: '#/components/headers/traceparent'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentPage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/documents/{id}:
+    parameters:
+      - $ref: '#/components/parameters/DocumentId'
+    get:
+      tags: [Documents]
+      operationId: getDocument
+      summary: One document with its events
+      security:
+        - clientKey: [documents:read]
+        - sandboxKey: [documents:read]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      responses:
+        '200':
+          description: The document with `events`.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            traceparent:
+              $ref: '#/components/headers/traceparent'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Document'
+              example:
+                id: 0d8c5e7a-1b2c-4d3e-8f9a-0b1c2d3e4f5a
+                status: delivered
+                message: null
+                direction: outbound
+                state: delivered
+                fta_state: accepted
+                kind: invoice
+                number: INV-2026-0001
+                uuid: 6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d
+                issue_date: '2026-12-15'
+                sender: '0235:1001234567'
+                receiver: '0235:1007654321'
+                document_type: 'peppol-doctype-wildcard::urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:peppol:pint:billing-1@ae-1::2.1'
+                pint_version: 1.0.5
+                errors: []
+                acknowledged_at: null
+                created_at: '2026-12-16T10:00:00.123456Z'
+                updated_at: '2026-12-16T10:00:04.512345Z'
+                events:
+                  - event: received
+                    detail: null
+                    at: '2026-12-16T10:00:00.123456Z'
+                  - event: validated
+                    detail: null
+                    at: '2026-12-16T10:00:00.123456Z'
+                  - event: sent
+                    detail: signed AS4 receipt from access point POP000002
+                    at: '2026-12-16T10:00:01.204312Z'
+                  - event: fta_reported
+                    detail: Tax Data Document delivered to the FTA's corner 5 (POP000773)
+                    at: '2026-12-16T10:00:01.734501Z'
+                  - event: delivered
+                    detail: MLS AP
+                    at: '2026-12-16T10:00:03.001200Z'
+                  - event: fta_accepted
+                    detail: MLS AP
+                    at: '2026-12-16T10:00:04.512345Z'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/documents/{id}/xml:
+    parameters:
+      - $ref: '#/components/parameters/DocumentId'
+    get:
+      tags: [Documents]
+      operationId: getDocumentXml
+      summary: The UBL document
+      description: >-
+        The UBL document as received (for a JSON submission, the UBL written from it; that is the stored tax
+        record).
+      security:
+        - clientKey: [documents:read]
+        - sandboxKey: [documents:read]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      responses:
+        '200':
+          $ref: '#/components/responses/Xml'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/documents/{id}/tdd:
+    parameters:
+      - $ref: '#/components/parameters/DocumentId'
+    get:
+      tags: [Documents]
+      operationId: getDocumentTdd
+      summary: The Tax Data Document
+      description: The Peppol AE Tax Data Document built for the FTA (`404` "no Tax Data Document yet" before then).
+      security:
+        - clientKey: [documents:read]
+        - sandboxKey: [documents:read]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      responses:
+        '200':
+          $ref: '#/components/responses/Xml'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/documents/{id}/evidence:
+    parameters:
+      - $ref: '#/components/parameters/DocumentId'
+    get:
+      tags: [Documents]
+      operationId: getDocumentEvidence
+      summary: The receiving access point's AS4 receipt
+      description: >-
+        The signed AS4 receipt of the receiving access point (non-repudiation of receipt). `404` "no delivery
+        receipt yet" before delivery, and always in the sandbox (it has no AS4 receipt).
+      security:
+        - clientKey: [documents:read]
+        - sandboxKey: [documents:read]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      responses:
+        '200':
+          description: The SOAP envelope of the receipt.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            traceparent:
+              $ref: '#/components/headers/traceparent'
+          content:
+            application/soap+xml:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/documents/{id}/acknowledge:
+    parameters:
+      - $ref: '#/components/parameters/DocumentId'
+    post:
+      tags: [Documents]
+      operationId: acknowledgeDocument
+      summary: Acknowledge a received document
+      description: >-
+        "We have it": for a received (`inbound`), `validated` document only (`409` otherwise). The sender then gets
+        the MLS `AP` at once. It is a statement to the sender, so it needs the write scope. No body.
+        Acknowledging twice is fine.
+      security:
+        - clientKey: [documents:write]
+        - sandboxKey: [documents:write]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      responses:
+        '200':
+          description: The document, without events.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            traceparent:
+              $ref: '#/components/headers/traceparent'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Document'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/validate:
+    post:
+      tags: [Documents]
+      operationId: validateDocument
+      summary: Check a document without submitting it
+      description: >-
+        The checks of `POST /v1/documents` without the submission: nothing is stored, sent or reported, and the
+        number stays free. Whether this company may send as the seller is not checked (that depends on its
+        participants, at submission). `200` either way; `errors` are what a submission gets in its `422`. For a
+        JSON document the answer adds `ubl` (the UBL written from it, or `null`) and `totals` (ours, or `null`).
+      security:
+        - clientKey: [documents:write]
+        - sandboxKey: [documents:write]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      requestBody:
+        $ref: '#/components/requestBodies/Document'
+      responses:
+        '200':
+          description: The verdict.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            traceparent:
+              $ref: '#/components/headers/traceparent'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Validation'
+              examples:
+                valid:
+                  summary: A valid UBL document
+                  value:
+                    valid: true
+                    pint_version: 1.0.5
+                    kind: invoice
+                    number: INV-2026-0001
+                    uuid: 6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d
+                    issue_date: '2026-12-15'
+                    sender: '0235:1001234567'
+                    receiver: '0235:1007654321'
+                    document_type: 'peppol-doctype-wildcard::urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:peppol:pint:billing-1@ae-1::2.1'
+                    errors: []
+                refused_json:
+                  summary: A JSON document that cannot become UBL
+                  value:
+                    valid: false
+                    pint_version: null
+                    errors:
+                      - rule: json-total
+                        severity: fatal
+                        message: totals.amount_due is 1050.01, but it is 1050.00
+                        path: totals.amount_due
+                        expected: '1050.00'
+                    ubl: null
+                    totals: null
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/schemas/document:
+    get:
+      tags: [Documents]
+      operationId: getDocumentSchema
+      summary: The JSON document's schema
+      description: >-
+        The JSON Schema of the JSON document, for any valid client key (no scope). The same schema is public at
+        `GET /v1/json-document.schema.json`.
+      security:
+        - clientKey: []
+        - sandboxKey: []
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      responses:
+        '200':
+          description: The JSON Schema (draft 2020-12).
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            traceparent:
+              $ref: '#/components/headers/traceparent'
+          content:
+            application/schema+json:
+              schema:
+                type: object
+                required: [$schema]
+                properties:
+                  $schema:
+                    type: string
+                additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/usage:
+    get:
+      tags: [Archive and usage]
+      operationId: getUsage
+      summary: Documents per day, week or month
+      description: >-
+        This company's documents by the day the service received them (UTC). `outbound` counts accepted
+        submissions whatever happened to them afterwards, `outbound_rejected` refused ones (kept 30 days only, so
+        older periods count fewer), `inbound` and `inbound_rejected` documents received for its participants.
+        Periods without documents are left out.
+      security:
+        - clientKey: [documents:read]
+        - sandboxKey: [documents:read]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+        - $ref: '#/components/parameters/from'
+        - $ref: '#/components/parameters/to'
+        - $ref: '#/components/parameters/period'
+      responses:
+        '200':
+          $ref: '#/components/responses/Usage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/participants:
+    post:
+      tags: [Participants]
+      operationId: createParticipant
+      summary: Claim a Peppol participant
+      description: |
+        Claims the company's TIN as a Peppol participant: `0235:` and the first 10 digits of the TRN.
+
+        * Production: `unverified` until the operator has checked that the company owns the TIN; then `pending`
+          (the SML registration is queued), then `registered` (in our SMP and the Peppol SML) or `failed`. Only a
+          `registered` participant sends and receives.
+        * Sandbox: `registered` at once, any TIN, never published (`status_detail` says so).
+
+        `409` when another company holds the TIN as a verified participant, when the participant is already this
+        company's, or when the company has 100 claims waiting for verification.
+      security:
+        - clientKey: [participants:write]
+        - sandboxKey: [participants:write]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NewParticipant'
+            example:
+              identifier: '0235:1001234567'
+              name: Falcon Trading L.L.C
+              country: AE
+      responses:
+        '201':
+          $ref: '#/components/responses/Participant'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/UnreadableJson'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    get:
+      tags: [Participants]
+      operationId: listParticipants
+      summary: List participants
+      description: Every participant of the company except deleted ones, oldest first.
+      security:
+        - clientKey: [participants:read]
+        - sandboxKey: [participants:read]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      responses:
+        '200':
+          $ref: '#/components/responses/ParticipantList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/participants/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: The participant's id (not its identifier). Anything that is not an id is `404`.
+        schema:
+          type: string
+          format: uuid
+    get:
+      tags: [Participants]
+      operationId: getParticipant
+      summary: One participant
+      security:
+        - clientKey: [participants:read]
+        - sandboxKey: [participants:read]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      responses:
+        '200':
+          $ref: '#/components/responses/Participant'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    delete:
+      tags: [Participants]
+      operationId: deleteParticipant
+      summary: Remove a participant
+      description: >-
+        Stops sending and receiving at once. A registered participant is deregistered from the SML (`202`; its
+        `status` goes `deleting`, then `deleted`, or `delete_failed`). A claim never verified, or a sandbox
+        participant, is removed at once (`204`).
+      security:
+        - clientKey: [participants:write]
+        - sandboxKey: [participants:write]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      responses:
+        '202':
+          $ref: '#/components/responses/Accepted'
+        '204':
+          $ref: '#/components/responses/NoContent'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/lookup:
+    get:
+      tags: [Participants]
+      operationId: lookupParticipant
+      summary: Can a receiver get this document over Peppol?
+      description: |
+        The verdict a sending job would reach: the receiver's endpoint for this PINT AE document type, and its
+        certificate valid, issued by the Peppol CA and not revoked. Through the Peppol SML the answer adds `smp`
+        (the SMP the SML names) and `document_types` (every document type the receiver registered there).
+
+        Answers come from caches of the receiver's SMP for `SMP_LOOKUP_CACHE_SECS` (also while that SMP cannot be
+        reached); before answering "not reachable" the SMP is asked again. The verdict is signed by the receiver's
+        SMP and checked by the service; the other details are as that SMP lists them. In the sandbox the lookup is
+        simulated: every identifier is reachable except `0235:1999999901` (`sandbox` is `true`).
+      security:
+        - clientKey: [participants:read]
+        - sandboxKey: [participants:read]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+        - name: participant
+          in: query
+          required: true
+          description: The receiver as `scheme:value`.
+          schema:
+            type: string
+            maxLength: 200
+          example: '0235:1007654321'
+        - name: document
+          in: query
+          schema:
+            type: string
+            enum: [invoice, credit_note, self_billing_invoice, self_billing_credit_note]
+            default: invoice
+      responses:
+        '200':
+          description: The verdict.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            traceparent:
+              $ref: '#/components/headers/traceparent'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Lookup'
+              examples:
+                reachable:
+                  summary: Reachable through the Peppol SML
+                  value:
+                    participant: '0235:1007654321'
+                    reachable: true
+                    endpoint: https://ap.example.ae/as4
+                    access_point: POP000002
+                    certificate:
+                      subject: CN=POP000002,OU=PEPPOL TEST AP,O=Example Access Point,C=AE
+                      issuer: CN=PEPPOL ACCESS POINT TEST CA - G2,OU=FOR TEST ONLY,O=OpenPEPPOL AISBL,C=BE
+                      serial: '123456789012345678901234567890'
+                      not_before: '2026-01-01T00:00:00Z'
+                      not_after: '2028-01-01T00:00:00Z'
+                    document_type: 'peppol-doctype-wildcard::urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:peppol:pint:billing-1@ae-1::2.1'
+                    smp: https://smp.example.ae
+                    document_types:
+                      - 'peppol-doctype-wildcard::urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:peppol:pint:billing-1@ae-1::2.1'
+                      - 'peppol-doctype-wildcard::urn:oasis:names:specification:ubl:schema:xsd:CreditNote-2::CreditNote##urn:peppol:pint:billing-1@ae-1::2.1'
+                unreachable:
+                  summary: Not reachable
+                  value:
+                    participant: '0235:1007654321'
+                    reachable: false
+                    reason: 0235:1007654321 is not registered in the Peppol SML
+                    document_type: 'peppol-doctype-wildcard::urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:peppol:pint:billing-1@ae-1::2.1'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '502':
+          description: >-
+            `lookup_failed`: the Peppol SML, the receiver's SMP or a revocation service did not answer. Retry later.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            traceparent:
+              $ref: '#/components/headers/traceparent'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: lookup_failed
+                message: the Peppol directory, the receiver's SMP or a revocation service did not answer; retry later
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/webhook:
+    put:
+      tags: [Webhooks]
+      operationId: setWebhook
+      summary: Set the webhook URL
+      description: >-
+        Sets the URL that gets this company's events and returns a new signing `secret`, shown once; every
+        delivery from then on is signed with it. Public `https` URLs only. The answer's `url` is the URL as parsed and normalised:
+        what will be called. Deliveries are described under `webhooks`.
+      security:
+        - clientKey: [webhooks:write]
+        - sandboxKey: [webhooks:write]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      requestBody:
+        $ref: '#/components/requestBodies/WebhookUrl'
+      responses:
+        '200':
+          $ref: '#/components/responses/WebhookSecret'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/UnreadableJson'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    delete:
+      tags: [Webhooks]
+      operationId: deleteWebhook
+      summary: Remove the webhook
+      description: >-
+        Events are no longer recorded for delivery. Deliveries still waiting are dropped; the history shows them
+        `failed`.
+      security:
+        - clientKey: [webhooks:write]
+        - sandboxKey: [webhooks:write]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      responses:
+        '204':
+          $ref: '#/components/responses/NoContent'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/webhook/test:
+    post:
+      tags: [Webhooks]
+      operationId: testWebhook
+      summary: Send a test event now
+      description: >-
+        Sends one signed `webhook.test` event to the URL now and reports the outcome. It is recorded in the
+        delivery history and never retried. `409` without a webhook. At most five tests a minute per company
+        (`429 rate_limited`). No body.
+      security:
+        - clientKey: [webhooks:write]
+        - sandboxKey: [webhooks:write]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      responses:
+        '200':
+          description: The attempt.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            traceparent:
+              $ref: '#/components/headers/traceparent'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebhookTest'
+              example:
+                id: 9a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d
+                delivered: true
+                error: null
+                elapsed_ms: 84
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/webhook/deliveries:
+    get:
+      tags: [Webhooks]
+      operationId: listWebhookDeliveries
+      summary: The delivery history
+      description: >-
+        This company's events, newest first, each with its delivery. Kept `RETENTION_OPERATIONAL_DAYS` (default 90).
+        `data` is the event's `data`, shown only to a key that also has `documents:read` (`null` otherwise: it names
+        documents, their states and parties). Use it to find what your endpoint missed while it was down.
+      security:
+        - clientKey: [webhooks:write]
+        - sandboxKey: [webhooks:write]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+        - $ref: '#/components/parameters/before'
+        - $ref: '#/components/parameters/before_id'
+        - $ref: '#/components/parameters/limit'
+      responses:
+        '200':
+          description: One page.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            traceparent:
+              $ref: '#/components/headers/traceparent'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeliveryPage'
+              example:
+                items:
+                  - id: 9a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d
+                    type: document.updated
+                    created_at: '2026-12-16T10:00:03.001200Z'
+                    status: delivered
+                    attempts: 1
+                    delivered_at: '2026-12-16T10:00:03.204100Z'
+                    last_error: null
+                    next_attempt_at: null
+                    data:
+                      id: 0d8c5e7a-1b2c-4d3e-8f9a-0b1c2d3e4f5a
+                      event: delivered
+                      state: delivered
+                      fta_state: reported
+                      status: delivered
+                      detail: MLS AP
+                next_before: '2026-12-16T10:00:03.001200Z'
+                next_before_id: 9a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/archive/export:
+    get:
+      tags: [Archive and usage]
+      operationId: exportArchive
+      summary: Export the archive
+      description: |
+        Every document the company sent or received in the range, in the order the service received them, as
+        NDJSON: one `ArchiveLine` per line, each ending with a newline. Streamed: the answer starts at once.
+
+        At most two exports of one company run at once (a third gets `429 rate_limited`). An export ends early,
+        the stream cut without a final newline, when the client reads slower than `BODY_MIN_RATE` (default
+        8 KiB/s) or after an hour: export a shorter range then.
+      security:
+        - clientKey: [archive:read]
+        - sandboxKey: [archive:read]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+        - $ref: '#/components/parameters/from'
+        - $ref: '#/components/parameters/to'
+      responses:
+        '200':
+          description: The stream.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            traceparent:
+              $ref: '#/components/headers/traceparent'
+          content:
+            application/x-ndjson:
+              schema:
+                $ref: '#/components/schemas/ArchiveLine'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/sandbox/inbound:
+    post:
+      tags: [Sandbox]
+      operationId: simulateInbound
+      summary: Receive a document in the sandbox
+      description: |
+        Sandbox keys only (a production key gets `403`). Takes a UBL document whose receiver is one of the
+        company's participants, as if another access point had sent it. It then flows like a real received
+        document: validation (a refused one is `rejected`, with MLS `RE` to the sender), the `document.received`
+        webhook, the report to the simulated FTA, and the MLS `AP` once the company acknowledges it (`AB` after
+        ten minutes otherwise). A sender of `0235:1999999903` gets the report refused.
+
+        With an `Idempotency-Key` a repeat is the same message again: `200` with the document it stored, never a
+        second one.
+      security:
+        - sandboxKey: [documents:write]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+        - $ref: '#/components/parameters/Idempotency-Key'
+      requestBody:
+        required: true
+        content:
+          application/xml:
+            schema:
+              type: string
+              description: A UBL 2.1 invoice or credit note (UTF-8). `text/xml` is taken too.
+      responses:
+        '202':
+          $ref: '#/components/responses/InboundDocument'
+        '200':
+          $ref: '#/components/responses/InboundDocument'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          description: >-
+            `invalid_document`: the document cannot be read at all (no sender or receiver to route it by). Nothing
+            was stored.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            traceparent:
+              $ref: '#/components/headers/traceparent'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/partner/me:
+    get:
+      tags: [Partner]
+      operationId: getPartner
+      summary: The calling partner and key
+      description: Any partner key; use it as a connection test.
+      security:
+        - partnerKey: []
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      responses:
+        '200':
+          description: The partner and the key.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            traceparent:
+              $ref: '#/components/headers/traceparent'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartnerMe'
+              example:
+                partner_id: 5c4b3a29-1807-4f6e-9d5c-4b3a29180706
+                name: Demo ERP Partner
+                key_id: 4e5f6a7b8c9d
+                scopes: [clients:read, clients:write, keys:write, webhooks:write]
+                production_allowed: false
+                grantable_scopes: [documents:write, documents:read, participants:write, participants:read, webhooks:write, archive:read]
+                webhook_url: null
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/partner/clients:
+    post:
+      tags: [Partner clients]
+      operationId: createClient
+      summary: Create a client company
+      description: >-
+        `sandbox` defaults to `true`. A production client (`"sandbox": false`) needs the operator's permission for
+        this partner (`production_allowed`; `403` otherwise). A client never changes between sandbox and
+        production.
+      security:
+        - partnerKey: [clients:write]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NewClient'
+            example:
+              name: Oasis Retail (test)
+              sandbox: true
+      responses:
+        '201':
+          $ref: '#/components/responses/Client'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/UnreadableJson'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    get:
+      tags: [Partner clients]
+      operationId: listClients
+      summary: List client companies
+      description: This partner's clients, oldest first.
+      security:
+        - partnerKey: [clients:read]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+        - name: sandbox
+          in: query
+          schema:
+            type: boolean
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [active, suspended]
+        - name: after
+          in: query
+          description: '`next_after` of the previous page.'
+          schema:
+            type: string
+            format: uuid
+        - $ref: '#/components/parameters/limit'
+      responses:
+        '200':
+          description: One page.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            traceparent:
+              $ref: '#/components/headers/traceparent'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClientPage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/partner/clients/{id}:
+    parameters:
+      - $ref: '#/components/parameters/ClientId'
+    get:
+      tags: [Partner clients]
+      operationId: getClient
+      summary: One client company
+      security:
+        - partnerKey: [clients:read]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      responses:
+        '200':
+          $ref: '#/components/responses/Client'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    patch:
+      tags: [Partner clients]
+      operationId: renameClient
+      summary: Rename a client company
+      description: Only the name can change; any other field is refused (`422`).
+      security:
+        - partnerKey: [clients:write]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ClientUpdate'
+            example:
+              name: Oasis Retail LLC (test)
+      responses:
+        '200':
+          $ref: '#/components/responses/Client'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/UnreadableJson'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/partner/clients/{id}/suspend:
+    parameters:
+      - $ref: '#/components/parameters/ClientId'
+    post:
+      tags: [Partner clients]
+      operationId: suspendClient
+      summary: Suspend a client company
+      description: >-
+        Every key of the client stops with its next request. Documents already accepted are still sent and
+        reported: they are tax records. No body.
+      security:
+        - partnerKey: [clients:write]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      responses:
+        '200':
+          $ref: '#/components/responses/Client'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/partner/clients/{id}/reactivate:
+    parameters:
+      - $ref: '#/components/parameters/ClientId'
+    post:
+      tags: [Partner clients]
+      operationId: reactivateClient
+      summary: Reactivate a client company
+      description: The client's keys work again. No body.
+      security:
+        - partnerKey: [clients:write]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      responses:
+        '200':
+          $ref: '#/components/responses/Client'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/partner/clients/{id}/keys:
+    parameters:
+      - $ref: '#/components/parameters/ClientId'
+    post:
+      tags: [Partner clients]
+      operationId: issueKey
+      summary: Issue a client key
+      description: >-
+        The key is shown once. A sandbox client's keys start `fasp_test_`. The scopes are the client API's; a
+        partner grants only those the operator allowed it (`grantable_scopes`): anything wider is `403`, an unknown
+        scope `400`.
+      security:
+        - partnerKey: [keys:write]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NewKey'
+            example:
+              scopes: [documents:read]
+              label: reporting
+      responses:
+        '201':
+          description: The new key.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            traceparent:
+              $ref: '#/components/headers/traceparent'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IssuedKey'
+              example:
+                id: 3f2a1b0c9d8e
+                key: fasp_test_3f2a1b0c9d8e_0f1e2d3c…
+                scopes: [documents:read]
+                label: reporting
+                sandbox: true
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/UnreadableJson'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    get:
+      tags: [Partner clients]
+      operationId: listKeys
+      summary: List a client's keys
+      description: Metadata only, revoked keys too, oldest first.
+      security:
+        - partnerKey: [clients:read]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      responses:
+        '200':
+          description: The keys.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            traceparent:
+              $ref: '#/components/headers/traceparent'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KeyList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/partner/clients/{id}/keys/{key_id}:
+    parameters:
+      - $ref: '#/components/parameters/ClientId'
+      - $ref: '#/components/parameters/KeyId'
+    delete:
+      tags: [Partner clients]
+      operationId: revokeKey
+      summary: Revoke a client key
+      description: Revoked at once. `404` for a key that is already revoked.
+      security:
+        - partnerKey: [keys:write]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      responses:
+        '204':
+          $ref: '#/components/responses/NoContent'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/partner/clients/{id}/keys/{key_id}/rotate:
+    parameters:
+      - $ref: '#/components/parameters/ClientId'
+      - $ref: '#/components/parameters/KeyId'
+    post:
+      tags: [Partner clients]
+      operationId: rotateKey
+      summary: Rotate a client key
+      description: >-
+        A new key with the old one's scopes and label; the old key keeps working `grace_seconds` (0 to 604800,
+        default 0). The body is optional: an empty body is a rotation without grace. The scopes are checked again,
+        so a key cannot outlive a narrowing of what the partner may grant (`403`). A body that is not the expected
+        JSON is `400`.
+      security:
+        - partnerKey: [keys:write]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Rotation'
+            example:
+              grace_seconds: 3600
+      responses:
+        '201':
+          description: The new key.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            traceparent:
+              $ref: '#/components/headers/traceparent'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RotatedKey'
+              example:
+                id: 7c6b5a4f3e2d
+                key: fasp_test_7c6b5a4f3e2d_a1b2c3d4…
+                scopes: [documents:read]
+                label: reporting
+                sandbox: true
+                replaces: 3f2a1b0c9d8e
+                replaced_key_works_until: '2026-12-16T11:00:00.000000Z'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/partner/clients/{id}/participants:
+    parameters:
+      - $ref: '#/components/parameters/ClientId'
+    post:
+      tags: [Partner clients]
+      operationId: submitParticipant
+      summary: Submit a participant for a client
+      description: >-
+        As `POST /v1/participants` for the client. A production client's participant is `unverified` until the
+        operator verifies it; a sandbox client's is usable at once. `evidence` is for the operator who verifies it:
+        any JSON object of at most 8 KiB, kept sealed (never document scans).
+      security:
+        - partnerKey: [clients:write]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PartnerParticipant'
+            example:
+              identifier: '0235:1007654321'
+              name: Oasis Retail LLC
+              country: AE
+              evidence:
+                trn_certificate: EmaraTax TRN certificate 100765432100003
+                trade_licence: CN-998877, Abu Dhabi DED
+                signatory: Ahmed Al Mansoori, Finance Manager
+      responses:
+        '201':
+          $ref: '#/components/responses/Participant'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/UnreadableJson'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    get:
+      tags: [Partner clients]
+      operationId: listClientParticipants
+      summary: List a client's participants
+      description: Every participant of the client, oldest first, removed and refused ones too (`deleted`, with the reason).
+      security:
+        - partnerKey: [clients:read]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      responses:
+        '200':
+          $ref: '#/components/responses/ParticipantList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/partner/clients/{id}/usage:
+    parameters:
+      - $ref: '#/components/parameters/ClientId'
+    get:
+      tags: [Partner clients]
+      operationId: getClientUsage
+      summary: One client's documents per period
+      description: As `GET /v1/usage` answers it for the client.
+      security:
+        - partnerKey: [clients:read]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+        - $ref: '#/components/parameters/from'
+        - $ref: '#/components/parameters/to'
+        - $ref: '#/components/parameters/period'
+      responses:
+        '200':
+          $ref: '#/components/responses/Usage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/partner/usage:
+    get:
+      tags: [Partner]
+      operationId: getPartnerUsage
+      summary: Every client's documents in a range
+      description: Every client of this partner, oldest first, with its counts in the range, and the total.
+      security:
+        - partnerKey: [clients:read]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+        - $ref: '#/components/parameters/from'
+        - $ref: '#/components/parameters/to'
+      responses:
+        '200':
+          description: The counts.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            traceparent:
+              $ref: '#/components/headers/traceparent'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartnerUsage'
+              example:
+                from: '2026-12-01'
+                to: '2027-01-01'
+                clients:
+                  - client_id: 3b2f6c1e-8a4d-4f0b-9c7e-2d1a5b6c7d8e
+                    name: Falcon Trading (sandbox)
+                    sandbox: true
+                    outbound: 12
+                    outbound_rejected: 1
+                    inbound: 3
+                    inbound_rejected: 0
+                total:
+                  outbound: 12
+                  outbound_rejected: 1
+                  inbound: 3
+                  inbound_rejected: 0
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/partner/webhook:
+    put:
+      tags: [Partner]
+      operationId: setPartnerWebhook
+      summary: Set the partner webhook URL
+      description: >-
+        Sets the URL that gets events about this partner's clients and returns a new signing `secret`, shown once.
+        Deliveries are signed and retried like a company's, with the partner's own secret; a company's webhook
+        never gets partner events and the reverse. Events are described under `webhooks`.
+      security:
+        - partnerKey: [webhooks:write]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      requestBody:
+        $ref: '#/components/requestBodies/WebhookUrl'
+      responses:
+        '200':
+          $ref: '#/components/responses/WebhookSecret'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/UnreadableJson'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    delete:
+      tags: [Partner]
+      operationId: deletePartnerWebhook
+      summary: Remove the partner webhook
+      security:
+        - partnerKey: [webhooks:write]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      responses:
+        '204':
+          $ref: '#/components/responses/NoContent'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+webhooks:
+  document.updated:
+    post:
+      tags: [Webhooks]
+      operationId: onDocumentUpdated
+      security: []
+      summary: A document changed state
+      description: Every state change of one of the company's documents, sent or received.
+      parameters:
+        - $ref: '#/components/parameters/X-ASP-Event'
+        - $ref: '#/components/parameters/X-ASP-Delivery'
+        - $ref: '#/components/parameters/X-ASP-Signature'
+        - $ref: '#/components/parameters/traceparent'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DocumentUpdatedEvent'
+            example:
+              id: 9a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d
+              type: document.updated
+              created_at: '2026-12-16T10:00:04.512345Z'
+              data:
+                id: 0d8c5e7a-1b2c-4d3e-8f9a-0b1c2d3e4f5a
+                event: fta_accepted
+                state: delivered
+                fta_state: accepted
+                status: delivered
+                detail: MLS AP
+      responses:
+        2XX:
+          $ref: '#/components/responses/WebhookReceived'
+  document.received:
+    post:
+      tags: [Webhooks]
+      operationId: onDocumentReceived
+      security: []
+      summary: A document arrived for one of the company's participants
+      description: A new received document passed validation. Fetch it with `GET /v1/documents/{id}`, then acknowledge it.
+      parameters:
+        - $ref: '#/components/parameters/X-ASP-Event'
+        - $ref: '#/components/parameters/X-ASP-Delivery'
+        - $ref: '#/components/parameters/X-ASP-Signature'
+        - $ref: '#/components/parameters/traceparent'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DocumentReceivedEvent'
+            example:
+              id: 2b3c4d5e-6f70-4812-9a3b-4c5d6e7f8091
+              type: document.received
+              created_at: '2026-12-16T10:00:01.300000Z'
+              data:
+                id: 4e5f6071-8293-4a4b-9c5d-6e7f80919a2b
+                sender: '0235:1001234567'
+                receiver: '0235:1007654321'
+      responses:
+        2XX:
+          $ref: '#/components/responses/WebhookReceived'
+  webhook.test:
+    post:
+      tags: [Webhooks]
+      operationId: onWebhookTest
+      security: []
+      summary: A test delivery
+      description: Sent by `POST /v1/webhook/test`, once, never retried.
+      parameters:
+        - $ref: '#/components/parameters/X-ASP-Event'
+        - $ref: '#/components/parameters/X-ASP-Delivery'
+        - $ref: '#/components/parameters/X-ASP-Signature'
+        - $ref: '#/components/parameters/traceparent'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WebhookTestEvent'
+            example:
+              id: 9a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d
+              type: webhook.test
+              created_at: '2026-12-16T10:00:00.000000Z'
+              data:
+                message: a test delivery; no document changed
+      responses:
+        2XX:
+          $ref: '#/components/responses/WebhookReceived'
+  key.created:
+    post:
+      tags: [Partner]
+      operationId: onKeyCreated
+      security: []
+      summary: A client key was issued (partner webhook)
+      description: >-
+        A key of one of the partner's clients was issued, by the partner or the operator. One the partner did not
+        issue is the first sign of a leaked partner key.
+      parameters:
+        - $ref: '#/components/parameters/X-ASP-Event'
+        - $ref: '#/components/parameters/X-ASP-Delivery'
+        - $ref: '#/components/parameters/X-ASP-Signature'
+        - $ref: '#/components/parameters/traceparent'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/KeyCreatedEvent'
+            example:
+              id: 1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d
+              type: key.created
+              created_at: '2026-12-16T09:00:00.000000Z'
+              data:
+                client_id: 3b2f6c1e-8a4d-4f0b-9c7e-2d1a5b6c7d8e
+                key_id: 3f2a1b0c9d8e
+                scopes: [documents:read]
+      responses:
+        2XX:
+          $ref: '#/components/responses/WebhookReceived'
+  key.revoked:
+    post:
+      tags: [Partner]
+      operationId: onKeyRevoked
+      security: []
+      summary: A client key was revoked (partner webhook)
+      description: A key was revoked, or rotated (then `revoked_at` is the end of the grace period).
+      parameters:
+        - $ref: '#/components/parameters/X-ASP-Event'
+        - $ref: '#/components/parameters/X-ASP-Delivery'
+        - $ref: '#/components/parameters/X-ASP-Signature'
+        - $ref: '#/components/parameters/traceparent'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/KeyRevokedEvent'
+            example:
+              id: 2a3b4c5d-6e7f-4a8b-9c0d-1e2f3a4b5c6d
+              type: key.revoked
+              created_at: '2026-12-16T10:00:00.000000Z'
+              data:
+                client_id: 3b2f6c1e-8a4d-4f0b-9c7e-2d1a5b6c7d8e
+                key_id: 3f2a1b0c9d8e
+                revoked_at: '2026-12-16T11:00:00.000000Z'
+      responses:
+        2XX:
+          $ref: '#/components/responses/WebhookReceived'
+  client.suspended:
+    post:
+      tags: [Partner]
+      operationId: onClientSuspended
+      security: []
+      summary: A client was suspended (partner webhook)
+      description: By the partner or the operator.
+      parameters:
+        - $ref: '#/components/parameters/X-ASP-Event'
+        - $ref: '#/components/parameters/X-ASP-Delivery'
+        - $ref: '#/components/parameters/X-ASP-Signature'
+        - $ref: '#/components/parameters/traceparent'
+      requestBody:
+        $ref: '#/components/requestBodies/ClientEvent'
+      responses:
+        2XX:
+          $ref: '#/components/responses/WebhookReceived'
+  client.reactivated:
+    post:
+      tags: [Partner]
+      operationId: onClientReactivated
+      security: []
+      summary: A client was reactivated (partner webhook)
+      description: By the partner or the operator.
+      parameters:
+        - $ref: '#/components/parameters/X-ASP-Event'
+        - $ref: '#/components/parameters/X-ASP-Delivery'
+        - $ref: '#/components/parameters/X-ASP-Signature'
+        - $ref: '#/components/parameters/traceparent'
+      requestBody:
+        $ref: '#/components/requestBodies/ClientEvent'
+      responses:
+        2XX:
+          $ref: '#/components/responses/WebhookReceived'
+  participant.verified:
+    post:
+      tags: [Partner]
+      operationId: onParticipantVerified
+      security: []
+      summary: The operator verified a participant (partner webhook)
+      parameters:
+        - $ref: '#/components/parameters/X-ASP-Event'
+        - $ref: '#/components/parameters/X-ASP-Delivery'
+        - $ref: '#/components/parameters/X-ASP-Signature'
+        - $ref: '#/components/parameters/traceparent'
+      requestBody:
+        $ref: '#/components/requestBodies/ParticipantEvent'
+      responses:
+        2XX:
+          $ref: '#/components/responses/WebhookReceived'
+  participant.registered:
+    post:
+      tags: [Partner]
+      operationId: onParticipantRegistered
+      security: []
+      summary: A participant is registered in the SMP and the SML (partner webhook)
+      parameters:
+        - $ref: '#/components/parameters/X-ASP-Event'
+        - $ref: '#/components/parameters/X-ASP-Delivery'
+        - $ref: '#/components/parameters/X-ASP-Signature'
+        - $ref: '#/components/parameters/traceparent'
+      requestBody:
+        $ref: '#/components/requestBodies/ParticipantEvent'
+      responses:
+        2XX:
+          $ref: '#/components/responses/WebhookReceived'
+  participant.failed:
+    post:
+      tags: [Partner]
+      operationId: onParticipantFailed
+      security: []
+      summary: A participant's SML registration failed for good (partner webhook)
+      parameters:
+        - $ref: '#/components/parameters/X-ASP-Event'
+        - $ref: '#/components/parameters/X-ASP-Delivery'
+        - $ref: '#/components/parameters/X-ASP-Signature'
+        - $ref: '#/components/parameters/traceparent'
+      requestBody:
+        $ref: '#/components/requestBodies/ParticipantEvent'
+      responses:
+        2XX:
+          $ref: '#/components/responses/WebhookReceived'
+  participant.rejected:
+    post:
+      tags: [Partner]
+      operationId: onParticipantRejected
+      security: []
+      summary: The operator refused a participant (partner webhook)
+      parameters:
+        - $ref: '#/components/parameters/X-ASP-Event'
+        - $ref: '#/components/parameters/X-ASP-Delivery'
+        - $ref: '#/components/parameters/X-ASP-Signature'
+        - $ref: '#/components/parameters/traceparent'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ParticipantRejectedEvent'
+            example:
+              id: 3a4b5c6d-7e8f-4a9b-8c1d-2e3f4a5b6c7d
+              type: participant.rejected
+              created_at: '2026-12-16T12:00:00.000000Z'
+              data:
+                client_id: 3b2f6c1e-8a4d-4f0b-9c7e-2d1a5b6c7d8e
+                participant_id: 6c7d8e9f-0a1b-4c2d-9e3f-4a5b6c7d8e9f
+                identifier: '0235:1007654321'
+                reason: the TRN certificate names another company
+      responses:
+        2XX:
+          $ref: '#/components/responses/WebhookReceived'
+  quota.reached:
+    post:
+      tags: [Partner]
+      operationId: onQuotaReached
+      security: []
+      summary: A sandbox client used its daily quota (partner webhook)
+      description: At most once a day per client.
+      parameters:
+        - $ref: '#/components/parameters/X-ASP-Event'
+        - $ref: '#/components/parameters/X-ASP-Delivery'
+        - $ref: '#/components/parameters/X-ASP-Signature'
+        - $ref: '#/components/parameters/traceparent'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/QuotaReachedEvent'
+            example:
+              id: 4a5b6c7d-8e9f-4a0b-9c2d-3e4f5a6b7c8d
+              type: quota.reached
+              created_at: '2026-12-16T13:00:00.000000Z'
+              data:
+                client_id: 3b2f6c1e-8a4d-4f0b-9c7e-2d1a5b6c7d8e
+                quota: 1000
+                window_hours: 24
+      responses:
+        2XX:
+          $ref: '#/components/responses/WebhookReceived'
+components:
+  securitySchemes:
+    clientKey:
+      type: http
+      scheme: bearer
+      bearerFormat: fasp_<key id>_<secret>
+      description: >-
+        A production client key, for one company. Created by the operator (`fiscenvo-asp key-create`) or by the
+        company's partner.
+    sandboxKey:
+      type: http
+      scheme: bearer
+      bearerFormat: fasp_test_<key id>_<secret>
+      description: >-
+        A sandbox client key, for one sandbox company: the client API on a simulated network. Created by the
+        operator or by the company's partner.
+    partnerKey:
+      type: http
+      scheme: bearer
+      bearerFormat: fasp_partner_<key id>_<secret>
+      description: A partner key, for `/v1/partner/*` only. Created by the operator (`fiscenvo-asp partner-key-create`).
+  headers:
+    X-Request-Id:
+      description: The request's trace id. Quote it when you report a problem.
+      schema:
+        type: string
+        pattern: '^[0-9a-f]{32}$'
+    traceparent:
+      description: The W3C trace context of this request's span in the service.
+      schema:
+        type: string
+        pattern: '^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$'
+    Retry-After:
+      description: Seconds to wait before retrying.
+      schema:
+        type: integer
+        minimum: 0
+      example: 5
+    Cache-Control-public:
+      description: The answer may be cached.
+      schema:
+        type: string
+        const: public, max-age=3600
+  parameters:
+    traceparent:
+      name: traceparent
+      in: header
+      description: Your W3C trace context, to join our trace. A malformed one starts a new trace.
+      schema:
+        type: string
+      example: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+    Idempotency-Key:
+      name: Idempotency-Key
+      in: header
+      description: >-
+        Recommended. Your id of this request, for example the document's UUID; at most 200 bytes after trimming
+        (`400` above). A repeat with the same key and body returns the first request's document (`200`); the same
+        key with another body is `409`.
+      schema:
+        type: string
+        maxLength: 200
+      example: 6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d
+    DocumentId:
+      name: id
+      in: path
+      required: true
+      description: The document's id. Anything that is not an id of this company's document is `404`.
+      schema:
+        type: string
+        format: uuid
+    ClientId:
+      name: id
+      in: path
+      required: true
+      description: The client's id. A client of another partner is `404`, as is one that does not exist.
+      schema:
+        type: string
+        format: uuid
+    KeyId:
+      name: key_id
+      in: path
+      required: true
+      description: The key id (the 12 hex characters after the prefix).
+      schema:
+        type: string
+      example: 3f2a1b0c9d8e
+    before:
+      name: before
+      in: query
+      description: '`next_before` of the previous page (RFC 3339): items strictly older.'
+      schema:
+        type: string
+        format: date-time
+    before_id:
+      name: before_id
+      in: query
+      description: >-
+        `next_before_id` of the previous page; goes with `before` (`400` alone). Steps over items created at the
+        same time as the last one seen.
+      schema:
+        type: string
+        format: uuid
+    limit:
+      name: limit
+      in: query
+      description: Items per page, 1 to 200; values outside are brought into that range.
+      schema:
+        type: integer
+        default: 50
+    from:
+      name: from
+      in: query
+      required: true
+      description: The first day (UTC), inclusive.
+      schema:
+        type: string
+        format: date
+      example: '2026-12-01'
+    to:
+      name: to
+      in: query
+      required: true
+      description: The day after the last one (UTC), exclusive; at most 366 days after `from`.
+      schema:
+        type: string
+        format: date
+      example: '2027-01-01'
+    period:
+      name: period
+      in: query
+      description: Weeks start on Monday.
+      schema:
+        type: string
+        enum: [day, week, month]
+        default: month
+    X-ASP-Event:
+      name: X-ASP-Event
+      in: header
+      required: true
+      description: The event type, as in the body's `type`.
+      schema:
+        type: string
+    X-ASP-Delivery:
+      name: X-ASP-Delivery
+      in: header
+      required: true
+      description: The event's id, as in the body's `id`. The same on every attempt; use it to drop repeats.
+      schema:
+        type: string
+        format: uuid
+    X-ASP-Signature:
+      name: X-ASP-Signature
+      in: header
+      required: true
+      description: |
+        `t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>`, with the webhook's secret (`whsec_…`,
+        from `PUT /v1/webhook` or `PUT /v1/partner/webhook`). To verify: compute the HMAC over the exact bytes
+        received, compare it with `v1` in constant time, and reject a `t` more than 5 minutes from your clock
+        (replay window). Answer `2xx` within 15 seconds; anything else is retried with backoff (30 seconds doubling
+        to 6 hours, up to 15 attempts). Deliveries may arrive out of order and, rarely, twice.
+      schema:
+        type: string
+        pattern: '^t=[0-9]+,v1=[0-9a-f]{64}$'
+      example: t=1765879200,v1=5d41402abc4b2a76b9719d911017c5925d41402abc4b2a76b9719d911017c592
+  requestBodies:
+    Document:
+      required: true
+      description: >-
+        The PINT AE invoice or credit note as UBL 2.1 (`application/xml` or `text/xml`, UTF-8), or the JSON
+        document (`application/json`). At most `MAX_DOCUMENT_BYTES`.
+      content:
+        application/xml:
+          schema:
+            type: string
+            description: >-
+              A UBL 2.1 Invoice or CreditNote following PINT AE (1.0.5, or the legacy 1.0.4). A complete example is
+              `crates/asp/tests/fixtures/invoice.xml` in the repository.
+        application/json:
+          schema:
+            $ref: json-document.schema.json
+          examples:
+            standard_invoice:
+              summary: A standard tax invoice
+              value:
+                kind: invoice
+                number: INV-2026-0001
+                uuid: 6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d
+                issue_date: '2026-12-15'
+                issue_time: '10:30:00+04:00'
+                due_date: '2027-01-14'
+                currency: AED
+                buyer_reference: PO-7781
+                seller:
+                  name: Falcon Trading L.L.C
+                  trade_name: Falcon Trading
+                  endpoint: '0235:1001234567'
+                  trn: '100123456700003'
+                  legal_registration:
+                    id: '1234567'
+                    type: TL
+                    authority: Dubai Department of Economy and Tourism
+                  address:
+                    street: Sheikh Zayed Road
+                    city: Dubai
+                    subdivision: DXB
+                    line: Tower 1, Office 1203
+                    country: AE
+                  contact:
+                    telephone: '+97143001234'
+                    email: billing@falcon.example
+                buyer:
+                  name: Oasis Retail LLC
+                  trade_name: Oasis Retail
+                  endpoint: '0235:1007654321'
+                  trn: '100765432100003'
+                  legal_registration:
+                    id: CN-998877
+                    type: TL
+                    authority: Abu Dhabi DED
+                  address:
+                    street: Corniche Road
+                    city: Abu Dhabi
+                    subdivision: AUH
+                    country: AE
+                payment_means:
+                  - code: '30'
+                    account:
+                      id: AE070331234567890123456
+                lines:
+                  - quantity: 4
+                    unit_code: HUR
+                    price: '250'
+                    item:
+                      name: Installation service
+                      description: Installation service
+                      type: S
+                      service_accounting_code: '998313'
+                    vat:
+                      category: S
+                      rate: 5
+                totals:
+                  total_without_vat: '1000.00'
+                  vat_total: '50.00'
+                  amount_due: '1050.00'
+    WebhookUrl:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/WebhookUrl'
+          example:
+            url: https://erp.example.com/hooks/asp
+    ClientEvent:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ClientEvent'
+          example:
+            id: 5a6b7c8d-9e0f-4a1b-8c3d-4e5f6a7b8c9d
+            type: client.suspended
+            created_at: '2026-12-16T14:00:00.000000Z'
+            data:
+              client_id: 3b2f6c1e-8a4d-4f0b-9c7e-2d1a5b6c7d8e
+    ParticipantEvent:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ParticipantEvent'
+          example:
+            id: 6a7b8c9d-0e1f-4a2b-9c4d-5e6f7a8b9c0d
+            type: participant.registered
+            created_at: '2026-12-16T12:00:05.000000Z'
+            data:
+              client_id: 3b2f6c1e-8a4d-4f0b-9c7e-2d1a5b6c7d8e
+              participant_id: 6c7d8e9f-0a1b-4c2d-9e3f-4a5b6c7d8e9f
+              identifier: '0235:1007654321'
+              status: registered
+              status_detail: null
+  responses:
+    BadRequest:
+      description: '`bad_request`: a malformed value, query string or body. The message names it.'
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+        traceparent:
+          $ref: '#/components/headers/traceparent'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: bad_request
+            message: before must be an RFC 3339 time
+    Unauthorized:
+      description: >-
+        `unauthorized`: no key, a malformed, unknown, revoked or wrong key, a key of another kind, or a key of a
+        suspended company or disabled partner. Always the same answer.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+        traceparent:
+          $ref: '#/components/headers/traceparent'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: unauthorized
+            message: a valid API key is required
+    Forbidden:
+      description: '`forbidden`: the key lacks the scope, or the account may not do this. The message says which.'
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+        traceparent:
+          $ref: '#/components/headers/traceparent'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: forbidden
+            message: this API key lacks the documents:write scope
+    NotFound:
+      description: >-
+        `not_found`: nothing with this id in this account, which includes another account's resources and ids
+        that are malformed.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+        traceparent:
+          $ref: '#/components/headers/traceparent'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: not_found
+            message: not found
+    Conflict:
+      description: '`conflict`: the request conflicts with what is stored. The message says with what.'
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+        traceparent:
+          $ref: '#/components/headers/traceparent'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: conflict
+            message: this Idempotency-Key was already used for a different document
+    PayloadTooLarge:
+      description: >-
+        `payload_too_large`: the body (or, for a JSON document, the UBL written from it) is over its limit. A
+        declared body up to four times the limit is read first so that the answer arrives; if it cannot be read in
+        time the answer is an empty `413` and the connection is closed. Not worth retrying.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+        traceparent:
+          $ref: '#/components/headers/traceparent'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: payload_too_large
+            message: the body is 30000000 bytes; at most 20971520 are accepted
+    UnsupportedMediaType:
+      description: '`unsupported_media_type`: another `Content-Type` than the call takes.'
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+        traceparent:
+          $ref: '#/components/headers/traceparent'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: unsupported_media_type
+            message: send the UBL document as application/xml, or the JSON document as application/json
+    UnreadableJson:
+      description: >-
+        `bad_request` with status 422: the body is JSON but not the expected object (a missing field, a wrong type,
+        or a field the call does not take where it refuses unknown fields). Nothing was changed.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+        traceparent:
+          $ref: '#/components/headers/traceparent'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: bad_request
+            message: 'Failed to deserialize the JSON body into the target type: missing field `name` at line 1 column 2'
+    RateLimited:
+      description: >-
+        `rate_limited`: over the key's per-minute limit, too many requests of the account in progress, or (where
+        the call says so) a limit of its own. `quota_exceeded`: a sandbox company stored its daily number of
+        documents (`POST /v1/documents`, `POST /v1/sandbox/inbound`). No `Retry-After`: wait and retry.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+        traceparent:
+          $ref: '#/components/headers/traceparent'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: rate_limited
+            message: too many requests; retry in a minute
+    Timeout:
+      description: The request took longer than `REQUEST_TIMEOUT_SECS` (body upload included). Plain text.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+        traceparent:
+          $ref: '#/components/headers/traceparent'
+        Retry-After:
+          $ref: '#/components/headers/Retry-After'
+      content:
+        text/plain:
+          schema:
+            type: string
+          example: the request took too long
+    Internal:
+      description: '`internal`: an unexpected failure; details are in the service log under `X-Request-Id`.'
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+        traceparent:
+          $ref: '#/components/headers/traceparent'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: internal
+            message: internal error
+    Unavailable:
+      description: >-
+        Temporarily unavailable; nothing was stored. JSON when a dependency is down (`unavailable`: the database;
+        `storage_unavailable`: the document store; `validation_unavailable`: the validation service). Plain text
+        when the service has too many requests or too much request data at once. Retry after `Retry-After`, with
+        the same `Idempotency-Key` where there is one.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+        traceparent:
+          $ref: '#/components/headers/traceparent'
+        Retry-After:
+          $ref: '#/components/headers/Retry-After'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: unavailable
+            message: the service is temporarily unavailable; nothing was changed, retry later
+        text/plain:
+          schema:
+            type: string
+          example: too many requests at once; retry shortly
+    Accepted:
+      description: Accepted; the rest happens in the background. No body.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+        traceparent:
+          $ref: '#/components/headers/traceparent'
+    NoContent:
+      description: Done. No body.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+        traceparent:
+          $ref: '#/components/headers/traceparent'
+    Xml:
+      description: The XML document.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+        traceparent:
+          $ref: '#/components/headers/traceparent'
+      content:
+        application/xml:
+          schema:
+            type: string
+    Usage:
+      description: The counts per period.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+        traceparent:
+          $ref: '#/components/headers/traceparent'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Usage'
+          example:
+            from: '2026-11-01'
+            to: '2027-01-01'
+            period: month
+            items:
+              - period_start: '2026-12-01'
+                outbound: 120
+                outbound_rejected: 3
+                inbound: 85
+                inbound_rejected: 0
+            total:
+              outbound: 120
+              outbound_rejected: 3
+              inbound: 85
+              inbound_rejected: 0
+    Participant:
+      description: The participant.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+        traceparent:
+          $ref: '#/components/headers/traceparent'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Participant'
+          example:
+            id: 6c7d8e9f-0a1b-4c2d-9e3f-4a5b6c7d8e9f
+            identifier: '0235:1001234567'
+            name: Falcon Trading L.L.C
+            country: AE
+            status: unverified
+            status_detail: null
+            created_at: '2026-12-16T09:00:00.000000Z'
+    ParticipantList:
+      description: The participants.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+        traceparent:
+          $ref: '#/components/headers/traceparent'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ParticipantList'
+          example:
+            items:
+              - id: 6c7d8e9f-0a1b-4c2d-9e3f-4a5b6c7d8e9f
+                identifier: '0235:1001234567'
+                name: Falcon Trading L.L.C
+                country: AE
+                status: registered
+                status_detail: 'sandbox: usable at once, never published to the SMP or the SML'
+                created_at: '2026-12-16T09:00:00.000000Z'
+    WebhookSecret:
+      description: The URL as it will be called, and the new signing secret (shown once).
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+        traceparent:
+          $ref: '#/components/headers/traceparent'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/WebhookSecret'
+          example:
+            url: https://erp.example.com/hooks/asp
+            secret: whsec_8c1f3e5a…
+    Client:
+      description: The client company.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+        traceparent:
+          $ref: '#/components/headers/traceparent'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Client'
+          example:
+            id: 3b2f6c1e-8a4d-4f0b-9c7e-2d1a5b6c7d8e
+            name: Oasis Retail (test)
+            sandbox: true
+            status: active
+            created_at: '2026-12-16T09:00:00.000000Z'
+    InboundDocument:
+      description: >-
+        `202`: stored, and on its way like a received document. `200`: a repeat with the same `Idempotency-Key`,
+        the document the first request stored.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+        traceparent:
+          $ref: '#/components/headers/traceparent'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Document'
+    WebhookReceived:
+      description: Received. Any other answer, or none within 15 seconds, is retried.
+  schemas:
+    Error:
+      type: object
+      required: [error, message]
+      properties:
+        error:
+          type: string
+          description: A stable code; see "Errors" above.
+          enum:
+            - bad_request
+            - unauthorized
+            - forbidden
+            - not_found
+            - conflict
+            - payload_too_large
+            - unsupported_media_type
+            - invalid_document
+            - rate_limited
+            - quota_exceeded
+            - internal
+            - lookup_failed
+            - unavailable
+            - storage_unavailable
+            - validation_unavailable
+        message:
+          type: string
+          description: Safe to show. It never contains document contents or secrets.
+        errors:
+          type: array
+          description: Only with `invalid_document` for a JSON document, one entry per problem.
+          items:
+            $ref: '#/components/schemas/Problem'
+    Problem:
+      type: object
+      description: One reason a document is refused.
+      required: [rule, severity, message]
+      properties:
+        rule:
+          type: string
+          description: >-
+            The PINT AE rule id (`ibr-co-15`, `ibr-167-ae`), our own (`asp-ibt-034`), or for a JSON document
+            `json-syntax`, `json-schema`, `json-value` or `json-total` (docs/JSON-INVOICES.md, "Errors").
+        severity:
+          type: string
+          const: fatal
+        message:
+          type: string
+        path:
+          type: string
+          description: >-
+            JSON documents only: the field the rule is about (`lines[2].vat.category`; `[*]` for an element that
+            could not be singled out; empty for the document as a whole). Absent when the rule concerns no field.
+        expected:
+          type: string
+          description: '`json-total` only: the value we calculated.'
+    State:
+      type: string
+      description: >-
+        The document's Peppol state: `received`, then `validated` or `rejected`; an outbound document then `sent`
+        and `delivered` (or `failed`).
+      enum: [received, validated, rejected, sent, delivered, failed]
+    FtaState:
+      type: string
+      description: >-
+        The FTA report's state: `pending`, `reported` (handed to corner 5), then `accepted`, `rejected` or `failed`;
+        `not_required` for a refused document.
+      enum: [pending, reported, accepted, rejected, failed, not_required]
+    Document:
+      type: object
+      description: An invoice or credit note, sent (`outbound`) or received (`inbound`).
+      required:
+        - id
+        - status
+        - message
+        - direction
+        - state
+        - fta_state
+        - kind
+        - number
+        - uuid
+        - issue_date
+        - sender
+        - receiver
+        - document_type
+        - pint_version
+        - errors
+        - acknowledged_at
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          description: >-
+            One word for client software: `submitted` (accepted, on its way), `accepted` (sent), `delivered`
+            (delivered; for a document only reported to the FTA, reported), `rejected` (refused by validation) or
+            `failed` (sending failed, or the FTA refused or could not take the report).
+          enum: [submitted, accepted, delivered, rejected, failed]
+        message:
+          type: [string, 'null']
+          description: For a `rejected` document, its first error.
+        direction:
+          type: string
+          enum: [outbound, inbound]
+        state:
+          $ref: '#/components/schemas/State'
+        fta_state:
+          $ref: '#/components/schemas/FtaState'
+        kind:
+          type: string
+          description: '`unknown` for a document refused before its kind was read.'
+          enum: [invoice, credit_note, unknown]
+        number:
+          type: [string, 'null']
+          description: The invoice or credit note number (IBT-001).
+        uuid:
+          type: [string, 'null']
+          description: The document's UUID (BTAE-07).
+        issue_date:
+          type: [string, 'null']
+          format: date
+        sender:
+          type: string
+          description: The sender's participant id (`0235:…`); empty for a refused submission.
+        receiver:
+          type: string
+          description: The receiver's participant id; empty for a refused submission.
+        document_type:
+          type: string
+          description: The Peppol document type identifier; empty for a refused submission.
+        pint_version:
+          type: [string, 'null']
+          description: The PINT AE release the document satisfied (`1.0.5`, or the legacy `1.0.4`); `null` when refused.
+        errors:
+          type: [array, 'null']
+          description: Why it was refused; empty otherwise.
+          items:
+            $ref: '#/components/schemas/Problem'
+        acknowledged_at:
+          type: [string, 'null']
+          format: date-time
+          description: When this company acknowledged a received document.
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        events:
+          type: array
+          description: '`GET /v1/documents/{id}` only: every state change, oldest first.'
+          items:
+            $ref: '#/components/schemas/DocumentEvent'
+    DocumentEvent:
+      type: object
+      required: [event, detail, at]
+      properties:
+        event:
+          type: string
+          description: >-
+            The new state (`received`, `validated`, `rejected`, `sent`, `delivered`, `failed`), `fta_` and the new
+            FTA state (`fta_reported`, `fta_accepted`, `fta_rejected`, `fta_failed`, `fta_pending`,
+            `fta_not_required`), or `note` (a detail without a change of state).
+        detail:
+          type: [string, 'null']
+        at:
+          type: string
+          format: date-time
+    DocumentPage:
+      type: object
+      required: [items, next_before, next_before_id]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Document'
+        next_before:
+          type: [string, 'null']
+          format: date-time
+          description: The `created_at` of the last item; `null` on an empty page.
+        next_before_id:
+          type: [string, 'null']
+          format: uuid
+          description: The `id` of the last item; `null` on an empty page.
+    Validation:
+      type: object
+      required: [valid, pint_version, errors]
+      properties:
+        valid:
+          type: boolean
+        pint_version:
+          type: [string, 'null']
+        kind:
+          type: string
+          enum: [invoice, credit_note]
+        number:
+          type: string
+        uuid:
+          type: string
+        issue_date:
+          type: string
+          format: date
+        sender:
+          type: [string, 'null']
+        receiver:
+          type: [string, 'null']
+        document_type:
+          type: string
+        errors:
+          type: array
+          items:
+            $ref: '#/components/schemas/Problem'
+        ubl:
+          type: [string, 'null']
+          description: JSON documents only. The UBL written from it; `null` when it could not be written.
+        totals:
+          description: JSON documents only. Our totals; `null` when the document could not be read.
+          oneOf:
+            - $ref: json-document.schema.json#/$defs/totals
+            - type: 'null'
+    Me:
+      type: object
+      required: [client_id, name, key_id, scopes, webhook_url]
+      properties:
+        client_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        key_id:
+          type: string
+        scopes:
+          type: array
+          items:
+            $ref: '#/components/schemas/ClientScope'
+        webhook_url:
+          type: [string, 'null']
+    ClientScope:
+      type: string
+      enum: [documents:write, documents:read, participants:write, participants:read, webhooks:write, archive:read]
+    NewParticipant:
+      type: object
+      required: [identifier, name]
+      properties:
+        identifier:
+          type: string
+          description: '`0235:` and the company''s 10-digit TIN (it starts with 1): the UAE TIN scheme, Peppol code list 9.8.'
+          pattern: '^0235:1[0-9]{9}$'
+        name:
+          type: string
+          description: 1 to 300 bytes after trimming, no control characters.
+        country:
+          type: string
+          description: ISO 3166-1 alpha-2, any case.
+          default: AE
+    Participant:
+      type: object
+      required: [id, identifier, name, country, status, status_detail, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        identifier:
+          type: string
+        name:
+          type: string
+        country:
+          type: string
+        status:
+          type: string
+          description: >-
+            `unverified` (waiting for the operator), `pending` (verified; the SML registration is queued),
+            `registered` (it sends and receives), `failed`, `deleting`, `deleted` (removed, or refused by the
+            operator with the reason in `status_detail`), `delete_failed`. A sandbox participant is `registered`.
+          enum: [unverified, pending, registered, failed, deleting, deleted, delete_failed]
+        status_detail:
+          type: [string, 'null']
+        created_at:
+          type: string
+          format: date-time
+    ParticipantList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Participant'
+    Lookup:
+      type: object
+      required: [participant, reachable, document_type]
+      properties:
+        participant:
+          type: string
+        reachable:
+          type: boolean
+        endpoint:
+          type: string
+          description: The receiver's AS4 endpoint (when reachable).
+        access_point:
+          type: [string, 'null']
+          description: The common name of the access point's certificate (when reachable).
+        certificate:
+          type: object
+          description: The access point's certificate (when reachable).
+          required: [subject, issuer, serial, not_before, not_after]
+          properties:
+            subject:
+              type: string
+            issuer:
+              type: string
+            serial:
+              type: string
+              description: Decimal.
+            not_before:
+              type: [string, 'null']
+              format: date-time
+            not_after:
+              type: [string, 'null']
+              format: date-time
+        reason:
+          type: string
+          description: Why it is not reachable.
+        document_type:
+          type: string
+          description: The document type identifier looked up.
+        smp:
+          type: string
+          description: Through the Peppol SML only; the SMP the SML names.
+        document_types:
+          type: array
+          description: Through the Peppol SML only; every document type the receiver registered there.
+          items:
+            type: string
+        sandbox:
+          type: boolean
+          const: true
+          description: Sandbox keys only; the answer is simulated.
+    WebhookUrl:
+      type: object
+      required: [url]
+      properties:
+        url:
+          type: string
+          format: uri
+          description: A public `https` URL.
+    WebhookSecret:
+      type: object
+      required: [url, secret]
+      properties:
+        url:
+          type: string
+        secret:
+          type: string
+          description: '`whsec_` and 64 hex characters. Shown once.'
+          pattern: '^whsec_[0-9a-f]'
+    WebhookTest:
+      type: object
+      required: [id, delivered, error, elapsed_ms]
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: The test event's id (in the delivery history and `X-ASP-Delivery`).
+        delivered:
+          type: boolean
+        error:
+          type: [string, 'null']
+          description: 'As `last_error` in the delivery history (`HTTP 500`, `unreachable: …`).'
+        elapsed_ms:
+          type: integer
+          minimum: 0
+    Delivery:
+      type: object
+      required: [id, type, created_at, status, attempts, delivered_at, last_error, next_attempt_at, data]
+      properties:
+        id:
+          type: string
+          format: uuid
+        type:
+          type: string
+          enum: [document.updated, document.received, webhook.test]
+        created_at:
+          type: string
+          format: date-time
+        status:
+          type: string
+          description: >-
+            `delivered`; `pending` (its next attempt at `next_attempt_at`); `failed` (attempts exhausted, a test that
+            failed, or the webhook was removed before delivery).
+          enum: [delivered, pending, failed]
+        attempts:
+          type: integer
+          minimum: 0
+        delivered_at:
+          type: [string, 'null']
+          format: date-time
+        last_error:
+          type: [string, 'null']
+        next_attempt_at:
+          type: [string, 'null']
+          format: date-time
+        data:
+          type: [object, 'null']
+          description: The event's `data` for a key with `documents:read`; `null` otherwise.
+    DeliveryPage:
+      type: object
+      required: [items, next_before, next_before_id]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Delivery'
+        next_before:
+          type: [string, 'null']
+          format: date-time
+        next_before_id:
+          type: [string, 'null']
+          format: uuid
+    Counts:
+      type: object
+      required: [outbound, outbound_rejected, inbound, inbound_rejected]
+      properties:
+        outbound:
+          type: integer
+          minimum: 0
+        outbound_rejected:
+          type: integer
+          minimum: 0
+        inbound:
+          type: integer
+          minimum: 0
+        inbound_rejected:
+          type: integer
+          minimum: 0
+    Usage:
+      type: object
+      required: [from, to, period, items, total]
+      properties:
+        from:
+          type: string
+          format: date
+        to:
+          type: string
+          format: date
+        period:
+          type: string
+          enum: [day, week, month]
+        items:
+          type: array
+          items:
+            type: object
+            required: [period_start, outbound, outbound_rejected, inbound, inbound_rejected]
+            properties:
+              period_start:
+                type: string
+                format: date
+              outbound:
+                type: integer
+              outbound_rejected:
+                type: integer
+              inbound:
+                type: integer
+              inbound_rejected:
+                type: integer
+        total:
+          $ref: '#/components/schemas/Counts'
+    ArchiveLine:
+      type: object
+      description: One document of an archive export, with its records (base64) and every event.
+      required:
+        - id
+        - direction
+        - state
+        - fta_state
+        - number
+        - sender
+        - receiver
+        - created_at
+        - document_base64
+        - tdd_base64
+        - receipt_base64
+        - tdd_receipt_base64
+        - pint_version
+        - events
+      properties:
+        id:
+          type: string
+          format: uuid
+        direction:
+          type: string
+          enum: [outbound, inbound]
+        state:
+          $ref: '#/components/schemas/State'
+        fta_state:
+          $ref: '#/components/schemas/FtaState'
+        number:
+          type: [string, 'null']
+        sender:
+          type: string
+        receiver:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        document_base64:
+          type: [string, 'null']
+          contentEncoding: base64
+          description: The UBL document.
+        tdd_base64:
+          type: [string, 'null']
+          contentEncoding: base64
+          description: The Tax Data Document.
+        receipt_base64:
+          type: [string, 'null']
+          contentEncoding: base64
+          description: The receiving access point's AS4 receipt.
+        tdd_receipt_base64:
+          type: [string, 'null']
+          contentEncoding: base64
+          description: Corner 5's receipt for the Tax Data Document.
+        pint_version:
+          type: [string, 'null']
+        events:
+          type: array
+          items:
+            $ref: '#/components/schemas/DocumentEvent'
+    PartnerScope:
+      type: string
+      enum: [clients:read, clients:write, keys:write, webhooks:write]
+    PartnerMe:
+      type: object
+      required: [partner_id, name, key_id, scopes, production_allowed, grantable_scopes, webhook_url]
+      properties:
+        partner_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        key_id:
+          type: string
+        scopes:
+          type: array
+          items:
+            $ref: '#/components/schemas/PartnerScope'
+        production_allowed:
+          type: boolean
+          description: Whether the operator allows this partner to create production clients.
+        grantable_scopes:
+          type: array
+          description: The client scopes this partner may put on client keys.
+          items:
+            $ref: '#/components/schemas/ClientScope'
+        webhook_url:
+          type: [string, 'null']
+    NewClient:
+      type: object
+      required: [name]
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          description: 1 to 300 bytes after trimming, no control characters.
+        sandbox:
+          type: boolean
+          default: true
+    ClientUpdate:
+      type: object
+      required: [name]
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          description: 1 to 300 bytes after trimming, no control characters.
+    Client:
+      type: object
+      required: [id, name, sandbox, status, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        sandbox:
+          type: boolean
+        status:
+          type: string
+          enum: [active, suspended]
+        created_at:
+          type: string
+          format: date-time
+    ClientPage:
+      type: object
+      required: [items, next_after]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Client'
+        next_after:
+          type: [string, 'null']
+          format: uuid
+          description: The `id` of the last item; `null` on an empty page.
+    NewKey:
+      type: object
+      additionalProperties: false
+      properties:
+        scopes:
+          type: array
+          description: Each once; a repeated scope counts once. Default none.
+          items:
+            $ref: '#/components/schemas/ClientScope'
+        label:
+          type: string
+          description: 1 to 100 bytes after trimming, no control characters.
+    IssuedKey:
+      type: object
+      required: [id, key, scopes, label, sandbox]
+      properties:
+        id:
+          type: string
+          description: The key id.
+        key:
+          type: string
+          description: The key itself (the prefix, the key id, `_` and 64 hex characters), shown once.
+          pattern: '^fasp_(test_)?[0-9a-f]{12}_[0-9a-f]'
+        scopes:
+          type: array
+          items:
+            $ref: '#/components/schemas/ClientScope'
+        label:
+          type: [string, 'null']
+        sandbox:
+          type: boolean
+    RotatedKey:
+      type: object
+      required: [id, key, scopes, label, sandbox, replaces, replaced_key_works_until]
+      properties:
+        id:
+          type: string
+        key:
+          type: string
+          description: The new key (the prefix, the key id, `_` and 64 hex characters), shown once.
+          pattern: '^fasp_(test_)?[0-9a-f]{12}_[0-9a-f]'
+        scopes:
+          type: array
+          items:
+            $ref: '#/components/schemas/ClientScope'
+        label:
+          type: [string, 'null']
+        sandbox:
+          type: boolean
+        replaces:
+          type: string
+          description: The old key's id.
+        replaced_key_works_until:
+          type: string
+          format: date-time
+    Rotation:
+      type: object
+      additionalProperties: false
+      properties:
+        grace_seconds:
+          type: integer
+          minimum: 0
+          maximum: 604800
+          default: 0
+    KeyInfo:
+      type: object
+      required: [id, scopes, label, created_at, last_used_at, revoked_at, active]
+      properties:
+        id:
+          type: string
+        scopes:
+          type: array
+          items:
+            $ref: '#/components/schemas/ClientScope'
+        label:
+          type: [string, 'null']
+        created_at:
+          type: string
+          format: date-time
+        last_used_at:
+          type: [string, 'null']
+          format: date-time
+        revoked_at:
+          type: [string, 'null']
+          format: date-time
+          description: When it stopped or stops working (a rotated key works until then).
+        active:
+          type: boolean
+    KeyList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/KeyInfo'
+    PartnerParticipant:
+      type: object
+      required: [identifier, name]
+      additionalProperties: false
+      properties:
+        identifier:
+          type: string
+          pattern: '^0235:1[0-9]{9}$'
+        name:
+          type: string
+        country:
+          type: string
+          default: AE
+        evidence:
+          type: object
+          description: For the operator who verifies the participant; at most 8 KiB, kept sealed.
+    PartnerUsage:
+      type: object
+      required: [from, to, clients, total]
+      properties:
+        from:
+          type: string
+          format: date
+        to:
+          type: string
+          format: date
+        clients:
+          type: array
+          items:
+            type: object
+            required: [client_id, name, sandbox, outbound, outbound_rejected, inbound, inbound_rejected]
+            properties:
+              client_id:
+                type: string
+                format: uuid
+              name:
+                type: string
+              sandbox:
+                type: boolean
+              outbound:
+                type: integer
+              outbound_rejected:
+                type: integer
+              inbound:
+                type: integer
+              inbound_rejected:
+                type: integer
+        total:
+          $ref: '#/components/schemas/Counts'
+    DocumentUpdatedEvent:
+      type: object
+      required: [id, type, created_at, data]
+      properties:
+        id:
+          type: string
+          format: uuid
+        type:
+          const: document.updated
+        created_at:
+          type: string
+          format: date-time
+        data:
+          type: object
+          required: [id, event, state, fta_state, status, detail]
+          properties:
+            id:
+              type: string
+              format: uuid
+              description: The document's id.
+            event:
+              type: string
+              description: The event label, as in the document's `events`.
+            state:
+              $ref: '#/components/schemas/State'
+            fta_state:
+              $ref: '#/components/schemas/FtaState'
+            status:
+              type: string
+              enum: [submitted, accepted, delivered, rejected, failed]
+            detail:
+              type: [string, 'null']
+    DocumentReceivedEvent:
+      type: object
+      required: [id, type, created_at, data]
+      properties:
+        id:
+          type: string
+          format: uuid
+        type:
+          const: document.received
+        created_at:
+          type: string
+          format: date-time
+        data:
+          type: object
+          required: [id, sender, receiver]
+          properties:
+            id:
+              type: string
+              format: uuid
+              description: The document's id.
+            sender:
+              type: string
+            receiver:
+              type: string
+    WebhookTestEvent:
+      type: object
+      required: [id, type, created_at, data]
+      properties:
+        id:
+          type: string
+          format: uuid
+        type:
+          const: webhook.test
+        created_at:
+          type: string
+          format: date-time
+        data:
+          type: object
+          required: [message]
+          properties:
+            message:
+              type: string
+    KeyCreatedEvent:
+      type: object
+      required: [id, type, created_at, data]
+      properties:
+        id:
+          type: string
+          format: uuid
+        type:
+          const: key.created
+        created_at:
+          type: string
+          format: date-time
+        data:
+          type: object
+          required: [client_id, key_id, scopes]
+          properties:
+            client_id:
+              type: string
+              format: uuid
+            key_id:
+              type: string
+            scopes:
+              type: array
+              items:
+                $ref: '#/components/schemas/ClientScope'
+    KeyRevokedEvent:
+      type: object
+      required: [id, type, created_at, data]
+      properties:
+        id:
+          type: string
+          format: uuid
+        type:
+          const: key.revoked
+        created_at:
+          type: string
+          format: date-time
+        data:
+          type: object
+          required: [client_id, key_id, revoked_at]
+          properties:
+            client_id:
+              type: string
+              format: uuid
+            key_id:
+              type: string
+            revoked_at:
+              type: string
+              format: date-time
+    ClientEvent:
+      type: object
+      required: [id, type, created_at, data]
+      properties:
+        id:
+          type: string
+          format: uuid
+        type:
+          type: string
+          enum: [client.suspended, client.reactivated]
+        created_at:
+          type: string
+          format: date-time
+        data:
+          type: object
+          required: [client_id]
+          properties:
+            client_id:
+              type: string
+              format: uuid
+    ParticipantEvent:
+      type: object
+      required: [id, type, created_at, data]
+      properties:
+        id:
+          type: string
+          format: uuid
+        type:
+          type: string
+          enum: [participant.verified, participant.registered, participant.failed]
+        created_at:
+          type: string
+          format: date-time
+        data:
+          type: object
+          required: [client_id, participant_id, identifier, status, status_detail]
+          properties:
+            client_id:
+              type: string
+              format: uuid
+            participant_id:
+              type: string
+              format: uuid
+            identifier:
+              type: string
+            status:
+              type: string
+            status_detail:
+              type: [string, 'null']
+    ParticipantRejectedEvent:
+      type: object
+      required: [id, type, created_at, data]
+      properties:
+        id:
+          type: string
+          format: uuid
+        type:
+          const: participant.rejected
+        created_at:
+          type: string
+          format: date-time
+        data:
+          type: object
+          required: [client_id, participant_id, identifier, reason]
+          properties:
+            client_id:
+              type: string
+              format: uuid
+            participant_id:
+              type: string
+              format: uuid
+            identifier:
+              type: string
+            reason:
+              type: string
+    QuotaReachedEvent:
+      type: object
+      required: [id, type, created_at, data]
+      properties:
+        id:
+          type: string
+          format: uuid
+        type:
+          const: quota.reached
+        created_at:
+          type: string
+          format: date-time
+        data:
+          type: object
+          required: [client_id, quota, window_hours]
+          properties:
+            client_id:
+              type: string
+              format: uuid
+            quota:
+              type: integer
+            window_hours:
+              type: integer

@@ -1,0 +1,15 @@
+[package]
+name = "asp-api"
+version = "0.1.0"
+description = "Fiscenvo-ASP: the client API (/v1), as its own scalable service"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fiscenvo-asp = { path = "../asp" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

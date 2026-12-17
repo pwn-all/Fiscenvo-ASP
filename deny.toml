@@ -1,0 +1,45 @@
+# cargo deny check (CI and scripts/audit.sh): known vulnerabilities, licences, banned or duplicate crates and
+# where crates come from. Exceptions carry their reason and are reviewed with every dependency update.
+
+[graph]
+all-features = false
+
+[advisories]
+# RustSec advisory database: vulnerabilities fail the build; unmaintained and yanked crates too.
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Dependencies: permissive licences only, so the code can be combined with any of them.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "MIT-0",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "BSL-1.0",
+]
+confidence-threshold = 0.9
+
+[licenses.private]
+# Our own crates (AGPL-3.0-or-later, LICENSE) are never published (publish = false): the allow list above is for
+# dependencies, and the private crates are not checked against it.
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Our crates depend on each other by path (never published).
+allow-wildcard-paths = true
+# OpenSSL stays out: TLS is rustls, cryptography RustCrypto and aws-lc-rs (docs/ARCHITECTURE.md).
+deny = [{ crate = "openssl" }, { crate = "openssl-sys" }, { crate = "native-tls" }]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

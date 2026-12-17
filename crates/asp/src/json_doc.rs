@@ -1,0 +1,521 @@
+//! Invoices and credit notes sent as JSON (docs/JSON-INVOICES.md). We read the client's JSON model, compute the
+//! line amounts, VAT breakdown and totals, and write the PINT AE UBL, which then goes through the pipeline of an
+//! XML submission unchanged; the UBL is the tax record, the JSON is not kept.
+mod calc;
+mod locate;
+pub mod model;
+mod write;
+
+use serde::Serialize;
+use uuid::Uuid;
+
+use model::{Document, Kind};
+
+use crate::ubl::Violation;
+
+/// The JSON Schema of the model (also docs/json-document.schema.json, kept identical by a test).
+pub const SCHEMA: &str = include_str!("json_doc/document.schema.json");
+/// A known-good value for every field (some belong to credit notes only, so it is not one valid document): the
+/// values `locate` swaps in, and the field list the schema is tested against.
+pub const FIELDS: &str = include_str!("json_doc/fields.json");
+
+/// Why a JSON document was refused before any UBL existed: `path` names the field (`lines[2].vat.category`; empty
+/// for the document as a whole), `expected` the value we computed when a stated amount differs.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Problem {
+    pub rule: &'static str,
+    pub severity: &'static str,
+    pub message: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected: Option<String>,
+}
+
+impl Problem {
+    pub fn new(path: &str, rule: &'static str, message: impl Into<String>) -> Self {
+        let message = message.into();
+        let message = if path.is_empty() { message } else { format!("{path} {message}") };
+        Problem { rule, severity: "fatal", message, path: path.to_string(), expected: None }
+    }
+
+    fn expected(mut self, value: String) -> Self {
+        self.expected = Some(value);
+        self
+    }
+}
+
+#[derive(Debug)]
+pub enum Refusal {
+    /// Not a valid JSON document: nothing generated, nothing stored.
+    Invalid(Vec<Problem>),
+    /// The generated UBL would be larger than MAX_DOCUMENT_BYTES (its size so far).
+    TooLarge(usize),
+}
+
+pub struct Prepared {
+    pub xml: String,
+    pub totals: model::Totals,
+    /// Amounts at an exact half cent written as PINT AE 1.0.4's artefacts compute them (calc::legacy_round).
+    pub half_cents: Vec<String>,
+}
+
+/// Reads, checks and calculates a JSON document and writes its UBL (at most `limit` bytes).
+pub fn prepare(body: &[u8], limit: usize) -> Result<Prepared, Refusal> {
+    let doc = parse(body).map_err(|p| Refusal::Invalid(vec![p]))?;
+    let mut problems = check(&doc);
+    // Stated totals that follow exact rounding where PINT AE 1.0.4's artefacts round a half cent down are the
+    // client's choice (calc::legacy_round).
+    let computed = match calc::compute(&doc, true) {
+        Err(p) if doc.totals.is_some() && p.iter().all(|x| x.rule == "json-total") => {
+            calc::compute(&doc, false).map_err(|_| p)
+        }
+        other => other,
+    };
+    let computed = match computed {
+        Ok(c) if problems.is_empty() => c,
+        Ok(_) => return Err(Refusal::Invalid(problems)),
+        Err(mut more) => {
+            problems.append(&mut more);
+            return Err(Refusal::Invalid(problems));
+        }
+    };
+    let xml = write::ubl(&doc, &computed, &uuid_for(&doc), limit).map_err(Refusal::TooLarge)?;
+    Ok(Prepared { xml, totals: computed.totals(), half_cents: computed.half_cents })
+}
+
+/// Parses with the path of the first error; a missing, duplicate or unknown field is named in the path.
+fn parse(body: &[u8]) -> Result<Document, Problem> {
+    let de = &mut serde_json::Deserializer::from_slice(body);
+    let parsed: Result<Document, _> = serde_path_to_error::deserialize(&mut *de);
+    let failed = match parsed {
+        Ok(doc) => match de.end() {
+            Ok(()) => return Ok(doc),
+            Err(e) => return Err(Problem::new("", "json-syntax", format!("{e} (after the document)"))),
+        },
+        Err(e) => e,
+    };
+    let syntax =
+        matches!(failed.inner().classify(), serde_json::error::Category::Syntax | serde_json::error::Category::Eof);
+    let message = failed.inner().to_string();
+    let mut path = failed.path().to_string();
+    path = path.trim_end_matches('?').trim_end_matches('.').to_string();
+    if path == "." {
+        path.clear();
+    }
+    for prefix in ["missing field `", "duplicate field `"] {
+        if let Some(field) = message.strip_prefix(prefix).and_then(|m| m.split('`').next()) {
+            path = if path.is_empty() { field.to_string() } else { format!("{path}.{field}") };
+        }
+    }
+    let rule = if syntax { "json-syntax" } else { "json-schema" };
+    let message = if path.is_empty() { message } else { format!("{path}: {message}") };
+    Err(Problem { rule, severity: "fatal", message, path, expected: None })
+}
+
+/// What the schema cannot say: field combinations and forms the UBL needs.
+fn check(doc: &Document) -> Vec<Problem> {
+    let mut p = Vec::new();
+    for (path, party) in [("seller", &doc.seller), ("buyer", &doc.buyer)] {
+        let ok = party.endpoint.as_str().split_once(':').is_some_and(|(s, v)| !s.is_empty() && !v.is_empty());
+        if !ok {
+            p.push(Problem::new(
+                &format!("{path}.endpoint"),
+                "json-value",
+                "must be scheme:identifier, such as 0235:1001234567",
+            ));
+        }
+        if party.contact.as_ref().is_some_and(|c| c.name.is_none() && c.telephone.is_none() && c.email.is_none()) {
+            p.push(Problem::new(&format!("{path}.contact"), "json-schema", "is empty"));
+        }
+    }
+    let invoice = doc.kind == Kind::Invoice;
+    if !invoice && doc.due_date.is_some() {
+        p.push(Problem::new("due_date", "json-schema", "is for invoices only (a credit note has no due date)"));
+    }
+    if invoice && !doc.credit_note_reasons.is_empty() {
+        p.push(Problem::new("credit_note_reasons", "json-schema", "are for credit notes only"));
+    }
+    if doc.sales_order_reference.is_some() && doc.order_reference.is_none() {
+        p.push(Problem::new(
+            "sales_order_reference",
+            "json-schema",
+            "needs order_reference (UBL carries both together)",
+        ));
+    }
+    if doc.contract_value.is_some() && doc.contract_reference.is_none() {
+        p.push(Problem::new("contract_value", "json-schema", "needs contract_reference"));
+    }
+    if doc.lines.is_empty() {
+        p.push(Problem::new("lines", "json-schema", "needs at least one line"));
+    }
+    for (i, l) in doc.lines.iter().enumerate() {
+        if l.period.as_ref().is_some_and(|p| p.start_date.is_none() && p.end_date.is_none()) {
+            p.push(Problem::new(&format!("lines[{i}].period"), "json-schema", "needs start_date or end_date"));
+        }
+    }
+    if doc
+        .billing_period
+        .as_ref()
+        .is_some_and(|b| b.start_date.is_none() && b.end_date.is_none() && b.frequency.is_none())
+    {
+        p.push(Problem::new("billing_period", "json-schema", "needs start_date, end_date or frequency"));
+    }
+    if doc.delivery.as_ref().is_some_and(|d| {
+        d.date.is_none()
+            && d.location.is_none()
+            && d.address.is_none()
+            && d.party_name.is_none()
+            && d.party_id.is_none()
+            && d.incoterms.is_none()
+    }) {
+        p.push(Problem::new("delivery", "json-schema", "is empty"));
+    }
+    for (i, a) in doc.attachments.iter().enumerate() {
+        let path = format!("attachments[{i}]");
+        match (&a.uri, &a.content) {
+            (Some(_), Some(_)) | (None, None) => {
+                p.push(Problem::new(&path, "json-schema", "needs either uri or content (base64), not both"));
+            }
+            (None, Some(_)) => {
+                for (field, v) in [("filename", &a.filename), ("mime_code", &a.mime_code)] {
+                    if v.is_none() {
+                        p.push(Problem::new(&format!("{path}.{field}"), "json-schema", "is required with content"));
+                    }
+                }
+            }
+            (Some(_), None) => {
+                if a.filename.is_some() || a.mime_code.is_some() {
+                    p.push(Problem::new(&path, "json-schema", "filename and mime_code go with content, not uri"));
+                }
+            }
+        }
+    }
+    p
+}
+
+/// Fixed namespace for the UUIDs we derive (BTAE-07) when a document has none.
+const UUID_NAMESPACE: Uuid = Uuid::from_u128(0x6b1e_5d2a_83c4_4f0e_9a71_2c5d_8e3f_4a10);
+
+/// The document's UUID, or one derived from the issuer, the kind and the number: a retry of the same document
+/// gets the same UUID (and so the duplicate check), a new number a new one.
+fn uuid_for(doc: &Document) -> String {
+    if let Some(u) = doc.uuid {
+        return u.hyphenated().to_string();
+    }
+    let issuer = if doc.self_billing { &doc.buyer } else { &doc.seller };
+    let kind = match doc.kind {
+        Kind::Invoice => "invoice",
+        Kind::CreditNote => "credit_note",
+    };
+    let name = format!("{}\n{kind}\n{}", issuer.endpoint.as_str().to_ascii_lowercase(), doc.number.as_str());
+    Uuid::new_v5(&UUID_NAMESPACE, name.as_bytes()).hyphenated().to_string()
+}
+
+/// The errors of a refused JSON submission as the API shows them: each violation with the field it is about
+/// (`path`), where one is known.
+pub fn errors(body: &[u8], violations: &[Violation], version: &'static str) -> serde_json::Value {
+    let paths = locate::locate(body, violations, version);
+    let items = violations.iter().zip(paths).map(|(v, path)| {
+        let mut e = serde_json::json!({ "rule": v.rule, "severity": v.severity, "message": v.message });
+        if let Some(p) = path {
+            e["path"] = p.into();
+        }
+        e
+    });
+    serde_json::Value::Array(items.collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXAMPLES: &[&str] = &["standard-invoice", "credit-note", "foreign-currency"];
+
+    fn dir() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/json")
+    }
+
+    fn rules(xml: &str, version: &str) -> Vec<String> {
+        match crate::ubl::parse(xml) {
+            Ok((u, d)) => crate::pint::check(version, &u, &d),
+            Err(v) => v,
+        }
+        .into_iter()
+        .map(|v| v.rule)
+        .collect()
+    }
+
+    /// Golden files: each example's UBL is fixed (`UPDATE_GOLDEN=1` rewrites them after a deliberate change) and
+    /// valid under both PINT AE versions.
+    #[test]
+    fn examples_give_their_golden_ubl_valid_in_both_versions() {
+        for name in EXAMPLES {
+            let json = std::fs::read(dir().join(format!("{name}.json"))).unwrap();
+            let p = prepare(&json, usize::MAX).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let golden = dir().join(format!("{name}.xml"));
+            if std::env::var("UPDATE_GOLDEN").as_deref() == Ok("1") {
+                std::fs::write(&golden, &p.xml).unwrap();
+            }
+            assert_eq!(
+                p.xml,
+                std::fs::read_to_string(&golden).unwrap(),
+                "{name}: run UPDATE_GOLDEN=1 after a deliberate change"
+            );
+            for v in crate::pint::VERSIONS {
+                assert_eq!(rules(&p.xml, v), Vec::<String>::new(), "{name} under {v}");
+            }
+            assert_eq!(prepare(&json, usize::MAX).unwrap().xml, p.xml, "deterministic");
+        }
+    }
+}
+
+#[cfg(test)]
+mod mapping {
+    use peppol::xml::Document as Xml;
+    use serde_json::{Value, json};
+
+    /// Every value at `path` (local names from the root; `@name` for an attribute of the last element).
+    fn at(xml: &Xml, path: &str) -> Vec<String> {
+        let (elements, attr) = match path.split_once('@') {
+            Some((e, a)) => (e.trim_end_matches('/'), Some(a)),
+            None => (path, None),
+        };
+        let mut nodes = vec![xml.root];
+        for step in elements.split('/') {
+            nodes = nodes
+                .into_iter()
+                .flat_map(|n| xml.children(n).filter(move |c| xml.element(*c).is_some_and(|e| e.local == step)))
+                .collect();
+        }
+        nodes
+            .into_iter()
+            .filter_map(|n| match attr {
+                Some(a) => xml.attr(n, None, a).map(str::to_string),
+                None => Some(xml.text(n)),
+            })
+            .collect()
+    }
+
+    /// The every-field catalogue as one valid invoice: each JSON field lands in its UBL element (one row per
+    /// mapping), and the document passes the current PINT AE rules.
+    #[test]
+    fn every_field_lands_in_its_ubl_element() {
+        let mut d: Value = serde_json::from_str(super::FIELDS).unwrap();
+        d.as_object_mut().unwrap().remove("credit_note_reasons");
+        d["currency"] = json!("USD");
+        let file = d["attachments"][0].clone();
+        d["attachments"] = json!([
+            { "id": file["id"], "description": file["description"], "uri": file["uri"] },
+            { "id": "TS-2", "filename": file["filename"], "mime_code": file["mime_code"], "content": file["content"] },
+        ]);
+        let p = super::prepare(d.to_string().as_bytes(), usize::MAX).unwrap_or_else(|e| panic!("{e:?}"));
+        let xml = Xml::parse(&p.xml).unwrap();
+        let s = |v: &Value| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+        let (seller, buyer) = (&d["seller"], &d["buyer"]);
+        let line = &d["lines"][0];
+        let item = &line["item"];
+        let rows: Vec<(&str, String)> = vec![
+            ("ProfileExecutionID", "00001000".into()),
+            ("ID", s(&d["number"])),
+            ("UUID", s(&d["uuid"])),
+            ("IssueDate", s(&d["issue_date"])),
+            ("IssueTime", s(&d["issue_time"])),
+            ("DueDate", s(&d["due_date"])),
+            ("InvoiceTypeCode", "380".into()),
+            ("Note", s(&d["note"])),
+            ("TaxPointDate", s(&d["tax_point_date"])),
+            ("DocumentCurrencyCode", "USD".into()),
+            ("TaxCurrencyCode", "AED".into()),
+            ("AccountingCost", s(&d["accounting_cost"])),
+            ("BuyerReference", s(&d["buyer_reference"])),
+            ("InvoicePeriod/StartDate", s(&d["billing_period"]["start_date"])),
+            ("InvoicePeriod/EndDate", s(&d["billing_period"]["end_date"])),
+            ("InvoicePeriod/DescriptionCode", s(&d["billing_period"]["frequency"])),
+            ("OrderReference/ID", s(&d["order_reference"])),
+            ("OrderReference/SalesOrderID", s(&d["sales_order_reference"])),
+            ("BillingReference/InvoiceDocumentReference/ID", s(&d["preceding_invoices"][0]["number"])),
+            ("BillingReference/InvoiceDocumentReference/IssueDate", s(&d["preceding_invoices"][0]["issue_date"])),
+            ("DespatchDocumentReference/ID", s(&d["despatch_advice_reference"])),
+            ("ReceiptDocumentReference/ID", s(&d["receipt_advice_reference"])),
+            ("StatementDocumentReference/ID", s(&d["customs_reference"])),
+            ("OriginatorDocumentReference/ID", s(&d["tender_reference"])),
+            ("ContractDocumentReference/ID", s(&d["contract_reference"])),
+            ("ContractDocumentReference/DocumentDescription", s(&d["contract_value"])),
+            ("AdditionalDocumentReference/ID", s(&d["invoiced_object"]["id"])),
+            ("AdditionalDocumentReference/ID/@schemeID", s(&d["invoiced_object"]["scheme"])),
+            ("AdditionalDocumentReference/DocumentTypeCode", "130".into()),
+            ("AdditionalDocumentReference/DocumentDescription", s(&file["description"])),
+            ("AdditionalDocumentReference/Attachment/ExternalReference/URI", s(&file["uri"])),
+            ("AdditionalDocumentReference/Attachment/EmbeddedDocumentBinaryObject", s(&file["content"])),
+            ("AdditionalDocumentReference/Attachment/EmbeddedDocumentBinaryObject/@mimeCode", s(&file["mime_code"])),
+            ("AdditionalDocumentReference/Attachment/EmbeddedDocumentBinaryObject/@filename", s(&file["filename"])),
+            ("AdditionalDocumentReference/DocumentDescription", "3894.69".into()),
+            ("ProjectReference/ID", s(&d["project_reference"])),
+            ("AccountingSupplierParty/Party/EndpointID", "1001234567".into()),
+            ("AccountingSupplierParty/Party/EndpointID/@schemeID", "0235".into()),
+            ("AccountingSupplierParty/Party/PartyIdentification/ID", s(&seller["identifiers"][0]["id"])),
+            ("AccountingSupplierParty/Party/PartyIdentification/ID/@schemeID", s(&seller["identifiers"][0]["scheme"])),
+            ("AccountingSupplierParty/Party/PartyName/Name", s(&seller["trade_name"])),
+            ("AccountingSupplierParty/Party/PostalAddress/StreetName", s(&seller["address"]["street"])),
+            (
+                "AccountingSupplierParty/Party/PostalAddress/AdditionalStreetName",
+                s(&seller["address"]["additional_street"]),
+            ),
+            ("AccountingSupplierParty/Party/PostalAddress/CityName", s(&seller["address"]["city"])),
+            ("AccountingSupplierParty/Party/PostalAddress/PostalZone", s(&seller["address"]["postal_code"])),
+            ("AccountingSupplierParty/Party/PostalAddress/CountrySubentity", s(&seller["address"]["subdivision"])),
+            ("AccountingSupplierParty/Party/PostalAddress/AddressLine/Line", s(&seller["address"]["line"])),
+            ("AccountingSupplierParty/Party/PostalAddress/Country/IdentificationCode", "AE".into()),
+            ("AccountingSupplierParty/Party/PartyTaxScheme/CompanyID", s(&seller["trn"])),
+            ("AccountingSupplierParty/Party/PartyTaxScheme/CompanyID", s(&seller["tin"])),
+            ("AccountingSupplierParty/Party/PartyTaxScheme/TaxScheme/ID", "TIN".into()),
+            ("AccountingSupplierParty/Party/PartyLegalEntity/RegistrationName", s(&seller["name"])),
+            ("AccountingSupplierParty/Party/PartyLegalEntity/CompanyID", s(&seller["legal_registration"]["id"])),
+            ("AccountingSupplierParty/Party/PartyLegalEntity/CompanyID/@schemeAgencyID", "TL".into()),
+            (
+                "AccountingSupplierParty/Party/PartyLegalEntity/CompanyID/@schemeAgencyName",
+                s(&seller["legal_registration"]["authority"]),
+            ),
+            ("AccountingSupplierParty/Party/PartyLegalEntity/CompanyLegalForm", s(&seller["legal_form"])),
+            ("AccountingSupplierParty/Party/Contact/Name", s(&seller["contact"]["name"])),
+            ("AccountingSupplierParty/Party/Contact/Telephone", s(&seller["contact"]["telephone"])),
+            ("AccountingSupplierParty/Party/Contact/ElectronicMail", s(&seller["contact"]["email"])),
+            ("AccountingCustomerParty/Party/EndpointID", "1007654321".into()),
+            ("AccountingCustomerParty/Party/PartyTaxScheme/CompanyID", s(&buyer["trn"])),
+            ("AccountingCustomerParty/Party/PartyLegalEntity/RegistrationName", s(&buyer["name"])),
+            ("PayeeParty/PartyIdentification/ID", s(&d["payee"]["identifier"]["id"])),
+            ("PayeeParty/PartyName/Name", s(&d["payee"]["name"])),
+            ("PayeeParty/PartyLegalEntity/CompanyID", s(&d["payee"]["legal_registration_id"])),
+            ("BuyerCustomerParty/Party/PartyIdentification/ID", s(&d["beneficiary_id"])),
+            ("SellerSupplierParty/Party/PartyIdentification/ID", s(&d["principal_id"])),
+            ("TaxRepresentativeParty/PartyName/Name", s(&d["tax_representative"]["name"])),
+            ("TaxRepresentativeParty/PostalAddress/StreetName", s(&d["tax_representative"]["address"]["street"])),
+            ("TaxRepresentativeParty/PartyTaxScheme/CompanyID", s(&d["tax_representative"]["trn"])),
+            ("Delivery/ActualDeliveryDate", s(&d["delivery"]["date"])),
+            ("Delivery/DeliveryLocation/ID", s(&d["delivery"]["location"]["id"])),
+            ("Delivery/DeliveryLocation/Address/StreetName", s(&d["delivery"]["address"]["street"])),
+            ("Delivery/DeliveryParty/PartyIdentification/ID", s(&d["delivery"]["party_id"])),
+            ("Delivery/DeliveryParty/PartyName/Name", s(&d["delivery"]["party_name"])),
+            ("DeliveryTerms/ID", s(&d["delivery"]["incoterms"])),
+            ("DeliveryTerms/ID/@schemeID", "Incoterms".into()),
+            ("PaymentMeans/PaymentMeansCode", "30".into()),
+            ("PaymentMeans/PaymentMeansCode/@name", s(&d["payment_means"][0]["name"])),
+            ("PaymentMeans/PaymentID", s(&d["payment_means"][0]["payment_id"])),
+            ("PaymentMeans/CardAccount/PrimaryAccountNumberID", s(&d["payment_means"][0]["card"]["number"])),
+            ("PaymentMeans/CardAccount/NetworkID", s(&d["payment_means"][0]["card"]["network"])),
+            ("PaymentMeans/CardAccount/HolderName", s(&d["payment_means"][0]["card"]["holder"])),
+            ("PaymentMeans/PayeeFinancialAccount/ID", s(&d["payment_means"][0]["account"]["id"])),
+            ("PaymentMeans/PayeeFinancialAccount/Name", s(&d["payment_means"][0]["account"]["name"])),
+            (
+                "PaymentMeans/PayeeFinancialAccount/FinancialInstitutionBranch/ID",
+                s(&d["payment_means"][0]["account"]["branch"]),
+            ),
+            ("PaymentMeans/PaymentMandate/ID", s(&d["payment_means"][0]["mandate"]["id"])),
+            (
+                "PaymentMeans/PaymentMandate/PayerFinancialAccount/ID",
+                s(&d["payment_means"][0]["mandate"]["payer_account"]),
+            ),
+            ("PaymentTerms/Note", s(&d["payment_terms"])),
+            ("AllowanceCharge/ChargeIndicator", "false".into()),
+            ("AllowanceCharge/AllowanceChargeReasonCode", s(&d["allowances"][0]["reason_code"])),
+            ("AllowanceCharge/AllowanceChargeReason", s(&d["charges"][0]["reason"])),
+            ("AllowanceCharge/MultiplierFactorNumeric", "1".into()),
+            ("AllowanceCharge/Amount", "10.00".into()),
+            ("AllowanceCharge/BaseAmount", "2000.00".into()),
+            (
+                "AllowanceCharge/TaxCategory/TaxExemptionReasonCode",
+                s(&d["allowances"][0]["vat"]["exemption_reason_code"]),
+            ),
+            ("AllowanceCharge/TaxCategory/TaxExemptionReason", s(&d["charges"][0]["vat"]["exemption_reason"])),
+            ("TaxExchangeRate/CalculationRate", s(&d["exchange_rate"])),
+            ("TaxTotal/TaxAmount", "50.50".into()),
+            ("TaxTotal/TaxAmount", "185.46".into()),
+            ("TaxTotal/TaxSubtotal/TaxableAmount", "1010.00".into()),
+            ("LegalMonetaryTotal/LineExtensionAmount", "1000.00".into()),
+            ("LegalMonetaryTotal/AllowanceTotalAmount", "10.00".into()),
+            ("LegalMonetaryTotal/ChargeTotalAmount", "20.00".into()),
+            ("LegalMonetaryTotal/PrepaidAmount", "0.00".into()),
+            ("LegalMonetaryTotal/PayableRoundingAmount", "0.00".into()),
+            ("LegalMonetaryTotal/PayableAmount", "1060.50".into()),
+            ("InvoiceLine/ID", s(&line["id"])),
+            ("InvoiceLine/Note", s(&line["note"])),
+            ("InvoiceLine/InvoicedQuantity", "4".into()),
+            ("InvoiceLine/InvoicedQuantity/@unitCode", s(&line["unit_code"])),
+            ("InvoiceLine/AccountingCost", s(&line["accounting_cost"])),
+            ("InvoiceLine/InvoicePeriod/StartDate", s(&line["period"]["start_date"])),
+            ("InvoiceLine/InvoicePeriod/EndDate", s(&line["period"]["end_date"])),
+            ("InvoiceLine/OrderLineReference/LineID", s(&line["order_line_reference"])),
+            ("InvoiceLine/AllowanceCharge/AllowanceChargeReason", s(&line["allowances"][0]["reason"])),
+            ("InvoiceLine/AllowanceCharge/AllowanceChargeReasonCode", s(&line["charges"][0]["reason_code"])),
+            ("InvoiceLine/AllowanceCharge/BaseAmount", "1000.00".into()),
+            ("InvoiceLine/Item/Description", s(&item["description"])),
+            ("InvoiceLine/Item/Name", s(&item["name"])),
+            ("InvoiceLine/Item/BuyersItemIdentification/ID", s(&item["buyers_id"])),
+            ("InvoiceLine/Item/SellersItemIdentification/ID", s(&item["sellers_id"])),
+            ("InvoiceLine/Item/StandardItemIdentification/ID", s(&item["standard_id"]["id"])),
+            ("InvoiceLine/Item/StandardItemIdentification/ID/@schemeID", "0160".into()),
+            ("InvoiceLine/Item/AdditionalItemIdentification/ID", s(&item["service_accounting_code"])),
+            ("InvoiceLine/Item/AdditionalItemIdentification/ID/@schemeID", "SAC".into()),
+            ("InvoiceLine/Item/OriginCountry/IdentificationCode", s(&item["origin_country"])),
+            ("InvoiceLine/Item/CommodityClassification/NatureCode", s(&item["nature_code"])),
+            ("InvoiceLine/Item/CommodityClassification/CommodityCode", "S".into()),
+            ("InvoiceLine/Item/CommodityClassification/ItemClassificationCode", s(&item["classifications"][0]["code"])),
+            ("InvoiceLine/Item/CommodityClassification/ItemClassificationCode/@listID", "HS".into()),
+            ("InvoiceLine/Item/CommodityClassification/ItemClassificationCode/@listVersionID", "2022".into()),
+            ("InvoiceLine/Item/ClassifiedTaxCategory/ID", "S".into()),
+            ("InvoiceLine/Item/ClassifiedTaxCategory/Percent", "5".into()),
+            ("InvoiceLine/Item/AdditionalItemProperty/Name", s(&item["properties"][0]["name"])),
+            ("InvoiceLine/Item/AdditionalItemProperty/Value", s(&item["properties"][0]["value"])),
+            ("InvoiceLine/Item/ItemInstance/LotIdentification/LotNumberID", s(&item["batch_number"])),
+            ("InvoiceLine/Price/PriceAmount", "250".into()),
+            ("InvoiceLine/Price/BaseQuantity", "1".into()),
+            ("InvoiceLine/Price/AllowanceCharge/BaseAmount", "250".into()),
+            ("InvoiceLine/ItemPriceExtension/Amount", "3856.13".into()),
+            ("InvoiceLine/ItemPriceExtension/TaxTotal/TaxAmount", "183.63".into()),
+        ];
+        for (path, value) in &rows {
+            let found = at(&xml, path);
+            assert!(found.contains(value), "{path}: {value:?} not in {found:?}");
+        }
+        assert!(
+            crate::pint::check(crate::pint::CURRENT, &crate::ubl::parse(&p.xml).unwrap().0, &xml)
+                .iter()
+                .all(|v| v.rule != "asp-ubl")
+        );
+        // Only the transaction types listed are flagged, in their order.
+        let mut flags = d.clone();
+        flags["transaction_type"] = json!(["exports", "free_trade_zone", "exports"]);
+        let x = super::prepare(flags.to_string().as_bytes(), usize::MAX).unwrap().xml;
+        assert!(x.contains("<cbc:ProfileExecutionID>10000001</cbc:ProfileExecutionID>"));
+        // Credit notes: their own element order, type code and quantity, the project as a document reference.
+        let mut cn = d.clone();
+        cn["kind"] = json!("credit_note");
+        cn["credit_note_reasons"] = json!(["DL8.61.1.A"]);
+        cn.as_object_mut().unwrap().remove("due_date");
+        let x = super::prepare(cn.to_string().as_bytes(), usize::MAX).unwrap().xml;
+        let xml = Xml::parse(&x).unwrap();
+        assert_eq!(at(&xml, "CreditNoteTypeCode"), ["381"]);
+        assert_eq!(at(&xml, "DiscrepancyResponse/ResponseCode"), ["DL8.61.1.A"]);
+        assert_eq!(at(&xml, "CreditNoteLine/CreditedQuantity"), ["4"]);
+        assert!(at(&xml, "AdditionalDocumentReference/DocumentTypeCode").contains(&"50".to_string()));
+        assert!(at(&xml, "ProjectReference/ID").is_empty());
+        assert!(crate::ubl::parse(&x).is_ok(), "the credit note's element order is the schema's");
+        for (kind, self_billing, out_of_scope, code) in [
+            ("invoice", true, false, "389"),
+            ("invoice", false, true, "480"),
+            ("credit_note", true, false, "261"),
+            ("credit_note", false, true, "81"),
+        ] {
+            let mut v = cn.clone();
+            v["kind"] = json!(kind);
+            v["self_billing"] = json!(self_billing);
+            v["out_of_scope"] = json!(out_of_scope);
+            if kind == "invoice" {
+                v.as_object_mut().unwrap().remove("credit_note_reasons");
+            }
+            let x = super::prepare(v.to_string().as_bytes(), usize::MAX).unwrap().xml;
+            assert!(x.contains(&format!("TypeCode>{code}<")), "{kind} {self_billing} {out_of_scope}");
+            assert_eq!(x.contains("selfbilling-1@ae-1"), self_billing);
+        }
+    }
+}

@@ -1,0 +1,687 @@
+//! A strict, namespace-aware XML parser into a small arena DOM.
+//!
+//! quick-xml only tokenises; everything that matters for signatures is done here, on purpose, so it can be
+//! reasoned about: line-end and attribute-value normalisation (XML 1.0 §2.11, §3.3.3), the five predefined
+//! entities and character references only, prefixes kept as written, namespaces resolved and checked.
+//!
+//! Refused outright: DOCTYPE (so no external entities and no entity expansion), processing instructions after
+//! the XML declaration, any encoding but UTF-8, undeclared prefixes, duplicate attributes, characters outside
+//! the XML `Char` production, nesting deeper than [`MAX_DEPTH`] and more than [`MAX_NODES`] nodes.
+
+use std::sync::Arc;
+
+use quick_xml::events::Event;
+use quick_xml::reader::Reader;
+
+pub const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+pub const XMLNS_NS: &str = "http://www.w3.org/2000/xmlns/";
+pub const MAX_DEPTH: usize = 128;
+const MAX_ATTRS: usize = 256;
+/// Namespace declarations per document and the length of a namespace URI: every element keeps a copy of its
+/// resolved namespace, and prefix lookups walk the declarations, so both are bounded (real documents use a
+/// handful of short URIs).
+pub const MAX_NS_DECLS: usize = 256;
+pub const MAX_NS_LEN: usize = 512;
+/// Nodes (elements, text runs, comments) per document. A node costs about 200 bytes against 4 bytes of input
+/// (`<a/>`), so the count, not the input size, bounds memory. 500 000 covers invoices with thousands of lines;
+/// envelopes and SMP answers use far lower limits ([`Document::parse_limited`]).
+pub const MAX_NODES: usize = 500_000;
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[error("XML: {0}")]
+pub struct XmlError(pub String);
+
+fn err<T>(m: impl Into<String>) -> Result<T, XmlError> {
+    Err(XmlError(m.into()))
+}
+
+pub type NodeId = usize;
+
+#[derive(Debug, Clone)]
+pub struct Attr {
+    pub prefix: Option<String>,
+    pub local: String,
+    /// Shared with the declaration it resolves to (no copy per element).
+    pub ns: Option<Arc<str>>,
+    pub value: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Element {
+    pub prefix: Option<String>,
+    pub local: String,
+    pub ns: Option<Arc<str>>,
+    /// Declarations written on this element: (prefix, uri); prefix `None` is the default namespace and an
+    /// empty uri undeclares it.
+    pub ns_decls: Vec<(Option<String>, Arc<str>)>,
+    pub attrs: Vec<Attr>,
+    pub children: Vec<NodeId>,
+    /// Byte range of the element in [`Document::source`], from `<` of the start tag to after `>` of the end tag.
+    pub span: (usize, usize),
+}
+
+#[derive(Debug, Clone)]
+pub enum Kind {
+    Element(Element),
+    Text(String),
+    Comment,
+}
+
+#[derive(Debug, Clone)]
+pub struct Node {
+    pub parent: Option<NodeId>,
+    pub kind: Kind,
+}
+
+#[derive(Debug, Clone)]
+pub struct Document {
+    pub nodes: Vec<Node>,
+    pub root: NodeId,
+    /// The input after line-end normalisation; element spans index into it.
+    pub source: String,
+}
+
+fn is_xml_char(c: char) -> bool {
+    matches!(c, '\u{9}' | '\u{A}' | '\u{D}' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}')
+}
+
+fn check_chars(s: &str) -> Result<(), XmlError> {
+    match s.chars().find(|c| !is_xml_char(*c)) {
+        Some(c) => err(format!("character U+{:04X} is not allowed", c as u32)),
+        None => Ok(()),
+    }
+}
+
+/// Resolves `&name;` and `&#…;` in a raw attribute value or text run; in attribute values literal whitespace
+/// becomes a space (character references keep the character they name).
+fn unescape(raw: &str, attribute: bool) -> Result<String, XmlError> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(i) = rest.find(['&', '\t', '\n', '<']) {
+        out.push_str(&rest[..i]);
+        let c = rest.as_bytes()[i];
+        match c {
+            b'<' => return err("'<' in an attribute value"),
+            b'\t' | b'\n' => {
+                out.push(if attribute { ' ' } else { c as char });
+                rest = &rest[i + 1..];
+            }
+            _ => {
+                let end = rest[i..].find(';').ok_or_else(|| XmlError("unterminated reference".into()))? + i;
+                out.push(reference(&rest[i + 1..end])?);
+                rest = &rest[end + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn reference(name: &str) -> Result<char, XmlError> {
+    let code = if let Some(hex) = name.strip_prefix("#x") {
+        u32::from_str_radix(hex, 16).ok()
+    } else if let Some(dec) = name.strip_prefix('#') {
+        dec.parse::<u32>().ok()
+    } else {
+        return match name {
+            "lt" => Ok('<'),
+            "gt" => Ok('>'),
+            "amp" => Ok('&'),
+            "apos" => Ok('\''),
+            "quot" => Ok('"'),
+            _ => err(format!("undefined entity &{name};")),
+        };
+    };
+    code.and_then(char::from_u32)
+        .filter(|c| is_xml_char(*c))
+        .ok_or_else(|| XmlError(format!("bad character reference &{name};")))
+}
+
+/// XML 1.0 (Fifth Edition) §2.3 NameStartChar, without ':' (namespaces split it off).
+fn name_start(c: char) -> bool {
+    matches!(c, 'A'..='Z' | '_' | 'a'..='z' | '\u{C0}'..='\u{D6}' | '\u{D8}'..='\u{F6}' | '\u{F8}'..='\u{2FF}'
+        | '\u{370}'..='\u{37D}' | '\u{37F}'..='\u{1FFF}' | '\u{200C}'..='\u{200D}' | '\u{2070}'..='\u{218F}'
+        | '\u{2C00}'..='\u{2FEF}' | '\u{3001}'..='\u{D7FF}' | '\u{F900}'..='\u{FDCF}' | '\u{FDF0}'..='\u{FFFD}'
+        | '\u{10000}'..='\u{EFFFF}')
+}
+
+/// A non-colonised name (Namespaces in XML 1.0 NCName): what any other parser accepts, so nothing we accept
+/// canonicalises into something others read differently (`<a//>` is refused, not read as an element named `a/`).
+fn ncname(s: &str) -> bool {
+    let mut cs = s.chars();
+    cs.next().is_some_and(name_start)
+        && cs.all(|c| {
+            name_start(c)
+                || matches!(c, '-' | '.' | '0'..='9' | '\u{B7}' | '\u{300}'..='\u{36F}' | '\u{203F}'..='\u{2040}')
+        })
+}
+
+fn split_qname(q: &str) -> Result<(Option<String>, String), XmlError> {
+    match q.split_once(':') {
+        Some((p, l)) if ncname(p) && ncname(l) => Ok((Some(p.to_string()), l.to_string())),
+        None if ncname(q) => Ok((None, q.to_string())),
+        _ => err(format!("bad name {q:?}")),
+    }
+}
+
+impl Document {
+    pub fn parse(input: &str) -> Result<Document, XmlError> {
+        Self::parse_limited(input, MAX_NODES)
+    }
+
+    /// [`Document::parse`] with a lower node limit, for inputs whose shape is known to be small.
+    pub fn parse_limited(input: &str, max_nodes: usize) -> Result<Document, XmlError> {
+        // Every element and comment begins with a "<" not followed by "/": more of those than the node budget is
+        // refused after one scan of the text, before any node is built (a flood of empty elements would otherwise
+        // cost max_nodes allocations first).
+        let opened = input.match_indices('<').filter(|(i, _)| input.as_bytes().get(i + 1) != Some(&b'/')).count();
+        if opened > max_nodes {
+            return err("too many nodes");
+        }
+        // XML 1.0 §2.11: CRLF and lone CR become LF before anything else.
+        let source =
+            if input.contains('\r') { input.replace("\r\n", "\n").replace('\r', "\n") } else { input.to_string() };
+        let src = source.trim_start_matches('\u{FEFF}');
+        let offset = source.len() - src.len();
+        let mut reader = Reader::from_str(src);
+        let cfg = reader.config_mut();
+        cfg.check_end_names = true;
+        cfg.check_comments = true;
+        cfg.expand_empty_elements = false;
+        cfg.allow_dangling_amp = false;
+
+        let mut nodes: Vec<Node> = Vec::new();
+        let mut stack: Vec<NodeId> = Vec::new();
+        let mut root = None;
+        let mut seen_markup = false;
+        let mut decls_total = 0usize;
+        loop {
+            let start = reader.buffer_position() as usize + offset;
+            let ev = reader.read_event().map_err(|e| XmlError(format!("{e} at byte {}", reader.error_position())))?;
+            match ev {
+                Event::Decl(d) => {
+                    if seen_markup {
+                        return err("XML declaration must come first");
+                    }
+                    if let Some(enc) = d.encoding() {
+                        let enc = enc.map_err(|e| XmlError(e.to_string()))?;
+                        if !enc.eq_ignore_ascii_case("utf-8") {
+                            return err("only UTF-8 documents are accepted");
+                        }
+                    }
+                }
+                Event::DocType(_) => return err("DOCTYPE is not allowed"),
+                Event::PI(_) => return err("processing instructions are not allowed"),
+                ev @ (Event::Start(_) | Event::Empty(_)) => {
+                    let empty = matches!(ev, Event::Empty(_));
+                    let (Event::Start(e) | Event::Empty(e)) = ev else { unreachable!() };
+                    if stack.is_empty() && root.is_some() {
+                        return err("more than one root element");
+                    }
+                    if stack.len() >= MAX_DEPTH {
+                        return err("document nested too deeply");
+                    }
+                    let (prefix, local) = split_qname(e.name().as_ref())?;
+                    let mut ns_decls: Vec<(Option<String>, Arc<str>)> = Vec::new();
+                    let mut raw_attrs = Vec::new();
+                    let mut attrs_iter = e.attributes();
+                    attrs_iter.with_checks(true);
+                    for a in attrs_iter {
+                        let a = a.map_err(|e| XmlError(e.to_string()))?;
+                        let key = a.key.as_ref();
+                        check_chars(&a.value)?;
+                        let value = unescape(&a.value, true)?;
+                        if key == "xmlns" {
+                            if value == XML_NS || value == XMLNS_NS {
+                                return err("reserved namespace bound as default");
+                            }
+                            ns_decls.push((None, Arc::from(value)));
+                        } else if let Some(p) = key.strip_prefix("xmlns:") {
+                            if !ncname(p) {
+                                return err(format!("bad namespace prefix {p:?}"));
+                            }
+                            if value.is_empty() {
+                                return err(format!("prefix {p} cannot be undeclared"));
+                            }
+                            if p == "xmlns" || (p == "xml") != (value == XML_NS) || value == XMLNS_NS {
+                                return err(format!("reserved prefix or namespace misuse: {p}"));
+                            }
+                            ns_decls.push((Some(p.to_string()), Arc::from(value)));
+                        } else {
+                            raw_attrs.push((split_qname(key)?, value));
+                        }
+                        if ns_decls.len() + raw_attrs.len() > MAX_ATTRS {
+                            return err("too many attributes");
+                        }
+                        if ns_decls.last().is_some_and(|(_, u)| u.len() > MAX_NS_LEN) {
+                            return err("namespace URI too long");
+                        }
+                    }
+                    decls_total += ns_decls.len();
+                    if decls_total > MAX_NS_DECLS {
+                        return err("too many namespace declarations");
+                    }
+                    let id = nodes.len();
+                    room(&nodes, max_nodes)?;
+                    nodes.push(Node {
+                        parent: stack.last().copied(),
+                        kind: Kind::Element(Element {
+                            prefix: prefix.clone(),
+                            local,
+                            ns: None,
+                            ns_decls,
+                            attrs: Vec::new(),
+                            children: Vec::new(),
+                            span: (start, start),
+                        }),
+                    });
+                    // Resolve names now that this element's declarations are in scope.
+                    let ns = resolve_in(&nodes, id, prefix.as_deref())?;
+                    let mut attrs: Vec<Attr> = Vec::with_capacity(raw_attrs.len());
+                    for ((p, l), value) in raw_attrs {
+                        let ans = match &p {
+                            None => None,
+                            Some(p) => Some(
+                                resolve_in(&nodes, id, Some(p))?
+                                    .ok_or_else(|| XmlError(format!("undeclared prefix {p}")))?,
+                            ),
+                        };
+                        if attrs.iter().any(|a| a.ns == ans && a.local == l) {
+                            return err(format!("duplicate attribute {l}"));
+                        }
+                        attrs.push(Attr { prefix: p, local: l, ns: ans, value });
+                    }
+                    if prefix.is_some() && ns.is_none() {
+                        return err(format!("undeclared prefix {}", prefix.unwrap_or_default()));
+                    }
+                    if let Kind::Element(el) = &mut nodes[id].kind {
+                        el.ns = ns;
+                        el.attrs = attrs;
+                    }
+                    match stack.last() {
+                        Some(&p) => push_child(&mut nodes, p, id),
+                        None => root = Some(id),
+                    }
+                    seen_markup = true;
+                    if empty {
+                        set_end(&mut nodes, id, reader.buffer_position() as usize + offset);
+                    } else {
+                        stack.push(id);
+                    }
+                }
+                Event::End(_) => {
+                    let id = stack.pop().ok_or_else(|| XmlError("unexpected end tag".into()))?;
+                    set_end(&mut nodes, id, reader.buffer_position() as usize + offset);
+                }
+                Event::Text(t) => {
+                    check_chars(&t)?;
+                    if t.contains('&') {
+                        return err("stray '&'");
+                    }
+                    text(&mut nodes, &stack, &t, root.is_some(), max_nodes)?;
+                }
+                Event::GeneralRef(r) => {
+                    let c = reference(&r)?;
+                    text(&mut nodes, &stack, c.encode_utf8(&mut [0; 4]), root.is_some(), max_nodes)?;
+                }
+                Event::CData(t) => {
+                    check_chars(&t)?;
+                    if stack.is_empty() {
+                        return err("CDATA outside the root element");
+                    }
+                    text(&mut nodes, &stack, &t, true, max_nodes)?;
+                }
+                Event::Comment(c) => {
+                    check_chars(&c)?;
+                    seen_markup = true;
+                    if let Some(&p) = stack.last() {
+                        let id = nodes.len();
+                        room(&nodes, max_nodes)?;
+                        nodes.push(Node { parent: Some(p), kind: Kind::Comment });
+                        push_child(&mut nodes, p, id);
+                    }
+                }
+                Event::Eof => break,
+            }
+        }
+        if !stack.is_empty() {
+            return err("unclosed element");
+        }
+        let root = root.ok_or_else(|| XmlError("no root element".into()))?;
+        Ok(Document { nodes, root, source })
+    }
+
+    pub fn element(&self, id: NodeId) -> Option<&Element> {
+        match &self.nodes.get(id)?.kind {
+            Kind::Element(e) => Some(e),
+            _ => None,
+        }
+    }
+
+    /// The element, for ids known to be elements (from [`Document::children`] and friends).
+    pub fn el(&self, id: NodeId) -> &Element {
+        self.element(id).expect("element id")
+    }
+
+    pub fn parent(&self, id: NodeId) -> Option<NodeId> {
+        self.nodes[id].parent
+    }
+
+    /// Child elements in document order.
+    pub fn children(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        self.element(id).into_iter().flat_map(|e| e.children.iter().copied()).filter(|c| self.element(*c).is_some())
+    }
+
+    pub fn is(&self, id: NodeId, ns: &str, local: &str) -> bool {
+        self.element(id).is_some_and(|e| e.local == local && e.ns.as_deref() == Some(ns))
+    }
+
+    /// Child elements with this name.
+    pub fn children_named<'a>(&'a self, id: NodeId, ns: &'a str, local: &'a str) -> impl Iterator<Item = NodeId> + 'a {
+        self.children(id).filter(move |c| self.is(*c, ns, local))
+    }
+
+    /// The first child element with this name.
+    pub fn child(&self, id: NodeId, ns: &str, local: &str) -> Option<NodeId> {
+        self.children_named(id, ns, local).next()
+    }
+
+    /// Exactly one child element with this name, or an error naming it.
+    pub fn one_child(&self, id: NodeId, ns: &str, local: &str) -> Result<NodeId, XmlError> {
+        let mut it = self.children_named(id, ns, local);
+        match (it.next(), it.next()) {
+            (Some(c), None) => Ok(c),
+            (None, _) => err(format!("missing {local}")),
+            _ => err(format!("more than one {local}")),
+        }
+    }
+
+    /// An attribute by namespace (`None` for unqualified) and local name.
+    pub fn attr(&self, id: NodeId, ns: Option<&str>, local: &str) -> Option<&str> {
+        self.element(id)?.attrs.iter().find(|a| a.local == local && a.ns.as_deref() == ns).map(|a| a.value.as_str())
+    }
+
+    /// All text below the node, in document order.
+    pub fn text(&self, id: NodeId) -> String {
+        let mut out = String::new();
+        self.collect_text(id, &mut out);
+        out
+    }
+
+    fn collect_text(&self, id: NodeId, out: &mut String) {
+        match &self.nodes[id].kind {
+            Kind::Text(t) => out.push_str(t),
+            Kind::Element(e) => e.children.iter().for_each(|c| self.collect_text(*c, out)),
+            Kind::Comment => {}
+        }
+    }
+
+    /// Trimmed text of an element that must have no child elements.
+    pub fn leaf_text(&self, id: NodeId) -> Result<String, XmlError> {
+        if self.children(id).next().is_some() {
+            return err(format!("{} must hold text only", self.el(id).local));
+        }
+        Ok(self.text(id).trim().to_string())
+    }
+
+    /// The namespace bound to `prefix` (None = default) in scope at `id`.
+    pub fn resolve(&self, id: NodeId, prefix: Option<&str>) -> Option<&str> {
+        if prefix == Some("xml") {
+            return Some(XML_NS);
+        }
+        let mut cur = Some(id);
+        while let Some(n) = cur {
+            if let Some(e) = self.element(n)
+                && let Some((_, uri)) = e.ns_decls.iter().find(|(p, _)| p.as_deref() == prefix)
+            {
+                return (!uri.is_empty()).then_some(&**uri);
+            }
+            cur = self.nodes[n].parent;
+        }
+        None
+    }
+
+    /// Every namespace binding in scope at `id` (innermost wins), without the implicit `xml` one; an
+    /// undeclared default is left out.
+    pub fn in_scope(&self, id: NodeId) -> Vec<(Option<&str>, &str)> {
+        let mut out: Vec<(Option<&str>, &str)> = Vec::new();
+        let mut seen: Vec<Option<&str>> = Vec::new();
+        let mut cur = Some(id);
+        while let Some(n) = cur {
+            if let Some(e) = self.element(n) {
+                for (p, uri) in &e.ns_decls {
+                    if !seen.contains(&p.as_deref()) {
+                        seen.push(p.as_deref());
+                        if !uri.is_empty() {
+                            out.push((p.as_deref(), &**uri));
+                        }
+                    }
+                }
+            }
+            cur = self.nodes[n].parent;
+        }
+        out
+    }
+
+    /// Elements carrying `value` in any identifier-like attribute (`wsu:Id`, `Id`, `ID`, `id`, `xml:id`).
+    /// Signature checks require exactly one, so a second element with the same id cannot be slipped in.
+    pub fn by_id(&self, value: &str) -> Vec<NodeId> {
+        (0..self.nodes.len())
+            .filter(|&i| {
+                self.element(i).is_some_and(|e| {
+                    e.attrs.iter().any(|a| matches!(a.local.as_str(), "Id" | "ID" | "id") && a.value == value)
+                })
+            })
+            .collect()
+    }
+
+    /// The source text of an element, exactly as received (after line-end normalisation).
+    pub fn raw(&self, id: NodeId) -> &str {
+        let (s, e) = self.el(id).span;
+        &self.source[s..e]
+    }
+}
+
+fn resolve_in(nodes: &[Node], id: NodeId, prefix: Option<&str>) -> Result<Option<Arc<str>>, XmlError> {
+    if prefix == Some("xml") {
+        return Ok(Some(Arc::from(XML_NS)));
+    }
+    if prefix == Some("xmlns") {
+        return err("the xmlns prefix cannot be used for names");
+    }
+    let mut cur = Some(id);
+    while let Some(n) = cur {
+        if let Kind::Element(e) = &nodes[n].kind
+            && let Some((_, uri)) = e.ns_decls.iter().find(|(p, _)| p.as_deref() == prefix)
+        {
+            return Ok((!uri.is_empty()).then(|| uri.clone()));
+        }
+        cur = nodes[n].parent;
+    }
+    Ok(None)
+}
+
+fn room(nodes: &[Node], max_nodes: usize) -> Result<(), XmlError> {
+    if nodes.len() >= max_nodes { err("too many nodes") } else { Ok(()) }
+}
+
+fn push_child(nodes: &mut [Node], parent: NodeId, child: NodeId) {
+    if let Kind::Element(e) = &mut nodes[parent].kind {
+        e.children.push(child);
+    }
+}
+
+fn set_end(nodes: &mut [Node], id: NodeId, end: usize) {
+    if let Kind::Element(e) = &mut nodes[id].kind {
+        e.span.1 = end;
+    }
+}
+
+fn text(nodes: &mut Vec<Node>, stack: &[NodeId], t: &str, after_root: bool, max_nodes: usize) -> Result<(), XmlError> {
+    let Some(&p) = stack.last() else {
+        if !t.chars().all(|c| matches!(c, ' ' | '\t' | '\n')) {
+            return err(if after_root { "text after the root element" } else { "text before the root element" });
+        }
+        return Ok(());
+    };
+    // Merge with a preceding text node so `a&amp;b` is one node, as in the XPath data model.
+    if let Some(&last) = nodes_last_child(nodes, p)
+        && let Kind::Text(s) = &mut nodes[last].kind
+    {
+        s.push_str(t);
+        return Ok(());
+    }
+    let id = nodes.len();
+    room(nodes, max_nodes)?;
+    nodes.push(Node { parent: Some(p), kind: Kind::Text(t.to_string()) });
+    push_child(nodes, p, id);
+    Ok(())
+}
+
+fn nodes_last_child(nodes: &[Node], p: NodeId) -> Option<&NodeId> {
+    match &nodes[p].kind {
+        Kind::Element(e) => e.children.last(),
+        _ => None,
+    }
+}
+
+/// Escapes text for element content. Characters XML cannot carry at all (control characters, which can come
+/// from a peer's input into an error message) become U+FFFD, so whatever we write parses.
+pub fn esc(s: &str) -> String {
+    escape(s, false)
+}
+
+/// Escapes text for a double-quoted attribute value.
+pub fn esc_attr(s: &str) -> String {
+    escape(s, true)
+}
+
+fn escape(s: &str, attribute: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' if attribute => out.push_str("&quot;"),
+            // A raw CR is read back as LF (XML 1.0 §2.11), and tab or line breaks in an attribute as blanks
+            // (§3.3.3): as character references they survive, so what is written reads back the same.
+            '\r' => out.push_str("&#13;"),
+            '\t' if attribute => out.push_str("&#9;"),
+            '\n' if attribute => out.push_str("&#10;"),
+            c if is_xml_char(c) => out.push(c),
+            _ => out.push('\u{FFFD}'),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_names_namespaces_and_spans() {
+        let src = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<a:r xmlns:a=\"urn:a\" xmlns=\"urn:d\" x=\"1&#x9;2\t3\"><b a:y=\"&lt;\">t&amp;u<![CDATA[<c>]]></b><!-- c --><e/></a:r>";
+        let d = Document::parse(src).unwrap();
+        let r = d.el(d.root);
+        assert_eq!((r.prefix.as_deref(), r.local.as_str(), r.ns.as_deref()), (Some("a"), "r", Some("urn:a")));
+        assert_eq!(d.attr(d.root, None, "x"), Some("1\t2 3"));
+        let b = d.child(d.root, "urn:d", "b").unwrap();
+        assert_eq!(d.text(b), "t&u<c>");
+        assert_eq!(d.attr(b, Some("urn:a"), "y"), Some("<"));
+        let e = d.child(d.root, "urn:d", "e").unwrap();
+        assert_eq!(d.raw(e), "<e/>");
+        assert_eq!(d.raw(b), "<b a:y=\"&lt;\">t&amp;u<![CDATA[<c>]]></b>");
+        assert!(!d.source.contains('\r'));
+    }
+
+    #[test]
+    fn refuses_dangerous_or_broken_input() {
+        for bad in [
+            "<!DOCTYPE r [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><r>&x;</r>",
+            "<r>&x;</r>",
+            "<?xml version=\"1.0\"?><?pi x?><r/>",
+            "<p:r/>",
+            "<r a=\"1\" a=\"2\"/>",
+            "<r xmlns:p=\"urn:x\" xmlns:q=\"urn:x\" p:a=\"1\" q:a=\"2\"/>",
+            "<r xmlns:p=\"\"/>",
+            "<r/><s/>",
+            "<r>\u{1}</r>",
+            "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><r/>",
+            "<r></s>",
+            "<r>",
+            "text<r/>",
+            "<r xmlns:xml=\"urn:not-xml\"/>",
+        ] {
+            assert!(Document::parse(bad).is_err(), "{bad}");
+        }
+        let deep = "<a>".repeat(MAX_DEPTH + 1) + &"</a>".repeat(MAX_DEPTH + 1);
+        assert!(Document::parse(&deep).is_err());
+    }
+
+    #[test]
+    fn escaped_values_read_back_the_same() {
+        for v in ["a\rb", "a\r\nb", "a\tb\nc", " x ", "&<>\"'"] {
+            let d = Document::parse(&format!("<r a=\"{}\">{}</r>", esc_attr(v), esc(v))).unwrap();
+            assert_eq!(d.text(d.root), v, "text {v:?}");
+            assert_eq!(d.attr(d.root, None, "a"), Some(v), "attribute {v:?}");
+        }
+    }
+
+    #[test]
+    fn names_are_xml_names() {
+        for bad in [
+            "<a//>",
+            "<SS92//>",
+            "<1a/>",
+            "<a b/c=\"1\"/>",
+            "<-a/>",
+            "<a:/>",
+            "<:a/>",
+            "<a:b:c/>",
+            // Declared prefixes are names too: an empty one would canonicalise as the default namespace.
+            "<a xmlns:=\"urn:x\"/>",
+            "<a xmlns:a/b=\"urn:x\"/>",
+            "<a xmlns:1p=\"urn:x\"/>",
+        ] {
+            assert!(Document::parse(bad).is_err(), "{bad}");
+        }
+        for good in ["<a/>", "<a.b-c_1/>", "<_x/>", "<p:a xmlns:p=\"urn:p\"/>", "<\u{e9}t\u{e9}/>", "<a b-c.d=\"1\"/>"]
+        {
+            assert!(Document::parse(good).is_ok(), "{good}");
+        }
+    }
+
+    #[test]
+    fn escaped_text_always_parses_back() {
+        // Characters XML cannot carry become U+FFFD instead of breaking the document we write.
+        let t = format!("<r a=\"{}\">{}</r>", esc_attr("a\u{1}\"b"), esc("x\u{0}\u{1b}<y"));
+        let d = Document::parse(&t).expect("escaped text parses");
+        assert_eq!(d.text(d.root), "x\u{FFFD}\u{FFFD}<y");
+        assert_eq!(d.attr(d.root, None, "a"), Some("a\u{FFFD}\"b"));
+    }
+
+    #[test]
+    fn node_count_is_capped() {
+        // 2.4 MB of empty elements would cost more than 100 MB as a tree.
+        let err = Document::parse(&format!("<r>{}</r>", "<a/>".repeat(600_000))).unwrap_err();
+        assert!(err.0.contains("too many nodes"), "{err}");
+        // Refused by the scan before any node is built; end tags are no nodes and do not count.
+        assert!(Document::parse_limited("<r><a></a><a></a></r>", 3).is_ok());
+        assert!(Document::parse_limited("<r><a/><a/><a/></r>", 3).is_err());
+    }
+
+    #[test]
+    fn ids_and_scope() {
+        let d =
+            Document::parse("<r xmlns:p=\"urn:p\"><x Id=\"a\"/><y xmlns=\"urn:y\" id=\"a\"><z xmlns=\"\"/></y></r>")
+                .unwrap();
+        assert_eq!(d.by_id("a").len(), 2);
+        let y = d.children(d.root).nth(1).unwrap();
+        let z = d.children(y).next().unwrap();
+        assert_eq!(d.el(z).ns, None);
+        assert_eq!(d.resolve(z, None), None);
+        assert_eq!(d.in_scope(z), vec![(Some("p"), "urn:p")]);
+    }
+}

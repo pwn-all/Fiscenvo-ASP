@@ -1,0 +1,979 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://fiscenvo-asp/schemas/json-document-1.json",
+  "title": "Fiscenvo-ASP JSON document (PINT AE invoice or credit note)",
+  "description": "POST /v1/documents and POST /v1/validate with Content-Type: application/json. Unknown fields, duplicate keys and blank strings are refused. Amounts are decimal strings or JSON numbers in plain notation; they are never read through a float. See docs/JSON-INVOICES.md.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "kind",
+    "number",
+    "issue_date",
+    "currency",
+    "seller",
+    "buyer",
+    "lines"
+  ],
+  "properties": {
+    "kind": {
+      "enum": [
+        "invoice",
+        "credit_note"
+      ],
+      "description": "Tax invoice (380) or tax credit note (381); with self_billing 389/261, with out_of_scope 480/81."
+    },
+    "self_billing": {
+      "type": "boolean",
+      "default": false,
+      "description": "Self-billed document (PINT AE Self-Billing): the buyer issues it."
+    },
+    "out_of_scope": {
+      "type": "boolean",
+      "default": false,
+      "description": "Commercial document out of scope of VAT (480 / 81)."
+    },
+    "number": {
+      "$ref": "#/$defs/text",
+      "description": "IBT-001 invoice or credit note number."
+    },
+    "uuid": {
+      "type": "string",
+      "format": "uuid",
+      "description": "BTAE-07. Optional: derived from the issuer endpoint, kind and number when left out."
+    },
+    "issue_date": {
+      "$ref": "#/$defs/date",
+      "description": "IBT-002."
+    },
+    "issue_time": {
+      "$ref": "#/$defs/time",
+      "description": "IBT-168."
+    },
+    "due_date": {
+      "$ref": "#/$defs/date",
+      "description": "IBT-009, invoices only."
+    },
+    "tax_point_date": {
+      "$ref": "#/$defs/date",
+      "description": "IBT-007 date of supply, when it differs from the issue date (invoices only)."
+    },
+    "currency": {
+      "$ref": "#/$defs/text",
+      "description": "IBT-005 ISO 4217 code, such as AED or USD."
+    },
+    "exchange_rate": {
+      "$ref": "#/$defs/number",
+      "description": "BTAE-04 AED per unit of the currency; required when the currency is not AED (at most 6 decimals)."
+    },
+    "transaction_type": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "free_trade_zone",
+          "deemed_supply",
+          "margin_scheme",
+          "summary_invoice",
+          "continuous_supply",
+          "disclosed_agent_billing",
+          "ecommerce",
+          "exports"
+        ]
+      },
+      "description": "BTAE-02 special transaction types that apply (none: a standard document)."
+    },
+    "note": {
+      "$ref": "#/$defs/text",
+      "description": "IBT-022."
+    },
+    "buyer_reference": {
+      "$ref": "#/$defs/text",
+      "description": "IBT-010."
+    },
+    "accounting_cost": {
+      "$ref": "#/$defs/text",
+      "description": "IBT-019 buyer accounting reference."
+    },
+    "order_reference": {
+      "$ref": "#/$defs/text",
+      "description": "IBT-013 purchase order."
+    },
+    "sales_order_reference": {
+      "$ref": "#/$defs/text",
+      "description": "IBT-014; needs order_reference."
+    },
+    "contract_reference": {
+      "$ref": "#/$defs/text",
+      "description": "IBT-012."
+    },
+    "contract_value": {
+      "$ref": "#/$defs/text",
+      "description": "BTAE-05 contract value (text); needs contract_reference."
+    },
+    "despatch_advice_reference": {
+      "$ref": "#/$defs/text",
+      "description": "IBT-016."
+    },
+    "receipt_advice_reference": {
+      "$ref": "#/$defs/text",
+      "description": "IBT-015."
+    },
+    "tender_reference": {
+      "$ref": "#/$defs/text",
+      "description": "IBT-017."
+    },
+    "project_reference": {
+      "$ref": "#/$defs/text",
+      "description": "IBT-011."
+    },
+    "invoiced_object": {
+      "$ref": "#/$defs/identifier",
+      "description": "IBT-018 (scheme from UNCL 1153)."
+    },
+    "customs_reference": {
+      "$ref": "#/$defs/text",
+      "description": "BTAE-21 customs reference number (exports)."
+    },
+    "preceding_invoices": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "number"
+        ],
+        "properties": {
+          "number": {
+            "$ref": "#/$defs/text",
+            "description": "IBT-025."
+          },
+          "issue_date": {
+            "$ref": "#/$defs/date",
+            "description": "IBT-026."
+          }
+        }
+      },
+      "description": "IBG-03 the invoices a credit note corrects."
+    },
+    "credit_note_reasons": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/text"
+      },
+      "description": "BTAE-03 credit note reason codes (one in PINT AE 1.0.5), credit notes only."
+    },
+    "billing_period": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "start_date": {
+          "$ref": "#/$defs/date",
+          "description": "IBT-073."
+        },
+        "end_date": {
+          "$ref": "#/$defs/date",
+          "description": "IBT-074."
+        },
+        "frequency": {
+          "$ref": "#/$defs/text",
+          "description": "IBT-008 frequency of billing: DLY, WKY, Q15, MTH, Q45, Q60, QTR, YRL, HYR or OTH."
+        }
+      },
+      "description": "IBG-14."
+    },
+    "seller": {
+      "$ref": "#/$defs/party",
+      "description": "IBG-04."
+    },
+    "buyer": {
+      "$ref": "#/$defs/party",
+      "description": "IBG-07."
+    },
+    "payee": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/text",
+          "description": "IBT-059."
+        },
+        "identifier": {
+          "$ref": "#/$defs/identifier",
+          "description": "IBT-060."
+        },
+        "legal_registration_id": {
+          "$ref": "#/$defs/text",
+          "description": "IBT-061."
+        }
+      },
+      "description": "IBG-10 payee other than the seller (factoring)."
+    },
+    "tax_representative": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "trn",
+        "address"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/text",
+          "description": "IBT-062."
+        },
+        "trn": {
+          "$ref": "#/$defs/text",
+          "description": "IBT-063."
+        },
+        "address": {
+          "$ref": "#/$defs/address",
+          "description": "IBG-12."
+        }
+      },
+      "description": "IBG-11 seller tax representative."
+    },
+    "beneficiary_id": {
+      "$ref": "#/$defs/text",
+      "description": "BTAE-01 beneficiary ID (free trade zone)."
+    },
+    "principal_id": {
+      "$ref": "#/$defs/text",
+      "description": "BTAE-14 principal ID, a TRN (disclosed agent billing)."
+    },
+    "delivery": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "date": {
+          "$ref": "#/$defs/date",
+          "description": "IBT-072 actual delivery date."
+        },
+        "location": {
+          "$ref": "#/$defs/identifier",
+          "description": "IBT-071."
+        },
+        "address": {
+          "$ref": "#/$defs/address",
+          "description": "IBG-15 deliver-to address."
+        },
+        "party_name": {
+          "$ref": "#/$defs/text",
+          "description": "IBT-070."
+        },
+        "party_id": {
+          "$ref": "#/$defs/text",
+          "description": "BTAE-23 deliver-to party TRN or TIN."
+        },
+        "incoterms": {
+          "$ref": "#/$defs/text",
+          "description": "BTAE-22."
+        }
+      },
+      "description": "IBG-13."
+    },
+    "payment_means": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/text",
+            "description": "IBT-081 UNCL 4461 code, such as 30 (credit transfer)."
+          },
+          "name": {
+            "$ref": "#/$defs/text",
+            "description": "IBT-082."
+          },
+          "payment_id": {
+            "$ref": "#/$defs/text",
+            "description": "IBT-083 remittance information."
+          },
+          "account": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id"
+            ],
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/text",
+                "description": "IBT-084 IBAN or account number."
+              },
+              "name": {
+                "$ref": "#/$defs/text",
+                "description": "IBT-085."
+              },
+              "branch": {
+                "$ref": "#/$defs/text",
+                "description": "IBT-086 BIC."
+              }
+            },
+            "description": "IBG-17 credit transfer account."
+          },
+          "card": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "number",
+              "network"
+            ],
+            "properties": {
+              "number": {
+                "$ref": "#/$defs/text",
+                "description": "IBT-087 last digits only."
+              },
+              "network": {
+                "$ref": "#/$defs/text",
+                "description": "Card network, such as VISA."
+              },
+              "holder": {
+                "$ref": "#/$defs/text",
+                "description": "IBT-088."
+              }
+            },
+            "description": "IBG-18 payment card (masked)."
+          },
+          "mandate": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id"
+            ],
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/text",
+                "description": "IBT-089."
+              },
+              "payer_account": {
+                "$ref": "#/$defs/text",
+                "description": "IBT-091."
+              }
+            },
+            "description": "IBG-19 direct debit mandate."
+          }
+        }
+      },
+      "description": "IBG-16."
+    },
+    "payment_terms": {
+      "$ref": "#/$defs/text",
+      "description": "IBT-020."
+    },
+    "allowances": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/adjustment"
+      },
+      "description": "IBG-20 document level allowances."
+    },
+    "charges": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/adjustment"
+      },
+      "description": "IBG-21 document level charges."
+    },
+    "paid_amount": {
+      "$ref": "#/$defs/money",
+      "description": "IBT-113 amount already paid."
+    },
+    "rounding_amount": {
+      "$ref": "#/$defs/money",
+      "description": "IBT-114 added to the amount due."
+    },
+    "lines": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/line"
+      },
+      "description": "IBG-25."
+    },
+    "attachments": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/$defs/text",
+            "description": "IBT-122."
+          },
+          "description": {
+            "$ref": "#/$defs/text",
+            "description": "IBT-123."
+          },
+          "uri": {
+            "$ref": "#/$defs/text",
+            "description": "IBT-124; either uri or content."
+          },
+          "filename": {
+            "$ref": "#/$defs/text",
+            "description": "IBT-125-2, with content."
+          },
+          "mime_code": {
+            "$ref": "#/$defs/text",
+            "description": "IBT-125-1, with content: application/pdf, image/png, image/jpeg, text/csv, application/xml, .xlsx or .ods types."
+          },
+          "content": {
+            "type": "string",
+            "contentEncoding": "base64",
+            "description": "IBT-125 the file, base64."
+          }
+        }
+      },
+      "description": "IBG-24 supporting documents."
+    },
+    "totals": {
+      "$ref": "#/$defs/totals",
+      "description": "Optional: every total given must equal ours (422 with the expected value otherwise)."
+    }
+  },
+  "$defs": {
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4000,
+      "pattern": "\\S",
+      "description": "Trimmed; no control characters other than tab and line breaks."
+    },
+    "date": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+      "description": "YYYY-MM-DD."
+    },
+    "time": {
+      "type": "string",
+      "pattern": "^[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})?$",
+      "description": "HH:MM:SS with an optional zone."
+    },
+    "money": {
+      "type": [
+        "string",
+        "number"
+      ],
+      "pattern": "^-?[0-9]+(\\.[0-9]+)?$",
+      "description": "Decimal, at most 2 decimal places (trailing zeros aside), plain notation."
+    },
+    "number": {
+      "type": [
+        "string",
+        "number"
+      ],
+      "pattern": "^-?[0-9]+(\\.[0-9]+)?$",
+      "description": "Decimal, at most 10 decimal places, plain notation."
+    },
+    "identifier": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/text",
+          "description": "The identifier."
+        },
+        "scheme": {
+          "$ref": "#/$defs/text",
+          "description": "Its scheme: an ISO 6523 ICD (0088 GLN, 0160 GTIN, …) or the code list the field names."
+        }
+      }
+    },
+    "address": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "country"
+      ],
+      "properties": {
+        "street": {
+          "$ref": "#/$defs/text",
+          "description": "IBT-035 (and the same term of the other addresses). PINT AE requires it for the seller and buyer."
+        },
+        "additional_street": {
+          "$ref": "#/$defs/text",
+          "description": "IBT-036."
+        },
+        "city": {
+          "$ref": "#/$defs/text",
+          "description": "IBT-037. Required for the seller and buyer."
+        },
+        "postal_code": {
+          "$ref": "#/$defs/text",
+          "description": "IBT-038."
+        },
+        "subdivision": {
+          "$ref": "#/$defs/text",
+          "description": "IBT-039; for an AE address the emirate: AUH, DXB, SHJ, UAQ, FUJ, AJM or RAK. Required for the seller and buyer."
+        },
+        "line": {
+          "$ref": "#/$defs/text",
+          "description": "IBT-162, one more address line."
+        },
+        "country": {
+          "$ref": "#/$defs/text",
+          "description": "IBT-040, ISO 3166-1 alpha-2 (AE)."
+        }
+      }
+    },
+    "party": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "endpoint",
+        "address"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/text",
+          "description": "IBT-027 / IBT-044 legal name."
+        },
+        "trade_name": {
+          "$ref": "#/$defs/text",
+          "description": "IBT-028 / IBT-045."
+        },
+        "endpoint": {
+          "$ref": "#/$defs/text",
+          "description": "IBT-034 / IBT-049 scheme:identifier, such as 0235:1001234567."
+        },
+        "identifiers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/identifier"
+          },
+          "description": "IBT-029 / IBT-046."
+        },
+        "trn": {
+          "$ref": "#/$defs/text",
+          "description": "IBT-031 / IBT-048 VAT registration number (15 digits)."
+        },
+        "tin": {
+          "$ref": "#/$defs/text",
+          "description": "IBT-032 tax identification number (10 digits)."
+        },
+        "legal_registration": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id"
+          ],
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/text",
+              "description": "IBT-030 / IBT-047."
+            },
+            "type": {
+              "$ref": "#/$defs/text",
+              "description": "BTAE-15 / BTAE-16: TL, EID, PAS or CD."
+            },
+            "authority": {
+              "$ref": "#/$defs/text",
+              "description": "BTAE-12 / BTAE-11 issuing authority (TL); BTAE-18 / BTAE-19 passport country (PAS)."
+            }
+          },
+          "description": "IBT-030 / IBT-047 commercial registration (BTAE-15/16 type, BTAE-11/12 authority)."
+        },
+        "legal_form": {
+          "$ref": "#/$defs/text",
+          "description": "IBT-033."
+        },
+        "address": {
+          "$ref": "#/$defs/address",
+          "description": "IBG-05 / IBG-08."
+        },
+        "contact": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "$ref": "#/$defs/text",
+              "description": "IBT-041 contact name."
+            },
+            "telephone": {
+              "$ref": "#/$defs/text",
+              "description": "IBT-042."
+            },
+            "email": {
+              "$ref": "#/$defs/text",
+              "description": "IBT-043."
+            }
+          },
+          "description": "IBG-06 / IBG-09; at least one of its fields."
+        }
+      }
+    },
+    "vat": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "category"
+      ],
+      "properties": {
+        "category": {
+          "enum": [
+            "S",
+            "Z",
+            "E",
+            "O",
+            "AE",
+            "N"
+          ],
+          "description": "S standard, Z zero rated, E exempt, O outside the scope, AE reverse charge, N standard rate additional VAT (profit margin scheme)."
+        },
+        "rate": {
+          "$ref": "#/$defs/number",
+          "description": "Percent. S: 5. Z: 0 (filled in when left out). AE and N: the rate. E and O on a line: none."
+        },
+        "exemption_reason_code": {
+          "$ref": "#/$defs/text",
+          "description": "Required for E (PINT AE ibr-167-ae, ibr-168-ae, ibr-169-ae)."
+        },
+        "exemption_reason": {
+          "$ref": "#/$defs/text",
+          "description": "Text of the exemption reason."
+        }
+      }
+    },
+    "adjustment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "vat"
+      ],
+      "properties": {
+        "amount": {
+          "$ref": "#/$defs/money",
+          "description": "The amount; or leave it out and give base_amount and percent."
+        },
+        "base_amount": {
+          "$ref": "#/$defs/money",
+          "description": "IBT-093/100/137/142 base for percent."
+        },
+        "percent": {
+          "$ref": "#/$defs/number",
+          "description": "IBT-094/101/138/143 percentage of base_amount."
+        },
+        "reason": {
+          "$ref": "#/$defs/text",
+          "description": "Reason text (this or reason_code is required)."
+        },
+        "reason_code": {
+          "$ref": "#/$defs/text",
+          "description": "Reason code: UNCL 5189 for allowances (95 discount, …), UNCL 7161 for charges (FC freight, …)."
+        },
+        "vat": {
+          "$ref": "#/$defs/vat",
+          "description": "The VAT category of a document level allowance or charge."
+        }
+      }
+    },
+    "line_adjustment": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "amount": {
+          "$ref": "#/$defs/money",
+          "description": "The amount; or leave it out and give base_amount and percent."
+        },
+        "base_amount": {
+          "$ref": "#/$defs/money",
+          "description": "IBT-093/100/137/142 base for percent."
+        },
+        "percent": {
+          "$ref": "#/$defs/number",
+          "description": "IBT-094/101/138/143 percentage of base_amount."
+        },
+        "reason": {
+          "$ref": "#/$defs/text",
+          "description": "Reason text (this or reason_code is required)."
+        },
+        "reason_code": {
+          "$ref": "#/$defs/text",
+          "description": "Reason code: UNCL 5189 for allowances (95 discount, …), UNCL 7161 for charges (FC freight, …)."
+        }
+      }
+    },
+    "line": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "quantity",
+        "unit_code",
+        "price",
+        "item",
+        "vat"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/text",
+          "description": "IBT-126; the position (1, 2, …) when left out."
+        },
+        "note": {
+          "$ref": "#/$defs/text",
+          "description": "IBT-127."
+        },
+        "quantity": {
+          "$ref": "#/$defs/number",
+          "description": "IBT-129."
+        },
+        "unit_code": {
+          "$ref": "#/$defs/text",
+          "description": "IBT-130 UN/ECE Rec 20/21 code, such as C62, H87, HUR."
+        },
+        "price": {
+          "$ref": "#/$defs/number",
+          "description": "IBT-146 net price."
+        },
+        "base_quantity": {
+          "$ref": "#/$defs/number",
+          "description": "IBT-149, default 1."
+        },
+        "gross_price": {
+          "$ref": "#/$defs/number",
+          "description": "IBT-148, default the price."
+        },
+        "net_amount": {
+          "$ref": "#/$defs/money",
+          "description": "IBT-131 optional check: must equal ours."
+        },
+        "accounting_cost": {
+          "$ref": "#/$defs/text",
+          "description": "IBT-133."
+        },
+        "period": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "start_date": {
+              "$ref": "#/$defs/date",
+              "description": "IBT-134."
+            },
+            "end_date": {
+              "$ref": "#/$defs/date",
+              "description": "IBT-135."
+            }
+          },
+          "description": "IBG-26 line period: start_date, end_date or both."
+        },
+        "order_line_reference": {
+          "$ref": "#/$defs/text",
+          "description": "IBT-132."
+        },
+        "allowances": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/line_adjustment"
+          },
+          "description": "IBG-27."
+        },
+        "charges": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/line_adjustment"
+          },
+          "description": "IBG-28."
+        },
+        "item": {
+          "$ref": "#/$defs/item",
+          "description": "IBG-31 the item."
+        },
+        "vat": {
+          "$ref": "#/$defs/vat",
+          "description": "IBG-30."
+        }
+      }
+    },
+    "item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/text",
+          "description": "IBT-153."
+        },
+        "description": {
+          "$ref": "#/$defs/text",
+          "description": "IBT-154 (PINT AE requires it)."
+        },
+        "type": {
+          "enum": [
+            "G",
+            "S",
+            "B"
+          ],
+          "description": "BTAE-13 goods, services or both."
+        },
+        "sellers_id": {
+          "$ref": "#/$defs/text",
+          "description": "IBT-155."
+        },
+        "buyers_id": {
+          "$ref": "#/$defs/text",
+          "description": "IBT-156."
+        },
+        "standard_id": {
+          "$ref": "#/$defs/identifier",
+          "description": "IBT-157 (scheme 0160 for a GTIN)."
+        },
+        "service_accounting_code": {
+          "$ref": "#/$defs/text",
+          "description": "BTAE-17."
+        },
+        "origin_country": {
+          "$ref": "#/$defs/text",
+          "description": "IBT-159."
+        },
+        "classifications": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "code",
+              "list_id"
+            ],
+            "properties": {
+              "code": {
+                "$ref": "#/$defs/text",
+                "description": "The classification code."
+              },
+              "list_id": {
+                "$ref": "#/$defs/text",
+                "description": "UNCL 7143 list: HS (customs tariff) is what PINT AE asks for goods."
+              },
+              "list_version": {
+                "$ref": "#/$defs/text",
+                "description": "The list version."
+              }
+            }
+          },
+          "description": "IBT-158."
+        },
+        "nature_code": {
+          "$ref": "#/$defs/text",
+          "description": "BTAE-09 type of goods or services under reverse charge."
+        },
+        "properties": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "value"
+            ],
+            "properties": {
+              "name": {
+                "$ref": "#/$defs/text",
+                "description": "IBT-160."
+              },
+              "value": {
+                "$ref": "#/$defs/text",
+                "description": "IBT-161."
+              }
+            }
+          },
+          "description": "IBG-32."
+        },
+        "batch_number": {
+          "$ref": "#/$defs/text",
+          "description": "BTAE-24."
+        }
+      }
+    },
+    "totals": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "line_total": {
+          "$ref": "#/$defs/money",
+          "description": "IBT-106."
+        },
+        "allowance_total": {
+          "$ref": "#/$defs/money",
+          "description": "IBT-107."
+        },
+        "charge_total": {
+          "$ref": "#/$defs/money",
+          "description": "IBT-108."
+        },
+        "total_without_vat": {
+          "$ref": "#/$defs/money",
+          "description": "IBT-109."
+        },
+        "vat_total": {
+          "$ref": "#/$defs/money",
+          "description": "IBT-110."
+        },
+        "total_with_vat": {
+          "$ref": "#/$defs/money",
+          "description": "IBT-112."
+        },
+        "amount_due": {
+          "$ref": "#/$defs/money",
+          "description": "IBT-115."
+        },
+        "vat_total_aed": {
+          "$ref": "#/$defs/money",
+          "description": "IBT-111 (another currency only)."
+        },
+        "total_with_vat_aed": {
+          "$ref": "#/$defs/money",
+          "description": "BTAE-20 (another currency only)."
+        },
+        "vat_breakdown": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "category",
+              "taxable_amount",
+              "tax_amount"
+            ],
+            "properties": {
+              "category": {
+                "enum": [
+                  "S",
+                  "Z",
+                  "E",
+                  "O",
+                  "AE",
+                  "N"
+                ],
+                "description": "The category."
+              },
+              "rate": {
+                "$ref": "#/$defs/number",
+                "description": "The rate (S, Z, AE, N)."
+              },
+              "taxable_amount": {
+                "$ref": "#/$defs/money",
+                "description": "IBT-116."
+              },
+              "tax_amount": {
+                "$ref": "#/$defs/money",
+                "description": "IBT-117."
+              }
+            }
+          },
+          "description": "IBG-23: when given, the same groups as ours."
+        }
+      }
+    }
+  }
+}

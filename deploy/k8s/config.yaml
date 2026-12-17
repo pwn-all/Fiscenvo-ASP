@@ -1,0 +1,38 @@
+# Settings that are neither secret nor operator-specific credentials. Every variable: docs/CONFIGURATION.md.
+# Operator-specific public values (URLs, SPID) are placeholders here; set them in an overlay.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: asp-config
+data:
+  PEPPOL_STAGE: "production"
+  AP_PUBLIC_URL: "https://ap.example.ae/as4"
+  SMP_PUBLIC_URL: "https://smp.example.ae"
+  PEPPOL_AP_CERT_PATH: "/run/secrets/asp/ap/tls.crt"
+  PEPPOL_AP_TRUST_ROOTS_PATH: "/run/secrets/asp/trust/peppol-ap-ca.pem"
+  PEPPOL_SMP_TRUST_ROOTS_PATH: "/run/secrets/asp/trust/peppol-smp-ca.pem"
+  PEPPOL_REVOCATION_CHECK: "on"
+  PEPPOL_REVOCATION_METHODS: "ocsp,crl"
+  OCSP_NONCE: "on"
+  MLS_TYPE: "ALWAYS_SEND"
+  FTA_REPORTING: "on"
+  PINT_AE_VERSIONS: "1.0.5,1.0.4"
+  RETENTION_YEARS: "5"
+  BLOB_STORE: "s3"
+  S3_ENDPOINT: "https://s3.me-central-1.amazonaws.com"
+  S3_REGION: "me-central-1"
+  S3_BUCKET: "CHANGE-ME-asp-archive"
+  S3_PATH_STYLE: "off"
+  # Through PgBouncer in transaction mode (docs/DEPLOYMENT.md, "Database"); the migrate Job connects directly.
+  DATABASE_PGBOUNCER: "on"
+  OPS_ADDR: "0.0.0.0:9090"
+  # Every connection comes from the ingress controller's few pods (its keep-alive pool holds hundreds): the
+  # per-address cap would refuse them under load and protects nobody; the ingress limits clients.
+  MAX_CONNECTIONS_PER_IP: "4096"
+  # Longer than the readiness probe takes to notice (periodSeconds 5 x failureThreshold 2) and the endpoints to
+  # be removed, so no new request reaches a pod that is draining.
+  SHUTDOWN_DELAY_SECS: "15"
+  SHUTDOWN_DRAIN_SECS: "60"
+  JOB_LEASE_SECS: "60"
+  LEADER_LEASE_SECS: "30"
+  RUST_LOG: "info,sqlx=warn"

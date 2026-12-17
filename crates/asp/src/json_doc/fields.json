@@ -1,0 +1,189 @@
+{
+  "kind": "invoice",
+  "self_billing": false,
+  "out_of_scope": false,
+  "number": "INV-2026-0100",
+  "uuid": "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a",
+  "issue_date": "2026-12-15",
+  "issue_time": "10:30:00+04:00",
+  "due_date": "2027-01-14",
+  "tax_point_date": "2026-12-14",
+  "currency": "AED",
+  "exchange_rate": "3.6725",
+  "transaction_type": ["continuous_supply"],
+  "note": "Thank you for your business",
+  "buyer_reference": "PO-7781",
+  "accounting_cost": "4025:123",
+  "order_reference": "PO-7781",
+  "sales_order_reference": "SO-1200",
+  "contract_reference": "CT-2026-04",
+  "contract_value": "AED200000",
+  "despatch_advice_reference": "DA-77",
+  "receipt_advice_reference": "RA-12",
+  "tender_reference": "TN-2026-9",
+  "project_reference": "PRJ-5",
+  "invoiced_object": { "id": "SUB-123", "scheme": "ABT" },
+  "customs_reference": "EXP010101234",
+  "preceding_invoices": [{ "number": "INV-2026-0001", "issue_date": "2026-12-01" }],
+  "credit_note_reasons": ["DL8.61.1.E"],
+  "billing_period": { "start_date": "2026-12-01", "end_date": "2026-12-31", "frequency": "MTH" },
+  "seller": {
+    "name": "Falcon Trading L.L.C",
+    "trade_name": "Falcon Trading",
+    "endpoint": "0235:1001234567",
+    "identifiers": [{ "id": "4006381333931", "scheme": "0088" }],
+    "trn": "100123456700003",
+    "tin": "1001234567",
+    "legal_registration": { "id": "1234567", "type": "TL", "authority": "Dubai Department of Economy and Tourism" },
+    "legal_form": "Limited Liability Company",
+    "address": {
+      "street": "Sheikh Zayed Road",
+      "additional_street": "Trade Centre",
+      "city": "Dubai",
+      "postal_code": "00000",
+      "subdivision": "DXB",
+      "line": "Tower 1, Office 1203",
+      "country": "AE"
+    },
+    "contact": { "name": "Accounts", "telephone": "+97143001234", "email": "billing@falcon.example" }
+  },
+  "buyer": {
+    "name": "Oasis Retail LLC",
+    "trade_name": "Oasis Retail",
+    "endpoint": "0235:1007654321",
+    "identifiers": [{ "id": "4006381333931", "scheme": "0088" }],
+    "trn": "100765432100003",
+    "tin": "1007654321",
+    "legal_registration": { "id": "CN-998877", "type": "TL", "authority": "Abu Dhabi DED" },
+    "legal_form": "Limited Liability Company",
+    "address": {
+      "street": "Corniche Road",
+      "additional_street": "Block B",
+      "city": "Abu Dhabi",
+      "postal_code": "00000",
+      "subdivision": "AUH",
+      "line": "Floor 3",
+      "country": "AE"
+    },
+    "contact": { "name": "Purchasing", "telephone": "+97126001234", "email": "ap@oasis.example" }
+  },
+  "payee": { "name": "Gulf Factoring PJSC", "identifier": { "id": "4006381333931", "scheme": "0088" }, "legal_registration_id": "FC-1122" },
+  "tax_representative": {
+    "name": "Emirates Tax Agents",
+    "trn": "100999888700003",
+    "address": {
+      "street": "Al Bateen Street",
+      "additional_street": "Block C",
+      "city": "Abu Dhabi",
+      "postal_code": "00000",
+      "subdivision": "AUH",
+      "line": "Office 7",
+      "country": "AE"
+    }
+  },
+  "beneficiary_id": "100555444300003",
+  "principal_id": "100222333400003",
+  "delivery": {
+    "date": "2026-12-14",
+    "location": { "id": "4006381333931", "scheme": "0088" },
+    "address": {
+      "street": "Khalifa Street",
+      "additional_street": "Gate 4",
+      "city": "Abu Dhabi",
+      "postal_code": "00000",
+      "subdivision": "AUH",
+      "line": "Loading bay 2",
+      "country": "AE"
+    },
+    "party_name": "Oasis Retail Warehouse",
+    "party_id": "100765432100003",
+    "incoterms": "DAP"
+  },
+  "payment_means": [
+    {
+      "code": "30",
+      "name": "Credit transfer",
+      "payment_id": "INV-2026-0100",
+      "account": { "id": "AE070331234567890123456", "name": "Falcon Trading", "branch": "EBILAEAD" },
+      "card": { "number": "XXXXXXXXXXXX1234", "network": "VISA", "holder": "Falcon Trading" },
+      "mandate": { "id": "MD-1", "payer_account": "AE460260001015202991401" }
+    }
+  ],
+  "payment_terms": "30 days net",
+  "allowances": [
+    {
+      "amount": "10.00",
+      "base_amount": "1000.00",
+      "percent": "1",
+      "reason": "Discount",
+      "reason_code": "95",
+      "vat": { "category": "S", "rate": "5", "exemption_reason_code": "DL8.46.2", "exemption_reason": "Residential building" }
+    }
+  ],
+  "charges": [
+    {
+      "amount": "20.00",
+      "base_amount": "2000.00",
+      "percent": "1",
+      "reason": "Freight",
+      "reason_code": "FC",
+      "vat": { "category": "S", "rate": "5", "exemption_reason_code": "DL8.46.2", "exemption_reason": "Residential building" }
+    }
+  ],
+  "paid_amount": "0.00",
+  "rounding_amount": "0.00",
+  "lines": [
+    {
+      "id": "1",
+      "note": "Installed on site",
+      "quantity": "4",
+      "unit_code": "HUR",
+      "price": "250",
+      "base_quantity": "1",
+      "gross_price": "250",
+      "net_amount": "1000.00",
+      "accounting_cost": "CC-12",
+      "period": { "start_date": "2026-12-01", "end_date": "2026-12-31" },
+      "order_line_reference": "3",
+      "allowances": [{ "amount": "0.00", "base_amount": "1000.00", "percent": "0", "reason": "Discount", "reason_code": "95" }],
+      "charges": [{ "amount": "0.00", "base_amount": "1000.00", "percent": "0", "reason": "Handling", "reason_code": "ABK" }],
+      "item": {
+        "name": "Installation service",
+        "description": "Installation service",
+        "type": "S",
+        "sellers_id": "SRV-INST",
+        "buyers_id": "B-998",
+        "standard_id": { "id": "04012345123456", "scheme": "0160" },
+        "service_accounting_code": "998313",
+        "origin_country": "AE",
+        "classifications": [{ "code": "998313", "list_id": "HS", "list_version": "2022" }],
+        "nature_code": "DL8.48.3.1",
+        "properties": [{ "name": "Technician", "value": "Level 2" }],
+        "batch_number": "LOT-1"
+      },
+      "vat": { "category": "S", "rate": "5", "exemption_reason_code": "DL8.46.2", "exemption_reason": "Residential building" }
+    }
+  ],
+  "attachments": [
+    {
+      "id": "TIMESHEET-12",
+      "description": "Timesheet",
+      "uri": "https://falcon.example/timesheets/12.pdf",
+      "filename": "timesheet.csv",
+      "mime_code": "text/csv",
+      "content": "ZGF0ZSxob3VycwoyMDI2LTEyLTAxLDQK"
+    }
+  ],
+  "totals": {
+    "line_total": "1000.00",
+    "allowance_total": "10.00",
+    "charge_total": "20.00",
+    "total_without_vat": "1010.00",
+    "vat_total": "50.50",
+    "total_with_vat": "1060.50",
+    "amount_due": "1060.50",
+    "vat_total_aed": "185.46",
+    "total_with_vat_aed": "3894.69",
+    "vat_breakdown": [{ "category": "S", "rate": "5", "taxable_amount": "1010.00", "tax_amount": "50.50" }]
+  }
+}

@@ -1,0 +1,258 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CreditNote xmlns="urn:oasis:names:specification:ubl:schema:xsd:CreditNote-2" xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2" xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">
+  <cbc:CustomizationID>urn:peppol:pint:billing-1@ae-1</cbc:CustomizationID>
+  <cbc:ProfileID>urn:peppol:bis:billing</cbc:ProfileID>
+  <cbc:ProfileExecutionID>00000000</cbc:ProfileExecutionID>
+  <cbc:ID>CN-2026-0002</cbc:ID>
+  <cbc:UUID>8b3d4e5f-6071-4c8d-9eaf-1a2b3c4d5e6f</cbc:UUID>
+  <cbc:IssueDate>2026-12-15</cbc:IssueDate>
+  <cbc:IssueTime>10:30:00+04:00</cbc:IssueTime>
+  <cbc:CreditNoteTypeCode>381</cbc:CreditNoteTypeCode>
+  <cbc:Note>Thank you</cbc:Note>
+  <cbc:DocumentCurrencyCode>AED</cbc:DocumentCurrencyCode>
+  <cbc:AccountingCost>CC-1</cbc:AccountingCost>
+  <cbc:BuyerReference>PO-7781</cbc:BuyerReference>
+  <cac:InvoicePeriod><cbc:StartDate>2026-12-01</cbc:StartDate><cbc:StartTime>00:00:00</cbc:StartTime><cbc:EndDate>2026-12-31</cbc:EndDate><cbc:EndTime>23:59:59</cbc:EndTime><cbc:DescriptionCode>MTH</cbc:DescriptionCode></cac:InvoicePeriod>
+  <cac:DiscrepancyResponse><cbc:ResponseCode>DL8.61.1.B</cbc:ResponseCode></cac:DiscrepancyResponse>
+  <cac:OrderReference><cbc:ID>PO-7781</cbc:ID><cbc:SalesOrderID>SO-1</cbc:SalesOrderID></cac:OrderReference>
+  <cac:BillingReference>
+    <cac:InvoiceDocumentReference><cbc:ID>INV-2026-0001</cbc:ID><cbc:IssueDate>2026-11-15</cbc:IssueDate></cac:InvoiceDocumentReference>
+    <cac:AdditionalDocumentReference><cbc:ID>ADR-1</cbc:ID><cbc:DocumentDescription>Earlier statement</cbc:DocumentDescription></cac:AdditionalDocumentReference>
+  </cac:BillingReference>
+  <cac:ReceiptDocumentReference><cbc:ID>RCV-1</cbc:ID></cac:ReceiptDocumentReference>
+  <cac:ContractDocumentReference><cbc:ID>CTR-1</cbc:ID></cac:ContractDocumentReference>
+  <cac:AdditionalDocumentReference><cbc:ID schemeID="AAA">OBJ-9</cbc:ID><cbc:DocumentTypeCode>130</cbc:DocumentTypeCode></cac:AdditionalDocumentReference>
+  <cac:AdditionalDocumentReference>
+    <cbc:ID>ATT-1</cbc:ID>
+    <cbc:DocumentDescription>Timesheet</cbc:DocumentDescription>
+    <cac:Attachment><cbc:EmbeddedDocumentBinaryObject mimeCode="application/pdf" filename="t.pdf">JVBERi0xLjQK</cbc:EmbeddedDocumentBinaryObject></cac:Attachment>
+  </cac:AdditionalDocumentReference>
+  <cac:OriginatorDocumentReference><cbc:ID>TND-1</cbc:ID></cac:OriginatorDocumentReference>
+  <cac:AccountingSupplierParty>
+    <cac:Party>
+      <cbc:EndpointID schemeID="0235">1001234567</cbc:EndpointID>
+      <cac:PartyIdentification><cbc:ID schemeID="0088">4006381333931</cbc:ID></cac:PartyIdentification>
+      <cac:PartyName><cbc:Name>Falcon Trading</cbc:Name></cac:PartyName>
+      <cac:PostalAddress>
+        <cbc:StreetName>Sheikh Zayed Road</cbc:StreetName>
+        <cbc:AdditionalStreetName>Trade Centre</cbc:AdditionalStreetName>
+        <cbc:CityName>Dubai</cbc:CityName>
+        <cbc:PostalZone>00000</cbc:PostalZone>
+        <cbc:CountrySubentity>DXB</cbc:CountrySubentity>
+        <cac:AddressLine><cbc:Line>Tower 1, Office 1203</cbc:Line></cac:AddressLine>
+        <cac:Country><cbc:IdentificationCode>AE</cbc:IdentificationCode></cac:Country>
+      </cac:PostalAddress>
+      <cac:PartyTaxScheme>
+        <cbc:CompanyID>100123456700003</cbc:CompanyID>
+        <cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme>
+      </cac:PartyTaxScheme>
+      <cac:PartyLegalEntity>
+        <cbc:RegistrationName>Falcon Trading L.L.C</cbc:RegistrationName>
+        <cbc:CompanyID schemeAgencyID="TL" schemeAgencyName="Dubai Department of Economy and Tourism">1234567</cbc:CompanyID>
+        <cbc:CompanyLegalForm>Limited liability company</cbc:CompanyLegalForm>
+      </cac:PartyLegalEntity>
+      <cac:Contact><cbc:Name>Accounts</cbc:Name><cbc:Telephone>+97143001234</cbc:Telephone><cbc:ElectronicMail>billing@falcon.example</cbc:ElectronicMail></cac:Contact>
+    </cac:Party>
+  </cac:AccountingSupplierParty>
+  <cac:AccountingCustomerParty>
+    <cac:Party>
+      <cbc:EndpointID schemeID="0235">1007654321</cbc:EndpointID>
+      <cac:PartyName><cbc:Name>Oasis Retail</cbc:Name></cac:PartyName>
+      <cac:PostalAddress>
+        <cbc:StreetName>Corniche Road</cbc:StreetName>
+        <cbc:CityName>Abu Dhabi</cbc:CityName>
+        <cbc:CountrySubentity>AUH</cbc:CountrySubentity>
+        <cac:Country><cbc:IdentificationCode>AE</cbc:IdentificationCode></cac:Country>
+      </cac:PostalAddress>
+      <cac:PartyTaxScheme>
+        <cbc:CompanyID>100765432100003</cbc:CompanyID>
+        <cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme>
+      </cac:PartyTaxScheme>
+      <cac:PartyLegalEntity>
+        <cbc:RegistrationName>Oasis Retail LLC</cbc:RegistrationName>
+        <cbc:CompanyID schemeAgencyID="TL" schemeAgencyName="Abu Dhabi DED">CN-998877</cbc:CompanyID>
+      </cac:PartyLegalEntity>
+      <cac:Contact><cbc:ElectronicMail>ap@oasis.example</cbc:ElectronicMail></cac:Contact>
+    </cac:Party>
+  </cac:AccountingCustomerParty>
+  <cac:PayeeParty>
+    <cbc:EndpointID schemeID="0235">1001234568</cbc:EndpointID>
+    <cac:PartyIdentification><cbc:ID schemeID="SEPA">DE98ZZZ09999999999</cbc:ID></cac:PartyIdentification>
+    <cac:PartyName><cbc:Name>Falcon Finance</cbc:Name></cac:PartyName>
+    <cac:PostalAddress><cbc:CityName>Dubai</cbc:CityName><cbc:CountrySubentity>DXB</cbc:CountrySubentity><cac:Country><cbc:IdentificationCode>AE</cbc:IdentificationCode></cac:Country></cac:PostalAddress>
+    <cac:PartyTaxScheme><cbc:CompanyID>100222222200003</cbc:CompanyID><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:PartyTaxScheme>
+    <cac:PartyLegalEntity><cbc:CompanyID schemeAgencyID="TL" schemeAgencyName="Dubai Department of Economy and Tourism">7654321</cbc:CompanyID></cac:PartyLegalEntity>
+  </cac:PayeeParty>
+  <cac:BuyerCustomerParty>
+    <cac:Party>
+      <cac:PartyIdentification><cbc:ID>BEN-1</cbc:ID></cac:PartyIdentification>
+      <cac:PartyName><cbc:Name>Oasis Stores</cbc:Name></cac:PartyName>
+      <cac:PostalAddress><cbc:CityName>Abu Dhabi</cbc:CityName><cbc:CountrySubentity>AUH</cbc:CountrySubentity><cac:Country><cbc:IdentificationCode>AE</cbc:IdentificationCode></cac:Country></cac:PostalAddress>
+      <cac:PartyTaxScheme><cbc:CompanyID>100765432100003</cbc:CompanyID><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:PartyTaxScheme>
+    </cac:Party>
+  </cac:BuyerCustomerParty>
+  <cac:SellerSupplierParty>
+    <cac:Party>
+      <cac:PartyIdentification><cbc:ID>100999999900003</cbc:ID></cac:PartyIdentification>
+      <cac:PartyName><cbc:Name>Falcon Agent</cbc:Name></cac:PartyName>
+      <cac:PostalAddress><cbc:CityName>Sharjah</cbc:CityName><cbc:CountrySubentity>SHJ</cbc:CountrySubentity><cac:Country><cbc:IdentificationCode>AE</cbc:IdentificationCode></cac:Country></cac:PostalAddress>
+      <cac:PartyTaxScheme><cbc:CompanyID>100999999900003</cbc:CompanyID><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:PartyTaxScheme>
+    </cac:Party>
+  </cac:SellerSupplierParty>
+  <cac:TaxRepresentativeParty>
+    <cac:PartyName><cbc:Name>Gulf Tax Agents</cbc:Name></cac:PartyName>
+    <cac:PostalAddress>
+      <cbc:StreetName>King Faisal Street</cbc:StreetName>
+      <cbc:CityName>Sharjah</cbc:CityName>
+      <cbc:CountrySubentity>SHJ</cbc:CountrySubentity>
+      <cac:Country><cbc:IdentificationCode>AE</cbc:IdentificationCode></cac:Country>
+    </cac:PostalAddress>
+    <cac:PartyTaxScheme><cbc:CompanyID>100555555500003</cbc:CompanyID><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:PartyTaxScheme>
+  </cac:TaxRepresentativeParty>
+  <cac:Delivery>
+    <cbc:ActualDeliveryDate>2026-12-10</cbc:ActualDeliveryDate>
+    <cbc:ActualDeliveryTime>09:00:00</cbc:ActualDeliveryTime>
+    <cac:DeliveryLocation>
+      <cbc:ID schemeID="0088">4006381333931</cbc:ID>
+      <cac:Address>
+        <cbc:StreetName>Jebel Ali</cbc:StreetName>
+        <cbc:CityName>Dubai</cbc:CityName>
+        <cbc:CountrySubentity>DXB</cbc:CountrySubentity>
+        <cac:AddressLine><cbc:Line>Warehouse 4</cbc:Line></cac:AddressLine>
+        <cac:Country><cbc:IdentificationCode>AE</cbc:IdentificationCode></cac:Country>
+      </cac:Address>
+    </cac:DeliveryLocation>
+    <cac:DeliveryParty>
+      <cac:PartyName><cbc:Name>Warehouse</cbc:Name></cac:PartyName>
+      <cac:PartyTaxScheme><cbc:CompanyID>100765432100003</cbc:CompanyID><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:PartyTaxScheme>
+    </cac:DeliveryParty>
+  </cac:Delivery>
+  <cac:DeliveryTerms><cbc:ID>DAP</cbc:ID></cac:DeliveryTerms>
+  <cac:PaymentMeans>
+    <cbc:PaymentMeansCode>30</cbc:PaymentMeansCode>
+    <cbc:PaymentID>CN-2026-0002</cbc:PaymentID>
+    <cac:PayeeFinancialAccount>
+      <cbc:ID>AE070331234567890123456</cbc:ID>
+      <cbc:Name>Falcon Trading</cbc:Name>
+      <cac:FinancialInstitutionBranch><cbc:ID>EBILAEAD</cbc:ID></cac:FinancialInstitutionBranch>
+    </cac:PayeeFinancialAccount>
+  </cac:PaymentMeans>
+  <cac:PaymentTerms><cbc:Note>30 days</cbc:Note></cac:PaymentTerms>
+  <cac:PaymentExchangeRate><cbc:SourceCurrencyCode>AED</cbc:SourceCurrencyCode><cbc:TargetCurrencyCode>USD</cbc:TargetCurrencyCode><cbc:CalculationRate>0.272294</cbc:CalculationRate></cac:PaymentExchangeRate>
+  <cac:AllowanceCharge>
+    <cbc:ChargeIndicator>false</cbc:ChargeIndicator>
+    <cbc:AllowanceChargeReasonCode>95</cbc:AllowanceChargeReasonCode>
+    <cbc:AllowanceChargeReason>Discount</cbc:AllowanceChargeReason>
+    <cbc:MultiplierFactorNumeric>1</cbc:MultiplierFactorNumeric>
+    <cbc:Amount currencyID="AED">10.00</cbc:Amount>
+    <cbc:BaseAmount currencyID="AED">1000.00</cbc:BaseAmount>
+    <cac:TaxCategory><cbc:ID>S</cbc:ID><cbc:Percent>5</cbc:Percent><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:TaxCategory>
+  </cac:AllowanceCharge>
+  <cac:AllowanceCharge>
+    <cbc:ChargeIndicator>true</cbc:ChargeIndicator>
+    <cbc:AllowanceChargeReasonCode>FC</cbc:AllowanceChargeReasonCode>
+    <cbc:AllowanceChargeReason>Freight</cbc:AllowanceChargeReason>
+    <cbc:Amount currencyID="AED">10.00</cbc:Amount>
+    <cac:TaxCategory><cbc:ID>S</cbc:ID><cbc:Percent>5</cbc:Percent><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:TaxCategory>
+  </cac:AllowanceCharge>
+  <cac:TaxTotal>
+    <cbc:TaxAmount currencyID="AED">50.00</cbc:TaxAmount>
+    <cac:TaxSubtotal>
+      <cbc:TaxableAmount currencyID="AED">1000.00</cbc:TaxableAmount>
+      <cbc:TaxAmount currencyID="AED">50.00</cbc:TaxAmount>
+      <cac:TaxCategory><cbc:ID>S</cbc:ID><cbc:Percent>5</cbc:Percent><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:TaxCategory>
+    </cac:TaxSubtotal>
+  </cac:TaxTotal>
+  <cac:LegalMonetaryTotal>
+    <cbc:LineExtensionAmount currencyID="AED">1000.00</cbc:LineExtensionAmount>
+    <cbc:TaxExclusiveAmount currencyID="AED">1000.00</cbc:TaxExclusiveAmount>
+    <cbc:TaxInclusiveAmount currencyID="AED">1050.00</cbc:TaxInclusiveAmount>
+    <cbc:AllowanceTotalAmount currencyID="AED">10.00</cbc:AllowanceTotalAmount>
+    <cbc:ChargeTotalAmount currencyID="AED">10.00</cbc:ChargeTotalAmount>
+    <cbc:PayableAmount currencyID="AED">1050.00</cbc:PayableAmount>
+  </cac:LegalMonetaryTotal>
+  <cac:CreditNoteLine>
+    <cbc:ID>1</cbc:ID>
+    <cbc:Note>On site</cbc:Note>
+    <cbc:CreditedQuantity unitCode="HUR">4</cbc:CreditedQuantity>
+    <cbc:LineExtensionAmount currencyID="AED">1000.00</cbc:LineExtensionAmount>
+    <cbc:AccountingCost>CC-2</cbc:AccountingCost>
+    <cac:InvoicePeriod><cbc:StartDate>2026-12-02</cbc:StartDate><cbc:StartTime>08:00:00</cbc:StartTime><cbc:EndDate>2026-12-03</cbc:EndDate><cbc:EndTime>17:00:00</cbc:EndTime></cac:InvoicePeriod>
+    <cac:OrderLineReference><cbc:LineID>1</cbc:LineID></cac:OrderLineReference>
+    <cac:DiscrepancyResponse><cbc:ResponseCode>DL8.61.1.B</cbc:ResponseCode></cac:DiscrepancyResponse>
+    <cac:DespatchLineReference><cbc:LineID>1</cbc:LineID><cac:DocumentReference><cbc:ID>DSP-1</cbc:ID></cac:DocumentReference></cac:DespatchLineReference>
+    <cac:DocumentReference><cbc:ID schemeID="AAA">OBJ-1</cbc:ID><cbc:DocumentTypeCode>130</cbc:DocumentTypeCode></cac:DocumentReference>
+    <cac:AllowanceCharge>
+      <cbc:ChargeIndicator>false</cbc:ChargeIndicator>
+      <cbc:AllowanceChargeReasonCode>95</cbc:AllowanceChargeReasonCode>
+      <cbc:AllowanceChargeReason>Discount</cbc:AllowanceChargeReason>
+      <cbc:Amount currencyID="AED">10.00</cbc:Amount>
+      <cac:TaxCategory><cbc:ID>S</cbc:ID><cbc:Percent>5</cbc:Percent><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:TaxCategory>
+    </cac:AllowanceCharge>
+    <cac:AllowanceCharge>
+      <cbc:ChargeIndicator>true</cbc:ChargeIndicator>
+      <cbc:AllowanceChargeReasonCode>FC</cbc:AllowanceChargeReasonCode>
+      <cbc:Amount currencyID="AED">10.00</cbc:Amount>
+    </cac:AllowanceCharge>
+    <cac:Item>
+      <cbc:Description>Installation service</cbc:Description>
+      <cbc:Name>Installation service</cbc:Name>
+      <cac:SellersItemIdentification><cbc:ID>SKU-1</cbc:ID></cac:SellersItemIdentification>
+      <cac:StandardItemIdentification><cbc:ID schemeID="0160">4006381333931</cbc:ID></cac:StandardItemIdentification>
+      <cac:AdditionalItemIdentification><cbc:ID schemeID="SAC">998313</cbc:ID></cac:AdditionalItemIdentification>
+      <cac:OriginCountry><cbc:IdentificationCode>AE</cbc:IdentificationCode></cac:OriginCountry>
+      <cac:CommodityClassification><cbc:CommodityCode>S</cbc:CommodityCode><cbc:ItemClassificationCode listID="HS">88098432</cbc:ItemClassificationCode></cac:CommodityClassification>
+      <cac:ClassifiedTaxCategory><cbc:ID>S</cbc:ID><cbc:Percent>5</cbc:Percent><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:ClassifiedTaxCategory>
+      <cac:AdditionalItemProperty><cbc:Name>Crew</cbc:Name><cbc:Value>2</cbc:Value></cac:AdditionalItemProperty>
+    </cac:Item>
+    <cac:Price>
+      <cbc:PriceAmount currencyID="AED">250</cbc:PriceAmount>
+      <cbc:BaseQuantity unitCode="HUR">1</cbc:BaseQuantity>
+      <cac:AllowanceCharge>
+        <cbc:ChargeIndicator>false</cbc:ChargeIndicator>
+        <cbc:AllowanceChargeReasonCode>95</cbc:AllowanceChargeReasonCode>
+        <cbc:Amount currencyID="AED">0</cbc:Amount>
+        <cbc:BaseAmount currencyID="AED">250</cbc:BaseAmount>
+      </cac:AllowanceCharge>
+      <cac:PricingExchangeRate><cbc:SourceCurrencyCode>AED</cbc:SourceCurrencyCode><cbc:TargetCurrencyCode>USD</cbc:TargetCurrencyCode><cbc:CalculationRate>0.272294</cbc:CalculationRate></cac:PricingExchangeRate>
+    </cac:Price>
+    <cac:SubCreditNoteLine>
+      <cbc:ID>1.1</cbc:ID>
+      <cbc:CreditedQuantity unitCode="HUR">1</cbc:CreditedQuantity>
+      <cbc:LineExtensionAmount currencyID="AED">0</cbc:LineExtensionAmount>
+      <cac:Item>
+        <cbc:Description>Travel time</cbc:Description>
+        <cbc:Name>Travel</cbc:Name>
+        <cac:ClassifiedTaxCategory><cbc:ID>S</cbc:ID><cbc:Percent>5</cbc:Percent><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:ClassifiedTaxCategory>
+        <cac:AdditionalItemProperty><cbc:Name>Zone</cbc:Name><cbc:Value>1</cbc:Value></cac:AdditionalItemProperty>
+      </cac:Item>
+      <cac:Price>
+        <cbc:PriceAmount currencyID="AED">0</cbc:PriceAmount>
+        <cbc:BaseQuantity unitCode="HUR">1</cbc:BaseQuantity>
+        <cac:AllowanceCharge><cbc:ChargeIndicator>false</cbc:ChargeIndicator><cbc:Amount currencyID="AED">0</cbc:Amount><cbc:BaseAmount currencyID="AED">0</cbc:BaseAmount></cac:AllowanceCharge>
+      </cac:Price>
+      <cac:ItemPriceExtension>
+        <cbc:Amount currencyID="AED">0</cbc:Amount>
+        <cac:TaxTotal>
+          <cbc:TaxAmount currencyID="AED">0</cbc:TaxAmount>
+          <cac:TaxSubtotal>
+            <cbc:TaxableAmount currencyID="AED">0</cbc:TaxableAmount>
+            <cbc:TaxAmount currencyID="AED">0</cbc:TaxAmount>
+            <cac:TaxCategory><cbc:ID>S</cbc:ID><cbc:Percent>5</cbc:Percent><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:TaxCategory>
+          </cac:TaxSubtotal>
+        </cac:TaxTotal>
+      </cac:ItemPriceExtension>
+    </cac:SubCreditNoteLine>
+    <cac:ItemPriceExtension>
+      <cbc:Amount currencyID="AED">1050.00</cbc:Amount>
+      <cac:TaxTotal>
+        <cbc:TaxAmount currencyID="AED">50.00</cbc:TaxAmount>
+        <cac:TaxSubtotal>
+          <cbc:TaxableAmount currencyID="AED">1000.00</cbc:TaxableAmount>
+          <cbc:TaxAmount currencyID="AED">50.00</cbc:TaxAmount>
+          <cac:TaxCategory><cbc:ID>S</cbc:ID><cbc:Percent>5</cbc:Percent><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:TaxCategory>
+        </cac:TaxSubtotal>
+      </cac:TaxTotal>
+    </cac:ItemPriceExtension>
+  </cac:CreditNoteLine>
+</CreditNote>

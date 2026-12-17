@@ -1,0 +1,625 @@
+//! Fiscenvo-ASP: a UAE e-invoicing Accredited Service Provider. Client API, Peppol access point (our own
+//! AS4 stack, crate `peppol`), SMP, FTA reporting (Tax Data Documents to corner 5), archive, webhooks.
+
+pub mod ap;
+pub mod api;
+pub mod archive;
+pub mod auth;
+pub mod blob;
+pub mod cache;
+pub mod cli;
+pub mod config;
+pub mod crypto;
+pub mod deadlines;
+pub mod error;
+pub mod fake_peer;
+pub mod jobs;
+pub mod json_doc;
+pub mod leader;
+pub mod limits;
+pub mod metrics;
+pub mod net;
+pub mod partitions;
+pub mod partner;
+pub mod peppol_reporting;
+pub mod periodic;
+pub mod pint;
+pub mod pipeline;
+pub mod revocation;
+pub mod s3;
+pub mod sandbox;
+pub mod server;
+pub mod sml;
+pub mod tdd;
+pub mod trace;
+pub mod transport;
+pub mod ubl;
+pub mod validator;
+pub mod webhooks;
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::{Request, State};
+use axum::http::StatusCode;
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use peppol::cert::{Cert, Credentials};
+use peppol::pki::TrustStore;
+use sqlx::PgPool;
+
+use crate::config::{Config, Service};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub cfg: Arc<Config>,
+    pub service: Service,
+    /// This process, as leases name it: host name and a random suffix.
+    pub instance: Arc<str>,
+    pub db: PgPool,
+    /// Queries that may lag behind (lists, exports, Peppol Reporting, the SMP read API): the read replica when
+    /// DATABASE_READ_URL is set, else the primary.
+    pub read_db: PgPool,
+    pub vault: crypto::Vault,
+    pub blobs: blob::Blobs,
+    /// Outbound HTTP to addresses others choose (AS4, SMP, CRLs, OCSP): public addresses only, never for a
+    /// sandbox account (`net`).
+    pub http: net::Peppol,
+    pub webhook_http: reqwest::Client,
+    /// The operator's own services (VALIDATOR_URL), which may be on a private network.
+    pub local_http: reqwest::Client,
+    /// Mutual-TLS client for the SML, with the SMP certificate.
+    pub sml_http: Option<reqwest::Client>,
+    pub ap_cert: Cert,
+    /// The access point's key: only in services that sign or decrypt AS4 messages.
+    pub ap: Option<Arc<Credentials>>,
+    pub smp: Option<Arc<Credentials>>,
+    pub ap_trust: Option<TrustStore>,
+    pub smp_trust: Option<TrustStore>,
+    pub cache: cache::Cache,
+    pub lookup: Arc<transport::Lookup>,
+    pub local_limiter: Arc<limits::LocalLimiter>,
+    pub metrics: Arc<metrics::Metrics>,
+    /// Wakes this process's worker after work was queued here (other replicas poll).
+    pub wake: Arc<tokio::sync::Notify>,
+    /// Set on a shutdown signal: readiness fails so load balancers stop sending requests.
+    pub draining: Arc<std::sync::atomic::AtomicBool>,
+    /// Our SPID (scheme 0242 value): MLS sender/receiver and TDD reporter's representative.
+    pub spid: String,
+}
+
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+pub fn rfc3339(t: time::OffsetDateTime) -> String {
+    t.format(&time::format_description::well_known::Rfc3339).unwrap_or_default()
+}
+
+/// A pooled connection idle at least this long is checked (a ping) before it is used again.
+pub const POOL_IDLE_CHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// A connection pool sized per service. Statements are always named and cached: sqlx prepares and runs a
+/// statement in two round trips, and behind PgBouncer's transaction pooling another client may get the server
+/// connection in between, so an unnamed statement can meet another client's parameters. PgBouncer 1.21+ with
+/// `max_prepared_statements` > 0 tracks named statements and prepares them on whichever server connection a client
+/// gets (deploy/pgbouncer/pgbouncer.ini; tests/pgbouncer.rs).
+pub async fn pool(url: &str, cfg: &config::Cluster) -> Result<PgPool, String> {
+    use std::str::FromStr;
+    let opts = sqlx::postgres::PgConnectOptions::from_str(url).map_err(|e| format!("database URL: {e}"))?;
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(cfg.db_max_connections)
+        .acquire_timeout(std::time::Duration::from_secs(10))
+        // sqlx pings every connection before handing it out: one more round trip per query, which doubles the
+        // database time once the database is not next door (measured across hosts: docs/BENCHMARK.md, "Real
+        // hosts"). A connection in steady use is alive; one idle for a while is still checked first.
+        .test_before_acquire(false)
+        .before_acquire(|conn, meta| {
+            Box::pin(async move {
+                if meta.idle_for >= POOL_IDLE_CHECK {
+                    sqlx::Connection::ping(conn).await?;
+                }
+                Ok(true)
+            })
+        })
+        .connect_with(opts)
+        .await
+        .map_err(|e| format!("database: {e}"))
+}
+
+/// The schema migrations; run them with [`migrate`], which locks (sqlx's own lock is off, see there).
+pub static MIGRATOR: sqlx::migrate::Migrator =
+    sqlx::migrate::Migrator { locking: false, ..sqlx::migrate!("./migrations") };
+
+/// Applies the migrations (all, or up to `target`). Processes that start at once take turns under an advisory
+/// lock that is polled, not awaited: sqlx's own lock waits inside a statement, and CREATE INDEX CONCURRENTLY
+/// (0010, 0012), run while holding the lock, waits for every older statement to finish, so the two deadlocked.
+pub async fn migrate(pool: &PgPool, target: Option<i64>) -> Result<(), String> {
+    const LOCK: i64 = 0x6173_705f_6d69_6772; // "asp_migr"
+    let e = |e: &dyn std::fmt::Display| format!("migrations: {e}");
+    let mut conn = pool.acquire().await.map_err(|x| e(&x))?;
+    while !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
+        .bind(LOCK)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|x| e(&x))?
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let ran = match target {
+        Some(v) => MIGRATOR.run_to(v, &mut *conn).await,
+        None => MIGRATOR.run(&mut *conn).await,
+    };
+    let _ = sqlx::query("SELECT pg_advisory_unlock($1)").bind(LOCK).execute(&mut *conn).await;
+    ran.map_err(|x| e(&x))
+}
+
+impl AppState {
+    /// Connects for `service`. The all-in-one process and `fiscenvo-asp migrate` apply the migrations (sqlx
+    /// takes a lock, so concurrent starts are safe; through PgBouncer run `migrate` against the database
+    /// directly); the scaled services and the other operator commands only check the schema is current.
+    pub async fn connect(cfg: Config, service: Service) -> Result<AppState, String> {
+        let db = pool(&cfg.database_url, &cfg.cluster).await?;
+        if matches!(service, Service::All | Service::Migrate) {
+            if cfg.cluster.pgbouncer {
+                // The migration lock is a session lock: through transaction pooling it can land on one server
+                // connection and its release on another, and stay held there (the next release's migrate waits).
+                let direct = cfg.cluster.database_direct_url.as_ref().map(|u| u.0.as_str()).ok_or(
+                    "DATABASE_PGBOUNCER=on: migrations must reach the database itself; set DATABASE_DIRECT_URL (docs/DEPLOYMENT.md)",
+                )?;
+                let one = config::Cluster { pgbouncer: false, db_max_connections: 1, ..cfg.cluster.clone() };
+                let d = pool(direct, &one).await?;
+                migrate(&d, None).await?;
+                d.close().await;
+            } else {
+                migrate(&db, None).await?;
+            }
+        } else {
+            let latest = MIGRATOR.iter().map(|m| m.version).max().unwrap_or(0);
+            let applied: Option<(i64,)> = sqlx::query_as("SELECT max(version) FROM _sqlx_migrations WHERE success")
+                .fetch_optional(&db)
+                .await
+                .ok()
+                .flatten();
+            if applied.map(|a| a.0) != Some(latest) {
+                return Err(format!(
+                    "the database schema is not at version {latest}: run `fiscenvo-asp migrate` first (docs/DEPLOYMENT.md)"
+                ));
+            }
+        }
+        let read_db = match &cfg.cluster.database_read_url {
+            Some(url) => pool(&url.0, &cfg.cluster).await?,
+            None => db.clone(),
+        };
+        AppState::build(cfg, service, db, read_db)
+    }
+
+    /// Compatibility for tests and tools: everything in one process on one pool.
+    pub async fn new(cfg: Config) -> Result<AppState, String> {
+        AppState::connect(cfg, Service::All).await
+    }
+
+    pub fn with_pool(cfg: Config, db: PgPool) -> Result<AppState, String> {
+        AppState::build(cfg, Service::All, db.clone(), db)
+    }
+
+    pub fn build(cfg: Config, service: Service, db: PgPool, read_db: PgPool) -> Result<AppState, String> {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let ap_cert = Cert::chain_from_pem(&cfg.ap_cert_pem)
+            .map_err(|e| format!("AP certificate: {e}"))?
+            .into_iter()
+            .next()
+            .ok_or("AP certificate: no certificate in PEPPOL_AP_CERT_PATH")?;
+        let ap = cfg
+            .ap_key_pem
+            .as_deref()
+            .map(|k| Credentials::from_pem(&cfg.ap_cert_pem, k).map(Arc::new))
+            .transpose()
+            .map_err(|e| format!("AP certificate: {e}"))?;
+        if ap.is_none() && service.needs_ap_key() {
+            return Err("PEPPOL_AP_KEY_PATH is required".into());
+        }
+        let smp = match (&cfg.smp_cert_pem, &cfg.smp_key_pem) {
+            (Some(c), Some(k)) => {
+                Some(Arc::new(Credentials::from_pem(c, k).map_err(|e| format!("SMP certificate: {e}"))?))
+            }
+            _ => None,
+        };
+        let sml_http = match (&cfg.smp_cert_pem, &cfg.smp_key_pem, &cfg.sml_smp_id) {
+            (Some(c), Some(k), Some(_)) => {
+                let mut builder = net::builder(cfg.allow_private_network, cfg.http_timeout).identity(
+                    reqwest::Identity::from_pem(format!("{c}\n{k}").as_bytes())
+                        .map_err(|e| format!("SMP client certificate: {e}"))?,
+                );
+                if let Some(pem) = &cfg.sml_test_ca_pem {
+                    if cfg.stage != config::Stage::Test {
+                        return Err("SML_TEST_CA_PATH is a test-stage setting".into());
+                    }
+                    builder = builder.add_root_certificate(
+                        reqwest::Certificate::from_pem(pem.as_bytes()).map_err(|e| format!("SML_TEST_CA_PATH: {e}"))?,
+                    );
+                }
+                Some(builder.build().map_err(|e| e.to_string())?)
+            }
+            _ => None,
+        };
+        let ap_trust = cfg
+            .ap_trust_roots_pem
+            .as_deref()
+            .map(TrustStore::from_pem)
+            .transpose()
+            .map_err(|e| format!("AP CA: {e}"))?;
+        let smp_trust = cfg
+            .smp_trust_roots_pem
+            .as_deref()
+            .map(TrustStore::from_pem)
+            .transpose()
+            .map_err(|e| format!("SMP CA: {e}"))?;
+        if ap_trust.is_none() {
+            tracing::warn!("PEPPOL_TRUST_ANY: any access point certificate is trusted (test stage only)");
+        }
+        // Production refuses development certificates: ours must chain to the configured Peppol CAs.
+        if cfg.stage == config::Stage::Production {
+            let now = now_secs();
+            if let Some(t) = &ap_trust {
+                t.verify(&ap_cert, now, None).map_err(|e| {
+                    format!("PEPPOL_AP_CERT_PATH does not chain to PEPPOL_AP_TRUST_ROOTS_PATH (a development or expired certificate?): {e}")
+                })?;
+            }
+            if let (Some(t), Some(s)) = (&smp_trust, &smp) {
+                t.verify(&s.cert, now, None).map_err(|e| {
+                    format!("SMP_CERT_PATH does not chain to PEPPOL_SMP_TRUST_ROOTS_PATH (a development or expired certificate?): {e}")
+                })?;
+            }
+        }
+        let lookup = transport::Lookup::from_config(&cfg.directory, &cfg.dns_servers)?;
+        let spid = std::env::var("PEPPOL_SPID")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| pipeline::spid_from_cn(&ap_cert.common_name().unwrap_or_default()));
+        let host = std::env::var("HOSTNAME").ok().filter(|h| !h.is_empty()).unwrap_or_else(|| "asp".into());
+        let instance: Arc<str> = format!("{host}-{}", crypto::hex(&crypto::random_bytes::<4>())).into();
+        Ok(AppState {
+            vault: crypto::Vault::new(cfg.archive_keys.clone()),
+            blobs: blob::Blobs::new(&cfg.cluster.blob_store, cfg.http_timeout),
+            http: net::Peppol::new(net::client(cfg.allow_private_network, cfg.http_timeout)),
+            webhook_http: net::client(cfg.allow_private_network, std::time::Duration::from_secs(15)),
+            local_http: net::client(true, cfg.http_timeout),
+            cache: cache::Cache::new(cfg.cluster.cache_local_entries),
+            service,
+            instance,
+            db,
+            read_db,
+            sml_http,
+            ap_cert,
+            ap,
+            smp,
+            ap_trust,
+            smp_trust,
+            lookup: Arc::new(lookup),
+            local_limiter: Default::default(),
+            metrics: Default::default(),
+            wake: Default::default(),
+            draining: Default::default(),
+            spid,
+            cfg: Arc::new(cfg),
+        })
+    }
+
+    /// The access point's credentials, for the services that have them.
+    pub fn ap_creds(&self) -> Result<Arc<Credentials>, String> {
+        self.ap.clone().ok_or_else(|| format!("the {} service has no access point key", self.service.name()))
+    }
+}
+
+async fn healthz() -> &'static str {
+    "ok"
+}
+
+/// Ready when not draining and the database, its read replica (when there is one) and, where used, the object
+/// store answer.
+async fn readyz(State(st): State<AppState>) -> impl IntoResponse {
+    if st.draining.load(std::sync::atomic::Ordering::Relaxed) {
+        return (StatusCode::SERVICE_UNAVAILABLE, "draining");
+    }
+    if sqlx::query("SELECT 1").execute(&st.db).await.is_err() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable");
+    }
+    if sqlx::query("SELECT 1").execute(&st.read_db).await.is_err() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "read replica unavailable");
+    }
+    if st.service != Service::Smp && st.blobs.ready().await.is_err() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "object store unavailable");
+    }
+    (StatusCode::OK, "ready")
+}
+
+async fn metrics_text(State(st): State<AppState>) -> impl IntoResponse {
+    let queue =
+        if st.service.runs_jobs() { metrics::queue(&st.db, st.cfg.cluster.fta_reporting_deadline).await } else { None };
+    let mut out = st.metrics.render(st.service.name(), queue);
+    let mut certs = vec![("ap", &st.ap_cert)];
+    if let Some(s) = &st.smp {
+        certs.push(("smp", &s.cert));
+    }
+    metrics::render_certificates(&certs, &mut out);
+    out.push_str(&format!(
+        "# HELP asp_log_lines_dropped_total Log lines that could not be written (full disk, closed stderr)\n# TYPE asp_log_lines_dropped_total counter\nasp_log_lines_dropped_total {}\n",
+        LOG_LINES_DROPPED.load(std::sync::atomic::Ordering::Relaxed)
+    ));
+    ([(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4")], out)
+}
+
+/// Health, readiness and metrics: an internal listener, never exposed publicly.
+pub fn ops_router(st: AppState) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/metrics", get(metrics_text))
+        .with_state(st)
+}
+
+/// The client API also answers health checks (for load balancers in front of it). Answers carry client data
+/// and stored, client-supplied XML: never sniffed, rendered, framed, cached or leaked in a Referer (only the
+/// public documents, `api::public_doc`, may be cached).
+pub fn api_app(st: AppState) -> Router {
+    use axum::http::{HeaderName, HeaderValue, header};
+    use tower_http::set_header::SetResponseHeaderLayer;
+    // Partner routes (`partner`) and the sandbox's own (`sandbox`) are separate trees; requests with a sandbox key
+    // run out of reach of the Peppol network (`sandbox::scope`).
+    let routes = api::router(st.clone()).merge(partner::router(st.clone())).merge(sandbox::router(st.clone()));
+    let limited = limit(
+        routes.layer(axum::middleware::from_fn(sandbox::scope)).layer(axum::middleware::from_fn(limits::release_after)),
+        &st,
+        st.cfg.max_document_bytes,
+    );
+    let mut app = limited.route("/healthz", get(healthz)).layer(axum::middleware::from_fn(trace::middleware));
+    for (name, value) in [
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::CONTENT_SECURITY_POLICY, "default-src 'none'; frame-ancestors 'none'"),
+        (header::REFERRER_POLICY, "no-referrer"),
+    ] {
+        let name: HeaderName = name;
+        app = app.layer(SetResponseHeaderLayer::overriding(name, HeaderValue::from_static(value)));
+    }
+    // Only the public documents (`api::public_doc`) set their own; every other answer is no-store.
+    app.layer(SetResponseHeaderLayer::if_not_present(header::CACHE_CONTROL, HeaderValue::from_static("no-store")))
+}
+
+/// The limits of a public listener, in this order:
+/// * a declared body over `max_body` is refused before anything else (`api::refuse_oversized`), holding no
+///   request slot;
+/// * at most MAX_CONCURRENT_REQUESTS requests at once (more get 503 at once, holding no connection slot in a
+///   queue); a request keeps its slot until its answer has been sent (a streamed export holds it);
+/// * at most MAX_BODY_BYTES_IN_FLIGHT bytes of request bodies in memory at once, reserved as they arrive (a
+///   slow sender holds only what it has sent) and given back when the handler is done; a request that finds
+///   them used up gets 503;
+/// * each request within REQUEST_TIMEOUT_SECS, body upload included (a slow sender is cut off).
+///
+/// Slow request heads and bodies, and peers that stop reading answers, are cut off by the listener itself
+/// (`server`).
+pub fn limit<S: Clone + Send + Sync + 'static>(router: Router<S>, st: &AppState, max_body: usize) -> Router<S> {
+    let permits = Arc::new(tokio::sync::Semaphore::new(st.cfg.max_concurrent_requests));
+    let budget = Arc::new(tokio::sync::Semaphore::new(st.cfg.cluster.max_body_bytes_in_flight));
+    let timeout = st.cfg.request_timeout;
+    let metrics = st.metrics.clone();
+    router
+        .layer(axum::middleware::from_fn(move |req: Request, next: Next| {
+            let (permits, budget, metrics) = (permits.clone(), budget.clone(), metrics.clone());
+            async move {
+                let Ok(permit) = permits.try_acquire_owned() else {
+                    metrics::inc(&metrics.requests_shed);
+                    return busy(StatusCode::SERVICE_UNAVAILABLE, "too many requests at once; retry shortly");
+                };
+                let (req, reserved) = server::reserve_body(req, budget);
+                let res = match tokio::time::timeout(timeout, next.run(req)).await {
+                    Ok(r) => r,
+                    Err(_) => busy(StatusCode::REQUEST_TIMEOUT, "the request took too long"),
+                };
+                if reserved.exceeded() {
+                    metrics::inc(&metrics.requests_shed);
+                    return busy(StatusCode::SERVICE_UNAVAILABLE, "too much request data at once; retry shortly");
+                }
+                res.map(|b| server::holding(b, permit))
+            }
+        }))
+        .layer(axum::middleware::from_fn_with_state(
+            (max_body, st.cfg.cluster.header_read_timeout),
+            api::refuse_oversized,
+        ))
+}
+
+fn busy(code: StatusCode, msg: &'static str) -> Response {
+    (code, [(axum::http::header::RETRY_AFTER, "5")], msg).into_response()
+}
+
+/// The connection limits of every listener (`server`).
+pub fn conn_limits(cfg: &Config) -> server::Limits {
+    server::Limits {
+        header_read_timeout: cfg.cluster.header_read_timeout,
+        max_connections: cfg.cluster.max_connections,
+        max_connections_per_ip: cfg.cluster.max_connections_per_ip,
+        body_min_rate: cfg.cluster.body_min_rate,
+    }
+}
+
+async fn listen(
+    addr: std::net::SocketAddr,
+    app: Router,
+    name: &'static str,
+    st: AppState,
+    stop: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), String> {
+    let l = tokio::net::TcpListener::bind(addr).await.map_err(|e| format!("{name} {addr}: {e}"))?;
+    tracing::info!(%addr, "{name} listening");
+    server::serve(l, app, conn_limits(&st.cfg), st.metrics.clone(), stop).await
+}
+
+/// SIGINT or SIGTERM (what container runtimes send).
+pub(crate) async fn shutdown() {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+/// Runs `service` until a shutdown signal (the all-in-one process runs everything). On the signal: readiness
+/// fails at once, requests are still served for SHUTDOWN_DELAY_SECS (load balancers notice), then listeners
+/// stop accepting and finish their requests, and the worker stops claiming, lets running jobs finish and hands
+/// back the leases of those that do not within SHUTDOWN_DRAIN_SECS (and the leader lease).
+pub async fn serve_service(st: AppState) -> Result<(), String> {
+    run_until(st, shutdown()).await
+}
+
+/// [`serve_service`] with any shutdown trigger (tests).
+pub async fn run_until(
+    st: AppState,
+    signal: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<(), String> {
+    if let Some(endpoint) = &st.cfg.cluster.otlp_endpoint {
+        let name = st.cfg.cluster.service_name.clone().unwrap_or_else(|| format!("asp-{}", st.service.name()));
+        trace::start_exporter(endpoint, &st.cfg.cluster.otlp_headers.0, &name);
+    }
+    let (stop_http, http_stopped) = tokio::sync::watch::channel(false);
+    let (stop_work, work_stopped) = tokio::sync::watch::channel(false);
+    let mut set = tokio::task::JoinSet::new();
+    let s = st.service;
+    let cfg = st.cfg.clone();
+    if matches!(s, Service::All | Service::Api) {
+        set.spawn(listen(cfg.api_addr, api_app(st.clone()), "client API", st.clone(), http_stopped.clone()));
+    }
+    if matches!(s, Service::All | Service::Ap) {
+        set.spawn(listen(
+            cfg.ap_addr,
+            ap::as4_router(st.clone()),
+            "AS4 access point",
+            st.clone(),
+            http_stopped.clone(),
+        ));
+    }
+    if matches!(s, Service::All | Service::Smp) {
+        match cfg.smp_addr {
+            Some(addr) => {
+                set.spawn(listen(addr, ap::smp_router(st.clone()), "SMP", st.clone(), http_stopped.clone()));
+            }
+            None if s == Service::Smp => return Err("SMP_ADDR is required for the SMP service".into()),
+            None => {}
+        }
+    }
+    set.spawn(listen(cfg.ops_addr, ops_router(st.clone()), "ops", st.clone(), http_stopped.clone()));
+    let worker = s.runs_jobs().then(|| {
+        let st = st.clone();
+        let stopped = work_stopped.clone();
+        tokio::spawn(async move {
+            tokio::join!(jobs::worker(st.clone(), stopped.clone()), periodic::leader(st, stopped));
+        })
+    });
+    // A listener that fails (address in use) stops everything at once; otherwise wait for the signal.
+    let failed = tokio::select! {
+        _ = signal => None,
+        r = set.join_next() => Some(r.map(|r| r.unwrap_or_else(|e| Err(e.to_string()))).unwrap_or(Ok(()))),
+    };
+    st.draining.store(true, std::sync::atomic::Ordering::Relaxed);
+    if failed.is_none() && !cfg.cluster.shutdown_delay.is_zero() && s != Service::Worker {
+        tracing::info!(secs = cfg.cluster.shutdown_delay.as_secs(), "draining: readiness fails, still serving");
+        tokio::time::sleep(cfg.cluster.shutdown_delay).await;
+    }
+    let _ = stop_http.send(true);
+    let _ = stop_work.send(true);
+    let drain = cfg.cluster.shutdown_drain;
+    let _ = tokio::time::timeout(drain, async { while set.join_next().await.is_some() {} }).await;
+    set.abort_all();
+    if let Some(w) = worker {
+        // The worker hands its jobs back by itself within the drain time; this is the backstop.
+        let abort = w.abort_handle();
+        if tokio::time::timeout(drain + std::time::Duration::from_secs(5), w).await.is_err() {
+            abort.abort();
+        }
+    }
+    tracing::info!("stopped");
+    failed.unwrap_or(Ok(()))
+}
+
+/// Runs every listener and the worker in one process (development, small installations).
+pub async fn serve(st: AppState) -> Result<(), String> {
+    serve_service(st).await
+}
+
+/// The entry point of the per-service binaries (`asp-api`, `asp-ap`, `asp-smp`, `asp-worker`).
+pub async fn main_for(service: Service) {
+    init_logging();
+    let run = async {
+        let cfg = Config::from_env_for(service).map_err(|e| e.to_string())?;
+        let st = AppState::connect(cfg, service).await?;
+        serve_service(st).await
+    };
+    if let Err(e) = run.await {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+}
+
+/// Log lines that could not be written (a full log disk, a closed stderr): `asp_log_lines_dropped_total`.
+pub static LOG_LINES_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// stderr that never fails: a line that cannot be written is dropped and counted. (tracing-subscriber reports a
+/// failed write with `eprintln!`, which panics when stderr itself is what failed: a full log disk would stop
+/// the service.)
+struct LossyStderr;
+
+impl std::io::Write for LossyStderr {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        Ok(lossy_write(&mut std::io::stderr(), buf))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = std::io::stderr().flush();
+        Ok(())
+    }
+}
+
+/// Writes `buf` to `w`; a failure is counted, never returned.
+fn lossy_write(w: &mut impl std::io::Write, buf: &[u8]) -> usize {
+    if w.write_all(buf).is_err() {
+        LOG_LINES_DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    buf.len()
+}
+
+/// JSON logs on stderr (stdout carries command output: keys, ids, report previews), with the trace and span
+/// ids of the request or job each line belongs to.
+pub fn init_logging() {
+    let _ = tracing_subscriber::fmt()
+        .json()
+        .with_current_span(true)
+        .with_span_list(false)
+        .with_writer(|| LossyStderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,sqlx=warn".into()),
+        )
+        .try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn a_log_line_that_cannot_be_written_is_counted_not_an_error() {
+        let before = super::LOG_LINES_DROPPED.load(Ordering::Relaxed);
+        let mut full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+        assert_eq!(super::lossy_write(&mut full, b"{\"level\":\"INFO\"}\n"), 17);
+        assert_eq!(super::LOG_LINES_DROPPED.load(Ordering::Relaxed), before + 1);
+        let mut stderr = super::LossyStderr;
+        assert_eq!(stderr.write(b"").unwrap(), 0);
+        stderr.flush().unwrap();
+    }
+}

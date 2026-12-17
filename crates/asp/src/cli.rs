@@ -1,0 +1,257 @@
+//! The operator's commands (`fiscenvo-asp <command>`): run the service, migrate, manage client accounts, API keys
+//! and participant verification, partners (`partner::cli`). There is deliberately no HTTP admin API for the
+//! operator; partners have their own, narrower one (docs/PARTNERS.md).
+
+use uuid::Uuid;
+
+use crate::config::{Config, Service};
+use crate::{AppState, crypto, sml};
+
+pub const USAGE: &str = "usage: (and the partner and account commands below)
+  fiscenvo-asp serve             (every service in one process; scaled deployments run asp-api, asp-ap, asp-smp, asp-worker)
+  fiscenvo-asp migrate           (applies the database migrations; run once per release, before the services)
+  fiscenvo-asp participant-verify <participant-id>   (after checking the client owns the TIN; registers it in the SML)
+  fiscenvo-asp sml-smp-register <physical-ip>   (uses SML_SMP_ID and SMP_PUBLIC_URL)
+  fiscenvo-asp sml-smp-read <physical-ip>
+  fiscenvo-asp sml-smp-update <physical-ip>
+  fiscenvo-asp sml-smp-delete
+  fiscenvo-asp participant-migrate-out <participant-id> [key-file]   (prints a generated key if omitted)
+  fiscenvo-asp participant-migrate-in <participant-id> <key-file>   (after verifying the TIN)
+  fiscenvo-asp participant-migrate-finish <participant-id> <new-smp-url>   (old SMP after DNS cutover)
+  fiscenvo-asp report-preview <YYYY-MM>   (prints that month's Peppol TSR and EUSR without sending them)
+  fiscenvo-asp document-retry <document-id>   (sends or reports again a document whose attempts ran out)
+  fiscenvo-asp keygen            (prints a random 32-byte base64 value for ARCHIVE_KEYS / API_KEY_PEPPER)
+  fiscenvo-asp fake-peer         (development only: a stand-in corner 5 / access point, see docs/OPERATIONS.md)";
+
+/// Runs one command; the configuration comes from the environment.
+pub async fn run(args: &[String]) -> Result<(), String> {
+    let cmd = args.first().map(String::as_str).unwrap_or("serve");
+    if cmd == "keygen" {
+        use base64::Engine;
+        println!("{}", base64::engine::general_purpose::STANDARD.encode(crypto::random_bytes::<32>()));
+        return Ok(());
+    }
+    if cmd == "fake-peer" {
+        return fake_peer().await;
+    }
+    if !crate::partner::CLI_COMMANDS.contains(&cmd)
+        && !matches!(
+            cmd,
+            "serve"
+                | "migrate"
+                | "participant-verify"
+                | "report-preview"
+                | "document-retry"
+                | "sml-smp-register"
+                | "sml-smp-read"
+                | "sml-smp-update"
+                | "sml-smp-delete"
+                | "participant-migrate-out"
+                | "participant-migrate-in"
+                | "participant-migrate-finish"
+        )
+    {
+        return Err(format!("{USAGE}{}", crate::partner::CLI_USAGE));
+    }
+    // Operator commands never need the access point's private key; `serve` runs everything; only `migrate` (and
+    // `serve`) change the schema.
+    let service = match cmd {
+        "serve" => Service::All,
+        "migrate" => Service::Migrate,
+        _ => Service::Cli,
+    };
+    let cfg = Config::from_env_for(service).map_err(|e| e.to_string())?;
+    let st = AppState::connect(cfg, service).await?;
+    command(&st, cmd, &args[1..]).await
+}
+
+/// The commands that need the database.
+pub async fn command(st: &AppState, cmd: &str, args: &[String]) -> Result<(), String> {
+    if crate::partner::CLI_COMMANDS.contains(&cmd) {
+        let out = crate::partner::cli(st, cmd, args).await?;
+        if !out.is_empty() {
+            println!("{out}");
+        }
+        return Ok(());
+    }
+    match (cmd, args) {
+        // Everything in one process: the bucket too, like `migrate`.
+        ("serve", _) => {
+            st.blobs.ensure().await?;
+            crate::serve(st.clone()).await
+        }
+        // The migrations ran when connecting; then the partitions ahead and the object store's bucket.
+        ("migrate", _) => {
+            crate::partitions::ensure(&st.db).await.map_err(|e| format!("partitions: {e}"))?;
+            st.blobs.ensure().await
+        }
+        ("report-preview", [period, ..]) => {
+            let (tsr, eusr) = crate::peppol_reporting::build(st, period).await?;
+            println!("{tsr}\n{eusr}");
+            Ok(())
+        }
+        ("document-retry", [id]) => {
+            let id = Uuid::parse_str(id).map_err(|_| "document id is a UUID".to_string())?;
+            let queued = crate::pipeline::retry(st, id).await.map_err(|e| e.to_string())?;
+            if queued.is_empty() {
+                return Err("nothing to retry: the document has no failed sending (before delivery) or FTA report, or its job is still running".into());
+            }
+            println!("{id}: {} queued again", queued.join(" and "));
+            Ok(())
+        }
+        ("sml-smp-register" | "sml-smp-read" | "sml-smp-update", [ip]) => {
+            let ip = ip.parse().map_err(|_| "expected the SMP's physical IP address")?;
+            let op = match cmd {
+                "sml-smp-register" => sml::Smp::Create(ip),
+                "sml-smp-read" => sml::Smp::Read(ip),
+                _ => sml::Smp::Update(ip),
+            };
+            if let Some(record) = sml::smp(st, op).await.map_err(|(_, msg)| msg)? {
+                println!("{} {}", record.logical, record.physical);
+            }
+            Ok(())
+        }
+        ("sml-smp-delete", []) => {
+            sml::smp(st, sml::Smp::Delete).await.map_err(|(_, msg)| msg)?;
+            Ok(())
+        }
+        ("participant-migrate-out", [id]) => {
+            let key = sml::migration_key();
+            migrate_participant(st, id, sml::Migration::Prepare, &key).await?;
+            println!("{key}");
+            Ok(())
+        }
+        ("participant-migrate-out", [id, path]) => {
+            migrate_participant(st, id, sml::Migration::Prepare, &read_key(path)?).await
+        }
+        ("participant-migrate-in", [id, path]) => {
+            migrate_participant(st, id, sml::Migration::Complete, &read_key(path)?).await
+        }
+        ("participant-migrate-finish", [id, url]) => finish_migration(st, id, url).await,
+        ("participant-verify", [id, ..]) => {
+            let id = Uuid::parse_str(id).map_err(|_| "participant id is a UUID".to_string())?;
+            verify_participant(st, id).await?;
+            println!("{id} verified; SML registration queued");
+            Ok(())
+        }
+        _ => Err(format!("{USAGE}{}", crate::partner::CLI_USAGE)),
+    }
+}
+
+fn read_key(path: &str) -> Result<String, String> {
+    let key = std::fs::read_to_string(path).map_err(|e| format!("migration key file: {e}"))?;
+    Ok(key.trim_end_matches(['\r', '\n']).to_string())
+}
+
+const PREPARED: &str = "SML migration prepared; still serving until cutover";
+
+/// Reserve the unique TIN and lock the participant before contacting the SML. The worker and
+/// other clients see the new state only after the SML acknowledges the operation.
+async fn migrate_participant(st: &AppState, id: &str, step: sml::Migration, key: &str) -> Result<(), String> {
+    let id = Uuid::parse_str(id).map_err(|_| "participant id is a UUID")?;
+    let mut tx = st.db.begin().await.map_err(|e| e.to_string())?;
+    let value: Option<String> = match step {
+        sml::Migration::Prepare => {
+            sqlx::query_scalar(
+                "UPDATE participants SET status_detail=$2, updated_at=now()
+             WHERE id=$1 AND status='registered' RETURNING value",
+            )
+            .bind(id)
+            .bind(PREPARED)
+            .fetch_optional(&mut *tx)
+            .await
+        }
+        sml::Migration::Complete => sqlx::query_scalar(
+            "UPDATE participants SET status='registered', status_detail='migrated in through the SML', updated_at=now()
+             WHERE id=$1 AND status IN ('unverified','failed') RETURNING value",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await,
+    }
+    .map_err(|e| e.to_string())?;
+    let value = value.ok_or("participant missing or in the wrong state for migration")?;
+    sml::migrate(st, &peppol::sbdh::Id::participant(&value), step, key).await.map_err(|(_, msg)| msg)?;
+    tx.commit().await.map_err(|e| format!("SML accepted migration but local commit failed: {e}"))
+}
+
+/// Retire the old local record after DNS has switched. An SML Delete here would target the new owner.
+async fn finish_migration(st: &AppState, id: &str, destination: &str) -> Result<(), String> {
+    let id = Uuid::parse_str(id).map_err(|_| "participant id is a UUID")?;
+    let ours = st.cfg.smp_public_url.as_deref().ok_or("SMP_PUBLIC_URL is required")?;
+    let expected = crate::net::check_target(destination.trim_end_matches('/'), st.cfg.allow_private_network)?;
+    if expected.scheme() != "https"
+        || expected == crate::net::check_target(ours.trim_end_matches('/'), st.cfg.allow_private_network)?
+    {
+        return Err("expected the new SMP's HTTPS URL".into());
+    }
+    let mut tx = st.db.begin().await.map_err(|e| e.to_string())?;
+    let value: String = sqlx::query_scalar(
+        "UPDATE participants SET status='deleted', status_detail='migrated out through the SML', updated_at=now()
+         WHERE id=$1 AND status='registered' AND status_detail=$2 RETURNING value",
+    )
+    .bind(id)
+    .bind(PREPARED)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?
+    .ok_or("no prepared migration for this participant")?;
+    let published =
+        crate::transport::smp_of(st, &peppol::sbdh::Id::participant(&value)).await.map_err(|e| e.to_string())?;
+    if published.and_then(|url| reqwest::Url::parse(&url).ok()) != Some(expected) {
+        return Err("SML DNS does not point at the new SMP yet".into());
+    }
+    tx.commit().await.map_err(|e| e.to_string())
+}
+
+/// The operator has checked that the client owns the TIN (EmaraTax, trade licence): the claim becomes a
+/// participant and is registered in the SML. A partner's submission is approved the same way (its evidence:
+/// `participant-pending`); the partner hears `participant.verified`, then `participant.registered`.
+pub async fn verify_participant(st: &AppState, id: Uuid) -> Result<(), String> {
+    let mut tx = st.db.begin().await.map_err(|e| e.to_string())?;
+    let row: Option<(Uuid, String)> = sqlx::query_as("UPDATE participants SET status = 'pending', status_detail = 'verified by the operator', updated_at = now() WHERE id = $1 AND status = 'unverified' RETURNING client_id, value")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::Database(d) if d.is_unique_violation() => {
+                "another client already holds this identifier as a verified participant".to_string()
+            }
+            e => e.to_string(),
+        })?;
+    let Some((client, value)) = row else {
+        return Err("no unverified participant with this id".into());
+    };
+    crate::partner::participant_event_in(&mut tx, st, client, id, &value, "participant.verified", Some("operator"))
+        .await
+        .map_err(|e| e.to_string())?;
+    crate::pipeline::enqueue_in(&mut tx, crate::pipeline::JOB_SMP_REGISTER, id, 0).await.map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    st.wake.notify_one();
+    Ok(())
+}
+
+/// FAKE_PEER_ADDR, FAKE_PEER_CERT_PATH, FAKE_PEER_KEY_PATH; optional FAKE_PEER_CONFIRM_URL and
+/// FAKE_PEER_CONFIRM_CERT_PATH (the ASP's AS4 URL and certificate, to send MLS confirmations for TDDs).
+async fn fake_peer() -> Result<(), String> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let read = |k: &str| -> Result<String, String> {
+        let path = std::env::var(k).map_err(|_| format!("{k} is required"))?;
+        std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))
+    };
+    let creds = peppol::cert::Credentials::from_pem(&read("FAKE_PEER_CERT_PATH")?, &read("FAKE_PEER_KEY_PATH")?)
+        .map_err(|e| e.to_string())?;
+    let confirm = match std::env::var("FAKE_PEER_CONFIRM_URL") {
+        Ok(url) => {
+            Some((url, peppol::cert::Cert::from_pem(&read("FAKE_PEER_CONFIRM_CERT_PATH")?).map_err(|e| e.to_string())?))
+        }
+        Err(_) => None,
+    };
+    let addr = std::env::var("FAKE_PEER_ADDR").unwrap_or_else(|_| "0.0.0.0:8090".into());
+    let l = tokio::net::TcpListener::bind(&addr).await.map_err(|e| format!("{addr}: {e}"))?;
+    tracing::warn!(%addr, "fake peer (development only) listening");
+    axum::serve(l, crate::fake_peer::FakePeer::new(creds, confirm).router())
+        .with_graceful_shutdown(crate::shutdown())
+        .await
+        .map_err(|e| e.to_string())
+}

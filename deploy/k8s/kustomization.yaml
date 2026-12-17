@@ -1,0 +1,24 @@
+# Fiscenvo-ASP on Kubernetes: kubectl apply -k deploy/k8s (after creating the Secrets, docs/DEPLOYMENT.md).
+# No secret values are in this directory: Secrets are created out of band (kubectl, a sealed-secrets or
+# external-secrets controller, a cloud secrets manager) and only referenced here by name and key.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: fiscenvo-asp
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: fiscenvo-asp
+    includeSelectors: false
+resources:
+  - namespace.yaml
+  - config.yaml
+  - migrate-job.yaml
+  - api.yaml
+  - ap.yaml
+  - smp.yaml
+  - worker.yaml
+  - ingress.yaml
+  - network-policies.yaml
+images:
+  - name: fiscenvo-asp
+    newName: registry.example.ae/fiscenvo-asp   # your registry (UAE region)
+    newTag: "0.1.0"

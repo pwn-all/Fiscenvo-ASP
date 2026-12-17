@@ -1,0 +1,6 @@
+# Test code holds fixed passwords, keys and certificates on purpose (fixtures), which CodeQL reports as hard-coded
+# secrets. Production code under crates/*/src is scanned in full, and so are the fuzz targets and the workflows.
+paths-ignore:
+  - crates/*/tests
+  - crates/*/benches
+  - tests

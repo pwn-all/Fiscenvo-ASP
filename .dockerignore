@@ -1,0 +1,7 @@
+target
+.cache
+.git
+secrets
+.env
+.env.*
+data

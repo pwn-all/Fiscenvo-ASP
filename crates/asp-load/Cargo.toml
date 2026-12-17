@@ -1,0 +1,20 @@
+[package]
+name = "asp-load"
+version = "0.1.0"
+description = "Fiscenvo-ASP load test: submits invoices through the client API and measures them end to end (sent over AS4, received, acknowledged, MLS, both Tax Data Documents accepted by corner 5) through signed webhooks"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fiscenvo-asp = { path = "../asp" }
+peppol = { path = "../peppol", features = ["testutil"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "sync"] }
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+axum = "0.8"
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }

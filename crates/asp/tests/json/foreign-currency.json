@@ -1,0 +1,65 @@
+{
+  "kind": "invoice",
+  "number": "INV-2026-0042",
+  "uuid": "3e9b1f7a-2c4d-4e6f-8a1b-5c7d9e0f2a3b",
+  "issue_date": "2026-12-15",
+  "due_date": "2027-01-14",
+  "currency": "USD",
+  "exchange_rate": "3.6725",
+  "order_reference": "PO-5521",
+  "seller": {
+    "name": "Falcon Trading L.L.C",
+    "endpoint": "0235:1001234567",
+    "trn": "100123456700003",
+    "legal_registration": { "id": "1234567", "type": "TL", "authority": "Dubai Department of Economy and Tourism" },
+    "address": { "street": "Sheikh Zayed Road", "city": "Dubai", "subdivision": "DXB", "country": "AE" }
+  },
+  "buyer": {
+    "name": "Oasis Retail LLC",
+    "endpoint": "0235:1007654321",
+    "trn": "100765432100003",
+    "legal_registration": { "id": "CN-998877", "type": "TL", "authority": "Abu Dhabi DED" },
+    "address": { "street": "Corniche Road", "city": "Abu Dhabi", "subdivision": "AUH", "country": "AE" }
+  },
+  "payment_means": [{ "code": "30", "account": { "id": "AE070331234567890123456", "name": "Falcon Trading" } }],
+  "payment_terms": "30 days net",
+  "allowances": [
+    { "base_amount": "1520.00", "percent": "2.5", "reason": "Volume discount", "reason_code": "95", "vat": { "category": "S", "rate": "5" } }
+  ],
+  "charges": [
+    { "amount": "45.00", "reason": "Freight", "reason_code": "FC", "vat": { "category": "S", "rate": "5" } }
+  ],
+  "lines": [
+    {
+      "quantity": "12",
+      "unit_code": "H87",
+      "price": "95.50",
+      "gross_price": "100.00",
+      "allowances": [{ "amount": "26.00", "reason": "Damaged packaging", "reason_code": "95" }],
+      "item": {
+        "name": "Hydraulic pump",
+        "description": "Hydraulic pump, 2 kW",
+        "type": "G",
+        "sellers_id": "HP-2K",
+        "classifications": [{ "code": "841360", "list_id": "HS" }],
+        "origin_country": "DE"
+      },
+      "vat": { "category": "S", "rate": "5" }
+    },
+    {
+      "quantity": "3.5",
+      "unit_code": "HUR",
+      "price": "120",
+      "charges": [{ "base_amount": "420.00", "percent": "10", "reason": "Weekend work", "reason_code": "AAV" }],
+      "item": { "name": "Commissioning", "description": "On-site commissioning", "type": "S", "service_accounting_code": "998313" },
+      "vat": { "category": "S", "rate": "5" }
+    },
+    {
+      "quantity": "1",
+      "unit_code": "C62",
+      "price": "250",
+      "item": { "name": "Export documentation", "description": "Certificate of origin", "type": "S", "service_accounting_code": "998599" },
+      "vat": { "category": "Z" }
+    }
+  ]
+}

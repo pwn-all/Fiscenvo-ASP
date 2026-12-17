@@ -1,0 +1,362 @@
+//! Startup and the operator's command line, through the real binary: settings that are missing, invalid or
+//! dangerous stop the service with a message naming them; the operator commands work against the database;
+//! `serve` answers and, on SIGTERM, drains and exits 0.
+//!
+//! The database cases need DATABASE_URL_TEST (an asp_test_* database; the binary gets a schema of its own
+//! through the URL's search_path) and are skipped when it is unset.
+
+mod common;
+
+use std::io::Read;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use base64::Engine;
+use uuid::Uuid;
+
+const BIN: &str = env!("CARGO_BIN_EXE_fiscenvo-asp");
+const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
+/// Certificate files (keys owner-only) and an empty static directory.
+struct Files {
+    dir: PathBuf,
+}
+
+impl Files {
+    fn new() -> Files {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("asp-startup-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert, key) = peppol::testpki::self_signed("POP000001");
+        for (name, body) in [("ap.pem", &cert), ("ap.key", &key), ("smp.pem", &cert), ("smp.key", &key)] {
+            std::fs::write(dir.join(name), body).unwrap();
+            std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::fs::write(dir.join("directory.json"), "{}").unwrap();
+        Files { dir }
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.dir.join(name).to_string_lossy().into_owned()
+    }
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+/// A test-stage configuration as the development stack uses it.
+fn test_stage(f: &Files, db: &str) -> Vec<(&'static str, String)> {
+    let mut v = database(db);
+    v.extend([
+        ("PEPPOL_STAGE", "test".into()),
+        ("ARCHIVE_KEYS", format!("k1:{KEY}")),
+        ("API_KEY_PEPPER", KEY.into()),
+        ("AP_PUBLIC_URL", "http://127.0.0.1:1/as4".into()),
+        ("PEPPOL_AP_CERT_PATH", f.path("ap.pem")),
+        ("PEPPOL_AP_KEY_PATH", f.path("ap.key")),
+        ("PEPPOL_TRUST_ANY", "true".into()),
+        ("PEPPOL_DIRECTORY", format!("static:{}", f.path("directory.json"))),
+        ("PEPPOL_REVOCATION_CHECK", "off".into()),
+        ("FTA_C5_PARTICIPANT", "0242:000773".into()),
+        ("ALLOW_PRIVATE_NETWORK", "true".into()),
+        ("API_ADDR", format!("127.0.0.1:{}", free_port())),
+        ("AP_ADDR", format!("127.0.0.1:{}", free_port())),
+        ("OPS_ADDR", format!("127.0.0.1:{}", free_port())),
+    ]);
+    v
+}
+
+/// A complete production configuration (the database URL may be unreachable: settings are checked first).
+fn production(f: &Files, db: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("PEPPOL_STAGE", "production".into()),
+        ("DATABASE_URL", db.into()),
+        ("ARCHIVE_KEYS", format!("k1:{KEY}")),
+        ("API_KEY_PEPPER", KEY.into()),
+        ("AP_PUBLIC_URL", "https://ap.example.ae/as4".into()),
+        ("PEPPOL_AP_CERT_PATH", f.path("ap.pem")),
+        ("PEPPOL_AP_KEY_PATH", f.path("ap.key")),
+        ("PEPPOL_AP_TRUST_ROOTS_PATH", f.path("ap.pem")),
+        ("PEPPOL_SMP_TRUST_ROOTS_PATH", f.path("smp.pem")),
+        ("FTA_C5_PARTICIPANT", "0242:000773".into()),
+        ("SML_SMP_ID", "FISCENVO-SMP".into()),
+        ("SMP_CERT_PATH", f.path("smp.pem")),
+        ("SMP_KEY_PATH", f.path("smp.key")),
+    ]
+}
+
+fn with(mut env: Vec<(&'static str, String)>, name: &'static str, value: Option<&str>) -> Vec<(&'static str, String)> {
+    env.retain(|(k, _)| *k != name);
+    if let Some(v) = value {
+        env.push((name, v.into()));
+    }
+    env
+}
+
+/// The binary with exactly `env` (plus PATH and the coverage tooling's variables).
+fn cmd(env: &[(&'static str, String)], args: &[&str]) -> Command {
+    let mut c = Command::new(BIN);
+    c.env_clear();
+    for (k, v) in std::env::vars() {
+        if k == "PATH" || k.starts_with("LLVM_") || k.starts_with("CARGO_LLVM_COV") {
+            c.env(k, v);
+        }
+    }
+    c.envs(env.iter().map(|(k, v)| (*k, v.as_str()))).args(args);
+    c
+}
+
+/// Exit code, the command's output (the last stdout line: JSON log lines go to stdout as well) and stderr.
+fn run(env: &[(&'static str, String)], args: &[&str]) -> (i32, String, String) {
+    let out = cmd(env, args).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let result = if args.first() == Some(&"report-preview") {
+        stdout.lines().filter(|l| !l.starts_with("{\"timestamp\"")).collect::<Vec<_>>().join("\n")
+    } else {
+        stdout.lines().last().unwrap_or("").to_string()
+    };
+    (
+        out.status.code().unwrap_or(-1),
+        result.trim().to_string(),
+        String::from_utf8_lossy(&out.stderr).trim().to_string(),
+    )
+}
+
+/// A fresh test database for the binary (a schema chosen by the URL's search_path, or through PgBouncer a
+/// database of its own; then also the direct address migrations use).
+async fn schema_url(schema: &str) -> Option<String> {
+    common::fresh(schema).await.map(|(url, _)| url)
+}
+
+/// The database settings of the binary's environment.
+fn database(db: &str) -> Vec<(&'static str, String)> {
+    let mut v = vec![("DATABASE_URL", db.to_string())];
+    if let Some(direct) = common::direct_for(db) {
+        v.extend([("DATABASE_PGBOUNCER", "on".into()), ("DATABASE_DIRECT_URL", direct)]);
+    }
+    v
+}
+
+#[test]
+fn keygen_needs_no_configuration_and_prints_32_random_bytes() {
+    let (code, a, _) = run(&[], &["keygen"]);
+    let (_, b, _) = run(&[], &["keygen"]);
+    assert_eq!(code, 0);
+    assert_eq!(base64::engine::general_purpose::STANDARD.decode(&a).unwrap().len(), 32);
+    assert_ne!(a, b);
+}
+
+#[test]
+fn an_unknown_command_prints_the_usage() {
+    let (code, _, err) = run(&[], &["frobnicate"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("usage:") && err.contains("participant-verify"), "{err}");
+}
+
+#[test]
+fn missing_invalid_or_dangerous_settings_stop_startup_with_a_message_naming_the_setting() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Files::new();
+    // Never reached by the settings cases; for the last one an unusable URL gives the database refusal at once
+    // (an unreachable server would be retried for half a minute).
+    let db = "postgres-nowhere://asp_test_none";
+    // `migrate` reads only what it uses (no archive keys, API key pepper or private keys): those cases are `serve`'s.
+    let serve_only = ["ARCHIVE_KEYS", "API_KEY_PEPPER is required", "PEPPOL_AP_KEY_PATH: cannot read"];
+    let cases: Vec<(Vec<(&'static str, String)>, &str)> = vec![
+        (vec![], "PEPPOL_STAGE is required"),
+        (with(test_stage(&f, db), "PEPPOL_TRUST_ANY", None), "PEPPOL_TRUST_ANY"),
+        (
+            with(production(&f, db), "ALLOW_PRIVATE_NETWORK", Some("true")),
+            "ALLOW_PRIVATE_NETWORK=true is a test-stage setting",
+        ),
+        (with(production(&f, db), "PEPPOL_TRUST_ANY", Some("true")), "PEPPOL_TRUST_ANY=true is a test-stage setting"),
+        (with(production(&f, db), "PEPPOL_REVOCATION_CHECK", Some("off")), "revocation checking cannot be turned off"),
+        (with(production(&f, db), "AP_PUBLIC_URL", Some("http://ap.example.ae/as4")), "AP_PUBLIC_URL must be https"),
+        (with(production(&f, db), "ARCHIVE_KEYS", Some("k1:short")), "ARCHIVE_KEYS"),
+        (with(production(&f, db), "API_KEY_PEPPER", None), "API_KEY_PEPPER is required"),
+        (with(production(&f, db), "FTA_C5_PARTICIPANT", None), "FTA_C5_PARTICIPANT is required in production"),
+        (with(production(&f, db), "RETENTION_YEARS", Some("2")), "RETENTION_YEARS must be at least 5"),
+        (with(production(&f, db), "FTA_REPORTING", Some("off")), "FTA_REPORTING=off is a test-stage setting"),
+        (with(production(&f, db), "PURGE_EXPIRED", Some("yes")), "PURGE_EXPIRED must be on or off"),
+        (
+            with(production(&f, db), "PEPPOL_AP_KEY_PATH", Some("/nonexistent/ap.key")),
+            "PEPPOL_AP_KEY_PATH: cannot read",
+        ),
+        // Settings pass; the database is unreachable: still a clear refusal, not a panic.
+        (production(&f, db), "database:"),
+    ];
+    for (env, mentions) in cases {
+        for command in ["serve", "migrate"] {
+            if command == "migrate" && serve_only.contains(&mentions) {
+                continue;
+            }
+            let (code, _, err) = run(&env, &[command]);
+            assert_eq!(code, 1, "{mentions}: {err}");
+            assert!(err.contains(mentions), "expected {mentions:?} in: {err}");
+        }
+    }
+    // A private key every user on the host can read is refused in production, tolerated in the test stage.
+    std::fs::set_permissions(f.path("ap.key"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (code, _, err) = run(&production(&f, db), &["serve"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("readable by every user"), "{err}");
+    // The migration never reads the access point's key.
+    let (_, _, err) = run(&production(&f, db), &["migrate"]);
+    assert!(err.contains("database:"), "{err}");
+    let (_, _, err) = run(&test_stage(&f, db), &["migrate"]);
+    assert!(err.contains("database:"), "only the unreachable database stops the test stage: {err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_operator_commands_manage_clients_keys_participants_and_report_previews() {
+    let Some(db) = schema_url("st_cli").await else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let f = Files::new();
+    let env = test_stage(&f, &db);
+    assert_eq!(run(&env, &["migrate"]).0, 0);
+    let (code, client, err) = run(&env, &["client-create", "Acme Trading"]);
+    assert_eq!(code, 0, "{err}");
+    Uuid::parse_str(&client).unwrap();
+    let (code, key, _) = run(&env, &["key-create", &client, "documents:read,documents:write", "ERP"]);
+    assert_eq!(code, 0);
+    assert!(key.starts_with("fasp_") && key.len() == 5 + 12 + 1 + 64, "{key}");
+    let (code, _, err) = run(&env, &["key-create", &client, "documents:read,admin"]);
+    assert_eq!((code, err.contains("unknown scope admin")), (1, true), "{err}");
+    let (code, _, err) = run(&env, &["key-create", "acme"]);
+    assert_eq!((code, err.contains("client id is a UUID")), (1, true), "{err}");
+    let (code, _, err) = run(&env, &["key-create"]);
+    assert_eq!((code, err.contains("usage:")), (1, true), "{err}");
+    let key_id = key.split('_').nth(1).unwrap();
+    assert_eq!(run(&env, &["key-revoke", key_id]).0, 0);
+    let (code, _, err) = run(&env, &["key-revoke", key_id]);
+    assert_eq!((code, err.lines().last()), (1, Some("no such active key")));
+
+    // Verifying a client's claim queues its SML registration; once only.
+    let pool = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&db).await.unwrap();
+    let pid = Uuid::new_v4();
+    sqlx::query("INSERT INTO participants (id, client_id, scheme, value, name, status) VALUES ($1, $2, '0235', '0235:1001234567', 'Acme', 'unverified')")
+        .bind(pid)
+        .bind(Uuid::parse_str(&client).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (code, out, _) = run(&env, &["participant-verify", &pid.to_string()]);
+    assert_eq!((code, out.contains("verified")), (0, true), "{out}");
+    let (status, jobs): (String, i64) = sqlx::query_as(
+        "SELECT p.status, (SELECT count(*) FROM jobs WHERE kind = 'smp_register' AND ref_id = p.id) FROM participants p WHERE p.id = $1",
+    )
+    .bind(pid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((status.as_str(), jobs), ("pending", 1));
+    let (code, _, err) = run(&env, &["participant-verify", &pid.to_string()]);
+    assert_eq!((code, err.contains("no unverified participant")), (1, true), "{err}");
+    assert_eq!(run(&env, &["participant-verify", "x"]).0, 1);
+
+    let (code, out, _) = run(&env, &["report-preview", "2026-12"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("TransactionStatisticsReport") && out.contains("EndUserStatisticsReport"), "{out}");
+    let (code, _, err) = run(&env, &["report-preview", "December"]);
+    assert_eq!((code, err.lines().last()), (1, Some("period is YYYY-MM")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serve_answers_until_sigterm_then_drains_and_exits_cleanly() {
+    let Some(db) = schema_url("st_serve").await else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let f = Files::new();
+    let smp_port = free_port();
+    let mut env = test_stage(&f, &db);
+    env.extend([
+        ("SMP_ADDR", format!("127.0.0.1:{smp_port}")),
+        ("SMP_PUBLIC_URL", format!("http://127.0.0.1:{smp_port}")),
+        ("SMP_CERT_PATH", f.path("smp.pem")),
+        ("SMP_KEY_PATH", f.path("smp.key")),
+    ]);
+    let addr = |k: &str| env.iter().find(|(n, _)| *n == k).unwrap().1.clone();
+    let (api, ap, ops) = (addr("API_ADDR"), addr("AP_ADDR"), addr("OPS_ADDR"));
+    let mut child = cmd(&env, &["serve"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let pid = child.id().to_string();
+    let http = reqwest::Client::new();
+    let mut up = false;
+    for _ in 0..200 {
+        if http.get(format!("http://{api}/healthz")).send().await.is_ok_and(|r| r.status() == 200) {
+            up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if !up {
+        let _ = Command::new("kill").args(["-KILL", &pid]).status();
+        let mut err = String::new();
+        child.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+        panic!("the service did not come up: {err}");
+    }
+    // Every listener answers: ops (readiness), AS4 (an unsigned error for a stranger), SMP (nobody here).
+    assert_eq!(http.get(format!("http://{ops}/readyz")).send().await.unwrap().text().await.unwrap(), "ready");
+    let res = http
+        .post(format!("http://{ap}/as4"))
+        .header("Content-Type", "application/soap+xml")
+        .body("<x/>")
+        .send()
+        .await
+        .unwrap();
+    assert!(res.text().await.unwrap().contains("eb:Error"));
+    let smp = http
+        .get(format!("http://127.0.0.1:{smp_port}/iso6523-actorid-upis%3A%3A0235%3A1001234567"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(smp.status(), 404);
+
+    assert!(Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
+    let waited =
+        tokio::time::timeout(Duration::from_secs(150), tokio::task::spawn_blocking(move || child.wait_with_output()))
+            .await;
+    let out = match waited {
+        Ok(r) => r.unwrap().unwrap(),
+        Err(_) => {
+            let _ = Command::new("kill").args(["-KILL", &pid]).status();
+            panic!("the service did not stop after SIGTERM");
+        }
+    };
+    let log = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "exit {:?}: {log}", out.status);
+    assert!(log.contains("listening") && log.contains("\"stopped\""), "{log}");
+    assert!(http.get(format!("http://{api}/healthz")).send().await.is_err(), "the listener is closed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_development_fake_peer_starts_answers_and_stops_on_sigterm() {
+    let f = Files::new();
+    let (code, _, err) = run(&[], &["fake-peer"]);
+    assert_eq!((code, err.lines().last()), (1, Some("FAKE_PEER_CERT_PATH is required")));
+    let port = free_port();
+    let env = vec![
+        ("FAKE_PEER_ADDR", format!("127.0.0.1:{port}")),
+        ("FAKE_PEER_CERT_PATH", f.path("ap.pem")),
+        ("FAKE_PEER_KEY_PATH", f.path("ap.key")),
+        ("FAKE_PEER_CONFIRM_URL", "http://127.0.0.1:9/as4".into()),
+        ("FAKE_PEER_CONFIRM_CERT_PATH", f.path("ap.pem")),
+    ];
+    let mut child = cmd(&env, &["fake-peer"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let http = reqwest::Client::new();
+    let mut received = None;
+    for _ in 0..100 {
+        if let Ok(r) = http.get(format!("http://127.0.0.1:{port}/received")).send().await {
+            received = Some(r.text().await.unwrap());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(received.as_deref(), Some("0"), "nothing received yet");
+    assert!(Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap().success());
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+}

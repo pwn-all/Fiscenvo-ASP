@@ -1,0 +1,64 @@
+# Fiscenvo ASP documentation
+
+Every guide, by category, with one line on what it covers. The [README](../README.md) has the overview and the
+quick start; the API reference is [openapi.yaml](openapi.yaml).
+
+- [Getting started](#getting-started)
+- [API](#api)
+- [Architecture](#architecture)
+- [Deployment and operations](#deployment-and-operations)
+- [Security](#security)
+- [Performance](#performance)
+- [Compliance](#compliance)
+
+## Getting started
+
+| Guide | What it covers |
+| ----- | -------------- |
+| [CONNECTING.md](CONNECTING.md) | Connecting client software step by step: account and key, participant, webhooks, sending, follow-up, receiving, archive, limits |
+| [SANDBOX.md](SANDBOX.md) | A sandbox company from zero to a first invoice in five minutes, test triggers, simulated inbound documents, what differs from production |
+
+## API
+
+| Guide | What it covers |
+| ----- | -------------- |
+| [API.md](API.md) | How the client API `/v1` works: keys and scopes, a document's life, retrying safely, receiving, archive, errors and limits |
+| [openapi.yaml](openapi.yaml) | The OpenAPI 3.1 reference of the client, partner and sandbox API and every webhook; served at `GET /v1/openapi.json` |
+| [JSON-INVOICES.md](JSON-INVOICES.md) | Invoices and credit notes as JSON: every field ([schema](json-document.schema.json)), how the totals are calculated, examples, errors |
+| [PARTNERS.md](PARTNERS.md) | The partner API `/v1/partner` for ERP and accounting vendors: onboarding, keys, participants and verification, going live |
+| [Webhooks](API.md#webhooks) | Signed webhook deliveries, retries, the delivery history and signature verification in Python and Node.js |
+
+## Architecture
+
+| Guide | What it covers |
+| ----- | -------------- |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | Specifications implemented, the Rust AS4 and SMP stack and its security reasoning, PINT AE versions, validation, document life cycle, scaling, open questions |
+
+## Deployment and operations
+
+| Guide | What it covers |
+| ----- | -------------- |
+| [DEPLOYMENT.md](DEPLOYMENT.md) | The services and how each scales, docker compose profiles, Kubernetes, KEDA, PgBouncer, the database, CI checks |
+| [OPERATIONS.md](OPERATIONS.md) | The runbook: first start, participant verification, Peppol onboarding, certificate and key rotation, backups, retention, monitoring, incidents |
+| [CONFIGURATION.md](CONFIGURATION.md) | Every environment variable: meaning, format, who issues it (OpenPeppol, the MoF, the FTA) and how to verify it |
+
+## Security
+
+| Guide | What it covers |
+| ----- | -------------- |
+| [SECURITY-TESTS.md](SECURITY-TESTS.md) | Every security test suite, and each threat with its defence and test: OWASP API Top 10, MITRE ATT&CK, integrity under faults, outages, fuzzing |
+| [REAL-WORLD-ERRORS.md](REAL-WORLD-ERRORS.md) | Mistakes and failures seen in practice (ERP exports, other access points, SMP answers, PINT AE) with the expected behaviour and tests |
+| [SECURITY.md](../SECURITY.md) | How to report a vulnerability |
+
+## Performance
+
+| Guide | What it covers |
+| ----- | -------------- |
+| [BENCHMARK.md](BENCHMARK.md) | Methodology and results: end to end throughput and latency, inbound AS4, micro-benchmarks, memory, faults, separate hosts, test coverage |
+
+## Compliance
+
+| Guide | What it covers |
+| ----- | -------------- |
+| [ACCREDITATION.md](ACCREDITATION.md) | The MoF requirements for ASPs mapped to what this code provides and what the operator must do, with sources |
+| [LICENSE](../LICENSE) | The GNU Affero General Public License v3.0 or later, the licence of this repository |
