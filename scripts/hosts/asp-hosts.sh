@@ -34,6 +34,9 @@ FAULT_COUNT="${FAULT_COUNT:-600}"; FAULT_AT="${FAULT_AT:-20}"; FAULT_FOR="${FAUL
 LOAD="${LOAD:-target/release/asp-load}"
 C5_HOST="${C5_HOST:-$APP_HOST}"
 
+# Host names end up in commands run as root on the hosts: only plain names, and only those configured.
+for h in $HOSTS; do [[ $h =~ ^[A-Za-z0-9_]+$ ]] || { echo "HOSTS: $h is not a plain name" >&2; exit 2; }; done
+known() { [[ " $HOSTS " == *" $1 "* ]] || { echo "$1 is not one of HOSTS ($HOSTS)" >&2; return 2; }; }
 addr() { local v="ADDR_$1"; [ "$1" = driver ] && echo "$DRIVER_ADDR" || echo "${!v}"; }
 on() { local h=$1; shift; ssh -i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 "root@$(addr "$h")" "$@"; }
 log() { echo "[$(date -u +%T)] $*" >&2; }
@@ -518,6 +521,7 @@ faults_file() { # host, peer host, "DELAY_MS DROP_PER_MILLE": checked before the
 fault() {
   local kind=$1; shift
   local h
+  case $kind in kill-host) known "${1:-}" ;; partition | slow) known "${1:-}" && known "${2:-}" ;; esac
   for h in $WORKER_HOSTS; do up_host "$h"; done; ready; idle
   local out="$RUN/fault-$kind-$(date -u +%H%M%S).json" t0 tf tr before
   before=$(check)

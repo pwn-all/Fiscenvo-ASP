@@ -41,12 +41,15 @@ fetch https://docs.peppol.eu/poac/ae/v1.0.5/ae-tdd/resources.zip ae-tdd.zip f527
 fetch https://docs.peppol.eu/edelivery/specs/reporting/tsr/resources.zip tsr.zip d4f7146ef683e1977105b45cc93c5873978ef8400850eb257d03b983ca05f245
 fetch https://docs.peppol.eu/edelivery/specs/reporting/eusr/resources.zip eusr.zip 1c0fbd3785d8384b29a440148d624c88869f23117d83459ce35322bd8f1d04b3
 fetch https://docs.peppol.eu/edelivery/specs/mls/v1.1.0/mls/resources.zip mls.zip 49324440bb8fd2f37948cf7172b9f54d6e40a9b8fab8523b5c54ee9ba3c9e38b
+# Several runs may share the cache (parallel tests): each unpacks into its own directory and the first to finish
+# puts it in place; the others drop theirs.
 for z in ubl "pint-ae-$V" "pint-ae-sb-$V" ae-tdd tsr eusr mls; do
-  [ -d "$CACHE/$z" ] || { rm -rf "$CACHE/$z.tmp" && unzip -q "$CACHE/$z.zip" -d "$CACHE/$z.tmp" && mv "$CACHE/$z.tmp" "$CACHE/$z"; }
+  [ -d "$CACHE/$z" ] || { unzip -q "$CACHE/$z.zip" -d "$CACHE/$z.tmp.$$" && { mv -T "$CACHE/$z.tmp.$$" "$CACHE/$z" 2>/dev/null || rm -rf "$CACHE/$z.tmp.$$"; }; }
 done
 # The TDD schema imports UBL common schemas by URL; point them at the local copies.
 if [ ! -f "$CACHE/ae-tdd/local.xsd" ]; then
-  sed "s#https://docs.oasis-open.org/ubl/os-UBL-2.1/xsdrt/common/#$CACHE/ubl/xsdrt/common/#g" "$CACHE/ae-tdd/common/peppol-tdd-1.0.0.xsd" > "$CACHE/ae-tdd/local.xsd"
+  sed "s#https://docs.oasis-open.org/ubl/os-UBL-2.1/xsdrt/common/#$CACHE/ubl/xsdrt/common/#g" "$CACHE/ae-tdd/common/peppol-tdd-1.0.0.xsd" > "$CACHE/ae-tdd/local.xsd.$$"
+  mv "$CACHE/ae-tdd/local.xsd.$$" "$CACHE/ae-tdd/local.xsd"
 fi
 
 # Batch inputs are grouped by the intended profile and document kind, even when identifiers are mutated.
@@ -65,6 +68,7 @@ for a in re.findall(r"<svrl:failed-assert(.*?)</svrl:failed-assert>",s,re.S):
 }
 
 status=0
+out=""; trap 'rm -rf "$out"' EXIT
 for xml in "$@"; do
   out="$(mktemp -d)"
   if grep -q "urn:peppol:schema:taxdata:1.0" "$xml"; then

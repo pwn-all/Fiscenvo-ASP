@@ -358,6 +358,43 @@ async fn a_receiver_that_replaced_its_certificate_is_asked_again_before_a_final_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_receiver_whose_cached_certificate_expired_is_asked_again_at_once() {
+    use common::fault::{Proxy, addr_of};
+    let ca = TestCa::new("Test Peppol AP CA");
+    let (cert, key) = ca.issue_with("POP000001", 31, None, None);
+    let now = fiscenvo_asp::now_secs() as i64;
+    let (expired, _) = ca.issue_with("POP000001", 32, None, Some((now - 2 * 86_400, now - 86_400)));
+    let net = need_db!(
+        network_with("dsc_expired", None, move |c| {
+            c.ap_cert_pem = cert;
+            c.ap_key_pem = Some(key);
+            c.ap_trust_roots_pem = Some(ca.pem.clone());
+            c.trust_any = false;
+        })
+        .await
+    );
+    let ((_, ka), _) = net.env.seller_and_buyer().await;
+    // The receiver's SMP names its certificate that has just expired: a retry, not a refusal.
+    let smp = Proxy::to(&smp_naming(&net, &expired).await).await;
+    net.zone.lock().unwrap().insert(bdxl(BUYER), smp.url());
+    let (code, v) = lookup(&net.env, &ka, BUYER).await;
+    assert_eq!(code, 502, "{v}");
+    // Its operator renews it: the next attempt reads the SMP again instead of the cached answer (minutes old).
+    sqlx::query("DELETE FROM shared_cache WHERE key LIKE 'smpserve:%'").execute(&net.env.st.db).await.unwrap();
+    *smp.upstreams.lock().unwrap() = vec![addr_of(&net.smp_url)];
+    smp.cut();
+    let mut answer = lookup(&net.env, &ka, BUYER).await;
+    for _ in 0..4 {
+        if answer.0 != 502 {
+            break;
+        }
+        answer = lookup(&net.env, &ka, BUYER).await;
+    }
+    let (code, v) = answer;
+    assert_eq!((code, v["reachable"].as_bool()), (200, Some(true)), "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lookups_ask_the_receivers_smp_once_and_tell_clients_no_internal_detail() {
     use common::fault::{Fault, Proxy};
     let net = need_db!(network("dsc_lookup_cached", None).await);

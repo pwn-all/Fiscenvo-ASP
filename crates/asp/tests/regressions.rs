@@ -792,6 +792,30 @@ async fn smp_answers_are_signed_once_and_served_from_the_cache() {
     assert_eq!(env.st.cache.local_len(), 1);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn our_spid_smp_answer_names_the_canonical_identifier_whatever_the_request_spelling() {
+    let (smp_cert, smp_key) = self_signed("SMP-TEST");
+    let env = need_db!(
+        setup_with("reg_smp_spid", |c| {
+            c.smp_cert_pem = Some(smp_cert.clone());
+            c.smp_key_pem = Some(smp_key.clone());
+            c.smp_public_url = Some("https://smp.example.ae".into());
+        })
+        .await
+    );
+    let (l, url) = bind().await;
+    serve(l, fiscenvo_asp::ap::smp_router(env.st.clone()));
+    let spid = format!("0242:{}", env.st.spid);
+    let doctype = peppol::smp::encode(&peppol::mls::document_type());
+    // The answer is signed once and shared: an unauthenticated caller's spelling must not end up in it.
+    for scheme in ["ISO6523-ACTORID-UPIS", "iso6523-actorid-upis"] {
+        let res = env.http.get(format!("{url}/{scheme}%3A%3A{}/services/{doctype}", spid.replace(':', "%3A"))).send();
+        let body = res.await.unwrap().text().await.unwrap();
+        assert!(body.contains(r#"scheme="iso6523-actorid-upis">"#), "{scheme}: {body}");
+        assert!(!body.contains("ISO6523-ACTORID-UPIS"), "{scheme}: {body}");
+    }
+}
+
 // ---- concurrency and time limits on the public listeners -------------------------------------------------------
 
 /// Opens a request that announces a body and then sends nothing (a slow or stalled sender).

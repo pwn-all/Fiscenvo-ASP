@@ -42,6 +42,9 @@ fn the_image_is_distroless_non_root_and_has_no_shell() {
     assert!(!final_stage.contains("RUN "), "nothing runs in the runtime stage (there is no shell to run it)");
     assert!(!d.contains("ADD http"), "no remote ADD");
     assert!(d.contains("--locked"), "builds from Cargo.lock");
+    for from in d.lines().filter(|l| l.starts_with("FROM ")) {
+        assert!(from.contains("@sha256:"), "a base image pinned by digest: {from}");
+    }
 }
 
 #[test]
@@ -76,6 +79,36 @@ fn every_container_of_ours_in_compose_is_read_only_without_capabilities_or_new_p
         assert!(!text.contains("network_mode: host"), "{name}: no host network");
     }
     assert!(ours >= 8, "found our services ({ours})");
+}
+
+#[test]
+fn each_production_compose_service_gets_only_its_own_secrets() {
+    let compose = read("docker-compose.yml");
+    let anchor = blocks(&compose, 0).into_iter().find(|(k, _)| k.contains("&asp-prod")).unwrap().1;
+    assert!(!anchor.contains("env_file:") && !anchor.contains("ASP_SECRETS_DIR"), "no secret shared by every service");
+    let services = compose.split("\nservices:\n").nth(1).unwrap();
+    let prod: Vec<_> = blocks(services, 2).into_iter().filter(|(k, _)| k.starts_with("prod-")).collect();
+    assert_eq!(prod.len(), 5, "migrate, api, ap, smp, worker");
+    for (name, body) in prod {
+        let own = name.trim_start_matches("prod-");
+        assert!(body.contains(&format!("ASP_SECRETS_DIR}}/{own}.env\"")), "{name}: its own secret values");
+        assert!(
+            body.contains(&format!("ASP_SECRETS_DIR}}/{own}\", target: /run/secrets/asp")),
+            "{name}: its own files"
+        );
+        assert_eq!(body.matches("ASP_SECRETS_DIR}/").count(), 2, "{name}: no other service's secrets");
+    }
+}
+
+#[test]
+fn no_network_policy_of_the_base_opens_a_whole_private_range() {
+    let text = read("deploy/k8s/network-policies.yaml");
+    for line in text.lines().filter(|l| l.contains("cidr:") && !l.trim_start().starts_with('#')) {
+        let cidr = line.split("cidr:").nth(1).unwrap().trim().trim_end_matches(['}', ' ']).to_string();
+        for private in ["10.", "172.16.", "192.168.", "169.254.", "100.64."] {
+            assert!(!cidr.starts_with(private), "an allowed private range: {line}");
+        }
+    }
 }
 
 #[test]

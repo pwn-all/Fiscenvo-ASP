@@ -857,14 +857,17 @@ pub fn read_response(content_type: &str, body: &[u8], sent: &Sent, receiver_cert
     let verified = verify_envelope(&env, &HashMap::new(), &same_signer);
     if let Some(err) = doc.child(signal, EB, "Error") {
         let code = doc.attr(err, None, "errorCode").unwrap_or("").to_string();
-        let detail = doc
-            .child(err, EB, "ErrorDetail")
-            .map(|d| doc.text(d))
-            .or_else(|| doc.child(err, EB, "Description").map(|d| doc.text(d)))
+        // The detail, or the description when the detail is missing or empty (both are optional).
+        let detail = ["ErrorDetail", "Description"]
+            .iter()
+            .filter_map(|name| doc.child(err, EB, name).map(|d| doc.text(d)))
+            .find(|t| !t.trim().is_empty())
             .unwrap_or_default();
-        // Only an error signed by the receiver *about this message* is final; a captured one replayed is not.
-        let about_ours = ref_to.as_deref() == Some(sent.message_id.as_str())
-            && doc.attr(err, None, "refToMessageInError").is_none_or(|r| r == sent.message_id);
+        // Only an error signed by the receiver *about this message* is final; a captured one replayed is not. The
+        // message is named by MessageInfo/RefToMessageId or by refToMessageInError (either may be left out), and
+        // every one given must be ours.
+        let named = [ref_to.as_deref(), doc.attr(err, None, "refToMessageInError")];
+        let about_ours = named.iter().any(Option::is_some) && named.iter().flatten().all(|r| *r == sent.message_id);
         return Ok(Response::Error { code, detail: detail.trim().to_string(), signed: verified.is_ok() && about_ours });
     }
     let receipt = doc.one_child(signal, EB, "Receipt").map_err(|e| e.0)?;
@@ -888,4 +891,64 @@ pub fn read_response(content_type: &str, body: &[u8], sent: &Sent, receiver_cert
         return Err("the receipt's non-repudiation information does not match the message sent".into());
     }
     Ok(Response::Receipt { message_id: sent.message_id.clone(), signer: Box::new(signer), soap })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sbdh::Id;
+    use crate::testpki::self_signed_credentials;
+
+    /// A signed error whose ebMS header `edit` changed before signing (what other access points send).
+    fn signed_error(creds: &Credentials, ref_to: &str, e: &EbmsError, edit: impl Fn(String) -> String) -> String {
+        let u = uuid::Uuid::new_v4();
+        let ids = (format!("id-body-{u}"), format!("id-messaging-{u}"), format!("X509-sig-{u}"));
+        let messaging = edit(error_messaging(&ids.1, Some(ref_to), e, "b.test"));
+        sign_envelope(creds, &bst(&ids.2, &creds.cert), &messaging, (&ids.0, &ids.1, &ids.2), &[])
+    }
+
+    #[test]
+    fn an_error_is_read_from_its_description_and_matched_by_its_ref_to_message_in_error() {
+        let (a, b) = (self_signed_credentials("POP000001"), self_signed_credentials("POP000002"));
+        let meta = UserMessage {
+            message_id: new_id("a.test"),
+            timestamp: now(),
+            conversation_id: "c".into(),
+            from_party: String::new(),
+            to_party: String::new(),
+            service: "urn:peppol:bis:billing".into(),
+            service_type: "cenbii-procid-ubl".into(),
+            action: "x".into(),
+            original_sender: Id::participant("0235:1000000001"),
+            final_recipient: Id::participant("0235:1000000002"),
+        };
+        let sent = build_user_message(&a, &b.cert, &meta, b"<x/>", "a.test").unwrap();
+        let id = sent.message_id.clone();
+        let read = |xml: String| read_response(SOAP_CT, xml.as_bytes(), &sent, &b.cert).unwrap();
+        // An empty ErrorDetail: the Description says why (here: final, not a retry).
+        let empty = signed_error(&b, &id, &EbmsError::not_serviced(), |m| {
+            m.replace("<eb:ErrorDetail>PEPPOL:NOT_SERVICED</eb:ErrorDetail>", "<eb:ErrorDetail/>")
+        });
+        assert_eq!(
+            read(empty),
+            Response::Error { code: "EBMS:0004".into(), detail: "PEPPOL:NOT_SERVICED".into(), signed: true }
+        );
+        // No RefToMessageId in MessageInfo (it is optional for an error): refToMessageInError names the message.
+        let without = |m: String| m.replace(&format!("<eb:RefToMessageId>{id}</eb:RefToMessageId>"), "");
+        let err = signed_error(&b, &id, &EbmsError::other("refused"), without);
+        assert!(!err.contains("<eb:RefToMessageId>"));
+        assert!(matches!(read(err), Response::Error { signed: true, .. }));
+        // ... and only that message.
+        let other =
+            |m: String| without(m).replace(&format!("refToMessageInError=\"{id}\""), "refToMessageInError=\"x@y\"");
+        assert!(matches!(
+            read(signed_error(&b, &id, &EbmsError::other("refused"), other)),
+            Response::Error { signed: false, .. }
+        ));
+        let neither = |m: String| without(m).replace(&format!(" refToMessageInError=\"{id}\""), "");
+        assert!(matches!(
+            read(signed_error(&b, &id, &EbmsError::other("refused"), neither)),
+            Response::Error { signed: false, .. }
+        ));
+    }
 }

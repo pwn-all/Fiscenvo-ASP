@@ -1,5 +1,6 @@
 # Default deny, then only what each service needs. Adjust the selectors of the ingress controller and the
-# monitoring namespace, and the database / object store addresses, in an overlay.
+# monitoring namespace, and the database / object store addresses (the base reaches no database until then), in
+# an overlay.
 #  - api, ap, smp: from the ingress controller on their port; ops (9090) from monitoring only.
 #  - api, ap, worker: out to the Internet on 80/443 except private ranges (other access points, SMPs, CRLs, OCSP
 #    responders, webhooks), the same rule the services enforce themselves against SSRF.
@@ -61,9 +62,11 @@ spec:
       ports:
         - { port: 53, protocol: UDP }
         - { port: 53, protocol: TCP }
-    # PostgreSQL / PgBouncer: replace with your database's address range or its namespace.
+    # PostgreSQL / PgBouncer: a placeholder that reaches nothing (192.0.2.10 is a documentation address); set your
+    # database's own address (/32) or its namespace and pods in an overlay, never a whole private range (that
+    # would open the cluster's API server and every internal service on these ports).
     - to:
-        - ipBlock: { cidr: 10.0.0.0/8 }
+        - ipBlock: { cidr: 192.0.2.10/32 }
       ports:
         - { port: 5432, protocol: TCP }
         - { port: 6432, protocol: TCP }

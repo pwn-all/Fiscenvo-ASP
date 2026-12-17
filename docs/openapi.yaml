@@ -37,7 +37,8 @@ info:
     ## Errors
 
     Errors are JSON: `{"error": "<code>", "message": "<text>"}`. A JSON document refused before any UBL exists
-    adds `errors`, one entry per problem. Malformed bodies and query strings get the same format.
+    adds `errors`, one entry per problem. Malformed bodies and query strings get the same format. In a request
+    body, an optional field set to `null` is the same as leaving it out.
 
     | `error` | Status | Meaning |
     | ------- | ------ | ------- |
@@ -326,7 +327,7 @@ paths:
         '200':
           description: >-
             A repeat with the same `Idempotency-Key` and body: the document the first request stored, in its current
-            state.
+            state (a stored document PINT AE refused is `422` again).
           headers:
             X-Request-Id:
               $ref: '#/components/headers/X-Request-Id'

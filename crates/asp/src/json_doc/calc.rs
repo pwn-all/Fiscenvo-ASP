@@ -141,10 +141,16 @@ impl Calc {
         self.value(a.checked_add(b), path)
     }
 
+    fn sub(&mut self, a: D, b: D, path: &str) -> D {
+        self.value(a.checked_sub(b), path)
+    }
+
     /// The exact amount, or with `interop` the 1.0.4 artefacts' one when it is a cent away (`legacy_round`).
     fn interoperable(&mut self, exact: D, legacy: f64, path: String) -> D {
         match legacy_round(legacy) {
-            Some(l) if self.interop && l != exact && (l - exact).abs() <= D::new(1, 2) => {
+            Some(l)
+                if self.interop && l.checked_sub(exact).is_some_and(|d| !d.is_zero() && d.abs() <= D::new(1, 2)) =>
+            {
                 self.half_cents.push(path);
                 l
             }
@@ -295,7 +301,7 @@ pub fn compute(doc: &Document, interop: bool) -> Result<Computed, Vec<Problem>> 
             ));
         }
         let gross_price = l.gross_price.map_or(l.price.0, |g| g.0);
-        let discount = gross_price - l.price.0;
+        let discount = c.sub(gross_price, l.price.0, &format!("{path}.gross_price"));
         if discount < D::ZERO {
             c.problems.push(Problem::new(
                 &format!("{path}.gross_price"),
@@ -378,11 +384,13 @@ pub fn compute(doc: &Document, interop: bool) -> Result<Computed, Vec<Problem>> 
         }
         vat_total = c.add(vat_total, s.tax, "lines");
     }
-    let total_without_vat = c.add(line_total, charge_total - allowance_total, "lines");
+    let adjustments = c.sub(charge_total, allowance_total, "allowances");
+    let total_without_vat = c.add(line_total, adjustments, "lines");
     let total_with_vat = c.add(total_without_vat, vat_total, "lines");
     let paid = doc.paid_amount.map_or(D::ZERO, |p| p.0);
     let rounding = doc.rounding_amount.map_or(D::ZERO, |r| r.0);
-    let amount_due = c.add(total_with_vat, rounding - paid, "paid_amount");
+    let unpaid = c.sub(rounding, paid, "paid_amount");
+    let amount_due = c.add(total_with_vat, unpaid, "paid_amount");
     let aed = |c: &mut Calc, v: D| fx.map(|r| c.value(v.checked_mul(r).map(round2), "exchange_rate"));
     let vat_total_aed = aed(&mut c, vat_total);
     let total_with_vat_aed = aed(&mut c, total_with_vat);

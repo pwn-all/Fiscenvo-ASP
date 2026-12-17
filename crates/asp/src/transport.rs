@@ -289,34 +289,45 @@ pub struct Delivered {
     pub duplicate: bool,
 }
 
-/// The receiver's access point, its certificate trusted. Before a final refusal the cached SMP answers are
-/// dropped and the SMP asked again once: a receiver that replaced a revoked certificate (or changed its
-/// registrations) publishes the new one at once, and a cached answer must not fail its invoices for good.
+/// The receiver's access point, its certificate trusted. Before a final refusal, and when the certificate it names
+/// has expired, the cached SMP answers are dropped and the SMP asked again once: a receiver that replaced its
+/// certificate (revoked, expired, or rotated early) or changed its registrations publishes the new one at once,
+/// and a cached answer must neither fail its invoices for good nor hold them until the cache expires.
 pub async fn resolve(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) -> Result<Endpoint, SendError> {
     match resolve_once(st, receiver, doctype, process).await {
-        Err(SendError::Permanent(_))
+        Err((_, true))
             if matches!(st.lookup.as_ref(), Lookup::Sml { .. }) && !st.cfg.cluster.smp_lookup_cache.is_zero() =>
         {
-            st.cache.forget(&st.db, &metadata_key(receiver, doctype, process)).await;
-            st.cache.forget(&st.db, &group_key(receiver)).await;
-            resolve_once(st, receiver, doctype, process).await
+            forget_smp(st, receiver, doctype, process).await;
+            resolve_once(st, receiver, doctype, process).await.map_err(|(e, _)| e)
         }
-        r => r,
+        r => r.map_err(|(e, _)| e),
     }
 }
 
-async fn resolve_once(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) -> Result<Endpoint, SendError> {
-    let ep = lookup(st, receiver, doctype, process).await?;
+/// Drops the cached SMP answers about this receiver: the next lookup asks its SMP.
+async fn forget_smp(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) {
+    st.cache.forget(&st.db, &metadata_key(receiver, doctype, process)).await;
+    st.cache.forget(&st.db, &group_key(receiver)).await;
+}
+
+/// The endpoint, or why not and whether a newer SMP answer could change that.
+async fn resolve_once(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) -> Result<Endpoint, (SendError, bool)> {
+    let ep = lookup(st, receiver, doctype, process).await.map_err(|e| {
+        let stale = matches!(e, SendError::Permanent(_));
+        (e, stale)
+    })?;
     // An expired (or not yet valid) certificate is its operator's slip, mended by renewing it and updating the
     // SMP: retried for days, not a final refusal of the invoice.
     if let Some(m) = outside_validity(&ep.cert) {
-        return Err(SendError::Transient(format!(
-            "receiver AP certificate {m}; retrying until its operator renews it"
-        )));
+        return Err((
+            SendError::Transient(format!("receiver AP certificate {m}; retrying until its operator renews it")),
+            true,
+        ));
     }
     trust(st, st.ap_trust.as_ref(), &ep.cert).await.map_err(|e| match e {
-        TrustError::Untrusted(m) => SendError::Permanent(format!("receiver AP certificate: {m}")),
-        TrustError::Unavailable(m) => SendError::Transient(format!("receiver AP certificate: {m}")),
+        TrustError::Untrusted(m) => (SendError::Permanent(format!("receiver AP certificate: {m}")), true),
+        TrustError::Unavailable(m) => (SendError::Transient(format!("receiver AP certificate: {m}")), false),
     })?;
     Ok(ep)
 }
@@ -449,6 +460,13 @@ pub async fn post(
         tokio::task::spawn_blocking(move || (as4::read_response(&ct, &body, &sent, &receiver_cert), body))
             .await
             .map_err(|e| SendError::Transient(e.to_string()))?;
+    // An answer not signed by the certificate the SMP named, or one that could not decrypt our message, usually
+    // means the receiver rotated its certificate: the next attempt reads its SMP again, not the cached answer.
+    if matches!(&read, Err(_) | Ok(Response::Error { signed: false, .. }))
+        || matches!(&read, Ok(Response::Error { code, .. }) if code == "EBMS:0102")
+    {
+        forget_smp(st, receiver, doctype, process).await;
+    }
     match read {
         Ok(Response::Receipt { message_id, soap, .. }) => {
             crate::metrics::inc(&st.metrics.as4_sent);

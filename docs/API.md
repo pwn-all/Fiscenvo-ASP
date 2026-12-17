@@ -91,7 +91,8 @@ cannot become UBL is `422 invalid_document` and nothing is stored; errors of a s
 Send an `Idempotency-Key` with every submission (Fiscenvo sends the document's UUID). A `503`, a `502` or `504`
 from a load balancer, a timeout or a broken connection are temporary: repeat the request with the same key and
 body, back off, and honour `Retry-After`. A repeat that reaches a stored submission gets `200` with that document,
-never a second one; concurrent repeats get the same document. The same key with another body is `409`. Other `4xx`
+never a second one (`422` with its view when PINT AE refused it, as the first answer said); concurrent repeats get
+the same document. The same key with another body is `409`. Other `4xx`
 answers are final.
 
 ## Receiving

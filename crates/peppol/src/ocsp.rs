@@ -60,7 +60,7 @@ impl From<der::Error> for OcspError {
 pub struct Policy {
     /// The answer must echo our nonce (most CA responders send pre-signed answers without one).
     pub require_nonce: bool,
-    /// An answer whose thisUpdate is older than this is stale; without nextUpdate it is good this long.
+    /// An answer whose thisUpdate is older than this is stale, whatever its nextUpdate says.
     pub max_age_secs: u64,
     /// Clock difference tolerated on thisUpdate and nextUpdate.
     pub skew_secs: u64,
@@ -174,29 +174,33 @@ fn secs(t: &OcspGeneralizedTime) -> u64 {
     t.0.to_unix_duration().as_secs()
 }
 
-/// The certificate whose key must have signed the answer (RFC 6960 4.2.2.2): the issuer itself, or a delegated
-/// responder certificate in the answer that the issuer issued for OCSP signing.
-fn responder(basic: &BasicOcspResponse, issuer: &Cert, now: u64) -> Result<Cert, OcspError> {
+/// The certificate whose key signed the answer (RFC 6960 4.2.2.2): the issuer itself, or a delegated responder
+/// certificate in the answer that the issuer issued for OCSP signing. During a responder key rollover the answer
+/// may carry an old and a new certificate under one name (or for one key): the authorised one whose key made the
+/// signature counts.
+fn signer(basic: &BasicOcspResponse, issuer: &Cert, now: u64) -> Result<Cert, OcspError> {
+    let tbs = basic.tbs_response_data.to_der()?;
+    let signed = |c: &Cert| pki::verify_signature(&basic.signature_algorithm, c, &tbs, basic.signature.as_bytes());
     let named = |c: &Cert| match &basic.tbs_response_data.responder_id {
         ResponderId::ByName(n) => n == c.parsed.tbs_certificate().subject(),
         ResponderId::ByKey(h) => h.as_bytes() == key_hash(c).as_slice(),
     };
     if named(issuer) {
-        return Ok(issuer.clone());
+        return if signed(issuer) { Ok(issuer.clone()) } else { Err(OcspError::BadSignature) };
     }
-    // During a responder key rollover the answer may carry an old and a new certificate under one name: any
-    // that the issuer authorised will do.
-    let mut why = "no certificate matches the responder id".to_string();
+    let mut why = OcspError::Unauthorized("no certificate matches the responder id".into());
     for c in basic.certs.iter().flatten().take(MAX_RESPONDER_CERTS) {
         let c = Cert::from_der(&c.to_der()?).map_err(|e| OcspError::Malformed(e.0))?;
         if named(&c) {
             match TrustStore::new(vec![issuer.clone()]).verify_ocsp_responder(&c, now) {
-                Ok(()) => return Ok(c),
-                Err(e) => why = e,
+                Ok(()) if signed(&c) => return Ok(c),
+                Ok(()) => why = OcspError::BadSignature,
+                Err(e) if why != OcspError::BadSignature => why = OcspError::Unauthorized(e),
+                Err(_) => {}
             }
         }
     }
-    Err(OcspError::Unauthorized(why))
+    Err(why)
 }
 
 /// Checks an answer to `req` about `cert` (issued by `issuer`) at `now`, in this order: shape, responder status,
@@ -227,11 +231,7 @@ pub fn verify_response(
     if basic.to_der()? != raw {
         return Err(OcspError::Malformed("not DER".into()));
     }
-    let signer = responder(&basic, issuer, now)?;
-    let tbs = basic.tbs_response_data.to_der()?;
-    if !pki::verify_signature(&basic.signature_algorithm, &signer, &tbs, basic.signature.as_bytes()) {
-        return Err(OcspError::BadSignature);
-    }
+    signer(&basic, issuer, now)?;
     let ours = cert_id(cert, issuer)?;
     let single = basic
         .tbs_response_data
@@ -252,8 +252,17 @@ pub fn verify_response(
     if this_update.saturating_add(policy.max_age_secs) < now {
         return Err(OcspError::Stale("thisUpdate is older than the maximum age"));
     }
-    if next_update.is_some_and(|n| n.saturating_add(policy.skew_secs) < now) {
-        return Err(OcspError::Stale("nextUpdate has passed"));
+    if next_update.is_some_and(|n| n < this_update) {
+        return Err(OcspError::Malformed("nextUpdate before thisUpdate".into()));
+    }
+    // Without nextUpdate the responder may know more at any time (RFC 6960 4.2.2.1): such an answer is current
+    // for minutes, so an old one replayed over plain HTTP cannot hide a revocation.
+    match next_update {
+        Some(n) if n.saturating_add(policy.skew_secs) < now => return Err(OcspError::Stale("nextUpdate has passed")),
+        None if this_update.saturating_add(NO_NEXT_UPDATE_SECS + policy.skew_secs) < now => {
+            return Err(OcspError::Stale("no nextUpdate and thisUpdate is more than five minutes old"));
+        }
+        _ => {}
     }
     let theirs = basic.tbs_response_data.response_extensions.iter().flatten().find(|e| e.extn_id == ID_PKIX_OCSP_NONCE);
     match (&req.nonce, theirs) {

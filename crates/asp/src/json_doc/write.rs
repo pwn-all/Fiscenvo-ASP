@@ -363,7 +363,15 @@ pub fn ubl(doc: &Document, c: &Computed, uuid: &str, limit: usize) -> Result<Str
         w.close("cac:TaxRepresentativeParty");
     }
     if let Some(d) = &doc.delivery {
-        w.open("cac:Delivery");
+        // Delivery terms alone give no Delivery: an empty one breaks PINT AE ibr-079.
+        let delivery = d.date.is_some()
+            || d.location.is_some()
+            || d.address.is_some()
+            || d.party_id.is_some()
+            || d.party_name.is_some();
+        if delivery {
+            w.open("cac:Delivery");
+        }
         if let Some(date) = &d.date {
             w.leaf("cbc:ActualDeliveryDate", &date.0);
         }
@@ -383,7 +391,9 @@ pub fn ubl(doc: &Document, c: &Computed, uuid: &str, limit: usize) -> Result<Str
             w.wrapped("cac:PartyName", "cbc:Name", d.party_name.as_ref());
             w.close("cac:DeliveryParty");
         }
-        w.close("cac:Delivery");
+        if delivery {
+            w.close("cac:Delivery");
+        }
         if let Some(t) = &d.incoterms {
             w.open("cac:DeliveryTerms");
             w.leaf_with("cbc:ID", &[("schemeID", Some("Incoterms"))], t.as_str());

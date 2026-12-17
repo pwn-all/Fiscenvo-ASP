@@ -93,6 +93,12 @@ fn only_the_issuer_or_a_responder_it_authorised_may_answer() {
     let rolled = f.ca.ocsp_responder_rollover("Test OCSP responder");
     let ok = f.check(&f.answer(&OcspOptions { signer: Some(&rolled), ..Default::default() }), &p);
     assert_eq!(ok.unwrap().status, Status::Good);
+    // A new key under the same name, the older certificate (also authorised) first: the one whose key signed.
+    let rekeyed = f.ca.ocsp_responder_rekeyed("Test OCSP responder");
+    let ok = f.check(&f.answer(&OcspOptions { signer: Some(&rekeyed), by_name: true, ..Default::default() }), &p);
+    assert_eq!(ok.unwrap().status, Status::Good);
+    let o = OcspOptions { signer: Some(&rekeyed), by_name: true, corrupt_signature: true, ..Default::default() };
+    assert_eq!(f.check(&f.answer(&o), &p), Err(OcspError::BadSignature));
     let no_eku = f.ca.ocsp_responder("Test OCSP responder without EKU", false, true);
     let r = f.check(&f.answer(&OcspOptions { signer: Some(&no_eku), ..Default::default() }), &p);
     assert!(matches!(r, Err(OcspError::Unauthorized(_))), "{r:?}");
@@ -125,12 +131,21 @@ fn stale_answers_are_refused() {
         (OcspOptions { this_update: t + 3600, ..Default::default() }, "future"),
         (OcspOptions { this_update: t - 11 * 86_400, next_update: None, ..Default::default() }, "max age"),
         (OcspOptions { this_update: t - 11 * 86_400, next_update: Some(t + 86_400), ..Default::default() }, "age"),
+        // Without nextUpdate the answer is live information: replayed an hour later, it says nothing about now.
+        (OcspOptions { this_update: t - 3600, next_update: None, ..Default::default() }, "no next, an hour old"),
     ] {
         assert!(matches!(f.check(&f.answer(&o), &p), Err(OcspError::Stale(_))), "{why}");
     }
     // Within the clock skew is fine.
-    let o = OcspOptions { this_update: t + 60, next_update: Some(t - 60), ..Default::default() };
+    let o = OcspOptions { this_update: t + 60, next_update: Some(t + 120), ..Default::default() };
     assert!(f.check(&f.answer(&o), &p).is_ok());
+    let o = OcspOptions { this_update: t - 120, next_update: Some(t - 60), ..Default::default() };
+    assert!(f.check(&f.answer(&o), &p).is_ok());
+    let o = OcspOptions { this_update: t - ocsp::NO_NEXT_UPDATE_SECS - 60, next_update: None, ..Default::default() };
+    assert!(f.check(&f.answer(&o), &p).is_ok());
+    // A nextUpdate before thisUpdate is no validity period at all.
+    let o = OcspOptions { this_update: t - 60, next_update: Some(t - 120), ..Default::default() };
+    assert!(matches!(f.check(&f.answer(&o), &p), Err(OcspError::Malformed(_))));
 }
 
 #[test]

@@ -57,10 +57,13 @@ impl Cert {
 
     /// Base64 DER, with line breaks or PEM armour around it (SMPs publish what operators uploaded).
     pub fn from_base64(b64: &str) -> Result<Cert, CertError> {
+        const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
         let body = b64.trim();
-        let body = match (body.find("-----BEGIN CERTIFICATE-----"), body.find("-----END CERTIFICATE-----")) {
-            (Some(a), Some(b)) if a < b => &body[a + "-----BEGIN CERTIFICATE-----".len()..b],
-            _ => body,
+        // The END marker is looked for after the BEGIN marker, never inside it.
+        let inner = body.find(BEGIN).map(|a| &body[a + BEGIN.len()..]);
+        let body = match inner.and_then(|rest| rest.find("-----END CERTIFICATE-----").map(|b| &rest[..b])) {
+            Some(armoured) => armoured,
+            None => body,
         };
         let clean: String = body.chars().filter(|c| !c.is_whitespace()).collect();
         Cert::from_der(&crate::b64::decode(&clean).map_err(e)?)
@@ -195,6 +198,16 @@ mod tests {
             assert!(Cert::from_pem(bad).is_err());
         }
         assert!(Cert::from_base64("not base64!").is_err());
+        // Armour that overlaps itself (an END marker inside the BEGIN marker; any SMP can send it): an error.
+        for bad in [
+            "-----BEGIN CERTIFICATE-----END CERTIFICATE-----",
+            "-----BEGIN CERTIFICATE----",
+            "-----END CERTIFICATE-----",
+        ] {
+            assert!(Cert::from_base64(bad).is_err(), "{bad}");
+        }
+        let armoured = format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", c.base64());
+        assert_eq!(Cert::from_base64(&armoured).unwrap(), c);
         assert!(Cert::from_der(b"\x30\x00").is_err());
         // Credentials: the key must be the certificate's, unencrypted PKCS#8; the chain follows the certificate.
         let creds = Credentials::from_pem(&format!("{pem}{other}"), &key).unwrap();

@@ -11,10 +11,14 @@ cd "$(dirname "$0")/.."
 COUNT="${COUNT:-1000}"; CONCURRENCY="${CONCURRENCY:-32}"; WORKERS="${WORKERS:-1 2 3}"; INBOUND="${INBOUND:-1000}"
 OUT="${OUT:-bench-results.jsonl}"
 PROJECT="${PROJECT:-asp-bench}"
+# These go into Python code below: numbers only.
+for v in COUNT CONCURRENCY INBOUND; do [[ ${!v} =~ ^[0-9]+$ ]] || { echo "$v must be a number" >&2; exit 2; }; done
+[[ $WORKERS =~ ^[0-9]+( [0-9]+)*$ && ${WORKER_CPUS:-1} =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "WORKERS, WORKER_CPUS: numbers" >&2; exit 2; }
+VMSTAT=$(mktemp)
 scripts/dev-setup.sh >/dev/null
 export ASP_ENV_FILE=secrets/.env.cluster
 dc() { docker compose -p "$PROJECT" --env-file secrets/.env.cluster --profile cluster "$@"; }
-cleanup() { [ "${KEEP:-0}" = 1 ] || dc down -v --remove-orphans >/dev/null 2>&1 || true; }
+cleanup() { rm -f "$VMSTAT"; [ "${KEEP:-0}" = 1 ] || dc down -v --remove-orphans >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 [ "${BUILD:-1}" = 1 ] && dc build >/dev/null
 cargo build --release -j 3 -p asp-load >/dev/null
@@ -37,7 +41,7 @@ METRICS="http://127.0.0.1:19080,http://127.0.0.1:19081,http://127.0.0.1:19181,ht
 for p in $(seq 19281 19290); do METRICS="$METRICS,http://127.0.0.1:$p"; done
 cpu_busy() { # mean CPU busy % of the machine while the run went on (vmstat samples every 2 s)
   kill "$VM" 2>/dev/null || true; wait "$VM" 2>/dev/null || true
-  awk 'NR>2 && $15 ~ /^[0-9]+$/ {s+=100-$15; n++} END {printf "%.0f", n ? s/n : 0}' /tmp/asp-bench-vmstat.$$; rm -f /tmp/asp-bench-vmstat.$$
+  awk 'NR>2 && $15 ~ /^[0-9]+$/ {s+=100-$15; n++} END {printf "%.0f", n ? s/n : 0}' "$VMSTAT"
 }
 idle() { # wait until no job can run (the previous run's reports and MLS are done)
   while :; do
@@ -50,7 +54,7 @@ for w in $WORKERS; do
   dc up -d --scale worker="$w" --no-recreate >/dev/null
   sleep 5; idle
   echo "== $w worker(s): $COUNT invoices, $CONCURRENCY at a time" >&2
-  stdbuf -oL vmstat 2 > /tmp/asp-bench-vmstat.$$ & VM=$!
+  stdbuf -oL vmstat 2 > "$VMSTAT" & VM=$!
   R=$(target/release/asp-load --api http://127.0.0.1:18080,http://127.0.0.1:18081 --seller-key "$KA" --buyer-key "$KB" \
     --template crates/asp/tests/fixtures/invoice.xml --count "$COUNT" --concurrency "$CONCURRENCY" \
     --listen 0.0.0.0:18999 --hook-base "http://$GW:18999" --metrics "$METRICS" --timeout 1800)

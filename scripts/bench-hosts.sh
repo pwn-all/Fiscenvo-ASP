@@ -22,6 +22,11 @@ HOSTS="${HOSTS:-1 2 3}"; COUNT="${COUNT:-1000}"; CONCURRENCY="${CONCURRENCY:-32}
 HOST_CPUS="${HOST_CPUS:-1}"; DB_CPUS="${DB_CPUS:-2}"; LATENCY_MS="${LATENCY_MS:-1}"
 IMAGE="${IMAGE:-fiscenvo-asp:dev}"; OUT="${OUT:-bench-hosts.jsonl}"; P="asp-hosts"; HOOK_PORT="${HOOK_PORT:-18997}"
 read -r -a DH <<< "${DOCKER_HOSTS:-}"; read -r -a ADDRS <<< "${HOST_ADDRS:-}"
+# These go into shell and Python code below (a container with NET_ADMIN among them): numbers only.
+for v in COUNT CONCURRENCY HOST_CPUS DB_CPUS LATENCY_MS HOOK_PORT; do
+  [[ ${!v} =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "$v must be a number, not ${!v}" >&2; exit 2; }
+done
+[[ $HOSTS =~ ^[0-9]+( [0-9]+)*$ ]] || { echo "HOSTS must be numbers (\"1 2 3\"), not $HOSTS" >&2; exit 2; }
 REAL=0; [ ${#DH[@]} -gt 0 ] && REAL=1
 MAXH=$(echo "$HOSTS" | tr ' ' '\n' | sort -n | tail -1)
 dk() { local i=$1; shift; if [ "$REAL" = 1 ]; then docker -H "${DH[$((i - 1))]}" "$@"; else docker "$@"; fi; }
@@ -32,7 +37,7 @@ cleanup() {
   if [ "$REAL" = 0 ]; then
     for n in $(docker network ls --format '{{.Name}}' | grep "^$P-"); do docker network rm "$n" >/dev/null 2>&1 || true; done
   fi
-  rm -f "/tmp/$P-env.$$"
+  rm -f "${ENVF:-}"
 }
 trap cleanup EXIT
 cleanup
@@ -60,10 +65,10 @@ dkdb run -d --name "$P-db" "${NET[@]}" --cpus "$DB_CPUS" -m 2g -e POSTGRES_USER=
 until dkdb exec "$P-db" pg_isready -U asp -d asp >/dev/null 2>&1; do sleep 1; done
 netem "$P-db"
 # The cluster environment of scripts/dev-setup.sh, with this topology's addresses; documents in the database.
-# Owner-only from the start: it holds the database password and the keys.
-install -m 600 /dev/null "/tmp/$P-env.$$"
-grep -v -e '^BLOB_STORE=' -e '^S3_' -e '^AP_PUBLIC_URL=' -e '^PEPPOL_DIRECTORY=' -e '^FAKE_C5' secrets/.env.cluster >> "/tmp/$P-env.$$"
-cat >> "/tmp/$P-env.$$" <<ENV
+# Owner-only from the start, under an unpredictable name: it holds the database password and the keys.
+ENVF=$(mktemp)
+grep -v -e '^BLOB_STORE=' -e '^S3_' -e '^AP_PUBLIC_URL=' -e '^PEPPOL_DIRECTORY=' -e '^FAKE_C5' secrets/.env.cluster >> "$ENVF"
+cat >> "$ENVF" <<ENV
 DATABASE_URL=postgres://asp:$PW@$DBH:5432/asp
 DATABASE_MAX_CONNECTIONS=40
 BLOB_STORE=db
@@ -95,7 +100,7 @@ start_host() { # i
     extra=(--network host)
   fi
   dk "$i" run -d --name "$P-host$i" "${extra[@]}" --cpus "$HOST_CPUS" -m 1g --read-only --cap-drop ALL \
-    --restart on-failure --env-file "/tmp/$P-env.$$" -e HOSTNAME="host$i" -v "$PWD/secrets:/run/secrets/asp:ro" \
+    --restart on-failure --env-file "$ENVF" -e HOSTNAME="host$i" -v "$PWD/secrets:/run/secrets/asp:ro" \
     "$IMAGE" serve >/dev/null
   if [ "$REAL" = 0 ]; then
     docker network create "$P-host$i" >/dev/null 2>&1 || true

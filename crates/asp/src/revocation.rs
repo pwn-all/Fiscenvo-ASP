@@ -61,7 +61,7 @@ pub async fn trust(st: &AppState, store: Option<&TrustStore>, cert: &Cert) -> Re
     for method in &st.cfg.cluster.revocation_methods {
         let found = match method {
             RevocationMethod::Ocsp => ocsp_status(st, store, cert, now).await,
-            RevocationMethod::Crl => crl_status(st, store, cert, now).await,
+            RevocationMethod::Crl => crl_status(st, store, cert).await,
         };
         let name = match method {
             RevocationMethod::Ocsp => "OCSP",
@@ -235,22 +235,30 @@ async fn ask(
     Ok((req, der, answer))
 }
 
-async fn crl_status(st: &AppState, store: &TrustStore, cert: &Cert, now: u64) -> Found {
+async fn crl_status(st: &AppState, store: &TrustStore, cert: &Cert) -> Found {
     let urls = pki::crl_urls(cert);
     if urls.is_empty() {
         return Found::NoAnswer(format!("certificate {} names no CRL distribution point", cert.subject()));
     }
     // Any distribution point with a current CRL from the issuer will do; one whose cached CRL no longer
-    // verifies (expired meanwhile) does not stop the others.
+    // verifies (expired meanwhile, from another trust store) is dropped and fetched again once, and does not stop
+    // the others.
     let mut why = String::new();
     for u in urls.iter().take(4) {
-        match crl(st, store, cert, u, now).await {
-            Ok(der) => match store.verify(cert, crate::now_secs(), Some(&[der])) {
-                Ok(()) => return Found::Good,
-                Err(pki::PkiError::Revoked(s)) => return Found::Revoked(format!("certificate {s} is revoked")),
-                Err(e) => why = e.to_string(),
-            },
-            Err(e) => why = e,
+        for again in [false, true] {
+            match crl(st, store, cert, u).await {
+                Ok(der) => match store.verify(cert, crate::now_secs(), Some(&[der])) {
+                    Ok(()) => return Found::Good,
+                    Err(pki::PkiError::Revoked(s)) => return Found::Revoked(format!("certificate {s} is revoked")),
+                    Err(_) if !again => {
+                        st.cache.forget(&st.db, &format!("crl:{u}")).await;
+                        continue;
+                    }
+                    Err(e) => why = e.to_string(),
+                },
+                Err(e) => why = e,
+            }
+            break;
         }
     }
     Found::Unavailable(format!("no current CRL: {why}"))
@@ -259,12 +267,14 @@ async fn crl_status(st: &AppState, store: &TrustStore, cert: &Cert, now: u64) ->
 /// A current CRL for `cert` from `url`. A download is kept only when it is a CRL the issuer signed and still
 /// current (checked by verifying `cert` against it: a fetch over plain HTTP may bring anything); when a
 /// refresh fails, the cached copy serves until its nextUpdate.
-async fn crl(st: &AppState, store: &TrustStore, cert: &Cert, url: &str, now: u64) -> Result<Vec<u8>, String> {
+async fn crl(st: &AppState, store: &TrustStore, cert: &Cert, url: &str) -> Result<Vec<u8>, String> {
     let key = format!("crl:{url}");
     let e = st
         .cache
         .get_or_fetch(&st.db, &key, || async {
             let der = fetch_crl(st, url).await?;
+            // The time after the download: slow responders before it must not let a CRL that just expired in.
+            let now = crate::now_secs();
             let next_update = pki::crl_next_update(&der).ok_or("not a CRL")?;
             if next_update <= now {
                 return Err("an expired CRL".to_string());
@@ -314,7 +324,7 @@ pub async fn refresh_due(st: &AppState) -> Result<usize, sqlx::Error> {
         // so a CRL behind a good OCSP answer would never be refreshed.
         let now = crate::now_secs();
         let failed = match key.strip_prefix("crl:") {
-            Some(url) => crl(st, store, &cert, url, now).await.err(),
+            Some(url) => crl(st, store, &cert, url).await.err(),
             None => match ocsp_status(st, store, &cert, now).await {
                 Found::Unavailable(m) => Some(m),
                 _ => None,

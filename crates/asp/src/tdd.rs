@@ -52,7 +52,7 @@ fn split_participant(p: &str) -> (&str, &str) {
 pub fn source_without_attachments(doc: &Document) -> String {
     let (root_start, root_end) = doc.el(doc.root).span;
     let mut cuts: Vec<(usize, usize)> = (0..doc.nodes.len())
-        .filter(|&i| doc.is(i, CBC, "EmbeddedDocumentBinaryObject"))
+        .filter(|&i| i != doc.root && doc.is(i, CBC, "EmbeddedDocumentBinaryObject"))
         .map(|i| doc.el(i).span)
         .collect();
     cuts.sort();
@@ -209,6 +209,10 @@ mod tests {
         let out = source_without_attachments(&Document::parse(&x).unwrap());
         assert!(out.contains("<cbc:ID>1</cbc:ID>") && out.contains("<cbc:Note>kept</cbc:Note>"), "{out}");
         assert!(!out.contains("EmbeddedDocumentBinaryObject"), "{out}");
+        // A rejected document reported as received may be anything: an attachment element as its root stays.
+        let x =
+            format!("<cbc:EmbeddedDocumentBinaryObject xmlns:cbc=\"{CBC}\">QQ==</cbc:EmbeddedDocumentBinaryObject>");
+        assert_eq!(source_without_attachments(&Document::parse(&x).unwrap()), x);
     }
 
     fn report(r: Role, type_code: &str) -> Reporting<'static> {

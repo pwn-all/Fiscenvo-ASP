@@ -610,3 +610,45 @@ async fn real_answers_and_webhooks_match_the_document() {
         assert!(types.contains(kind), "no {kind} delivery seen: {types:?}");
     }
 }
+
+/// A raw HTTP/1.1 request with a chunked body (no Content-Length): the status, the Content-Type and the body.
+async fn chunked(env: &Env, path: &str, key: &str, ct: &str, size: usize) -> (u16, String, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let s = tokio::net::TcpStream::connect(env.api.trim_start_matches("http://")).await.unwrap();
+    let (mut rd, mut wr) = s.into_split();
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {key}\r\nContent-Type: {ct}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+    );
+    let writer = tokio::spawn(async move {
+        wr.write_all(head.as_bytes()).await?;
+        let chunk = [b'<'; 64 * 1024];
+        for _ in 0..size / chunk.len() + 1 {
+            wr.write_all(format!("{:x}\r\n", chunk.len()).as_bytes()).await?;
+            wr.write_all(&chunk).await?;
+            wr.write_all(b"\r\n").await?;
+        }
+        wr.write_all(b"0\r\n\r\n").await
+    });
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(30), rd.read_to_end(&mut out)).await;
+    writer.abort();
+    let text = String::from_utf8_lossy(&out).to_string();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let ct = head
+        .lines()
+        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-type:").map(|v| v.trim().to_string()))
+        .unwrap_or_default();
+    (status, ct, body.to_string())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_body_over_its_limit_without_a_length_gets_the_documented_json_error() {
+    let env = need_db!(setup("openapi_chunked").await);
+    let ((_, ka), _) = env.seller_and_buyer().await;
+    for path in ["/v1/documents", "/v1/validate"] {
+        let (status, ct, body) = chunked(&env, path, &ka, "application/xml", env.st.cfg.max_document_bytes + 1).await;
+        assert_eq!(status, 413, "{path}: {body}");
+        assert!(ct.starts_with("application/json") && body.contains("payload_too_large"), "{path}: {ct} {body}");
+    }
+}

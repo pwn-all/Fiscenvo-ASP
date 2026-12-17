@@ -295,6 +295,36 @@ async fn an_answer_without_next_update_is_kept_minutes_and_a_cached_answer_that_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cached_crl_that_no_longer_verifies_is_fetched_again() {
+    let (r, _, crl) = responder().await;
+    let env = need_db!(setup_with("rev_crl_again", with_ca(&r.ca, vec![RevocationMethod::Crl])).await);
+    let c = cert(&r, 80, None, Some(&crl));
+    check(&env.st, &c).await.unwrap();
+    // The shared copy is now a CRL another CA signed (an older trust store, a bad write): not a reason to wait
+    // hours for its refresh; it is dropped and the distribution point asked again, once.
+    sqlx::query("UPDATE shared_cache SET value = $1 WHERE key = $2")
+        .bind(TestCa::new("Another CA").crl(&[]))
+        .bind(format!("crl:{crl}"))
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    env.st.cache.forget_local(&format!("crl:{crl}"));
+    let calls = r.crl_calls.load(Ordering::SeqCst);
+    check(&env.st, &c).await.unwrap();
+    assert_eq!(r.crl_calls.load(Ordering::SeqCst), calls + 1);
+    // A distribution point that keeps serving a bad CRL is a retry, not a loop.
+    *r.crl_revokes.lock().unwrap() = None;
+    sqlx::query("UPDATE shared_cache SET value = $1 WHERE key = $2")
+        .bind(TestCa::new("Another CA").crl(&[]))
+        .bind(format!("crl:{crl}"))
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    env.st.cache.forget_local(&format!("crl:{crl}"));
+    assert!(matches!(check(&env.st, &c).await, Err(TrustError::Unavailable(_))));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_leader_refreshes_a_cached_crl_even_while_ocsp_answers() {
     let (r, ocsp, crl) = responder().await;
     let env = need_db!(setup_with("rev_refresh_crl", with_ca(&r.ca, BOTH())).await);

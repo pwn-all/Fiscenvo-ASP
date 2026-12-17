@@ -308,6 +308,17 @@ impl Finder<'_, '_> {
     }
 }
 
+/// Fractional JSON numbers as strings in plain notation (every decimal field takes either): serde_json would write
+/// 0.0000001 back as 1e-7, which the model refuses, and the search would end at `[*]`.
+fn plain(v: &mut Value) {
+    match v {
+        Value::Number(n) if n.is_f64() => *v = Value::String(n.as_f64().unwrap_or_default().to_string()),
+        Value::Array(a) => a.iter_mut().for_each(plain),
+        Value::Object(o) => o.values_mut().for_each(plain),
+        _ => {}
+    }
+}
+
 /// The field of each violation of a JSON submission (`body`) the table knows, validating variants under
 /// `version` (the version whose violations these are) where the field must be found.
 pub fn locate(body: &[u8], violations: &[Violation], version: &'static str) -> Vec<Option<String>> {
@@ -325,6 +336,7 @@ fn locate_within(
     let parsed = if body.len() <= MAX_SEARCHED { serde_json::from_slice::<Value>(body).ok() } else { None };
     let known: Value = serde_json::from_str(super::FIELDS).unwrap_or_default();
     let mut doc = parsed.map(|mut v| {
+        plain(&mut v);
         // Stated totals do not fit a cut-down variant.
         neutralize(&mut v, &Value::Null, &segments("totals"));
         neutralize(&mut v, &Value::Null, &segments("lines[].net_amount"));
@@ -413,5 +425,21 @@ mod tests {
         let n = rules.len();
         rules.dedup();
         assert_eq!(rules.len(), n, "a rule is listed twice");
+    }
+
+    /// A small decimal written as a JSON number (0.0000001) stays in plain notation in the variants, so the field is
+    /// still found (serde_json would write it as 1e-7, which the model refuses).
+    #[test]
+    fn small_json_numbers_do_not_stop_the_search() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/json/standard-invoice.json");
+        let mut d: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let line = d["lines"][0].clone();
+        let mut bad = line.clone();
+        bad["unit_code"] = Value::from("XXX");
+        d["lines"] = Value::Array(vec![line, bad]);
+        let body = d.to_string().replacen(r#""price":"250""#, r#""price":0.0000001"#, 1);
+        assert!(body.contains("0.0000001"));
+        let v = crate::ubl::Violation { rule: "ibr-cl-23".into(), severity: "fatal", message: String::new() };
+        assert_eq!(locate(body.as_bytes(), &[v], crate::pint::CURRENT), [Some("lines[1].unit_code".to_string())]);
     }
 }

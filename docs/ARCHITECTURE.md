@@ -115,12 +115,13 @@ below.
   the first method with an answer decides, and "revoked" is final whichever says it. An OCSP answer counts only
   when it is signed by the issuing CA or by a responder that CA authorised (its certificate issued by that CA,
   with id-kp-OCSPSigning and id-pkix-ocsp-nocheck), for exactly our certificate (CertID), fresh
-  (`thisUpdate`/`nextUpdate`, skew 5 min, `OCSP_MAX_AGE_SECS`) and, when it carries one, with our nonce; it is
-  cached until its `nextUpdate` (five minutes without one) and checked again on every use, at the time of use; a
+  (`thisUpdate`/`nextUpdate`, skew 5 min, `OCSP_MAX_AGE_SECS`; without `nextUpdate`, five minutes after
+  `thisUpdate`, so an old answer replayed over plain HTTP cannot hide a revocation) and, when it carries one, with
+  our nonce; it is cached until its `nextUpdate` (five minutes without one) and checked again on every use, at the time of use; a
   cached answer that no longer verifies is fetched again once. "Unknown" (kept a minute, and replacing a cached
   "good"), an unusable answer or an unreachable responder go to the CRL; a responder that failed is skipped for a
   minute; a failed refresh of any cached answer is tried again a minute later, not by every request. A downloaded CRL replaces the cached one only after it verifies against the
-  issuer and is current (CRLs travel over plain HTTP); a failed refresh keeps the cached CRL until its
+  issuer and is current (CRLs travel over plain HTTP); a cached CRL that no longer verifies is fetched again once; a failed refresh keeps the cached CRL until its
   `nextUpdate`. No answer from any method is a temporary failure (retry) under hard-fail, the only mode allowed in
   production; soft-fail (accept with a warning) is a test-stage setting. Responders and distribution points are
   fetched only for certificates that already chained to a Peppol CA, through the SSRF-safe client, with size
@@ -560,8 +561,10 @@ in front of a table every replica shares. A missing or expired key is fetched on
 flight), so a burst of messages to one receiver is one lookup. Correctness never depends on a cache: every value
 is checked when it is used (the SMP signature and signer, the OCSP signature, responder, CertID and freshness,
 the CRL's issuer and dates), so a stale, foreign or tampered entry is refused, never trusted; a value whose refresh
-fails is used until it expires (an SMP or responder outage does not stop traffic). The leader refreshes revocation
-answers ten minutes before they are due.
+fails is used until it expires (an SMP or responder outage does not stop traffic). A cached SMP answer is dropped
+and read again when the certificate it names is refused, has expired, cannot decrypt our message (EBMS:0102) or
+did not sign the receiver's answer: a receiver that rotated its certificate is reached at once, not ten minutes
+later. The leader refreshes revocation answers ten minutes before they are due.
 
 ### Limits across replicas
 

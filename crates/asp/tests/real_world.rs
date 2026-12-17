@@ -646,6 +646,70 @@ async fn rw31_a_refusal_is_remembered_when_the_database_fails_before_the_attempt
     assert_eq!(v["state"], "failed", "RW-31: {v}");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rw34_a_receiver_that_rotated_its_certificate_is_looked_up_again_on_the_next_attempt() {
+    use fiscenvo_asp::transport;
+    use peppol::sbdh::Id;
+    let (receiver_pem, receiver_key) = peppol::testpki::self_signed("POP000223");
+    let receiver = Credentials::from_pem(&receiver_pem, &receiver_key).unwrap();
+    let r = Refuser {
+        creds: Arc::new(receiver.clone()),
+        answer: Arc::new(Mutex::new(EbmsError::decrypt())),
+        script: Default::default(),
+    };
+    let (l, url) = bind().await;
+    serve(l, Router::new().route("/as4", post(refuse)).with_state(r.clone()));
+    let env = need_db!(setup_with("rw_rotated", |c| c.fta_reporting = false).await);
+    let (s, b) = (Id::participant(SELLER), Id::participant(BUYER));
+    let h = invoice_header(SELLER, BUYER, &Uuid::new_v4().to_string());
+    let (doctype, process) = (h.document_type.clone(), h.process.clone());
+    let keys = [format!("smp:{BUYER}|{}|{}", doctype.uri(), process.uri()), format!("smpgroup:{BUYER}")];
+    let cached = || async {
+        let until = fiscenvo_asp::now_secs() + 3600;
+        for k in &keys {
+            env.st.cache.put(&env.st.db, k, fiscenvo_asp::cache::Entry::new(b"x".to_vec(), until, until)).await;
+        }
+    };
+
+    let left = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM shared_cache WHERE key = ANY($1)")
+            .bind(&keys[..])
+            .fetch_one(&env.st.db)
+            .await
+            .unwrap()
+    };
+    let sbd = peppol::sbdh::wrap(&h, &invoice(500));
+    let (old, _) = peppol::testpki::self_signed("POP000223");
+    // (certificate the SMP named, the receiver's answer, cached SMP answers dropped?)
+    for (n, (named, answer, dropped)) in [
+        // A signed "could not decrypt": we encrypted for a key it no longer uses.
+        (&receiver_pem, EbmsError::decrypt(), true),
+        // Its answer is signed with its new key, not the one the SMP named.
+        (&old, EbmsError::other("whatever"), true),
+        // A signed passing problem of its own says nothing about its certificate.
+        (&receiver_pem, EbmsError::new("EBMS:0005", "ConnectionFailure", "backend down"), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        cached().await;
+        *r.answer.lock().unwrap() = answer;
+        let ep = transport::Endpoint { url: format!("{url}/as4"), cert: peppol::cert::Cert::from_pem(named).unwrap() };
+        let sent = transport::post(
+            &env.st,
+            (Uuid::new_v4(), "document"),
+            &ep,
+            &s,
+            &b,
+            &doctype,
+            &process,
+            sbd.clone().into_bytes(),
+        );
+        assert!(sent.await.is_err());
+        assert_eq!(left().await, if dropped { 0 } else { 2 }, "case {n}");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // SMP answers
 

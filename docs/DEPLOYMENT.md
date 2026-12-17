@@ -1,6 +1,6 @@
 # Deployment
 
-How to run Fiscenvo ASP at scale: the services, the docker compose `cluster` profile, Kubernetes, the database,
+How to run Fiscenvo ASP at scale: the services, the docker compose `cluster` and `prod` profiles, Kubernetes, the database,
 and what was measured. The design behind it is in [ARCHITECTURE.md](ARCHITECTURE.md), "Scaling"; every variable is
 in [CONFIGURATION.md](CONFIGURATION.md); day-to-day operation in [OPERATIONS.md](OPERATIONS.md).
 
@@ -55,6 +55,30 @@ docker compose --env-file secrets/.env.cluster --profile cluster down -v        
 `scripts/bench-cluster.sh` does all of it, creates two clients with registered participants, runs the load test
 for 1, 2 and 3 workers and cleans up ([BENCHMARK.md](BENCHMARK.md)).
 
+## docker compose: the `prod` profile
+
+The scaled services on one host with real secrets (`make prod`), PEPPOL_STAGE forced to production, your own
+database and object store. Each service gets only its own secrets, as on Kubernetes: a compromised SMP reads no
+archive key and no access point key. Three things are named, none has a default:
+
+* `ASP_PROD_ENV_FILE`: the settings every service shares, without secrets (`.env.example` minus the secret values);
+* `$ASP_SECRETS_DIR/<service>.env`: that service's secret values;
+* `$ASP_SECRETS_DIR/<service>/`: that service's certificate and key files, mounted read-only at
+  `/run/secrets/asp` (owner `root`, group `65532`, mode `0440`: production refuses a key every user can read).
+
+| Service | `<service>.env` | Files |
+| ------- | --------------- | ----- |
+| `migrate` | `DATABASE_URL` (PostgreSQL itself), `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | `ap.pem`, the trust roots |
+| `api` | `DATABASE_URL`, `ARCHIVE_KEYS`, `API_KEY_PEPPER`, `S3_*` keys | `ap.pem`, the trust roots |
+| `ap` | `DATABASE_URL`, `ARCHIVE_KEYS`, `S3_*` keys | `ap.pem`, `ap.key`, the trust roots |
+| `smp` | `DATABASE_URL` | `ap.pem`, `smp.pem`, `smp.key`, the trust roots |
+| `worker` | `DATABASE_URL`, `ARCHIVE_KEYS`, `S3_*` keys | `ap.pem`, `ap.key`, `smp.pem`, `smp.key`, the trust roots |
+
+```sh
+ASP_PROD_ENV_FILE=/etc/fiscenvo-asp/asp.env ASP_SECRETS_DIR=/etc/fiscenvo-asp/secrets \
+  ASP_IMAGE=registry/fiscenvo-asp:0.1.0 docker compose --profile prod up -d
+```
+
 ## Kubernetes
 
 `deploy/k8s/` is a kustomize base: `kubectl apply -k deploy/k8s` after the Secrets exist. It has:
@@ -83,9 +107,11 @@ for 1, 2 and 3 workers and cleans up ([BENCHMARK.md](BENCHMARK.md)).
 * NetworkPolicies: default deny; ingress only from the ingress controller (to 8080/8081/8082) and monitoring (to
   9090); egress to DNS and the database for all, to public addresses on 80/443 (other access points, SMPs,
   OCSP/CRL, webhooks; private ranges excluded) for `asp-api`, `asp-ap`, `asp-worker`, and on 443 only for the
-  migrate Job (the bucket). `asp-smp` reaches nothing but DNS and the database. An object store on a private
-  address (MinIO in the cluster) needs a policy of its own in an overlay that names exactly its pods or address,
-  never a whole private range (that would open the cluster's API server and every internal service):
+  migrate Job (the bucket). `asp-smp` reaches nothing but DNS and the database. The database rule in the base is a
+  placeholder that reaches nothing (`192.0.2.10/32`, a documentation address): replace it in an overlay with your
+  database's address or namespace. That, and an object store on a private address (MinIO in the cluster), names
+  exactly its pods or address, never a whole private range (that would open the cluster's API server and every
+  internal service):
 
   ```yaml
   apiVersion: networking.k8s.io/v1
@@ -209,6 +235,9 @@ per target nightly), the image check (`scripts/check-image.sh`: non-root, no she
 capabilities) and the official OpenPeppol artefacts. `crates/asp/tests/hardening.rs` keeps docker-compose.yml
 and deploy/k8s at the restricted level (read-only root, no capabilities, no privilege escalation, seccomp,
 no service account token, resource limits). `.github/workflows/security.yml` runs CodeQL on the Rust code and the
-workflows; `.github/dependabot.yml` proposes dependency, action and image updates weekly. Alerting rules:
+workflows; `.github/dependabot.yml` proposes dependency, action and image updates weekly. Every action is pinned to
+a full commit SHA with its version in a comment (a moved tag cannot change what runs; Dependabot updates both),
+the Rust toolchain comes from the runner's `rustup`, and `cargo-fuzz` is installed at a fixed version with its
+lock file. Run `actionlint` after editing a workflow. Alerting rules:
 `deploy/prometheus/alerts.yml`.
 

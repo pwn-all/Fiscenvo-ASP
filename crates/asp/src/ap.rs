@@ -287,8 +287,10 @@ async fn served(st: &AppState, raw: &str) -> Result<Option<(Id, Vec<(Id, Id)>)>,
     if !id.scheme.eq_ignore_ascii_case(sbdh::PARTICIPANT_SCHEME) || id.value.chars().any(char::is_control) {
         return Ok(None);
     }
-    if id.value.eq_ignore_ascii_case(&format!("0242:{}", st.spid)) {
-        return Ok(Some((id, vec![(mls::document_type(), mls::process())])));
+    // The canonical identifier, never the request's spelling: the signed answer is cached and served to everyone.
+    let ours = format!("0242:{}", st.spid);
+    if id.value.eq_ignore_ascii_case(&ours) {
+        return Ok(Some((Id::participant(&ours), vec![(mls::document_type(), mls::process())])));
     }
     let row: Option<(String,)> =
         sqlx::query_as("SELECT value FROM participants WHERE lower(value) = lower($1) AND status = 'registered'")

@@ -6,20 +6,27 @@
 # back to one. Deletes the cluster at the end unless KEEP=1.
 #   scripts/keda-kind.sh          # COUNT=600 IMAGE=fiscenvo-asp:dev KIND_CPUS=4 OUT=keda-kind.csv
 # Needs docker, kind, kubectl (KIND=, KUBECTL= to point at them), network access for the KEDA and
-# metrics-server manifests.
+# metrics-server manifests (pinned releases, applied only when their SHA-256 matches).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 KIND="${KIND:-kind}"; KUBECTL="${KUBECTL:-kubectl}"
 CLUSTER="${CLUSTER:-asp-keda}"; IMAGE="${IMAGE:-fiscenvo-asp:dev}"; COUNT="${COUNT:-600}"; OUT="${OUT:-keda-kind.csv}"
-KEDA_VERSION="${KEDA_VERSION:-2.21.2}"
+# Pinned releases: a manifest is applied only when it is the very file reviewed (a release asset can be replaced).
+KEDA_VERSION=2.21.2; KEDA_SHA256=92f869dfbc7f028cdde5f976dc6d3851d746783c47c2f8f68d8ff689f97c89e0
+METRICS_SERVER_VERSION=v0.9.1; METRICS_SERVER_SHA256=3c7f57cdbee0f57fb0259a150e8f6d6cb4f29d72d1aa5dce8803151dd6d4c2a1
 CTX="kind-$CLUSTER"; k() { "$KUBECTL" --context "$CTX" "$@"; }
-PF=""
+PF=""; TMP="$(mktemp -d)"
 cleanup() {
   [ -n "$PF" ] && kill "$PF" 2>/dev/null || true
   [ -n "${SAMPLER:-}" ] && kill "$SAMPLER" 2>/dev/null || true
   [ "${KEEP:-0}" = 1 ] || "$KIND" delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true
+  rm -rf "$TMP"
 }
 trap cleanup EXIT
+fetch() {  # file url sha256
+  curl -fsSL --proto '=https' --retry 3 -o "$TMP/$1" "$2"
+  echo "$3  $TMP/$1" | sha256sum -c --quiet - || { echo "$2: not the pinned file (SHA-256 differs)" >&2; exit 1; }
+}
 scripts/dev-setup.sh >/dev/null
 "$KIND" create cluster --name "$CLUSTER" --wait 180s >/dev/null
 # A shared machine: the whole cluster gets a fixed share of it.
@@ -27,9 +34,13 @@ docker update --cpus "${KIND_CPUS:-4}" --memory 6g --memory-swap 6g "$CLUSTER-co
 docker tag "$IMAGE" fiscenvo-asp:kind
 "$KIND" load docker-image fiscenvo-asp:kind --name "$CLUSTER" >/dev/null
 
-echo "== KEDA $KEDA_VERSION and metrics-server" >&2
-k apply --server-side -f "https://github.com/kedacore/keda/releases/download/v$KEDA_VERSION/keda-$KEDA_VERSION.yaml" >/dev/null
-k apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml >/dev/null
+echo "== KEDA $KEDA_VERSION and metrics-server $METRICS_SERVER_VERSION" >&2
+fetch keda.yaml "https://github.com/kedacore/keda/releases/download/v$KEDA_VERSION/keda-$KEDA_VERSION.yaml" "$KEDA_SHA256"
+fetch metrics-server.yaml \
+  "https://github.com/kubernetes-sigs/metrics-server/releases/download/$METRICS_SERVER_VERSION/components.yaml" \
+  "$METRICS_SERVER_SHA256"
+k apply --server-side -f "$TMP/keda.yaml" >/dev/null
+k apply -f "$TMP/metrics-server.yaml" >/dev/null
 k -n kube-system patch deployment metrics-server --type=json \
   -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]' >/dev/null
 k -n keda rollout status deploy/keda-operator --timeout=300s >/dev/null
@@ -108,15 +119,14 @@ k -n fiscenvo-asp create secret generic asp-peppol --from-literal=spid=000001 --
   --from-literal=fta-c5-participant=0242:000773 >/dev/null
 k -n fiscenvo-asp create secret tls asp-peppol-ap --cert=secrets/ap.pem --key=secrets/ap.key >/dev/null
 k -n fiscenvo-asp create secret tls asp-peppol-smp --cert=secrets/smp.pem --key=secrets/smp.key >/dev/null
-python3 - > /tmp/asp-kind-directory.$$ <<'PY'
+python3 - > "$TMP/directory.json" <<'PY'
 import json
 ap=open("secrets/ap.pem").read(); c5=open("secrets/c5.pem").read()
 print(json.dumps({"*": {"url": "http://asp-ap.fiscenvo-asp.svc:8081/as4", "cert_pem": ap},
                   "0242:000773": {"url": "http://fake-c5.asp-kind-infra.svc:8090/as4", "cert_pem": c5}}))
 PY
 k -n fiscenvo-asp create secret generic asp-peppol-trust --from-file=peppol-ap-ca.pem=secrets/ca.pem \
-  --from-file=peppol-smp-ca.pem=secrets/ca.pem --from-file=directory.json=/tmp/asp-kind-directory.$$ >/dev/null
-rm -f /tmp/asp-kind-directory.$$
+  --from-file=peppol-smp-ca.pem=secrets/ca.pem --from-file=directory.json="$TMP/directory.json" >/dev/null
 k apply -k deploy/k8s-kind-test >/dev/null
 k -n fiscenvo-asp wait --for=condition=complete job/asp-migrate --timeout=300s >/dev/null
 for d in asp-api asp-ap asp-smp asp-worker; do k -n fiscenvo-asp rollout status "deploy/$d" --timeout=300s >/dev/null; done
@@ -152,8 +162,8 @@ cargo build --release -j 3 -p asp-load >/dev/null 2>&1
 GW=$(docker network inspect kind --format '{{range .IPAM.Config}}{{if .Gateway}}{{.Gateway}} {{end}}{{end}}' | tr ' ' '\n' | grep -m1 '\.')
 target/release/asp-load --api http://127.0.0.1:18480 --seller-key "$KA" --buyer-key "$KB" \
   --template crates/asp/tests/fixtures/invoice.xml --count "$COUNT" --concurrency 16 \
-  --listen 0.0.0.0:18998 --hook-base "http://$GW:18998" --timeout 1200 > /tmp/asp-kind-load.$$ || true
-cat /tmp/asp-kind-load.$$; rm -f /tmp/asp-kind-load.$$
+  --listen 0.0.0.0:18998 --hook-base "http://$GW:18998" --timeout 1200 > "$TMP/load.txt" || true
+cat "$TMP/load.txt"
 # Back in: wait (at most ten minutes) until KEDA is down to one worker again.
 for _ in $(seq 1 120); do
   [ "$(k -n fiscenvo-asp get deploy asp-worker -o jsonpath='{.spec.replicas}')" = 1 ] && break; sleep 5

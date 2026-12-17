@@ -37,8 +37,10 @@ Endpoints (reference in [API.md](API.md)):
 * **Decimals** are JSON strings (`"1050.50"`) or JSON numbers (`1050.50`), in plain notation: no exponent, no
   thousands separators, no decimal comma. We read them from their text, never through a binary floating point
   number, so `0.1` stays `0.1` and a long number is either exact or refused. Amounts (`amount`, `base_amount`,
-  `paid_amount`, `rounding_amount`, `net_amount`, totals) have at most 2 decimal places; quantities, prices,
-  percentages and rates at most 10. At most 28 significant digits.
+  `paid_amount`, `rounding_amount`, `net_amount`, totals) have at most 2 decimal places, in every currency:
+  PINT AE 1.0.4's artefacts accept no more, so a document in a currency with 3 minor digits (BHD, KWD, OMR) is
+  written in 2 and stays valid for receivers on either release. Quantities, prices, percentages and rates have
+  at most 10. At most 28 significant digits.
 * **Dates** are `YYYY-MM-DD`; `issue_time` is `HH:MM:SS` with an optional zone (`+04:00`).
 * **Codes** are the PINT AE code lists: ISO 4217 currencies, ISO 3166 countries, UN/ECE units (`C62`, `H87`,
   `HUR`, `KGM`, …), UNCL 4461 payment means, UNCL 5189 / 7161 allowance and charge reasons.

@@ -300,6 +300,65 @@ mod tests {
             assert_eq!(prepare(&json, usize::MAX).unwrap().xml, p.xml, "deterministic");
         }
     }
+
+    /// Delivery terms alone give DeliveryTerms, not an empty Delivery (which PINT AE ibr-079 refuses).
+    #[test]
+    fn incoterms_alone_give_delivery_terms_and_no_empty_delivery() {
+        let mut d: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir().join("standard-invoice.json")).unwrap()).unwrap();
+        d["delivery"] = serde_json::json!({ "incoterms": "DAP" });
+        let xml = prepare(d.to_string().as_bytes(), usize::MAX).unwrap().xml;
+        for v in crate::pint::VERSIONS {
+            assert_eq!(rules(&xml, v), Vec::<String>::new(), "under {v}");
+        }
+        assert!(!xml.contains("<cac:Delivery>") && xml.contains("<cac:DeliveryTerms>"), "{xml}");
+    }
+}
+
+#[cfg(test)]
+mod amounts {
+    use serde_json::{Value, json};
+
+    fn refused(change: impl FnOnce(&mut Value)) -> Vec<String> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/json/standard-invoice.json");
+        let mut d: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        d.as_object_mut().unwrap().remove("totals");
+        change(&mut d);
+        match super::prepare(d.to_string().as_bytes(), usize::MAX) {
+            Err(super::Refusal::Invalid(p)) => p.into_iter().map(|p| p.path).collect(),
+            other => panic!("{:?}", other.map(|p| p.xml)),
+        }
+    }
+
+    /// Amounts near the decimal limit are the client's error at a field, never a panic (a 500).
+    #[test]
+    fn amounts_too_large_to_subtract_are_refused_at_a_field() {
+        const HALF: &str = "50000000000000000000000000000";
+        const MAX: &str = "79228162514264337593543950335";
+        let vat = json!({ "category": "S", "rate": 5 });
+        let paths = refused(|d| {
+            d["lines"][0]["price"] = json!(format!("-{HALF}"));
+            d["lines"][0]["gross_price"] = json!(HALF);
+        });
+        assert!(paths.contains(&"lines[0].gross_price".to_string()), "{paths:?}");
+        let paths = refused(|d| {
+            d["charges"] = json!([{ "amount": HALF, "reason": "x", "vat": vat }]);
+            d["allowances"] = json!([{ "amount": format!("-{HALF}"), "reason": "x", "vat": vat }]);
+        });
+        assert!(!paths.is_empty());
+        let paths = refused(|d| {
+            d["rounding_amount"] = json!(HALF);
+            d["paid_amount"] = json!(format!("-{HALF}"));
+        });
+        assert!(paths.contains(&"paid_amount".to_string()), "{paths:?}");
+        let paths = refused(|d| {
+            d["lines"][0]["quantity"] = json!("-100");
+            d["lines"][0]["price"] = json!("1");
+            d["lines"][0]["allowances"] =
+                json!([{ "amount": MAX, "reason": "x" }, { "amount": format!("-{MAX}"), "reason": "x" }]);
+        });
+        assert!(paths.contains(&"lines[0]".to_string()), "{paths:?}");
+    }
 }
 
 #[cfg(test)]

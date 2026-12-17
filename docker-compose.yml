@@ -18,10 +18,13 @@
 #   ASP_DB_HOST=pgbouncer ASP_DB_PORT=6432 DATABASE_PGBOUNCER=on ASP_ENV_FILE=secrets/.env.cluster \
 #     docker compose --env-file secrets/.env.cluster --profile cluster --profile pgbouncer up -d --build
 #
-# Profile "prod": the scaled services on one host, with real secrets only: the environment file and the secrets
+# Profile "prod": the scaled services on one host, with real secrets only: the settings file and the secrets
 # directory must be named (no development defaults), PEPPOL_STAGE is forced to production (which refuses every
 # test-stage setting and certificates that do not chain to the Peppol CAs), and the database and object store are
-# yours (DATABASE_URL, S3_* in that file). Put a TLS terminator in front (docs/OPERATIONS.md).
+# yours. Each service gets only its own secrets, as on Kubernetes: ASP_PROD_ENV_FILE holds the settings every
+# service shares (no secrets); $ASP_SECRETS_DIR/<service>.env its secret values (DATABASE_URL, ARCHIVE_KEYS, S3_*)
+# and $ASP_SECRETS_DIR/<service>/ its certificate and key files, for migrate, api, ap, smp and worker
+# (docs/DEPLOYMENT.md lists what each needs). Put a TLS terminator in front (docs/OPERATIONS.md).
 #   ASP_PROD_ENV_FILE=/etc/fiscenvo-asp/asp.env ASP_SECRETS_DIR=/etc/fiscenvo-asp/secrets ASP_IMAGE=registry/fiscenvo-asp:0.1.0 \
 #     docker compose --profile prod up -d
 
@@ -41,17 +44,10 @@ x-asp-prod: &asp-prod
   image: ${ASP_IMAGE:-SET-ASP_IMAGE-to-your-release-image}
   # SHUTDOWN_DELAY_SECS + SHUTDOWN_DRAIN_SECS and a margin (Docker's default of 10 s would kill running jobs).
   stop_grace_period: 90s
-  env_file:
-    - ${ASP_PROD_ENV_FILE:-/nonexistent/set-ASP_PROD_ENV_FILE}
+  # env_file and the secrets volume are each service's own (below): a compromised service reads no other's keys.
   environment:
     PEPPOL_STAGE: production
     OPS_ADDR: 0.0.0.0:9090
-  volumes:
-    - type: bind
-      source: ${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}
-      target: /run/secrets/asp
-      read_only: true
-      bind: { create_host_path: false }
   read_only: true
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
@@ -130,7 +126,7 @@ services:
 
   minio:
     profiles: ["dev", "cluster"]
-    image: cgr.dev/chainguard/minio:latest
+    image: cgr.dev/chainguard/minio:latest@sha256:3614fc2e165a6ac257b6481a0ce244522e3caeff331dae97ce80620cf1720486
     command: ["server", "/data", "--address", ":9000"]
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-unset}
@@ -254,11 +250,17 @@ services:
     <<: *asp-prod
     command: ["migrate"]
     restart: on-failure
+    env_file: ["${ASP_PROD_ENV_FILE:-/nonexistent/set-ASP_PROD_ENV_FILE}", "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/migrate.env"]
+    volumes:
+      - { type: bind, source: "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/migrate", target: /run/secrets/asp, read_only: true, bind: { create_host_path: false } }
 
   prod-api:
     <<: *asp-prod
     entrypoint: ["/usr/local/bin/asp-api"]
     command: []
+    env_file: ["${ASP_PROD_ENV_FILE:-/nonexistent/set-ASP_PROD_ENV_FILE}", "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/api.env"]
+    volumes:
+      - { type: bind, source: "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/api", target: /run/secrets/asp, read_only: true, bind: { create_host_path: false } }
     environment:
       PEPPOL_STAGE: production
       API_ADDR: 0.0.0.0:8080
@@ -270,6 +272,9 @@ services:
     <<: *asp-prod
     entrypoint: ["/usr/local/bin/asp-ap"]
     command: []
+    env_file: ["${ASP_PROD_ENV_FILE:-/nonexistent/set-ASP_PROD_ENV_FILE}", "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/ap.env"]
+    volumes:
+      - { type: bind, source: "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/ap", target: /run/secrets/asp, read_only: true, bind: { create_host_path: false } }
     environment:
       PEPPOL_STAGE: production
       AP_ADDR: 0.0.0.0:8081
@@ -281,6 +286,9 @@ services:
     <<: *asp-prod
     entrypoint: ["/usr/local/bin/asp-smp"]
     command: []
+    env_file: ["${ASP_PROD_ENV_FILE:-/nonexistent/set-ASP_PROD_ENV_FILE}", "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/smp.env"]
+    volumes:
+      - { type: bind, source: "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/smp", target: /run/secrets/asp, read_only: true, bind: { create_host_path: false } }
     environment:
       PEPPOL_STAGE: production
       SMP_ADDR: 0.0.0.0:8082
@@ -292,6 +300,9 @@ services:
     <<: *asp-prod
     entrypoint: ["/usr/local/bin/asp-worker"]
     command: []
+    env_file: ["${ASP_PROD_ENV_FILE:-/nonexistent/set-ASP_PROD_ENV_FILE}", "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/worker.env"]
+    volumes:
+      - { type: bind, source: "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/worker", target: /run/secrets/asp, read_only: true, bind: { create_host_path: false } }
     deploy: { replicas: 2 }
     depends_on: { prod-migrate: { condition: service_completed_successfully } }
 

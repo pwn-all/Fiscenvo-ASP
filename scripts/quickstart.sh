@@ -24,7 +24,8 @@ step() { printf '\n== %s\n' "$*"; }
 step "development secrets and test PKI (secrets/)"
 scripts/dev-setup.sh >/dev/null
 step "building the image and starting PostgreSQL, MinIO, the ASP and a fake FTA corner 5"
-dc up -d --build --quiet-pull 2>&1 | grep -vE '^ (Container|Network|Volume)|^#' || true
+# The filter may print nothing; a failed `up` still fails the script (pipefail).
+dc up -d --build --quiet-pull 2>&1 | { grep -vE '^ (Container|Network|Volume)|^#' || true; }
 until curl -fsS "$API/healthz" >/dev/null 2>&1; do sleep 1; done
 cli() { dc exec -T asp /usr/local/bin/fiscenvo-asp "$@" 2>/dev/null | tail -1; }
 json() { python3 -c "import json,sys; print(json.load(sys.stdin)$1)"; }
@@ -82,7 +83,8 @@ until [ "$(sdoc | json '["state"]')" = delivered ] && [ "$(sdoc | json '["fta_st
 echo "sandbox document $SID: status $(sdoc | json '["status"]') (simulated network; nothing left the service)"
 sdoc | python3 -c 'import json,sys; [print("   ", e["at"], e["event"], (e["detail"] or "")[:90]) for e in json.load(sys.stdin)["events"]]'
 
-cat > secrets/quickstart.env <<ENV
+# Owner-only from the first byte: it holds API keys.
+(umask 077; cat > secrets/quickstart.env) <<ENV
 ASP_API=$API
 SELLER_KEY=$KA
 BUYER_KEY=$KB
@@ -93,7 +95,6 @@ SANDBOX_CLIENT_ID=$SB
 SANDBOX_KEY=$SK
 SANDBOX_DOCUMENT_ID=$SID
 ENV
-chmod 600 secrets/quickstart.env
 step "done in $(( $(date +%s) - START )) s"
 cat <<NEXT
 The API keys are in secrets/quickstart.env (development only). Try:

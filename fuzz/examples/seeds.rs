@@ -116,6 +116,8 @@ fn main() {
     // Certificates and OCSP.
     put("cert", "der", &f.receiver.cert.der);
     put("cert", "base64", f.receiver.cert.base64().as_bytes());
+    // Found by fuzzing: PEM armour whose END marker starts inside the BEGIN marker.
+    put("cert", "end-inside-begin", b"-----BEGIN CERTIFICATE-----END CERTIFICATE-----");
     put("ocsp", "edited", &[1u8]);
     // API inputs.
     for (n, x) in [

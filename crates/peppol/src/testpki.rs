@@ -185,6 +185,13 @@ impl TestCa {
         Credentials::from_pem(&format!("{}{}", new.pem(), old.pem()), &key.serialize_pem()).expect("credentials")
     }
 
+    /// A delegated responder that changed its key: the current certificate and an older one under the same name
+    /// for another key, both authorised; its answers carry the older one first.
+    pub fn ocsp_responder_rekeyed(&self, cn: &str) -> Credentials {
+        let old = self.ocsp_responder(cn, true, true);
+        Credentials { chain: vec![old.cert], ..self.ocsp_responder(cn, true, true) }
+    }
+
     /// A successful OCSP answer to `request_der` (its first CertID), signed as `o` says.
     pub fn ocsp_response(&self, request_der: &[u8], o: &OcspOptions<'_>) -> Vec<u8> {
         use der::{Decode, Encode};
@@ -216,7 +223,12 @@ impl TestCa {
                 let hash = der::asn1::OctetString::new(sha1::Sha1::digest(spk).to_vec()).expect("key hash");
                 // Any further certificates of the signer (a rollover) come first.
                 let certs = c.chain.iter().chain([&c.cert]).map(|x| x.parsed.clone()).collect();
-                (c.key.clone(), ResponderId::ByKey(hash), Some(certs))
+                let id = if o.by_name {
+                    ResponderId::ByName(c.cert.parsed.tbs_certificate().subject().clone())
+                } else {
+                    ResponderId::ByKey(hash)
+                };
+                (c.key.clone(), id, Some(certs))
             }
         };
         let cert_status = match o.status {
@@ -299,6 +311,8 @@ pub struct OcspOptions<'a> {
     pub nonce: NonceMode,
     /// A delegated responder (identified by key hash, its certificate included); None = the CA (by name).
     pub signer: Option<&'a Credentials>,
+    /// The delegated responder identified by name instead.
+    pub by_name: bool,
     pub corrupt_signature: bool,
     /// Answer about this serial instead of the requested one.
     pub serial: Option<u64>,
@@ -313,6 +327,7 @@ impl Default for OcspOptions<'_> {
             next_update: Some(t + 86_400),
             nonce: NonceMode::Echo,
             signer: None,
+            by_name: false,
             corrupt_signature: false,
             serial: None,
         }
