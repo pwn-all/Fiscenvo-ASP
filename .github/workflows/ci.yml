@@ -12,6 +12,9 @@ permissions:
   contents: read
 env:
   CARGO_TERM_COLOR: always
+  # Some 40 test binaries with full debug info fill a runner's disk (the linker dies with SIGBUS): line tables only.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
 jobs:
   lint:
     runs-on: ubuntu-24.04
