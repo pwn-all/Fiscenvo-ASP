@@ -75,7 +75,7 @@ flowchart LR
 - **Security testing.** OWASP API Top 10, MITRE ATT&CK, AS4 attacks, injection, fuzzing, slow clients, outages and a
   catalogue of real-world errors, each mapped to its test. [SECURITY-TESTS.md](docs/SECURITY-TESTS.md) ·
   [REAL-WORLD-ERRORS.md](docs/REAL-WORLD-ERRORS.md)
-- **Measured throughput.** About 2 000–2 400 invoices a minute end to end and 6 500 inbound AS4 messages a minute on
+- **Measured throughput.** About 1 970–2 690 invoices a minute end to end and 6 904 inbound AS4 messages a minute on
   one shared 8-vCPU machine. [BENCHMARK.md](docs/BENCHMARK.md)
 - **Operator-ready.** Every setting from the environment, with who issues it; Prometheus metrics, JSON logs, W3C
   tracing; a Kubernetes base. [CONFIGURATION.md](docs/CONFIGURATION.md) · [OPERATIONS.md](docs/OPERATIONS.md)
@@ -105,7 +105,9 @@ curl -s $ASP_API/v1/documents/$ID -H "Authorization: Bearer $SANDBOX_KEY"
 ```
 
 A few seconds later the status is `delivered` and `fta_state` is `accepted`, from the simulated network; nothing
-leaves the service. `make down` removes the containers and volumes. Next: [SANDBOX.md](docs/SANDBOX.md) and
+leaves the service. `make down` removes the containers and volumes. For installing published releases on Linux
+(container image or static binaries with systemd), see [INSTALL.md](docs/INSTALL.md) and
+[RELEASES.md](docs/RELEASES.md). Next: [SANDBOX.md](docs/SANDBOX.md) and
 [CONNECTING.md](docs/CONNECTING.md).
 
 ## Documentation

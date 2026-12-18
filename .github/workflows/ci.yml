@@ -13,6 +13,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  RUST_VERSION: "1.100.1"
+  RUST_NIGHTLY: "nightly-2026-12-15"
   # Some 40 test binaries with full debug info fill a runner's disk (the linker dies with SIGBUS): line tables only.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
@@ -20,67 +22,103 @@ jobs:
   lint:
     runs-on: ubuntu-24.04
     steps:
-      # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843); the job token reads the repo.
+      # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843); detect SHA-256 vs SHA-1 from GITHUB_SHA.
       - name: Check out
         env: { TOKEN: "${{ github.token }}" }
         run: |
           AUTH=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
           echo "::add-mask::$AUTH"
-          git init -q --object-format=sha256 .
+          if printf '%s' "$GITHUB_SHA" | grep -Eq '^[0-9a-f]{64}$'; then
+            obj_fmt=sha256
+          elif printf '%s' "$GITHUB_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            obj_fmt=sha1
+          else
+            echo "::error::unexpected GITHUB_SHA format"
+            exit 1
+          fi
+          git init -q --object-format="$obj_fmt" .
           git -c http.extraheader="AUTHORIZATION: basic $AUTH" \
             fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
           git checkout -q FETCH_HEAD
-      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - run: rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy,rustfmt && rustup default "$RUST_VERSION"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -j 3 -- -D warnings
   test:
     runs-on: ubuntu-24.04
     steps:
-      # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843); the job token reads the repo.
+      # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843); detect SHA-256 vs SHA-1 from GITHUB_SHA.
       - name: Check out
         env: { TOKEN: "${{ github.token }}" }
         run: |
           AUTH=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
           echo "::add-mask::$AUTH"
-          git init -q --object-format=sha256 .
+          if printf '%s' "$GITHUB_SHA" | grep -Eq '^[0-9a-f]{64}$'; then
+            obj_fmt=sha256
+          elif printf '%s' "$GITHUB_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            obj_fmt=sha1
+          else
+            echo "::error::unexpected GITHUB_SHA format"
+            exit 1
+          fi
+          git init -q --object-format="$obj_fmt" .
           git -c http.extraheader="AUTHORIZATION: basic $AUTH" \
             fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
           git checkout -q FETCH_HEAD
-      - run: rustup toolchain install stable --profile minimal && rustup default stable
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: sudo apt-get update -q && sudo apt-get install -y libfaketime
       - run: CHAOS_FAKETIME_LIB=/usr/lib/x86_64-linux-gnu/faketime/libfaketimeMT.so.1 scripts/test.sh --locked
   test-pgbouncer:
     runs-on: ubuntu-24.04
     steps:
-      # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843); the job token reads the repo.
+      # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843); detect SHA-256 vs SHA-1 from GITHUB_SHA.
       - name: Check out
         env: { TOKEN: "${{ github.token }}" }
         run: |
           AUTH=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
           echo "::add-mask::$AUTH"
-          git init -q --object-format=sha256 .
+          if printf '%s' "$GITHUB_SHA" | grep -Eq '^[0-9a-f]{64}$'; then
+            obj_fmt=sha256
+          elif printf '%s' "$GITHUB_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            obj_fmt=sha1
+          else
+            echo "::error::unexpected GITHUB_SHA format"
+            exit 1
+          fi
+          git init -q --object-format="$obj_fmt" .
           git -c http.extraheader="AUTHORIZATION: basic $AUTH" \
             fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
           git checkout -q FETCH_HEAD
-      - run: rustup toolchain install stable --profile minimal && rustup default stable
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: sudo apt-get update -q && sudo apt-get install -y postgresql-client
       - run: TEST_PGBOUNCER=1 scripts/test.sh --locked
   audit:
     runs-on: ubuntu-24.04
     steps:
-      # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843); the job token reads the repo.
+      # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843); detect SHA-256 vs SHA-1 from GITHUB_SHA.
       - name: Check out
         env: { TOKEN: "${{ github.token }}" }
         run: |
           AUTH=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
           echo "::add-mask::$AUTH"
-          git init -q --object-format=sha256 .
+          if printf '%s' "$GITHUB_SHA" | grep -Eq '^[0-9a-f]{64}$'; then
+            obj_fmt=sha256
+          elif printf '%s' "$GITHUB_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            obj_fmt=sha1
+          else
+            echo "::error::unexpected GITHUB_SHA format"
+            exit 1
+          fi
+          git init -q --object-format="$obj_fmt" .
           git -c http.extraheader="AUTHORIZATION: basic $AUTH" \
             fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
           git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-audit,cargo-deny
@@ -90,24 +128,33 @@ jobs:
   fuzz:
     runs-on: ubuntu-24.04
     steps:
-      # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843); the job token reads the repo.
+      # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843); detect SHA-256 vs SHA-1 from GITHUB_SHA.
       - name: Check out
         env: { TOKEN: "${{ github.token }}" }
         run: |
           AUTH=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
           echo "::add-mask::$AUTH"
-          git init -q --object-format=sha256 .
+          if printf '%s' "$GITHUB_SHA" | grep -Eq '^[0-9a-f]{64}$'; then
+            obj_fmt=sha256
+          elif printf '%s' "$GITHUB_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            obj_fmt=sha1
+          else
+            echo "::error::unexpected GITHUB_SHA format"
+            exit 1
+          fi
+          git init -q --object-format="$obj_fmt" .
           git -c http.extraheader="AUTHORIZATION: basic $AUTH" \
             fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
           git checkout -q FETCH_HEAD
-      - run: rustup toolchain install nightly --profile minimal
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - run: rustup toolchain install "$RUST_NIGHTLY" --profile minimal && rustup default "$RUST_NIGHTLY"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fuzz
       - run: cargo install --locked cargo-fuzz --version 0.13.2
-      - run: scripts/fuzz.sh short
+      - run: FUZZ_TOOLCHAIN="$RUST_NIGHTLY" scripts/fuzz.sh short
         if: github.event_name != 'schedule'
-      - run: FUZZ_SECONDS=600 scripts/fuzz.sh
+      - run: FUZZ_TOOLCHAIN="$RUST_NIGHTLY" FUZZ_SECONDS=600 scripts/fuzz.sh
         if: github.event_name == 'schedule'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
@@ -115,32 +162,50 @@ jobs:
   image:
     runs-on: ubuntu-24.04
     steps:
-      # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843); the job token reads the repo.
+      # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843); detect SHA-256 vs SHA-1 from GITHUB_SHA.
       - name: Check out
         env: { TOKEN: "${{ github.token }}" }
         run: |
           AUTH=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
           echo "::add-mask::$AUTH"
-          git init -q --object-format=sha256 .
+          if printf '%s' "$GITHUB_SHA" | grep -Eq '^[0-9a-f]{64}$'; then
+            obj_fmt=sha256
+          elif printf '%s' "$GITHUB_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            obj_fmt=sha1
+          else
+            echo "::error::unexpected GITHUB_SHA format"
+            exit 1
+          fi
+          git init -q --object-format="$obj_fmt" .
           git -c http.extraheader="AUTHORIZATION: basic $AUTH" \
             fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
           git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - run: docker build -t fiscenvo-asp:ci .
       - run: scripts/check-image.sh fiscenvo-asp:ci
   official:
     runs-on: ubuntu-24.04
     steps:
-      # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843); the job token reads the repo.
+      # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843); detect SHA-256 vs SHA-1 from GITHUB_SHA.
       - name: Check out
         env: { TOKEN: "${{ github.token }}" }
         run: |
           AUTH=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
           echo "::add-mask::$AUTH"
-          git init -q --object-format=sha256 .
+          if printf '%s' "$GITHUB_SHA" | grep -Eq '^[0-9a-f]{64}$'; then
+            obj_fmt=sha256
+          elif printf '%s' "$GITHUB_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            obj_fmt=sha1
+          else
+            echo "::error::unexpected GITHUB_SHA format"
+            exit 1
+          fi
+          git init -q --object-format="$obj_fmt" .
           git -c http.extraheader="AUTHORIZATION: basic $AUTH" \
             fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
           git checkout -q FETCH_HEAD
-      - run: rustup toolchain install stable --profile minimal && rustup default stable
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: sudo apt-get update -q && sudo apt-get install -y default-jre-headless libxml2-utils
       - run: cargo test -p fiscenvo-asp --locked --test official --test official_real_world --test json_documents -- --ignored

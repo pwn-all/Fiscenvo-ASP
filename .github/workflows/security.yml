@@ -22,17 +22,26 @@ jobs:
       matrix:
         language: [rust, actions]
     steps:
-      # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843); the job token reads the repo.
+      # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843); detect SHA-256 vs SHA-1 from GITHUB_SHA.
       # CodeQL needs a git checkout in the workspace whose HEAD is GITHUB_SHA (it reads the commit with git).
       - name: Check out
         env: { TOKEN: "${{ github.token }}" }
         run: |
           AUTH=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
           echo "::add-mask::$AUTH"
-          git init -q --object-format=sha256 .
+          if printf '%s' "$GITHUB_SHA" | grep -Eq '^[0-9a-f]{64}$'; then
+            obj_fmt=sha256
+          elif printf '%s' "$GITHUB_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            obj_fmt=sha1
+          else
+            echo "::error::unexpected GITHUB_SHA format"
+            exit 1
+          fi
+          git init -q --object-format="$obj_fmt" .
           git -c http.extraheader="AUTHORIZATION: basic $AUTH" \
             fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
           git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: ${{ matrix.language }}

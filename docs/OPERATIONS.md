@@ -25,18 +25,21 @@ rate limits and quotas hold across all replicas.
 TLS is terminated in front of the service (cloud load balancer, or a reverse proxy such as Caddy or nginx on the
 host). Peppol's message-level security (signatures, encryption, receipts) does not depend on it. Slow clients are
 cut off by the service's own listeners as well, whatever is in front: request heads and idle kept-alive connections
-within `HEADER_READ_TIMEOUT_SECS` (10 s), request bodies at `BODY_MIN_RATE` (8 KiB/s), never more than that time
+within `HEADER_READ_TIMEOUT_SECS` (10 s), request bodies at `BODY_MIN_RATE` (8 KiB/s) and at least half their own
+pace so far once a large body has burst in, never more than that time
 behind, peers that take
 none of an answer for `HEADER_READ_TIMEOUT_SECS` or take it slower than `BODY_MIN_RATE` (counting only the time the
-service waits on them), at most
+service waits on them, never more than `HEADER_READ_TIMEOUT_SECS` ahead, each answer on a kept-alive connection
+afresh, so a proxy's pooled connection is never cut for earlier answers' waits), at most
 `MAX_CONNECTIONS` per listener and `MAX_CONNECTIONS_PER_IP` per peer address (behind a terminator every connection
 comes from its addresses: raise it accordingly, and keep the terminator's own header timeout, e.g. Caddy
 `servers { timeouts { read_header 10s } }`, nginx `client_header_timeout 10s`, and per-address limits). The service
 also limits concurrent requests per listener (`MAX_CONCURRENT_REQUESTS`; a streamed answer, an archive export,
 keeps its slot until it is sent), request body bytes in memory at once per listener (`MAX_BODY_BYTES_IN_FLIGHT`,
 before authentication: an AS4 sender is authenticated by the message itself), as many bytes of answers over 64 KiB
-waiting for slow readers (a document's XML, the OpenAPI file; one that does not fit gets `503` with `Retry-After`
-when its request stored nothing, and otherwise is sent holding its request slot) and the time per request, body included
+waiting for slow readers (at most half per account, so one tenant cannot fill the listener's pool; static files
+such as the OpenAPI document hold no memory of their own and take no room; an answer that does not fit gets `503`
+with `Retry-After` when its request stored nothing, and otherwise is sent holding its request slot) and the time per request, body included
 (`REQUEST_TIMEOUT_SECS`). A body declared over the size limit is refused before any of this: read and dropped
 for at most `HEADER_READ_TIMEOUT_SECS` so the client can read its `413`, holding no request slot. Only HTTP/1.1 is served (AS4 and SMP are HTTP/1.1; terminators speak it upstream).
 
@@ -110,7 +113,7 @@ docker compose --env-file secrets/.env.dev --profile dev up --build
 `fiscenvo-asp migrate` applies the migrations under an advisory lock it polls, so several processes may start at
 once; one that waits logs "waiting for another process's migrations" every 10 s and gives up after 15 minutes
 (start it again once the other is done). Migrations of a later release are left alone, so the previous release
-still starts on the newer schema (a rolling upgrade, a rollback). Migrations 0010, 0012, 0015, 0016 and 0018 build indexes (on `documents`, `clients`, `participants`) with
+still starts on the newer schema (a rolling upgrade, a rollback). Migrations 0010, 0012, 0015, 0016, 0018 and 0026 build indexes (on `documents`, `clients`, `participants`, `jobs`) with
 `CREATE INDEX CONCURRENTLY`: writes go on, and the build waits for transactions older than itself (a long report
 query delays it). 0011 and 0017 then swap indexes and check a foreign key with `lock_timeout` set (a lock they wait
 for longer than 5 s fails them; run `migrate` again). 0017 locks several tables in one transaction, so on a live
@@ -387,14 +390,14 @@ answers again after an outage, everything waiting for it is due at once instead 
 Measured on separate hosts (docs/BENCHMARK.md, "Real hosts"):
 
 * **Keep the services next to the database.** A submission makes about 26 database round trips one after the
-  other, a read about 9: with the database 117 ms away a submission takes 3.3 s, on the same machine milliseconds.
+  other, a read about 9: with the database 116 ms away a submission takes about 3 s, on the same machine milliseconds.
   Every millisecond between the API (or a worker) and PostgreSQL adds about 26 ms to a submission. Put the API,
   the access points and the workers in the database's zone (UAE region); across zones expect 1-2 ms per round
   trip, across regions do not split them.
 * **Pool sizing for a database that is not local:** the pool does not ping before each query (a connection idle
   for a second or more is checked first), but sqlx still pings each connection when it is released, in the
   background, so a connection is busy for two round trips per query. Allow for it in `DATABASE_MAX_CONNECTIONS`.
-* **Webhooks to distant clients** hold a worker slot for the whole exchange (p50 426 ms to a client 209 ms away),
+* **Webhooks to distant clients** hold a worker slot for the whole exchange (p50 442 ms to a client 209 ms away),
   about a dozen per invoice: raise `WORKER_CONCURRENCY` (I/O, not CPU) rather than adding cores.
 * **Clients retry with an `Idempotency-Key`:** a submission whose answer is lost (an API replica or host gone) is
   sent again under the same key and answered `200` with the same document; the load test does exactly that.

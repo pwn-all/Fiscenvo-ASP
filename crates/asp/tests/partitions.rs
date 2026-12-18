@@ -406,6 +406,83 @@ async fn hot_queries_use_indexes_and_touch_only_their_months() {
     assert!(plan.iter().filter(|(_, r)| filled(r)).all(|(n, _)| uses_index(n)), "{plan:?}");
 }
 
+fn plan_nodes(plan: &Value, out: &mut Vec<(String, Option<String>, Option<String>)>) {
+    out.push((
+        plan["Node Type"].as_str().unwrap_or_default().to_string(),
+        plan.get("Relation Name").and_then(Value::as_str).map(str::to_string),
+        plan.get("Index Name").and_then(Value::as_str).map(str::to_string),
+    ));
+    for p in plan.get("Plans").and_then(Value::as_array).into_iter().flatten() {
+        plan_nodes(p, out);
+    }
+}
+
+#[tokio::test]
+async fn acceptance_job_lookup_uses_jobs_transmission_lookup_index() {
+    use sqlx::Row;
+    let db = need_db!(common::db("part_accept_idx").await);
+    let c = client(&db).await;
+    let target = Uuid::new_v4();
+    // Populate retained completed jobs and open jobs so the planner reflects a busy queue.
+    exec(
+        &db,
+        &format!(
+            "INSERT INTO jobs (kind, ref_id, client_id, priority, attempts, max_attempts, run_at, created_at, done_at, last_error)
+             SELECT CASE WHEN g % 3 = 0 THEN 'report' WHEN g % 3 = 1 THEN 'send' ELSE 'mls' END,
+                    gen_random_uuid(), '{c}', 1, 1, 14, now(),
+                    now() - make_interval(secs => g * 30),
+                    CASE WHEN g <= 9900 THEN now() - make_interval(secs => g * 30) END,
+                    CASE WHEN g % 20 = 0 THEN 'timeout' END
+               FROM generate_series(1, 10000) g"
+        ),
+    )
+    .await;
+    exec(
+        &db,
+        &format!(
+            "INSERT INTO jobs (kind, ref_id, client_id, priority, attempts, max_attempts, run_at, created_at, done_at, last_error)
+             VALUES ('send', '{target}', '{c}', 1, 1, 14, now(), now() - interval '1 minute', now() - interval '1 minute', 'timeout'),
+                    ('send', '{target}', '{c}', 1, 1, 14, now(), now(), NULL, NULL)"
+        ),
+    )
+    .await;
+    exec(&db, "ANALYZE jobs").await;
+
+    let v: Value = sqlx::query(
+        "EXPLAIN (FORMAT JSON)
+         SELECT done_at IS NOT NULL AND last_error IS NOT NULL
+           FROM jobs
+          WHERE kind = $1 AND ref_id = $2
+          ORDER BY (done_at IS NULL) DESC, id DESC
+          LIMIT 1
+          FOR UPDATE",
+    )
+    .bind("send")
+    .bind(target)
+    .fetch_one(&db)
+    .await
+    .unwrap()
+    .get(0);
+    let mut nodes = Vec::new();
+    plan_nodes(&v[0]["Plan"], &mut nodes);
+    assert!(
+        !nodes.iter().any(|(node, rel, _)| node == "Seq Scan" && rel.as_deref() == Some("jobs")),
+        "acceptance lookup must not sequentially scan jobs: {nodes:?}"
+    );
+    assert!(
+        !nodes.iter().any(|(node, _, _)| node == "Sort"),
+        "acceptance lookup must satisfy ordering from the index without sorting: {nodes:?}"
+    );
+    assert!(
+        nodes.iter().any(|(node, rel, idx)| {
+            node.contains("Index")
+                && rel.as_deref() == Some("jobs")
+                && idx.as_deref() == Some("jobs_transmission_lookup")
+        }),
+        "acceptance lookup must use jobs_transmission_lookup index: {nodes:?}"
+    );
+}
+
 #[tokio::test]
 async fn invoice_numbers_migrate_on_top_of_0006_keeping_old_duplicates_and_refusing_new_ones() {
     let db = need_db!(common::empty_db("part_numbers").await);

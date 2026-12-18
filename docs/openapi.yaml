@@ -1819,7 +1819,8 @@ paths:
         so a key cannot outlive a narrowing of what the partner may grant (`403`). A body that is not the expected
         JSON is `400`. A key is replaced once: while it is in its grace period another rotation is `409` and
         changes nothing (revoke it to end the grace period at once). `replaced_key_works_until` is when the old
-        key stops working, as recorded.
+        key stops working, as recorded. With a grace period both keys work for a while: at the client's 100 live
+        keys such a rotation is `409`; one without grace is not refused for it.
       security:
         - partnerKey: [keys:write]
       parameters:
@@ -3635,12 +3636,12 @@ components:
       additionalProperties: false
       properties:
         scopes:
-          type: array
+          type: [array, 'null']
           description: Each once; a repeated scope counts once. Default none.
           items:
             $ref: '#/components/schemas/ClientScope'
         label:
-          type: string
+          type: [string, 'null']
           description: 1 to 100 bytes after trimming, no control characters.
     IssuedKey:
       type: object
@@ -3690,7 +3691,7 @@ components:
       additionalProperties: false
       properties:
         grace_seconds:
-          type: integer
+          type: [integer, 'null']
           minimum: 0
           maximum: 604800
           default: 0

@@ -143,6 +143,10 @@ fn stale_answers_are_refused() {
     assert!(f.check(&f.answer(&o), &p).is_ok());
     let o = OcspOptions { this_update: t - ocsp::NO_NEXT_UPDATE_SECS - 60, next_update: None, ..Default::default() };
     assert!(f.check(&f.answer(&o), &p).is_ok());
+    // A caller with a huge clock skew must not overflow `NO_NEXT_UPDATE_SECS + skew_secs`.
+    let huge_skew = Policy { skew_secs: u64::MAX, ..Default::default() };
+    let o = OcspOptions { this_update: t - 60, next_update: None, ..Default::default() };
+    assert!(f.check(&f.answer(&o), &huge_skew).is_ok());
     // A nextUpdate before thisUpdate is no validity period at all.
     let o = OcspOptions { this_update: t - 60, next_update: Some(t - 120), ..Default::default() };
     assert!(matches!(f.check(&f.answer(&o), &p), Err(OcspError::Malformed(_))));

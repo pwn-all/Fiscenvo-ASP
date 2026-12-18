@@ -25,7 +25,7 @@
 # service shares (no secrets); $ASP_SECRETS_DIR/<service>.env its secret values (DATABASE_URL, ARCHIVE_KEYS, S3_*)
 # and $ASP_SECRETS_DIR/<service>/ its certificate and key files, for migrate, api, ap, smp and worker
 # (docs/DEPLOYMENT.md lists what each needs). Put a TLS terminator in front (docs/OPERATIONS.md).
-#   ASP_PROD_ENV_FILE=/etc/fiscenvo-asp/asp.env ASP_SECRETS_DIR=/etc/fiscenvo-asp/secrets ASP_IMAGE=registry/fiscenvo-asp:0.1.0 \
+#   ASP_PROD_ENV_FILE=/etc/fiscenvo-asp/asp.env ASP_SECRETS_DIR=/etc/fiscenvo-asp/secrets ASP_IMAGE=registry/fiscenvo-asp:0.1.0-beta \
 #     docker compose --profile prod up -d
 
 x-asp: &asp
@@ -55,19 +55,21 @@ x-asp-prod: &asp-prod
 
 x-asp-env: &asp-env
   # With the "pgbouncer" profile: ASP_DB_HOST=pgbouncer ASP_DB_PORT=6432 DATABASE_PGBOUNCER=on (see the header).
-  DATABASE_URL: postgres://asp:${POSTGRES_PASSWORD}@${ASP_DB_HOST:-db}:${ASP_DB_PORT:-5432}/asp
+  DATABASE_URL: postgres://asp:${POSTGRES_PASSWORD:-}@${ASP_DB_HOST:-db}:${ASP_DB_PORT:-5432}/asp
   DATABASE_PGBOUNCER: ${DATABASE_PGBOUNCER:-off}
-  DATABASE_DIRECT_URL: postgres://asp:${POSTGRES_PASSWORD}@db:5432/asp
+  DATABASE_DIRECT_URL: postgres://asp:${POSTGRES_PASSWORD:-}@db:5432/asp
   OPS_ADDR: 0.0.0.0:9090
 
 services:
   db:
     profiles: ["dev", "cluster"]
-    image: public.ecr.aws/docker/library/postgres:18-alpine
+    image: public.ecr.aws/docker/library/postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
     environment:
       POSTGRES_DB: asp
       POSTGRES_USER: asp
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      # Empty default rather than `:?`: Compose interpolates every service before filtering profiles, so `:?`
+      # broke `--profile prod` (which does not run `db`); PostgreSQL itself refuses an empty POSTGRES_PASSWORD.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
     # Room for every replica's pool (DATABASE_MAX_CONNECTIONS each) in the cluster profile.
     command: ["postgres", "-c", "max_connections=400"]
     volumes:
@@ -119,7 +121,7 @@ services:
 
   minio-perms:
     profiles: ["dev", "cluster"]
-    image: public.ecr.aws/docker/library/alpine:3
+    image: public.ecr.aws/docker/library/alpine:3@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
     command: ["chown", "-R", "65532:65532", "/data"]
     volumes:
       - miniodata:/data
@@ -167,7 +169,7 @@ services:
     environment:
       <<: *asp-env
       # Migrations take a session lock: always to PostgreSQL itself.
-      DATABASE_URL: postgres://asp:${POSTGRES_PASSWORD}@db:5432/asp
+      DATABASE_URL: postgres://asp:${POSTGRES_PASSWORD:-}@db:5432/asp
       DATABASE_PGBOUNCER: "off"
     depends_on:
       db:
@@ -253,6 +255,11 @@ services:
     env_file: ["${ASP_PROD_ENV_FILE:-/nonexistent/set-ASP_PROD_ENV_FILE}", "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/migrate.env"]
     volumes:
       - { type: bind, source: "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/migrate", target: /run/secrets/asp, read_only: true, bind: { create_host_path: false } }
+    # Its DATABASE_URL (migrate.env) is PostgreSQL itself, whatever the shared settings say about PgBouncer.
+    environment:
+      PEPPOL_STAGE: production
+      OPS_ADDR: 0.0.0.0:9090
+      DATABASE_PGBOUNCER: "off"
 
   prod-api:
     <<: *asp-prod

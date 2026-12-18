@@ -125,6 +125,21 @@ impl Cache {
         }
     }
 
+    /// Marks both copies due for a refresh without deleting them: the next lookup asks the source again and
+    /// replaces them when it answers, or serves the cached value until `expires_at` while the source is down.
+    pub async fn stale(&self, db: &PgPool, key: &str) {
+        if let Some(e) = self.inner.local.lock().expect("cache lock").get_mut(key) {
+            e.refresh_after = 0;
+        }
+        if let Err(e) = sqlx::query("UPDATE shared_cache SET refresh_after = to_timestamp(0) WHERE key = $1")
+            .bind(key)
+            .execute(db)
+            .await
+        {
+            tracing::warn!(error = %e, "shared cache stale");
+        }
+    }
+
     /// Stores a value in both levels.
     pub async fn put(&self, db: &PgPool, key: &str, e: Entry) {
         self.local_put(key, e.clone(), crate::now_secs());
@@ -151,6 +166,25 @@ impl Cache {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<Entry, E>>,
     {
+        self.get_or_fetch_if(db, key, |_| true, fetch).await
+    }
+
+    /// Like [`get_or_fetch`], but serves a stale cached value on error only when `allow_stale(&err)` returns
+    /// `true` (transient failures). When `allow_stale(&err)` is `false` (an authoritative negative answer, such
+    /// as an SMP 404 or withdrawn document type), any stale cached copy is dropped and the error is returned.
+    pub async fn get_or_fetch_if<E, F, Fut, P>(
+        &self,
+        db: &PgPool,
+        key: &str,
+        allow_stale: P,
+        fetch: F,
+    ) -> Result<Entry, E>
+    where
+        E: std::fmt::Display,
+        P: FnOnce(&E) -> bool,
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Entry, E>>,
+    {
         let now = crate::now_secs();
         if let Some(e) = self.local_get(key, now).filter(|e| e.refresh_after > now) {
             return Ok(e);
@@ -174,6 +208,10 @@ impl Cache {
                 Ok(e)
             }
             Err(err) => {
+                if !allow_stale(&err) {
+                    self.forget(db, key).await;
+                    return Err(err);
+                }
                 // The fetch may have taken a while: what expired meanwhile is no answer.
                 let now = crate::now_secs();
                 match [local, shared].into_iter().flatten().filter(|e| e.expires_at > now).max_by_key(|e| e.expires_at)
@@ -260,5 +298,14 @@ mod tests {
             Err::<Entry, String>("source down".into())
         };
         assert!(c.get_or_fetch(&db, "e", slow).await.is_err());
+        // A stale entry asks the source again and replaces on success, or serves the cached value on error.
+        let now = crate::now_secs();
+        c.local_put("s", Entry::new(vec![1], now + 3600, now + 7200), now);
+        c.stale(&db, "s").await;
+        assert_eq!(c.get_or_fetch(&db, "s", failing).await.unwrap().value.as_slice(), &[1]);
+        c.stale(&db, "s").await;
+        let fresh =
+            c.get_or_fetch(&db, "s", || async { Ok::<_, String>(Entry::new(vec![2], now + 3600, now + 7200)) }).await;
+        assert_eq!(fresh.unwrap().value.as_slice(), &[2]);
     }
 }

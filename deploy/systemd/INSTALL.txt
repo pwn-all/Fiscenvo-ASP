@@ -1,0 +1,49 @@
+Fiscenvo ASP — Linux binary archive
+
+Contents:
+  fiscenvo-asp         All-in-one server and operator CLI
+  asp-api              Scaled client API (/v1)
+  asp-ap               Scaled Peppol AS4 access point (POST /as4)
+  asp-smp              Scaled Peppol SMP read API
+  asp-worker           Scaled background workers
+  deploy/systemd/      Systemd unit files
+  .env.example         Environment variable reference
+  README.md, LICENSE   Overview and AGPL-3.0-or-later licence
+
+Quick install (single host, all-in-one):
+
+1. Install the binaries:
+     sudo install -m 0755 fiscenvo-asp asp-api asp-ap asp-smp asp-worker /usr/local/bin/
+
+2. Create a system user and config directories:
+     sudo useradd --system --no-create-home --shell /usr/sbin/nologin fiscenvo-asp
+     sudo install -d -o root -g fiscenvo-asp -m 0750 /etc/fiscenvo-asp /etc/fiscenvo-asp/secrets
+
+3. Create /etc/fiscenvo-asp/asp.env from .env.example (root:fiscenvo-asp, mode 0640).
+   Generate archive and API key secrets with:
+     fiscenvo-asp keygen
+   Set DATABASE_URL to a PostgreSQL 16+ database and provide your Peppol certificates
+   (or test certificates for PEPPOL_STAGE=test).
+
+4. Apply database migrations (using systemd's EnvironmentFile parser so `&` and `$` in
+   DATABASE_URL or secrets are never interpreted by a shell):
+     sudo systemd-run --pipe --wait \
+       -p User=fiscenvo-asp -p Group=fiscenvo-asp \
+       -p EnvironmentFile=/etc/fiscenvo-asp/asp.env \
+       /usr/local/bin/fiscenvo-asp migrate
+
+5. Install and start the systemd unit:
+     sudo install -m 0644 deploy/systemd/fiscenvo-asp.service /etc/systemd/system/
+     sudo systemctl daemon-reload
+     sudo systemctl enable --now fiscenvo-asp.service
+
+   For scaled services (asp-api, asp-ap, asp-smp, asp-worker), each unit runs as its own
+   dedicated user with isolated /etc/fiscenvo-asp/<service>.env (mode 0600) and per-service
+   key files; see docs/INSTALL.md for the scaled provisioning steps.
+
+6. Check health:
+     curl -s http://127.0.0.1:9090/healthz
+     curl -s http://127.0.0.1:9090/readyz
+
+Full guide (scaled units, PostgreSQL setup, verification, TLS):
+  https://github.com/pwn-all/Fiscenvo-ASP/blob/main/docs/INSTALL.md

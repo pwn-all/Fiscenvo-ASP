@@ -136,7 +136,7 @@ fn part(raw: &[u8]) -> Result<Part, MimeError> {
             let s: String = String::from_utf8_lossy(raw_body).chars().filter(|c| !c.is_ascii_whitespace()).collect();
             crate::b64::decode(&s).map_err(|_| MimeError("bad base64 part".into()))?
         }
-        Some(other) => return err(format!("unsupported transfer encoding {other}")),
+        Some(_) => return err("unsupported Content-Transfer-Encoding"),
     };
     Ok(Part { content_type, content_id, body })
 }
@@ -199,5 +199,17 @@ mod tests {
         assert_eq!(p[1].body, b"hi");
         assert!(parse(ct, b"--uuid:1\r\n\r\nx\r\n", 10).is_err());
         assert!(parse("text/xml", body, 10).is_err());
+    }
+
+    #[test]
+    fn unsupported_transfer_encoding_does_not_echo_header_value() {
+        let ct = "multipart/related; boundary=\"b\"; type=\"application/soap+xml\"";
+        let huge = "&".repeat(1024 * 1024);
+        let body = format!(
+            "--b\r\nContent-Type: application/soap+xml\r\nContent-Transfer-Encoding: {huge}\r\n\r\n<e/>\r\n--b--\r\n"
+        );
+        let err = parse(ct, body.as_bytes(), 10).unwrap_err();
+        assert!(err.0.len() < 128, "MIME error must not reflect header value, got {} bytes", err.0.len());
+        assert!(!err.0.contains('&'));
     }
 }

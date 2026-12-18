@@ -743,6 +743,138 @@ async fn a_periodic_task_that_fails_runs_again_at_the_next_tick() {
     let _ = tokio::time::timeout(Duration::from_secs(10), leader).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopping_a_leader_on_a_later_tick_keeps_already_completed_singleton_runs() {
+    let env = need_db!(setup_with("in_leader_keep_done", |c| c.cluster.leader_lease = Duration::from_secs(2)).await);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let leader = tokio::spawn(fiscenvo_asp::periodic::leader(env.st.clone(), stopped));
+    let all = fiscenvo_asp::periodic::TASKS.len() as i64;
+    env.until("all periodic tasks completed", async || env.count("SELECT count(*) FROM singleton_runs").await == all)
+        .await;
+    // On the next tick (same leader term/token), stall inside `begin_run` before it returns Ok(false).
+    sqlx::raw_sql(
+        "CREATE FUNCTION stall_insert() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(1.5); RETURN NEW; END $$;
+         CREATE TRIGGER stall_insert BEFORE INSERT ON singleton_runs FOR EACH ROW EXECUTE FUNCTION stall_insert();",
+    )
+    .execute(&env.st.db)
+    .await
+    .unwrap();
+    env.until("next tick entered begin_run", async || {
+        let active: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE '%INSERT INTO singleton_runs%' AND pid <> pg_backend_pid()",
+        )
+        .fetch_one(&env.st.db)
+        .await
+        .unwrap();
+        active > 0
+    })
+    .await;
+    let _ = stop.send(true);
+    tokio::time::timeout(Duration::from_secs(5), leader).await.expect("leader stopped promptly").unwrap();
+    sqlx::raw_sql("DROP TRIGGER stall_insert ON singleton_runs; DROP FUNCTION stall_insert();")
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        env.count("SELECT count(*) FROM singleton_runs").await,
+        all,
+        "stopping during a later tick must not delete already-completed runs"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hung_lease_renewal_cancels_the_running_task_at_the_lease_ttl() {
+    let env = need_db!(setup_with("in_leader_hung_renew", |c| c.cluster.leader_lease = Duration::from_secs(2)).await);
+    let mut blocker = env.st.db.begin().await.unwrap();
+    sqlx::query("LOCK TABLE document_events IN ACCESS EXCLUSIVE MODE").execute(&mut *blocker).await.unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let leader = tokio::spawn(fiscenvo_asp::periodic::leader(env.st.clone(), stopped));
+    env.until("partitions started", async || {
+        env.count("SELECT count(*) FROM singleton_runs WHERE task = 'partitions'").await == 1
+    })
+    .await;
+    // Block leader::acquire on the lease row so renewal hangs indefinitely past TTL.
+    let mut lease_hold = env.st.db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM leader_leases WHERE name = 'periodic' FOR UPDATE")
+        .execute(&mut *lease_hold)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(2800)).await;
+    assert_eq!(
+        env.st.metrics.is_leader.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "hung renewal past TTL must cancel the running task and clear is_leader"
+    );
+    let _ = stop.send(true);
+    lease_hold.rollback().await.unwrap();
+    blocker.rollback().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), leader).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_clears_is_leader_when_outer_loop_renewals_fail_past_the_ttl() {
+    let env = need_db!(setup_with("in_leader_outer_err", |c| c.cluster.leader_lease = Duration::from_secs(1)).await);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let leader = tokio::spawn(fiscenvo_asp::periodic::leader(env.st.clone(), stopped));
+    let all = fiscenvo_asp::periodic::TASKS.len() as i64;
+    env.until("leader took lease and ran tasks", async || {
+        env.st.metrics.is_leader.load(std::sync::atomic::Ordering::Relaxed) == 1
+            && env.count("SELECT count(*) FROM singleton_runs").await == all
+    })
+    .await;
+    // Break outer-loop leader::acquire with DB errors for longer than the lease TTL.
+    sqlx::query("ALTER TABLE leader_leases RENAME TO leader_leases_away").execute(&env.st.db).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1800)).await;
+    let flag = env.st.metrics.is_leader.load(std::sync::atomic::Ordering::Relaxed);
+    sqlx::query("ALTER TABLE leader_leases_away RENAME TO leader_leases").execute(&env.st.db).await.unwrap();
+    let _ = stop.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), leader).await;
+    assert_eq!(flag, 0, "outer-loop DB errors past TTL must clear is_leader");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_during_commit_unrecords_an_unfinished_singleton_run() {
+    let (env, f) =
+        need_db!(setup_faulty("in_leader_cancel_commit", |c| c.cluster.leader_lease = Duration::from_secs(10)).await);
+    // Pre-mark `peppol_reporting` (transactional) done so `retention_purge` (nontransactional) runs first.
+    let now = fiscenvo_asp::now_secs();
+    let rep_period = fiscenvo_asp::periodic::period(&fiscenvo_asp::periodic::TASKS[0], now);
+    sqlx::query("INSERT INTO singleton_runs (task, period, holder, token) VALUES ('peppol_reporting', $1, 'other', 0)")
+        .bind(&rep_period)
+        .execute(&f.direct)
+        .await
+        .unwrap();
+
+    // Open the proxied pool before enabling latency so connection setup succeeds cleanly.
+    let proxied = pool_through("in_leader_cancel_commit", &f.db).await;
+    sqlx::query("SELECT 1").execute(&proxied).await.unwrap();
+    f.db.set(common::fault::Fault::Latency(Duration::from_millis(250)));
+    let leader_st = fiscenvo_asp::AppState::with_pool((*env.st.cfg).clone(), proxied).unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let leader = tokio::spawn(fiscenvo_asp::periodic::leader(leader_st, stopped));
+
+    // Wait until PostgreSQL has committed the `retention_purge` row (seen on direct connection), while the
+    // leader's `tx.commit().await` is still waiting on the delayed COMMIT acknowledgement.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if count(&f.direct, "SELECT count(*) FROM singleton_runs WHERE task = 'retention_purge'").await == 1 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for retention_purge COMMIT in DB");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Cancel immediately while COMMIT acknowledgement is still in flight, then clear latency so cleanup runs.
+    let _ = stop.send(true);
+    f.db.set(common::fault::Fault::None);
+    tokio::time::timeout(Duration::from_secs(5), leader).await.expect("leader stopped").unwrap();
+
+    assert_eq!(
+        count(&f.direct, "SELECT count(*) FROM singleton_runs WHERE task = 'retention_purge'").await,
+        0,
+        "cancellation while awaiting COMMIT must unrecord the unfinished singleton run"
+    );
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Partitions and retention
 

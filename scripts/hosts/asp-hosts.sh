@@ -36,7 +36,7 @@ C5_HOST="${C5_HOST:-$APP_HOST}"
 
 # Host names end up in commands run as root on the hosts: only plain names, and only those configured.
 for h in $HOSTS; do [[ $h =~ ^[A-Za-z0-9_]+$ ]] || { echo "HOSTS: $h is not a plain name" >&2; exit 2; }; done
-known() { [[ " $HOSTS " == *" $1 "* ]] || { echo "$1 is not one of HOSTS ($HOSTS)" >&2; return 2; }; }
+known() { [[ $1 =~ ^[A-Za-z0-9_]+$ && " $HOSTS " == *" $1 "* ]] || { echo "$1 is not one of HOSTS ($HOSTS)" >&2; return 2; }; }
 addr() { local v="ADDR_$1"; [ "$1" = driver ] && echo "$DRIVER_ADDR" || echo "${!v}"; }
 on() { local h=$1; shift; ssh -i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 "root@$(addr "$h")" "$@"; }
 log() { echo "[$(date -u +%T)] $*" >&2; }
@@ -292,10 +292,11 @@ setup() {
 # --- start / stop --------------------------------------------------------------------------------------------
 driver_up() { # the driver's tunnel ends: webhook sink in, API and SMP out (background processes here)
   local s="$RUN/secrets" a="" r
-  [ -f "$RUN/driver-link.pid" ] && kill -0 "$(cat "$RUN/driver-link.pid")" 2>/dev/null && return
+  if [ -f "$RUN/driver-link.pid" ] && kill -0 "$(cat "$RUN/driver-link.pid")" 2>/dev/null; then return; fi
   for r in $(routes_to "$APP_HOST"); do a="$a --out 127.0.0.1:${r%%:*}=$(addr "$APP_HOST"):${r#*:}"; done
   nohup "$BIN_DIR/asp-link" --ca "$s/link-ca.pem" --cert "$s/link-driver.pem" --key "$s/link-driver.key" --allow "$(allow_list)" \
     --in "$DRIVER_ADDR:18449=127.0.0.1:18799" $a > "$RUN/driver-link.log" 2>&1 & echo $! > "$RUN/driver-link.pid"
+  for _ in $(seq 30); do (exec 3<>/dev/tcp/127.0.0.1/18506) 2>/dev/null && return; sleep 0.2; done
 }
 driver_down() { [ -f "$RUN/driver-link.pid" ] && kill "$(cat "$RUN/driver-link.pid")" 2>/dev/null || true; rm -f "$RUN/driver-link.pid"; tunnels_down; }
 up_host() { # start the units of host $1 that are not running (all, or only those named in $2...)
@@ -375,6 +376,7 @@ init() {
 # --- measuring ---------------------------------------------------------------------------------------------------
 idx() { local i=0 h; for h in $HOSTS; do [ "$h" = "$1" ] && { echo $i; return; }; i=$((i + 1)); done; }
 tunnels_up() { # the ops listeners (metrics) of every host, forwarded here over SSH: 18700 + 10 * host index + (port - 18180)
+  driver_up
   local h i f
   for h in $HOSTS; do i=$(idx "$h"); f=""
     for p in 18180 18181 18182 18183; do f="$f -L 127.0.0.1:$((18700 + 10 * i + p - 18180)):127.0.0.1:$p"; done
@@ -421,6 +423,8 @@ SQL_CHECK="SELECT json_build_object(
  'tx_tdds', (SELECT count(*) FROM transmissions WHERE direction = 'tx' AND doctype LIKE '%TaxData%'),
  'tdd_distinct', (SELECT count(DISTINCT tdd_instance_id) FROM documents),
  'tdd_receipts', (SELECT count(*) FROM documents WHERE tdd_receipt IS NOT NULL),
+ 'doc_receipts', (SELECT count(*) FROM documents WHERE direction = 'outbound' AND receipt IS NOT NULL),
+ 'peer_acceptances', (SELECT count(*) FROM peer_acceptances),
  'open_jobs', (SELECT coalesce(json_object_agg(kind, n), '{}') FROM (SELECT kind, count(*) n FROM jobs WHERE done_at IS NULL GROUP BY kind) t),
  'jobs_done_with_error', (SELECT count(*) FROM jobs WHERE done_at IS NOT NULL AND last_error IS NOT NULL AND kind <> 'peppol_report'),
  'jobs_dead', (SELECT count(*) FROM jobs WHERE done_at IS NULL AND attempts >= max_attempts),
@@ -514,14 +518,18 @@ print(json.dumps({"label": sys.argv[1], "load": l, "drain_seconds": round(drain,
 }
 
 # --- faults ------------------------------------------------------------------------------------------------------
-faults_file() { # host, peer host, "DELAY_MS DROP_PER_MILLE": checked before they reach a root shell on the host
-  [[ $2 =~ ^[A-Za-z0-9._-]+$ && $3 =~ ^[0-9]+\ [0-9]+$ ]] || { echo "faults: a host name and two numbers, not: $2 $3" >&2; return 1; }
+faults_file() { # host, peer host, "DELAY_MS DROP_PER_MILLE [JITTER_MS]": checked before they reach a root shell on the host
+  [[ $2 =~ ^[A-Za-z0-9._-]+$ && $3 =~ ^[0-9]+\ [0-9]+(\ [0-9]+)?$ ]] || { echo "faults: a host name and 2-3 numbers, not: $2 $3" >&2; return 1; }
   on "$1" "echo '$3' > $ROOT/run/faults-to-$2 && chown asptest: $ROOT/run/faults-to-$2"
+}
+mem_snap() { # per host, per unit of ours: current RSS/memory in MiB
+  local h
+  for h in $HOSTS; do on "$h" "for u in \$(systemctl list-units 'asptest-*' --no-legend --plain | awk '{print \$1}'); do m=\$(systemctl show -p MemoryCurrent --value \$u); [[ \$m =~ ^[0-9]+$ ]] && awk -v h=$h -v u=\$u -v m=\$m 'BEGIN {printf \"%s %s %.1f\n\", h, u, m/1048576}'; done"; done
 }
 fault() {
   local kind=$1; shift
   local h
-  case $kind in kill-host) known "${1:-}" ;; partition | slow) known "${1:-}" && known "${2:-}" ;; esac
+  case $kind in kill-host) known "${1:-}" ;; partition | slow) known "${1:-}"; known "${2:-}" ;; esac
   for h in $WORKER_HOSTS; do up_host "$h"; done; ready; idle
   local out="$RUN/fault-$kind-$(date -u +%H%M%S).json" t0 tf tr before
   before=$(check)
@@ -539,9 +547,10 @@ fault() {
     partition) # $1 and $2 cannot reach each other: their tunnels are stopped (open connections break)
       log "partition $1 <-> $2"; stop_units "$1" "link-to-$2"; stop_units "$2" "link-to-$1"
       sleep "$FAULT_FOR"; up_host "$1" "link-to-$2"; up_host "$2" "link-to-$1" ;;
-    slow) # $1 <-> $2: +$3 ms each way per chunk, $4 per mille of chunks break their connection
-      log "slow link $1 <-> $2: $3 ms, $4 per mille"; faults_file "$1" "$2" "$3 $4"; faults_file "$2" "$1" "$3 $4"
-      sleep "$FAULT_FOR"; faults_file "$1" "$2" "0 0"; faults_file "$2" "$1" "0 0" ;;
+    slow) # $1 <-> $2: +$3 ms (+ random 0..$5 ms jitter) each way per chunk, $4 per mille of chunks break their connection
+      local j=${5:-0}
+      log "slow link $1 <-> $2: $3 ms (+$j ms jitter), $4 per mille"; faults_file "$1" "$2" "$3 $4 $j"; faults_file "$2" "$1" "$3 $4 $j"
+      sleep "$FAULT_FOR"; faults_file "$1" "$2" "0 0 0"; faults_file "$2" "$1" "0 0 0" ;;
     *) echo "unknown fault $kind"; kill "$m"; return 2 ;;
   esac
   tr=$(date +%s); log "recovered; waiting for the run to finish"
@@ -556,6 +565,189 @@ r["times"] = {"fault_at": tf - t0, "recovered_at": tr - t0, "last_done_at": l.ge
               "catch_up_after_recovery": round(l.get("end_to_end_seconds", 0) - (tr - t0), 1)}
 print(json.dumps(r))
 PY
+}
+
+# --- extended soak with faults -----------------------------------------------------------------------------------
+soak() {
+  local dur="${SOAK_DURATION:-1200}" pace="${SOAK_PACE_MS:-500}" conc="${SOAK_CONCURRENCY:-16}"
+  local w h b_cpu a_cpu t0 t1
+  w=$(for h in $WORKER_HOSTS; do [ "$h" != "$DB_HOST" ] && [ "$h" != "$APP_HOST" ] && echo "$h"; done | head -1)
+  for h in $HOSTS; do up_host "$h"; done; ready; idle
+  rm -f "$RUN/soak-faults.jsonl" "$RUN/soak-mem.jsonl" "$RUN/soak-ids.txt" "$RUN/soak-load.json" "$RUN/soak-load.err" "$RUN/soak-summary.json"
+  b_cpu=$(mktemp); a_cpu=$(mktemp)
+  cpu_snap > "$b_cpu"
+  t0=$(date +%s)
+  log "=== SOAK START: duration=${dur}s pace=${pace}ms concurrency=${conc} ==="
+  . "$RUN/clients.env"
+  "$LOAD" --api "$API" --seller-key "$KA" --buyer-key "$KB" --template crates/asp/tests/fixtures/invoice.xml \
+    --duration "$dur" --pace-ms "$pace" --concurrency "$conc" --listen 127.0.0.1:18799 --hook-base http://127.0.0.1:18508 \
+    --metrics "$(metrics_urls)" --timeout 900 --retry-for 600 --dump-ids "$RUN/soak-ids.txt" \
+    > "$RUN/soak-load.json" 2> "$RUN/soak-load.err" &
+  local load_pid=$!
+  echo "$load_pid" > "$RUN/load.pid"
+
+  # Background RSS & queue sampler every 60 s
+  (
+    while kill -0 "$load_pid" 2>/dev/null && [ ! -f "$RUN/ALERT" ]; do
+      local now el mem_json due
+      now=$(date +%s); el=$((now - t0))
+      mem_json=$(mem_snap 2>/dev/null | python3 -c 'import json,sys; d={}; [d.setdefault(f[0], {}) .__setitem__(f[1].replace("asptest-","").replace(".service",""), float(f[2])) for l in sys.stdin for f in [l.split()] if len(f)==3]; print(json.dumps(d))')
+      due=$(sql "SELECT count(*) FROM jobs WHERE done_at IS NULL AND run_at <= now() AND kind <> 'peppol_report'" 2>/dev/null || echo "-1")
+      echo "{\"t\":$el,\"due_jobs\":${due:-0},\"mem_mib\":$mem_json}" >> "$RUN/soak-mem.jsonl"
+      sleep 60
+    done
+  ) &
+  local mon_pid=$!
+
+  soak_state() {
+    local out
+    out=$(sql "SELECT json_build_object(
+      'outbound', (SELECT count(*) FROM documents WHERE direction='outbound'),
+      'done', (SELECT count(*) FROM documents WHERE direction='outbound' AND state='delivered' AND fta_state='accepted'),
+      'due_jobs', (SELECT count(*) FROM jobs WHERE done_at IS NULL AND run_at <= now() AND kind <> 'peppol_report'),
+      'reclaims', (SELECT coalesce(sum(reclaims),0) FROM jobs),
+      'peer_acceptances', (SELECT count(*) FROM peer_acceptances),
+      'pa_pending_receipt', (SELECT count(*) FROM documents d WHERE d.direction='outbound' AND d.receipt IS NULL AND EXISTS (SELECT 1 FROM peer_acceptances pa WHERE pa.ref_id = d.id AND pa.transmission = 'document')),
+      'leader', (SELECT json_agg(json_build_object('holder', holder, 'token', token)) FROM leader_leases)
+    )" 2>/dev/null | tail -1) || true
+    [[ $out == \{* ]] && echo "$out" || echo '{}'
+  }
+
+  wait_catchup() { # label tf tr before_json pa_peak
+    local label=$1 tf=$2 tr=$3 before=$4 pa_peak=${5:-0}
+    local caught=0 catch_at=$tr st due inflight
+    for _ in $(seq 40); do
+      [ -f "$RUN/ALERT" ] && break
+      st=$(soak_state)
+      if [ "$st" != "{}" ]; then
+        read -r due inflight < <(python3 -c 'import json,sys
+try:
+  d=json.loads(sys.argv[1]); print(d.get("due_jobs",999), d.get("outbound",0)-d.get("done",0))
+except Exception:
+  print(999, 999)' "$st")
+        if [ "$due" -le 5 ] && [ "$inflight" -le 20 ]; then
+          catch_at=$(date +%s); caught=1; break
+        fi
+      fi
+      sleep 5
+    done
+    local after; after=$(soak_state)
+    python3 - "$label" "$t0" "$tf" "$tr" "$catch_at" "$caught" "$before" "$after" "$pa_peak" <<'PY' | tee -a "$RUN/soak-faults.jsonl"
+import json, sys
+label = sys.argv[1]
+t0, tf, tr, ca = map(int, sys.argv[2:6])
+caught = bool(int(sys.argv[6]))
+b, a = json.loads(sys.argv[7] or "{}"), json.loads(sys.argv[8] or "{}")
+pa_peak = int(sys.argv[9])
+print(json.dumps({
+    "fault": label, "start_s": tf - t0, "duration_s": tr - tf, "recovery_s": tr - t0,
+    "catch_up_s": (ca - tr) if caught else None, "caught_up": caught,
+    "reclaims_delta": a.get("reclaims", 0) - b.get("reclaims", 0),
+    "leader_before": b.get("leader"), "leader_after": a.get("leader"),
+    "peer_acceptances_peak": pa_peak,
+    "outbound_after": a.get("outbound"), "done_after": a.get("done"), "due_jobs_after": a.get("due_jobs")
+}))
+PY
+  }
+
+  do_soak_fault() { # label fn...
+    [ -f "$RUN/ALERT" ] && return 1
+    local label=$1; shift
+    local before tf tr pa_peak=0
+    before=$(soak_state)
+    tf=$(date +%s)
+    log "SOAK FAULT START (+$((tf - t0))s): $label"
+    case $1 in
+      slow)
+        faults_file "$2" "$3" "$4 $5 $6"; faults_file "$3" "$2" "$4 $5 $6"
+        sleep "$7"
+        faults_file "$2" "$3" "0 0 0"; faults_file "$3" "$2" "0 0 0" ;;
+      kill-host)
+        local units; units=$(ours "$2" | grep -v asptest-c5 | tr '\n' ' ')
+        on "$2" "systemctl kill --signal=SIGKILL $units"
+        sleep "$3"
+        on "$2" "systemctl reset-failed 'asptest-*' 2>/dev/null; true"
+        up_host "$2" ;;
+      db-restart)
+        stop_units "$DB_HOST" pg
+        sleep "$2"
+        up_host "$DB_HOST" pg ;;
+      minio-restart)
+        stop_units "$DB_HOST" minio
+        sleep "$2"
+        pa_peak=$(sql "SELECT count(*) FROM documents d WHERE (d.receipt IS NULL AND d.direction='outbound' AND EXISTS (SELECT 1 FROM peer_acceptances pa WHERE pa.ref_id=d.id AND pa.transmission='document')) OR (d.tdd_receipt IS NULL AND EXISTS (SELECT 1 FROM peer_acceptances pa WHERE pa.ref_id=d.id AND pa.transmission='tdd'))" 2>/dev/null | tail -1 || echo 0)
+        [[ $pa_peak =~ ^[0-9]+$ ]] || pa_peak=0
+        up_host "$DB_HOST" minio ;;
+      partition)
+        stop_units "$2" "link-to-$3"; stop_units "$3" "link-to-$2"
+        sleep "$4"
+        up_host "$2" "link-to-$3"; up_host "$3" "link-to-$2" ;;
+    esac
+    tr=$(date +%s)
+    log "SOAK FAULT RECOVERED (+$((tr - t0))s): $label — waiting for catch-up"
+    wait_catchup "$label" "$tf" "$tr" "$before" "$pa_peak"
+  }
+
+  # Warm-up baseline (60 s)
+  sleep 60
+  do_soak_fault "lag-jitter-loss ${APP_HOST}<->${DB_HOST} 150-300ms 3%drop 90s" slow "$APP_HOST" "$DB_HOST" 150 30 150 90
+  sleep 20
+  do_soak_fault "sigkill-worker-host $w 30s" kill-host "$w" 30
+  sleep 20
+  do_soak_fault "sigkill-app-host $APP_HOST 30s" kill-host "$APP_HOST" 30
+  sleep 20
+  do_soak_fault "db-restart $DB_HOST 30s" db-restart 30
+  sleep 20
+  do_soak_fault "minio-outage $DB_HOST 45s" minio-restart 45
+  sleep 20
+  do_soak_fault "network-partition ${APP_HOST}<->${DB_HOST} 40s" partition "$APP_HOST" "$DB_HOST" 40
+
+  log "SOAK: all 6 faults injected & recovered; continuing steady soak tail until asp-load finishes"
+  wait "$load_pid" || true
+  kill "$mon_pid" 2>/dev/null || true; wait "$mon_pid" 2>/dev/null || true
+  t1=$(date +%s)
+  cpu_snap > "$a_cpu"
+  sleep 5; settle
+  local chk ev_res
+  chk=$(check)
+
+  log "SOAK: verifying /v1/documents/{id}/evidence on 100% of accepted invoices"
+  ev_res=$(python3 - "$API" "$KA" "$RUN/soak-ids.txt" <<'PY'
+import concurrent.futures, json, sys, urllib.request, urllib.error
+api, key, path = sys.argv[1], sys.argv[2], sys.argv[3]
+ids = [l.strip() for l in open(path) if l.strip()]
+def check_one(doc_id):
+    req = urllib.request.Request(f"{api}/v1/documents/{doc_id}/evidence", headers={"Authorization": f"Bearer {key}"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            body = r.read().decode("utf-8", "replace")
+            ok = r.status == 200 and ("Receipt" in body) and ("Signature" in body)
+            return (doc_id, ok, r.status, len(body))
+    except Exception as e:
+        return (doc_id, False, 0, str(e))
+ok_n = 0; bad = []
+with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+    for doc_id, ok, code, info in ex.map(check_one, ids):
+        if ok: ok_n += 1
+        else: bad.append({"id": doc_id, "code": code, "info": info})
+print(json.dumps({"total": len(ids), "verified_signed_receipts": ok_n, "missing_or_invalid": len(bad), "first_bad": bad[:5]}))
+PY
+  )
+  log "SOAK EVIDENCE: $ev_res"
+
+  local final_mem; final_mem=$(mem_snap | python3 -c 'import json,sys; d={}; [d.setdefault(f[0], {}) .__setitem__(f[1].replace("asptest-","").replace(".service",""), float(f[2])) for l in sys.stdin for f in [l.split()] if len(f)==3]; print(json.dumps(d))')
+  python3 - "$RUN/soak-load.json" "$(cpu_report "$b_cpu" "$a_cpu" "$((t1 - t0))")" "$chk" "$ev_res" "$final_mem" "$RUN/soak-faults.jsonl" "$RUN/soak-mem.jsonl" <<'PY' | tee "$RUN/soak-summary.json"
+import json, sys
+load = json.load(open(sys.argv[1])) if sys.argv[1] else {}
+cpu = json.loads(sys.argv[2])
+chk = json.loads(sys.argv[3])
+ev = json.loads(sys.argv[4])
+fmem = json.loads(sys.argv[5])
+faults = [json.loads(l) for l in open(sys.argv[6]) if l.strip()]
+mem = [json.loads(l) for l in open(sys.argv[7]) if l.strip()]
+print(json.dumps({"load": load, "cpu": cpu, "check": chk, "evidence": ev, "final_mem_mib": fmem, "faults": faults, "mem_samples": mem}, indent=2))
+PY
+  rm -f "$b_cpu" "$a_cpu"
 }
 
 # --- cleanup -----------------------------------------------------------------------------------------------------
@@ -597,6 +789,8 @@ case $cmd in
       "$0" fault $f
     done ;;
   sql) sql "$1" ;;
+  mem) mem_snap ;;
+  soak) tunnels_up; watch_start; trap 'watch_stop; tunnels_down' EXIT; soak ;;
   cleanup) cleanup ;;
   *) sed -n '2,22p' "$0"; exit 2 ;;
 esac

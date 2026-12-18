@@ -143,6 +143,9 @@ fn every_example_validates_against_its_schema() {
     assert!(v.check("/components/schemas/Document", &json!({ "id": "not an id" })).is_err());
     let json_body = "/components/requestBodies/Document/content/application~1json/schema";
     assert!(v.check(json_body, &json!({ "kind": "invoice", "unknown": true })).is_err());
+    // Partner schemas accept explicit `null` for optional fields that handlers treat as omitted.
+    assert!(v.check("/components/schemas/NewKey", &json!({ "scopes": null, "label": null })).is_ok());
+    assert!(v.check("/components/schemas/Rotation", &json!({ "grace_seconds": null })).is_ok());
     // The JSON document example is the repository's tested one.
     let example = &spec["components"]["requestBodies"]["Document"]["content"]["application/json"]["examples"]["standard_invoice"]
         ["value"];

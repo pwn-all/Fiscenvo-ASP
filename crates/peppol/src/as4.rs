@@ -46,9 +46,19 @@ pub struct EbmsError {
     pub detail: String,
 }
 
+/// Caps a reflected token or error detail in ebMS error signals so untrusted input cannot inflate responses or logs.
+fn truncate(s: &str, max: usize) -> String {
+    let mut chars = s.chars();
+    let taken: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() { format!("{taken}…") } else { taken }
+}
+
+const MAX_ERROR_DETAIL_CHARS: usize = 256;
+const MAX_ERROR_REF_CHARS: usize = 256;
+
 impl EbmsError {
     pub fn new(code: &'static str, short: &'static str, detail: impl Into<String>) -> EbmsError {
-        EbmsError { code, short, detail: detail.into() }
+        EbmsError { code, short, detail: truncate(&detail.into(), MAX_ERROR_DETAIL_CHARS) }
     }
     pub fn invalid_header(d: impl Into<String>) -> Self {
         Self::new("EBMS:0009", "InvalidHeader", d)
@@ -814,16 +824,19 @@ pub fn build_unsigned_error(ref_to: Option<&str>, e: &EbmsError, domain: &str) -
 }
 
 fn error_messaging(messaging_id: &str, ref_to: Option<&str>, e: &EbmsError, domain: &str) -> String {
-    let ref_el = ref_to.map(|r| format!("<eb:RefToMessageId>{}</eb:RefToMessageId>", esc(r))).unwrap_or_default();
-    let ref_attr = ref_to.map(|r| format!(" refToMessageInError=\"{}\"", esc_attr(r))).unwrap_or_default();
+    let ref_to = ref_to.map(|r| truncate(r, MAX_ERROR_REF_CHARS));
+    let detail = truncate(&e.detail, MAX_ERROR_DETAIL_CHARS);
+    let ref_el =
+        ref_to.as_deref().map(|r| format!("<eb:RefToMessageId>{}</eb:RefToMessageId>", esc(r))).unwrap_or_default();
+    let ref_attr = ref_to.as_deref().map(|r| format!(" refToMessageInError=\"{}\"", esc_attr(r))).unwrap_or_default();
     format!(
         "<eb:Messaging S12:mustUnderstand=\"true\" wsu:Id=\"{messaging_id}\"><eb:SignalMessage><eb:MessageInfo><eb:Timestamp>{}</eb:Timestamp><eb:MessageId>{}</eb:MessageId>{ref_el}</eb:MessageInfo><eb:Error category=\"Content\" errorCode=\"{}\" origin=\"ebMS\" severity=\"failure\" shortDescription=\"{}\"{ref_attr}><eb:Description xml:lang=\"en\">{}</eb:Description><eb:ErrorDetail>{}</eb:ErrorDetail></eb:Error></eb:SignalMessage></eb:Messaging>",
         now(),
         esc(&new_id(domain)),
         e.code,
         e.short,
-        esc(&e.detail),
-        esc(&e.detail)
+        esc(&detail),
+        esc(&detail)
     )
 }
 
@@ -950,5 +963,22 @@ mod tests {
             read(signed_error(&b, &id, &EbmsError::other("refused"), neither)),
             Response::Error { signed: false, .. }
         ));
+    }
+
+    #[test]
+    fn ebms_error_detail_and_ref_to_are_bounded() {
+        let huge = "&".repeat(10_000);
+        let err = EbmsError::mime(huge.clone());
+        assert!(
+            err.detail.chars().count() <= 257,
+            "detail must be truncated, got {} chars",
+            err.detail.chars().count()
+        );
+        assert!(err.detail.ends_with('…'));
+
+        // Even a directly constructed EbmsError with huge detail and huge ref_to must stay bounded on the wire.
+        let raw = EbmsError { code: "EBMS:0007", short: "MimeInconsistency", detail: huge.clone() };
+        let xml = build_unsigned_error(Some(&huge), &raw, "b.test");
+        assert!(xml.len() < 8192, "unsigned ebMS error must stay bounded, got {} bytes", xml.len());
     }
 }

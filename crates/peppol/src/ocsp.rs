@@ -259,7 +259,7 @@ pub fn verify_response(
     // for minutes, so an old one replayed over plain HTTP cannot hide a revocation.
     match next_update {
         Some(n) if n.saturating_add(policy.skew_secs) < now => return Err(OcspError::Stale("nextUpdate has passed")),
-        None if this_update.saturating_add(NO_NEXT_UPDATE_SECS + policy.skew_secs) < now => {
+        None if this_update.saturating_add(NO_NEXT_UPDATE_SECS.saturating_add(policy.skew_secs)) < now => {
             return Err(OcspError::Stale("no nextUpdate and thisUpdate is more than five minutes old"));
         }
         _ => {}

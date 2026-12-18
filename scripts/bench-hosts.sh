@@ -141,5 +141,5 @@ for n in $HOSTS; do
   echo "== $n host(s), $HOST_CPUS CPU each, $LATENCY_MS ms per packet: $COUNT invoices" >&2
   R=$(target/release/asp-load --api "$APIS" --seller-key "$KA" --buyer-key "$KB" --template crates/asp/tests/fixtures/invoice.xml \
     --count "$COUNT" --concurrency "$CONCURRENCY" --listen "0.0.0.0:$HOOK_PORT" --hook-base "http://$HOOK_HOST:$HOOK_PORT" --timeout 1800)
-  echo "$R" | python3 -c "import json,sys; d=json.load(sys.stdin); d.update(hosts=$n, host_cpus='$HOST_CPUS', db_cpus='$DB_CPUS', latency_ms=$LATENCY_MS, real_servers=bool($REAL)); print(json.dumps(d))" | tee -a "$OUT"
+  echo "$R" | python3 -c 'import json,sys; d=json.load(sys.stdin); d.update(hosts=int(sys.argv[1]), host_cpus=sys.argv[2], db_cpus=sys.argv[3], latency_ms=float(sys.argv[4]), real_servers=bool(int(sys.argv[5]))); print(json.dumps(d))' "$n" "$HOST_CPUS" "$DB_CPUS" "$LATENCY_MS" "$REAL" | tee -a "$OUT"
 done

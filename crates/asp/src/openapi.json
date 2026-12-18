@@ -1884,14 +1884,20 @@
         "properties": {
           "label": {
             "description": "1 to 100 bytes after trimming, no control characters.",
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "scopes": {
             "description": "Each once; a repeated scope counts once. Default none.",
             "items": {
               "$ref": "#/components/schemas/ClientScope"
             },
-            "type": "array"
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -2383,7 +2389,10 @@
             "default": 0,
             "maximum": 604800,
             "minimum": 0,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -4621,7 +4630,7 @@
         }
       ],
       "post": {
-        "description": "A new key with the old one's scopes and label; the old key keeps working `grace_seconds` (0 to 604800, default 0). The body is optional: an empty body is a rotation without grace. The scopes are checked again, so a key cannot outlive a narrowing of what the partner may grant (`403`). A body that is not the expected JSON is `400`. A key is replaced once: while it is in its grace period another rotation is `409` and changes nothing (revoke it to end the grace period at once). `replaced_key_works_until` is when the old key stops working, as recorded.",
+        "description": "A new key with the old one's scopes and label; the old key keeps working `grace_seconds` (0 to 604800, default 0). The body is optional: an empty body is a rotation without grace. The scopes are checked again, so a key cannot outlive a narrowing of what the partner may grant (`403`). A body that is not the expected JSON is `400`. A key is replaced once: while it is in its grace period another rotation is `409` and changes nothing (revoke it to end the grace period at once). `replaced_key_works_until` is when the old key stops working, as recorded. With a grace period both keys work for a while: at the client's 100 live keys such a rotation is `409`; one without grace is not refused for it.",
         "operationId": "rotateKey",
         "parameters": [
           {

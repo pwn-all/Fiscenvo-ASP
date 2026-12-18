@@ -103,7 +103,7 @@ Every client route answers `404` for a client of another partner, exactly as for
 
 | Call | Scope | |
 | ---- | ----- | - |
-| `POST /v1/partner/clients/{id}/keys` `{"scopes":[…],"label":"…"}` | keys:write | `201` `{"id","key","scopes","label","sandbox"}`. The key is shown **once**. A sandbox client's keys start `fasp_test_`. A client has at most 100 live keys, those in a rotation's grace counted (`409` beyond: revoke unused ones; a rotation is not refused for it). |
+| `POST /v1/partner/clients/{id}/keys` `{"scopes":[…],"label":"…"}` | keys:write | `201` `{"id","key","scopes","label","sandbox"}`. The key is shown **once**. A sandbox client's keys start `fasp_test_`. A client has at most 100 live keys, those in a rotation's grace counted (`409` beyond: revoke unused ones; a rotation with a grace period counts too, one without is not refused for it). |
 | `GET /v1/partner/clients/{id}/keys` | clients:read | Metadata only: `id`, `scopes`, `label`, `created_at`, `last_used_at`, `revoked_at`, `active`. |
 | `POST /v1/partner/clients/{id}/keys/{key_id}/rotate` `{"grace_seconds":3600}` | keys:write | A new key with the same scopes and label (`201`, `replaces`, `replaced_key_works_until`: when the old key stops, as recorded). The old key keeps working for `grace_seconds` (0 to 604 800; default 0, an empty body is fine). A key is replaced once: during its grace period another rotation is `409` (a retry or a concurrent call makes no second replacement); revoke it to end the grace period at once. |
 | `DELETE /v1/partner/clients/{id}/keys/{key_id}` | keys:write | Revoked at once (`204`). |

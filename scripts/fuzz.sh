@@ -11,12 +11,13 @@ cd "$(dirname "$0")/../fuzz"
 secs=${FUZZ_SECONDS:-60}
 [ "${1:-}" = short ] && secs=15
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-3}
+toolchain=${FUZZ_TOOLCHAIN:-nightly}
 targets=${TARGETS:-$(ls fuzz_targets | sed 's/\.rs$//')}
-cargo +nightly run --quiet --release --example seeds
-cargo +nightly fuzz build -s none -O --debug-assertions
+cargo "+$toolchain" run --quiet --release --example seeds
+cargo "+$toolchain" fuzz build -s none -O --debug-assertions
 for t in $targets; do
   echo "== $t ($secs s)"
-  cargo +nightly fuzz run -s none -O --debug-assertions "$t" "corpus/$t" -- \
+  cargo "+$toolchain" fuzz run -s none -O --debug-assertions "$t" "corpus/$t" -- \
     -max_total_time="$secs" -rss_limit_mb=2048 -timeout=10 -max_len=262144 -print_final_stats=1 2>&1 \
     | grep -E '^(#[0-9]+ +DONE|stat::number_of_executed_units|stat::peak_rss_mb|==|SUMMARY|.*panicked)' || true
   if ls "artifacts/$t"/* >/dev/null 2>&1; then echo "failing input in $t: fuzz/artifacts/$t"; exit 1; fi

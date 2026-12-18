@@ -42,6 +42,12 @@ struct Args {
     timeout: Duration,
     /// How long a submission is retried (same Idempotency-Key) while the API is unavailable.
     retry_for: Duration,
+    /// Optional minimum interval between starting consecutive submissions (milliseconds).
+    pace_ms: u64,
+    /// Optional sustained duration (seconds): submit continuously until this duration elapses.
+    duration: Option<Duration>,
+    /// Optional path to write every accepted document ID (one per line) at the end of the run.
+    dump_ids: Option<String>,
 }
 
 fn args() -> Result<Args, String> {
@@ -59,6 +65,15 @@ fn args() -> Result<Args, String> {
     };
     let mode = m.get("mode").cloned().unwrap_or_else(|| "e2e".into());
     let inbound = mode == "inbound";
+    let duration = m
+        .get("duration")
+        .map(|d| d.parse::<u64>().map(Duration::from_secs).map_err(|_| "--duration is a number".to_string()))
+        .transpose()?;
+    let count = match m.get("count") {
+        Some(c) => c.parse().map_err(|_| "--count is a number")?,
+        None if duration.is_some() => 0,
+        None => return Err("--count is required".into()),
+    };
     Ok(Args {
         apis: list("api"),
         as4: list("as4"),
@@ -68,12 +83,15 @@ fn args() -> Result<Args, String> {
         seller_key: if inbound { String::new() } else { get("seller-key")? },
         buyer_key: if inbound { String::new() } else { get("buyer-key")? },
         template: std::fs::read_to_string(get("template")?).map_err(|e| e.to_string())?,
-        count: get("count")?.parse().map_err(|_| "--count is a number")?,
+        count,
         concurrency: m.get("concurrency").map(|c| c.parse().unwrap_or(32)).unwrap_or(32),
         listen: m.get("listen").cloned().unwrap_or_else(|| "0.0.0.0:18999".into()),
         hook_base: if inbound { String::new() } else { get("hook-base")? },
         timeout: Duration::from_secs(m.get("timeout").map(|t| t.parse().unwrap_or(900)).unwrap_or(900)),
         retry_for: Duration::from_secs(m.get("retry-for").map(|t| t.parse().unwrap_or(300)).unwrap_or(300)),
+        pace_ms: m.get("pace-ms").map(|p| p.parse().unwrap_or(0)).unwrap_or(0),
+        duration,
+        dump_ids: m.get("dump-ids").cloned(),
         mode,
     })
 }
@@ -215,12 +233,68 @@ async fn main() {
     let submit_retries = Arc::new(Mutex::new(0u64));
     let retry_for = a.retry_for;
     let t0 = Instant::now();
+    let stop_at = a.duration.map(|d| t0 + d);
+    let progress_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let progress_handle = if a.duration.is_some() {
+        let (s, lat, retries, errors, stop) =
+            (s.clone(), submit_lat.clone(), submit_retries.clone(), errors.clone(), progress_stop.clone());
+        Some(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let accepted = lat.lock().unwrap().len();
+                let done =
+                    s.docs.lock().unwrap().values().filter(|d| d.done.is_some() && d.submitted.is_some()).count();
+                let ret = *retries.lock().unwrap();
+                let err = errors.lock().unwrap().len();
+                eprintln!(
+                    "progress t={:.0}s accepted={} done={} in_flight={} retries={} errors={}",
+                    t0.elapsed().as_secs_f64(),
+                    accepted,
+                    done,
+                    accepted.saturating_sub(done),
+                    ret,
+                    err
+                );
+            }
+        }))
+    } else {
+        None
+    };
     let mut tasks = tokio::task::JoinSet::new();
-    for i in 0..a.count {
+    let mut i = 0usize;
+    let pace = Duration::from_millis(a.pace_ms);
+    let mut next_tick = t0;
+    loop {
+        if let Some(end) = stop_at {
+            if Instant::now() >= end {
+                break;
+            }
+        } else if i >= a.count {
+            break;
+        }
+        if !pace.is_zero() {
+            let now = Instant::now();
+            if next_tick > now {
+                tokio::time::sleep_until(tokio::time::Instant::from_std(next_tick)).await;
+            } else if now.duration_since(next_tick) > Duration::from_secs(5) {
+                next_tick = now;
+            }
+            next_tick += pace;
+        }
         let permit = sem.clone().acquire_owned().await.unwrap();
+        if let Some(end) = stop_at
+            && Instant::now() >= end
+        {
+            drop(permit);
+            break;
+        }
         let (http, s, template, errors, lat) =
             (http.clone(), s.clone(), template.clone(), errors.clone(), submit_lat.clone());
         let api = a.apis[i % a.apis.len()].clone();
+        i += 1;
         let key = a.seller_key.clone();
         let retries = submit_retries.clone();
         tasks.spawn(async move {
@@ -270,12 +344,14 @@ async fn main() {
             }
             drop(permit);
         });
+        while tasks.try_join_next().is_some() {}
     }
+    let submitted_total = i;
     while tasks.join_next().await.is_some() {}
     let submit_secs = t0.elapsed().as_secs_f64();
     let accepted = submit_lat.lock().unwrap().len();
-    eprintln!("submitted {accepted}/{} in {submit_secs:.1} s; waiting for end-to-end completion", a.count);
-    let deadline = t0 + a.timeout;
+    eprintln!("submitted {accepted}/{submitted_total} in {submit_secs:.1} s; waiting for end-to-end completion");
+    let deadline = Instant::now() + a.timeout;
     loop {
         let done = s.docs.lock().unwrap().values().filter(|d| d.done.is_some() && d.submitted.is_some()).count();
         if done >= accepted || Instant::now() > deadline {
@@ -283,7 +359,16 @@ async fn main() {
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+    progress_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(h) = progress_handle {
+        h.abort();
+    }
     let docs = std::mem::take(&mut *s.docs.lock().unwrap());
+    if let Some(path) = &a.dump_ids {
+        let mut ids: Vec<&str> = docs.iter().filter(|(_, d)| d.submitted.is_some()).map(|(k, _)| k.as_str()).collect();
+        ids.sort_unstable();
+        std::fs::write(path, ids.join("\n") + "\n").expect("dump-ids");
+    }
     let mut e2e: Vec<f64> =
         docs.values().filter_map(|d| Some(d.done?.duration_since(d.submitted?).as_secs_f64())).collect();
     e2e.sort_by(f64::total_cmp);
@@ -292,7 +377,7 @@ async fn main() {
     sl.sort_by(f64::total_cmp);
     let errs = std::mem::take(&mut *errors.lock().unwrap());
     let summary = json!({
-        "count": a.count, "concurrency": a.concurrency, "api_replicas": a.apis.len(),
+        "count": submitted_total, "concurrency": a.concurrency, "api_replicas": a.apis.len(),
         "accepted": accepted, "distinct_documents": docs.len(), "submit_retries": *submit_retries.lock().unwrap(),
         "submit_errors": errs.len(), "first_errors": errs.iter().take(3).collect::<Vec<_>>(),
         "submit_seconds": submit_secs, "submit_per_minute": accepted as f64 / submit_secs * 60.0,

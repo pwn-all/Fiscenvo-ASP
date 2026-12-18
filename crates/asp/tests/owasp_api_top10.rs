@@ -339,13 +339,12 @@ async fn api3_database_errors_never_reach_events_or_webhooks() {
     let ((_, ka), _) = env.seller_and_buyer().await;
     let (_, d) = env.submit(&ka, &invoice(1), None).await;
     let id = d["id"].as_str().unwrap().to_string();
-    // Recording the delivery fails in the database on the last attempt: the document fails, and says only that.
-    // (Only our outgoing record fails; the buyer, served here too, stores its copy normally.)
+    // Recording the peer before sending fails in the database on the last attempt: the document fails, and says only that.
     sqlx::query("CREATE OR REPLACE FUNCTION refuse() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'simulated outage'; END $$ LANGUAGE plpgsql")
         .execute(&env.st.db)
         .await
         .unwrap();
-    sqlx::query("CREATE TRIGGER refuse BEFORE INSERT ON transmissions FOR EACH ROW WHEN (NEW.direction = 'tx') EXECUTE FUNCTION refuse()")
+    sqlx::query("CREATE TRIGGER refuse BEFORE UPDATE OF peer_ap ON documents FOR EACH ROW EXECUTE FUNCTION refuse()")
         .execute(&env.st.db)
         .await
         .unwrap();
@@ -355,7 +354,7 @@ async fn api3_database_errors_never_reach_events_or_webhooks() {
     assert_eq!(v["state"], "failed", "{v}");
     let text = v.to_string();
     assert!(
-        text.contains("database unavailable") && !text.contains("simulated outage") && !text.contains("transmissions"),
+        text.contains("database unavailable") && !text.contains("simulated outage") && !text.contains("peer_ap"),
         "{text}"
     );
 }

@@ -476,6 +476,44 @@ async fn concurrent_rotations_of_one_key_make_one_replacement() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rotation_grace_starts_after_lock_wait_not_transaction_start() {
+    let env = need_db!(setup("pt_rotate_grace_clock").await);
+    let (_, pkey) = env.partner("Desert ERP", true).await;
+    let client = create(&env, &pkey, "Falcon Trading", false).await;
+    let issued = issue(&env, &pkey, &client, &["documents:read"]).await;
+    let key_id = issued["id"].as_str().unwrap().to_string();
+    let old_key = issued["key"].as_str().unwrap().to_string();
+    let client_uuid = Uuid::parse_str(&client).unwrap();
+
+    // Hold the client lock so the rotation's transaction starts and waits 1.5 s behind the lock.
+    let mut blocker = env.st.db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM clients WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(client_uuid)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let path = format!("/v1/partner/clients/{client}/keys/{key_id}/rotate");
+    let http = env.http.clone();
+    let api = env.api.clone();
+    let pkey_clone = pkey.clone();
+    let rotate = tokio::spawn(async move {
+        http.post(format!("{api}{path}"))
+            .bearer_auth(&pkey_clone)
+            .json(&json!({ "grace_seconds": 1 }))
+            .send()
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    blocker.commit().await.unwrap();
+
+    let res = rotate.await.unwrap();
+    assert_eq!(res.status().as_u16(), 201);
+    // Grace must be measured from after the lock was acquired (clock_timestamp()), not transaction start (now()).
+    assert_eq!(env.get(&old_key, "/v1/me").await.0, 200, "old key must remain usable during its grace window");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_disabled_partner_is_told_nothing_more() {
     let env = need_db!(setup("pt_hook_off").await);
     let (partner, pkey) = env.partner("Desert ERP", true).await;
@@ -571,11 +609,244 @@ async fn a_partner_creates_a_bounded_number_of_sandbox_clients_and_keys() {
     let keys = format!("/v1/partner/clients/{client}/keys");
     let (code, e) = env.pcall(&pkey, M::POST, &keys, json!({ "scopes": ["documents:read"] })).await;
     assert_eq!(code, 409, "{e}");
-    // A rotation still works (it ends the old key), and a revoked key makes room.
+    // A rotation with a grace period keeps both keys working: one more live key, refused at the cap (rotating each
+    // new key would add one per call otherwise). Without grace it ends the old key: it still works.
     let rotate = format!("{keys}/{}/rotate", last["id"].as_str().unwrap());
-    let (code, rotated) = env.pcall(&pkey, M::POST, &rotate, json!({})).await;
+    let (code, e) = env.pcall(&pkey, M::POST, &rotate, json!({ "grace_seconds": 3600 })).await;
+    assert_eq!(code, 409, "{e}");
+    let (code, rotated) = env.pcall(&pkey, M::POST, &rotate, json!({ "grace_seconds": null })).await;
     assert_eq!(code, 201, "{rotated}");
+    // A revoked key makes room.
     let revoke = format!("{keys}/{}", rotated["id"].as_str().unwrap());
     assert_eq!(env.call(&pkey, M::DELETE, &revoke, None).await.0, 204);
-    assert_eq!(env.pcall(&pkey, M::POST, &keys, json!({ "scopes": ["documents:read"] })).await.0, 201);
+    let (code, k) = env.pcall(&pkey, M::POST, &keys, json!({ "scopes": null })).await;
+    assert_eq!((code, &k["scopes"]), (201, &json!([])), "null is the same as leaving it out: {k}");
+}
+
+/// A transaction of the test's own holding `sql` (a row lock), and its server process.
+async fn holding(env: &Env, sql: &str, id: Uuid) -> (sqlx::Transaction<'static, sqlx::Postgres>, i32) {
+    let mut tx = env.st.db.begin().await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(sql.to_string())).bind(id).execute(&mut *tx).await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *tx).await.unwrap();
+    (tx, pid)
+}
+
+/// Until `n` statements wait for a lock that `pid` holds (the second waiter of a row waits for the first).
+async fn blocked_by(env: &Env, pid: i32, n: i64) {
+    env.until("requests waiting on the lock", async || {
+        let waiting: i64 = sqlx::query_scalar(
+            "WITH RECURSIVE w(pid) AS (SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))
+               UNION SELECT a.pid FROM pg_stat_activity a JOIN w ON w.pid = ANY(pg_blocking_pids(a.pid)))
+             SELECT count(*) FROM w",
+        )
+        .bind(pid)
+        .fetch_one(&env.st.db)
+        .await
+        .unwrap();
+        waiting >= n
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_caps_hold_for_requests_that_waited_on_the_same_lock() {
+    let env = need_db!(setup("pt_caps_race").await);
+    let (partner, pkey) = env.partner("Desert ERP", true).await;
+    sqlx::query(
+        "INSERT INTO clients (id, name, sandbox, partner_id) SELECT gen_random_uuid(), 'test ' || n, true, $1 FROM generate_series(1, $2) n",
+    )
+    .bind(partner)
+    .bind(fiscenvo_asp::partner::MAX_SANDBOX_CLIENTS - 1)
+    .execute(&env.st.db)
+    .await
+    .unwrap();
+    // Room for one more sandbox client; four requests wait on the partner's row, then go one after another: each
+    // counts what the one before it committed.
+    let (tx, pid) = holding(&env, "SELECT 1 FROM partners WHERE id = $1 FOR UPDATE", partner).await;
+    let creates =
+        (0..4).map(|i| env.pcall(&pkey, M::POST, "/v1/partner/clients", json!({ "name": format!("Race {i}") })));
+    let release = async {
+        blocked_by(&env, pid, 4).await;
+        tx.commit().await.unwrap();
+    };
+    let (codes, ()) = tokio::join!(futures_util::future::join_all(creates), release);
+    let mut codes: Vec<u16> = codes.into_iter().map(|(c, _)| c).collect();
+    codes.sort();
+    assert_eq!(codes, [201, 409, 409, 409]);
+    assert_eq!(
+        env.count(&format!("SELECT count(*) FROM clients WHERE partner_id = '{partner}' AND sandbox")).await,
+        fiscenvo_asp::partner::MAX_SANDBOX_CLIENTS
+    );
+    // The same for a client's keys, waiting on the client's row.
+    let client = create(&env, &pkey, "Falcon Trading", false).await;
+    let id = Uuid::parse_str(&client).unwrap();
+    for _ in 1..fiscenvo_asp::partner::MAX_LIVE_KEYS {
+        env.key(id, &["documents:read"]).await;
+    }
+    let keys = format!("/v1/partner/clients/{client}/keys");
+    let (tx, pid) = holding(&env, "SELECT 1 FROM clients WHERE id = $1 FOR UPDATE", id).await;
+    let issues = (0..4).map(|_| env.pcall(&pkey, M::POST, &keys, json!({ "scopes": ["documents:read"] })));
+    let release = async {
+        blocked_by(&env, pid, 4).await;
+        tx.commit().await.unwrap();
+    };
+    let (codes, ()) = tokio::join!(futures_util::future::join_all(issues), release);
+    let mut codes: Vec<u16> = codes.into_iter().map(|(c, _)| c).collect();
+    codes.sort();
+    assert_eq!(codes, [201, 409, 409, 409]);
+    let live = format!("SELECT count(*) FROM api_keys WHERE client_id = '{client}' AND revoked_at IS NULL");
+    assert_eq!(env.count(&live).await, fiscenvo_asp::partner::MAX_LIVE_KEYS);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_operators_partner_settings_apply_to_requests_already_under_way() {
+    let env = need_db!(setup("pt_policy_race").await);
+    let (partner, pkey) = env.partner("Desert ERP", true).await;
+    // Production clients are no longer allowed while a request that authenticated before is still on its way.
+    let (tx, pid) = holding(&env, "UPDATE partners SET production_allowed = false WHERE id = $1", partner).await;
+    let late = env.pcall(&pkey, M::POST, "/v1/partner/clients", json!({ "name": "Late", "sandbox": false }));
+    let release = async {
+        blocked_by(&env, pid, 1).await;
+        tx.commit().await.unwrap();
+    };
+    let ((code, c), ()) = tokio::join!(late, release);
+    assert_eq!(code, 403, "{c}");
+    assert_eq!(env.count("SELECT count(*) FROM clients WHERE NOT sandbox").await, 0);
+    op(&env, "partner-set", &[&partner.to_string(), "production", "on"]).await;
+    // What the partner may grant is narrowed while a key is being issued: the key never keeps what was taken away.
+    let client = create(&env, &pkey, "Falcon Trading", false).await;
+    let id = Uuid::parse_str(&client).unwrap();
+    let (tx, pid) = holding(&env, "SELECT 1 FROM clients WHERE id = $1 FOR UPDATE", id).await;
+    let keys = format!("/v1/partner/clients/{client}/keys");
+    let issued = env.pcall(&pkey, M::POST, &keys, json!({ "scopes": ["documents:read", "archive:read"] }));
+    let narrowed = async {
+        blocked_by(&env, pid, 1).await;
+        op(&env, "partner-set", &[&partner.to_string(), "scopes", "documents:read"]).await
+    };
+    let release = async {
+        blocked_by(&env, pid, 1).await;
+        // The narrowing has either committed by now or waits for the issue.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        tx.commit().await.unwrap();
+    };
+    let ((code, k), _, ()) = tokio::join!(issued, narrowed, release);
+    assert!([201, 403].contains(&code), "{k}");
+    let wide = format!(
+        "SELECT count(*) FROM api_keys WHERE client_id = '{client}' AND 'archive:read' = ANY(scopes)
+            AND (revoked_at IS NULL OR revoked_at > now())"
+    );
+    assert_eq!(env.count(&wide).await, 0, "no working key grants archive:read");
+    // A disabled partner's request under way changes nothing.
+    let (tx, pid) = holding(&env, "UPDATE partners SET disabled = true WHERE id = $1", partner).await;
+    let gone = env.pcall(&pkey, M::POST, "/v1/partner/clients", json!({ "name": "After the end" }));
+    let release = async {
+        blocked_by(&env, pid, 1).await;
+        tx.commit().await.unwrap();
+    };
+    let ((code, c), ()) = tokio::join!(gone, release);
+    assert_eq!(code, 401, "{c}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_operator_reactivation_preserves_partner_suspension() {
+    let env = need_db!(setup("pt_suspend_race").await);
+    let (_, pkey) = env.partner("Desert ERP", true).await;
+    let client = create(&env, &pkey, "Falcon Trading", false).await;
+    let id = Uuid::parse_str(&client).unwrap();
+    let key = issue(&env, &pkey, &client, &["documents:read"]).await["key"].as_str().unwrap().to_string();
+    assert_eq!(env.get(&key, "/v1/me").await.0, 200);
+
+    // The operator suspends the client first.
+    op(&env, "client-suspend", &[&client]).await;
+    assert_eq!(env.get(&key, "/v1/me").await.0, 401);
+
+    // A partner transaction locks the client, records its own suspension and audit row, and holds the lock
+    // while the operator concurrently requests reactivation.
+    let mut partner_tx = env.st.db.begin().await.unwrap();
+    sqlx::query("SELECT operator_suspended FROM clients WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *partner_tx)
+        .await
+        .unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *partner_tx).await.unwrap();
+    assert!(
+        fiscenvo_asp::partner::set_suspended_in(&mut partner_tx, &env.st, id, true, false, "partner_key:race1")
+            .await
+            .unwrap()
+    );
+
+    let reactivate_args = [client.as_str()];
+    let reactivate = op(&env, "client-reactivate", &reactivate_args);
+    let release = async {
+        blocked_by(&env, pid, 1).await;
+        partner_tx.commit().await.unwrap();
+    };
+    let (_, ()) = tokio::join!(reactivate, release);
+
+    let flags: (bool, bool) = sqlx::query_as("SELECT disabled, operator_suspended FROM clients WHERE id = $1")
+        .bind(id)
+        .fetch_one(&env.st.db)
+        .await
+        .unwrap();
+    assert_eq!(flags, (true, false), "partner suspension must survive concurrent operator reactivation");
+    assert_eq!(env.get(&key, "/v1/me").await.0, 401, "client key must remain rejected while partner hold stands");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn historical_operator_reactivation_clears_prior_partner_suspension_record() {
+    let env = need_db!(setup("pt_suspend_hist").await);
+    let (partner, pkey) = env.partner("Desert ERP", true).await;
+    let client = create(&env, &pkey, "Falcon Trading", false).await;
+    let id = Uuid::parse_str(&client).unwrap();
+    let key = issue(&env, &pkey, &client, &["documents:read"]).await["key"].as_str().unwrap().to_string();
+
+    // Legacy single-flag sequence: partner suspended, operator reactivated (detail={}), operator suspended again,
+    // then migration carried over both disabled=true and operator_suspended=true.
+    for (actor, action) in [
+        ("partner_key:legacy1", "client.suspended"),
+        ("operator", "client.reactivated"),
+        ("operator", "client.suspended"),
+    ] {
+        sqlx::query(
+            "INSERT INTO audit_log (actor, partner_id, client_id, action, target, detail)
+             VALUES ($1, $2, $3, $4, $3::text, '{}'::jsonb)",
+        )
+        .bind(actor)
+        .bind(partner)
+        .bind(id)
+        .bind(action)
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    }
+    sqlx::query("UPDATE clients SET disabled = true, operator_suspended = true WHERE id = $1")
+        .bind(id)
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+
+    // Lifting the current operator hold must re-enable the client rather than resurrecting the cleared legacy hold.
+    op(&env, "client-reactivate", &[&client]).await;
+    let flags: (bool, bool) = sqlx::query_as("SELECT disabled, operator_suspended FROM clients WHERE id = $1")
+        .bind(id)
+        .fetch_one(&env.st.db)
+        .await
+        .unwrap();
+    assert_eq!(flags, (false, false), "cleared legacy partner suspension must not remain active");
+    assert_eq!(env.get(&key, "/v1/me").await.0, 200);
+
+    // By contrast, a standing two-owner partner suspension must still survive repeated operator cycles
+    // even when intermediate operator reactivations logged `status: "suspended"`.
+    op(&env, "client-suspend", &[&client]).await;
+    assert_eq!(env.call(&pkey, M::POST, &format!("/v1/partner/clients/{client}/suspend"), None).await.0, 200);
+    op(&env, "client-reactivate", &[&client]).await;
+    op(&env, "client-suspend", &[&client]).await;
+    op(&env, "client-reactivate", &[&client]).await;
+    let flags: (bool, bool) = sqlx::query_as("SELECT disabled, operator_suspended FROM clients WHERE id = $1")
+        .bind(id)
+        .fetch_one(&env.st.db)
+        .await
+        .unwrap();
+    assert_eq!(flags, (true, false), "standing partner hold must survive repeated operator suspend/reactivate cycles");
+    assert_eq!(env.get(&key, "/v1/me").await.0, 401);
 }

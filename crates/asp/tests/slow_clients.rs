@@ -266,3 +266,54 @@ async fn connections_beyond_the_limits_are_closed_at_once() {
     let m = env.st.metrics.render("api", None);
     assert!(!m.contains("asp_connections_refused_total 0\n"), "{m}");
 }
+
+/// One answer read whole from `s` (a `Content-Length` one): its status and body length.
+async fn read_answer(s: &mut TcpStream) -> (u16, usize) {
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    let head = loop {
+        if let Some(i) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        let n = s.read(&mut buf).await.unwrap();
+        assert!(n > 0, "closed after {} bytes", got.len());
+        got.extend_from_slice(&buf[..n]);
+    };
+    let text = String::from_utf8_lossy(&got[..head]).to_ascii_lowercase();
+    let status = text[9..12].parse().unwrap();
+    let len: usize = text.split("content-length: ").nth(1).and_then(|r| r.split("\r\n").next()?.parse().ok()).unwrap();
+    while got.len() < head + len {
+        let n = s.read(&mut buf).await.unwrap();
+        assert!(n > 0, "closed after {} of {len} body bytes", got.len() - head);
+        got.extend_from_slice(&buf[..n]);
+    }
+    (status, got.len() - head)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proxys_kept_alive_connection_gives_each_answer_its_own_time() {
+    // A proxy keeps one connection for answer after answer. Here it starts taking each only after 500 ms (its own
+    // client is slow to start), then takes it at once: each wait is within the 1 s, together they are not.
+    let limits = Limits {
+        header_read_timeout: Duration::from_secs(1),
+        max_connections: 64,
+        max_connections_per_ip: 64,
+        body_min_rate: 1 << 20,
+    };
+    let Some(env) = setup_with("slow_keepalive", |_| {}).await else { return };
+    // Small socket buffers on both ends, so an answer of 200 KB waits on its reader.
+    let sock = TcpSocket::new_v4().unwrap();
+    sock.set_send_buffer_size(4096).unwrap();
+    sock.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let l = sock.listen(64).unwrap();
+    let addr = l.local_addr().unwrap();
+    serve_with(l, fiscenvo_asp::api_app(env.st.clone()), limits, env.st.metrics.clone());
+    let client = TcpSocket::new_v4().unwrap();
+    client.set_recv_buffer_size(4096).unwrap();
+    let mut s = client.connect(addr).await.unwrap();
+    for n in 0..5 {
+        s.write_all(b"GET /v1/openapi.json HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(read_answer(&mut s).await, (200, fiscenvo_asp::api::OPENAPI.len()), "answer {n}");
+    }
+}

@@ -489,13 +489,12 @@ impl Config {
             },
         };
         let ap_public_url = required("AP_PUBLIC_URL")?;
+        // The URL's host as written: an IPv6 address keeps its brackets (a domain literal in a MessageId).
         let message_domain = var("AP_MESSAGE_DOMAIN").unwrap_or_else(|| {
-            ap_public_url
-                .split("://")
-                .nth(1)
-                .and_then(|r| r.split(['/', ':']).next())
-                .unwrap_or("localhost")
-                .to_string()
+            url::Url::parse(&ap_public_url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_else(|| "localhost".into())
         });
         let dns_servers = var("PEPPOL_DNS_SERVERS")
             .map(|v| {
@@ -555,7 +554,8 @@ impl Config {
             dns_servers,
             message_domain,
             smp_public_url: var("SMP_PUBLIC_URL"),
-            smp_cert_pem: env.file("SMP_CERT_PATH")?,
+            // Only with its key: a service that does not sign as the SMP is not given the file.
+            smp_cert_pem: if service.needs_smp_key() { env.file("SMP_CERT_PATH")? } else { None },
             smp_key_pem: if service.needs_smp_key() { env.secret_file("SMP_KEY_PATH", stage)? } else { None },
             sml_test_ca_pem: match stage {
                 Stage::Test => env.file("SML_TEST_CA_PATH")?,
@@ -1051,6 +1051,10 @@ mod tests {
         assert_eq!(c.stage, Stage::Production);
         assert!(matches!(&c.directory, Directory::Sml { zone } if zone == "participant.sml.prod.tech.peppol.org"));
         assert_eq!(c.message_domain, "ap.example.ae");
+        let mut v6 = base();
+        v6.insert("AP_PUBLIC_URL", "https://[2001:db8::1]:8443/as4".into());
+        v6.insert("PEPPOL_STAGE", "test".into());
+        assert_eq!(load(&v6).unwrap().message_domain, "[2001:db8::1]");
         assert!(c.revocation_check && !c.allow_private_network && !c.trust_any && !c.purge_expired);
         assert_eq!(
             (c.retention_years, c.max_document_bytes, c.mls_type.as_str()),
@@ -1318,8 +1322,19 @@ mod tests {
         let mut api = m.clone();
         api.insert("PEPPOL_AP_KEY_PATH", "/nonexistent/ap.key".into());
         api.insert("SMP_KEY_PATH", "/nonexistent/smp.key".into());
+        api.insert("SMP_CERT_PATH", "/nonexistent/smp.pem".into());
         let c = for_service(&api, Service::Api).unwrap();
         assert!(c.ap_key_pem.is_none() && c.smp_key_pem.is_none() && !c.archive_keys.is_empty());
+        // One settings file for every service (docker compose's prod profile): the SMP certificate is in the SMP's
+        // and the worker's directories only.
+        ap.insert("SMP_CERT_PATH", "/nonexistent/smp.pem".into());
+        migrate.insert("SMP_CERT_PATH", "/nonexistent/smp.pem".into());
+        assert!(for_service(&ap, Service::Ap).unwrap().smp_cert_pem.is_none());
+        assert!(for_service(&migrate, Service::Migrate).unwrap().smp_cert_pem.is_none());
+        let mut worker = m.clone();
+        worker.insert("SMP_CERT_PATH", "/nonexistent/smp.pem".into());
+        let e = for_service(&worker, Service::Worker).err().unwrap();
+        assert!(e.0.contains("SMP_CERT_PATH"), "{e}");
         assert_eq!(Service::Migrate.name(), "migrate");
     }
 

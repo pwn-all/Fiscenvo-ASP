@@ -175,7 +175,46 @@ pub async fn migrate_with(pool: &PgPool, target: Option<i64>, wait: std::time::D
         Some(v) => MIGRATOR.run_to(v, &mut *conn).await,
         None => MIGRATOR.run(&mut *conn).await,
     };
+    // Close the session now so the advisory lock is released before returning (close_on_drop still covers early
+    // returns and cancelled futures).
+    let _ = conn.close().await;
     ran.map_err(|x| e(&x))
+}
+
+/// Checks that every migration this binary knows is applied and succeeded. Extra migrations of a newer release
+/// (including an unfinished one, which is logged as a warning) are left alone so a rolling upgrade or rollback
+/// still starts.
+async fn check_schema(db: &PgPool) -> Result<(), String> {
+    let latest = MIGRATOR.iter().map(|m| m.version).max().unwrap_or(0);
+    let known: std::collections::HashSet<i64> = MIGRATOR.iter().map(|m| m.version).collect();
+    let rows: Vec<(i64, bool)> = match sqlx::query_as("SELECT version, success FROM _sqlx_migrations")
+        .fetch_all(db)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("42P01") => {
+            return Err(format!(
+                "the database schema is older than version {latest}: run `fiscenvo-asp migrate` first (docs/DEPLOYMENT.md)"
+            ));
+        }
+        Err(e) => return Err(format!("database schema check: {e}")),
+    };
+    if let Some((dirty, _)) = rows.iter().find(|(v, ok)| !ok && known.contains(v)) {
+        return Err(format!("database migration {dirty} did not finish: inspect `_sqlx_migrations` before starting"));
+    }
+    for (v, _) in rows.iter().filter(|(v, ok)| !ok && !known.contains(v)) {
+        tracing::warn!(
+            version = v,
+            "unknown newer database migration did not finish; starting anyway for rollback compatibility"
+        );
+    }
+    let applied: std::collections::HashSet<i64> = rows.into_iter().filter(|(_, ok)| *ok).map(|(v, _)| v).collect();
+    if let Some(missing) = MIGRATOR.iter().map(|m| m.version).find(|v| !applied.contains(v)) {
+        return Err(format!(
+            "the database schema is missing migration {missing} (needs version {latest}): run `fiscenvo-asp migrate` first (docs/DEPLOYMENT.md)"
+        ));
+    }
+    Ok(())
 }
 
 impl AppState {
@@ -199,18 +238,7 @@ impl AppState {
                 migrate(&db, None).await?;
             }
         } else {
-            let latest = MIGRATOR.iter().map(|m| m.version).max().unwrap_or(0);
-            let applied: Option<(i64,)> = sqlx::query_as("SELECT max(version) FROM _sqlx_migrations WHERE success")
-                .fetch_optional(&db)
-                .await
-                .ok()
-                .flatten();
-            // A newer schema is fine (the next release migrated first); an older one lacks what this release uses.
-            if applied.is_none_or(|a| a.0 < latest) {
-                return Err(format!(
-                    "the database schema is older than version {latest}: run `fiscenvo-asp migrate` first (docs/DEPLOYMENT.md)"
-                ));
-            }
+            check_schema(&db).await?;
         }
         let read_db = match &cfg.cluster.database_read_url {
             Some(url) => pool(&url.0, &cfg.cluster).await?,
@@ -421,6 +449,11 @@ pub struct Repeatable;
 #[derive(Clone, Copy)]
 pub struct Shared;
 
+/// The authenticated account (`client:<id>` or `partner:<id>`) an answer belongs to: set by
+/// [`limits::release_after`] so one account can hold at most its share of the listener's answer budget.
+#[derive(Clone)]
+pub struct Account(pub Arc<str>);
+
 /// The limits of a public listener, in this order:
 /// * a declared body over `max_body` is refused before anything else (`api::refuse_oversized`), holding no
 ///   request slot;
@@ -430,16 +463,19 @@ pub struct Shared;
 ///   slow sender holds only what it has sent) and given back when the handler is done; a request that finds
 ///   them used up gets 503;
 /// * as many bytes of answers over 64 KiB (`server::ANSWER_PIECE`, static `Shared` ones aside) waiting for their
-///   peers, held until each has been taken; one that does not fit gets 503 when it is `Repeatable` (or answers a
-///   GET or HEAD), and otherwise keeps its request slot until it has been sent;
+///   peers, held until each has been taken: an idle account (`Account`) may take one answer up to the listener
+///   budget, and further concurrent answers stay within one quarter per account; one that does not fit gets
+///   503 when it is `Repeatable` (or answers a GET or HEAD), and otherwise keeps its request slot until it has
+///   been sent;
 /// * each request within REQUEST_TIMEOUT_SECS, body upload included (a slow sender is cut off).
 ///
 /// Slow request heads and bodies, and peers that stop reading answers or read them too slowly, are cut off by
 /// the listener itself (`server`).
 pub fn limit<S: Clone + Send + Sync + 'static>(router: Router<S>, st: &AppState, max_body: usize) -> Router<S> {
     let permits = Arc::new(tokio::sync::Semaphore::new(st.cfg.max_concurrent_requests));
-    let budget = Arc::new(tokio::sync::Semaphore::new(st.cfg.cluster.max_body_bytes_in_flight));
-    let answers = Arc::new(tokio::sync::Semaphore::new(st.cfg.cluster.max_body_bytes_in_flight));
+    let total = st.cfg.cluster.max_body_bytes_in_flight;
+    let budget = Arc::new(tokio::sync::Semaphore::new(total));
+    let answers = server::AnswerBudget::new(total, (total / 4).max(1));
     let timeout = st.cfg.request_timeout;
     let metrics = st.metrics.clone();
     router
@@ -466,8 +502,8 @@ pub fn limit<S: Clone + Send + Sync + 'static>(router: Router<S>, st: &AppState,
                 {
                     return res;
                 }
-                let room =
-                    size.and_then(|n| u32::try_from(n).ok()).and_then(|n| answers.try_acquire_many_owned(n).ok());
+                let owner = res.extensions().get::<Account>().map(|a| a.0.clone());
+                let room = size.and_then(|n| usize::try_from(n).ok()).and_then(|n| answers.try_take(owner, n));
                 match (size, room) {
                     (Some(_), Some(room)) => res.map(|b| server::holding(b, room)),
                     (Some(_), None) if safe || res.extensions().get::<Repeatable>().is_some() => {
@@ -608,6 +644,10 @@ pub async fn serve(st: AppState) -> Result<(), String> {
 
 /// The entry point of the per-service binaries (`asp-api`, `asp-ap`, `asp-smp`, `asp-worker`).
 pub async fn main_for(service: Service) {
+    if std::env::args().nth(1).as_deref().is_some_and(|a| matches!(a, "--version" | "-V")) {
+        println!("asp-{} {}", service.name(), env!("CARGO_PKG_VERSION"));
+        return;
+    }
     init_logging();
     let run = async {
         let cfg = Config::from_env_for(service).map_err(|e| e.to_string())?;
@@ -675,5 +715,15 @@ mod tests {
         let mut stderr = super::LossyStderr;
         assert_eq!(stderr.write(b"").unwrap(), 0);
         stderr.flush().unwrap();
+    }
+
+    #[tokio::test]
+    async fn schema_check_reports_database_errors_rather_than_saying_older_schema() {
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap();
+        let e = super::check_schema(&db).await.unwrap_err();
+        assert!(e.starts_with("database schema check:"), "{e}");
     }
 }

@@ -31,10 +31,18 @@ take strong locks while they build. A service drains on SIGTERM (readiness fails
 
 Upgrading to partners and the sandbox (migrations 0009–0017): roll **every** worker to this release before you
 create the first partner or sandbox account. An older worker knows neither: it would run a sandbox account's jobs
-on the real network and deliver a partner's events to the client's webhook. Migrations 0010, 0012, 0015 and 0016
+on the real network and deliver a partner's events to the client's webhook. Migrations 0010, 0012, 0015, 0016, 0018 and 0026
 build indexes with `CREATE INDEX CONCURRENTLY` (writes go on meanwhile; each waits for transactions older than
 itself). The services
 migrate under an advisory lock that they poll, so two processes starting at once take turns (`asp::migrate`).
+
+Upgrading from a release older than migration 0021: drain workers older than migration 0021 before running
+`fiscenvo-asp migrate` so legacy workers cannot write to the retired `jobs.peer_refused` column after migration 0022
+backfills `peer_refusals` (migration 0022 carries over single-transmission `send` and `report` refusals; multi-transmission
+`mls` and `peppol_report` refusals from before 0021 did not record which part failed and are not guessed). When
+upgrading from before migration 0020, migration 0022 preserves `clients.disabled = true` on carried-over operator
+suspensions so still-running pre-0020 API replicas never reactivate suspended accounts during a rolling upgrade or
+rollback; drain pre-0020 API replicas before issuing new operator suspensions or reactivations.
 
 ## docker compose: the `cluster` profile
 
@@ -68,7 +76,7 @@ archive key and no access point key. Three things are named, none has a default:
 
 | Service | `<service>.env` | Files |
 | ------- | --------------- | ----- |
-| `migrate` | `DATABASE_URL` (PostgreSQL itself), `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | `ap.pem`, the trust roots |
+| `migrate` | `DATABASE_URL` (PostgreSQL itself: `prod-migrate` runs with `DATABASE_PGBOUNCER=off` whatever the shared settings say), `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | `ap.pem`, the trust roots |
 | `api` | `DATABASE_URL`, `ARCHIVE_KEYS`, `API_KEY_PEPPER`, `S3_*` keys | `ap.pem`, the trust roots |
 | `ap` | `DATABASE_URL`, `ARCHIVE_KEYS`, `S3_*` keys | `ap.pem`, `ap.key`, the trust roots |
 | `smp` | `DATABASE_URL` | `ap.pem`, `smp.pem`, `smp.key`, the trust roots |
@@ -76,7 +84,7 @@ archive key and no access point key. Three things are named, none has a default:
 
 ```sh
 ASP_PROD_ENV_FILE=/etc/fiscenvo-asp/asp.env ASP_SECRETS_DIR=/etc/fiscenvo-asp/secrets \
-  ASP_IMAGE=registry/fiscenvo-asp:0.1.0 docker compose --profile prod up -d
+  ASP_IMAGE=registry/fiscenvo-asp:0.1.0-beta docker compose --profile prod up -d
 ```
 
 ## Kubernetes
@@ -210,20 +218,20 @@ to PostgreSQL itself (`fiscenvo-asp migrate` with the direct URL, or `DATABASE_D
 
 The methodology, per-stage latencies, inbound AS4 throughput, micro-benchmarks, memory per service and the runs on
 separate hosts are in [BENCHMARK.md](BENCHMARK.md). Summary of the compose cluster (2 API, 2 AP, 1 SMP, N workers,
-PostgreSQL 17, MinIO, all on one shared 8-vCPU machine), end to end = submitted through the API → sent over AS4 → stored by the receiving AP →
+PostgreSQL 18, MinIO, all on one shared 8-vCPU machine), end to end = submitted through the API → sent over AS4 → stored by the receiving AP →
 acknowledged by the buyer → MLS back → both Tax Data Documents accepted by corner 5:
 
 | Workers (CPU each) | Invoices | End to end (docs/min) | Scaling | e2e p50 | e2e p95 | Submit (docs/min) | Submit p50 / p95 | Machine CPU busy |
 | -----------------: | -------: | --------------------: | ------: | ------: | ------: | ----------------: | ---------------: | ---------------: |
-| 1 (unlimited) | 1000/1000 | 2364 | ×1.00 | 23.2 s | 24.7 s | 12669 | 136 ms / 279 ms | 84 % |
-| 2 (unlimited) | 1000/1000 | 1973 | ×0.83 | 27.8 s | 29.5 s | 9264 | 203 ms / 425 ms | 91 % |
-| 3 (unlimited) | 1000/1000 | 2277 | ×0.96 | 22.6 s | 25.4 s | 7591 | 235 ms / 490 ms | 89 % |
+| 1 (unlimited) | 1000/1000 | 2687 | ×1.00 | 20.6 s | 22.1 s | 17655 | 98 ms / 212 ms | 81 % |
+| 2 (unlimited) | 1000/1000 | 1980 | ×0.74 | 25.4 s | 28.9 s | 10433 | 179 ms / 365 ms | 88 % |
+| 3 (unlimited) | 1000/1000 | 1972 | ×0.73 | 28.4 s | 30.1 s | 8261 | 220 ms / 446 ms | 81 % |
 
-About 2 000–2 400 invoices per minute end to end; on one machine more workers only compete for the same cores. With each worker held to half
-a CPU, the worker tier scales until the machine saturates (1 472 → 1 854 → 1 971 invoices per minute). Inbound AS4
-on two AP replicas: about 6 500 signed, encrypted messages a minute, each stored before its receipt. Services use
-25–35 MiB of memory each. For sizing: one unrestricted worker (32 concurrent jobs)
-carries about 2 400 invoices a minute end to end; one AP replica about 3 000 inbound messages a minute. Details and per-stage latencies:
+About 1 970–2 690 invoices per minute end to end; on one machine more workers only compete for the same cores. With each worker held to half
+a CPU, the worker tier scales until the machine saturates (1 227 → 2 412 → 2 375 invoices per minute). Inbound AS4
+on two AP replicas: about 6 904 signed, encrypted messages a minute, each stored before its receipt. Services use
+19–30 MiB of memory each (`asp-smp` 2.3 MiB). For sizing: one unrestricted worker (32 concurrent jobs)
+carries about 2 690 invoices a minute end to end; one AP replica about 3 450 inbound messages a minute. Details and per-stage latencies:
 [BENCHMARK.md](BENCHMARK.md).
 
 ## Continuous integration and hardening checks

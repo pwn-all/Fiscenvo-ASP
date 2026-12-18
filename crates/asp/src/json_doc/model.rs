@@ -225,13 +225,17 @@ pub enum ItemType {
     B,
 }
 
+fn bool_or_null<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(d)?.unwrap_or(false))
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Document {
     pub kind: Kind,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bool_or_null")]
     pub self_billing: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bool_or_null")]
     pub out_of_scope: bool,
     pub number: Text,
     pub uuid: Option<Uuid>,

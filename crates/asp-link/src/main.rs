@@ -15,8 +15,9 @@
 //! At most MAX_CONNECTIONS tunnelled connections at once; connects and handshakes time out; TCP keepalives close
 //! the connections of a host that vanished.
 //!
-//! The faults file holds "DELAY_MS DROP_PER_MILLE" and is re-read every second: every chunk crossing an --out
-//! tunnel (both directions) waits DELAY_MS longer, and breaks its connection with probability DROP_PER_MILLE/1000.
+//! The faults file holds "DELAY_MS DROP_PER_MILLE [JITTER_MS]" and is re-read every second: every chunk
+//! crossing an --out tunnel (both directions) waits DELAY_MS + random(0..=JITTER_MS) longer, and breaks its
+//! connection with probability DROP_PER_MILLE/1000.
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -42,6 +43,7 @@ const MAX_DELAY_MS: u64 = 60_000;
 struct Faults {
     delay_ms: AtomicU64,
     drop_per_mille: AtomicU64,
+    jitter_ms: AtomicU64,
 }
 
 #[derive(Default)]
@@ -236,7 +238,10 @@ async fn copy<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             if chance(f.drop_per_mille.load(Relaxed)) {
                 return Err(io::Error::from(io::ErrorKind::ConnectionAborted));
             }
-            let due = Instant::now() + Duration::from_millis(f.delay_ms.load(Relaxed));
+            let base = f.delay_ms.load(Relaxed);
+            let jitter = f.jitter_ms.load(Relaxed);
+            let extra = if jitter > 0 { next_rand() % (jitter + 1) } else { 0 };
+            let due = Instant::now() + Duration::from_millis(base.saturating_add(extra).min(MAX_DELAY_MS));
             if tx.send((due, buf[..n].to_vec())).await.is_err() {
                 return Ok(());
             }
@@ -252,16 +257,21 @@ async fn copy<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     tokio::try_join!(reader, writer).map(|_| ())
 }
 
-/// True with probability per_mille/1000 (splitmix64 over a shared counter; a test tool needs no better).
-fn chance(per_mille: u64) -> bool {
+/// Splitmix64 over a shared counter (a test tool needs no better).
+fn next_rand() -> u64 {
     static STATE: AtomicU64 = AtomicU64::new(0x2545_f491_4f6c_dd1d);
-    if per_mille == 0 {
-        return false;
-    }
     let mut x = STATE.fetch_add(0x9e37_79b9_7f4a_7c15, Relaxed);
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    (x ^ (x >> 31)) % 1000 < per_mille
+    x ^ (x >> 31)
+}
+
+/// True with probability per_mille/1000.
+fn chance(per_mille: u64) -> bool {
+    if per_mille == 0 {
+        return false;
+    }
+    next_rand() % 1000 < per_mille
 }
 
 fn read_faults(path: &str, f: &Faults) {
@@ -269,6 +279,7 @@ fn read_faults(path: &str, f: &Faults) {
     let mut it = text.split_whitespace().map(|v| v.parse::<u64>().unwrap_or(0));
     f.delay_ms.store(it.next().unwrap_or(0).min(MAX_DELAY_MS), Relaxed);
     f.drop_per_mille.store(it.next().unwrap_or(0).min(1000), Relaxed);
+    f.jitter_ms.store(it.next().unwrap_or(0).min(MAX_DELAY_MS), Relaxed);
 }
 
 #[tokio::main]
@@ -465,12 +476,18 @@ mod tests {
         assert!(roundtrip(addr, b"lost").await.unwrap_or_default().is_empty(), "every chunk breaks the link");
 
         let dir = std::env::temp_dir().join(format!("asp-link-faults-{}", std::process::id()));
-        std::fs::write(&dir, "25 7\n").unwrap();
+        std::fs::write(&dir, "25 7 50\n").unwrap();
         read_faults(dir.to_str().unwrap(), &faults);
         std::fs::remove_file(&dir).unwrap();
-        assert_eq!((faults.delay_ms.load(Relaxed), faults.drop_per_mille.load(Relaxed)), (25, 7));
+        assert_eq!(
+            (faults.delay_ms.load(Relaxed), faults.drop_per_mille.load(Relaxed), faults.jitter_ms.load(Relaxed)),
+            (25, 7, 50)
+        );
         read_faults("/nonexistent/asp-link-faults", &faults);
-        assert_eq!((faults.delay_ms.load(Relaxed), faults.drop_per_mille.load(Relaxed)), (0, 0));
+        assert_eq!(
+            (faults.delay_ms.load(Relaxed), faults.drop_per_mille.load(Relaxed), faults.jitter_ms.load(Relaxed)),
+            (0, 0, 0)
+        );
         // A delay that would overflow the clock (Instant + Duration panics) is capped.
         let dir = std::env::temp_dir().join(format!("asp-link-faults-max-{}", std::process::id()));
         std::fs::write(&dir, "18446744073709551615 0\n").unwrap();

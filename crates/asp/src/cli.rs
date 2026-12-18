@@ -21,11 +21,16 @@ pub const USAGE: &str = "usage: (and the partner and account commands below)
   fiscenvo-asp report-preview <YYYY-MM>   (prints that month's Peppol TSR and EUSR without sending them)
   fiscenvo-asp document-retry <document-id>   (sends or reports again a document whose attempts ran out)
   fiscenvo-asp keygen            (prints a random 32-byte base64 value for ARCHIVE_KEYS / API_KEY_PEPPER)
+  fiscenvo-asp --version         (prints the version)
   fiscenvo-asp fake-peer         (development only: a stand-in corner 5 / access point, see docs/OPERATIONS.md)";
 
 /// Runs one command; the configuration comes from the environment.
 pub async fn run(args: &[String]) -> Result<(), String> {
     let cmd = args.first().map(String::as_str).unwrap_or("serve");
+    if matches!(cmd, "--version" | "-V" | "version") {
+        println!("fiscenvo-asp {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if cmd == "keygen" {
         use base64::Engine;
         println!("{}", base64::engine::general_purpose::STANDARD.encode(crypto::random_bytes::<32>()));

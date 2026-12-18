@@ -243,20 +243,28 @@ async fn create_client(
     p.require("clients:write")?;
     let name = text(&b.name, "name", 300)?;
     let sandbox = b.sandbox.unwrap_or(true);
-    if !sandbox && !p.production_allowed {
+    let mut tx = st.db.begin().await?;
+    // The partner's row, locked: its creations go one at a time, and the operator's `partner-set` waits. The policy
+    // is read from the locked row (the one authentication read may be older), and the clients are counted in a
+    // statement of their own, so the count includes what the previous holder of the lock committed.
+    let (production_allowed, disabled): (bool, bool) =
+        sqlx::query_as("SELECT production_allowed, disabled FROM partners WHERE id = $1 FOR UPDATE")
+            .bind(p.partner_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if disabled {
+        return Err(refused(Some(&p.key_id), "partner disabled"));
+    }
+    if !sandbox && !production_allowed {
         return Err(ApiError::forbidden(
             "this partner may create sandbox clients only; the operator allows production clients (docs/PARTNERS.md, \"Going live\")",
         ));
     }
-    let mut tx = st.db.begin().await?;
-    // The partner's row serialises its creations, so the counts are exact.
-    let (clients, sandboxes): (i64, i64) = sqlx::query_as(
-        "SELECT count(*), count(*) FILTER (WHERE sandbox) FROM clients
-          WHERE partner_id = (SELECT id FROM partners WHERE id = $1 FOR UPDATE)",
-    )
-    .bind(p.partner_id)
-    .fetch_one(&mut *tx)
-    .await?;
+    let (clients, sandboxes): (i64, i64) =
+        sqlx::query_as("SELECT count(*), count(*) FILTER (WHERE sandbox) FROM clients WHERE partner_id = $1")
+            .bind(p.partner_id)
+            .fetch_one(&mut *tx)
+            .await?;
     if clients >= MAX_CLIENTS {
         return Err(ApiError::conflict(format!(
             "this partner already has {MAX_CLIENTS} clients; ask the operator to remove the ones no longer used"
@@ -395,10 +403,38 @@ async fn set_suspended_api(st: AppState, p: Partner, id: String, suspended: bool
     Ok(Json(client_json(&owned(&st, &p, &id).await?)))
 }
 
+/// Whether the partner still holds an un-reactivated suspension on `client` (after the caller has locked the
+/// client row). A `client.reactivated` event clears a prior partner suspension when it came from a partner key
+/// or when it left the client active (including single-flag operator reactivations written before `status`
+/// tracking existed).
+async fn partner_suspension_stands(conn: &mut sqlx::PgConnection, client: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM audit_log a
+             WHERE a.client_id = $1
+               AND a.actor LIKE 'partner_key:%'
+               AND a.action = 'client.suspended'
+               AND a.id > COALESCE(
+                   (SELECT max(a2.id) FROM audit_log a2
+                     WHERE a2.client_id = $1
+                       AND a2.action = 'client.reactivated'
+                       AND (a2.actor LIKE 'partner_key:%'
+                            OR COALESCE(a2.detail->>'status', 'active') = 'active')),
+                   0
+               )
+        )",
+    )
+    .bind(client)
+    .fetch_one(&mut *conn)
+    .await
+}
+
 /// Suspends or reactivates a client: its keys stop (or work again) with the next request, since every request
 /// checks the account. Documents already accepted are still sent and reported (they are tax records). The
 /// partner's suspension and the `operator`'s are kept apart: the keys work only when neither holds, so a partner
-/// cannot lift what the operator imposed.
+/// cannot lift what the operator imposed. Carried-over pre-0020 operator suspensions keep `disabled = true` for
+/// rolling-upgrade compatibility with older API replicas; operator reactivation clears that legacy `disabled` bit
+/// too unless the partner holds its own un-reactivated suspension.
 pub async fn set_suspended_in(
     conn: &mut sqlx::PgConnection,
     st: &AppState,
@@ -407,15 +443,52 @@ pub async fn set_suspended_in(
     operator: bool,
     actor: &str,
 ) -> Result<bool, sqlx::Error> {
-    let sql = if operator {
-        "UPDATE clients SET operator_suspended = $2 WHERE id = $1 AND operator_suspended <> $2
-          RETURNING partner_id, disabled OR operator_suspended"
-    } else {
-        "UPDATE clients SET disabled = $2 WHERE id = $1 AND disabled <> $2 RETURNING partner_id, disabled OR operator_suspended"
+    // Lock the client row in its own statement before reading suspension ownership or updating flags.
+    // Under PostgreSQL Read Committed, a single UPDATE with a subquery takes its statement snapshot before
+    // waiting on a concurrent row lock and would miss audit rows committed by the lock holder.
+    let current: Option<(Option<Uuid>, bool, bool)> =
+        sqlx::query_as("SELECT partner_id, disabled, operator_suspended FROM clients WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(client)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((partner, disabled, operator_suspended)) = current else { return Ok(false) };
+    let (new_disabled, new_op) = match (operator, suspended) {
+        (true, true) => {
+            if operator_suspended {
+                return Ok(false);
+            }
+            (disabled, true)
+        }
+        (true, false) => {
+            if !operator_suspended && !(disabled && partner.is_none()) {
+                return Ok(false);
+            }
+            let keep_disabled =
+                if partner.is_none() || !disabled { false } else { partner_suspension_stands(conn, client).await? };
+            (keep_disabled, false)
+        }
+        (false, true) => {
+            let needs_partner_hold =
+                !disabled || (operator_suspended && !partner_suspension_stands(conn, client).await?);
+            if !needs_partner_hold {
+                return Ok(false);
+            }
+            (true, operator_suspended)
+        }
+        (false, false) => {
+            if !disabled {
+                return Ok(false);
+            }
+            (false, operator_suspended)
+        }
     };
-    let row: Option<(Option<Uuid>, bool)> =
-        sqlx::query_as(sql).bind(client).bind(suspended).fetch_optional(&mut *conn).await?;
-    let Some((partner, now_suspended)) = row else { return Ok(false) };
+    sqlx::query("UPDATE clients SET disabled = $2, operator_suspended = $3 WHERE id = $1")
+        .bind(client)
+        .bind(new_disabled)
+        .bind(new_op)
+        .execute(&mut *conn)
+        .await?;
+    let now_suspended = new_disabled || new_op;
     let action = if suspended { "client.suspended" } else { "client.reactivated" };
     let detail = json!({ "by": if operator { "operator" } else { "partner" },
                          "status": if now_suspended { "suspended" } else { "active" } });
@@ -427,19 +500,18 @@ pub async fn set_suspended_in(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewKey {
-    #[serde(default)]
-    scopes: Vec<String>,
+    scopes: Option<Vec<String>>,
     label: Option<String>,
 }
 
-/// Scopes a partner may put on a client key: known client scopes it was allowed to grant, each once.
-fn grantable(p: &Partner, scopes: &[String]) -> ApiResult<Vec<String>> {
+/// Scopes a partner may put on a client key: known client scopes it was allowed to grant (`allowed`), each once.
+fn grantable(allowed: &[String], scopes: &[String]) -> ApiResult<Vec<String>> {
     let mut out: Vec<String> = Vec::new();
     for s in scopes {
         if !SCOPES.contains(&s.as_str()) {
             return Err(ApiError::bad_request(format!("unknown scope; client key scopes are {}", SCOPES.join(", "))));
         }
-        if !p.grantable.contains(s) {
+        if !allowed.contains(s) {
             return Err(ApiError::forbidden(format!("this partner may not grant {s}")));
         }
         if !out.contains(s) {
@@ -447,6 +519,39 @@ fn grantable(p: &Partner, scopes: &[String]) -> ApiResult<Vec<String>> {
         }
     }
     Ok(out)
+}
+
+/// What the partner may grant now, read under a share lock on its row that the operator's `partner-set` waits for
+/// until this transaction ends: a key issued here is either narrowed by a concurrent narrowing (it commits first)
+/// or issued under the narrower grant (the narrowing committed first), never left wider.
+async fn grants_in(conn: &mut sqlx::PgConnection, p: &Partner) -> ApiResult<Vec<String>> {
+    let (allowed, disabled): (Vec<String>, bool) =
+        sqlx::query_as("SELECT grantable_scopes, disabled FROM partners WHERE id = $1 FOR SHARE")
+            .bind(p.partner_id)
+            .fetch_one(conn)
+            .await?;
+    if disabled {
+        return Err(refused(Some(&p.key_id), "partner disabled"));
+    }
+    Ok(allowed)
+}
+
+/// Locks the client's row (its key issues and rotations go one at a time) and counts its live keys (not revoked, or
+/// in a rotation's grace) in a statement of its own, so the count includes what the previous holder committed.
+async fn live_keys_in(conn: &mut sqlx::PgConnection, client: Uuid) -> Result<i64, sqlx::Error> {
+    sqlx::query("SELECT 1 FROM clients WHERE id = $1 FOR NO KEY UPDATE").bind(client).execute(&mut *conn).await?;
+    sqlx::query_scalar(
+        "SELECT count(*) FROM api_keys WHERE client_id = $1 AND (revoked_at IS NULL OR revoked_at > clock_timestamp())",
+    )
+    .bind(client)
+    .fetch_one(conn)
+    .await
+}
+
+fn too_many_keys() -> ApiError {
+    ApiError::conflict(format!(
+        "this client already has {MAX_LIVE_KEYS} live keys; revoke the ones no longer used first"
+    ))
 }
 
 async fn issue_key(
@@ -457,21 +562,11 @@ async fn issue_key(
 ) -> ApiResult<Response> {
     p.require("keys:write")?;
     let c = owned(&st, &p, &id).await?;
-    let scopes = grantable(&p, &b.scopes)?;
     let label = b.label.as_deref().map(|l| text(l, "label", 100)).transpose()?;
     let mut tx = st.db.begin().await?;
-    // The client's row serialises its key issues, so the count is exact.
-    let live: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM api_keys WHERE client_id = (SELECT id FROM clients WHERE id = $1 FOR UPDATE)
-            AND (revoked_at IS NULL OR revoked_at > now())",
-    )
-    .bind(c.0)
-    .fetch_one(&mut *tx)
-    .await?;
-    if live >= MAX_LIVE_KEYS {
-        return Err(ApiError::conflict(format!(
-            "this client already has {MAX_LIVE_KEYS} live keys; revoke the ones no longer used first"
-        )));
+    let scopes = grantable(&grants_in(&mut tx, &p).await?, &b.scopes.unwrap_or_default())?;
+    if live_keys_in(&mut tx, c.0).await? >= MAX_LIVE_KEYS {
+        return Err(too_many_keys());
     }
     let (key_id, key) = issue_key_in(&mut tx, &st, c.0, c.2, &scopes, label.as_deref(), &p.actor()).await?;
     tx.commit().await?;
@@ -577,8 +672,8 @@ pub async fn revoke_key_in(
     actor: &str,
 ) -> Result<Option<time::OffsetDateTime>, sqlx::Error> {
     let row: Option<(Uuid, time::OffsetDateTime)> = sqlx::query_as(
-        "UPDATE api_keys SET revoked_at = LEAST(coalesce(revoked_at, 'infinity'), now() + make_interval(secs => $3))
-          WHERE id = $1 AND ($2::uuid IS NULL OR client_id = $2) AND (revoked_at IS NULL OR revoked_at > now())
+        "UPDATE api_keys SET revoked_at = LEAST(coalesce(revoked_at, 'infinity'), clock_timestamp() + make_interval(secs => $3))
+          WHERE id = $1 AND ($2::uuid IS NULL OR client_id = $2) AND (revoked_at IS NULL OR revoked_at > clock_timestamp())
           RETURNING client_id, revoked_at",
     )
     .bind(key_id)
@@ -597,8 +692,7 @@ pub async fn revoke_key_in(
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Rotation {
-    #[serde(default)]
-    grace_seconds: u64,
+    grace_seconds: Option<u64>,
 }
 
 /// A new key with the old one's scopes and label; the old one keeps working `grace_seconds` (at most 7 days). A key
@@ -617,14 +711,21 @@ async fn rotate_key(
     } else {
         serde_json::from_slice(&body).map_err(|e| ApiError::bad_request(format!("body: {e}")))?
     };
-    if r.grace_seconds > MAX_GRACE_SECS {
+    let grace = r.grace_seconds.unwrap_or(0);
+    if grace > MAX_GRACE_SECS {
         return Err(ApiError::bad_request(format!("grace_seconds is at most {MAX_GRACE_SECS}")));
     }
     let mut tx = st.db.begin().await?;
+    let allowed = grants_in(&mut tx, &p).await?;
+    // With a grace period both keys work for a while: one more live key, within the client's cap. Without one the
+    // old key ends at once, so a client at the cap may still rotate.
+    if live_keys_in(&mut tx, c.0).await? >= MAX_LIVE_KEYS && grace > 0 {
+        return Err(too_many_keys());
+    }
     // Locked: a concurrent rotation of the same key waits here and then finds it being replaced.
     let old: Option<(Vec<String>, Option<String>, bool)> = sqlx::query_as(
         "SELECT scopes, label, revoked_at IS NOT NULL FROM api_keys
-          WHERE id = $1 AND client_id = $2 AND (revoked_at IS NULL OR revoked_at > now()) FOR UPDATE",
+          WHERE id = $1 AND client_id = $2 AND (revoked_at IS NULL OR revoked_at > clock_timestamp()) FOR UPDATE",
     )
     .bind(&key_id)
     .bind(c.0)
@@ -637,10 +738,9 @@ async fn rotate_key(
         ));
     }
     // The operator may have narrowed what this partner grants since: a rotation never keeps a wider key alive.
-    let scopes = grantable(&p, &scopes)?;
-    let until = revoke_key_in(&mut tx, &st, Some(c.0), &key_id, r.grace_seconds, &p.actor())
-        .await?
-        .ok_or_else(ApiError::not_found)?;
+    let scopes = grantable(&allowed, &scopes)?;
+    let until =
+        revoke_key_in(&mut tx, &st, Some(c.0), &key_id, grace, &p.actor()).await?.ok_or_else(ApiError::not_found)?;
     let (new_id, key) = issue_key_in(&mut tx, &st, c.0, c.2, &scopes, label.as_deref(), &p.actor()).await?;
     tx.commit().await?;
     st.wake.notify_one();
@@ -1003,7 +1103,7 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String]) -> Result<String, St
                     "UPDATE api_keys k SET scopes = ARRAY(SELECT s FROM unnest(k.scopes) WITH ORDINALITY u(s, i)
                                                           WHERE s = ANY($2) ORDER BY i)
                        FROM clients c WHERE c.id = k.client_id AND c.partner_id = $1
-                        AND (k.revoked_at IS NULL OR k.revoked_at > now()) AND NOT (k.scopes <@ $2)",
+                        AND (k.revoked_at IS NULL OR k.revoked_at > clock_timestamp()) AND NOT (k.scopes <@ $2)",
                 )
                 .bind(id)
                 .bind(scope_list(Some(value), &SCOPES)?)

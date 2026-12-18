@@ -101,22 +101,23 @@ pub const BUILD_DELAY_SECS: i64 = 2 * 3600;
 /// Queues last month's report once (called daily).
 pub async fn schedule(st: &AppState) -> Result<(), sqlx::Error> {
     let mut tx = st.db.begin().await?;
-    schedule_in(&mut tx).await?;
+    schedule_in(&mut tx, &st.cfg.peppol_reporting_receiver).await?;
     tx.commit().await?;
     st.wake.notify_one();
     Ok(())
 }
 
-/// [`schedule`] in the caller's transaction: the period row and its job together, or neither (a period row
-/// without a job is never sent); a period already queued is left alone. Last month by the database's clock (UTC),
-/// not this worker's; built [`BUILD_DELAY_SECS`] later.
-pub async fn schedule_in(tx: &mut sqlx::PgConnection) -> Result<bool, sqlx::Error> {
+/// [`schedule`] in the caller's transaction: the period row (with its locked reporting receiver) and its job
+/// together, or neither (a period row without a job is never sent); a period already queued is left alone. Last
+/// month by the database's clock (UTC), not this worker's; built [`BUILD_DELAY_SECS`] later.
+pub async fn schedule_in(tx: &mut sqlx::PgConnection, receiver: &str) -> Result<bool, sqlx::Error> {
     let id = Uuid::new_v4();
     let fresh = sqlx::query(
-        "INSERT INTO peppol_reports (id, period) VALUES ($1, to_char((now() AT TIME ZONE 'UTC') - interval '1 month', 'YYYY-MM'))
+        "INSERT INTO peppol_reports (id, period, receiver) VALUES ($1, to_char((now() AT TIME ZONE 'UTC') - interval '1 month', 'YYYY-MM'), $2)
          ON CONFLICT (period) DO NOTHING",
     )
     .bind(id)
+    .bind(receiver)
     .execute(&mut *tx)
     .await?
     .rows_affected()
@@ -128,63 +129,125 @@ pub async fn schedule_in(tx: &mut sqlx::PgConnection) -> Result<bool, sqlx::Erro
 }
 
 /// Builds and sends both reports for a queued period. A database that does not answer is a retry, never "sent";
-/// the period is marked sent in the transaction that ends the job.
+/// each report's delivery is recorded under the job's lease alongside the reporting receiver so a retry after
+/// EUSR fails transiently does not re-send an already delivered TSR and cannot split the pair across receivers if
+/// `PEPPOL_REPORTING_RECEIVER` changes mid-flight. The period is marked sent in the transaction that ends the job.
 pub async fn send(st: &AppState, job: &crate::jobs::Job) -> Outcome {
     let id = job.ref_id;
-    let row: Option<(String, Option<time::OffsetDateTime>)> =
-        match sqlx::query_as("SELECT period, sent_at FROM peppol_reports WHERE id = $1")
-            .bind(id)
-            .fetch_optional(&st.db)
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => return crate::jobs::db(e),
-        };
-    let Some((period, None)) = row else { return Outcome::Done };
+    #[allow(clippy::type_complexity)]
+    let row: Option<(
+        String,
+        Option<time::OffsetDateTime>,
+        Option<time::OffsetDateTime>,
+        Option<time::OffsetDateTime>,
+        Option<String>,
+    )> = match sqlx::query_as(
+        "SELECT period, sent_at, tsr_sent_at, eusr_sent_at, receiver FROM peppol_reports WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&st.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return crate::jobs::db(e),
+    };
+    let Some((period, None, tsr_sent_at, eusr_sent_at, saved_receiver)) = row else { return Outcome::Done };
     let (tsr, eusr) = match build(st, &period).await {
         Ok(v) => v,
         Err(e) => return Outcome::Retry(e),
     };
     let sender = Id::participant(&format!("0242:{}", st.spid));
-    let receiver = Id::participant(&st.cfg.peppol_reporting_receiver);
-    for (xml, doctype, ns, root) in [
-        (tsr, reporting::tsr_document_type(), reporting::TSR_NS, "TransactionStatisticsReport"),
-        (eusr, reporting::eusr_document_type(), reporting::EUSR_NS, "EndUserStatisticsReport"),
+    let receiver_str = saved_receiver.as_deref().unwrap_or(&st.cfg.peppol_reporting_receiver);
+    let receiver = Id::participant(receiver_str);
+    for (xml, doctype, ns, root, already_sent, col) in [
+        (
+            tsr,
+            reporting::tsr_document_type(),
+            reporting::TSR_NS,
+            "TransactionStatisticsReport",
+            tsr_sent_at.is_some(),
+            "tsr_sent_at",
+        ),
+        (
+            eusr,
+            reporting::eusr_document_type(),
+            reporting::EUSR_NS,
+            "EndUserStatisticsReport",
+            eusr_sent_at.is_some(),
+            "eusr_sent_at",
+        ),
     ] {
-        let h = Header {
-            sender: sender.clone(),
-            receiver: receiver.clone(),
-            document_type: doctype.clone(),
-            process: reporting::process(),
-            // Stable per period and report, so a retry after a lost receipt is recognisable.
-            instance_id: Uuid::new_v5(&id, root.as_bytes()).to_string(),
-            standard: ns.into(),
-            type_version: if root.starts_with("End") { "1.1" } else { "1.0" }.into(),
-            doc_type: root.into(),
-            created: crate::rfc3339(time::OffsetDateTime::now_utc()),
-            country_c1: Some("AE".into()),
-            mls_to: None,
-            mls_type: None,
+        if already_sent {
+            continue;
+        }
+        let already_accepted = match transport::accepted(st, (id, root)).await {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(transport::AcceptanceError::Db(e)) => return crate::jobs::db(e),
+            Err(transport::AcceptanceError::Vault(e)) => {
+                tracing::error!(error = %e, %id, transmission = root, "could not open stored receipt acceptance");
+                return Outcome::Retry("stored receipt acceptance cannot be opened".into());
+            }
         };
-        let sent = transport::send(
-            st,
-            (id, root),
-            &sender,
-            &receiver,
-            &doctype,
-            &reporting::process(),
-            sbdh::wrap(&h, &xml).into_bytes(),
-        )
-        .await;
-        // A duplicate notice: the network has this report, unless the receiver refused it before (then it is final).
-        if let Err(e) = crate::jobs::duplicate(st, (id, root), sent).await {
-            return e.into();
+        if !already_accepted {
+            let h = Header {
+                sender: sender.clone(),
+                receiver: receiver.clone(),
+                document_type: doctype.clone(),
+                process: reporting::process(),
+                // Stable per period and report, so a retry after a lost receipt is recognisable.
+                instance_id: Uuid::new_v5(&id, root.as_bytes()).to_string(),
+                standard: ns.into(),
+                type_version: if root.starts_with("End") { "1.1" } else { "1.0" }.into(),
+                doc_type: root.into(),
+                created: crate::rfc3339(time::OffsetDateTime::now_utc()),
+                country_c1: Some("AE".into()),
+                mls_to: None,
+                mls_type: None,
+            };
+            let sent = transport::send(
+                st,
+                (id, root),
+                &sender,
+                &receiver,
+                &doctype,
+                &reporting::process(),
+                sbdh::wrap(&h, &xml).into_bytes(),
+            )
+            .await;
+            // A duplicate notice: the network has this report, unless the receiver refused it before (then it is final).
+            if let Err(e) = crate::jobs::duplicate(st, (id, root), sent).await {
+                return e.into();
+            }
+        }
+        if col == "tsr_sent_at" {
+            let checkpointed = async {
+                let mut tx = st.db.begin().await?;
+                crate::jobs::fence(&mut tx, job).await?;
+                sqlx::query(
+                    "UPDATE peppol_reports SET tsr_sent_at = COALESCE(tsr_sent_at, now()), receiver = COALESCE(receiver, $2) WHERE id = $1",
+                )
+                .bind(id)
+                .bind(receiver_str)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await
+            };
+            if let Err(e) = checkpointed.await {
+                return crate::jobs::db(e);
+            }
         }
     }
     let recorded = async {
         let mut tx = st.db.begin().await?;
         crate::jobs::fence_done(&mut tx, job).await?;
-        sqlx::query("UPDATE peppol_reports SET sent_at = now() WHERE id = $1").bind(id).execute(&mut *tx).await?;
+        sqlx::query(
+            "UPDATE peppol_reports SET tsr_sent_at = COALESCE(tsr_sent_at, now()), eusr_sent_at = COALESCE(eusr_sent_at, now()), receiver = COALESCE(receiver, $2), sent_at = now() WHERE id = $1",
+        )
+        .bind(id)
+        .bind(receiver_str)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await
     };
     match recorded.await {

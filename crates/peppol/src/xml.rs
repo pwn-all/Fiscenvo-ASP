@@ -22,7 +22,7 @@ const MAX_ATTRS: usize = 256;
 /// handful of short URIs).
 pub const MAX_NS_DECLS: usize = 256;
 pub const MAX_NS_LEN: usize = 512;
-/// Nodes (elements, text runs, comments) per document. A node costs about 200 bytes against 4 bytes of input
+/// Nodes (elements and text runs) per document. A node costs about 200 bytes against 4 bytes of input
 /// (`<a/>`), so the count, not the input size, bounds memory. 500 000 covers invoices with thousands of lines;
 /// envelopes and SMP answers use far lower limits ([`Document::parse_limited`]).
 pub const MAX_NODES: usize = 500_000;
@@ -31,8 +31,26 @@ pub const MAX_NODES: usize = 500_000;
 #[error("XML: {0}")]
 pub struct XmlError(pub String);
 
+/// Caps a reflected token (prefix, element/attribute/entity name) in parser errors so adversarial input cannot
+/// inflate error messages or HTTP responses.
+fn brief(s: &str) -> String {
+    const MAX: usize = 128;
+    let mut chars = s.chars();
+    let taken: String = chars.by_ref().take(MAX).collect();
+    if chars.next().is_some() { format!("{taken}…") } else { taken }
+}
+
+/// Caps the full error message (covers external parser errors such as mismatched end tags too).
+fn capped(m: impl Into<String>) -> XmlError {
+    const MAX: usize = 256;
+    let s = m.into();
+    let mut chars = s.chars();
+    let taken: String = chars.by_ref().take(MAX).collect();
+    if chars.next().is_some() { XmlError(format!("{taken}…")) } else { XmlError(s) }
+}
+
 fn err<T>(m: impl Into<String>) -> Result<T, XmlError> {
-    Err(XmlError(m.into()))
+    Err(capped(m))
 }
 
 pub type NodeId = usize;
@@ -64,7 +82,6 @@ pub struct Element {
 pub enum Kind {
     Element(Element),
     Text(String),
-    Comment,
 }
 
 #[derive(Debug, Clone)]
@@ -129,12 +146,12 @@ fn reference(name: &str) -> Result<char, XmlError> {
             "amp" => Ok('&'),
             "apos" => Ok('\''),
             "quot" => Ok('"'),
-            _ => err(format!("undefined entity &{name};")),
+            _ => err(format!("undefined entity &{};", brief(name))),
         };
     };
     code.and_then(char::from_u32)
         .filter(|c| is_xml_char(*c))
-        .ok_or_else(|| XmlError(format!("bad character reference &{name};")))
+        .ok_or_else(|| capped(format!("bad character reference &{};", brief(name))))
 }
 
 /// XML 1.0 (Fifth Edition) §2.3 NameStartChar, without ':' (namespaces split it off).
@@ -160,7 +177,7 @@ fn split_qname(q: &str) -> Result<(Option<String>, String), XmlError> {
     match q.split_once(':') {
         Some((p, l)) if ncname(p) && ncname(l) => Ok((Some(p.to_string()), l.to_string())),
         None if ncname(q) => Ok((None, q.to_string())),
-        _ => err(format!("bad name {q:?}")),
+        _ => err(format!("bad name {:?}", brief(q))),
     }
 }
 
@@ -195,14 +212,14 @@ impl Document {
         let mut decls_total = 0usize;
         loop {
             let start = reader.buffer_position() as usize + offset;
-            let ev = reader.read_event().map_err(|e| XmlError(format!("{e} at byte {}", reader.error_position())))?;
+            let ev = reader.read_event().map_err(|e| capped(format!("{e} at byte {}", reader.error_position())))?;
             match ev {
                 Event::Decl(d) => {
                     if seen_markup {
                         return err("XML declaration must come first");
                     }
                     if let Some(enc) = d.encoding() {
-                        let enc = enc.map_err(|e| XmlError(e.to_string()))?;
+                        let enc = enc.map_err(|e| capped(e.to_string()))?;
                         if !enc.eq_ignore_ascii_case("utf-8") {
                             return err("only UTF-8 documents are accepted");
                         }
@@ -225,7 +242,7 @@ impl Document {
                     let mut attrs_iter = e.attributes();
                     attrs_iter.with_checks(true);
                     for a in attrs_iter {
-                        let a = a.map_err(|e| XmlError(e.to_string()))?;
+                        let a = a.map_err(|e| capped(e.to_string()))?;
                         let key = a.key.as_ref();
                         check_chars(&a.value)?;
                         let value = unescape(&a.value, true)?;
@@ -236,13 +253,13 @@ impl Document {
                             ns_decls.push((None, Arc::from(value)));
                         } else if let Some(p) = key.strip_prefix("xmlns:") {
                             if !ncname(p) {
-                                return err(format!("bad namespace prefix {p:?}"));
+                                return err(format!("bad namespace prefix {:?}", brief(p)));
                             }
                             if value.is_empty() {
-                                return err(format!("prefix {p} cannot be undeclared"));
+                                return err(format!("prefix {} cannot be undeclared", brief(p)));
                             }
                             if p == "xmlns" || (p == "xml") != (value == XML_NS) || value == XMLNS_NS {
-                                return err(format!("reserved prefix or namespace misuse: {p}"));
+                                return err(format!("reserved prefix or namespace misuse: {}", brief(p)));
                             }
                             ns_decls.push((Some(p.to_string()), Arc::from(value)));
                         } else {
@@ -281,16 +298,16 @@ impl Document {
                             None => None,
                             Some(p) => Some(
                                 resolve_in(&nodes, id, Some(p))?
-                                    .ok_or_else(|| XmlError(format!("undeclared prefix {p}")))?,
+                                    .ok_or_else(|| capped(format!("undeclared prefix {}", brief(p))))?,
                             ),
                         };
                         if attrs.iter().any(|a| a.ns == ans && a.local == l) {
-                            return err(format!("duplicate attribute {l}"));
+                            return err(format!("duplicate attribute {}", brief(&l)));
                         }
                         attrs.push(Attr { prefix: p, local: l, ns: ans, value });
                     }
                     if prefix.is_some() && ns.is_none() {
-                        return err(format!("undeclared prefix {}", prefix.unwrap_or_default()));
+                        return err(format!("undeclared prefix {}", brief(prefix.as_deref().unwrap_or_default())));
                     }
                     if let Kind::Element(el) = &mut nodes[id].kind {
                         el.ns = ns;
@@ -329,15 +346,11 @@ impl Document {
                     }
                     text(&mut nodes, &stack, &t, true, max_nodes)?;
                 }
+                // Checked and dropped: nothing reads comments (canonicalisation leaves them out), so a flood of them
+                // builds no nodes, and the text on either side is one run, as canonicalisation writes it.
                 Event::Comment(c) => {
                     check_chars(&c)?;
                     seen_markup = true;
-                    if let Some(&p) = stack.last() {
-                        let id = nodes.len();
-                        room(&nodes, max_nodes)?;
-                        nodes.push(Node { parent: Some(p), kind: Kind::Comment });
-                        push_child(&mut nodes, p, id);
-                    }
                 }
                 Event::Eof => break,
             }
@@ -410,7 +423,6 @@ impl Document {
         match &self.nodes[id].kind {
             Kind::Text(t) => out.push_str(t),
             Kind::Element(e) => e.children.iter().for_each(|c| self.collect_text(*c, out)),
-            Kind::Comment => {}
         }
     }
 
@@ -501,23 +513,24 @@ fn resolve_in(nodes: &[Node], id: NodeId, prefix: Option<&str>) -> Result<Option
 
 /// The start tags of `s`, at most one per element: a "<" not followed by "/", "!" or "?", outside comments, CDATA
 /// sections and processing instructions (whose "<" are no nodes). Never more than the elements the parser builds.
+/// The end is looked for after the opening, so `<!-->` opens a comment rather than closing one.
 fn start_tags(s: &str) -> usize {
     let mut n = 0;
     let mut rest = s;
     while let Some(i) = rest.find('<') {
         rest = &rest[i + 1..];
-        let end = if rest.starts_with("!--") {
-            "-->"
-        } else if rest.starts_with("![CDATA[") {
-            "]]>"
-        } else if rest.starts_with('?') {
-            "?>"
+        let (body, end) = if let Some(b) = rest.strip_prefix("!--") {
+            (b, "-->")
+        } else if let Some(b) = rest.strip_prefix("![CDATA[") {
+            (b, "]]>")
+        } else if let Some(b) = rest.strip_prefix('?') {
+            (b, "?>")
         } else {
             n += usize::from(!rest.starts_with(['/', '!']));
             continue;
         };
-        match rest.find(end) {
-            Some(j) => rest = &rest[j + end.len()..],
+        match body.find(end) {
+            Some(j) => rest = &body[j + end.len()..],
             None => break,
         }
     }
@@ -702,14 +715,27 @@ mod tests {
             ("<r><![CDATA[<<<<<a<b>]]></r>", 2),
             ("<!-- a < b < c <d/> --><r/>", 1),
             ("<?xml version=\"1.0\" encoding=\"UTF-8\"?><r><a/><b/></r>", 3),
-            ("<r><!--<x/><y/>--><a/></r>", 3),
+            ("<r><!--<x/><y/>--><a/></r>", 2),
+            // A comment may begin with ">": it ends at the "-->" after its opening, not at "<!-->".
+            ("<r><!--><x/><y/>--><a/></r>", 2),
         ] {
             let d = Document::parse_limited(xml, nodes).unwrap_or_else(|e| panic!("{xml}: {e}"));
             assert_eq!(d.nodes.len(), nodes, "{xml}");
         }
         // Elements are still counted after a CDATA section or a comment.
         assert!(Document::parse_limited("<r><![CDATA[x]]><a/><a/><a/></r>", 3).is_err());
-        assert!(Document::parse_limited("<r><!--x--><a/><a/></r>", 3).is_err());
+        assert!(Document::parse_limited("<r><!--x--><a/><a/></r>", 2).is_err());
+    }
+
+    #[test]
+    fn comments_build_no_nodes_and_the_text_around_one_is_one_run() {
+        // A flood of empty comments costs one scan, not a node each (it was refused only after building
+        // MAX_NODES of them).
+        let flood = format!("<r>{}</r>", "<!---->".repeat(MAX_NODES + 1));
+        assert_eq!(Document::parse(&flood).expect("comments only").nodes.len(), 1);
+        let d = Document::parse("<r>a<!-- x -->b<s/></r>").unwrap();
+        assert_eq!(d.nodes.len(), 3, "r, the text \"ab\", s");
+        assert_eq!(d.text(d.root), "ab");
     }
 
     #[test]
@@ -723,5 +749,21 @@ mod tests {
         assert_eq!(d.el(z).ns, None);
         assert_eq!(d.resolve(z, None), None);
         assert_eq!(d.in_scope(z), vec![(Some("p"), "urn:p")]);
+    }
+
+    #[test]
+    fn parser_errors_bound_reflected_input() {
+        let huge = "a".repeat(256 * 1024);
+        for xml in [
+            format!("<{huge}:Invoice/>"),
+            format!("<r {huge}:a=\"1\"/>"),
+            format!("<r xmlns:{huge}=\"\"/>"),
+            format!("<r>&{huge};</r>"),
+            format!("<{huge}></other>"),
+            format!("<{huge}::bad/>"),
+        ] {
+            let err = Document::parse(&xml).unwrap_err();
+            assert!(err.0.len() <= 512, "error reflected unbounded input ({} bytes): {:.120}", err.0.len(), err.0);
+        }
     }
 }

@@ -97,7 +97,7 @@ service's own checks catch every one of them; the test fails if one is caught on
 | RW-31 | signed **EBMS:4001 DuplicateDetected** for our repeat [phase4-402] | after an attempt without an answer (the receipt was lost) or with an unsigned error: `sent`, the signed notice kept as evidence; after an attempt the receiver refused with a signed error: final, with the reason. The refusal is recorded by message when it arrives: it holds after the database failed before the attempt was recorded, after the operator's `document-retry` once the job history is gone, and for each monthly report apart | `rw30_…`, `rw31_…` |
 | RW-32 | unsigned errors, HTTP 5xx pages, HTML with 200, half answers, resets, hangs | retried with backoff, never final, never evidence | `chaos::a_receiving_access_point_that_is_down_…`, `owasp_api_top10::api10_…` |
 | RW-33 | the receiver's certificate expired (its SMP still publishes it) | retried until it renews (2–3 days of attempts), not failed at once | `chaos::a_receivers_expired_certificate_…` |
-| RW-34 | the receiver renewed or rotated its certificate before our cached SMP answer expired: EBMS:0102, or answers signed with its new key | retried; the cached SMP answer is dropped, so the next attempt uses the certificate its SMP publishes now | `rw34_…`, `discovery::a_receiver_whose_cached_certificate_expired_…` |
+| RW-34 | the receiver renewed or rotated its certificate before our cached SMP answer expired: EBMS:0102, or answers signed with its new key | retried; the cached SMP answer is dropped on EBMS:0102 and marked due for refresh on unreadable or unsigned answers (preserving stale-if-error during an SMP outage) | `rw34_…`, `discovery::a_receiver_whose_cached_certificate_expired_…` |
 
 ## SMP and SML answers
 

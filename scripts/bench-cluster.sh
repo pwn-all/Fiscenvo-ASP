@@ -59,7 +59,7 @@ for w in $WORKERS; do
     --template crates/asp/tests/fixtures/invoice.xml --count "$COUNT" --concurrency "$CONCURRENCY" \
     --listen 0.0.0.0:18999 --hook-base "http://$GW:18999" --metrics "$METRICS" --timeout 1800)
   BUSY=$(cpu_busy)
-  echo "$R" | python3 -c "import json,sys; d=json.load(sys.stdin); d['workers']=$w; d['worker_cpus']='${WORKER_CPUS:-unlimited}'; d['cpu_busy_percent']=$BUSY; print(json.dumps(d))" | tee -a "$OUT"
+  echo "$R" | python3 -c 'import json,sys; d=json.load(sys.stdin); d["workers"]=int(sys.argv[1]); d["worker_cpus"]=sys.argv[2]; d["cpu_busy_percent"]=int(sys.argv[3]); print(json.dumps(d))' "$w" "${WORKER_CPUS:-unlimited}" "$BUSY" | tee -a "$OUT"
 done
 idle
 echo "== inbound AS4: $INBOUND messages to 2 AP replicas" >&2

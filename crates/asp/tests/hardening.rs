@@ -97,7 +97,16 @@ fn each_production_compose_service_gets_only_its_own_secrets() {
             "{name}: its own files"
         );
         assert_eq!(body.matches("ASP_SECRETS_DIR}/").count(), 2, "{name}: no other service's secrets");
+        // A service's own environment replaces the anchor's: production stays forced.
+        assert!(!body.contains("environment:") || body.contains("PEPPOL_STAGE: production"), "{name}");
+        // The migration's session lock needs PostgreSQL itself, whatever the shared settings say about PgBouncer.
+        assert_eq!(name == "prod-migrate", body.contains("DATABASE_PGBOUNCER: \"off\""), "{name}");
     }
+    // Compose interpolates all services before applying `--profile prod`, so dev-only services must not use `:?`.
+    assert!(
+        !compose.lines().any(|l| !l.trim_start().starts_with('#') && l.contains(":?")),
+        "no `:?` interpolation that breaks `--profile prod` without dev vars"
+    );
 }
 
 #[test]
@@ -141,7 +150,120 @@ fn every_kubernetes_workload_meets_the_restricted_pod_security_standard() {
                 assert!(!doc.contains(never), "{f}: {never}");
             }
             assert!(doc.contains("resources:") && doc.contains("limits:"), "{f}: resource limits");
+            if doc.lines().any(|l| l == "kind: Job") {
+                assert!(doc.contains("activeDeadlineSeconds:"), "{f}: Job sets activeDeadlineSeconds");
+            }
         }
     }
     assert!(workloads >= 5, "found the workloads ({workloads})");
+}
+
+#[test]
+fn shell_scripts_guard_host_names_and_unpacking_and_pass_python_args_via_argv() {
+    let hosts = read("scripts/hosts/asp-hosts.sh");
+    let known = hosts.lines().find(|l| l.starts_with("known()")).expect("known() in asp-hosts.sh");
+    let guard = hosts.lines().find(|l| l.contains("partition | slow)")).expect("partition/slow guard in asp-hosts.sh");
+    // Under `set -e`, `known A && known B` does not exit when A fails; `known A; known B` does, and `"a b"` must fail.
+    let script = format!(
+        "set -euo pipefail\nHOSTS='a b c'\n{known}\n\
+         if known 'a b' 2>/dev/null; then echo SPACE_ACCEPTED; exit 1; fi\n\
+         check() {{ local kind=$1; shift; {guard}; echo REACHED; }}\n\
+         check partition driver 'c;id'\n"
+    );
+    let out = std::process::Command::new("bash").args(["-c", &script]).output().expect("run bash");
+    let combined = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success(), "unknown first host must exit non-zero: {combined}");
+    assert!(!combined.contains("SPACE_ACCEPTED") && !combined.contains("REACHED"), "{combined}");
+
+    let bh = read("scripts/bench-hosts.sh");
+    let bc = read("scripts/bench-cluster.sh");
+    assert!(
+        !bh.contains("latency_ms=$LATENCY_MS") && bh.contains("float(sys.argv[4])"),
+        "bench-hosts parses latency as float via sys.argv"
+    );
+    assert!(!bc.contains("d['workers']=$w") && bc.contains("int(sys.argv[1])"), "bench-cluster uses sys.argv");
+
+    let ov = read("scripts/official-validate.sh");
+    assert!(ov.contains("[ -d \"$CACHE/$z\" ] || { echo"), "official-validate verifies directory after mv fallback");
+}
+
+#[test]
+fn compose_external_images_and_ci_rust_toolchains_are_pinned() {
+    let compose = read("docker-compose.yml");
+    let mut external = 0;
+    for line in compose.lines().map(str::trim).filter(|l| l.starts_with("image:")) {
+        let img = line.trim_start_matches("image:").split_whitespace().next().unwrap_or("");
+        if img.starts_with("fiscenvo-asp:") || img.starts_with("${ASP_IMAGE") {
+            continue;
+        }
+        external += 1;
+        assert!(img.contains("@sha256:"), "compose external image must be pinned by digest: {line}");
+    }
+    assert!(external >= 4, "checked postgres, alpine, minio and pgbouncer ({external})");
+
+    let ci = read(".github/workflows/ci.yml");
+    assert!(ci.contains("RUST_VERSION:"), "ci.yml pins stable Rust version");
+    assert!(ci.contains("RUST_NIGHTLY:"), "ci.yml pins nightly Rust version");
+    assert!(!ci.contains("rustup toolchain install stable"), "no unpinned stable channel in ci.yml");
+    assert!(!ci.contains("rustup toolchain install nightly"), "no unpinned nightly channel in ci.yml");
+    assert!(!ci.contains("--object-format=sha256"), "ci.yml must detect SHA-256 vs SHA-1 from GITHUB_SHA");
+    assert!(
+        ci.contains("obj_fmt=sha256") && ci.contains("obj_fmt=sha1"),
+        "ci.yml handles both SHA-256 and SHA-1 repos"
+    );
+
+    let sec = read(".github/workflows/security.yml");
+    assert!(!sec.contains("--object-format=sha256"), "security.yml must detect SHA-256 vs SHA-1 from GITHUB_SHA");
+    assert!(
+        sec.contains("obj_fmt=sha256") && sec.contains("obj_fmt=sha1"),
+        "security.yml handles both SHA-256 and SHA-1 repos"
+    );
+
+    let rel = read(".github/workflows/release.yml");
+    assert!(
+        rel.contains("MUSL_BUILDER_IMAGE: public.ecr.aws/docker/library/rust:1.100.1-alpine@sha256:"),
+        "release.yml pins musl builder by version and digest"
+    );
+    assert!(
+        rel.contains("BUILDKIT_IMAGE: moby/buildkit:") && rel.contains("@sha256:"),
+        "release.yml pins BuildKit image by digest"
+    );
+    assert!(rel.contains("needs: [identity, linux, image]"), "image-publish waits for linux archive builds");
+    let sign_pos = rel.find("cosign sign --yes --recursive \"${IMAGE}@${DIGEST}\"").expect("recursive digest sign");
+    let verify_pos = rel.find("cosign verify \"${IMAGE}@${DIGEST}\"").expect("immutable digest verify");
+    let promote_pos = rel.find("docker buildx imagetools create --prefer-index=false").expect("tag promotion");
+    assert!(
+        sign_pos < verify_pos && verify_pos < promote_pos,
+        "sign and verify immutable digest before promoting tags"
+    );
+    assert!(rel.contains("obj_fmt=sha256") && rel.contains("obj_fmt=sha1"), "handles both SHA-256 and SHA-1 repos");
+}
+
+#[test]
+fn systemd_scaled_units_isolate_users_and_install_docs_never_source_env_through_sh() {
+    for (unit, user, env, ops_addr) in [
+        ("deploy/systemd/fiscenvo-asp.service", "fiscenvo-asp", "/etc/fiscenvo-asp/asp.env", None),
+        ("deploy/systemd/asp-api.service", "asp-api", "/etc/fiscenvo-asp/api.env", Some("127.0.0.1:9091")),
+        ("deploy/systemd/asp-ap.service", "asp-ap", "/etc/fiscenvo-asp/ap.env", Some("127.0.0.1:9092")),
+        ("deploy/systemd/asp-smp.service", "asp-smp", "/etc/fiscenvo-asp/smp.env", Some("127.0.0.1:9093")),
+        ("deploy/systemd/asp-worker.service", "asp-worker", "/etc/fiscenvo-asp/worker.env", Some("127.0.0.1:9094")),
+    ] {
+        let text = read(unit);
+        assert!(text.contains(&format!("User={user}\n")), "{unit}: User={user}");
+        assert!(text.contains(&format!("Group={user}\n")), "{unit}: Group={user}");
+        assert!(text.contains(&format!("EnvironmentFile={env}\n")), "{unit}: EnvironmentFile={env}");
+        if let Some(addr) = ops_addr {
+            assert!(
+                text.contains(&format!("Environment=OPS_ADDR={addr}\n")),
+                "{unit}: distinct default OPS_ADDR={addr}"
+            );
+        }
+    }
+    for doc in ["docs/INSTALL.md", "deploy/systemd/INSTALL.txt"] {
+        let text = read(doc);
+        assert!(!text.contains(". /etc/fiscenvo-asp/asp.env"), "{doc}: must not source env file via sh");
+        assert!(text.contains("systemd-run --pipe --wait"), "{doc}: migrate uses systemd-run EnvironmentFile");
+    }
+    let kustomize = read("deploy/k8s/kustomization.yaml");
+    assert!(kustomize.contains("newTag: \"0.1.0-beta\""), "kustomization.yaml matches published beta tag");
 }

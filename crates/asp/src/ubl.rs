@@ -13,6 +13,10 @@ pub const CAC: &str = "urn:oasis:names:specification:ubl:schema:xsd:CommonAggreg
 pub const BILLING: &str = "urn:peppol:pint:billing-1@ae-1";
 pub const SELF_BILLING: &str = "urn:peppol:pint:selfbilling-1@ae-1";
 pub const UAE_TIN_SCHEME: &str = "0235";
+/// Maximum byte length of header identifiers reflected in document views and Peppol envelopes
+/// (`CustomizationID`, `ProfileID`, `ID`, `UUID`). PINT AE values are well under 128 bytes.
+pub const MAX_HEADER_ID_BYTES: usize = 512;
+
 /// XML white space: the only characters the schema's whiteSpace facets and XPath normalize-space() remove
 /// (`str::trim` also removes U+00A0 and the like).
 pub const WS: [char; 4] = [' ', '\t', '\n', '\r'];
@@ -25,7 +29,12 @@ pub struct Violation {
 }
 
 fn fatal(rule: &str, message: impl Into<String>) -> Violation {
-    Violation { rule: rule.into(), severity: "fatal", message: message.into() }
+    const MAX: usize = 512;
+    let s = message.into();
+    let mut chars = s.chars();
+    let taken: String = chars.by_ref().take(MAX).collect();
+    let message = if chars.next().is_some() { format!("{taken}…") } else { s };
+    Violation { rule: rule.into(), severity: "fatal", message }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -170,6 +179,7 @@ fn not_decimal(doc: &Document) -> Vec<String> {
         .map(|n| doc.el(n).local.clone())
         .collect();
     bad.dedup();
+    bad.truncate(16);
     bad
 }
 
@@ -209,6 +219,12 @@ pub fn submission_endpoints(u: &Ubl) -> Result<(), Violation> {
             format!(
                 "Submission requires a UAE receiver under scheme 0235 with a 10-digit TIN or a MoF predefined buyer endpoint, not {r:?}"
             ),
+        ));
+    }
+    if u.currency != "AED" && u.aed_total_incl_vat.is_none() {
+        return Err(fatal(
+            "asp-btae-20",
+            "Foreign-currency submissions require BTAE-20 (DocumentTypeCode \"aedtotal-incl-vat\") with a decimal DocumentDescription",
         ));
     }
     Ok(())
@@ -255,6 +271,13 @@ pub fn parse(xml: &str) -> Result<(Ubl, Document), Vec<Violation>> {
     let transaction_flags = t("ProfileExecutionID");
     let number = t("ID").unwrap_or_default();
     let uuid = t("UUID").unwrap_or_default();
+    for (field, value) in
+        [("CustomizationID", &customization_id), ("ProfileID", &profile_id), ("ID", &number), ("UUID", &uuid)]
+    {
+        if value.len() > MAX_HEADER_ID_BYTES {
+            return Err(vec![fatal("asp-id-length", format!("{field} exceeds the {MAX_HEADER_ID_BYTES}-byte limit"))]);
+        }
+    }
     let issue_date = t("IssueDate").unwrap_or_default();
     let type_code = match kind {
         Kind::Invoice => t("InvoiceTypeCode"),
@@ -278,9 +301,12 @@ pub fn parse(xml: &str) -> Result<(Ubl, Document), Vec<Violation>> {
     let payable = lm("PayableAmount");
     let mut aed_total_incl_vat = None;
     for adr in doc.children_named(root, CAC, "AdditionalDocumentReference") {
-        // The first that states an amount (a later reference without one does not erase it).
-        if text(&doc, adr, CBC, "DocumentTypeCode").as_deref() == Some("aedtotal-incl-vat") {
-            aed_total_incl_vat = aed_total_incl_vat.or(text(&doc, adr, CBC, "DocumentDescription"));
+        // Match the exact PINT rule (ibr-175-ae): exact untrimmed DocumentTypeCode and a valid decimal amount.
+        if doc.child(adr, CBC, "DocumentTypeCode").is_some_and(|c| doc.text(c) == "aedtotal-incl-vat")
+            && let Some(desc) = text(&doc, adr, CBC, "DocumentDescription")
+            && shape::decimal(&desc).is_some()
+        {
+            aed_total_incl_vat = aed_total_incl_vat.or(Some(desc));
         }
     }
     let self_billed = self_billing_spec;
@@ -466,5 +492,31 @@ mod tests {
         let twice =
             INVOICE.replace("<cbc:ID>INV-2026-0001</cbc:ID>", "<cbc:ID>INV-2026-0001</cbc:ID><cbc:ID>INV-X</cbc:ID>");
         assert_eq!(rules(&twice), ["asp-singleton"]);
+    }
+
+    #[test]
+    fn aed_total_matches_exact_code_and_requires_decimal() {
+        // A whitespace-padded DocumentTypeCode does not satisfy ibr-175-ae; extraction must skip it and take the
+        // exact validated reference instead.
+        let padded = "<cac:AdditionalDocumentReference><cbc:ID>PAD</cbc:ID><cbc:DocumentTypeCode> aedtotal-incl-vat </cbc:DocumentTypeCode><cbc:DocumentDescription>999.00</cbc:DocumentDescription></cac:AdditionalDocumentReference>";
+        let with_padded_first =
+            USD.replacen("<cac:AdditionalDocumentReference>", &format!("{padded}<cac:AdditionalDocumentReference>"), 1);
+        let (u, _) = parse(&with_padded_first).unwrap();
+        assert_eq!(u.aed_total_incl_vat.as_deref(), Some("3856.13"));
+
+        // Non-decimal free text must not be extracted for FTA BTAE-20 reporting and is refused at submission.
+        for bad in ["not-a-number", "3,856.13", "AED 3856.13"] {
+            let xml = USD.replace(
+                "<cbc:DocumentDescription>3856.13</cbc:DocumentDescription>",
+                &format!("<cbc:DocumentDescription>{bad}</cbc:DocumentDescription>"),
+            );
+            let (u, _) = parse(&xml).unwrap();
+            assert_eq!(u.aed_total_incl_vat, None, "{bad} must not be extracted as AED total");
+            assert_eq!(
+                submission_endpoints(&u).map_err(|v| v.rule),
+                Err("asp-btae-20".into()),
+                "{bad} must be refused at submission"
+            );
+        }
     }
 }

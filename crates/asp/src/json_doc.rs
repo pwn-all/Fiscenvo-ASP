@@ -610,4 +610,15 @@ mod mapping {
             assert_eq!(x.contains("selfbilling-1@ae-1"), self_billing);
         }
     }
+
+    #[test]
+    fn null_self_billing_and_out_of_scope_default_to_false() {
+        let mut d =
+            serde_json::from_str::<serde_json::Value>(include_str!("../tests/json/standard-invoice.json")).unwrap();
+        d["self_billing"] = json!(null);
+        d["out_of_scope"] = json!(null);
+        let prepared = super::prepare(d.to_string().as_bytes(), usize::MAX).expect("null boolean flags mean false");
+        assert!(prepared.xml.contains("<cbc:InvoiceTypeCode>380</cbc:InvoiceTypeCode>"));
+        assert!(!prepared.xml.contains("selfbilling-1@ae-1"));
+    }
 }

@@ -270,12 +270,14 @@ pub async fn purge_expired(st: &AppState) -> Result<u64, sqlx::Error> {
         }
         if !ids.is_empty() {
             n += sqlx::query(
-                "WITH refusals AS (DELETE FROM peer_refusals WHERE ref_id = ANY($1)) DELETE FROM documents WHERE id = ANY($1)",
+                "WITH refusals AS (DELETE FROM peer_refusals WHERE ref_id = ANY($1)),
+                      acceptances AS (DELETE FROM peer_acceptances WHERE ref_id = ANY($1))
+                 DELETE FROM documents WHERE id = ANY($1)",
             )
-                .bind(&ids)
-                .execute(&st.db)
-                .await?
-                .rows_affected();
+            .bind(&ids)
+            .execute(&st.db)
+            .await?
+            .rows_affected();
         }
     }
     // After the documents: a month of events goes only once none of its documents is left.

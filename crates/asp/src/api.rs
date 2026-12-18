@@ -152,7 +152,7 @@ async fn prepare_json(st: &AppState, body: &Bytes) -> ApiResult<Result<json_doc:
 
 /// A refused JSON document: 422 with each problem's field, 413 when its UBL would be too large. Nothing is stored.
 fn refused(st: &AppState, refusal: json_doc::Refusal) -> Response {
-    match refusal {
+    let mut res = match refusal {
         json_doc::Refusal::Invalid(errors) => (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(json!({ "error": "invalid_document", "errors": errors,
@@ -169,7 +169,9 @@ fn refused(st: &AppState, refusal: json_doc::Refusal) -> Response {
             ),
         )
         .into_response(),
-    }
+    };
+    res.extensions_mut().insert(crate::Repeatable);
+    res
 }
 
 /// The errors of a refused JSON submission with the field of each (off the async runtime: finding a field can
@@ -210,7 +212,11 @@ async fn submit(
         (_, true) => StatusCode::ACCEPTED,
         (_, false) => StatusCode::OK,
     };
-    Ok((status, Json(view)).into_response())
+    let mut res = (status, Json(view)).into_response();
+    if !created {
+        res.extensions_mut().insert(crate::Repeatable);
+    }
+    Ok(res)
 }
 
 /// The checks of a submission without the submission: nothing is stored, sent or reported. Who may send as the
@@ -229,7 +235,9 @@ async fn validate(
             Err(json_doc::Refusal::Invalid(errors)) => {
                 let answer =
                     json!({ "valid": false, "pint_version": null, "errors": errors, "ubl": null, "totals": null });
-                return Ok(Json(answer).into_response());
+                let mut res = Json(answer).into_response();
+                res.extensions_mut().insert(crate::Repeatable);
+                return Ok(res);
             }
             Err(r) => return Ok(refused(&st, r)),
         }
@@ -284,7 +292,9 @@ async fn json_document_schema_file() -> Response {
 
 /// The JSON Schema of the JSON document model (docs/json-document.schema.json).
 async fn document_schema(_c: Caller) -> Response {
-    ([(header::CONTENT_TYPE, "application/schema+json")], json_doc::SCHEMA).into_response()
+    let mut res = ([(header::CONTENT_TYPE, "application/schema+json")], json_doc::SCHEMA).into_response();
+    res.extensions_mut().insert(crate::Shared);
+    res
 }
 
 #[derive(Deserialize)]

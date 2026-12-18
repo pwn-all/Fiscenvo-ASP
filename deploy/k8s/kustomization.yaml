@@ -21,4 +21,4 @@ resources:
 images:
   - name: fiscenvo-asp
     newName: registry.example.ae/fiscenvo-asp   # your registry (UAE region)
-    newTag: "0.1.0"
+    newTag: "0.1.0-beta"

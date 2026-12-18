@@ -93,10 +93,12 @@ below.
   PrefixList entries per signature; the signature value is checked *before* any referenced content is digested;
   exactly one encrypted payload; on every listener (our own HTTP/1.1 accept loop, `asp::server`, not only a TLS
   terminator in front): request heads and idle kept-alive connections within `HEADER_READ_TIMEOUT_SECS`, request
-  bodies at `BODY_MIN_RATE` bytes a second, never more than that time behind (a burst buys no silence after it), a peer that takes none of an answer for
-  `HEADER_READ_TIMEOUT_SECS`, or takes it below `BODY_MIN_RATE` (counting only the time we wait on it) cut off,
+  bodies at `BODY_MIN_RATE` bytes a second (and at least half their own pace once a large body has burst in), never more than that time behind (a burst buys neither silence nor a trickle after it), a peer that takes none of an answer for
+  `HEADER_READ_TIMEOUT_SECS`, or takes it below `BODY_MIN_RATE` (counting only the time we wait on it, never more
+  than `HEADER_READ_TIMEOUT_SECS` ahead, each answer on a kept-alive connection afresh) cut off,
   request bodies in memory at once within `MAX_BODY_BYTES_IN_FLIGHT` per listener (reserved as they arrive, before
-  authentication), and as many bytes of answers over 64 KiB waiting for their readers (held until taken: handed to
+  authentication), and as many bytes of answers over 64 KiB waiting for their readers (at most half per account,
+  held until taken: handed to
   the connection 64 KiB at a time), oversized bodies drained outside the request slots
   and for a bounded time, at most `MAX_CONNECTIONS` connections and
   `MAX_CONNECTIONS_PER_IP` from one address, heads of 64 KiB (`crates/asp/tests/slow_clients.rs`: slowloris, slow
@@ -562,9 +564,9 @@ flight), so a burst of messages to one receiver is one lookup. Correctness never
 is checked when it is used (the SMP signature and signer, the OCSP signature, responder, CertID and freshness,
 the CRL's issuer and dates), so a stale, foreign or tampered entry is refused, never trusted; a value whose refresh
 fails is used until it expires (an SMP or responder outage does not stop traffic). A cached SMP answer is dropped
-and read again when the certificate it names is refused, has expired, cannot decrypt our message (EBMS:0102) or
-did not sign the receiver's answer: a receiver that rotated its certificate is reached at once, not ten minutes
-later. The leader refreshes revocation answers ten minutes before they are due.
+and read again when the certificate it names is refused, has expired or cannot decrypt our message (EBMS:0102), and
+marked due for a refresh on an unreadable or unsigned answer (so a rotated certificate is fetched at once when the
+SMP answers, while stale-if-error still serves the cached answer if the SMP is down too). The leader refreshes revocation answers ten minutes before they are due.
 
 ### Limits across replicas
 
@@ -577,8 +579,8 @@ Concurrency quotas — API requests per client (`CLIENT_MAX_CONCURRENT`), inboun
 point (`PEER_MAX_CONCURRENT`, counted only after the signature verified, so nobody can use up another's share),
 outbound messages per receiving access point (`PEER_SEND_MAX_CONCURRENT`) — are slot rows with an expiry: a replica
 that dies holding slots frees them when they expire. PostgreSQL is enough at the target rate (measured in
-docs/BENCHMARK.md: about 22 000 rate-limit decisions per second on a single hot key and 29 000 spread over 1 000
-keys, 9 700 quota slot acquire-and-release cycles per second, from 32 concurrent tasks on this 8-core machine — two
+docs/BENCHMARK.md: about 16 700 rate-limit decisions per second on a single hot key and 24 900 spread over 1 000
+keys, 7 090 quota slot acquire-and-release cycles per second, from 32 concurrent tasks on this 8-core machine — two
 orders of magnitude above the API's own throughput), so the optional Redis backend is not needed and not built.
 
 ### Operations

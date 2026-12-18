@@ -204,6 +204,33 @@ async fn services_start_only_on_a_current_schema_and_production_refuses_developm
     for s in [Service::Api, Service::Ap, Service::Smp, Service::Worker, Service::Migrate] {
         AppState::connect(cfg.clone(), s).await.unwrap_or_else(|e| panic!("{s:?}: {e}"));
     }
+    // An unknown newer migration with success = false warns but still allows startup (rollback compatibility).
+    sqlx::query("INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (99998, 'failed', false, '\\x00', 0)")
+        .execute(&migrated)
+        .await
+        .unwrap();
+    AppState::connect(cfg.clone(), Service::Api)
+        .await
+        .expect("unknown newer unfinished migration must not block rollback startup");
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 99998").execute(&migrated).await.unwrap();
+    // Missing or failed earlier migration stops startup even when a higher version is present.
+    let saved: (String, Vec<u8>) =
+        sqlx::query_as("DELETE FROM _sqlx_migrations WHERE version = 18 RETURNING description, checksum")
+            .fetch_one(&migrated)
+            .await
+            .unwrap();
+    let e = AppState::connect(cfg.clone(), Service::Api).await.err().unwrap();
+    assert!(e.contains("18") && e.contains("fiscenvo-asp migrate"), "{e}");
+    sqlx::query("INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (18, $1, false, $2, 0)")
+        .bind(&saved.0)
+        .bind(&saved.1)
+        .execute(&migrated)
+        .await
+        .unwrap();
+    let e = AppState::connect(cfg.clone(), Service::Api).await.err().unwrap();
+    assert!(e.contains("18") && e.contains("did not finish"), "{e}");
+    sqlx::query("UPDATE _sqlx_migrations SET success = true WHERE version = 18").execute(&migrated).await.unwrap();
+    AppState::connect(cfg.clone(), Service::Api).await.unwrap();
     // A migration that waits for another process's lock says so and gives up in time.
     let mut other = migrated.acquire().await.unwrap();
     sqlx::query("SELECT pg_advisory_lock(x'6173705f6d696772'::bigint)").execute(&mut *other).await.unwrap();
@@ -211,6 +238,14 @@ async fn services_start_only_on_a_current_schema_and_production_refuses_developm
     assert!(e.contains("migration lock"), "{e}");
     other.close().await.unwrap();
     fiscenvo_asp::migrate(&migrated, None).await.unwrap();
+    // The migration session is closed before migrate returns, so the advisory lock is free at once.
+    let mut check = migrated.acquire().await.unwrap();
+    let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(x'6173705f6d696772'::bigint)")
+        .fetch_one(&mut *check)
+        .await
+        .unwrap();
+    assert!(got, "migration lock still held after migrate returned");
+    check.close().await.unwrap();
     // Production: our own certificate must chain to the configured Peppol CA (a development certificate does not).
     let mut prod = cfg.clone();
     prod.stage = fiscenvo_asp::config::Stage::Production;
@@ -312,4 +347,188 @@ async fn a_pool_in_use_does_not_ping_before_each_query_and_checks_connections_le
     tokio::time::sleep(fiscenvo_asp::POOL_IDLE_CHECK + Duration::from_millis(200)).await;
     let (qa, qb) = pids().await;
     assert!(![pa, pb].contains(&qa) && ![pa, pb].contains(&qb), "new connections: {pa} {pb} -> {qa} {qb}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upgrading_from_0019_carries_over_suspensions_and_peer_refusals() {
+    let db = need_db!(empty_db("svc_upgrade_0019").await);
+    // Apply only migrations up to 0019 (i.e. through 0018, before 0020/0021).
+    migrate("svc_upgrade_0019", Some(19)).await;
+
+    let partner = uuid::Uuid::new_v4();
+    sqlx::query("INSERT INTO partners (id, name, grantable_scopes) VALUES ($1, 'Legacy ERP', ARRAY['documents:read'])")
+        .bind(partner)
+        .execute(&db)
+        .await
+        .unwrap();
+
+    // 1. Non-partner client suspended by the operator before 0020 (stored only in `disabled`).
+    let no_partner = uuid::Uuid::new_v4();
+    sqlx::query("INSERT INTO clients (id, name, disabled) VALUES ($1, 'Direct Co', true)")
+        .bind(no_partner)
+        .execute(&db)
+        .await
+        .unwrap();
+
+    // 2. Partner client suspended by the operator before 0020.
+    let op_suspended = uuid::Uuid::new_v4();
+    sqlx::query("INSERT INTO clients (id, name, partner_id, disabled) VALUES ($1, 'Held Co', $2, true)")
+        .bind(op_suspended)
+        .bind(partner)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO audit_log (actor, partner_id, client_id, action, target) VALUES ('operator', $1, $2, 'client.suspended', $2::text)",
+    )
+    .bind(partner)
+    .bind(op_suspended)
+    .execute(&db)
+    .await
+    .unwrap();
+
+    // 3. Partner client suspended by its partner before 0020.
+    let partner_suspended = uuid::Uuid::new_v4();
+    sqlx::query("INSERT INTO clients (id, name, partner_id, disabled) VALUES ($1, 'Partner Held Co', $2, true)")
+        .bind(partner_suspended)
+        .bind(partner)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO audit_log (actor, partner_id, client_id, action, target) VALUES ('partner_key:abc123', $1, $2, 'client.suspended', $2::text)",
+    )
+    .bind(partner)
+    .bind(partner_suspended)
+    .execute(&db)
+    .await
+    .unwrap();
+
+    // 4. Partner client disabled without an audit line: treated conservatively as an operator suspension.
+    let unaudited = uuid::Uuid::new_v4();
+    sqlx::query("INSERT INTO clients (id, name, partner_id, disabled) VALUES ($1, 'Legacy Held Co', $2, true)")
+        .bind(unaudited)
+        .bind(partner)
+        .execute(&db)
+        .await
+        .unwrap();
+
+    // 5. Refusals recorded in `jobs.peer_refused` and `job_history.peer_refused` before 0021.
+    let (doc_send, doc_report, doc_mls, rep_ambiguous, rep_eusr, rep_tsr, hist_doc, doc_clean) = (
+        uuid::Uuid::new_v4(),
+        uuid::Uuid::new_v4(),
+        uuid::Uuid::new_v4(),
+        uuid::Uuid::new_v4(),
+        uuid::Uuid::new_v4(),
+        uuid::Uuid::new_v4(),
+        uuid::Uuid::new_v4(),
+        uuid::Uuid::new_v4(),
+    );
+    for (kind, ref_id, refused, err) in [
+        ("send", doc_send, true, Some("EBMS:0004")),
+        ("report", doc_report, true, Some("EBMS:0004")),
+        ("mls", doc_mls, true, Some("EBMS:0004")),
+        ("peppol_report", rep_ambiguous, true, Some("receiving AP refused the message: EBMS:0004")),
+        ("peppol_report", rep_eusr, true, Some("EndUserStatisticsReport refused: EBMS:0004")),
+        ("peppol_report", rep_tsr, true, Some("TSR rejected: EBMS:0004")),
+        ("send", doc_clean, false, None),
+    ] {
+        sqlx::query(
+            "INSERT INTO jobs (kind, ref_id, max_attempts, peer_refused, last_error) VALUES ($1, $2, 10, $3, $4)",
+        )
+        .bind(kind)
+        .bind(ref_id)
+        .bind(refused)
+        .bind(err)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO job_history (id, kind, ref_id, client_id, priority, attempts, max_attempts, reclaims, run_at, created_at, done_at, peer_refused)
+         VALUES (9999, 'send', $1, $2, 0, 5, 10, 0, now() - interval '60 days', now() - interval '60 days', now() - interval '60 days', true)",
+    )
+    .bind(hist_doc)
+    .bind(no_partner)
+    .execute(&db)
+    .await
+    .unwrap();
+
+    // Upgrade to latest schema (0020, 0021, 0022...).
+    migrate("svc_upgrade_0019", None).await;
+
+    let flags = async |id: uuid::Uuid| -> (bool, bool) {
+        sqlx::query_as("SELECT disabled, operator_suspended FROM clients WHERE id = $1")
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    // `disabled` remains true on carried-over operator suspensions so pre-0020 API replicas (which check only
+    // `disabled`) never reactivate them during a rolling upgrade or rollback.
+    assert_eq!(
+        flags(no_partner).await,
+        (true, true),
+        "non-partner suspension keeps disabled and sets operator_suspended"
+    );
+    assert_eq!(
+        flags(op_suspended).await,
+        (true, true),
+        "operator suspension keeps disabled and sets operator_suspended"
+    );
+    assert_eq!(flags(partner_suspended).await, (true, false), "partner suspension stays partner's");
+    assert_eq!(flags(unaudited).await, (true, true), "unaudited suspension keeps disabled and sets operator_suspended");
+
+    // The operator can reactivate pre-0020 non-partner and operator-suspended partner clients via the CLI path,
+    // clearing both `operator_suspended` and the carried-over `disabled` flag.
+    let (ap_cert, ap_key) = peppol::testpki::self_signed("POP000001");
+    let mut cfg = config(&ap_cert, &ap_key, "http://127.0.0.1:1/as4", "");
+    cfg.directory = fiscenvo_asp::config::Directory::Sml { zone: "test.local".into() };
+    cfg.database_url = url_for("svc_upgrade_0019").unwrap().0;
+    let st = AppState::build(cfg, Service::Cli, db.clone(), db.clone()).unwrap();
+    for client_id in [no_partner, op_suspended] {
+        let mut tx = db.begin().await.unwrap();
+        let changed =
+            fiscenvo_asp::partner::set_suspended_in(&mut tx, &st, client_id, false, true, "operator").await.unwrap();
+        tx.commit().await.unwrap();
+        assert!(changed, "operator reactivation must clear the carried-over suspension");
+        assert_eq!(flags(client_id).await, (false, false));
+    }
+    // If a partner explicitly adds its own suspension on a carried-over operator-suspended client, operator
+    // reactivation clears `operator_suspended` while the partner's hold stands.
+    let mut tx = db.begin().await.unwrap();
+    assert!(
+        fiscenvo_asp::partner::set_suspended_in(&mut tx, &st, unaudited, true, false, "partner_key:abc123")
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    assert!(fiscenvo_asp::partner::set_suspended_in(&mut tx, &st, unaudited, false, true, "operator").await.unwrap());
+    tx.commit().await.unwrap();
+    assert_eq!(flags(unaudited).await, (true, false), "partner's own suspension stands after operator lifts its hold");
+
+    // Pre-0021 single-transmission refusals (`send`, `report`) are present in `peer_refusals`; multi-transmission
+    // jobs (`mls`, `peppol_report`) did not record which part was refused and are not guessed.
+    let has_refusal = async |ref_id: uuid::Uuid, tx_name: &str| -> bool {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM peer_refusals WHERE ref_id = $1 AND transmission = $2)")
+            .bind(ref_id)
+            .bind(tx_name)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    assert!(has_refusal(doc_send, "document").await);
+    assert!(has_refusal(doc_report, "tdd").await);
+    assert!(!has_refusal(doc_mls, "mls-AB").await);
+    assert!(!has_refusal(doc_mls, "mls-AP").await);
+    assert!(!has_refusal(doc_mls, "mls-RE").await);
+    assert!(!has_refusal(rep_ambiguous, "TransactionStatisticsReport").await);
+    assert!(!has_refusal(rep_ambiguous, "EndUserStatisticsReport").await);
+    assert!(!has_refusal(rep_eusr, "TransactionStatisticsReport").await);
+    assert!(!has_refusal(rep_eusr, "EndUserStatisticsReport").await);
+    assert!(!has_refusal(rep_tsr, "TransactionStatisticsReport").await);
+    assert!(!has_refusal(rep_tsr, "EndUserStatisticsReport").await);
+    assert!(has_refusal(hist_doc, "document").await);
+    assert!(!has_refusal(doc_clean, "document").await);
 }

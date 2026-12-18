@@ -1,6 +1,6 @@
 [package]
 name = "asp-load"
-version = "0.1.0"
+version.workspace = true
 description = "Fiscenvo-ASP load test: submits invoices through the client API and measures them end to end (sent over AS4, received, acknowledged, MLS, both Tax Data Documents accepted by corner 5) through signed webhooks"
 edition.workspace = true
 rust-version.workspace = true

@@ -44,7 +44,11 @@ fetch https://docs.peppol.eu/edelivery/specs/mls/v1.1.0/mls/resources.zip mls.zi
 # Several runs may share the cache (parallel tests): each unpacks into its own directory and the first to finish
 # puts it in place; the others drop theirs.
 for z in ubl "pint-ae-$V" "pint-ae-sb-$V" ae-tdd tsr eusr mls; do
-  [ -d "$CACHE/$z" ] || { unzip -q "$CACHE/$z.zip" -d "$CACHE/$z.tmp.$$" && { mv -T "$CACHE/$z.tmp.$$" "$CACHE/$z" 2>/dev/null || rm -rf "$CACHE/$z.tmp.$$"; }; }
+  if [ ! -d "$CACHE/$z" ]; then
+    unzip -q "$CACHE/$z.zip" -d "$CACHE/$z.tmp.$$" || { rm -rf "$CACHE/$z.tmp.$$"; exit 2; }
+    mv -T "$CACHE/$z.tmp.$$" "$CACHE/$z" 2>/dev/null || rm -rf "$CACHE/$z.tmp.$$"
+    [ -d "$CACHE/$z" ] || { echo "could not unpack $CACHE/$z.zip into $CACHE/$z" >&2; exit 2; }
+  fi
 done
 # The TDD schema imports UBL common schemas by URL; point them at the local copies.
 if [ ! -f "$CACHE/ae-tdd/local.xsd" ]; then

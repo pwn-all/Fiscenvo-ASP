@@ -1,6 +1,6 @@
 [package]
 name = "asp-link"
-version = "0.1.0"
+version.workspace = true
 description = "Fiscenvo-ASP multi-host tests: mutual-TLS TCP tunnels between hosts (test CA, source-address allow list) and the fault injector of the host-loss tests (delay, broken connections, kill = partition)"
 edition.workspace = true
 rust-version.workspace = true

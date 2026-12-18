@@ -1,6 +1,6 @@
 [package]
 name = "fiscenvo-asp"
-version = "0.1.0"
+version.workspace = true
 description = "UAE e-invoicing Accredited Service Provider: client API, Peppol access point, SMP, FTA reporting"
 edition.workspace = true
 rust-version.workspace = true

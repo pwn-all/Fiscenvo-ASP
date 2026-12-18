@@ -127,18 +127,19 @@ pub async fn transition_in(
     let Some((client_id, cur_state, cur_fta, report_only)) = row else {
         return Ok(());
     };
-    // With FTA_C5_CONFIRMATION=receipt the receipt is the acceptance: corner 5's MLS RE that follows it overrides
-    // it (with MLS confirmation, an acceptance is corner 5's own MLS and final).
+    // Corner 5's authenticated MLS RE overrides an exhausted transport failure (`failed`) in either
+    // confirmation mode, and with FTA_C5_CONFIRMATION=receipt it also overrides the receipt-based
+    // `accepted` state (with MLS confirmation, an acceptance is corner 5's own MLS and final).
     let receipt_accepts = st.cfg.cluster.c5_confirmation == crate::config::C5Confirmation::Receipt;
-    let keep = |new: Option<&str>, cur: &str| {
+    let keep = |new: Option<&str>, cur: &str, is_fta: bool| {
         new.filter(|n| {
-            let overridden = receipt_accepts && cur == "accepted" && *n == "rejected";
+            let overridden = is_fta && *n == "rejected" && (cur == "failed" || (receipt_accepts && cur == "accepted"));
             rank(n) >= rank(cur) && !(rank(cur) == 4 && *n != cur && !overridden)
         })
         .map(str::to_string)
     };
-    let new_state = keep(state, &cur_state).unwrap_or_else(|| cur_state.clone());
-    let new_fta = keep(fta_state, &cur_fta).unwrap_or_else(|| cur_fta.clone());
+    let new_state = keep(state, &cur_state, false).unwrap_or_else(|| cur_state.clone());
+    let new_fta = keep(fta_state, &cur_fta, true).unwrap_or_else(|| cur_fta.clone());
     if (state.is_some() || fta_state.is_some()) && new_state == cur_state && new_fta == cur_fta {
         tracing::debug!(%id, ?state, ?fta_state, "no state change");
         return Ok(());
@@ -160,46 +161,88 @@ pub async fn transition_in(
 
 /// The operator's retry of a document whose sending or FTA reporting ran out of attempts (`fiscenvo-asp
 /// document-retry`), in one transaction: `failed` before any receipt goes back to `validated` with a new send job,
-/// an FTA report that `failed` back to `pending` with a new report job, each with its event and webhook. The only
-/// way out of a final `failed`. The receiver's earlier refusals of the same message stay recorded (`peer_refusals`,
-/// by message: a duplicate notice then still means "refused", not "delivered"). Returns the job kinds queued (none:
-/// nothing to retry).
+/// an FTA report that `failed` back to `pending` with a new report job, each with its event and webhook; an
+/// accepted transmission whose receipt evidence is still pending reconciliation has its open job woken (or
+/// queued if none is open) immediately. The only way out of a final `failed`. The receiver's earlier refusals of
+/// the same message stay recorded (`peer_refusals`, by message: a duplicate notice then still means "refused",
+/// not "delivered"). Returns the job kinds queued or woken (none: nothing to retry).
 pub async fn retry(st: &AppState, id: Uuid) -> Result<Vec<&'static str>, sqlx::Error> {
     let mut tx = st.db.begin().await?;
-    let row: Option<(Uuid, bool, bool, bool)> = sqlx::query_as(
-        "SELECT client_id, report_only,
-                direction = 'outbound' AND state = 'failed' AND receipt IS NULL
+    #[allow(clippy::type_complexity)]
+    let row: Option<(Uuid, bool, String, String, bool, bool, bool, bool, bool, bool)> = sqlx::query_as(
+        "SELECT client_id, report_only, state, fta_state, mls_rejected, fta_mls_rejected,
+                direction = 'outbound' AND state = 'failed' AND NOT mls_rejected AND receipt IS NULL
                   AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'send' AND ref_id = d.id AND done_at IS NULL),
-                fta_state = 'failed' AND tdd_receipt IS NULL
-                  AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'report' AND ref_id = d.id AND done_at IS NULL)
+                fta_state = 'failed' AND NOT fta_mls_rejected AND tdd_receipt IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'report' AND ref_id = d.id AND done_at IS NULL),
+                direction = 'outbound' AND receipt IS NULL AND state NOT IN ('received', 'rejected')
+                  AND EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = d.id AND transmission = 'document'),
+                tdd_receipt IS NULL AND fta_state <> 'not_required'
+                  AND NOT (direction = 'outbound' AND state = 'rejected')
+                  AND EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = d.id AND transmission = 'tdd')
          FROM documents d WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((client_id, report_only, send, report)) = row else { return Ok(vec![]) };
+    let Some((
+        client_id,
+        report_only,
+        mut state,
+        mut fta,
+        mls_rejected,
+        fta_mls_rejected,
+        send_failed,
+        report_failed,
+        send_reconcile,
+        report_reconcile,
+    )) = row
+    else {
+        return Ok(vec![]);
+    };
     let mut queued = vec![];
-    for (job, wanted, label, sql) in [
+    for (job, failed, reconcile, label, reset_sql) in [
         (
             JOB_SEND,
-            send,
+            send_failed,
+            send_reconcile,
             "validated",
             "UPDATE documents SET state = 'validated', updated_at = now() WHERE id = $1 RETURNING state, fta_state",
         ),
         (
             JOB_REPORT,
-            report,
+            report_failed,
+            report_reconcile,
             "fta_pending",
             "UPDATE documents SET fta_state = 'pending', updated_at = now() WHERE id = $1 RETURNING state, fta_state",
         ),
     ] {
-        if !wanted {
+        if !failed && !reconcile {
             continue;
         }
-        let (state, fta): (String, String) = sqlx::query_as(sql).bind(id).fetch_one(&mut *tx).await?;
-        enqueue_in(&mut tx, job, id, 0).await?;
+        let need_reset = failed
+            || (job.0 == "send" && state == "failed" && !mls_rejected)
+            || (job.0 == "report" && fta == "failed" && !fta_mls_rejected);
+        if need_reset {
+            (state, fta) = sqlx::query_as(reset_sql).bind(id).fetch_one(&mut *tx).await?;
+        }
+        let woken = sqlx::query("UPDATE jobs SET run_at = now() WHERE kind = $1 AND ref_id = $2 AND done_at IS NULL")
+            .bind(job.0)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if woken == 0 {
+            enqueue_in(&mut tx, job, id, 0).await?;
+        }
         let now = Current { client_id, state: &state, fta_state: &fta, report_only };
-        event_in(&mut tx, st, id, label, &now, Some("retried by the operator after the attempts ran out")).await?;
+        let detail = if reconcile && !need_reset {
+            "evidence reconciliation woken by the operator"
+        } else {
+            "retried by the operator after the attempts ran out"
+        };
+        let event_label = if need_reset { label } else { "note" };
+        event_in(&mut tx, st, id, event_label, &now, Some(detail)).await?;
         queued.push(job.0);
     }
     tx.commit().await?;
@@ -414,22 +457,34 @@ pub fn view_json(st: &AppState, r: ViewRow) -> ApiResult<Value> {
     }))
 }
 
-/// A repeat of an earlier request with this Idempotency-Key: the document it made, or a conflict when the
-/// key was used for another body.
-async fn idempotent_repeat(st: &AppState, client: Uuid, key: Option<&str>, digest: &[u8]) -> ApiResult<Option<Value>> {
+/// Looks up an earlier request with this Idempotency-Key using `exec` (pool or open transaction): returns its
+/// document id, or a 409 conflict when the key was used for a different body.
+async fn idempotent_match_in<'e, E>(exec: E, client: Uuid, key: Option<&str>, digest: &[u8]) -> ApiResult<Option<Uuid>>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
     let Some(key) = key else { return Ok(None) };
     let found: Option<(Uuid, Vec<u8>)> =
         sqlx::query_as("SELECT id, request_sha256 FROM documents WHERE client_id = $1 AND idempotency_key = $2")
             .bind(client)
             .bind(key)
-            .fetch_optional(&st.db)
+            .fetch_optional(exec)
             .await?;
     match found {
         None => Ok(None),
         Some((_, sha)) if sha != digest => {
             Err(ApiError::conflict("this Idempotency-Key was already used for a different document"))
         }
-        Some((id, _)) => Ok(Some(view(st, client, id, false).await?)),
+        Some((id, _)) => Ok(Some(id)),
+    }
+}
+
+/// A repeat of an earlier request with this Idempotency-Key: the document it made, or a conflict when the
+/// key was used for another body.
+async fn idempotent_repeat(st: &AppState, client: Uuid, key: Option<&str>, digest: &[u8]) -> ApiResult<Option<Value>> {
+    match idempotent_match_in(&st.db, client, key, digest).await? {
+        None => Ok(None),
+        Some(id) => Ok(Some(view(st, client, id, false).await?)),
     }
 }
 
@@ -488,8 +543,12 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
     if let Some(v) = idempotent_repeat(st, client, idempotency_key, &digest).await? {
         return Ok((false, v));
     }
-    if sandbox {
-        crate::sandbox::check_quota(st, client).await?;
+    if sandbox && !crate::sandbox::quota_available(st, client).await? {
+        // A concurrent request with the same Idempotency-Key may have just taken the last quota slot.
+        if let Some(v) = idempotent_repeat(st, client, idempotency_key, &digest).await? {
+            return Ok((false, v));
+        }
+        return Err(crate::sandbox::refuse(st, client).await);
     }
     let checked = check(st, xml).await?;
     let errors = match &checked {
@@ -545,6 +604,15 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
     let result: Result<Option<ApiResult<(bool, Value)>>, ApiError> = async {
     let mut tx = st.db.begin().await?;
     if sandbox {
+        if idempotency_key.is_some() {
+            // Lock the account first so a concurrent retry with the same Idempotency-Key waits for the first
+            // request to commit, then sees it here before the quota or invoice-number check can refuse it.
+            sqlx::query("SELECT 1 FROM clients WHERE id = $1 FOR NO KEY UPDATE").bind(client).execute(&mut *tx).await?;
+            if let Some(id) = idempotent_match_in(&mut *tx, client, idempotency_key, &digest).await? {
+                drop(tx);
+                return Ok(Some(Ok((false, view(st, client, id, false).await?))));
+            }
+        }
         if !crate::sandbox::quota_in(&mut tx, st, client).await? {
             drop(tx);
             return Ok(Some(Err(crate::sandbox::refuse(st, client).await)));

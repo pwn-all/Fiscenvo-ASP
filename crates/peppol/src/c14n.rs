@@ -143,7 +143,6 @@ fn element(
         match &doc.nodes[c].kind {
             Kind::Element(_) => element(doc, c, mode, exclude, rendered, &[], false, out),
             Kind::Text(t) => text(t, out),
-            Kind::Comment => {}
         }
     }
     out.push_str("</");

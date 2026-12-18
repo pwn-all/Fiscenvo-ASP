@@ -421,3 +421,162 @@ async fn lookups_ask_the_receivers_smp_once_and_tell_clients_no_internal_detail(
     let (code, _) = lookup(&net.env, &ka, &format!("0235:{}", "1".repeat(300))).await;
     assert_eq!(code, 400);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_smp_metadata_does_not_override_authoritative_withdrawal_or_404() {
+    use axum::Router;
+    use axum::http::StatusCode;
+    use axum::routing::get;
+    use common::fault::{Proxy, addr_of};
+    use fiscenvo_asp::transport::{self, SendError};
+    use peppol::sbdh::Id;
+
+    let net = need_db!(network("dsc_stale_withdraw", None).await);
+    let _ = net.env.seller_and_buyer().await;
+    let smp = Proxy::to(&net.smp_url).await;
+    net.zone.lock().unwrap().insert(bdxl(BUYER), smp.url());
+
+    let receiver = Id::participant(BUYER);
+    let h = common::invoice_header(SELLER, BUYER, "test-id");
+    let (doctype, process) = (h.document_type, h.process);
+    let meta_key = format!("smp:{}|{}|{}", receiver.value.to_lowercase(), doctype.uri(), process.uri());
+    let group_key = format!("smpgroup:{}", receiver.value.to_lowercase());
+    let mark_stale = || async {
+        net.env.st.cache.stale(&net.env.st.db, &meta_key).await;
+        net.env.st.cache.stale(&net.env.st.db, &group_key).await;
+    };
+    let switch = |target: &str| {
+        *smp.upstreams.lock().unwrap() = vec![addr_of(target)];
+        smp.cut();
+    };
+
+    // Populate both cache layers from the live SMP.
+    let ep = transport::lookup(&net.env.st, &receiver, &doctype, &process).await.expect("initial lookup succeeds");
+    assert!(!ep.url.is_empty());
+
+    // 1. Transient SMP outage (HTTP 503): stale-if-error still serves the cached signed metadata.
+    let (l503, url503) = common::bind().await;
+    common::serve(l503, Router::new().fallback(get(|| async { StatusCode::SERVICE_UNAVAILABLE })));
+    switch(&url503);
+    mark_stale().await;
+    assert!(
+        transport::lookup(&net.env.st, &receiver, &doctype, &process).await.is_ok(),
+        "transient SMP 503 should fall back to stale cached metadata"
+    );
+
+    // 2. Authoritative document-type withdrawal (live ServiceGroup 200 without that document type):
+    // must NOT fall back to the stale signed metadata.
+    let empty_group = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <ServiceGroup xmlns=\"{}\">\
+           <ParticipantIdentifier scheme=\"{}\">{}</ParticipantIdentifier>\
+           <ServiceMetadataReferenceCollection/>\
+         </ServiceGroup>",
+        peppol::smp::SMP_NS,
+        receiver.scheme,
+        receiver.value
+    );
+    let (lw, url_withdrawn) = common::bind().await;
+    common::serve(
+        lw,
+        Router::new().fallback(get(move || {
+            let body = empty_group.clone();
+            async move { (StatusCode::OK, [("content-type", "application/xml")], body) }
+        })),
+    );
+    switch(&url_withdrawn);
+    mark_stale().await;
+    let err = transport::lookup(&net.env.st, &receiver, &doctype, &process).await.unwrap_err();
+    assert!(
+        matches!(err, SendError::Permanent(_)),
+        "withdrawn document type must return Permanent, not serve stale metadata: {err:?}"
+    );
+
+    // 3. Re-populate from the real SMP, then mark stale and point at an authoritative SMP 404:
+    // must NOT fall back to the stale ServiceGroup or metadata.
+    net.env.st.cache.forget(&net.env.st.db, &group_key).await;
+    switch(&net.smp_url);
+    transport::lookup(&net.env.st, &receiver, &doctype, &process).await.expect("re-populated");
+    let (l404, url404) = common::bind().await;
+    common::serve(l404, Router::new().fallback(get(|| async { StatusCode::NOT_FOUND })));
+    switch(&url404);
+    mark_stale().await;
+    let err = transport::lookup(&net.env.st, &receiver, &doctype, &process).await.unwrap_err();
+    assert!(
+        matches!(err, SendError::Permanent(_)),
+        "live SMP 404 must return Permanent, not serve stale metadata: {err:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn smp_404_with_oversized_or_interrupted_body_never_falls_back_to_stale_cache() {
+    use axum::Router;
+    use axum::http::StatusCode;
+    use axum::routing::get;
+    use common::fault::{Proxy, addr_of};
+    use fiscenvo_asp::transport::{self, SendError};
+    use peppol::sbdh::Id;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let net = need_db!(network("dsc_stale_404_body", None).await);
+    let _ = net.env.seller_and_buyer().await;
+    let smp = Proxy::to(&net.smp_url).await;
+    net.zone.lock().unwrap().insert(bdxl(BUYER), smp.url());
+
+    let receiver = Id::participant(BUYER);
+    let h = common::invoice_header(SELLER, BUYER, "test-id");
+    let (doctype, process) = (h.document_type, h.process);
+    let meta_key = format!("smp:{}|{}|{}", receiver.value.to_lowercase(), doctype.uri(), process.uri());
+    let group_key = format!("smpgroup:{}", receiver.value.to_lowercase());
+    let mark_stale = || async {
+        net.env.st.cache.stale(&net.env.st.db, &meta_key).await;
+        net.env.st.cache.stale(&net.env.st.db, &group_key).await;
+    };
+    let switch = |target: &str| {
+        *smp.upstreams.lock().unwrap() = vec![addr_of(target)];
+        smp.cut();
+    };
+
+    // Populate both cache layers from the live SMP.
+    transport::lookup(&net.env.st, &receiver, &doctype, &process).await.expect("initial lookup succeeds");
+
+    // 1. Live SMP returns 404 with an oversized error page (> 1 MiB MAX_SMP_ANSWER): must still classify as
+    // Permanent from the response status before reading the body, never falling back to stale cache.
+    let (l_big, url_big) = common::bind().await;
+    common::serve(l_big, Router::new().fallback(get(|| async { (StatusCode::NOT_FOUND, vec![b'x'; 1_500_000]) })));
+    switch(&url_big);
+    mark_stale().await;
+    let err = transport::lookup(&net.env.st, &receiver, &doctype, &process).await.unwrap_err();
+    assert!(
+        matches!(err, SendError::Permanent(_)),
+        "oversized SMP 404 must return Permanent, not serve stale metadata: {err:?}"
+    );
+
+    // 2. Re-populate from the real SMP, then answer 404 with a truncated/interrupted body: must still classify
+    // as Permanent from the status line.
+    net.env.st.cache.forget(&net.env.st.db, &group_key).await;
+    net.env.st.cache.forget(&net.env.st.db, &meta_key).await;
+    switch(&net.smp_url);
+    transport::lookup(&net.env.st, &receiver, &doctype, &process).await.expect("re-populated");
+
+    let (l_cut, url_cut) = common::bind().await;
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = l_cut.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 4096\r\nConnection: close\r\n\r\nnot found!")
+                    .await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    switch(&url_cut);
+    mark_stale().await;
+    let err = transport::lookup(&net.env.st, &receiver, &doctype, &process).await.unwrap_err();
+    assert!(
+        matches!(err, SendError::Permanent(_)),
+        "interrupted SMP 404 must return Permanent, not serve stale metadata: {err:?}"
+    );
+}

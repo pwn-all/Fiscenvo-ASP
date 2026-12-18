@@ -112,6 +112,12 @@ async fn get_text(st: &AppState, url: &str) -> Result<(u16, String), SendError> 
     let http = st.http.client().map_err(SendError::Permanent)?;
     let res = http.get(target).send().await.map_err(|e| SendError::Transient(format!("SMP: {}", e.without_url())))?;
     let code = res.status().as_u16();
+    // Classify non-200 answers (in particular authoritative 404s) from the response headers before consuming
+    // the body: an oversized or interrupted error page must never downgrade a 404 into a transient failure
+    // that falls back to stale cached SMP metadata.
+    if code != 200 {
+        return Ok((code, String::new()));
+    }
     let body = net::capped(res, MAX_SMP_ANSWER).await.map_err(|e| SendError::Transient(format!("SMP: {e}")))?;
     Ok((code, String::from_utf8_lossy(&body).into_owned()))
 }
@@ -213,13 +219,18 @@ pub async fn registrations(st: &AppState, receiver: &Id) -> Result<(String, Vec<
     }
     let e = st
         .cache
-        .get_or_fetch(&st.db, &group_key(receiver), || async {
-            let now = crate::now_secs();
-            let (smp, types) = registrations_live(st, receiver).await?;
-            let types: Vec<String> = types.iter().map(Id::uri).collect();
-            let value = serde_json::to_vec(&(smp, types)).map_err(|e| SendError::Transient(e.to_string()))?;
-            Ok::<_, SendError>(crate::cache::Entry::new(value, now + ttl, now + 2 * ttl))
-        })
+        .get_or_fetch_if(
+            &st.db,
+            &group_key(receiver),
+            |err| matches!(err, SendError::Transient(_)),
+            || async {
+                let now = crate::now_secs();
+                let (smp, types) = registrations_live(st, receiver).await?;
+                let types: Vec<String> = types.iter().map(Id::uri).collect();
+                let value = serde_json::to_vec(&(smp, types)).map_err(|e| SendError::Transient(e.to_string()))?;
+                Ok::<_, SendError>(crate::cache::Entry::new(value, now + ttl, now + 2 * ttl))
+            },
+        )
         .await?;
     let (smp, types): (String, Vec<String>) = serde_json::from_slice(&e.value)
         .map_err(|_| SendError::Transient("unreadable cached SMP service group".into()))?;
@@ -260,6 +271,9 @@ async fn signed_metadata(st: &AppState, receiver: &Id, doctype: &Id, process: &I
         let chosen = smp::best_match(doctype, &registered)
             .ok_or_else(|| SendError::Permanent(format!("{} cannot receive {}", receiver.value, doctype.value)))?;
         let (code, signed) = get_text(st, &smp::service_metadata_url(&smp_url, receiver, &chosen)).await?;
+        if code == 404 {
+            return Err(SendError::Permanent(format!("{} cannot receive {}", receiver.value, doctype.value)));
+        }
         if code != 200 {
             return Err(SendError::Transient(format!("SMP metadata answered HTTP {code}")));
         }
@@ -270,10 +284,15 @@ async fn signed_metadata(st: &AppState, receiver: &Id, doctype: &Id, process: &I
     }
     let e = st
         .cache
-        .get_or_fetch(&st.db, &metadata_key(receiver, doctype, process), || async {
-            let now = crate::now_secs();
-            fetch().await.map(|x| crate::cache::Entry::new(x.into_bytes(), now + ttl, now + 2 * ttl))
-        })
+        .get_or_fetch_if(
+            &st.db,
+            &metadata_key(receiver, doctype, process),
+            |err| matches!(err, SendError::Transient(_)),
+            || async {
+                let now = crate::now_secs();
+                fetch().await.map(|x| crate::cache::Entry::new(x.into_bytes(), now + ttl, now + 2 * ttl))
+            },
+        )
         .await?;
     String::from_utf8(e.value.to_vec()).map_err(|_| SendError::Transient("unreadable cached SMP answer".into()))
 }
@@ -311,6 +330,13 @@ async fn forget_smp(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) {
     st.cache.forget(&st.db, &group_key(receiver)).await;
 }
 
+/// Marks the cached SMP answers due for a refresh without deleting them: the next lookup asks the SMP again, and
+/// still serves the cached answer via stale-if-error if the SMP is down too.
+async fn stale_smp(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) {
+    st.cache.stale(&st.db, &metadata_key(receiver, doctype, process)).await;
+    st.cache.stale(&st.db, &group_key(receiver)).await;
+}
+
 /// The endpoint, or why not and whether a newer SMP answer could change that.
 async fn resolve_once(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) -> Result<Endpoint, (SendError, bool)> {
     let ep = lookup(st, receiver, doctype, process).await.map_err(|e| {
@@ -346,14 +372,134 @@ pub async fn send(
     post(st, key, &ep, sender, receiver, doctype, process, sbd).await
 }
 
-/// Remembers a receiver's signed refusal of the transmission `key` (see migration 0021).
-async fn record_refusal(st: &AppState, key: (uuid::Uuid, &str)) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT INTO peer_refusals (ref_id, transmission) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+fn acceptance_ctx(key: (uuid::Uuid, &str)) -> String {
+    format!("acceptance:{}:{}", key.0, key.1)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum AcceptanceError {
+    #[error(transparent)]
+    Db(#[from] sqlx::Error),
+    #[error(transparent)]
+    Vault(#[from] crate::crypto::VaultError),
+}
+
+/// Loads the durably recorded verified signed AS4 Receipt and transmission metadata for `key`, if any.
+pub(crate) async fn accepted(st: &AppState, key: (uuid::Uuid, &str)) -> Result<Option<Delivered>, AcceptanceError> {
+    let row: Option<(String, String, Vec<u8>)> = sqlx::query_as(
+        "SELECT as4_message_id, peer_ap, receipt FROM peer_acceptances WHERE ref_id = $1 AND transmission = $2",
+    )
+    .bind(key.0)
+    .bind(key.1)
+    .fetch_optional(&st.db)
+    .await?;
+    let Some((message_id, peer, sealed)) = row else {
+        return Ok(None);
+    };
+    let receipt = st.vault.open_string(&acceptance_ctx(key), &sealed)?;
+    Ok(Some(Delivered { message_id, receipt, peer, duplicate: false }))
+}
+
+/// Whether a verified signed AS4 Receipt was already durably recorded for `key` (migration 0024).
+pub(crate) async fn is_accepted(st: &AppState, key: (uuid::Uuid, &str)) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = $1 AND transmission = $2)")
         .bind(key.0)
         .bind(key.1)
-        .execute(&st.db)
+        .fetch_one(&st.db)
         .await
-        .map(|_| ())
+}
+
+/// Remembers a receiver's signed refusal of the transmission `key` (see migrations 0021 and 0024). Skips
+/// inserting when `peer_acceptances` already holds a verified signed Receipt for `key`.
+async fn record_refusal(st: &AppState, key: (uuid::Uuid, &str)) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO peer_refusals (ref_id, transmission)
+         SELECT $1, $2
+          WHERE NOT EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = $1 AND transmission = $2)
+         ON CONFLICT (ref_id, transmission) DO NOTHING",
+    )
+    .bind(key.0)
+    .bind(key.1)
+    .execute(&st.db)
+    .await
+    .map(|_| ())
+}
+
+/// Durably records that a verified signed Receipt proved the receiver accepted `key`, along with the sealed
+/// receipt and transmission metadata (monotonic: inserts into `peer_acceptances` and removes any earlier
+/// `peer_refusals` row so neither new nor older workers treat a subsequent duplicate notice as a refusal).
+/// Retries briefly on transient database errors so an isolated blip does not force a retry of a delivered
+/// message.
+async fn record_acceptance(st: &AppState, key: (uuid::Uuid, &str), delivered: &Delivered) -> Result<(), sqlx::Error> {
+    let sealed = st.vault.seal(&acceptance_ctx(key), delivered.receipt.as_bytes());
+    let job_spec = match key.1 {
+        "document" => Some(crate::pipeline::JOB_SEND),
+        "tdd" => Some(crate::pipeline::JOB_REPORT),
+        t if t.starts_with("mls-") => Some(crate::pipeline::JOB_MLS),
+        _ => None,
+    };
+    let mut last = None;
+    for delay_ms in [0u64, 50, 150] {
+        if delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        }
+        let attempt = async {
+            let mut tx = st.db.begin().await?;
+            // Lock the latest job row for this transmission so acceptance persistence serializes with
+            // abandoned()/finish()/fence_done(): if the job was already closed as failed before acceptance
+            // committed, ensure an open reconciliation job exists in the same transaction.
+            let closed_failed: Option<bool> = if let Some((kind, _)) = job_spec {
+                sqlx::query_scalar(
+                    "SELECT done_at IS NOT NULL AND last_error IS NOT NULL
+                       FROM jobs
+                      WHERE kind = $1 AND ref_id = $2
+                      ORDER BY (done_at IS NULL) DESC, id DESC
+                      LIMIT 1
+                      FOR UPDATE",
+                )
+                .bind(kind)
+                .bind(key.0)
+                .fetch_optional(&mut *tx)
+                .await?
+            } else {
+                None
+            };
+            sqlx::query(
+                "WITH accepted AS (
+                     INSERT INTO peer_acceptances (ref_id, transmission, as4_message_id, peer_ap, receipt)
+                     VALUES ($1, $2, $3, $4, $5)
+                     ON CONFLICT (ref_id, transmission) DO NOTHING
+                 )
+                 DELETE FROM peer_refusals WHERE ref_id = $1 AND transmission = $2",
+            )
+            .bind(key.0)
+            .bind(key.1)
+            .bind(&delivered.message_id)
+            .bind(&delivered.peer)
+            .bind(&sealed)
+            .execute(&mut *tx)
+            .await?;
+            let mut woke = false;
+            if let (Some(spec), Some(true)) = (job_spec, closed_failed)
+                && crate::jobs::needs_acceptance_reconciliation(&mut tx, spec.0, key.0).await?
+            {
+                crate::pipeline::enqueue_in(&mut tx, spec, key.0, 0).await?;
+                woke = true;
+            }
+            tx.commit().await?;
+            Ok::<bool, sqlx::Error>(woke)
+        };
+        match attempt.await {
+            Ok(woke) => {
+                if woke {
+                    st.wake.notify_one();
+                }
+                return Ok(());
+            }
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.expect("at least one attempt"))
 }
 
 /// Why `cert` cannot be used now (expired, not yet valid), if so.
@@ -460,18 +606,25 @@ pub async fn post(
         tokio::task::spawn_blocking(move || (as4::read_response(&ct, &body, &sent, &receiver_cert), body))
             .await
             .map_err(|e| SendError::Transient(e.to_string()))?;
-    // An answer not signed by the certificate the SMP named, or one that could not decrypt our message, usually
-    // means the receiver rotated its certificate: the next attempt reads its SMP again, not the cached answer.
-    if matches!(&read, Err(_) | Ok(Response::Error { signed: false, .. }))
-        || matches!(&read, Ok(Response::Error { code, .. }) if code == "EBMS:0102")
-    {
+    // EBMS:0102 proves the receiver cannot decrypt with the cached certificate: drop the cached SMP answer. An
+    // unreadable or unsigned answer may mean a rotated certificate or a broken front end during an outage: mark
+    // the cache stale so the next attempt asks the SMP again, yet still serves the cached answer if the SMP is
+    // down too.
+    if matches!(&read, Ok(Response::Error { code, .. }) if code == "EBMS:0102") {
         forget_smp(st, receiver, doctype, process).await;
+    } else if matches!(&read, Err(_) | Ok(Response::Error { signed: false, .. })) {
+        stale_smp(st, receiver, doctype, process).await;
     }
     match read {
         Ok(Response::Receipt { message_id, soap, .. }) => {
+            let delivered = Delivered { message_id, receipt: soap, peer, duplicate: false };
+            if let Err(e) = record_acceptance(st, key, &delivered).await {
+                tracing::error!(error = %e, ref_id = %key.0, transmission = key.1, "could not persist signed receipt acceptance");
+                return Err(SendError::Transient("database unavailable".into()));
+            }
             crate::metrics::inc(&st.metrics.as4_sent);
             st.metrics.send_latency.observe(started.elapsed().as_secs_f64());
-            Ok(Delivered { message_id, receipt: soap, peer, duplicate: false })
+            Ok(delivered)
         }
         Ok(Response::Error { code, signed: true, .. }) if code == "EBMS:4001" => Err(SendError::Duplicate(Delivered {
             message_id: meta_id,
@@ -490,14 +643,23 @@ pub async fn post(
                 tracing::error!(error = %e, ref_id = %key.0, transmission = key.1, "a receiver's refusal was not recorded");
                 return Err(SendError::Transient("database unavailable".into()));
             }
-            // Only a signed refusal of this very message is final, and only when sending again cannot help; an
-            // unsigned one could come from anyone on the path.
+            // Only a signed refusal of this very message is final, and only when sending again cannot help and
+            // we have not already recorded a verified signed Receipt for this transmission.
             Err(if !signed {
                 SendError::Transient(format!("{m} (unsigned)"))
             } else if as4::EbmsError::retriable(&code, &detail) {
                 SendError::Transient(m)
             } else {
-                SendError::Permanent(m)
+                match is_accepted(st, key).await {
+                    Ok(true) => SendError::Transient(format!(
+                        "transmission was previously accepted by a verified signed receipt; refusing permanent failure: {m}"
+                    )),
+                    Ok(false) => SendError::Permanent(m),
+                    Err(e) => {
+                        tracing::error!(error = %e, ref_id = %key.0, transmission = key.1, "could not verify prior acceptance before permanent failure");
+                        SendError::Transient("database unavailable".into())
+                    }
+                }
             })
         }
         Err(e) => {

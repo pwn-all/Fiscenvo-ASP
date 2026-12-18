@@ -387,6 +387,8 @@ struct Refuser {
 enum Reply {
     /// HTTP 502, no ebMS answer at all.
     Gateway,
+    /// A verified signed AS4 Receipt accepting the message.
+    Receipt,
     /// A signed ebMS error about our message.
     Signed(EbmsError),
     /// An unsigned ebMS error (from something in front of the receiver, or a receiver that does not sign).
@@ -394,13 +396,23 @@ enum Reply {
 }
 
 /// A receiving access point that verifies our message and answers with an ebMS error about it (signed unless
-/// scripted otherwise).
+/// scripted otherwise), or a signed Receipt.
 async fn refuse(State(r): State<Refuser>, headers: HeaderMap, body: Bytes) -> axum::response::Response {
     let ct = headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let next = r.script.lock().unwrap().pop_front();
     let (e, signed) = match next {
         Some(Reply::Gateway) => {
             return (axum::http::StatusCode::BAD_GATEWAY, "upstream timed out").into_response();
+        }
+        Some(Reply::Receipt) => {
+            let creds = r.creds.clone();
+            let xml = tokio::task::spawn_blocking(move || {
+                let i = as4::receive(&ct, &body, &creds, &|_| Ok(()), Limits::default()).unwrap();
+                as4::build_receipt(&creds, &i.meta.message_id, &i.signed_references, "receiver.test")
+            })
+            .await
+            .unwrap();
+            return ([("content-type", as4::SOAP_CT)], xml).into_response();
         }
         Some(Reply::Signed(e)) => (e, true),
         Some(Reply::Unsigned(e)) => (e, false),
@@ -647,6 +659,850 @@ async fn rw31_a_refusal_is_remembered_when_the_database_fails_before_the_attempt
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rw31_a_signed_receipt_clears_an_earlier_refusal_and_delivered_report_parts_are_not_resent() {
+    // 1. Monthly report: TSR gets a signed retriable refusal (attempt 1), then TSR gets a signed receipt while EUSR
+    // fails transiently (attempt 2). On attempt 3, TSR is already recorded delivered and not re-sent; EUSR gets a
+    // receipt and the report completes.
+    let receiver = "9925:be0848934496";
+    let (env, r) = need_db!(refuser_env("rw_receipt_clears_rep", &[receiver], |_| {}).await);
+    let rid = Uuid::new_v4();
+    sqlx::query("INSERT INTO peppol_reports (id, period) VALUES ($1, '2026-09')")
+        .bind(rid)
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    fiscenvo_asp::pipeline::enqueue(&env.st, fiscenvo_asp::peppol_reporting::JOB, rid, 0).await.unwrap();
+    // Script: attempt 1 TSR refused -> attempt 2 TSR accepted, EUSR 502 -> attempt 3 EUSR accepted (if TSR were
+    // re-sent on attempt 3 it would consume Reply::Signed(duplicate_notice()) and either fail permanently or leave
+    // EUSR unaccepted).
+    *r.script.lock().unwrap() =
+        [Reply::Signed(EbmsError::other("transient backend failure")), Reply::Receipt, Reply::Gateway, Reply::Receipt]
+            .into();
+    attempts(&env, 3).await;
+    assert!(r.script.lock().unwrap().is_empty(), "expected 4 exchanges (TSR not resent on attempt 3)");
+    assert_eq!(env.count("SELECT count(*) FROM peppol_reports WHERE sent_at IS NOT NULL").await, 1);
+    assert_eq!(
+        env.count(&format!("SELECT count(*) FROM peer_refusals WHERE ref_id = '{rid}'")).await,
+        0,
+        "signed receipt removed the earlier refusal"
+    );
+    assert_eq!(
+        env.count(&format!("SELECT count(*) FROM peer_acceptances WHERE ref_id = '{rid}'")).await,
+        2,
+        "both delivered report parts are recorded in peer_acceptances"
+    );
+
+    // 2. Regular document: attempt 1 gets a signed retriable refusal; attempt 2 gets a signed receipt, then the DB
+    // fails before jobs::send commits 'sent'; attempt 3 gets EBMS:4001 DuplicateDetected and MUST succeed because
+    // the verified receipt on attempt 2 cleared the stale refusal.
+    let (receiver_pem, receiver_key) = peppol::testpki::self_signed("POP000222");
+    let r2 = Refuser {
+        creds: Arc::new(Credentials::from_pem(&receiver_pem, &receiver_key).unwrap()),
+        answer: Arc::new(Mutex::new(EbmsError::other("x"))),
+        script: Default::default(),
+    };
+    let (l, url) = bind().await;
+    serve(l, Router::new().route("/as4", post(refuse)).with_state(r2.clone()));
+    let dir = std::env::temp_dir().join(format!("asp-rw-dir-{}.json", Uuid::new_v4()));
+    let entry = serde_json::json!({ "url": format!("{url}/as4"), "cert_pem": receiver_pem });
+    std::fs::write(&dir, serde_json::json!({ BUYER: entry }).to_string()).unwrap();
+    let (env2, f) = need_db!(
+        setup_faulty("rw_receipt_clears_doc", |c| {
+            c.fta_reporting = false;
+            c.directory = fiscenvo_asp::config::Directory::Static { path: dir.to_string_lossy().into() };
+        })
+        .await
+    );
+    let ((_, a), _) = env2.seller_and_buyer().await;
+    let (_, d) = env2.submit(&a, &invoice(2), None).await;
+    let id = d["id"].as_str().unwrap().to_string();
+    // Attempt 1: signed retriable refusal -> recorded in peer_refusals.
+    *r2.script.lock().unwrap() = [Reply::Signed(EbmsError::other("transient"))].into();
+    attempts(&env2, 1).await;
+    assert_eq!(env2.count(&format!("SELECT count(*) FROM peer_refusals WHERE ref_id = '{id}'")).await, 1);
+    // Attempt 2: signed receipt -> clears peer_refusals, then DB fails while committing the delivery.
+    *r2.script.lock().unwrap() = [Reply::Receipt].into();
+    sqlx::query("UPDATE jobs SET run_at = now() WHERE kind = 'send' AND done_at IS NULL")
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    let worker =
+        fiscenvo_asp::AppState::with_pool((*env2.st.cfg).clone(), pool_through("rw_receipt_clears_doc", &f.db).await)
+            .unwrap();
+    f.db.set(common::fault::Fault::StallAt(b"INSERT INTO document_events".to_vec()));
+    let run = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&worker).await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    f.db.set(common::fault::Fault::Down);
+    let _ = tokio::time::timeout(Duration::from_secs(10), run).await.expect("worker exits on DB down");
+    f.db.set(common::fault::Fault::None);
+    // Attempt 3: receiver answers signed EBMS:4001 -> counts as delivered, not failed.
+    sqlx::query("UPDATE jobs SET locked_until = now() - interval '1 second', run_at = now() WHERE done_at IS NULL")
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    *r2.script.lock().unwrap() = [Reply::Signed(duplicate_notice())].into();
+    attempts(&env2, 1).await;
+    let v = env2.doc(&a, &id).await;
+    assert_eq!(v["state"], "sent", "signed receipt cleared earlier refusal so EBMS:4001 recovers: {v}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rw31_signed_acceptance_is_monotonic_and_persisted() {
+    let (receiver_pem, receiver_key) = peppol::testpki::self_signed("POP000224");
+    let r = Refuser {
+        creds: Arc::new(Credentials::from_pem(&receiver_pem, &receiver_key).unwrap()),
+        answer: Arc::new(Mutex::new(EbmsError::other("x"))),
+        script: Default::default(),
+    };
+    let (l, url) = bind().await;
+    serve(l, Router::new().route("/as4", post(refuse)).with_state(r.clone()));
+    let dir = std::env::temp_dir().join(format!("asp-rw-dir-{}.json", Uuid::new_v4()));
+    let entry = serde_json::json!({ "url": format!("{url}/as4"), "cert_pem": receiver_pem });
+    std::fs::write(&dir, serde_json::json!({ BUYER: entry }).to_string()).unwrap();
+    let (env, f) = need_db!(
+        setup_faulty("rw_monotonic_accept", |c| {
+            c.fta_reporting = false;
+            c.directory = fiscenvo_asp::config::Directory::Static { path: dir.to_string_lossy().into() };
+        })
+        .await
+    );
+    let ((_, a), _) = env.seller_and_buyer().await;
+    let (_, d) = env.submit(&a, &invoice(3), None).await;
+    let id = d["id"].as_str().unwrap().to_string();
+
+    // Attempt 1: verified signed Receipt arrives, then DB fails before `jobs::send` commits 'sent'.
+    *r.script.lock().unwrap() = [Reply::Receipt].into();
+    sqlx::query("UPDATE jobs SET run_at = now() WHERE kind = 'send' AND done_at IS NULL")
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    let worker =
+        fiscenvo_asp::AppState::with_pool((*env.st.cfg).clone(), pool_through("rw_monotonic_accept", &f.db).await)
+            .unwrap();
+    f.db.set(common::fault::Fault::StallAt(b"INSERT INTO document_events".to_vec()));
+    let run = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&worker).await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    f.db.set(common::fault::Fault::Down);
+    let _ = tokio::time::timeout(Duration::from_secs(10), run).await.expect("worker exits on DB down");
+    f.db.set(common::fault::Fault::None);
+
+    // Attempt 2: retry receives a signed transient error (e.g. backend blip). This must NOT downgrade the
+    // durable acceptance recorded from the verified Receipt on attempt 1.
+    sqlx::query("UPDATE jobs SET locked_until = now() - interval '1 second', run_at = now() WHERE done_at IS NULL")
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    *r.script.lock().unwrap() = [Reply::Signed(EbmsError::other("transient backend error"))].into();
+    attempts(&env, 1).await;
+    assert_eq!(
+        env.count(&format!("SELECT count(*) FROM peer_refusals WHERE ref_id = '{id}'")).await,
+        0,
+        "later signed error must not write a peer_refusals row once accepted"
+    );
+    assert_eq!(
+        env.count(&format!("SELECT count(*) FROM peer_acceptances WHERE ref_id = '{id}'")).await,
+        1,
+        "acceptance stays recorded in peer_acceptances"
+    );
+
+    // Attempt 3: receiver answers signed EBMS:4001 DuplicateDetected -> must count as delivered, not failed.
+    sqlx::query("UPDATE jobs SET locked_until = now() - interval '1 second', run_at = now() WHERE done_at IS NULL")
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    *r.script.lock().unwrap() = [Reply::Signed(duplicate_notice())].into();
+    attempts(&env, 1).await;
+    let v = env.doc(&a, &id).await;
+    assert_eq!(v["state"], "sent", "signed acceptance is monotonic against a later signed error: {v}");
+
+    // Failure to persist acceptance on a verified signed Receipt must propagate as Transient, not silently Ok.
+    let worker2 =
+        fiscenvo_asp::AppState::with_pool((*env.st.cfg).clone(), pool_through("rw_monotonic_accept", &f.db).await)
+            .unwrap();
+    *r.script.lock().unwrap() = [Reply::Receipt].into();
+    let h = invoice_header(SELLER, BUYER, &Uuid::new_v4().to_string());
+    let sbd = peppol::sbdh::wrap(&h, &invoice(4)).into_bytes();
+    let ep = fiscenvo_asp::transport::Endpoint {
+        url: format!("{url}/as4"),
+        cert: peppol::cert::Cert::from_pem(&receiver_pem).unwrap(),
+    };
+    let fresh_id = Uuid::new_v4();
+    f.db.set(common::fault::Fault::StallAt(b"peer_acceptances".to_vec()));
+    let post = tokio::spawn(async move {
+        fiscenvo_asp::transport::post(
+            &worker2,
+            (fresh_id, "document"),
+            &ep,
+            &h.sender,
+            &h.receiver,
+            &h.document_type,
+            &h.process,
+            sbd,
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    f.db.set(common::fault::Fault::Down);
+    let res = tokio::time::timeout(Duration::from_secs(10), post).await.expect("post finishes").unwrap();
+    f.db.set(common::fault::Fault::None);
+    assert!(
+        matches!(res, Err(fiscenvo_asp::transport::SendError::Transient(_))),
+        "acceptance persistence failure must propagate as Transient, got {res:?}"
+    );
+    let _ = std::fs::remove_file(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rw32_signed_permanent_error_cannot_fail_previously_accepted_document() {
+    let (receiver_pem, receiver_key) = peppol::testpki::self_signed("POP000225");
+    let r = Refuser {
+        creds: Arc::new(Credentials::from_pem(&receiver_pem, &receiver_key).unwrap()),
+        answer: Arc::new(Mutex::new(EbmsError::other("x"))),
+        script: Default::default(),
+    };
+    let (l, url) = bind().await;
+    serve(l, Router::new().route("/as4", post(refuse)).with_state(r.clone()));
+    let dir = std::env::temp_dir().join(format!("asp-rw-dir-{}.json", Uuid::new_v4()));
+    let entry = serde_json::json!({ "url": format!("{url}/as4"), "cert_pem": receiver_pem });
+    std::fs::write(&dir, serde_json::json!({ BUYER: entry }).to_string()).unwrap();
+    let (env, f) = need_db!(
+        setup_faulty("rw_perm_after_accept", |c| {
+            c.fta_reporting = false;
+            c.directory = fiscenvo_asp::config::Directory::Static { path: dir.to_string_lossy().into() };
+        })
+        .await
+    );
+    let ((_, a), _) = env.seller_and_buyer().await;
+
+    // Case 1: signed Receipt persisted, commit fails, next attempt gets a signed permanent error (EBMS:0010),
+    // and the following attempt gets EBMS:4001. The permanent error must not flip the document to `failed`.
+    let (_, d) = env.submit(&a, &invoice(5), None).await;
+    let id = d["id"].as_str().unwrap().to_string();
+    *r.script.lock().unwrap() = [Reply::Receipt].into();
+    sqlx::query("UPDATE jobs SET run_at = now() WHERE kind = 'send' AND done_at IS NULL")
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    let worker =
+        fiscenvo_asp::AppState::with_pool((*env.st.cfg).clone(), pool_through("rw_perm_after_accept", &f.db).await)
+            .unwrap();
+    f.db.set(common::fault::Fault::StallAt(b"INSERT INTO document_events".to_vec()));
+    let run = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&worker).await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    f.db.set(common::fault::Fault::Down);
+    let _ = tokio::time::timeout(Duration::from_secs(10), run).await.expect("worker exits on DB down");
+    f.db.set(common::fault::Fault::None);
+
+    sqlx::query("UPDATE jobs SET locked_until = now() - interval '1 second', run_at = now() WHERE done_at IS NULL")
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    *r.script.lock().unwrap() = [Reply::Signed(EbmsError::mismatch("permanent error after receipt"))].into();
+    attempts(&env, 1).await;
+    let v = env.doc(&a, &id).await;
+    assert_ne!(v["state"], "failed", "signed permanent error must not fail an already-accepted document: {v}");
+
+    sqlx::query("UPDATE jobs SET locked_until = now() - interval '1 second', run_at = now() WHERE done_at IS NULL")
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    *r.script.lock().unwrap() = [Reply::Signed(duplicate_notice())].into();
+    attempts(&env, 1).await;
+    let v = env.doc(&a, &id).await;
+    assert_eq!(v["state"], "sent", "previously accepted document recovers on EBMS:4001: {v}");
+    let ev = env.http.get(format!("{}/v1/documents/{id}/evidence", env.api)).bearer_auth(&a).send().await.unwrap();
+    assert_eq!(ev.status().as_u16(), 200, "evidence must be available for accepted document");
+    let ev_body = ev.text().await.unwrap();
+    assert!(ev_body.contains("Receipt") && ev_body.contains("Signature"), "signed AS4 receipt expected: {ev_body}");
+    let msg_id: Option<String> = sqlx::query_scalar("SELECT as4_message_id FROM documents WHERE id = $1::uuid")
+        .bind(&id)
+        .fetch_one(&f.direct)
+        .await
+        .unwrap();
+    assert!(msg_id.is_some(), "as4_message_id must be recorded for accepted document");
+
+    // Case 2: even when retry attempts are exhausted after a persisted Receipt, finalization must never mark
+    // the already-accepted document as `failed`, and must preserve signed receipt evidence and reporting.
+    let (_, d2) = env.submit(&a, &invoice(6), None).await;
+    let id2 = d2["id"].as_str().unwrap().to_string();
+    *r.script.lock().unwrap() = [Reply::Receipt].into();
+    sqlx::query("UPDATE jobs SET run_at = now() WHERE kind = 'send' AND done_at IS NULL")
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    let worker2 =
+        fiscenvo_asp::AppState::with_pool((*env.st.cfg).clone(), pool_through("rw_perm_after_accept", &f.db).await)
+            .unwrap();
+    f.db.set(common::fault::Fault::StallAt(b"INSERT INTO document_events".to_vec()));
+    let run = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&worker2).await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    f.db.set(common::fault::Fault::Down);
+    let _ = tokio::time::timeout(Duration::from_secs(10), run).await.expect("worker exits on DB down");
+    f.db.set(common::fault::Fault::None);
+
+    sqlx::query(
+        "UPDATE jobs SET attempts = max_attempts - 1, locked_until = now() - interval '1 second', run_at = now()
+          WHERE done_at IS NULL",
+    )
+    .execute(&f.direct)
+    .await
+    .unwrap();
+    *r.script.lock().unwrap() = [Reply::Signed(EbmsError::mismatch("final attempt permanent error"))].into();
+    attempts(&env, 1).await;
+    let v2 = env.doc(&a, &id2).await;
+    assert_eq!(v2["state"], "sent", "exhausting retries on an already-accepted document must not mark it failed: {v2}");
+    let ev2 = env.http.get(format!("{}/v1/documents/{id2}/evidence", env.api)).bearer_auth(&a).send().await.unwrap();
+    assert_eq!(ev2.status().as_u16(), 200, "evidence must be available after final-attempt recovery");
+    let ev2_body = ev2.text().await.unwrap();
+    assert!(ev2_body.contains("Receipt") && ev2_body.contains("Signature"), "signed AS4 receipt expected: {ev2_body}");
+    let msg_id2: Option<String> = sqlx::query_scalar("SELECT as4_message_id FROM documents WHERE id = $1::uuid")
+        .bind(&id2)
+        .fetch_one(&f.direct)
+        .await
+        .unwrap();
+    assert!(msg_id2.is_some(), "as4_message_id must be recorded after final-attempt recovery");
+    assert_eq!(
+        env.count("SELECT count(*) FROM transmissions WHERE direction = 'tx'").await,
+        2,
+        "both accepted documents must be counted once in Peppol transmissions"
+    );
+
+    // Case 3: direct transport::post receiving a signed permanent error for an already-accepted transmission
+    // refuses to classify it as Permanent and refuses to insert into peer_refusals.
+    let id2_uuid = Uuid::parse_str(&id2).unwrap();
+    let h = invoice_header(SELLER, BUYER, &Uuid::new_v4().to_string());
+    let sbd = peppol::sbdh::wrap(&h, &invoice(6)).into_bytes();
+    let ep = fiscenvo_asp::transport::Endpoint {
+        url: format!("{url}/as4"),
+        cert: peppol::cert::Cert::from_pem(&receiver_pem).unwrap(),
+    };
+    *r.script.lock().unwrap() = [Reply::Signed(EbmsError::mismatch("late permanent error"))].into();
+    let direct_res = fiscenvo_asp::transport::post(
+        &env.st,
+        (id2_uuid, "document"),
+        &ep,
+        &h.sender,
+        &h.receiver,
+        &h.document_type,
+        &h.process,
+        sbd,
+    )
+    .await;
+    assert!(
+        matches!(direct_res, Err(fiscenvo_asp::transport::SendError::Transient(_))),
+        "transport::post must downgrade signed permanent error to Transient when accepted: {direct_res:?}"
+    );
+    assert_eq!(
+        env.count(&format!("SELECT count(*) FROM peer_refusals WHERE ref_id = '{id2}'")).await,
+        0,
+        "late signed permanent error must not write peer_refusals once accepted"
+    );
+    let _ = std::fs::remove_file(&dir);
+}
+
+#[derive(Clone, Default)]
+struct MockS3 {
+    objects: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+    fail_put_contains: Arc<Mutex<Option<String>>>,
+}
+
+async fn mock_s3_handler(
+    State(s3): State<MockS3>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    body: Bytes,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    let path = uri.path().to_string();
+    match method {
+        axum::http::Method::HEAD => StatusCode::OK.into_response(),
+        axum::http::Method::PUT => {
+            if let Some(needle) = s3.fail_put_contains.lock().unwrap().as_deref()
+                && path.contains(needle)
+            {
+                return (StatusCode::SERVICE_UNAVAILABLE, "storage outage").into_response();
+            }
+            s3.objects.lock().unwrap().insert(path, body.to_vec());
+            StatusCode::OK.into_response()
+        }
+        axum::http::Method::GET => match s3.objects.lock().unwrap().get(&path).cloned() {
+            Some(bytes) => (StatusCode::OK, bytes).into_response(),
+            None => (StatusCode::NOT_FOUND, "<Error><Code>NoSuchKey</Code></Error>").into_response(),
+        },
+        axum::http::Method::DELETE => {
+            s3.objects.lock().unwrap().remove(&path);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+    }
+}
+
+async fn start_mock_s3() -> (String, MockS3) {
+    let s3 = MockS3::default();
+    let (l, url) = bind().await;
+    serve(l, Router::new().fallback(mock_s3_handler).with_state(s3.clone()));
+    (url, s3)
+}
+
+fn mock_s3_config(endpoint: String, bucket: &str) -> fiscenvo_asp::config::S3Config {
+    fiscenvo_asp::config::S3Config {
+        endpoint,
+        region: "me-central-1".into(),
+        bucket: bucket.into(),
+        access_key_id: "test".into(),
+        secret_access_key: "secret".into(),
+        session_token: None,
+        path_style: true,
+        prefix: "rw/".into(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rw32_final_attempt_receipt_storage_failure_preserves_evidence_and_reporting() {
+    let (s3_url, s3) = start_mock_s3().await;
+    let s3_cfg = mock_s3_config(s3_url, "asp-rw33");
+    let (env, f) = need_db!(
+        setup_faulty("rw_s3_final_accept", move |c| {
+            c.fta_reporting = true;
+            c.cluster.c5_confirmation = fiscenvo_asp::config::C5Confirmation::Mls;
+            c.cluster.blob_store = fiscenvo_asp::config::BlobStore::S3(s3_cfg);
+        })
+        .await
+    );
+    *env.c5.verdict.lock().unwrap() = None;
+    let ((_, a), _) = env.seller_and_buyer().await;
+    let (code, d) = env.submit(&a, &invoice(33), None).await;
+    assert_eq!(code, 202, "{d}");
+    let id = d["id"].as_str().unwrap().to_string();
+    let period = time::OffsetDateTime::now_utc().format(time::macros::format_description!("[year]-[month]")).unwrap();
+
+    // Part A: outbound document on its final send attempt when S3 fails to store the receipt.
+    sqlx::query("UPDATE jobs SET run_at = now() + interval '1 hour' WHERE kind = 'report' AND done_at IS NULL")
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE jobs SET max_attempts = 1, run_at = now() WHERE kind = 'send' AND done_at IS NULL")
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    *s3.fail_put_contains.lock().unwrap() = Some("/receipt/".into());
+    fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+
+    assert_eq!(
+        env.count(&format!(
+            "SELECT count(*) FROM peer_acceptances WHERE ref_id = '{id}' AND transmission = 'document'"
+        ))
+        .await,
+        1,
+        "verified signed receipt must be durably recorded in peer_acceptances"
+    );
+    let v = env.doc(&a, &id).await;
+    assert_eq!(v["state"], "validated", "must not mark document sent without evidence or failed after acceptance: {v}");
+    assert_eq!(
+        env.count(&format!("SELECT count(*) FROM jobs WHERE kind = 'send' AND ref_id = '{id}' AND done_at IS NULL"))
+            .await,
+        1,
+        "send job must remain open for evidence reconciliation while S3 is unavailable"
+    );
+
+    // Storage returns while the receiving AP is offline: recovery must complete from durable acceptance without resending.
+    *s3.fail_put_contains.lock().unwrap() = None;
+    f.peer.set(common::fault::Fault::Down);
+    sqlx::query("UPDATE jobs SET run_at = now() + interval '1 hour' WHERE done_at IS NULL")
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    fiscenvo_asp::cli::command(&env.st, "document-retry", std::slice::from_ref(&id))
+        .await
+        .expect("document-retry wakes reconciliation");
+    fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+
+    let v = env.doc(&a, &id).await;
+    assert_eq!(v["state"], "sent", "document must reconcile to sent once storage returns: {v}");
+    let ev = env.http.get(format!("{}/v1/documents/{id}/evidence", env.api)).bearer_auth(&a).send().await.unwrap();
+    assert_eq!(ev.status().as_u16(), 200, "/evidence must return 200 after reconciliation");
+    let ev_body = ev.text().await.unwrap();
+    assert!(ev_body.contains("Receipt") && ev_body.contains("Signature"), "signed AS4 receipt expected: {ev_body}");
+    let as4_id: Option<String> = sqlx::query_scalar("SELECT as4_message_id FROM documents WHERE id = $1::uuid")
+        .bind(&id)
+        .fetch_one(&f.direct)
+        .await
+        .unwrap();
+    assert!(as4_id.is_some(), "as4_message_id must be persisted after reconciliation");
+    assert_eq!(
+        env.count("SELECT count(*) FROM transmissions WHERE direction = 'tx' AND doctype LIKE '%Invoice%'").await,
+        1,
+        "document transmission must be recorded once for monthly reporting"
+    );
+    let (tsr, eusr) = fiscenvo_asp::peppol_reporting::build(&env.st, &period).await.unwrap();
+    assert!(
+        tsr.contains("Invoice") && eusr.contains("Invoice"),
+        "monthly TSR/EUSR must include the reconciled invoice"
+    );
+    assert_eq!(
+        env.count(&format!(
+            "SELECT count(*) FROM jobs WHERE kind = 'send' AND ref_id = '{id}' AND done_at IS NOT NULL"
+        ))
+        .await,
+        1,
+        "send job must be closed once reconciliation completes"
+    );
+
+    // Part B: TDD on its final report attempt when S3 fails to store tdd_receipt.
+    f.peer.set(common::fault::Fault::None);
+    sqlx::query("UPDATE jobs SET run_at = now() + interval '1 hour' WHERE done_at IS NULL")
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE jobs SET max_attempts = 1, run_at = now() WHERE kind = 'report' AND ref_id = $1::uuid AND done_at IS NULL")
+        .bind(&id)
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    *s3.fail_put_contains.lock().unwrap() = Some("/tdd_receipt/".into());
+    fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+
+    assert_eq!(
+        env.count(&format!("SELECT count(*) FROM peer_acceptances WHERE ref_id = '{id}' AND transmission = 'tdd'"))
+            .await,
+        1,
+        "verified signed TDD receipt must be durably recorded in peer_acceptances"
+    );
+    let v = env.doc(&a, &id).await;
+    assert_eq!(
+        v["fta_state"], "pending",
+        "must not mark TDD reported/accepted without receipt or failed after acceptance: {v}"
+    );
+    assert_eq!(
+        env.count(&format!("SELECT count(*) FROM jobs WHERE kind = 'report' AND ref_id = '{id}' AND done_at IS NULL"))
+            .await,
+        1,
+        "report job must remain open for evidence reconciliation while S3 is unavailable"
+    );
+
+    // Storage returns while corner 5 is offline: TDD recovery must complete from durable acceptance without resending.
+    *s3.fail_put_contains.lock().unwrap() = None;
+    f.c5.set(common::fault::Fault::Down);
+    fiscenvo_asp::cli::command(&env.st, "document-retry", std::slice::from_ref(&id))
+        .await
+        .expect("document-retry wakes TDD reconciliation");
+    fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+
+    let v = env.doc(&a, &id).await;
+    assert_eq!(v["fta_state"], "reported", "TDD must reconcile to reported once storage returns: {v}");
+    let tdd_receipt_col: Option<Vec<u8>> = sqlx::query_scalar("SELECT tdd_receipt FROM documents WHERE id = $1::uuid")
+        .bind(&id)
+        .fetch_one(&f.direct)
+        .await
+        .unwrap();
+    let tdd_receipt = env
+        .st
+        .blobs
+        .get_string(
+            &env.st.vault,
+            &format!("doc:{id}:tdd_receipt"),
+            tdd_receipt_col.as_deref().expect("tdd_receipt stored"),
+        )
+        .await
+        .expect("tdd_receipt opens cleanly");
+    assert!(
+        tdd_receipt.contains("Receipt") && tdd_receipt.contains("Signature"),
+        "signed TDD receipt expected: {tdd_receipt}"
+    );
+    assert_eq!(
+        env.count(&format!(
+            "SELECT count(*) FROM transmissions WHERE direction = 'tx' AND doctype LIKE '%TaxData%' AND end_user = '{SELLER}'"
+        ))
+        .await,
+        1,
+        "TDD transmission must be recorded once for monthly reporting"
+    );
+    let (tsr, eusr) = fiscenvo_asp::peppol_reporting::build(&env.st, &period).await.unwrap();
+    assert!(tsr.contains("TaxData") && eusr.contains("TaxData"), "monthly TSR/EUSR must include the reconciled TDD");
+    assert_eq!(
+        env.count(&format!(
+            "SELECT count(*) FROM jobs WHERE kind = 'report' AND ref_id = '{id}' AND done_at IS NOT NULL"
+        ))
+        .await,
+        1,
+        "report job must be closed once TDD reconciliation completes"
+    );
+    assert!(
+        fiscenvo_asp::cli::command(&env.st, "document-retry", std::slice::from_ref(&id)).await.is_err(),
+        "once reconciled, document-retry must report nothing left to retry"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rw32_abandoned_job_after_acceptance_reconciles_evidence_and_reporting() {
+    let (s3_url, _s3) = start_mock_s3().await;
+    let s3_cfg = mock_s3_config(s3_url, "asp-rw34");
+    let (env, f) = need_db!(
+        setup_faulty("rw_abandoned_accept", move |c| {
+            c.fta_reporting = true;
+            c.cluster.c5_confirmation = fiscenvo_asp::config::C5Confirmation::Mls;
+            c.cluster.blob_store = fiscenvo_asp::config::BlobStore::S3(s3_cfg);
+        })
+        .await
+    );
+    *env.c5.verdict.lock().unwrap() = None;
+    let ((_, a), _) = env.seller_and_buyer().await;
+    let (code, d) = env.submit(&a, &invoice(34), None).await;
+    assert_eq!(code, 202, "{d}");
+    let id = d["id"].as_str().unwrap().to_string();
+
+    // Part A: worker dies on the final send attempt right after record_acceptance() commits.
+    sqlx::query("UPDATE jobs SET run_at = now() + interval '1 hour' WHERE kind = 'report' AND done_at IS NULL")
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE jobs SET max_attempts = 1, run_at = now() WHERE kind = 'send' AND done_at IS NULL")
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    let worker =
+        fiscenvo_asp::AppState::with_pool((*env.st.cfg).clone(), pool_through("rw_abandoned_accept", &f.db).await)
+            .unwrap();
+    f.db.set(common::fault::Fault::StallAt(b"INSERT INTO document_events".to_vec()));
+    let run = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&worker).await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    f.db.set(common::fault::Fault::Down);
+    let _ = tokio::time::timeout(Duration::from_secs(10), run).await.expect("worker exits on DB down");
+    f.db.set(common::fault::Fault::None);
+
+    assert_eq!(
+        env.count(&format!(
+            "SELECT count(*) FROM peer_acceptances WHERE ref_id = '{id}' AND transmission = 'document'"
+        ))
+        .await,
+        1,
+        "acceptance committed before worker death"
+    );
+    // Lease expires on the exhausted final attempt; receiving AP is now down.
+    sqlx::query("UPDATE jobs SET run_at = now() + interval '1 hour' WHERE kind <> 'send' AND done_at IS NULL")
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE jobs SET locked_until = now() - interval '1 second' WHERE kind = 'send' AND done_at IS NULL")
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    f.peer.set(common::fault::Fault::Down);
+    fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+
+    let v = env.doc(&a, &id).await;
+    assert_eq!(v["state"], "sent", "abandoned accepted document must reconcile to sent: {v}");
+    let ev = env.http.get(format!("{}/v1/documents/{id}/evidence", env.api)).bearer_auth(&a).send().await.unwrap();
+    assert_eq!(ev.status().as_u16(), 200, "/evidence must return 200 after abandoned-job reconciliation");
+    let ev_body = ev.text().await.unwrap();
+    assert!(ev_body.contains("Receipt") && ev_body.contains("Signature"), "signed AS4 receipt expected: {ev_body}");
+    let as4_id: Option<String> = sqlx::query_scalar("SELECT as4_message_id FROM documents WHERE id = $1::uuid")
+        .bind(&id)
+        .fetch_one(&f.direct)
+        .await
+        .unwrap();
+    assert!(as4_id.is_some(), "as4_message_id must be persisted after abandoned-job reconciliation");
+    assert_eq!(
+        env.count("SELECT count(*) FROM transmissions WHERE direction = 'tx' AND doctype LIKE '%Invoice%'").await,
+        1,
+        "reconciled abandoned document must be recorded once in transmissions"
+    );
+    assert_eq!(
+        env.count(&format!(
+            "SELECT count(*) FROM jobs WHERE kind = 'send' AND ref_id = '{id}' AND done_at IS NOT NULL"
+        ))
+        .await,
+        1,
+        "send job must be closed after reconciliation"
+    );
+
+    // Part B: worker dies on the final report attempt right after record_acceptance() commits for the TDD.
+    f.peer.set(common::fault::Fault::None);
+    sqlx::query("UPDATE jobs SET run_at = now() + interval '1 hour' WHERE done_at IS NULL")
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE jobs SET max_attempts = 1, run_at = now() WHERE kind = 'report' AND ref_id = $1::uuid AND done_at IS NULL")
+        .bind(&id)
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    let worker2 =
+        fiscenvo_asp::AppState::with_pool((*env.st.cfg).clone(), pool_through("rw_abandoned_accept", &f.db).await)
+            .unwrap();
+    f.db.set(common::fault::Fault::StallAt(b"INSERT INTO document_events".to_vec()));
+    let run2 = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&worker2).await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    f.db.set(common::fault::Fault::Down);
+    let _ = tokio::time::timeout(Duration::from_secs(10), run2).await.expect("worker exits on DB down");
+    f.db.set(common::fault::Fault::None);
+
+    assert_eq!(
+        env.count(&format!("SELECT count(*) FROM peer_acceptances WHERE ref_id = '{id}' AND transmission = 'tdd'"))
+            .await,
+        1,
+        "TDD acceptance committed before worker death"
+    );
+    sqlx::query("UPDATE jobs SET locked_until = now() - interval '1 second' WHERE kind = 'report' AND done_at IS NULL")
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    f.c5.set(common::fault::Fault::Down);
+    fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+
+    let v = env.doc(&a, &id).await;
+    assert_eq!(v["fta_state"], "reported", "abandoned accepted TDD must reconcile to reported: {v}");
+    let tdd_receipt_col: Option<Vec<u8>> = sqlx::query_scalar("SELECT tdd_receipt FROM documents WHERE id = $1::uuid")
+        .bind(&id)
+        .fetch_one(&f.direct)
+        .await
+        .unwrap();
+    let tdd_receipt = env
+        .st
+        .blobs
+        .get_string(
+            &env.st.vault,
+            &format!("doc:{id}:tdd_receipt"),
+            tdd_receipt_col.as_deref().expect("tdd_receipt stored"),
+        )
+        .await
+        .expect("tdd_receipt opens cleanly");
+    assert!(
+        tdd_receipt.contains("Receipt") && tdd_receipt.contains("Signature"),
+        "signed TDD receipt expected: {tdd_receipt}"
+    );
+    assert_eq!(
+        env.count(&format!(
+            "SELECT count(*) FROM transmissions WHERE direction = 'tx' AND doctype LIKE '%TaxData%' AND end_user = '{SELLER}'"
+        ))
+        .await,
+        1,
+        "reconciled abandoned TDD must be recorded once in transmissions"
+    );
+    assert_eq!(
+        env.count(&format!(
+            "SELECT count(*) FROM jobs WHERE kind = 'report' AND ref_id = '{id}' AND done_at IS NOT NULL"
+        ))
+        .await,
+        1,
+        "report job must be closed after reconciliation"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rw31_monthly_report_checkpoints_bind_receiver_and_fence_lease() {
+    let receiver_a = "9925:be0848934496";
+    let receiver_b = "9925:be0999999999";
+    let (pem_a, key_a) = peppol::testpki::self_signed("POP000301");
+    let (pem_b, key_b) = peppol::testpki::self_signed("POP000302");
+    let ra = Refuser {
+        creds: Arc::new(Credentials::from_pem(&pem_a, &key_a).unwrap()),
+        answer: Arc::new(Mutex::new(EbmsError::other("x"))),
+        script: Default::default(),
+    };
+    let rb = Refuser {
+        creds: Arc::new(Credentials::from_pem(&pem_b, &key_b).unwrap()),
+        answer: Arc::new(Mutex::new(EbmsError::other("x"))),
+        script: Default::default(),
+    };
+    let (la, url_a) = bind().await;
+    let (lb, url_b) = bind().await;
+    serve(la, Router::new().route("/as4", post(refuse)).with_state(ra.clone()));
+    serve(lb, Router::new().route("/as4", post(refuse)).with_state(rb.clone()));
+    let dir = std::env::temp_dir().join(format!("asp-rw-rep-dir-{}.json", Uuid::new_v4()));
+    let table = serde_json::json!({
+        receiver_a: { "url": format!("{url_a}/as4"), "cert_pem": pem_a },
+        receiver_b: { "url": format!("{url_b}/as4"), "cert_pem": pem_b },
+    });
+    std::fs::write(&dir, table.to_string()).unwrap();
+
+    let env = need_db!(
+        setup_with("rw_rep_receiver_fence", |c| {
+            c.fta_reporting = false;
+            c.peppol_reporting_receiver = receiver_a.into();
+            c.directory = fiscenvo_asp::config::Directory::Static { path: dir.to_string_lossy().into() };
+        })
+        .await
+    );
+
+    // 1. TSR delivered to receiver A, EUSR fails with 502. Then PEPPOL_REPORTING_RECEIVER changes to B before retry.
+    let rid = Uuid::new_v4();
+    sqlx::query("INSERT INTO peppol_reports (id, period) VALUES ($1, '2026-08')")
+        .bind(rid)
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    fiscenvo_asp::pipeline::enqueue(&env.st, fiscenvo_asp::peppol_reporting::JOB, rid, 0).await.unwrap();
+    *ra.script.lock().unwrap() = [Reply::Receipt, Reply::Gateway].into();
+    *rb.script.lock().unwrap() = [Reply::Receipt].into();
+    attempts(&env, 1).await;
+    assert!(ra.script.lock().unwrap().is_empty(), "attempt 1 sent TSR (ok) and EUSR (502) to receiver A");
+    assert_eq!(rb.script.lock().unwrap().len(), 1, "receiver B untouched on attempt 1");
+
+    // Change reporting receiver to B and run retry on a worker with the new config: EUSR must still go to A.
+    let mut cfg_b = (*env.st.cfg).clone();
+    cfg_b.peppol_reporting_receiver = receiver_b.into();
+    let st_b = fiscenvo_asp::AppState::with_pool(cfg_b, env.st.db.clone()).unwrap();
+    *ra.script.lock().unwrap() = [Reply::Receipt].into();
+    sqlx::query("UPDATE jobs SET run_at = now() WHERE ref_id = $1 AND done_at IS NULL")
+        .bind(rid)
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    fiscenvo_asp::jobs::run_due(&st_b).await.unwrap();
+    assert!(ra.script.lock().unwrap().is_empty(), "EUSR retry must go to the locked receiver A");
+    assert_eq!(rb.script.lock().unwrap().len(), 1, "receiver B must not receive EUSR when TSR went to A");
+    assert_eq!(
+        env.count(
+            "SELECT count(*) FROM peppol_reports WHERE id = $1 AND sent_at IS NOT NULL"
+                .replace("$1", &format!("'{rid}'"))
+                .as_str()
+        )
+        .await,
+        1
+    );
+
+    // 2. Intermediate TSR checkpoint must be fenced by the job's lease: a stale worker cannot stamp tsr_sent_at.
+    let rid2 = Uuid::new_v4();
+    sqlx::query("INSERT INTO peppol_reports (id, period) VALUES ($1, '2026-07')")
+        .bind(rid2)
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    fiscenvo_asp::pipeline::enqueue(&env.st, fiscenvo_asp::peppol_reporting::JOB, rid2, 0).await.unwrap();
+    let job_id: i64 =
+        sqlx::query_scalar("SELECT id FROM jobs WHERE ref_id = $1").bind(rid2).fetch_one(&env.st.db).await.unwrap();
+    let stale_lease = Uuid::new_v4();
+    let current_lease = Uuid::new_v4();
+    sqlx::query("UPDATE jobs SET lease = $2 WHERE id = $1")
+        .bind(job_id)
+        .bind(current_lease)
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    let stale_job = fiscenvo_asp::jobs::Job {
+        id: job_id,
+        kind: "peppol_report".into(),
+        ref_id: rid2,
+        attempts: 1,
+        max: 30,
+        lease: stale_lease,
+        traceparent: None,
+        sandbox: false,
+    };
+    *ra.script.lock().unwrap() = [Reply::Receipt, Reply::Gateway].into();
+    let out = fiscenvo_asp::peppol_reporting::send(&env.st, &stale_job).await;
+    assert!(matches!(out, fiscenvo_asp::jobs::Outcome::LeaseLost), "stale lease must return LeaseLost");
+    let tsr_set: bool = sqlx::query_scalar("SELECT tsr_sent_at IS NOT NULL FROM peppol_reports WHERE id = $1")
+        .bind(rid2)
+        .fetch_one(&env.st.db)
+        .await
+        .unwrap();
+    assert!(!tsr_set, "stale worker must not checkpoint tsr_sent_at after losing its lease");
+    let _ = std::fs::remove_file(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rw34_a_receiver_that_rotated_its_certificate_is_looked_up_again_on_the_next_attempt() {
     use fiscenvo_asp::transport;
     use peppol::sbdh::Id;
@@ -658,7 +1514,16 @@ async fn rw34_a_receiver_that_rotated_its_certificate_is_looked_up_again_on_the_
         script: Default::default(),
     };
     let (l, url) = bind().await;
-    serve(l, Router::new().route("/as4", post(refuse)).with_state(r.clone()));
+    serve(
+        l,
+        Router::new()
+            .route("/as4", post(refuse))
+            .route(
+                "/html",
+                post(|| async { (axum::http::StatusCode::OK, [("content-type", "text/html")], "<html>oops</html>") }),
+            )
+            .with_state(r.clone()),
+    );
     let env = need_db!(setup_with("rw_rotated", |c| c.fta_reporting = false).await);
     let (s, b) = (Id::participant(SELLER), Id::participant(BUYER));
     let h = invoice_header(SELLER, BUYER, &Uuid::new_v4().to_string());
@@ -678,23 +1543,34 @@ async fn rw34_a_receiver_that_rotated_its_certificate_is_looked_up_again_on_the_
             .await
             .unwrap()
     };
+    let fresh = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM shared_cache WHERE key = ANY($1) AND refresh_after > now()")
+            .bind(&keys[..])
+            .fetch_one(&env.st.db)
+            .await
+            .unwrap()
+    };
     let sbd = peppol::sbdh::wrap(&h, &invoice(500));
     let (old, _) = peppol::testpki::self_signed("POP000223");
-    // (certificate the SMP named, the receiver's answer, cached SMP answers dropped?)
-    for (n, (named, answer, dropped)) in [
-        // A signed "could not decrypt": we encrypted for a key it no longer uses.
-        (&receiver_pem, EbmsError::decrypt(), true),
-        // Its answer is signed with its new key, not the one the SMP named.
-        (&old, EbmsError::other("whatever"), true),
-        // A signed passing problem of its own says nothing about its certificate.
-        (&receiver_pem, EbmsError::new("EBMS:0005", "ConnectionFailure", "backend down"), false),
+    // (path, certificate the SMP named, the receiver's answer, rows left, fresh rows left)
+    for (n, (path, named, answer, want_left, want_fresh)) in [
+        // A signed "could not decrypt": we encrypted for a key it no longer uses -> deleted.
+        ("/as4", &receiver_pem, EbmsError::decrypt(), 0, 0),
+        // Its answer is signed with its new key, not the one the SMP named -> marked stale (refresh next time,
+        // still available for stale-if-error while the SMP is down).
+        ("/as4", &old, EbmsError::other("whatever"), 2, 0),
+        // An unreadable HTML answer from a broken front end -> marked stale, not deleted.
+        ("/html", &receiver_pem, EbmsError::other("unused"), 2, 0),
+        // A signed passing problem of its own says nothing about its certificate -> left fresh.
+        ("/as4", &receiver_pem, EbmsError::new("EBMS:0005", "ConnectionFailure", "backend down"), 2, 2),
     ]
     .into_iter()
     .enumerate()
     {
         cached().await;
         *r.answer.lock().unwrap() = answer;
-        let ep = transport::Endpoint { url: format!("{url}/as4"), cert: peppol::cert::Cert::from_pem(named).unwrap() };
+        let ep =
+            transport::Endpoint { url: format!("{url}{path}"), cert: peppol::cert::Cert::from_pem(named).unwrap() };
         let sent = transport::post(
             &env.st,
             (Uuid::new_v4(), "document"),
@@ -706,7 +1582,22 @@ async fn rw34_a_receiver_that_rotated_its_certificate_is_looked_up_again_on_the_
             sbd.clone().into_bytes(),
         );
         assert!(sent.await.is_err());
-        assert_eq!(left().await, if dropped { 0 } else { 2 }, "case {n}");
+        assert_eq!((left().await, fresh().await), (want_left, want_fresh), "case {n}");
+        if want_left == 2 && want_fresh == 0 {
+            // While the SMP is down, stale-if-error still serves the cached value.
+            let got = env.st.cache.get_or_fetch(&env.st.db, &keys[0], || async { Err::<_, &str>("smp down") }).await;
+            assert_eq!(got.expect("stale-if-error").value.as_slice(), b"x", "case {n}");
+            // And when the SMP answers (e.g. a rotated certificate), a stale entry refreshes cleanly.
+            let until = fiscenvo_asp::now_secs() + 3600;
+            let got = env
+                .st
+                .cache
+                .get_or_fetch(&env.st.db, &keys[1], || async {
+                    Ok::<_, &str>(fiscenvo_asp::cache::Entry::new(b"new".to_vec(), until, until))
+                })
+                .await;
+            assert_eq!(got.expect("refreshed").value.as_slice(), b"new", "case {n}");
+        }
     }
 }
 
@@ -728,4 +1619,573 @@ fn rw40_smp_certificates_with_pem_armour_or_line_breaks_are_read() {
         let read = peppol::cert::Cert::from_base64(&text).unwrap_or_else(|e| panic!("RW-40 {what}: {e}"));
         assert_eq!(read.der, cert.der, "RW-40 {what}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rw35_late_acceptance_while_abandoned_closes_job_reopens_reconciliation() {
+    let (env, f) = need_db!(setup_faulty("rw_late_accept_abandoned", |c| c.fta_reporting = false).await);
+    let ((_, a), _) = env.seller_and_buyer().await;
+
+    // Interleaving 1: worker loses lease on final attempt while record_acceptance() is in flight; abandoned()
+    // closes the job before acceptance commits. Once acceptance commits, reconciliation must still have an open
+    // job and complete automatically without resending.
+    let (code, d) = env.submit(&a, &invoice(351), None).await;
+    assert_eq!(code, 202, "{d}");
+    let id1 = d["id"].as_str().unwrap().to_string();
+    sqlx::query("UPDATE jobs SET max_attempts = 1, run_at = now() WHERE kind = 'send' AND ref_id = $1::uuid")
+        .bind(&id1)
+        .execute(&f.direct)
+        .await
+        .unwrap();
+
+    let worker1 =
+        fiscenvo_asp::AppState::with_pool((*env.st.cfg).clone(), pool_through("rw_late_accept_abandoned", &f.db).await)
+            .unwrap();
+    f.db.set(common::fault::Fault::StallAt(b"ORDER BY (done_at IS NULL) DESC".to_vec()));
+    let run1 = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&worker1).await });
+    // Wait until the worker has claimed the job, received the signed receipt, and reached record_acceptance.
+    for _ in 0..50 {
+        let claimed: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM jobs WHERE kind = 'send' AND ref_id = $1::uuid AND attempts = 1 AND done_at IS NULL",
+        )
+        .bind(&id1)
+        .fetch_one(&f.direct)
+        .await
+        .unwrap();
+        if claimed == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    // Expire worker1's lease and let abandoned() close the job before acceptance commits.
+    sqlx::query("UPDATE jobs SET locked_until = now() - interval '1 second' WHERE kind = 'send' AND ref_id = $1::uuid")
+        .bind(&id1)
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    let direct_st = fiscenvo_asp::AppState::with_pool((*env.st.cfg).clone(), f.direct.clone()).unwrap();
+    fiscenvo_asp::jobs::run_due(&direct_st).await.unwrap();
+
+    // Now release the DB stall so record_acceptance commits; worker1 cannot pass fence_done.
+    f.db.set(common::fault::Fault::None);
+    let _ = tokio::time::timeout(Duration::from_secs(10), run1).await.expect("worker1 finishes");
+
+    assert_eq!(
+        env.count(&format!(
+            "SELECT count(*) FROM peer_acceptances WHERE ref_id = '{id1}' AND transmission = 'document'"
+        ))
+        .await,
+        1,
+        "late acceptance must be committed"
+    );
+    assert_eq!(
+        env.count(&format!("SELECT count(*) FROM jobs WHERE kind = 'send' AND ref_id = '{id1}' AND done_at IS NULL"))
+            .await,
+        1,
+        "late acceptance after abandoned closure must leave an open reconciliation job"
+    );
+
+    // Receiving AP is now offline: automatic reconciliation must complete from peer_acceptances without resending.
+    f.peer.set(common::fault::Fault::Down);
+    fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+    let v1 = env.doc(&a, &id1).await;
+    assert_eq!(v1["state"], "sent", "late-accepted document must reconcile to sent: {v1}");
+    let ev1 = env.http.get(format!("{}/v1/documents/{id1}/evidence", env.api)).bearer_auth(&a).send().await.unwrap();
+    assert_eq!(ev1.status().as_u16(), 200, "/evidence must return 200 after late-acceptance reconciliation");
+    assert_eq!(
+        env.count("SELECT count(*) FROM transmissions WHERE direction = 'tx' AND doctype LIKE '%Invoice%'").await,
+        1,
+        "reconciled transmission must be recorded once"
+    );
+
+    // Interleaving 2: abandoned() marks done_at = now() before acceptance commits, then acceptance commits
+    // before give_up() checks peer_acceptances. give_up() must re-open the job instead of leaving done_at set.
+    f.peer.set(common::fault::Fault::None);
+    let (code, d2) = env.submit(&a, &invoice(352), None).await;
+    assert_eq!(code, 202, "{d2}");
+    let id2 = d2["id"].as_str().unwrap().to_string();
+    sqlx::query(
+        "UPDATE jobs SET max_attempts = 1, attempts = 1, locked_until = now() - interval '1 second' \
+          WHERE kind = 'send' AND ref_id = $1::uuid",
+    )
+    .bind(&id2)
+    .execute(&f.direct)
+    .await
+    .unwrap();
+
+    // Stall abandoned() right after UPDATE jobs SET done_at = now() before give_up() checks peer_acceptances.
+    // Peer is offline so the only way the document can reach `sent` is via give_up() re-opening the job and
+    // reconciling from peer_acceptances without resending.
+    f.peer.set(common::fault::Fault::Down);
+    let cleaner =
+        fiscenvo_asp::AppState::with_pool((*env.st.cfg).clone(), pool_through("rw_late_accept_abandoned", &f.db).await)
+            .unwrap();
+    f.db.set(common::fault::Fault::StallAt(b"the last attempt did not finish".to_vec()));
+    let clean = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&cleaner).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // While abandoned() is between its initial check and give_up(), commit the verified receipt acceptance directly.
+    let sealed_receipt = env.st.vault.seal(
+        &format!("acceptance:{id2}:document"),
+        b"<S12:Envelope><eb:Receipt><ds:Signature/></eb:Receipt></S12:Envelope>",
+    );
+    sqlx::query(
+        "INSERT INTO peer_acceptances (ref_id, transmission, as4_message_id, peer_ap, receipt) \
+         VALUES ($1::uuid, 'document', 'late-msg@test', 'POP000001', $2)",
+    )
+    .bind(&id2)
+    .bind(&sealed_receipt)
+    .execute(&f.direct)
+    .await
+    .unwrap();
+
+    f.db.set(common::fault::Fault::None);
+    let _ = tokio::time::timeout(Duration::from_secs(10), clean).await.expect("cleaner finishes");
+
+    // give_up() re-opened the job so run_due() immediately reconciled it from peer_acceptances (peer is offline).
+    let v2 = env.doc(&a, &id2).await;
+    assert_eq!(v2["state"], "sent", "give_up() must re-open the job so it reconciles to sent: {v2}");
+    let ev2 = env.http.get(format!("{}/v1/documents/{id2}/evidence", env.api)).bearer_auth(&a).send().await.unwrap();
+    assert_eq!(ev2.status().as_u16(), 200, "/evidence must return 200 after give_up() re-open reconciliation");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rw36_receiver_mls_rejection_is_preserved_across_document_retry_and_reconciliation() {
+    let (s3_url, s3) = start_mock_s3().await;
+    let s3_cfg = mock_s3_config(s3_url, "asp-rw36");
+    let (env, f) = need_db!(
+        setup_faulty("rw_mls_re_reconcile", move |c| {
+            c.fta_reporting = false;
+            c.cluster.blob_store = fiscenvo_asp::config::BlobStore::S3(s3_cfg);
+        })
+        .await
+    );
+    let ((_, a), _) = env.seller_and_buyer().await;
+    let (code, d) = env.submit(&a, &invoice(36), None).await;
+    assert_eq!(code, 202, "{d}");
+    let id = d["id"].as_str().unwrap().to_string();
+
+    // 1. Receiving AP accepts AS4 (signed receipt persisted in peer_acceptances), but S3 fails storing receipt.
+    sqlx::query("UPDATE jobs SET max_attempts = 1, run_at = now() WHERE kind = 'send' AND ref_id = $1::uuid")
+        .bind(&id)
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    *s3.fail_put_contains.lock().unwrap() = Some("/receipt/".into());
+    fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+    assert_eq!(
+        env.count(&format!(
+            "SELECT count(*) FROM peer_acceptances WHERE ref_id = '{id}' AND transmission = 'document'"
+        ))
+        .await,
+        1
+    );
+
+    // 2. Receiving AP sends a legitimate signed MLS RE (business rejection) before receipt reconciliation finishes.
+    let sbdh_id: String = sqlx::query_scalar("SELECT sbdh_instance_id FROM documents WHERE id = $1::uuid")
+        .bind(&id)
+        .fetch_one(&f.direct)
+        .await
+        .unwrap();
+    let peer_creds = env.st.ap_creds().unwrap();
+    let (h, mls_xml) = mls_message("000001", &sbdh_id, peppol::mls::Code::Rejected);
+    let (status, body) = env.as4_send(&peer_creds, &h, &mls_xml, &new_message_id()).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("Receipt"), "MLS RE must be receipted: {body}");
+    let v = env.doc(&a, &id).await;
+    assert_eq!(v["state"], "failed", "MLS RE must mark document failed: {v}");
+
+    // 3. Storage returns and operator runs document-retry while receiving AP is offline.
+    *s3.fail_put_contains.lock().unwrap() = None;
+    f.peer.set(common::fault::Fault::Down);
+    sqlx::query("UPDATE jobs SET run_at = now() + interval '1 hour' WHERE kind = 'send' AND ref_id = $1::uuid AND done_at IS NULL")
+        .bind(&id)
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    fiscenvo_asp::cli::command(&env.st, "document-retry", std::slice::from_ref(&id))
+        .await
+        .expect("document-retry wakes evidence reconciliation");
+
+    let v_mid = env.doc(&a, &id).await;
+    assert_eq!(
+        v_mid["state"], "failed",
+        "document-retry must not reset a receiver MLS rejection back to validated: {v_mid}"
+    );
+
+    // 4. Reconciliation runs and stores receipt, as4_message_id, peer_ap, and transmission WITHOUT erasing failed.
+    fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+    let v_after = env.doc(&a, &id).await;
+    assert_eq!(
+        v_after["state"], "failed",
+        "reconciliation must preserve the receiver's final MLS rejection instead of overwriting to sent: {v_after}"
+    );
+    let ev = env.http.get(format!("{}/v1/documents/{id}/evidence", env.api)).bearer_auth(&a).send().await.unwrap();
+    assert_eq!(ev.status().as_u16(), 200, "/evidence must return 200 after reconciling an MLS-rejected document");
+    let (as4_id, peer_ap): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT as4_message_id, peer_ap FROM documents WHERE id = $1::uuid")
+            .bind(&id)
+            .fetch_one(&f.direct)
+            .await
+            .unwrap();
+    assert!(as4_id.is_some() && peer_ap.as_deref() == Some("POP000001"));
+    assert_eq!(
+        env.count("SELECT count(*) FROM transmissions WHERE direction = 'tx' AND doctype LIKE '%Invoice%'").await,
+        1,
+        "transmission must be recorded once for monthly reporting"
+    );
+    assert_eq!(
+        env.count(&format!(
+            "SELECT count(*) FROM jobs WHERE kind = 'send' AND ref_id = '{id}' AND done_at IS NOT NULL"
+        ))
+        .await,
+        1
+    );
+    assert!(
+        fiscenvo_asp::cli::command(&env.st, "document-retry", std::slice::from_ref(&id)).await.is_err(),
+        "document-retry must refuse to retry a business-rejected document once reconciled"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rw37_reconciliation_overwrites_stale_peer_ap_and_tdd_peer_ap_from_verified_receipt() {
+    let (s3_url, s3) = start_mock_s3().await;
+    let s3_cfg = mock_s3_config(s3_url, "asp-rw37");
+    let (env, f) = need_db!(
+        setup_faulty("rw_reconcile_peer_ap", move |c| {
+            c.fta_reporting = true;
+            c.cluster.c5_confirmation = fiscenvo_asp::config::C5Confirmation::Mls;
+            c.cluster.blob_store = fiscenvo_asp::config::BlobStore::S3(s3_cfg);
+        })
+        .await
+    );
+    *env.c5.verdict.lock().unwrap() = None;
+    let ((_, a), _) = env.seller_and_buyer().await;
+    let (code, d) = env.submit(&a, &invoice(37), None).await;
+    assert_eq!(code, 202, "{d}");
+    let id = d["id"].as_str().unwrap().to_string();
+
+    // Part A: document send gets verified receipt from POP000001; S3 fails storing receipt.
+    sqlx::query("UPDATE jobs SET run_at = now() + interval '1 hour' WHERE kind = 'report' AND done_at IS NULL")
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    *s3.fail_put_contains.lock().unwrap() = Some("/receipt/".into());
+    fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+    // Overlapping worker after a routing change overwrote peer_ap with AP B before failing.
+    sqlx::query("UPDATE documents SET peer_ap = 'POP999999' WHERE id = $1::uuid")
+        .bind(&id)
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    // Storage returns; reconciliation must overwrite peer_ap with the verified receipt's AP (POP000001).
+    *s3.fail_put_contains.lock().unwrap() = None;
+    f.peer.set(common::fault::Fault::Down);
+    sqlx::query("UPDATE jobs SET run_at = now() WHERE kind = 'send' AND ref_id = $1::uuid AND done_at IS NULL")
+        .bind(&id)
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+
+    let peer_ap: Option<String> = sqlx::query_scalar("SELECT peer_ap FROM documents WHERE id = $1::uuid")
+        .bind(&id)
+        .fetch_one(&f.direct)
+        .await
+        .unwrap();
+    assert_eq!(peer_ap.as_deref(), Some("POP000001"), "verified receipt peer_ap must overwrite stale AP");
+
+    // Verify the authorized AP's MLS AP is now accepted and transitions the document to delivered.
+    let sbdh_id: String = sqlx::query_scalar("SELECT sbdh_instance_id FROM documents WHERE id = $1::uuid")
+        .bind(&id)
+        .fetch_one(&f.direct)
+        .await
+        .unwrap();
+    let peer_creds = env.st.ap_creds().unwrap();
+    let (h, mls_xml) = mls_message("000001", &sbdh_id, peppol::mls::Code::Accepted);
+    let (status, body) = env.as4_send(&peer_creds, &h, &mls_xml, &new_message_id()).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(env.doc(&a, &id).await["state"], "delivered");
+
+    // Part B: TDD report gets verified receipt from POP000773; S3 fails storing tdd_receipt.
+    f.peer.set(common::fault::Fault::None);
+    sqlx::query("UPDATE jobs SET run_at = now() + interval '1 hour' WHERE done_at IS NULL")
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE jobs SET run_at = now() WHERE kind = 'report' AND ref_id = $1::uuid AND done_at IS NULL")
+        .bind(&id)
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    *s3.fail_put_contains.lock().unwrap() = Some("/tdd_receipt/".into());
+    fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+    // Overlapping worker overwrote tdd_peer_ap with stale AP B.
+    sqlx::query("UPDATE documents SET tdd_peer_ap = 'POP888888' WHERE id = $1::uuid")
+        .bind(&id)
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    // Storage returns; reconciliation must overwrite tdd_peer_ap with POP000773.
+    *s3.fail_put_contains.lock().unwrap() = None;
+    f.c5.set(common::fault::Fault::Down);
+    sqlx::query("UPDATE jobs SET run_at = now() WHERE kind = 'report' AND ref_id = $1::uuid AND done_at IS NULL")
+        .bind(&id)
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+
+    let tdd_peer_ap: Option<String> = sqlx::query_scalar("SELECT tdd_peer_ap FROM documents WHERE id = $1::uuid")
+        .bind(&id)
+        .fetch_one(&f.direct)
+        .await
+        .unwrap();
+    assert_eq!(tdd_peer_ap.as_deref(), Some("POP000773"), "verified TDD receipt peer_ap must overwrite stale AP");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rw38_mls_acceptance_reconciles_on_final_attempt_db_failure() {
+    let (env, f) = need_db!(setup_faulty("rw_mls_accept_reconcile", |c| c.fta_reporting = false).await);
+    let _ = env.seller_and_buyer().await;
+
+    // Deliver an inbound invoice from POP000001 so an `mls` job is queued for it.
+    let peer_creds = env.st.ap_creds().unwrap();
+    let h = invoice_header(SELLER, BUYER, &Uuid::new_v4().to_string());
+    let (status, body) = env.as4_send(&peer_creds, &h, &invoice(38), &new_message_id()).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("Receipt"), "{body}");
+
+    let inbound_id: Uuid = sqlx::query_scalar("SELECT id FROM documents WHERE direction = 'inbound' LIMIT 1")
+        .fetch_one(&f.direct)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE jobs SET max_attempts = 1, run_at = now() WHERE kind = 'mls' AND ref_id = $1 AND done_at IS NULL",
+    )
+    .bind(inbound_id)
+    .execute(&f.direct)
+    .await
+    .unwrap();
+
+    // Stall right after peer_acceptances commits, inside send_mls's completion transaction, then fail DB.
+    let worker =
+        fiscenvo_asp::AppState::with_pool((*env.st.cfg).clone(), pool_through("rw_mls_accept_reconcile", &f.db).await)
+            .unwrap();
+    f.db.set(common::fault::Fault::StallAt(b"VALUES ('tx'".to_vec()));
+    let run = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&worker).await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    f.db.set(common::fault::Fault::Down);
+    let _ = tokio::time::timeout(Duration::from_secs(10), run).await.expect("worker exits on DB down");
+    f.db.set(common::fault::Fault::None);
+
+    assert_eq!(
+        env.count(&format!(
+            "SELECT count(*) FROM peer_acceptances WHERE ref_id = '{inbound_id}' AND transmission = 'mls-AB'"
+        ))
+        .await,
+        1,
+        "MLS acceptance must be durably recorded in peer_acceptances"
+    );
+
+    // Expire lease on the exhausted final attempt; sender AP is now down.
+    sqlx::query("UPDATE jobs SET locked_until = now() - interval '1 second' WHERE kind = 'mls' AND ref_id = $1 AND done_at IS NULL")
+        .bind(inbound_id)
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    f.peer.set(common::fault::Fault::Down);
+    fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+
+    // Verify reconciliation completed without resending: transmission recorded once, no "MLS could not be sent" note.
+    assert_eq!(
+        env.count("SELECT count(*) FROM transmissions WHERE direction = 'tx' AND doctype LIKE '%ApplicationResponse%'")
+            .await,
+        1,
+        "reconciled MLS must be recorded in monthly transmissions"
+    );
+    let notes: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT detail FROM document_events WHERE document_id = $1 AND detail IS NOT NULL ORDER BY id",
+    )
+    .bind(inbound_id)
+    .fetch_all(&f.direct)
+    .await
+    .unwrap();
+    let plain: Vec<String> =
+        notes.iter().map(|b| env.st.vault.open_string(&format!("event:{inbound_id}"), b).unwrap()).collect();
+    assert!(
+        plain.iter().any(|s| s.contains("MLS AB sent")),
+        "expected MLS AB sent event after reconciliation, got {plain:?}"
+    );
+    assert!(
+        !plain.iter().any(|s| s.contains("MLS could not be sent")),
+        "must not emit 'MLS could not be sent' after durable acceptance: {plain:?}"
+    );
+    assert_eq!(
+        env.count(&format!(
+            "SELECT count(*) FROM jobs WHERE kind = 'mls' AND ref_id = '{inbound_id}' AND done_at IS NOT NULL"
+        ))
+        .await,
+        1
+    );
+}
+
+async fn assert_late_tdd_reconciliation_preserves_fta_mls_rejection(
+    schema: &str,
+    mode: fiscenvo_asp::config::C5Confirmation,
+    invoice_num: u32,
+) {
+    let (env, f) = need_db!(
+        setup_faulty(schema, move |c| {
+            c.fta_reporting = true;
+            c.cluster.c5_confirmation = mode;
+        })
+        .await
+    );
+    *env.c5.verdict.lock().unwrap() = None;
+    let ((_, a), _) = env.seller_and_buyer().await;
+    let (code, d) = env.submit(&a, &invoice(invoice_num), None).await;
+    assert_eq!(code, 202, "{d}");
+    let id = d["id"].as_str().unwrap().to_string();
+
+    // Defer outbound document send so only the single-attempt TDD report job runs.
+    sqlx::query("UPDATE jobs SET run_at = now() + interval '1 hour' WHERE kind = 'send' AND done_at IS NULL")
+        .execute(&f.direct)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE jobs SET max_attempts = 1, run_at = now() WHERE kind = 'report' AND ref_id = $1::uuid")
+        .bind(&id)
+        .execute(&f.direct)
+        .await
+        .unwrap();
+
+    // Stall worker1 right after receiving C5's signed receipt, inside record_acceptance() before commit.
+    let worker1 = fiscenvo_asp::AppState::with_pool((*env.st.cfg).clone(), pool_through(schema, &f.db).await).unwrap();
+    f.db.set(common::fault::Fault::StallAt(b"ORDER BY (done_at IS NULL) DESC".to_vec()));
+    let run1 = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&worker1).await });
+    for _ in 0..80 {
+        let ready: bool = sqlx::query_scalar(
+            "SELECT tdd_peer_ap IS NOT NULL AND tdd_instance_id IS NOT NULL FROM documents WHERE id = $1::uuid",
+        )
+        .bind(&id)
+        .fetch_one(&f.direct)
+        .await
+        .unwrap();
+        if ready && env.c5.received.lock().unwrap().len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(env.c5.received.lock().unwrap().len(), 1, "C5 must have received the TDD");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Expire worker1's lease and let abandoned()/give_up() close the report job as failed.
+    sqlx::query(
+        "UPDATE jobs SET locked_until = now() - interval '1 second' WHERE kind = 'report' AND ref_id = $1::uuid",
+    )
+    .bind(&id)
+    .execute(&f.direct)
+    .await
+    .unwrap();
+    let direct_st = fiscenvo_asp::AppState::with_pool((*env.st.cfg).clone(), f.direct.clone()).unwrap();
+    fiscenvo_asp::jobs::run_due(&direct_st).await.unwrap();
+    assert_eq!(env.doc(&a, &id).await["fta_state"], "failed");
+
+    // Authenticated, authorized Corner 5 now sends an MLS RE rejecting the TDD.
+    let tdd_instance_id: String = sqlx::query_scalar("SELECT tdd_instance_id FROM documents WHERE id = $1::uuid")
+        .bind(&id)
+        .fetch_one(&f.direct)
+        .await
+        .unwrap();
+    let (h, mls_xml) = mls_message("000773", &tdd_instance_id, peppol::mls::Code::Rejected);
+    let (status, body) = env.as4_send(&env.c5.creds, &h, &mls_xml, &new_message_id()).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("Receipt"), "{body}");
+    assert_eq!(
+        env.doc(&a, &id).await["fta_state"],
+        "rejected",
+        "authenticated Corner 5 MLS RE must supersede exhausted transport failure"
+    );
+
+    // Release DB stall so late record_acceptance() commits peer_acceptances and queues reconciliation.
+    f.db.set(common::fault::Fault::None);
+    let _ = tokio::time::timeout(Duration::from_secs(10), run1).await.expect("worker1 finishes");
+    assert_eq!(
+        env.count(&format!("SELECT count(*) FROM peer_acceptances WHERE ref_id = '{id}' AND transmission = 'tdd'"))
+            .await,
+        1,
+        "late TDD acceptance must commit"
+    );
+    assert_eq!(
+        env.count(&format!("SELECT count(*) FROM jobs WHERE kind = 'report' AND ref_id = '{id}' AND done_at IS NULL"))
+            .await,
+        1,
+        "late TDD acceptance must leave an open reconciliation job"
+    );
+
+    // Operator retry before reconciliation wakes evidence reconciliation without resetting fta_state.
+    fiscenvo_asp::cli::command(&env.st, "document-retry", std::slice::from_ref(&id))
+        .await
+        .expect("document-retry should wake pending TDD evidence reconciliation");
+    assert_eq!(
+        env.doc(&a, &id).await["fta_state"],
+        "rejected",
+        "document-retry must not reset an FTA business rejection to pending"
+    );
+
+    // Corner 5 is now offline: reconciliation must persist receipt evidence and reporting without resending
+    // and without overwriting fta_state = rejected.
+    f.c5.set(common::fault::Fault::Down);
+    fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+
+    let v = env.doc(&a, &id).await;
+    assert_eq!(v["fta_state"], "rejected", "late TDD reconciliation must preserve FTA MLS rejection: {v}");
+    let (has_tdd_receipt, tdd_peer_ap): (bool, Option<String>) =
+        sqlx::query_as("SELECT tdd_receipt IS NOT NULL, tdd_peer_ap FROM documents WHERE id = $1::uuid")
+            .bind(&id)
+            .fetch_one(&f.direct)
+            .await
+            .unwrap();
+    assert!(has_tdd_receipt, "reconciliation must persist tdd_receipt");
+    assert_eq!(tdd_peer_ap.as_deref(), Some("POP000773"), "reconciliation must persist tdd_peer_ap");
+    assert_eq!(
+        env.count("SELECT count(*) FROM transmissions WHERE direction = 'tx' AND other_ap = 'POP000773'").await,
+        1,
+        "reconciled TDD transmission must be recorded once"
+    );
+    assert_eq!(
+        env.count(&format!(
+            "SELECT count(*) FROM jobs WHERE kind = 'report' AND ref_id = '{id}' AND done_at IS NOT NULL"
+        ))
+        .await,
+        2,
+        "both the closed attempt and the reconciliation job must be complete"
+    );
+    assert!(
+        fiscenvo_asp::cli::command(&env.st, "document-retry", std::slice::from_ref(&id)).await.is_err(),
+        "document-retry must refuse to retry a business-rejected FTA report once reconciled"
+    );
+    assert_eq!(env.doc(&a, &id).await["fta_state"], "rejected");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rw39_late_tdd_reconciliation_preserves_fta_mls_rejection_in_mls_mode() {
+    assert_late_tdd_reconciliation_preserves_fta_mls_rejection(
+        "rw_fta_mls_re_mls",
+        fiscenvo_asp::config::C5Confirmation::Mls,
+        391,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rw39_late_tdd_reconciliation_preserves_fta_mls_rejection_in_receipt_mode() {
+    assert_late_tdd_reconciliation_preserves_fta_mls_rejection(
+        "rw_fta_mls_re_rcpt",
+        fiscenvo_asp::config::C5Confirmation::Receipt,
+        392,
+    )
+    .await;
 }

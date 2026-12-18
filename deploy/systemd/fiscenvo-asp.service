@@ -1,0 +1,44 @@
+[Unit]
+Description=Fiscenvo ASP (all-in-one: client API, Peppol AS4, SMP, workers)
+Documentation=https://github.com/pwn-all/Fiscenvo-ASP/blob/main/docs/INSTALL.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=fiscenvo-asp
+Group=fiscenvo-asp
+EnvironmentFile=/etc/fiscenvo-asp/asp.env
+ExecStart=/usr/local/bin/fiscenvo-asp serve
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+TimeoutStopSec=90s
+LimitNOFILE=65536
+
+# Hardening: no privileges, read-only filesystem, restricted syscalls and address families.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

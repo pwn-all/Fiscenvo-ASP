@@ -108,13 +108,13 @@ pub async fn sml_guard(st: &AppState, participant: Uuid) -> Result<(), (bool, St
 /// A sandbox account may store SANDBOX_DAILY_DOCUMENTS documents in any 24 hours (submitted and simulated
 /// inbound, refused ones too). Checked here before any work, and again where a document is stored ([`quota_in`]),
 /// so concurrent requests never store more. The first refusal of a day is told to its partner (`quota.reached`).
-pub async fn check_quota(st: &AppState, client: Uuid) -> ApiResult<()> {
+pub async fn quota_available(st: &AppState, client: Uuid) -> Result<bool, sqlx::Error> {
     let (n,): (i64,) =
         sqlx::query_as("SELECT count(*) FROM documents WHERE client_id = $1 AND created_at > now() - interval '1 day'")
             .bind(client)
             .fetch_one(&st.db)
             .await?;
-    if n < i64::from(st.cfg.cluster.sandbox_daily_documents) { Ok(()) } else { Err(refuse(st, client).await) }
+    Ok(n < i64::from(st.cfg.cluster.sandbox_daily_documents))
 }
 
 /// In the transaction that stores a sandbox account's document: locks the account, so its documents are stored
@@ -230,9 +230,13 @@ async fn simulate_inbound(
     let message_id = format!("{}@sandbox", keyed("message").unwrap_or_else(Uuid::new_v4));
     let digest = Sha256::digest(xml.as_bytes());
     let m = pipeline::As4Message { message_id: &message_id, peer: SANDBOX_PEER, refs_sha256: &digest };
-    // A retry of a message already stored is answered whatever the quota (receive_for finds it).
-    if pipeline::seen_before(&st, &m).await?.is_none() {
-        check_quota(&st, c.client_id).await?;
+    // A retry of a message already stored is answered whatever the quota (receive_for finds it). Re-check
+    // seen_before if the quota looks full, in case a concurrent identical request just used the last slot.
+    if pipeline::seen_before(&st, &m).await?.is_none()
+        && !quota_available(&st, c.client_id).await?
+        && pipeline::seen_before(&st, &m).await?.is_none()
+    {
+        return Err(refuse(&st, c.client_id).await);
     }
     let unreadable = |m: String| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_document", m);
     let (u, _) = ubl::parse(xml).map_err(|v| {
@@ -370,6 +374,17 @@ async fn step(
         let mut tx = st.db.begin().await?;
         crate::jobs::fence_done(&mut tx, job).await?;
         pipeline::transition_in(&mut tx, st, job.ref_id, state, fta, Some(detail)).await?;
+        if job.kind == "sim_mls" && state == Some("failed") {
+            sqlx::query("UPDATE documents SET mls_rejected = true WHERE id = $1 AND state = 'failed'")
+                .bind(job.ref_id)
+                .execute(&mut *tx)
+                .await?;
+        } else if job.kind == "sim_fta" && fta == Some("rejected") {
+            sqlx::query("UPDATE documents SET fta_mls_rejected = true WHERE id = $1 AND fta_state = 'rejected'")
+                .bind(job.ref_id)
+                .execute(&mut *tx)
+                .await?;
+        }
         if let Some(kind) = next {
             pipeline::enqueue_in(&mut tx, kind, job.ref_id, st.cfg.cluster.sandbox_step.as_secs() as i64).await?;
         }

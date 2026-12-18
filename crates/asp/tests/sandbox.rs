@@ -482,6 +482,82 @@ async fn the_quota_and_sandbox_numbers_hold_under_concurrent_requests() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_sandbox_retries_with_one_idempotency_key_return_200_even_at_quota() {
+    let env = need_db!(setup_with("sb_idem_race", |c| c.cluster.sandbox_daily_documents = 2).await);
+    let (_, pkey) = env.partner("Desert ERP", false).await;
+    env.pcall(&pkey, M::PUT, "/v1/partner/webhook", json!({ "url": env.hook_url })).await;
+    let (client, key) = env.sandbox_client(&pkey, "Falcon Trading (test)").await;
+    let cid = Uuid::parse_str(&client).unwrap();
+    // Use 1 of 2 daily quota slots: 1 slot left.
+    submit_ok(&env, &key, &invoice(1)).await;
+    // Hold the client's row so four concurrent retries with one Idempotency-Key all pass the pre-tx checks and
+    // meet inside the transaction at the last quota slot.
+    let mut blocker = env.st.db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM clients WHERE id = $1 FOR UPDATE").bind(cid).execute(&mut *blocker).await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *blocker).await.unwrap();
+    let body = invoice(2);
+    let calls = (0..4).map(|_| env.submit(&key, &body, Some("race-last-slot")));
+    let release = async {
+        env.until("four requests waiting on the client row", async || {
+            let waiting: i64 = sqlx::query_scalar(
+                "WITH RECURSIVE w(pid) AS (SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))
+                   UNION SELECT a.pid FROM pg_stat_activity a JOIN w ON w.pid = ANY(pg_blocking_pids(a.pid)))
+                 SELECT count(*) FROM w",
+            )
+            .bind(pid)
+            .fetch_one(&env.st.db)
+            .await
+            .unwrap();
+            waiting >= 4
+        })
+        .await;
+        blocker.commit().await.unwrap();
+    };
+    let (answers, ()) = tokio::join!(futures_util::future::join_all(calls), release);
+    let mut codes: Vec<u16> = answers.iter().map(|(c, _)| *c).collect();
+    codes.sort();
+    assert_eq!(codes, [200, 200, 200, 202], "concurrent retries at the last quota slot: {answers:?}");
+    let ids: std::collections::HashSet<&str> = answers.iter().filter_map(|(_, v)| v["id"].as_str()).collect();
+    assert_eq!(ids.len(), 1, "all retries return the same document: {answers:?}");
+    assert_eq!(
+        env.count("SELECT count(*) FROM webhook_events WHERE event = 'quota.reached'").await,
+        0,
+        "idempotent retries must not emit quota.reached"
+    );
+
+    // Same race well below the quota: check_number_in must not turn concurrent retries into 409.
+    let env2 = need_db!(setup_with("sb_idem_race_num", |c| c.cluster.sandbox_daily_documents = 10).await);
+    let (_, pkey2) = env2.partner("Desert ERP", false).await;
+    let (client2, key2) = env2.sandbox_client(&pkey2, "Falcon Trading (test)").await;
+    let cid2 = Uuid::parse_str(&client2).unwrap();
+    let mut blocker2 = env2.st.db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM clients WHERE id = $1 FOR UPDATE").bind(cid2).execute(&mut *blocker2).await.unwrap();
+    let pid2: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *blocker2).await.unwrap();
+    let body2 = invoice(3);
+    let calls2 = (0..4).map(|_| env2.submit(&key2, &body2, Some("race-below-quota")));
+    let release2 = async {
+        env2.until("four requests waiting on the client row", async || {
+            let waiting: i64 = sqlx::query_scalar(
+                "WITH RECURSIVE w(pid) AS (SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))
+                   UNION SELECT a.pid FROM pg_stat_activity a JOIN w ON w.pid = ANY(pg_blocking_pids(a.pid)))
+                 SELECT count(*) FROM w",
+            )
+            .bind(pid2)
+            .fetch_one(&env2.st.db)
+            .await
+            .unwrap();
+            waiting >= 4
+        })
+        .await;
+        blocker2.commit().await.unwrap();
+    };
+    let (answers2, ()) = tokio::join!(futures_util::future::join_all(calls2), release2);
+    let mut codes2: Vec<u16> = answers2.iter().map(|(c, _)| *c).collect();
+    codes2.sort();
+    assert_eq!(codes2, [200, 200, 200, 202], "concurrent retries below quota: {answers2:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_retry_after_its_document_was_cleaned_up_stores_it_again() {
     let env = need_db!(setup("sb_cleanup_retry").await);
     let (_, pkey) = env.partner("Desert ERP", false).await;

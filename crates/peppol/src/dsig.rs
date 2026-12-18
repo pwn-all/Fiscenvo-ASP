@@ -95,7 +95,26 @@ pub enum Profile {
     Smp,
 }
 
+fn no_non_ws_text(doc: &Document, id: NodeId) -> Result<(), DsigError> {
+    for &c in &doc.el(id).children {
+        if let crate::xml::Kind::Text(t) = &doc.nodes[c].kind
+            && !t.trim().is_empty()
+        {
+            return bad(format!("unexpected text in {}", doc.el(id).local));
+        }
+    }
+    Ok(())
+}
+
+fn empty_element(doc: &Document, id: NodeId, msg: &str) -> Result<(), DsigError> {
+    if doc.children(id).next().is_some() {
+        return bad(msg);
+    }
+    no_non_ws_text(doc, id)
+}
+
 fn only_children(doc: &Document, id: NodeId, allowed: &[&str]) -> Result<(), DsigError> {
+    no_non_ws_text(doc, id)?;
     for c in doc.children(id) {
         let e = doc.el(c);
         if e.ns.as_deref() != Some(DS) || !allowed.contains(&e.local.as_str()) {
@@ -112,10 +131,12 @@ fn algorithm(doc: &Document, id: NodeId) -> Result<&str, DsigError> {
 
 /// `ec:InclusiveNamespaces PrefixList` below a c14n method or transform; nothing else is allowed there.
 fn prefix_list(doc: &Document, id: NodeId) -> Result<Vec<String>, DsigError> {
+    no_non_ws_text(doc, id)?;
     let mut kids = doc.children(id);
     let out = match kids.next() {
         None => Vec::new(),
         Some(c) if doc.is(c, EC, "InclusiveNamespaces") => {
+            empty_element(doc, c, "ec:InclusiveNamespaces must be empty")?;
             let mut list: Vec<String> =
                 doc.attr(c, None, "PrefixList").unwrap_or("").split_ascii_whitespace().map(str::to_string).collect();
             list.sort();
@@ -155,17 +176,16 @@ pub fn parse(doc: &Document, signature: NodeId, profile: Profile) -> Result<Pars
     let (inclusive, c14n) = match (algorithm(doc, cm)?, profile) {
         (EXC_C14N, _) => (false, prefix_list(doc, cm)?),
         (C14N, Profile::Smp) => {
-            if doc.children(cm).next().is_some() {
-                return bad("inclusive C14N takes no parameters");
-            }
+            empty_element(doc, cm, "inclusive C14N takes no parameters")?;
             (true, Vec::new())
         }
         (a, _) => return bad(format!("canonicalization {a} is not allowed")),
     };
     let sm = doc.one_child(signed_info, DS, "SignatureMethod")?;
-    if algorithm(doc, sm)? != RSA_SHA256 || doc.children(sm).next().is_some() {
+    if algorithm(doc, sm)? != RSA_SHA256 {
         return bad("only RSA-SHA256 signatures are accepted");
     }
+    empty_element(doc, sm, "only RSA-SHA256 signatures are accepted")?;
     let mut references = Vec::new();
     for r in doc.children_named(signed_info, DS, "Reference") {
         if references.len() == MAX_REFERENCES {
@@ -183,14 +203,18 @@ pub fn parse(doc: &Document, signature: NodeId, profile: Profile) -> Result<Pars
     Ok(ParsedSignature { signature, signed_info, c14n, inclusive, references, value, key_info })
 }
 
-/// Only the attributes XML-DSig defines may appear in a Reference and below it (the receipt repeats these
-/// elements, so they must stay small and plain).
+/// Only the attributes XML-DSig defines for each element may appear in a Reference and below it (the receipt
+/// repeats these elements, so they must stay small and plain).
 fn plain_attributes(doc: &Document, id: NodeId) -> Result<(), DsigError> {
     let e = doc.el(id);
-    if e.attrs
-        .iter()
-        .any(|a| a.ns.is_some() || !matches!(a.local.as_str(), "URI" | "Id" | "Type" | "Algorithm" | "PrefixList"))
-    {
+    let allowed: &[&str] = match (e.ns.as_deref(), e.local.as_str()) {
+        (Some(DS), "Reference") => &["URI", "Id", "Type"],
+        (Some(DS), "Transform" | "DigestMethod") => &["Algorithm"],
+        (Some(EC), "InclusiveNamespaces") => &["PrefixList"],
+        (Some(DS), "Transforms" | "DigestValue") => &[],
+        _ => return bad(format!("unexpected element {}", e.local)),
+    };
+    if e.attrs.iter().any(|a| a.ns.is_some() || !allowed.contains(&a.local.as_str())) {
         return bad(format!("unexpected attribute in {}", e.local));
     }
     doc.children(id).try_for_each(|c| plain_attributes(doc, c))
@@ -198,13 +222,17 @@ fn plain_attributes(doc: &Document, id: NodeId) -> Result<(), DsigError> {
 
 fn reference(doc: &Document, r: NodeId, profile: Profile) -> Result<Reference, DsigError> {
     only_children(doc, r, &["Transforms", "DigestMethod", "DigestValue"])?;
-    plain_attributes(doc, r)?;
     let uri = doc.attr(r, None, "URI").ok_or_else(|| DsigError::Structure("Reference without URI".into()))?;
     let dm = doc.one_child(r, DS, "DigestMethod")?;
-    if algorithm(doc, dm)? != SHA256 || doc.children(dm).next().is_some() {
+    if algorithm(doc, dm)? != SHA256 {
         return bad("only SHA-256 digests are accepted");
     }
-    let digest = unb64(&doc.leaf_text(doc.one_child(r, DS, "DigestValue")?)?)?;
+    empty_element(doc, dm, "only SHA-256 digests are accepted")?;
+    let dv_text = doc.leaf_text(doc.one_child(r, DS, "DigestValue")?)?;
+    if dv_text.len() > 256 {
+        return bad("DigestValue is too long");
+    }
+    let digest = unb64(&dv_text)?;
     if digest.len() != 32 {
         return bad("SHA-256 digest must be 32 bytes");
     }
@@ -225,21 +253,18 @@ fn reference(doc: &Document, r: NodeId, profile: Profile) -> Result<Reference, D
             RefKind::Element { id: u[1..].to_string(), prefixes: prefix_list(doc, t)? }
         }
         (Profile::As4, u, ATTACHMENT_CONTENT_SIGNATURE) if u.len() > 4 && u.starts_with("cid:") => {
-            if doc.children(t).next().is_some() {
-                return bad("attachment transform takes no parameters");
-            }
+            empty_element(doc, t, "attachment transform takes no parameters")?;
             RefKind::Attachment { cid: u[4..].to_string() }
         }
         (Profile::Smp, "", ENVELOPED) => {
-            if doc.children(t).next().is_some() {
-                return bad("enveloped-signature transform takes no parameters");
-            }
+            empty_element(doc, t, "enveloped-signature transform takes no parameters")?;
             RefKind::Enveloped
         }
         _ => {
             return bad(format!("reference {uri:?} with transform {alg} is not allowed"));
         }
     };
+    plain_attributes(doc, r)?;
     Ok(Reference { node: r, kind, digest })
 }
 
@@ -292,4 +317,81 @@ pub fn signed_info_xml(references: &str, inclusive: bool) -> String {
     format!(
         "<ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"{cm}\"/><ds:SignatureMethod Algorithm=\"{RSA_SHA256}\"/>{references}</ds:SignedInfo>"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sig_with_ref(reference: &str) -> String {
+        let dv = b64(&[0x42u8; 32]);
+        let r = reference.replace("{DV}", &dv);
+        format!(
+            "<ds:Signature xmlns:ds=\"{DS}\" xmlns:ec=\"{EC}\">\
+             <ds:SignedInfo>\
+             <ds:CanonicalizationMethod Algorithm=\"{EXC_C14N}\"/>\
+             <ds:SignatureMethod Algorithm=\"{RSA_SHA256}\"/>\
+             {r}\
+             </ds:SignedInfo>\
+             <ds:SignatureValue>{dv}</ds:SignatureValue>\
+             </ds:Signature>"
+        )
+    }
+
+    #[test]
+    fn reference_rejects_injected_text_elements_and_misplaced_attributes() {
+        // Baseline valid AS4 reference with indentation whitespace and InclusiveNamespaces PrefixList.
+        let valid = format!(
+            "<ds:Reference URI=\"#body\">\n  \
+             <ds:Transforms>\n    \
+             <ds:Transform Algorithm=\"{EXC_C14N}\">\n      \
+             <ec:InclusiveNamespaces PrefixList=\"S12\"/>\n    \
+             </ds:Transform>\n  \
+             </ds:Transforms>\n  \
+             <ds:DigestMethod Algorithm=\"{SHA256}\"/>\n  \
+             <ds:DigestValue>{{DV}}</ds:DigestValue>\n\
+             </ds:Reference>"
+        );
+        let doc = Document::parse(&sig_with_ref(&valid)).unwrap();
+        assert!(parse(&doc, doc.root, Profile::As4).is_ok());
+
+        let injected = [
+            // Non-whitespace text inside ds:Reference
+            format!(
+                "<ds:Reference URI=\"#body\">injected<ds:Transforms><ds:Transform Algorithm=\"{EXC_C14N}\"/></ds:Transforms><ds:DigestMethod Algorithm=\"{SHA256}\"/><ds:DigestValue>{{DV}}</ds:DigestValue></ds:Reference>"
+            ),
+            // Non-whitespace text inside ds:Transforms
+            format!(
+                "<ds:Reference URI=\"#body\"><ds:Transforms>injected<ds:Transform Algorithm=\"{EXC_C14N}\"/></ds:Transforms><ds:DigestMethod Algorithm=\"{SHA256}\"/><ds:DigestValue>{{DV}}</ds:DigestValue></ds:Reference>"
+            ),
+            // Non-whitespace text inside ds:Transform
+            format!(
+                "<ds:Reference URI=\"#body\"><ds:Transforms><ds:Transform Algorithm=\"{EXC_C14N}\">injected</ds:Transform></ds:Transforms><ds:DigestMethod Algorithm=\"{SHA256}\"/><ds:DigestValue>{{DV}}</ds:DigestValue></ds:Reference>"
+            ),
+            // Non-whitespace text inside ds:DigestMethod
+            format!(
+                "<ds:Reference URI=\"#body\"><ds:Transforms><ds:Transform Algorithm=\"{EXC_C14N}\"/></ds:Transforms><ds:DigestMethod Algorithm=\"{SHA256}\">injected</ds:DigestMethod><ds:DigestValue>{{DV}}</ds:DigestValue></ds:Reference>"
+            ),
+            // Child element inside ec:InclusiveNamespaces
+            format!(
+                "<ds:Reference URI=\"#body\"><ds:Transforms><ds:Transform Algorithm=\"{EXC_C14N}\"><ec:InclusiveNamespaces PrefixList=\"S12\"><ec:Evil/></ec:InclusiveNamespaces></ds:Transform></ds:Transforms><ds:DigestMethod Algorithm=\"{SHA256}\"/><ds:DigestValue>{{DV}}</ds:DigestValue></ds:Reference>"
+            ),
+            // Non-whitespace text inside ec:InclusiveNamespaces
+            format!(
+                "<ds:Reference URI=\"#body\"><ds:Transforms><ds:Transform Algorithm=\"{EXC_C14N}\"><ec:InclusiveNamespaces PrefixList=\"S12\">injected</ec:InclusiveNamespaces></ds:Transform></ds:Transforms><ds:DigestMethod Algorithm=\"{SHA256}\"/><ds:DigestValue>{{DV}}</ds:DigestValue></ds:Reference>"
+            ),
+            // Non-whitespace text inside attachment Transform
+            format!(
+                "<ds:Reference URI=\"cid:p1\"><ds:Transforms><ds:Transform Algorithm=\"{ATTACHMENT_CONTENT_SIGNATURE}\">injected</ds:Transform></ds:Transforms><ds:DigestMethod Algorithm=\"{SHA256}\"/><ds:DigestValue>{{DV}}</ds:DigestValue></ds:Reference>"
+            ),
+            // Misplaced attribute on DigestValue
+            format!(
+                "<ds:Reference URI=\"#body\"><ds:Transforms><ds:Transform Algorithm=\"{EXC_C14N}\"/></ds:Transforms><ds:DigestMethod Algorithm=\"{SHA256}\"/><ds:DigestValue URI=\"injected\">{{DV}}</ds:DigestValue></ds:Reference>"
+            ),
+        ];
+        for (i, bad_ref) in injected.iter().enumerate() {
+            let doc = Document::parse(&sig_with_ref(bad_ref)).unwrap();
+            assert!(parse(&doc, doc.root, Profile::As4).is_err(), "case {i} must be rejected: {bad_ref}");
+        }
+    }
 }

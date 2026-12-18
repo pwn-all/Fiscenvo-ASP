@@ -109,6 +109,11 @@ impl Drop for Slot {
 }
 
 impl Slot {
+    /// The quota key this slot belongs to (`client:<id>`, `partner:<id>`, ...).
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
     /// Gives the slot back now, waiting until it is (rather than on drop, in the background).
     pub async fn release(mut self) {
         if let Some(st) = self.st.take() {
@@ -133,13 +138,15 @@ impl SlotHolder {
     }
 }
 
-/// Middleware for the client API: gives the request's slot back before answering.
+/// Middleware for the client API: gives the request's slot back before answering, and tags the answer with the
+/// account so the listener's answer budget caps each account's share (`crate::limit`).
 pub async fn release_after(mut req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
     let holder = SlotHolder::default();
     req.extensions_mut().insert(holder.clone());
-    let res = next.run(req).await;
+    let mut res = next.run(req).await;
     let slot = holder.0.lock().expect("slot lock").take();
     if let Some(slot) = slot {
+        res.extensions_mut().insert(crate::Account(Arc::from(slot.key())));
         slot.release().await;
     }
     res

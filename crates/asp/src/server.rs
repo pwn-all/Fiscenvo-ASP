@@ -2,12 +2,14 @@
 //!
 //! * the request head (and the wait for the next request on a kept-alive connection) must arrive within
 //!   `HEADER_READ_TIMEOUT_SECS` (slowloris);
-//! * a request body must keep arriving at `BODY_MIN_RATE` bytes a second, never more than
-//!   `HEADER_READ_TIMEOUT_SECS` behind (slow POST, or a burst then silence; [`MinRate`]); the whole request still
-//!   has `REQUEST_TIMEOUT_SECS` (`crate::limit`);
-//! * a peer that takes none of our answer for `HEADER_READ_TIMEOUT_SECS`, or keeps us waiting longer than that
-//!   plus what it has taken at `BODY_MIN_RATE` bytes a second, is cut off ([`WriteStall`]), so a client that
-//!   stops reading, or reads a few bytes now and then, holds no answer, request slot or export for long;
+//! * a request body must keep arriving at `BODY_MIN_RATE` bytes a second — and, once it has delivered much of a
+//!   large body fast, at least half its own pace so far — never more than `HEADER_READ_TIMEOUT_SECS` behind
+//!   (slow POST, or a burst then silence or trickle; [`MinRate`]); the whole request still has
+//!   `REQUEST_TIMEOUT_SECS` (`crate::limit`);
+//! * a peer that takes none of our answer for `HEADER_READ_TIMEOUT_SECS`, or keeps us waiting longer than what it
+//!   has taken at `BODY_MIN_RATE` bytes a second earns back, never more than `HEADER_READ_TIMEOUT_SECS` ahead, is
+//!   cut off ([`WriteStall`]), so a client that stops reading, or reads a few bytes now and then (after a fast
+//!   start too), holds no answer, request slot or export for long; each request starts its answer afresh;
 //! * at most `MAX_CONNECTIONS` open connections per listener and `MAX_CONNECTIONS_PER_IP` from one address
 //!   (more are closed at once, before anything is read);
 //! * request heads of at most 64 KiB.
@@ -19,6 +21,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -111,8 +114,14 @@ pub async fn serve(
             continue;
         };
         let _ = sock.set_nodelay(true);
-        let io = WriteStall::new(sock, limits.header_read_timeout, limits.body_min_rate, metrics.clone());
-        let service = hyper_util::service::TowerToHyperService::new(app.clone());
+        let fresh = Arc::new(AtomicBool::new(false));
+        let io =
+            WriteStall::new(sock, limits.header_read_timeout, limits.body_min_rate, fresh.clone(), metrics.clone());
+        let routes = hyper_util::service::TowerToHyperService::new(app.clone());
+        let service = hyper::service::service_fn(move |req| {
+            fresh.store(true, Ordering::Relaxed);
+            hyper::service::Service::call(&routes, req)
+        });
         let conn = builder.serve_connection_with_upgrades(TokioIo::new(io), service).into_owned();
         let conn = graceful.watch(conn);
         let metrics = metrics.clone();
@@ -144,10 +153,12 @@ async fn min_rate(
     next.run(Request::from_parts(parts, body)).await
 }
 
-/// A connection whose writes may not stall: the write fails (and the connection closes) once the peer has taken
-/// none of what we write for `stall`, or, with a `rate`, once the time spent waiting on it passes `stall` plus what
-/// it has taken at `rate` bytes a second (as `MinRate` asks of request bodies, but counting only the waits: an idle
-/// kept-alive connection owes nothing).
+/// A connection whose writes may not stall. Each answer starts with `stall` of credit: every wait on the peer
+/// uses it up, every byte the peer takes earns `1 / rate` s back, never more than `stall` in all (a fast start
+/// buys no long trickle after it), and a write still waiting when the credit is gone fails (the connection
+/// closes). Without a `rate`, a write fails once the peer has taken nothing for `stall`. Only waits count: an idle
+/// kept-alive connection owes nothing, and each request on it starts its answer with full credit (a proxy's pooled
+/// connection does not carry one answer's waits into the next).
 struct WriteStall<T> {
     io: T,
     stall: Duration,
@@ -155,15 +166,17 @@ struct WriteStall<T> {
     timer: Pin<Box<Sleep>>,
     /// Since when the current write has been waiting on the peer.
     waiting: Option<Instant>,
-    waited: Duration,
-    written: u64,
+    /// How much longer the peer may keep us waiting.
+    credit: Duration,
+    /// Set when a request arrives on the connection ([`serve`]).
+    fresh: Arc<AtomicBool>,
     metrics: Arc<Metrics>,
 }
 
 impl<T> WriteStall<T> {
-    fn new(io: T, stall: Duration, rate: u64, metrics: Arc<Metrics>) -> WriteStall<T> {
+    fn new(io: T, stall: Duration, rate: u64, fresh: Arc<AtomicBool>, metrics: Arc<Metrics>) -> WriteStall<T> {
         let timer = Box::pin(tokio::time::sleep(stall));
-        WriteStall { io, stall, rate, timer, waiting: None, waited: Duration::ZERO, written: 0, metrics }
+        WriteStall { io, stall, rate, timer, waiting: None, credit: stall, fresh, metrics }
     }
 
     /// Passes a write's outcome on (`n`: the bytes it wrote); a write still pending past the deadline fails.
@@ -174,21 +187,22 @@ impl<T> WriteStall<T> {
         cx: &mut Context<'_>,
     ) -> Poll<std::io::Result<R>> {
         let now = Instant::now();
+        if self.fresh.swap(false, Ordering::Relaxed) {
+            self.credit = self.stall;
+        }
         if let Poll::Ready(res) = &r {
             if let Some(since) = self.waiting.take() {
-                self.waited += now - since;
+                self.credit = self.credit.saturating_sub(now.saturating_duration_since(since));
             }
-            self.written += res.as_ref().map_or(0, n) as u64;
+            self.credit = if self.rate == 0 {
+                self.stall
+            } else {
+                let earned = Duration::from_secs_f64(res.as_ref().map_or(0, n) as f64 / self.rate as f64);
+                (self.credit + earned).min(self.stall)
+            };
             return r;
         }
-        let since = *self.waiting.get_or_insert(now);
-        let mut deadline = since + self.stall;
-        if self.rate > 0 {
-            let earned = self.stall + Duration::from_secs_f64(self.written as f64 / self.rate as f64);
-            if let Some(earned) = since.checked_add(earned.saturating_sub(self.waited)) {
-                deadline = deadline.min(earned);
-            }
-        }
+        let deadline = *self.waiting.get_or_insert(now) + self.credit;
         self.timer.as_mut().reset(deadline);
         if now >= deadline || self.timer.as_mut().poll(cx).is_ready() {
             inc(&self.metrics.slow_clients_cut);
@@ -314,10 +328,72 @@ impl HttpBody for Budgeted {
 /// The largest piece of an answer handed to the connection at once.
 pub const ANSWER_PIECE: usize = 64 * 1024;
 
+/// Bytes of answers in memory at once: bounded for the whole listener (`total`) and per account (`per_owner`, so
+/// one account's slow readers never starve another's). Unowned answers count only against `total`.
+pub struct AnswerBudget {
+    total: usize,
+    per_owner: usize,
+    state: Mutex<AnswerState>,
+}
+
+#[derive(Default)]
+struct AnswerState {
+    used: usize,
+    by_owner: HashMap<Arc<str>, usize>,
+}
+
+/// Room reserved from an [`AnswerBudget`]; given back when dropped.
+pub struct AnswerRoom {
+    budget: Arc<AnswerBudget>,
+    owner: Option<Arc<str>>,
+    bytes: usize,
+}
+
+impl AnswerBudget {
+    pub fn new(total: usize, per_owner: usize) -> Arc<AnswerBudget> {
+        Arc::new(AnswerBudget { total, per_owner, state: Default::default() })
+    }
+
+    pub fn try_take(self: &Arc<Self>, owner: Option<Arc<str>>, bytes: usize) -> Option<AnswerRoom> {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.used.checked_add(bytes).is_none_or(|u| u > self.total) {
+            return None;
+        }
+        if let Some(owner) = &owner {
+            let held = s.by_owner.get(owner).copied().unwrap_or(0);
+            // An owner holding nothing may take one answer up to `total` (so a previously stored document or large
+            // validation response is never permanently 503'd on an idle listener). Once an owner holds bytes,
+            // further answers stay within its per-owner share so one account's slow readers cannot starve others.
+            if held > 0 && held.checked_add(bytes).is_none_or(|u| u > self.per_owner) {
+                return None;
+            }
+            *s.by_owner.entry(owner.clone()).or_default() += bytes;
+        }
+        s.used += bytes;
+        Some(AnswerRoom { budget: self.clone(), owner, bytes })
+    }
+}
+
+impl Drop for AnswerRoom {
+    fn drop(&mut self) {
+        let mut s = self.budget.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.used -= self.bytes;
+        if let Some(owner) = &self.owner
+            && let Some(held) = s.by_owner.get_mut(owner)
+        {
+            *held -= self.bytes;
+            if *held == 0 {
+                s.by_owner.remove(owner);
+            }
+        }
+    }
+}
+
 /// A body that keeps `held` until it has been sent or dropped. It is handed over in pieces of at most
 /// [`ANSWER_PIECE`] bytes: the connection takes the next piece only once its buffer has room, so `held` lasts
 /// until all but the last pieces have reached the peer (a body given whole would be dropped, and `held` with
-/// it, as soon as the connection had queued it).
+/// it, as soon as the connection had queued it). The pieces are copies, so once `held` is given back the
+/// answer's own memory is gone too; what the connection still holds is at most two pieces.
 pub fn holding<T: Send + Sync + Unpin + 'static>(body: Body, held: T) -> Body {
     Body::new(Holding { inner: body, rest: Bytes::new(), _held: held })
 }
@@ -347,7 +423,9 @@ impl<T: Unpin> HttpBody for Holding<T> {
                 other => return other,
             }
         }
-        let piece = this.rest.split_to(this.rest.len().min(ANSWER_PIECE));
+        // A copy, not a slice: the connection still holds the last pieces after this body (and `held`) is gone,
+        // and a slice would keep the whole answer's memory alive with them.
+        let piece = Bytes::copy_from_slice(&this.rest.split_to(this.rest.len().min(ANSWER_PIECE)));
         Poll::Ready(Some(Ok(http_body::Frame::data(piece))))
     }
 
@@ -370,13 +448,17 @@ impl<T: Unpin> HttpBody for Holding<T> {
 #[error("the request body arrives too slowly")]
 pub struct TooSlow;
 
-/// A request body that must keep arriving at `rate` bytes a second: the first bytes within `grace`, and each byte
-/// buys `1 / rate` seconds more, but never more than `grace` beyond now (a burst cannot pay for a long silence
-/// after it, during which the body would hold its share of the listener's body budget). It fails once it is due,
-/// also while nothing arrives at all (a timer wakes it).
+/// A request body that must keep arriving at `rate` bytes a second — and, once it has delivered much of a large
+/// body fast, at least half its own average pace so far (over at least `grace`), so a burst followed by a trickle
+/// at `BODY_MIN_RATE` cannot sit on the listener's body budget until `REQUEST_TIMEOUT_SECS`. The first bytes must
+/// arrive within `grace`, and each chunk buys `bytes / required_rate` seconds more, never more than `grace`
+/// beyond now. The clock starts on the first read, so authentication before the handler reads the body never
+/// spends its grace. It fails once it is due, also while nothing arrives at all (a timer wakes it).
 pub struct MinRate {
     inner: Body,
-    due: Instant,
+    started: Option<Instant>,
+    due: Option<Instant>,
+    received: u64,
     rate: u64,
     grace: Duration,
     timer: Pin<Box<Sleep>>,
@@ -385,8 +467,16 @@ pub struct MinRate {
 
 impl MinRate {
     pub fn new(inner: Body, rate: u64, grace: Duration, metrics: Arc<Metrics>) -> MinRate {
-        let due = Instant::now() + grace;
-        MinRate { inner, due, rate, grace, timer: Box::pin(tokio::time::sleep_until(due)), metrics }
+        MinRate {
+            inner,
+            started: None,
+            due: None,
+            received: 0,
+            rate,
+            grace,
+            timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
+            metrics,
+        }
     }
 }
 
@@ -399,16 +489,27 @@ impl HttpBody for MinRate {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<http_body::Frame<Bytes>, axum::Error>>> {
         let this = &mut *self;
+        let now = Instant::now();
+        let started = *this.started.get_or_insert(now);
+        let due = *this.due.get_or_insert(now + this.grace);
         match Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(d) = frame.data_ref() {
-                    let bought = Duration::from_secs_f64(d.len() as f64 / this.rate as f64);
-                    this.due = (this.due + bought).min(Instant::now() + this.grace);
+                    let now = Instant::now();
+                    this.received = this.received.saturating_add(d.len() as u64);
+                    let span = now.saturating_duration_since(started).max(this.grace).as_secs_f64();
+                    // Cap the adaptive requirement at 32x the base rate (256 KiB/s at default BODY_MIN_RATE):
+                    // burst-then-trickle attackers at BODY_MIN_RATE are still cut near `grace`, while fast-starting
+                    // legitimate uploads that later hit congestion well above BODY_MIN_RATE finish cleanly.
+                    const MAX_ADAPTIVE_MULTIPLIER: f64 = 32.0;
+                    let max_adaptive = (this.rate as f64) * MAX_ADAPTIVE_MULTIPLIER;
+                    let required = (this.rate as f64).max((this.received as f64 / (2.0 * span)).min(max_adaptive));
+                    let bought = Duration::from_secs_f64(d.len() as f64 / required);
+                    this.due = Some((due + bought).min(now + this.grace));
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Pending => {
-                let due = this.due;
                 if Instant::now() >= due {
                     inc(&this.metrics.slow_clients_cut);
                     return Poll::Ready(Some(Err(axum::Error::new(TooSlow))));
@@ -486,6 +587,102 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_burst_then_a_trickle_at_the_minimum_rate_is_still_cut_off() {
+        // 32 MiB at once, then 8 192 B/s (right at BODY_MIN_RATE): a fixed floor alone lets the body hold 32 MiB
+        // of the listener's budget until REQUEST_TIMEOUT_SECS. Keeping up with half its own pace cuts it about a
+        // grace period after the burst.
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
+        let body =
+            MinRate::new(Body::from_stream(tokio_stream_from(rx)), 8192, Duration::from_secs(10), Arc::default());
+        let mut s = Body::new(body).into_data_stream();
+        tx.send(Ok(vec![0; 32 << 20])).await.unwrap();
+        assert!(s.next().await.unwrap().is_ok());
+        let started = tokio::time::Instant::now();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if tx.send(Ok(vec![0; 8192])).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut failed = false;
+        while let Some(chunk) = s.next().await {
+            if chunk.is_err() {
+                failed = true;
+                break;
+            }
+            if started.elapsed() >= Duration::from_secs(60) {
+                break;
+            }
+        }
+        assert!(failed && started.elapsed() < Duration::from_secs(20), "failed={failed} after {:?}", started.elapsed());
+        // A steady large upload, even one that slows to half its starting speed, still finishes.
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
+        let body =
+            MinRate::new(Body::from_stream(tokio_stream_from(rx)), 8192, Duration::from_secs(10), Arc::default());
+        let mut s = Body::new(body).into_data_stream();
+        tokio::spawn(async move {
+            // 10 MiB over 10 s (1 MiB/s), then 10 MiB over 20 s (512 KiB/s).
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                tx.send(Ok(vec![0; 1 << 20])).await.unwrap();
+            }
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                tx.send(Ok(vec![0; 512 << 10])).await.unwrap();
+            }
+        });
+        let mut n = 0;
+        while let Some(c) = s.next().await {
+            n += c.unwrap().len();
+        }
+        assert_eq!(n, 20 << 20);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fast_start_that_slows_to_well_above_minimum_rate_succeeds() {
+        // 20 MiB at 2 MiB/s (10 s), then 20 MiB at 350 KiB/s (~58 s, 43x BODY_MIN_RATE): the adaptive floor is
+        // capped so legitimate congestion never disconnects a fast-starting upload.
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
+        let body =
+            MinRate::new(Body::from_stream(tokio_stream_from(rx)), 8192, Duration::from_secs(10), Arc::default());
+        let mut s = Body::new(body).into_data_stream();
+        tokio::spawn(async move {
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                tx.send(Ok(vec![0; 2 << 20])).await.unwrap();
+            }
+            for _ in 0..58 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if tx.send(Ok(vec![0; 350 << 10])).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut n = 0;
+        while let Some(c) = s.next().await {
+            n += c.expect("fast start slowing to 350 KiB/s must not be cut off").len();
+        }
+        assert_eq!(n, (20 << 20) + 58 * (350 << 10));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn min_rate_starts_when_the_body_is_first_read() {
+        // Authentication runs before a handler reads the body: a slow database check before the first read must
+        // not spend the body's grace period.
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
+        let body = MinRate::new(Body::from_stream(tokio_stream_from(rx)), 100, Duration::from_secs(10), Arc::default());
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        let mut s = Body::new(body).into_data_stream();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            tx.send(Ok(vec![0; 500])).await.unwrap();
+        });
+        assert_eq!(s.next().await.unwrap().unwrap().len(), 500);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_body_at_the_rate_is_read_to_the_end() {
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
         let body = MinRate::new(Body::from_stream(tokio_stream_from(rx)), 100, Duration::from_secs(1), Arc::default());
@@ -508,7 +705,7 @@ mod tests {
     async fn write_to_a_peer_taking_50_bytes(every: Duration) -> (Duration, bool) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (ours, mut peer) = tokio::io::duplex(1024);
-        let mut w = super::WriteStall::new(ours, Duration::from_secs(10), 100, Arc::default());
+        let mut w = super::WriteStall::new(ours, Duration::from_secs(10), 100, Arc::default(), Arc::default());
         let reader = tokio::spawn(async move {
             let mut buf = [0u8; 50];
             loop {
@@ -526,16 +723,134 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_peer_taking_the_answer_below_the_rate_is_cut_off_though_it_never_stalls() {
-        // 50 B/s, something every second: 1 024 bytes went into the pipe at once, so the waits may add up to
-        // 10 s + 10.24 s + 0.5 s for each 50 bytes taken since: cut after about 40 s, not 2 000 s.
+        // 50 B/s, something every second: each second waited costs 1 s of the 10 s credit and earns 0.5 s back
+        // (the 1 024 bytes that went into the pipe at once earn nothing beyond the 10 s): cut after about 20 s,
+        // not 2 000 s.
         let (after, failed) = write_to_a_peer_taking_50_bytes(Duration::from_secs(1)).await;
-        assert!(failed && (35..45).contains(&after.as_secs()), "{after:?}");
+        assert!(failed && (15..25).contains(&after.as_secs()), "{after:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fast_start_buys_a_trickle_no_more_than_the_stall_time() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // The peer takes half of a 100 000-byte answer at once, then a byte every 9 s (so no single wait reaches
+        // the 10 s). At 100 B/s the fast half earned 500 s; the credit holds 10 s at most, so the trickle is cut
+        // about 10 s after the fast start, not 500 s.
+        let (ours, mut peer) = tokio::io::duplex(1024);
+        let mut w = super::WriteStall::new(ours, Duration::from_secs(10), 100, Arc::default(), Arc::default());
+        let reader = tokio::spawn(async move {
+            let mut buf = [0u8; 1000];
+            let mut taken = 0;
+            while taken < 50_000 {
+                taken += peer.read(&mut buf).await.unwrap();
+            }
+            loop {
+                tokio::time::sleep(Duration::from_secs(9)).await;
+                if peer.read_exact(&mut buf[..1]).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let started = tokio::time::Instant::now();
+        assert!(w.write_all(&[0; 100_000]).await.is_err());
+        assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
+        reader.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_answer_on_a_kept_alive_connection_starts_with_full_credit() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // A proxy's pooled connection: three answers, each taken only after 9 s (its own client is slow to start),
+        // then at once. Each wait is within the 10 s; together they are not, and must not count together.
+        let (ours, mut peer) = tokio::io::duplex(1024);
+        let fresh = Arc::new(AtomicBool::new(false));
+        let mut w = super::WriteStall::new(ours, Duration::from_secs(10), 8192, fresh.clone(), Arc::default());
+        let reader = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            for _ in 0..3 {
+                tokio::time::sleep(Duration::from_secs(9)).await;
+                peer.read_exact(&mut buf).await.unwrap();
+            }
+        });
+        for n in 0..3 {
+            fresh.store(true, Ordering::Relaxed); // the next request arrived (`serve`)
+            w.write_all(&[0; 2048]).await.unwrap_or_else(|e| panic!("answer {n}: {e}"));
+        }
+        reader.await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_peer_taking_the_answer_at_the_rate_gets_all_of_it() {
         let (after, failed) = write_to_a_peer_taking_50_bytes(Duration::from_millis(250)).await;
         assert!(!failed && after.as_secs() >= 450, "{after:?}");
+    }
+
+    #[tokio::test]
+    async fn an_answers_memory_is_freed_before_what_it_holds_is_given_back() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use axum::body::Bytes;
+        use http_body_util::BodyExt;
+        // An answer whose memory tells when it is freed.
+        struct Owned(Vec<u8>, Arc<AtomicBool>);
+        impl AsRef<[u8]> for Owned {
+            fn as_ref(&self) -> &[u8] {
+                &self.0
+            }
+        }
+        impl Drop for Owned {
+            fn drop(&mut self) {
+                self.1.store(true, Ordering::SeqCst);
+            }
+        }
+        let freed = Arc::new(AtomicBool::new(false));
+        let size = 3 * super::ANSWER_PIECE + 10;
+        let budget = Arc::new(tokio::sync::Semaphore::new(size));
+        let room = budget.clone().try_acquire_many_owned(size as u32).unwrap();
+        let mut body = super::holding(Body::from(Bytes::from_owner(Owned(vec![7; size], freed.clone()))), room);
+        // The connection keeps the pieces it has not sent yet, and drops the body once it has the last one.
+        let mut queued = Vec::new();
+        while let Some(f) = body.frame().await {
+            queued.push(f.unwrap().into_data().unwrap());
+        }
+        drop(body);
+        assert_eq!(budget.available_permits(), size);
+        assert!(freed.load(Ordering::SeqCst), "a piece still queued keeps the whole answer in memory");
+        assert_eq!(queued.concat(), vec![7; size]);
+    }
+
+    #[test]
+    fn answer_budget_caps_each_account_and_releases_on_drop() {
+        let b = super::AnswerBudget::new(100, 50);
+        let a: Arc<str> = Arc::from("client:a");
+        let c: Arc<str> = Arc::from("client:b");
+        let r1 = b.try_take(Some(a.clone()), 40).expect("within A's share");
+        assert!(b.try_take(Some(a.clone()), 20).is_none(), "A past its 50-byte share");
+        // B still has its own share while A holds 40.
+        let r2 = b.try_take(Some(c.clone()), 40).expect("B has its own share");
+        // Total is 80/100: unowned takes the last 20, nothing more.
+        let r3 = b.try_take(None, 20).expect("unowned uses remaining total");
+        assert!(b.try_take(None, 1).is_none(), "total full");
+        drop(r1);
+        assert!(!b.state.lock().unwrap().by_owner.contains_key(&a), "dropped owner removed");
+        let _r4 = b.try_take(Some(a), 40).expect("A freed its room");
+        drop((r2, r3));
+    }
+
+    #[test]
+    fn answer_budget_allows_one_oversized_answer_for_idle_owner_while_bounding_concurrent_ones() {
+        let b = super::AnswerBudget::new(100, 25);
+        let a: Arc<str> = Arc::from("client:a");
+        // An idle account holding 0 bytes may receive one answer up to total (e.g. a stored document larger
+        // than per_owner).
+        let big = b.try_take(Some(a.clone()), 80).expect("idle owner takes single answer up to total");
+        // While holding bytes, the same account cannot take additional answers past its per-owner share.
+        assert!(b.try_take(Some(a.clone()), 1).is_none(), "owner holding bytes cannot exceed per-owner share");
+        drop(big);
+        // Once released, it can take another large answer cleanly.
+        let _big2 = b.try_take(Some(a), 80).expect("idle owner after release");
     }
 
     fn tokio_stream_from(

@@ -434,6 +434,46 @@ async fn a_body_that_stops_after_a_burst_gives_its_budget_back_after_the_grace_p
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bodies_that_burst_then_trickle_at_the_minimum_rate_give_their_budget_back() {
+    use tokio::io::AsyncWriteExt;
+    let env = need_db!(common::setup_with("rb_burst_trickle", |c| c.cluster.max_body_bytes_in_flight = 1 << 20).await);
+    let limits = fiscenvo_asp::server::Limits {
+        header_read_timeout: std::time::Duration::from_secs(1),
+        max_connections: 64,
+        max_connections_per_ip: 64,
+        body_min_rate: 8192,
+    };
+    let (l, as4) = common::bind().await;
+    common::serve_with(l, fiscenvo_asp::ap::as4_router(env.st.clone()), limits, env.st.metrics.clone());
+    // Two unauthenticated /as4 uploads burst 500 KiB each (1 000 KiB of the 1 MiB budget), then keep trickling
+    // at 9 000 B/s (above BODY_MIN_RATE = 8 192 B/s).
+    let mut tricklers = Vec::new();
+    for _ in 0..2 {
+        let mut s = partial_post(&as4, "/as4", 900 << 10, 500 << 10).await;
+        tricklers.push(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                if s.write_all(&[b'x'; 900]).await.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let mut blocked = partial_post(&as4, "/as4", 400 << 10, 400 << 10).await;
+    let status = status_within(&mut blocked, std::time::Duration::from_secs(1)).await;
+    assert!(status.as_deref().is_some_and(|l| l.contains("503")), "budget held right after burst: {status:?}");
+    // Because both must keep up with half their own pace, they are cut near HEADER_READ_TIMEOUT, not REQUEST_TIMEOUT.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let mut third = partial_post(&as4, "/as4", 800 << 10, 800 << 10).await;
+    let status = status_within(&mut third, std::time::Duration::from_secs(5)).await;
+    assert!(status.as_deref().is_some_and(|l| !l.contains("503")), "budget freed near header_read_timeout: {status:?}");
+    for t in tricklers {
+        t.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_peer_that_stops_reading_the_answer_is_cut_off_and_frees_its_connection() {
     use axum::routing::get;
     let endless = || async {
@@ -518,6 +558,135 @@ async fn answers_waiting_for_their_readers_stay_within_the_answer_budget_and_hol
     let again = get("/big").await.unwrap();
     assert_eq!((again.status().as_u16(), again.bytes().await.unwrap().len()), (200, 16 << 20));
     drop(stalled);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_accounts_slow_readers_never_starve_another_accounts_large_answers() {
+    use tokio::io::AsyncWriteExt;
+    let budget = 20 << 20; // 20 MiB listener answer budget; one account may hold at most 10 MiB.
+    let env = need_db!(
+        common::setup_with("rb_answer_share", |c| {
+            c.cluster.max_body_bytes_in_flight = budget;
+        })
+        .await
+    );
+    let ((ca, ka), (cb, kb)) = env.seller_and_buyer().await;
+    // A second key of account A: the share is per account, not per key.
+    let ka2 = env.key(ca, common::ALL).await;
+    let (code, d) = env.submit(&ka, &common::invoice(1), None).await;
+    assert_eq!(code, 202, "{d}");
+    let src = uuid::Uuid::parse_str(d["id"].as_str().unwrap()).unwrap();
+    let seed = async |client: uuid::Uuid, size: usize| -> uuid::Uuid {
+        let id = uuid::Uuid::new_v4();
+        let sealed = env.st.vault.seal(&format!("doc:{id}:payload"), &vec![b'x'; size]);
+        sqlx::query(
+            "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, number, doc_uuid, issue_date, sender, receiver, doctype, process, request_sha256, payload, sbdh_instance_id, retain_until)
+             SELECT $1, $2, direction, 'rejected', fta_state, kind, number, $3, issue_date, sender, receiver, doctype, process, request_sha256, $4, $3, retain_until FROM documents WHERE id = $5",
+        )
+        .bind(id)
+        .bind(client)
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(sealed)
+        .bind(src)
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+        id
+    };
+    let doc_size = 7 << 20; // 7 MiB: one fits in A's 10 MiB share, two (14 MiB) do not; three (21 MiB) would fill the 20 MiB pool.
+    let doc_a = seed(ca, doc_size).await;
+    let doc_b = seed(cb, doc_size).await;
+    let (l, api) = common::bind().await;
+    let limits = fiscenvo_asp::server::Limits {
+        header_read_timeout: std::time::Duration::from_secs(5),
+        max_connections: 64,
+        max_connections_per_ip: 64,
+        body_min_rate: 8192,
+    };
+    common::serve_with(l, fiscenvo_asp::api_app(env.st.clone()), limits, env.st.metrics.clone());
+    let addr: std::net::SocketAddr = api.trim_start_matches("http://").parse().unwrap();
+    // Account A opens three stalled readers (using both of its keys): only the first fits in its share.
+    let mut stalled = Vec::new();
+    for key in [&ka, &ka2, &ka] {
+        let sock = tokio::net::TcpSocket::new_v4().unwrap();
+        sock.set_recv_buffer_size(4096).unwrap();
+        let mut s = sock.connect(addr).await.unwrap();
+        let head = format!("GET /v1/documents/{doc_a}/xml HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {key}\r\n\r\n");
+        s.write_all(head.as_bytes()).await.unwrap();
+        stalled.push(s);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    // Account A's second reader (even on another key of the same account) is refused with 503.
+    let second = status_within(&mut stalled[1], std::time::Duration::from_secs(2)).await;
+    assert!(second.as_deref().is_some_and(|l| l.contains("503")), "account A over its share: {second:?}");
+    // Account B still gets its 7 MiB answer while A's slow reader holds its share.
+    let res = env.http.get(format!("{api}/v1/documents/{doc_b}/xml")).bearer_auth(&kb).send().await.unwrap();
+    assert_eq!(res.status().as_u16(), 200, "account B must not be starved by account A");
+    assert_eq!(res.bytes().await.unwrap().len(), doc_size);
+    // Once A's stalled reader closes, A's share comes back.
+    drop(stalled);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let res = env.http.get(format!("{api}/v1/documents/{doc_a}/xml")).bearer_auth(&ka).send().await.unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    assert_eq!(res.bytes().await.unwrap().len(), doc_size);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn schema_is_shared_and_invalid_json_validation_is_repeatable() {
+    use tower::ServiceExt;
+    let env = need_db!(
+        common::setup_with("rb_extensions", |c| {
+            // Large enough for the ~50 KiB JSON request body, smaller than the >64 KiB JSON error list (share = 40 KiB).
+            c.cluster.max_body_bytes_in_flight = 80 << 10;
+        })
+        .await
+    );
+    let (_, key) = env.client("SchemaCheck", common::ALL).await;
+    // Direct check on the router: GET /v1/schemas/document carries Shared, and POST /v1/validate's invalid-JSON
+    // early return carries Repeatable.
+    let app = fiscenvo_asp::api::router(env.st.clone());
+    let req = axum::http::Request::builder()
+        .uri("/v1/schemas/document")
+        .header("authorization", format!("Bearer {key}"))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), 200);
+    assert!(res.extensions().get::<fiscenvo_asp::Shared>().is_some(), "/v1/schemas/document must carry Shared");
+
+    let mut bad = json_example("standard-invoice");
+    bad["attachments"] = serde_json::json!(vec![serde_json::json!({"id": "x"}); 600]);
+    let bad_body = serde_json::to_vec(&bad).unwrap();
+    assert!(bad_body.len() < 30 << 10, "request fits easily in 80 KiB budget: {}", bad_body.len());
+
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v1/validate")
+        .header("authorization", format!("Bearer {key}"))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(bad_body.clone()))
+        .unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    assert_eq!(res.status(), 200);
+    assert!(
+        res.extensions().get::<fiscenvo_asp::Repeatable>().is_some(),
+        "/v1/validate invalid-JSON return must carry Repeatable"
+    );
+    let answer_len = http_body_util::BodyExt::collect(res.into_body()).await.unwrap().to_bytes().len();
+    assert!(answer_len > fiscenvo_asp::server::ANSWER_PIECE, "error list > 64 KiB: {answer_len}");
+
+    // End-to-end through api_app: when the >64 KiB error list does not fit the answer budget, it sheds with 503
+    // rather than falling back to holding a request slot.
+    let res = env
+        .http
+        .post(format!("{}/v1/validate", env.api))
+        .bearer_auth(&key)
+        .header("content-type", "application/json")
+        .body(bad_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 503, "oversized repeatable error list sheds under answer-budget pressure");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -714,4 +883,166 @@ async fn the_webhook_test_reveals_nothing_about_internal_names_and_is_rate_limit
     let (code, v) = env.get(&hooks_only, "/v1/webhook/deliveries").await;
     assert_eq!(code, 200, "{v}");
     assert!(v["items"].as_array().unwrap().iter().all(|i| i["data"].is_null()), "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adversarial_xml_prefix_does_not_inflate_rejection_response() {
+    let env = need_db!(common::setup("rb_xml_err_size").await);
+    let ((_, ka), _) = env.seller_and_buyer().await;
+    let huge = "p".repeat(512 * 1024);
+    let xml = format!("<{huge}:Invoice/>");
+    let res = env
+        .http
+        .post(format!("{}/v1/documents", env.api))
+        .bearer_auth(&ka)
+        .header("content-type", "application/xml")
+        .body(xml)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 422);
+    let body = res.bytes().await.unwrap();
+    assert!(body.len() < 4096, "rejection response must stay bounded, got {} bytes", body.len());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn submission_identifiers_are_bounded_and_idempotent_replays_never_hold_request_permits() {
+    let env = need_db!(
+        common::setup_with("rb_id_and_replay", |c| {
+            c.max_concurrent_requests = 2;
+            c.cluster.max_body_bytes_in_flight = 256 * 1024;
+        })
+        .await
+    );
+    let ((_, ka), _) = env.seller_and_buyer().await;
+
+    // 1. Oversized CustomizationID and ProfileID must be rejected at validation so document_type stays bounded.
+    let base = common::invoice(1);
+    let pad = "a".repeat(200 * 1024);
+    let big_custom = base.replace("urn:peppol:pint:billing-1@ae-1", &format!("urn:peppol:pint:billing-1@ae-1:{pad}"));
+    let res = env
+        .http
+        .post(format!("{}/v1/documents", env.api))
+        .bearer_auth(&ka)
+        .header("content-type", "application/xml")
+        .body(big_custom)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 422, "oversized CustomizationID must be rejected");
+    let body = res.bytes().await.unwrap();
+    assert!(body.len() < 4096, "rejection response must stay bounded, got {} bytes", body.len());
+
+    let big_profile = base.replace("urn:peppol:bis:billing", &format!("urn:peppol:bis:billing:{pad}"));
+    let res = env
+        .http
+        .post(format!("{}/v1/documents", env.api))
+        .bearer_auth(&ka)
+        .header("content-type", "application/xml")
+        .body(big_profile)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 422, "oversized ProfileID must be rejected");
+    let body = res.bytes().await.unwrap();
+    assert!(body.len() < 4096, "rejection response must stay bounded, got {} bytes", body.len());
+
+    // 2. Idempotent replays (both accepted 200 and rejected 422) are Repeatable: when a stored view exceeds the
+    // answer budget, the listener must shed with 503 rather than falling back to holding a global request permit.
+    let accepted_xml = common::invoice(2);
+    let (code, doc) = env.submit(&ka, &accepted_xml, Some("replay-accepted-key")).await;
+    assert_eq!(code, 202, "{doc}");
+    let doc_id = uuid::Uuid::parse_str(doc["id"].as_str().unwrap()).unwrap();
+    // Simulate a previously stored oversized field exceeding the 256 KiB answer budget.
+    sqlx::query("UPDATE documents SET doctype = $2 WHERE id = $1")
+        .bind(doc_id)
+        .bind("x".repeat(300 * 1024))
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    let replay = env
+        .http
+        .post(format!("{}/v1/documents", env.api))
+        .bearer_auth(&ka)
+        .header("content-type", "application/xml")
+        .header("idempotency-key", "replay-accepted-key")
+        .body(accepted_xml)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        replay.status().as_u16(),
+        503,
+        "idempotent accepted replay over answer budget must shed as Repeatable instead of taking a global permit"
+    );
+
+    let rejected_xml = "<Invoice/>";
+    let (code, rdoc) = env.submit(&ka, rejected_xml, Some("replay-rejected-key")).await;
+    assert_eq!(code, 422, "{rdoc}");
+    let rdoc_id = uuid::Uuid::parse_str(rdoc["id"].as_str().unwrap()).unwrap();
+    let huge_errors =
+        serde_json::json!([{ "rule": "asp-xml", "severity": "fatal", "message": "e".repeat(300 * 1024) }]);
+    let sealed = env.st.vault.seal(&format!("doc:{rdoc_id}:errors"), huge_errors.to_string().as_bytes());
+    sqlx::query("UPDATE documents SET errors = $2 WHERE id = $1")
+        .bind(rdoc_id)
+        .bind(&sealed)
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    let replay_rej = env
+        .http
+        .post(format!("{}/v1/documents", env.api))
+        .bearer_auth(&ka)
+        .header("content-type", "application/xml")
+        .header("idempotency-key", "replay-rejected-key")
+        .body(rejected_xml)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        replay_rej.status().as_u16(),
+        503,
+        "idempotent rejected replay over answer budget must shed as Repeatable instead of taking a global permit"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn as4_unauthenticated_error_responses_stay_bounded() {
+    let env = need_db!(common::setup("rb_as4_error_bounds").await);
+
+    // 1. 1 MiB '&'-filled Content-Transfer-Encoding header in multipart/related must not amplify into a multi-MiB error.
+    let huge = "&".repeat(1024 * 1024);
+    let body = format!(
+        "--b\r\nContent-Type: application/soap+xml\r\nContent-Transfer-Encoding: {huge}\r\n\r\n<e/>\r\n--b--\r\n"
+    );
+    let res = env
+        .http
+        .post(&env.as4)
+        .header("content-type", "multipart/related; boundary=\"b\"; type=\"application/soap+xml\"")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    let bytes = res.bytes().await.unwrap();
+    assert!(bytes.len() < 4096, "AS4 MIME error response must stay a few KiB, got {} bytes", bytes.len());
+    assert!(std::str::from_utf8(&bytes).unwrap().contains("EBMS:0007"));
+
+    // 2. Oversized MessageId and unexpected security header element in an unauthenticated SOAP envelope.
+    let big_id = "&amp;".repeat(20_000);
+    let big_tag = "X".repeat(100_000);
+    let soap = format!(
+        "<S12:Envelope xmlns:S12=\"{}\" xmlns:eb=\"{}\" xmlns:wsse=\"{}\">\
+         <S12:Header>\
+         <eb:Messaging><eb:UserMessage><eb:MessageInfo><eb:MessageId>{big_id}</eb:MessageId></eb:MessageInfo></eb:UserMessage></eb:Messaging>\
+         <wsse:Security><wsse:{big_tag}/></wsse:Security>\
+         </S12:Header><S12:Body/></S12:Envelope>",
+        peppol::as4::S12,
+        peppol::as4::EB,
+        peppol::as4::WSSE,
+    );
+    let res = env.http.post(&env.as4).header("content-type", peppol::as4::SOAP_CT).body(soap).send().await.unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    let bytes = res.bytes().await.unwrap();
+    assert!(bytes.len() < 8192, "AS4 envelope error response must stay a few KiB, got {} bytes", bytes.len());
 }

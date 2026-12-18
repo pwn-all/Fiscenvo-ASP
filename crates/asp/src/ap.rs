@@ -242,6 +242,21 @@ async fn on_mls(
                     (false, mls::Code::Rejected) => (None, Some("rejected")),
                 };
                 pipeline::transition_in(&mut tx, st, id, state, fta, Some(&detail)).await.map_err(db)?;
+                if about_document && m.code == mls::Code::Rejected {
+                    sqlx::query("UPDATE documents SET mls_rejected = true WHERE id = $1 AND state = 'failed'")
+                        .bind(id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(db)?;
+                } else if !about_document && m.code == mls::Code::Rejected {
+                    sqlx::query(
+                        "UPDATE documents SET fta_mls_rejected = true WHERE id = $1 AND fta_state = 'rejected'",
+                    )
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db)?;
+                }
             }
         }
     }
