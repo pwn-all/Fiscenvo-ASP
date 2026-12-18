@@ -702,15 +702,10 @@ async fn rotate_key(
     State(st): State<AppState>,
     p: Partner,
     Path((id, key_id)): Path<(String, String)>,
-    crate::error::RawBody(body): crate::error::RawBody,
+    crate::error::OptionalJsonBody(r): crate::error::OptionalJsonBody<Rotation>,
 ) -> ApiResult<Response> {
     p.require("keys:write")?;
     let c = owned(&st, &p, &id).await?;
-    let r: Rotation = if body.iter().all(u8::is_ascii_whitespace) {
-        Rotation::default()
-    } else {
-        serde_json::from_slice(&body).map_err(|e| ApiError::bad_request(format!("body: {e}")))?
-    };
     let grace = r.grace_seconds.unwrap_or(0);
     if grace > MAX_GRACE_SECS {
         return Err(ApiError::bad_request(format!("grace_seconds is at most {MAX_GRACE_SECS}")));

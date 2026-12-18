@@ -11,14 +11,29 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CACHE="${OFFICIAL_CACHE:-$ROOT/.cache/official}"
 mkdir -p "$CACHE"
-fetch() { # url name sha256: a download takes the file's place only once its sum is checked; a cached copy too
-  local f="$CACHE/$2"
+fetch() { # name sha256 url [fallback_url...]: takes the file's place only once its sum is checked; a cached copy too
+  local name="$1" sum="$2"
+  shift 2
+  local f="$CACHE/$name"
   if [ ! -f "$f" ]; then
-    curl -fsSL --retry 3 -o "$f.tmp.$$" "$1" || { rm -f "$f.tmp.$$"; echo "download failed: $1" >&2; exit 2; }
-    echo "$3  $f.tmp.$$" | sha256sum -c --quiet - >/dev/null 2>&1 || { rm -f "$f.tmp.$$"; echo "checksum mismatch: $1" >&2; exit 2; }
-    mv "$f.tmp.$$" "$f"
+    local ok=0 url
+    for url in "$@"; do
+      if curl -fsSL --retry 3 --retry-all-errors -o "$f.tmp.$$" "$url"; then
+        if echo "$sum  $f.tmp.$$" | sha256sum -c --quiet - >/dev/null 2>&1; then
+          mv "$f.tmp.$$" "$f"
+          ok=1
+          break
+        else
+          rm -f "$f.tmp.$$"
+          echo "checksum mismatch: $url" >&2
+          exit 2
+        fi
+      fi
+      rm -f "$f.tmp.$$"
+    done
+    [ "$ok" = 1 ] || { echo "download failed: $1" >&2; exit 2; }
   fi
-  echo "$3  $f" | sha256sum -c --quiet - >/dev/null 2>&1 || { rm -f "$f"; echo "checksum mismatch: $1" >&2; exit 2; }
+  echo "$sum  $f" | sha256sum -c --quiet - >/dev/null 2>&1 || { rm -f "$f"; echo "checksum mismatch: $name" >&2; exit 2; }
 }
 # On the next release: add its line, keep the previous one as legacy, drop the oldest (asp::pint::VERSIONS too).
 V="${PINT_AE_VERSION:-1.0.5}"
@@ -33,14 +48,21 @@ case "$V" in
     SB_SUM=7e6e58f120132dd2d2a6acf21b4a9318f0d07f2685c30ff282fae0e2a6613d15 ;;
   *) echo "PINT_AE_VERSION must be 1.0.5 or 1.0.4" >&2; exit 2 ;;
 esac
-fetch https://repo1.maven.org/maven2/net/sf/saxon/Saxon-HE/10.9/Saxon-HE-10.9.jar saxon.jar 491d8edf4ec811d15c2b2417b007218b9b938f15e4dfbad004025beb4e70e960
-fetch https://docs.oasis-open.org/ubl/os-UBL-2.1/UBL-2.1.zip ubl.zip 60b80d76394a8a2add90723ecb8e0e2e9d826775de9749df37a72d60703f86ed
-fetch "$PINT_URL/pint-ae/resources.zip" "pint-ae-$V.zip" "$PINT_SUM"
-fetch "$PINT_URL/pint-ae-sb/resources.zip" "pint-ae-sb-$V.zip" "$SB_SUM"
-fetch https://docs.peppol.eu/poac/ae/v1.0.5/ae-tdd/resources.zip ae-tdd.zip f527ee1ff5d851397f9a12f6d47e804d116c769cf29a7c5c50c9fe0dda0bba5b
-fetch https://docs.peppol.eu/edelivery/specs/reporting/tsr/resources.zip tsr.zip d4f7146ef683e1977105b45cc93c5873978ef8400850eb257d03b983ca05f245
-fetch https://docs.peppol.eu/edelivery/specs/reporting/eusr/resources.zip eusr.zip 1c0fbd3785d8384b29a440148d624c88869f23117d83459ce35322bd8f1d04b3
-fetch https://docs.peppol.eu/edelivery/specs/mls/v1.1.0/mls/resources.zip mls.zip 49324440bb8fd2f37948cf7172b9f54d6e40a9b8fab8523b5c54ee9ba3c9e38b
+fetch saxon.jar 491d8edf4ec811d15c2b2417b007218b9b938f15e4dfbad004025beb4e70e960 \
+  https://repo1.maven.org/maven2/net/sf/saxon/Saxon-HE/10.9/Saxon-HE-10.9.jar \
+  https://maven-central.storage-download.googleapis.com/maven2/net/sf/saxon/Saxon-HE/10.9/Saxon-HE-10.9.jar
+fetch ubl.zip 60b80d76394a8a2add90723ecb8e0e2e9d826775de9749df37a72d60703f86ed \
+  https://docs.oasis-open.org/ubl/os-UBL-2.1/UBL-2.1.zip
+fetch "pint-ae-$V.zip" "$PINT_SUM" "$PINT_URL/pint-ae/resources.zip"
+fetch "pint-ae-sb-$V.zip" "$SB_SUM" "$PINT_URL/pint-ae-sb/resources.zip"
+fetch ae-tdd.zip f527ee1ff5d851397f9a12f6d47e804d116c769cf29a7c5c50c9fe0dda0bba5b \
+  https://docs.peppol.eu/poac/ae/v1.0.5/ae-tdd/resources.zip
+fetch tsr.zip d4f7146ef683e1977105b45cc93c5873978ef8400850eb257d03b983ca05f245 \
+  https://docs.peppol.eu/edelivery/specs/reporting/tsr/resources.zip
+fetch eusr.zip 1c0fbd3785d8384b29a440148d624c88869f23117d83459ce35322bd8f1d04b3 \
+  https://docs.peppol.eu/edelivery/specs/reporting/eusr/resources.zip
+fetch mls.zip 49324440bb8fd2f37948cf7172b9f54d6e40a9b8fab8523b5c54ee9ba3c9e38b \
+  https://docs.peppol.eu/edelivery/specs/mls/v1.1.0/mls/resources.zip
 # Several runs may share the cache (parallel tests): each unpacks into its own directory and the first to finish
 # puts it in place; the others drop theirs.
 for z in ubl "pint-ae-$V" "pint-ae-sb-$V" ae-tdd tsr eusr mls; do

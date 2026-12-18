@@ -84,6 +84,10 @@ impl From<sqlx::Error> for ApiError {
 /// A JSON body whose rejection is this API's JSON error (docs/API.md), not the framework's plain text.
 pub struct JsonBody<T>(pub T);
 
+/// An optional JSON body: empty or whitespace-only bodies produce `T::default()`, and non-empty bodies are parsed
+/// through Axum's [`Json`] extractor (defaulting a missing `Content-Type` to `application/json`).
+pub struct OptionalJsonBody<T>(pub T);
+
 /// Query parameters, likewise.
 pub struct Params<T>(pub T);
 
@@ -108,6 +112,30 @@ impl<T: serde::de::DeserializeOwned, S: Send + Sync> axum::extract::FromRequest<
             .await
             .map(|Json(v)| JsonBody(v))
             .map_err(|e| rejected(e.status(), e.body_text()))
+    }
+}
+
+impl<T: serde::de::DeserializeOwned + Default, S: Send + Sync> axum::extract::FromRequest<S> for OptionalJsonBody<T> {
+    type Rejection = ApiError;
+
+    async fn from_request(req: axum::extract::Request, st: &S) -> Result<Self, ApiError> {
+        let content_type = req.headers().get(axum::http::header::CONTENT_TYPE).cloned();
+        let bytes = axum::body::Bytes::from_request(req, st).await.map_err(|e| rejected(e.status(), e.body_text()))?;
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            return Ok(OptionalJsonBody(T::default()));
+        }
+        let mut builder = axum::extract::Request::builder();
+        match content_type {
+            Some(ct) => builder = builder.header(axum::http::header::CONTENT_TYPE, ct),
+            None => builder = builder.header(axum::http::header::CONTENT_TYPE, "application/json"),
+        }
+        let req = builder
+            .body(axum::body::Body::from(bytes))
+            .map_err(|e| rejected(StatusCode::BAD_REQUEST, e.to_string()))?;
+        Json::<T>::from_request(req, st).await.map(|Json(v)| OptionalJsonBody(v)).map_err(|e| match e {
+            axum::extract::rejection::JsonRejection::JsonDataError(_) => ApiError::bad_request(e.body_text()),
+            other => rejected(other.status(), other.body_text()),
+        })
     }
 }
 

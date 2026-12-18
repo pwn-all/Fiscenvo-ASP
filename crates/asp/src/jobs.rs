@@ -977,7 +977,11 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
                     .execute(&mut *tx)
                     .await?;
             }
-            pipeline::transition_in(&mut tx, st, id, Some("sent"), None, Some(&detail)).await?;
+            if cur_state == "delivered" {
+                pipeline::record_event_in(&mut tx, st, id, "sent", Some(&detail)).await?;
+            } else {
+                pipeline::transition_in(&mut tx, st, id, Some("sent"), None, Some(&detail)).await?;
+            }
         }
         committing = true;
         tx.commit().await
@@ -1189,7 +1193,11 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                     .await?;
             }
             if !fta_mls_rejected && cur_fta != "rejected" {
-                pipeline::transition_in(&mut tx, st, id, None, Some(fta), Some(&detail)).await?;
+                if cur_fta == "accepted" && fta == "reported" {
+                    pipeline::record_event_in(&mut tx, st, id, "fta_reported", Some(&detail)).await?;
+                } else {
+                    pipeline::transition_in(&mut tx, st, id, None, Some(fta), Some(&detail)).await?;
+                }
             }
         }
         committing = true;

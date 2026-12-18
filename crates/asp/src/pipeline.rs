@@ -159,6 +159,27 @@ pub async fn transition_in(
     event_in(conn, st, id, &label, &now, detail).await
 }
 
+/// Records an audit event and webhook for `id` without altering `state` or `fta_state` (for example, when a fast
+/// MLS confirmation advanced the document state before the sending/reporting job finished committing its receipt).
+pub async fn record_event_in(
+    conn: &mut Conn,
+    st: &AppState,
+    id: Uuid,
+    label: &str,
+    detail: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    let row: Option<(Uuid, String, String, bool)> =
+        sqlx::query_as("SELECT client_id, state, fta_state, report_only FROM documents WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((client_id, state, fta_state, report_only)) = row else {
+        return Ok(());
+    };
+    let now = Current { client_id, state: &state, fta_state: &fta_state, report_only };
+    event_in(conn, st, id, label, &now, detail).await
+}
+
 /// The operator's retry of a document whose sending or FTA reporting ran out of attempts (`fiscenvo-asp
 /// document-retry`), in one transaction: `failed` before any receipt goes back to `validated` with a new send job,
 /// an FTA report that `failed` back to `pending` with a new report job, each with its event and webhook; an
