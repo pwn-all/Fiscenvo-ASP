@@ -78,8 +78,10 @@ flowchart LR
   catalogue of real-world errors, each mapped to its test. [SECURITY-TESTS.md](docs/SECURITY-TESTS.md) ·
   [REAL-WORLD-ERRORS.md](docs/REAL-WORLD-ERRORS.md)
 - **Measured throughput.** Median 2 765–3 170 invoices/min end to end (64–65 ms steady-state e2e p50 under 50–80 %
-  open-loop load) and 7 591 cryptographically verified inbound AS4 messages/min on one 8-vCPU machine.
-  [BENCHMARK.md](docs/BENCHMARK.md)
+  open-loop load) and 7 591 cryptographically verified inbound AS4 messages/min on one 8-vCPU machine. Under an
+  identical 2 vCPU / 2 GiB AP cap, single-instance inbound AS4 reaches 20 155 msg/min at 29.7 MiB peak RAM and 0.26 s
+  cold start (2.0×–5.1× faster and 19×–69× lower 5 KB memory than Oxalis-NG, phoss-ap/phase4 and Domibus).
+  [BENCHMARK.md](docs/BENCHMARK.md) · [COMPARISON.md](docs/COMPARISON.md)
 - **Operator-ready.** Every setting from the environment, with who issues it; Prometheus metrics, JSON logs, W3C
   tracing; a Kubernetes base. [CONFIGURATION.md](docs/CONFIGURATION.md) · [OPERATIONS.md](docs/OPERATIONS.md)
 

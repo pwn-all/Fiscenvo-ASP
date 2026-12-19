@@ -1,6 +1,6 @@
 # Benchmark
 
-Throughput, latency, resource profile, capacity economics, production-parity overheads, and fault behaviour of Fiscenvo ASP measured on release builds from commit `3a2d004`.
+Throughput, latency, resource profile, capacity economics, production-parity overheads, and fault behaviour of Fiscenvo ASP measured on release builds from commit `3a2d004`. For a head-to-head Peppol AS4 v2.0.3 comparison against Oxalis-NG, phase4 (`phoss-ap`) and Domibus on identical hardware and container caps, see [COMPARISON.md](COMPARISON.md).
 
 * [Build and environment](#build-and-environment)
 * [Summary](#summary)

@@ -57,6 +57,7 @@ quick start; the API reference is [openapi.yaml](openapi.yaml).
 | Guide | What it covers |
 | ----- | -------------- |
 | [BENCHMARK.md](BENCHMARK.md) | Methodology and results: end to end throughput and latency, inbound AS4, micro-benchmarks, memory, faults, separate hosts, test coverage |
+| [COMPARISON.md](COMPARISON.md) | Head-to-head Peppol AS4 v2.0.3 benchmark against Oxalis-NG, phase4 (`phoss-ap`) and Domibus under identical 2 vCPU / 2 GiB caps: throughput, latency, RAM/OOM limits, cold start and `SIGKILL` recovery |
 
 ## Compliance
 
