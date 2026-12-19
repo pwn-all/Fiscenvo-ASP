@@ -196,6 +196,7 @@ dependencies = [
  "fiscenvo-asp",
  "peppol",
  "reqwest",
+ "serde",
  "serde_json",
  "tokio",
  "uuid",

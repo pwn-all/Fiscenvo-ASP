@@ -223,23 +223,27 @@ to PostgreSQL itself (`fiscenvo-asp migrate` with the direct URL, or `DATABASE_D
 
 ## Measured performance
 
-The methodology, per-stage latencies, inbound AS4 throughput, micro-benchmarks, memory per service and the runs on
-separate hosts are in [BENCHMARK.md](BENCHMARK.md). Summary of the compose cluster (2 API, 2 AP, 1 SMP, N workers,
-PostgreSQL 18, MinIO, all on one shared 8-vCPU machine), end to end = submitted through the API → sent over AS4 → stored by the receiving AP →
-acknowledged by the buyer → MLS back → both Tax Data Documents accepted by corner 5:
+The full methodology, open-loop steady-state latency, overload shedding, PgBouncer economics, PostgreSQL 18 HA
+failover, micro-benchmarks, memory breakdown, and three-continent real-host runs are in [BENCHMARK.md](BENCHMARK.md).
+Summary of the compose cluster on one 8-vCPU machine (2× `asp-api`, 2× `asp-ap`, 1× `asp-smp`, 1–3× `asp-worker`,
+PostgreSQL 18.7, MinIO, 5× repeated 300-invoice bursts; end to end = API submit → AS4 delivery → buyer ack → MLS `AP` →
+both Tax Data Documents accepted by corner 5):
 
-| Workers (CPU each) | Invoices | End to end (docs/min) | Scaling | e2e p50 | e2e p95 | Submit (docs/min) | Submit p50 / p95 | Machine CPU busy |
-| -----------------: | -------: | --------------------: | ------: | ------: | ------: | ----------------: | ---------------: | ---------------: |
-| 1 (unlimited) | 1000/1000 | 2687 | ×1.00 | 20.6 s | 22.1 s | 17655 | 98 ms / 212 ms | 81 % |
-| 2 (unlimited) | 1000/1000 | 1980 | ×0.74 | 25.4 s | 28.9 s | 10433 | 179 ms / 365 ms | 88 % |
-| 3 (unlimited) | 1000/1000 | 1972 | ×0.73 | 28.4 s | 30.1 s | 8261 | 220 ms / 446 ms | 81 % |
+| Workers (CPU each) | Docs/min median (min–max) | Scaling | e2e p50 / p95 / p99 (med) | Submit/min (med) | Submit p50 / p95 (med) | Host CPU busy (steal) |
+| -----------------: | ------------------------: | ------: | ------------------------: | ---------------: | ---------------------: | --------------------: |
+| 1 (unlimited) | 2 765 (2 468–2 979) | ×1.00 | 6.02 / 6.30 / 6.37 s | 20 285 | 92 / 171 ms | 59.6 % (2.8 %) |
+| 2 (unlimited) | 3 170 (2 914–3 438) | ×1.15 | 5.14 / 5.57 / 5.58 s | 23 178 | 46 / 179 ms | 57.6 % (1.4 %) |
+| 3 (unlimited) | 3 021 (2 728–3 184) | ×1.09 | 5.68 / 5.82 / 5.85 s | 26 050 | 44 / 187 ms | 58.8 % (1.3 %) |
 
-About 1 970–2 690 invoices per minute end to end; on one machine more workers only compete for the same cores. With each worker held to half
-a CPU, the worker tier scales until the machine saturates (1 227 → 2 412 → 2 375 invoices per minute). Inbound AS4
-on two AP replicas: about 6 904 signed, encrypted messages a minute, each stored before its receipt. Services use
-19–30 MiB of memory each (`asp-smp` 2.3 MiB). For sizing: one unrestricted worker (32 concurrent jobs)
-carries about 2 690 invoices a minute end to end; one AP replica about 3 450 inbound messages a minute. Details and per-stage latencies:
-[BENCHMARK.md](BENCHMARK.md).
+Under 60 s open-loop paced load at 50 % (1 395 docs/min) and 80 % (2 221 docs/min) of single-worker peak, steady-state
+end-to-end latency is **64–65 ms** median (**115–167 ms** p95, **698–724 ms** p99) with zero queue buildup. With each
+worker capped to 0.5 CPU, throughput scales across 1 → 2 → 3 workers (median **1 338 → 2 800 → 3 317 docs/min**,
+×2.48). Inbound AS4 across two `asp-ap` replicas sustains a median of **7 591 messages/min** (~3 795 per replica), with
+every signed receipt cryptographically verified. Idle cgroup memory after drain is 18.1–29.5 MiB per `asp-api` /
+`asp-ap` / `asp-worker` container (`VmRSS` 33.1–44.2 MiB; `asp-smp` 2.4 MiB cgroup / 15.5 MiB `VmRSS`). With PgBouncer
+in transaction mode, peak PostgreSQL backend connections drop 38 % (66 → 41) for a 15.9 % single-host peak throughput
+trade-off (2 966 → 2 494 docs/min over 1 000 invoices). Details, storage economics (+60.7 MiB DB and +44.4 MiB / 7 000
+objects in MinIO per 1 000 invoices), and per-stage latencies: [BENCHMARK.md](BENCHMARK.md).
 
 ## Continuous integration and hardening checks
 

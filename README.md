@@ -77,8 +77,9 @@ flowchart LR
 - **Security testing.** OWASP API Top 10, MITRE ATT&CK, AS4 attacks, injection, fuzzing, slow clients, outages and a
   catalogue of real-world errors, each mapped to its test. [SECURITY-TESTS.md](docs/SECURITY-TESTS.md) ·
   [REAL-WORLD-ERRORS.md](docs/REAL-WORLD-ERRORS.md)
-- **Measured throughput.** About 1 970–2 690 invoices a minute end to end and 6 904 inbound AS4 messages a minute on
-  one shared 8-vCPU machine. [BENCHMARK.md](docs/BENCHMARK.md)
+- **Measured throughput.** Median 2 765–3 170 invoices/min end to end (64–65 ms steady-state e2e p50 under 50–80 %
+  open-loop load) and 7 591 cryptographically verified inbound AS4 messages/min on one 8-vCPU machine.
+  [BENCHMARK.md](docs/BENCHMARK.md)
 - **Operator-ready.** Every setting from the environment, with who issues it; Prometheus metrics, JSON logs, W3C
   tracing; a Kubernetes base. [CONFIGURATION.md](docs/CONFIGURATION.md) · [OPERATIONS.md](docs/OPERATIONS.md)
 

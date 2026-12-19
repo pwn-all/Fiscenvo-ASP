@@ -418,29 +418,34 @@ answers again after an outage, everything waiting for it is due at once instead 
 
 ## Across hosts, zones and regions
 
-Measured on separate hosts (docs/BENCHMARK.md, "Real hosts"):
+Measured on three separate cloud VMs across three continents (São Paulo ↔ Boston 116.3 ms RTT, São Paulo ↔ Frankfurt
+208.4 ms, Boston ↔ Frankfurt 92.1 ms; see docs/BENCHMARK.md, "Real hosts"):
 
 * **Keep the services next to the database.** A submission makes about 26 database round trips one after the
-  other, a read about 9: with the database 116 ms away a submission takes about 3 s, on the same machine milliseconds.
-  Every millisecond between the API (or a worker) and PostgreSQL adds about 26 ms to a submission. Put the API,
-  the access points and the workers in the database's zone (UAE region); across zones expect 1-2 ms per round
-  trip, across regions do not split them.
+  other, a read about 9: with the database 116.3 ms away a submission takes about 3.3 s (median 3.26–3.34 s) and
+  end-to-end throughput plateaus at 156–161 docs/min, compared with ~10 ms steady-state submission and 2 765–3 170
+  docs/min on one machine (or 1 165–1 630 docs/min at 2 ms DB RTT). Every millisecond between the API (or a worker) and
+  PostgreSQL adds about 26 ms to a submission. Put the API, the access points and the workers in the database's zone
+  (UAE region); across zones expect 1–2 ms per round trip, across regions do not split them.
 * **Pool sizing for a database that is not local:** the pool does not ping before each query (a connection idle
   for a second or more is checked first), but sqlx still pings each connection when it is released, in the
   background, so a connection is busy for two round trips per query. Allow for it in `DATABASE_MAX_CONNECTIONS`.
-* **Webhooks to distant clients** hold a worker slot for the whole exchange (p50 442 ms to a client 209 ms away),
-  about a dozen per invoice: raise `WORKER_CONCURRENCY` (I/O, not CPU) rather than adding cores.
+* **Webhooks to distant clients** hold a worker slot for the whole exchange (p50 337 ms to a client 85.6–209.1 ms
+  away), 12 per invoice: raise `WORKER_CONCURRENCY` (I/O, not CPU) rather than adding cores.
 * **Clients retry with an `Idempotency-Key`:** a submission whose answer is lost (an API replica or host gone) is
-  sent again under the same key and answered `200` with the same document; the load test does exactly that.
+  sent again under the same key and answered `200` with the same document; during the 30-minute chaos soak, all 421
+  client retries returned the original document with zero duplicates.
 * **CPU limits and runtime threads:** a service held to one CPU or less by a quota should not run eight runtime
   threads; set `TOKIO_WORKER_THREADS` to the quota (two for up to two CPUs). Bursts of runnable threads otherwise
   raise the host's load and the service's own CPU waiting without any more work done.
-* **After an outage, catch-up takes about a minute** on the real hosts (37-70 s after the fault ends, for 300
-  invoices in flight): a host killed (each role), PostgreSQL stopped and started, MinIO restarted, two hosts cut
-  apart, a slow and lossy link. Nothing is lost or doubled in any of them; leases of the dead or cut-off worker are
-  taken over when they expire (`JOB_LEASE_SECS`, 30 s in the runs), the leader lease moves to a worker on another
-  host and every periodic task runs once per period. The time is mostly the jobs' backoff (30 s,
-  then doubling): shorten `JOB_LEASE_SECS` if a dead worker's jobs should move faster.
+* **Outages, failover, and catch-up:** across the 30-minute real-host chaos soak (link lag/drops, worker `SIGKILL`,
+  worker `SIGTERM` rolling drain, PostgreSQL restart, 45 s MinIO outage with 3 receipts buffered in `peer_acceptances`,
+  and inter-host network partition), all 3 056/3 056 invoices completed with zero loss, zero duplicates, and 100 %
+  cryptographically verified AP + C5 receipts; the leader lease failed over cleanly A → B → C (tokens 1 → 2 → 3) and
+  MinIO catch-up took 3 s. On PostgreSQL 18 streaming-replica failover under live load, standby promotion took 0.28 s
+  and `/readyz` returned 200 in 0.70 s (200/200 invoices completed, 0 lost/duplicated). On `SIGTERM`, a release worker
+  drained mid-flight jobs and exited in 0.87 s with 0 lease reclaims. Shorten `JOB_LEASE_SECS` (30 s on the real hosts)
+  if a dead worker's jobs should move faster.
 * Between hosts use the database's and object store's own TLS (`sslmode=verify-full`, an `https` S3 endpoint) on
   a private network; the benchmark on separate hosts uses `asp-link` tunnels instead, because its services listen
   on 127.0.0.1 only.

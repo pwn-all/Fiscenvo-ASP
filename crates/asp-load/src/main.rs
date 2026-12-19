@@ -20,9 +20,11 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 struct Template {
@@ -198,6 +200,24 @@ struct Shared {
     no_ack: bool,
 }
 
+#[derive(Deserialize, Default)]
+struct HookBody {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    data: HookData,
+}
+
+#[derive(Deserialize, Default)]
+struct HookData {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    fta_state: Option<String>,
+}
+
 async fn hook(
     State(s): State<Shared>,
     Path(who): Path<String>,
@@ -211,12 +231,13 @@ async fn hook(
         *s.bad_signatures.lock().unwrap() += 1;
         return (StatusCode::UNAUTHORIZED, "bad signature");
     }
-    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    let d = &v["data"];
-    let Some(id) = d["id"].as_str().and_then(|i| uuid::Uuid::parse_str(i).ok()).map(|i| i.to_string()) else {
+    let Ok(Json(payload)) = Json::<HookBody>::from_bytes(&body) else {
         return (StatusCode::OK, "ok");
     };
-    match (who.as_str(), v["type"].as_str()) {
+    let Some(id) = payload.data.id.as_deref().and_then(|i| uuid::Uuid::parse_str(i).ok()).map(|i| i.to_string()) else {
+        return (StatusCode::OK, "ok");
+    };
+    match (who.as_str(), payload.kind.as_deref()) {
         ("buyer", Some("document.received")) => {
             let first = s.buyer_received.lock().unwrap().insert(id.clone());
             if first && !s.no_ack {
@@ -252,8 +273,8 @@ async fn hook(
         ("seller", Some("document.updated")) => {
             let mut docs = s.docs.lock().unwrap();
             let e = docs.entry(id).or_default();
-            e.delivered |= d["state"] == "delivered";
-            e.fta_accepted |= d["fta_state"] == "accepted";
+            e.delivered |= payload.data.state.as_deref() == Some("delivered");
+            e.fta_accepted |= payload.data.fta_state.as_deref() == Some("accepted");
             if e.delivered && e.fta_accepted && e.done.is_none() {
                 e.done = Some(Instant::now());
             }
@@ -279,7 +300,12 @@ async fn main() {
             std::process::exit(2);
         }
     };
-    let http = reqwest::Client::builder().pool_max_idle_per_host(a.concurrency).build().unwrap();
+    let http = reqwest::Client::builder()
+        .pool_max_idle_per_host(a.concurrency)
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60))
+        .build()
+        .unwrap();
     if a.mode == "verify-evidence" {
         let out = verify_evidence(&a, &http).await;
         println!("{out}");
@@ -322,7 +348,10 @@ async fn main() {
         no_ack: a.no_ack,
     };
     let l = tokio::net::TcpListener::bind(&a.listen).await.expect("listen");
-    let app = axum::Router::new().route("/hook/{who}", axum::routing::post(hook)).with_state(s.clone());
+    let app = axum::Router::new()
+        .route("/hook/{who}", axum::routing::post(hook))
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .with_state(s.clone());
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
     if !a.no_webhook_setup {
         for (who, key) in [("seller", &a.seller_key), ("buyer", &a.buyer_key)] {

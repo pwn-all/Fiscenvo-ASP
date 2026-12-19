@@ -593,9 +593,10 @@ Concurrency quotas — API requests per client (`CLIENT_MAX_CONCURRENT`), inboun
 point (`PEER_MAX_CONCURRENT`, counted only after the signature verified, so nobody can use up another's share),
 outbound messages per receiving access point (`PEER_SEND_MAX_CONCURRENT`) — are slot rows with an expiry: a replica
 that dies holding slots frees them when they expire. PostgreSQL is enough at the target rate (measured in
-docs/BENCHMARK.md: about 16 700 rate-limit decisions per second on a single hot key and 24 900 spread over 1 000
-keys, 7 090 quota slot acquire-and-release cycles per second, from 32 concurrent tasks on this 8-core machine — two
-orders of magnitude above the API's own throughput), so the optional Redis backend is not needed and not built.
+docs/BENCHMARK.md on PostgreSQL 18.7 with 32 concurrent tasks: 17 678 rate-limit decisions/s on a single hot key and
+24 404/s spread over 1 000 keys, 6 389 quota slot acquire-and-release cycles/s, and 272 batch job claims/s = 4 352
+jobs/s from a single claimer — 20× to 231× headroom on rate/quota operations and ~5× single-claimer headroom on jobs
+after accounting for per-invoice operation multiplicity), so an optional Redis backend is not needed and not built.
 
 ### Operations
 
