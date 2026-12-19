@@ -265,5 +265,5 @@ fn systemd_scaled_units_isolate_users_and_install_docs_never_source_env_through_
         assert!(text.contains("systemd-run --pipe --wait"), "{doc}: migrate uses systemd-run EnvironmentFile");
     }
     let kustomize = read("deploy/k8s/kustomization.yaml");
-    assert!(kustomize.contains("newTag: \"0.1.0-beta\""), "kustomization.yaml matches published beta tag");
+    assert!(kustomize.contains("newTag: \"0.1.1-beta\""), "kustomization.yaml matches published beta tag");
 }

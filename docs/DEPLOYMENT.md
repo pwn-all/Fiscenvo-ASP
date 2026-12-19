@@ -91,7 +91,7 @@ archive key and no access point key. Three things are named, none has a default:
 
 ```sh
 ASP_PROD_ENV_FILE=/etc/fiscenvo-asp/asp.env ASP_SECRETS_DIR=/etc/fiscenvo-asp/secrets \
-  ASP_IMAGE=registry/fiscenvo-asp:0.1.0-beta docker compose --profile prod up -d
+  ASP_IMAGE=registry/fiscenvo-asp:0.1.1-beta docker compose --profile prod up -d
 ```
 
 ## Kubernetes

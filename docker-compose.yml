@@ -25,7 +25,7 @@
 # service shares (no secrets); $ASP_SECRETS_DIR/<service>.env its secret values (DATABASE_URL, ARCHIVE_KEYS, S3_*)
 # and $ASP_SECRETS_DIR/<service>/ its certificate and key files, for migrate, api, ap, smp and worker
 # (docs/DEPLOYMENT.md lists what each needs). Put a TLS terminator in front (docs/OPERATIONS.md).
-#   ASP_PROD_ENV_FILE=/etc/fiscenvo-asp/asp.env ASP_SECRETS_DIR=/etc/fiscenvo-asp/secrets ASP_IMAGE=registry/fiscenvo-asp:0.1.0-beta \
+#   ASP_PROD_ENV_FILE=/etc/fiscenvo-asp/asp.env ASP_SECRETS_DIR=/etc/fiscenvo-asp/secrets ASP_IMAGE=registry/fiscenvo-asp:0.1.1-beta \
 #     docker compose --profile prod up -d
 
 x-asp: &asp

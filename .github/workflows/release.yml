@@ -1,6 +1,6 @@
 # Release workflow: static Linux archives (x86_64 and aarch64), multi-arch container image on GHCR
 # (linux/amd64 and linux/arm64), keyless Sigstore signing (cosign), and GitHub Release (docs/RELEASES.md).
-# - Push tag v<version from Cargo.toml> (e.g. v0.1.0-beta): builds natively on amd64 and arm64, signs and publishes.
+# - Push tag v<version from Cargo.toml> (e.g. v0.1.1-beta): builds natively on amd64 and arm64, signs and publishes.
 # - Run manually (workflow_dispatch): builds and verifies everything, uploads unsigned workflow artifacts, publishes nothing.
 name: release
 

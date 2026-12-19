@@ -14,7 +14,7 @@ service binaries in `/usr/local/bin/`):
 
 | Tag | Updated for |
 | --- | ----------- |
-| `ghcr.io/pwn-all/fiscenvo-asp:<version>` (e.g. `0.1.0-beta`) | Every release and pre-release |
+| `ghcr.io/pwn-all/fiscenvo-asp:<version>` (e.g. `0.1.1-beta`) | Every release and pre-release |
 | `ghcr.io/pwn-all/fiscenvo-asp:latest` | Highest stable release only (never pre-releases or older patch lines) |
 
 ### Linux archives
@@ -41,7 +41,7 @@ public Rekor transparency log. The workflow verifies both signatures with the sa
 Download the archive, `SHA256SUMS` and `SHA256SUMS.sigstore.json` into an empty directory, then:
 
 ```sh
-V=v0.1.0-beta
+V=v0.1.1-beta
 
 # 1. Verify that SHA256SUMS was signed by the release workflow for this tag.
 cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
@@ -57,7 +57,7 @@ Both commands must succeed (`Verified OK` and `OK` for the archive).
 ### Container image
 
 ```sh
-V=v0.1.0-beta
+V=v0.1.1-beta
 
 cosign verify "ghcr.io/pwn-all/fiscenvo-asp:${V#v}" \
   --certificate-identity "https://github.com/pwn-all/Fiscenvo-ASP/.github/workflows/release.yml@refs/tags/$V" \
@@ -71,11 +71,11 @@ manifest digest before promoting any public tag. To deploy the exact manifest yo
 
 ## Version policy
 
-- Versions follow semantic versioning (`MAJOR.MINOR.PATCH`, with pre-release suffixes such as `0.1.0-beta` or
+- Versions follow semantic versioning (`MAJOR.MINOR.PATCH`, with pre-release suffixes such as `0.1.1-beta` or
   `0.1.0-rc.1`).
 - `[workspace.package].version` in [`Cargo.toml`](../Cargo.toml) is the single source of truth; every crate
   inherits it via `version.workspace = true`, and every binary prints it on `--version`.
-- Release tags are `v<version>` (for example `v0.1.0-beta`). The release workflow refuses to publish if the tag
+- Release tags are `v<version>` (for example `v0.1.1-beta`). The release workflow refuses to publish if the tag
   does not match `Cargo.toml` or if this file has no matching section under **Release notes**.
 - Pre-releases (versions containing `-`) are marked as GitHub Pre-releases and publish only the versioned image
   tag (`:<version>`), never `:latest`.
@@ -91,7 +91,7 @@ manifest digest before promoting any public tag. To deploy the exact manifest yo
 
 ## Release notes
 
-### 0.1.0-beta
+### 0.1.1-beta
 
 First public beta release of Fiscenvo ASP (multi-arch container image and static Linux archives), with full alignment
 to published UAE PASR (2025.06.10), UAE – Peppol DCTCE EIA 1.0.0 / SA 1.0.5, and OpenPeppol eDEC (2026-07-02 / Code

@@ -18,7 +18,7 @@ RUN cargo build --release --locked -j "$JOBS" -p fiscenvo-asp -p asp-api -p asp-
 
 # glibc + CA certificates, no shell, runs as an unprivileged user.
 FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
-ARG VERSION=0.1.0-beta
+ARG VERSION=0.1.1-beta
 ARG REVISION=
 ARG CREATED=
 LABEL org.opencontainers.image.title="Fiscenvo ASP" \
