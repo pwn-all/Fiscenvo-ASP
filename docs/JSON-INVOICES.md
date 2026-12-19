@@ -621,7 +621,7 @@ single out (documents over 512 KiB are not searched; on a large document the sea
 | `ibr-184-ae`, `ibr-188-ae` | Goods without an HS classification. | `lines[].item.classifications` with `list_id` `HS`. |
 | `ibr-166-ae`, `ibr-174-ae` | Reverse charge without the nature code or the GTIN. | `item.nature_code`, `item.standard_id`. |
 | `ibr-cl-*` | A code not in its code list (currency, country, unit, payment means, reason). | The field `path` names. |
-| `asp-ibt-034`, `asp-ibt-049` | We send between UAE participants (`0235:` and the 10-digit TIN) or to a MoF predefined buyer endpoint. | `seller.endpoint`, `buyer.endpoint`. |
+| `asp-ibt-034`, `asp-ibt-049` | Submission requires a registered UAE `0235:` sender and a valid UAE `0235:` receiver, published MoF predefined buyer endpoint (`0235:9900000097`/`98`/`99`), or cross-border Peppol EAS receiver. | `seller.endpoint`, `buyer.endpoint`. |
 
 `403` when the issuer's endpoint is not a registered participant of your account, `413` when the body or its UBL
 is too large, `415` for another `Content-Type`: as for XML ([API.md](API.md)).

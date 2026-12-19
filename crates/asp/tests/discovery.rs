@@ -580,3 +580,87 @@ async fn smp_404_with_oversized_or_interrupted_body_never_falls_back_to_stale_ca
         "interrupted SMP 404 must return Permanent, not serve stale metadata: {err:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measurement; run explicitly"]
+async fn smp_250_participants_cold_vs_warm() {
+    let net = need_db!(network("dsc_bench250", None).await);
+    let (client_id, _) = net.env.client("SMP Bench Client", ALL).await;
+    let mut participants = Vec::with_capacity(250);
+    for i in 0..250u32 {
+        let ident = format!("0235:1000{:06}", i + 1);
+        net.env.registered(client_id, &ident).await;
+        net.zone.lock().unwrap().insert(bdxl(&ident), net.smp_url.clone());
+        participants.push(Id::participant(&ident));
+    }
+    let doctype = Id::new(
+        peppol::smp::WILDCARD,
+        "urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:peppol:pint:billing-1@ae-1::2.1",
+    );
+    let process = Id::new("cenbii-procid-ubl", "urn:peppol:bis:billing");
+
+    let run_pass = |label: &str| {
+        let label = label.to_string();
+        let st = net.env.st.clone();
+        let ps = participants.clone();
+        let dt = doctype.clone();
+        let pr = process.clone();
+        async move {
+            let mut lats = Vec::with_capacity(ps.len());
+            let t0 = std::time::Instant::now();
+            for p in &ps {
+                let s = std::time::Instant::now();
+                let ep = fiscenvo_asp::transport::lookup(&st, p, &dt, &pr).await.expect("lookup");
+                assert!(!ep.url.is_empty());
+                lats.push(s.elapsed().as_secs_f64() * 1000.0);
+            }
+            let total_s = t0.elapsed().as_secs_f64();
+            lats.sort_by(f64::total_cmp);
+            let pct = |q: f64| lats[((lats.len() as f64 - 1.0) * q).round() as usize];
+            println!(
+                "SMP_BENCH {label}: count={} total_s={:.3} rate={:.1}/s p50={:.3}ms p95={:.3}ms p99={:.3}ms max={:.3}ms",
+                lats.len(),
+                total_s,
+                lats.len() as f64 / total_s,
+                pct(0.50),
+                pct(0.95),
+                pct(0.99),
+                pct(1.0)
+            );
+        }
+    };
+
+    run_pass("cold_250").await;
+    run_pass("warm_250").await;
+    // Also measure 16-way concurrent warm throughput across all 250 participants
+    let t0 = std::time::Instant::now();
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(16));
+    let mut set = tokio::task::JoinSet::new();
+    for p in &participants {
+        let permit = sem.clone().acquire_owned().await.unwrap();
+        let (st, p, dt, pr) = (net.env.st.clone(), p.clone(), doctype.clone(), process.clone());
+        set.spawn(async move {
+            let s = std::time::Instant::now();
+            fiscenvo_asp::transport::lookup(&st, &p, &dt, &pr).await.expect("lookup");
+            drop(permit);
+            s.elapsed().as_secs_f64() * 1000.0
+        });
+    }
+    let mut clats = Vec::with_capacity(250);
+    while let Some(r) = set.join_next().await {
+        clats.push(r.unwrap());
+    }
+    let cs = t0.elapsed().as_secs_f64();
+    clats.sort_by(f64::total_cmp);
+    let pct = |q: f64| clats[((clats.len() as f64 - 1.0) * q).round() as usize];
+    println!(
+        "SMP_BENCH warm_250_c16: count={} total_s={:.3} rate={:.1}/s p50={:.3}ms p95={:.3}ms p99={:.3}ms max={:.3}ms",
+        clats.len(),
+        cs,
+        clats.len() as f64 / cs,
+        pct(0.50),
+        pct(0.95),
+        pct(0.99),
+        pct(1.0)
+    );
+}

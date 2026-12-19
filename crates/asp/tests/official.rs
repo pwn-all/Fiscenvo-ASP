@@ -56,16 +56,23 @@ fn fixtures_and_tax_data_documents_pass_the_official_validation() {
         for (version, expected) in [("1.0.5", current), ("1.0.4", legacy)] {
             assert_eq!(pint::check(version, &u, &doc).is_empty(), expected, "{name} under {version}");
         }
-        // Tax Data Documents are always built to the current AE TDD version, from current and legacy invoices.
-        for (role, type_code, reporter) in [
-            (Role::Sender, "S", "0235:1001234567"),
-            (Role::Receiver, "S", "0235:1007654321"),
-            (Role::Receiver, "F", "0235:1007654321"),
+        // Tax Data Documents are always built to the current AE TDD version, from current and legacy invoices:
+        // verify all four TDT-006 codes (S, R, W, F) and all three TDT-011 scopes (D, IP, INP).
+        for (role, type_code, scope, reporter) in [
+            (Role::Sender, "S", "D", "0235:1001234567"),
+            (Role::Sender, "S", "IP", "0235:1001234567"),
+            (Role::Sender, "S", "INP", "0235:1001234567"),
+            (Role::Sender, "R", "D", "0235:1001234567"),
+            (Role::Sender, "W", "D", "0235:1001234567"),
+            (Role::Sender, "W", "IP", "0235:1001234567"),
+            (Role::Receiver, "S", "D", "0235:1007654321"),
+            (Role::Receiver, "R", "D", "0235:1007654321"),
+            (Role::Receiver, "F", "D", "0235:1007654321"),
         ] {
             let r = Reporting {
                 role,
                 type_code,
-                scope: "D",
+                scope,
                 reporter,
                 c5_id: "000773",
                 representative_id: "000123",
@@ -73,7 +80,7 @@ fn fixtures_and_tax_data_documents_pass_the_official_validation() {
                 date: "2026-12-16",
                 time: "10:00:00Z",
             };
-            let out = dir.join(format!("{name}-{type_code}-{role:?}.tdd.xml"));
+            let out = dir.join(format!("{name}-{type_code}-{scope}-{role:?}.tdd.xml"));
             std::fs::write(&out, tdd::build(&r, Some(&u), &doc)).unwrap();
             files.push(out);
         }
@@ -149,10 +156,37 @@ fn fixtures_and_tax_data_documents_pass_the_official_validation() {
         t(true, "PAE000002", Some(("0235:1007654321", "AE")), Some("AE")),
         t(true, "PDE000009", Some(("0235:1007654321", "AE")), None),
         t(false, "PAE000773", None, None),
+        // Outbound and inbound MLS exchanges (SPOG on MLS 1.0.0 §10–10.1): counted in TSR, excluded from EUSR.
+        Transmission {
+            incoming: false,
+            other_ap: "PAE000002".into(),
+            doctype: peppol::mls::document_type(),
+            process: peppol::mls::process(),
+            transport: "peppol-transport-as4-v2_0".into(),
+            c1_country: Some("AE".into()),
+            c4_country: None,
+            end_user: None,
+            count: 2,
+        },
+        Transmission {
+            incoming: true,
+            other_ap: "PAE000773".into(),
+            doctype: peppol::mls::document_type(),
+            process: peppol::mls::process(),
+            transport: "peppol-transport-as4-v2_0".into(),
+            c1_country: Some("AE".into()),
+            c4_country: Some("AE".into()),
+            end_user: None,
+            count: 3,
+        },
     ];
+    let tsr_xml = tsr("PAE000001", "2026-11-01", "2026-11-30", &txs);
+    let eusr_xml = eusr("PAE000001", "2026-11-01", "2026-11-30", &txs);
+    assert!(tsr_xml.contains("urn:peppol:edec:mls:1.0::2.1"), "TSR must include MLS as a distinct Dataset Type");
+    assert!(!eusr_xml.contains("urn:peppol:edec:mls:1.0::2.1"), "EUSR must exclude MLS (SPOG on MLS §10)");
     for (name, x) in [
-        ("tsr.xml", tsr("PAE000001", "2026-11-01", "2026-11-30", &txs)),
-        ("eusr.xml", eusr("PAE000001", "2026-11-01", "2026-11-30", &txs)),
+        ("tsr.xml", tsr_xml),
+        ("eusr.xml", eusr_xml),
         ("tsr-empty.xml", tsr("PAE000001", "2026-10-01", "2026-10-31", &[])),
         ("eusr-empty.xml", eusr("PAE000001", "2026-10-01", "2026-10-31", &[])),
         ("mls-ap.xml", mls(peppol::mls::Code::Accepted, vec![])),

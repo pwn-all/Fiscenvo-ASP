@@ -1,6 +1,7 @@
 //! The Peppol AE Tax Data Document (TDD) 1.0.5 (<https://docs.peppol.eu/poac/ae/v1.0.5/ae-tdd/>): what corner 2
 //! (role 01, sender) and corner 3 (role 02, receiver) report to the FTA's corner 5 over Peppol. Type `S`
-//! submits a document; type `F` (the "TDS") reports an invoice that failed validation at corner 3.
+//! submits a document, `R` resubmits after a C5 rejection, `W` withdraws an outbound TDD after C3 rejects the
+//! business document, and `F` (the "TDS") reports an inbound invoice that failed validation at corner 3.
 
 use peppol::xml::{Document, esc, esc_attr};
 
@@ -26,7 +27,7 @@ pub enum Role {
 #[derive(Debug, Clone)]
 pub struct Reporting<'a> {
     pub role: Role,
-    /// `S` submit, `F` failed validation (C3 only).
+    /// `S` submit, `R` resubmit after C5 rejection, `W` withdraw after C3 rejection, `F` failed validation (C3 only).
     pub type_code: &'a str,
     /// Tax Data Document scope: `D` domestic, `IP` international Peppol, `INP` international non-Peppol.
     pub scope: &'a str,
@@ -45,6 +46,24 @@ pub struct Reporting<'a> {
 
 fn split_participant(p: &str) -> (&str, &str) {
     p.split_once(':').unwrap_or(("0235", p))
+}
+
+/// The `TDT-011` (`pxs:DocumentScope`) value per UAE Peppol DCTCE Solution Architecture 1.0.5 (§3.2, §4.2, §5.2,
+/// §7.2, §13.4) and Enterprise Interoperability Architecture 1.0.0 (§5.3):
+/// * `INP` — outbound to a predefined / report-only endpoint (`0235:9900000097` deemed supply, `0235:9900000098`
+///   buyer not subject to UAE e-invoicing, `0235:9900000099` non-Peppol export, or any configured report-only endpoint)
+/// * `IP` — outbound over Peppol to a non-UAE (`!0235:*`) receiver
+/// * `D` — domestic UAE (`0235:*` sender and `0235:*` non-predefined receiver, outbound or inbound)
+pub fn scope(outbound: bool, report_only: bool, receiver: &str) -> &'static str {
+    if !outbound {
+        "D"
+    } else if report_only {
+        "INP"
+    } else if !receiver.to_ascii_lowercase().starts_with("0235:") {
+        "IP"
+    } else {
+        "D"
+    }
 }
 
 /// The invoice as it goes into SourceDocument: no XML declaration and no attachment content
@@ -154,6 +173,81 @@ fn reported_document(u: &Ubl) -> String {
     x
 }
 
+/// Validates that `u` and `source` contain all mandatory reporting fields required to build a valid
+/// `pxs:ReportedDocument` (used by `TDT-006 = "R"` resubmissions so an incomplete or invalid `R` is
+/// never transmitted to corner 5).
+pub fn validate_reported_document(u: &Ubl, source: &Document) -> Result<(), Vec<&'static str>> {
+    let mut missing = Vec::new();
+    if u.customization_id.is_empty() {
+        missing.push("CustomizationID");
+    }
+    if u.profile_id.is_empty() {
+        missing.push("ProfileID");
+    }
+    if u.number.is_empty() {
+        missing.push("ID");
+    }
+    if u.uuid.is_empty() {
+        missing.push("UUID");
+    }
+    if u.issue_date.len() != 10 {
+        missing.push("IssueDate");
+    }
+    if u.type_code.is_empty() {
+        missing.push("DocumentTypeCode");
+    }
+    if u.currency.len() != 3 {
+        missing.push("DocumentCurrencyCode");
+    }
+    if u.seller.name.as_deref().is_none_or(str::is_empty) {
+        missing.push("AccountingSupplierParty/PartyLegalEntity/RegistrationName");
+    }
+    let has_seller_tax = u.seller.vat_id.as_deref().is_some_and(|v| !v.is_empty())
+        || u.seller.tax_registration_id.as_ref().is_some_and(|(id, s)| !id.is_empty() && !s.is_empty());
+    if !has_seller_tax {
+        missing.push("AccountingSupplierParty/PartyTaxScheme/CompanyID");
+    }
+    if u.buyer.name.as_deref().is_some_and(str::is_empty)
+        || (u.buyer.name.is_none() && (u.buyer.vat_id.is_some() || u.buyer.identifier.is_some()))
+    {
+        missing.push("AccountingCustomerParty/PartyLegalEntity/RegistrationName");
+    }
+    if !u.tax_totals.iter().any(|(c, _)| c == &u.currency) {
+        missing.push("TaxTotal/TaxAmount (document currency)");
+    }
+    if let Some(tc) = u.tax_currency.as_deref().filter(|t| *t != u.currency)
+        && !u.tax_totals.iter().any(|(c, _)| c == tc)
+    {
+        missing.push("TaxTotal/TaxAmount (tax currency)");
+    }
+    let has_tax_excl = source
+        .child(source.root, CAC, "LegalMonetaryTotal")
+        .and_then(|m| source.child(m, CBC, "TaxExclusiveAmount"))
+        .is_some();
+    if !has_tax_excl {
+        missing.push("LegalMonetaryTotal/TaxExclusiveAmount");
+    }
+    if u.currency != "AED" && u.aed_total_incl_vat.is_none() {
+        missing.push("BTAE-20 (aedtotal-incl-vat)");
+    }
+    if missing.is_empty() { Ok(()) } else { Err(missing) }
+}
+
+/// Validates that a stored document XML payload can build a complete Resubmit TDD (`TDT-006 = "R"`).
+pub(crate) fn validate_resubmit_payload(payload: &str) -> Result<(), String> {
+    let source = Document::parse(payload)
+        .map_err(|_| "cannot build Resubmit TDD (TDT-006=R): stored document is not valid XML".to_string())?;
+    let (u, _) = crate::ubl::parse(payload)
+        .map_err(|_| "cannot build Resubmit TDD (TDT-006=R): document is not valid UBL XML".to_string())?;
+    if let Err(missing) = validate_reported_document(&u, &source) {
+        return Err(format!(
+            "cannot build Resubmit TDD (TDT-006=R): source invoice is missing required reporting fields: {}",
+            missing.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 /// Builds a TDD. A TDS (type F) carries the source document only, whatever `ubl` holds: a document that failed
 /// validation cannot fill a valid ReportedDocument (an empty currency, a missing tax total or seller name fail
 /// ibr-tdd-24..61), and ibr-tdd-22 lets a TDS leave it out.
@@ -215,10 +309,10 @@ mod tests {
         assert_eq!(source_without_attachments(&Document::parse(&x).unwrap()), x);
     }
 
-    fn report(r: Role, type_code: &str) -> Reporting<'static> {
+    fn report(r: Role, type_code: &'static str) -> Reporting<'static> {
         Reporting {
             role: r,
-            type_code: if type_code == "F" { "F" } else { "S" },
+            type_code,
             scope: "D",
             reporter: "0235:1007654321",
             c5_id: "000773",
@@ -268,5 +362,39 @@ mod tests {
             assert!(!t.contains("BTAE-20") && t.contains("<pxs:SourceDocument>"), "{t}");
         }
         assert_eq!(split_participant("1007654321"), ("0235", "1007654321"));
+    }
+
+    #[test]
+    fn scope_and_resubmit_and_withdraw_type_codes() {
+        assert_eq!(scope(true, false, "0235:1007654321"), "D");
+        assert_eq!(scope(true, false, "0088:5060012345678"), "IP");
+        assert_eq!(scope(true, true, "0235:9900000097"), "INP");
+        assert_eq!(scope(true, true, "0235:9900000098"), "INP");
+        assert_eq!(scope(true, true, "0235:9900000099"), "INP");
+        assert_eq!(scope(false, false, "0235:1007654321"), "D");
+        let x = include_str!("../tests/fixtures/invoice.xml");
+        let (u, doc) = crate::ubl::read(x).unwrap();
+        for code in ["R", "W"] {
+            let t = build(&report(Role::Sender, code), Some(&u), &doc);
+            assert!(t.contains(&format!("<pxs:DocumentTypeCode>{code}</pxs:DocumentTypeCode>")), "{t}");
+            assert!(t.contains("<pxs:ReportedDocument>") && t.contains("<pxs:SourceDocument>"), "{t}");
+            assert!(Document::parse(&t).is_ok());
+        }
+    }
+
+    #[test]
+    fn validate_reported_document_rejects_missing_mandatory_fields() {
+        let x = include_str!("../tests/fixtures/invoice.xml");
+        let (u, doc) = crate::ubl::parse(x).unwrap();
+        assert_eq!(validate_reported_document(&u, &doc), Ok(()));
+        let mut no_seller = u.clone();
+        no_seller.seller.name = Some(String::new());
+        let err = validate_reported_document(&no_seller, &doc).unwrap_err();
+        assert!(err.contains(&"AccountingSupplierParty/PartyLegalEntity/RegistrationName"), "{err:?}");
+        let mut no_tax = u.clone();
+        no_tax.seller.vat_id = None;
+        no_tax.seller.tax_registration_id = None;
+        let err = validate_reported_document(&no_tax, &doc).unwrap_err();
+        assert!(err.contains(&"AccountingSupplierParty/PartyTaxScheme/CompanyID"), "{err:?}");
     }
 }

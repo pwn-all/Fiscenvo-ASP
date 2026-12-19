@@ -121,12 +121,14 @@ pub struct Queue {
     pub dead_7d: i64,
     /// Days until the first partitioned table runs out of partitions.
     pub partitions_ahead_days: f64,
-    /// Documents whose FTA report is not confirmed within FTA_REPORTING_DEADLINE_HOURS.
+    /// Documents whose FTA report is not confirmed within FTA_REPORTING_DEADLINE_MINUTES.
     pub fta_overdue: i64,
+    /// Documents awaiting or missing an MLS response past MLS_DEADLINE_MINUTES.
+    pub mls_overdue: i64,
 }
 
-pub async fn queue(db: &PgPool, fta_deadline: std::time::Duration) -> Option<Queue> {
-    let r: Result<(i64, i64, i64, f64, i64, f64, i64), _> = sqlx::query_as(
+pub async fn queue(db: &PgPool, fta_deadline: std::time::Duration, mls_deadline: std::time::Duration) -> Option<Queue> {
+    let r: Result<(i64, i64, i64, f64, i64, f64, i64, i64), _> = sqlx::query_as(
         "SELECT count(*),
                 count(*) FILTER (WHERE run_at <= now() AND attempts < max_attempts AND (locked_until IS NULL OR locked_until < now())),
                 count(*) FILTER (WHERE locked_until >= now()),
@@ -135,21 +137,42 @@ pub async fn queue(db: &PgPool, fta_deadline: std::time::Duration) -> Option<Que
                 (SELECT count(*) FROM jobs WHERE done_at > now() - interval '7 days' AND last_error IS NOT NULL),
                 (SELECT coalesce(min(extract(epoch FROM upper - now()) / 86400), 0)::float8
                  FROM (SELECT max(upper_bound) AS upper FROM asp_partitions GROUP BY parent) t),
-                (SELECT count(*) FROM documents WHERE fta_state IN ('pending', 'reported')
-                   AND created_at < now() - make_interval(secs => $1) AND NOT sandbox)
+                (SELECT count(*) FROM (
+                    SELECT id FROM documents
+                     WHERE fta_state = 'pending' AND NOT sandbox
+                       AND CASE WHEN tdd_attempt > 0 OR mls_rejected THEN updated_at ELSE created_at END
+                           < now() - make_interval(secs => $1)
+                    UNION
+                    SELECT id FROM documents
+                     WHERE tdd_withdraw_requested_at IS NOT NULL
+                       AND tdd_withdraw_sent_at IS NULL
+                       AND fta_state NOT IN ('withdrawn', 'not_required')
+                       AND NOT sandbox
+                       AND tdd_withdraw_requested_at < now() - make_interval(secs => $1)
+                 ) fta_overdue),
+                (SELECT count(*) FROM (
+                    SELECT id FROM documents
+                     WHERE direction = 'outbound' AND NOT report_only AND state = 'sent'
+                       AND NOT sandbox AND positive_mls_expected AND lower(receiver) LIKE '0235:%'
+                       AND coalesce(sent_at, created_at) < now() - make_interval(secs => $2)
+                    UNION
+                    SELECT id FROM documents
+                     WHERE fta_state = 'reported' AND NOT sandbox
+                       AND coalesce(tdd_withdraw_sent_at, tdd_sent_at, created_at)
+                           < now() - make_interval(secs => $2)
+                    UNION
+                    SELECT id FROM documents
+                     WHERE direction = 'inbound' AND mls_required AND mls_sent_at IS NULL
+                       AND NOT sandbox AND created_at < now() - make_interval(secs => $2)
+                 ) mls_overdue)
          FROM jobs WHERE done_at IS NULL",
     )
     .bind(fta_deadline.as_secs_f64())
+    .bind(mls_deadline.as_secs_f64())
     .fetch_one(db)
     .await;
-    r.ok().map(|(open, ready, running, oldest_ready_secs, dead_7d, partitions_ahead_days, fta_overdue)| Queue {
-        open,
-        ready,
-        running,
-        oldest_ready_secs,
-        dead_7d,
-        partitions_ahead_days,
-        fta_overdue,
+    r.ok().map(|(open, ready, running, oldest_ready_secs, dead_7d, partitions_ahead_days, fta_overdue, mls_overdue)| {
+        Queue { open, ready, running, oldest_ready_secs, dead_7d, partitions_ahead_days, fta_overdue, mls_overdue }
     })
 }
 
@@ -252,8 +275,13 @@ impl Metrics {
                 ),
                 (
                     "asp_fta_reports_overdue",
-                    "Documents whose FTA report is not confirmed within FTA_REPORTING_DEADLINE_HOURS",
+                    "Documents whose pending FTA report was not delivered within FTA_REPORTING_DEADLINE_MINUTES",
                     q.fta_overdue as f64,
+                ),
+                (
+                    "asp_mls_overdue",
+                    "Documents awaiting or missing an MLS response past MLS_DEADLINE_MINUTES",
+                    q.mls_overdue as f64,
                 ),
             ] {
                 out += &format!("# HELP {name} {help}\n# TYPE {name} gauge\n{name} {v}\n");

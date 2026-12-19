@@ -294,7 +294,7 @@ async fn leader_failover_never_runs_a_periodic_task_twice_and_fences_a_stale_lea
         }
     };
     wait_for("a leader and its first runs", 20, async || {
-        cl.count("SELECT count(*) FROM singleton_runs").await == periodic::TASKS.len() as i64
+        cl.count("SELECT count(DISTINCT task) FROM singleton_runs").await == periodic::TASKS.len() as i64
     })
     .await;
     let (first, token) = lease(&cl).await.unwrap();
@@ -302,16 +302,71 @@ async fn leader_failover_never_runs_a_periodic_task_twice_and_fences_a_stale_lea
     assert_eq!(cl.workers.iter().map(|w| w.st.metrics.is_leader.load(Ordering::Relaxed)).sum::<u64>(), 1);
     // The leader dies without handing the lease back: another worker takes over once it expires.
     cl.crash(leader);
+    let before_runs: Vec<(String, String, String, i64)> =
+        sqlx::query_as("SELECT task, period, holder, token FROM singleton_runs ORDER BY task, period")
+            .fetch_all(cl.db())
+            .await
+            .unwrap();
     let t0 = std::time::Instant::now();
     wait_for("a new leader", 15, async || lease(&cl).await.is_some_and(|(h, _)| h != first)).await;
     assert!(t0.elapsed() <= periodic::failover_bound(cl.cfg.cluster.leader_lease) + Duration::from_secs(2));
     let (second, token2) = lease(&cl).await.unwrap();
     assert!(token2 > token, "a new term has a new fencing token");
     tokio::time::sleep(Duration::from_secs(2)).await;
-    // Every period ran once, under the first term; the new leader found them done.
-    assert_eq!(cl.count("SELECT count(*) FROM singleton_runs").await, periodic::TASKS.len() as i64);
-    assert_eq!(cl.count("SELECT count(*) FROM peppol_reports").await, 1);
-    assert_eq!(cl.count("SELECT count(*) FROM jobs WHERE kind = 'peppol_report'").await, 1);
+    // Every period recorded before the crash kept its original holder and token; if a wall-clock period boundary
+    // (such as the 5-minute revocation_refresh bucket) rolled over during failover, the new leader may run at
+    // most one strictly newer period per task under token2.
+    let after_runs: Vec<(String, String, String, i64)> =
+        sqlx::query_as("SELECT task, period, holder, token FROM singleton_runs ORDER BY task, period")
+            .fetch_all(cl.db())
+            .await
+            .unwrap();
+    let after_map: std::collections::HashMap<(String, String), (String, i64)> =
+        after_runs.iter().map(|(t, p, h, tok)| ((t.clone(), p.clone()), (h.clone(), *tok))).collect();
+    let mut latest_before: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let period_gt = |a: &str, b: &str| match (a.parse::<u64>(), b.parse::<u64>()) {
+        (Ok(x), Ok(y)) => x > y,
+        _ => a > b,
+    };
+    for (task, period, holder, tok) in &before_runs {
+        assert_eq!(
+            after_map.get(&(task.clone(), period.clone())),
+            Some(&(holder.clone(), *tok)),
+            "leader 2 must not overwrite or re-run ({task}, {period})"
+        );
+        latest_before
+            .entry(task.clone())
+            .and_modify(|cur| {
+                if period_gt(period, cur) {
+                    *cur = period.clone();
+                }
+            })
+            .or_insert_with(|| period.clone());
+    }
+    let before_keys: std::collections::HashSet<(String, String)> =
+        before_runs.iter().map(|(t, p, _, _)| (t.clone(), p.clone())).collect();
+    let mut extra_per_task: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (task, period, holder, tok) in &after_runs {
+        if !before_keys.contains(&(task.clone(), period.clone())) {
+            assert_eq!(*tok, token2, "new period ({task}, {period}) must belong to leader 2");
+            assert_eq!(*holder, second, "new period ({task}, {period}) must be held by leader 2");
+            let prev = latest_before.get(task).expect("task ran under leader 1");
+            assert!(period_gt(period, prev), "extra period {period} for {task} must be newer than {prev}");
+            *extra_per_task.entry(task.clone()).or_default() += 1;
+            assert!(extra_per_task[task] <= 1, "at most one extra period per task ({task})");
+        }
+    }
+    // peppol_reporting runs daily but schedule_in deduplicates by target month (YYYY-MM).
+    // Crossing UTC midnight within the same month produces 2 daily runs and 1 monthly report.
+    let reporting_months: std::collections::HashSet<&str> = after_runs
+        .iter()
+        .filter(|(t, _, _, _)| t == "peppol_reporting")
+        .map(|(_, p, _, _)| p.get(..7).unwrap_or(p.as_str()))
+        .collect();
+    let expected_reports = reporting_months.len() as i64;
+    assert!(expected_reports >= 1);
+    assert_eq!(cl.count("SELECT count(*) FROM peppol_reports").await, expected_reports);
+    assert_eq!(cl.count("SELECT count(*) FROM jobs WHERE kind = 'peppol_report'").await, expected_reports);
     // The stale leader wakes up: with its old token it can run nothing, not even a period nobody ran yet.
     let stale = &cl.workers[leader].st;
     let later = fiscenvo_asp::now_secs() + 3600;

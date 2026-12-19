@@ -103,9 +103,19 @@ pub fn parse(xml: &str) -> Result<Mls, String> {
     if t(r, CBC, "CustomizationID")? != CUSTOMIZATION_ID {
         return Err("not a Peppol MLS".into());
     }
+    if t(r, CBC, "ProfileID")? != PROFILE_ID {
+        return Err("MLS ProfileID must be urn:peppol:edec:mls".into());
+    }
+    let non_empty = |name: &str, v: String| -> Result<String, String> {
+        if v.is_empty() { Err(format!("MLS {name} is empty")) } else { Ok(v) }
+    };
     let ep = |party: &str| -> Result<String, String> {
         let p = d.one_child(r, CAC, party).map_err(|e| e.0)?;
-        t(p, CBC, "EndpointID")
+        let n = d.one_child(p, CBC, "EndpointID").map_err(|e| e.0)?;
+        if d.attr(n, None, "schemeID") != Some("0242") {
+            return Err(format!("MLS {party}/EndpointID must have schemeID=\"0242\""));
+        }
+        non_empty(&format!("{party}/EndpointID"), d.text(n).trim().to_string())
     };
     let dr = d.one_child(r, CAC, "DocumentResponse").map_err(|e| e.0)?;
     let resp = d.one_child(dr, CAC, "Response").map_err(|e| e.0)?;
@@ -115,6 +125,7 @@ pub fn parse(xml: &str) -> Result<Mls, String> {
         "RE" => Code::Rejected,
         other => return Err(format!("unknown MLS response code {other}")),
     };
+    let description = d.child(resp, CBC, "Description").map(|n| d.text(n).trim().to_string()).filter(|s| !s.is_empty());
     let mut issues = Vec::new();
     for lr in d.children_named(dr, CAC, "LineResponse") {
         let loc =
@@ -122,23 +133,29 @@ pub fn parse(xml: &str) -> Result<Mls, String> {
         for rsp in d.children_named(lr, CAC, "Response") {
             let reason =
                 d.child(rsp, CAC, "Status").map(|s| t(s, CBC, "StatusReasonCode")).transpose()?.unwrap_or_default();
-            issues.push(Issue {
-                location: loc.clone(),
-                description: d.child(rsp, CBC, "Description").map(|n| d.text(n).trim().to_string()).unwrap_or_default(),
-                reason,
-            });
+            let desc = d.child(rsp, CBC, "Description").map(|n| d.text(n).trim().to_string()).unwrap_or_default();
+            if reason.is_empty() || desc.is_empty() {
+                return Err("MLS LineResponse requires non-empty StatusReasonCode and Description".into());
+            }
+            issues.push(Issue { location: loc.clone(), description: desc, reason });
         }
     }
+    if code == Code::Rejected && description.is_none() && issues.is_empty() {
+        return Err("MLS RE requires a Response Description or at least one LineResponse".into());
+    }
     Ok(Mls {
-        id: t(r, CBC, "ID")?,
+        id: non_empty("ID", t(r, CBC, "ID")?)?,
         sender_spid: ep("SenderParty")?,
         receiver_spid: ep("ReceiverParty")?,
         code,
-        description: d.child(resp, CBC, "Description").map(|n| d.text(n).trim().to_string()),
-        reference: t(d.one_child(dr, CAC, "DocumentReference").map_err(|e| e.0)?, CBC, "ID")?,
+        description,
+        reference: non_empty(
+            "DocumentReference/ID",
+            t(d.one_child(dr, CAC, "DocumentReference").map_err(|e| e.0)?, CBC, "ID")?,
+        )?,
         issues,
-        issue_date: t(r, CBC, "IssueDate")?,
-        issue_time: t(r, CBC, "IssueTime")?,
+        issue_date: non_empty("IssueDate", t(r, CBC, "IssueDate")?)?,
+        issue_time: non_empty("IssueTime", t(r, CBC, "IssueTime")?)?,
     })
 }
 
@@ -164,5 +181,25 @@ mod tests {
             issue_time: "10:00:00Z".into(),
         };
         assert_eq!(parse(&build(&m)).unwrap(), m);
+    }
+
+    #[test]
+    fn rejects_invalid_profile_scheme_or_empty_rejection_reason() {
+        let m = Mls {
+            id: "3f64739a-72eb-4d27-b835-5fd1ba504a7b".into(),
+            sender_spid: "000001".into(),
+            receiver_spid: "000002".into(),
+            code: Code::Rejected,
+            description: Some("Validation failed".into()),
+            reference: "90f14eff-3705-4869-ad3c-caae270a234e".into(),
+            issues: vec![],
+            issue_date: "2026-12-16".into(),
+            issue_time: "10:00:00Z".into(),
+        };
+        let valid = build(&m);
+        assert!(parse(&valid).is_ok());
+        assert!(parse(&valid.replace(PROFILE_ID, "urn:wrong")).is_err());
+        assert!(parse(&valid.replacen("schemeID=\"0242\"", "schemeID=\"0235\"", 1)).is_err());
+        assert!(parse(&valid.replace("<cbc:Description>Validation failed</cbc:Description>", "")).is_err());
     }
 }

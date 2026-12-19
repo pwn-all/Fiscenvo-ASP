@@ -260,11 +260,15 @@ pub struct Cluster {
     /// Per listener: bytes of request bodies held in memory at once (reserved as they arrive); a request that
     /// finds them used up gets 503.
     pub max_body_bytes_in_flight: usize,
-    /// How corner 5 confirms a Tax Data Document (not published: the PASR): with an MLS, or by its signed AS4
-    /// receipt alone.
+    /// How corner 5 confirms a Tax Data Document (UAE DCTCE SA 1.0.5 §3.2): with an MLS (the standard mode), or
+    /// by its signed AS4 receipt alone (for test/sandbox configurations).
     pub c5_confirmation: C5Confirmation,
-    /// Our service level for a confirmed report (no legal deadline is published; `deadlines`).
+    /// FTA TDD reporting deadline (UAE PASR Annexure Items 2–4: 15 minutes; `FTA_REPORTING_DEADLINE_MINUTES`).
     pub fta_reporting_deadline: Duration,
+    /// Grace delay before C3 sends MLS AB when C4 has not yet acknowledged (`MLS_GRACE_SECONDS`, default 300 s).
+    pub mls_grace: Duration,
+    /// MLS receipt/delivery deadline (UAE PASR Annexure Item 1: 10 minutes; `MLS_DEADLINE_MINUTES`).
+    pub mls_deadline: Duration,
     /// MD 197/2026: issue and transmit within this many Business Days; and the official holidays.
     pub transmission_deadline_days: u32,
     pub business_holidays: Vec<time::Date>,
@@ -317,7 +321,9 @@ impl Default for Cluster {
             body_min_rate: 8192,
             max_body_bytes_in_flight: 64 * 1024 * 1024,
             c5_confirmation: C5Confirmation::Mls,
-            fta_reporting_deadline: Duration::from_secs(24 * 3600),
+            fta_reporting_deadline: Duration::from_secs(15 * 60),
+            mls_grace: Duration::from_secs(300),
+            mls_deadline: Duration::from_secs(10 * 60),
             transmission_deadline_days: 14,
             business_holidays: vec![],
             ocsp_max_age: Duration::from_secs(7 * 24 * 3600),
@@ -373,6 +379,10 @@ pub struct Config {
     /// The FTA's corner-5 Peppol participant (scheme 0242, the SPIS of the FTA's service provider).
     pub fta_c5_participant: Option<String>,
     pub fta_reporting: bool,
+    /// Enqueue automatic Withdraw TDD (`TDT-006=W`, `report_withdraw`) when C3 rejects an outbound document
+    /// after TDD submission (default `true`). Set `false` while rolling from a pre-PASR (`0026`) release
+    /// until every `asp-worker` replica runs the new binary.
+    pub enable_tdd_withdraw: bool,
     /// MoF/PINT AE "report only" buyer endpoints: no Peppol delivery, TDD only.
     pub report_only_endpoints: Vec<String>,
 
@@ -405,6 +415,7 @@ impl std::fmt::Debug for Config {
             .field("directory", &self.directory)
             .field("fta_c5_participant", &self.fta_c5_participant)
             .field("fta_reporting", &self.fta_reporting)
+            .field("enable_tdd_withdraw", &self.enable_tdd_withdraw)
             .field("cluster", &self.cluster)
             .finish_non_exhaustive()
     }
@@ -521,6 +532,12 @@ impl Config {
         if !matches!(mls_type.as_str(), "ALWAYS_SEND" | "FAILURE_ONLY") {
             return Err(ConfigError("MLS_TYPE must be ALWAYS_SEND or FAILURE_ONLY".into()));
         }
+        if stage == Stage::Production && fta_reporting && mls_type != "ALWAYS_SEND" {
+            return Err(ConfigError(
+                "MLS_TYPE=FAILURE_ONLY is a test-stage setting; production UAE DCTCE requires MLS_TYPE=ALWAYS_SEND"
+                    .into(),
+            ));
+        }
         let cfg = Config {
             stage,
             database_url: required("DATABASE_URL")?,
@@ -532,7 +549,7 @@ impl Config {
             ops_addr: env.parsed("OPS_ADDR", "127.0.0.1:9090".parse().unwrap())?,
             archive_keys,
             api_key_pepper: pepper,
-            retention_years: env.parsed("RETENTION_YEARS", 5)?,
+            retention_years: env.parsed("RETENTION_YEARS", 7)?,
             max_document_bytes: env.parsed("MAX_DOCUMENT_BYTES", 20 * 1024 * 1024)?,
             rate_limit_per_minute: env.parsed("RATE_LIMIT_PER_MINUTE", 600)?,
             ap_cert_pem: env
@@ -576,11 +593,12 @@ impl Config {
             sml_smp_id: var("SML_SMP_ID"),
             fta_c5_participant,
             fta_reporting,
-            report_only_endpoints: var("REPORT_ONLY_ENDPOINTS")
-                .unwrap_or_else(|| "0235:9900000097,0235:9900000098,0235:9900000099".into())
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .collect(),
+            enable_tdd_withdraw: env.switch("ENABLE_TDD_WITHDRAW", true)?,
+            report_only_endpoints: match (source)("REPORT_ONLY_ENDPOINTS") {
+                Some(raw) if raw.trim().is_empty() || raw.trim().eq_ignore_ascii_case("none") => Vec::new(),
+                Some(raw) => raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+                None => vec!["0235:9900000097".into(), "0235:9900000098".into(), "0235:9900000099".into()],
+            },
             peppol_reporting_receiver: var("PEPPOL_REPORTING_RECEIVER").unwrap_or_else(|| "9925:be0848934496".into()),
             mls_type,
             validator_url: var("VALIDATOR_URL"),
@@ -608,9 +626,10 @@ impl Config {
             crate::sml::check_base(url, cfg.allow_private_network).map_err(ConfigError)?;
         }
         // Retention is date arithmetic and PostgreSQL integers: a value past the year 9999 or i32 is a mistake.
-        if !(5..=100).contains(&cfg.retention_years) {
+        if !(7..=100).contains(&cfg.retention_years) {
             return Err(ConfigError(
-                "RETENTION_YEARS must be at least 5 (UAE VAT record keeping) and at most 100".into(),
+                "RETENTION_YEARS must be at least 7 (UAE PASR transaction log and archive retention) and at most 100"
+                    .into(),
             ));
         }
         public_url("AP_PUBLIC_URL", &cfg.ap_public_url, stage)?;
@@ -805,6 +824,49 @@ fn cluster(env: &Env<'_>, stage: Stage, service: Service, soft_fail: bool) -> Re
             .collect::<Result<_, _>>()?,
     };
     let otlp_headers = Secret(otlp_headers);
+    let fta_reporting_deadline =
+        match (env.var("FTA_REPORTING_DEADLINE_MINUTES"), env.var("FTA_REPORTING_DEADLINE_HOURS")) {
+            (Some(_), Some(_)) => {
+                return Err(ConfigError(
+                    "set either FTA_REPORTING_DEADLINE_MINUTES or FTA_REPORTING_DEADLINE_HOURS, not both".into(),
+                ));
+            }
+            (Some(v), None) => {
+                let mins: u64 =
+                    v.parse().map_err(|_| ConfigError("FTA_REPORTING_DEADLINE_MINUTES has an invalid value".into()))?;
+                if mins == 0 {
+                    return Err(ConfigError("FTA_REPORTING_DEADLINE_MINUTES must be above 0".into()));
+                }
+                if mins > 366 * 24 * 60 {
+                    return Err(ConfigError("FTA_REPORTING_DEADLINE_MINUTES is at most 527040 (a year)".into()));
+                }
+                Duration::from_secs(mins * 60)
+            }
+            (None, Some(v)) => {
+                let hours: u64 =
+                    v.parse().map_err(|_| ConfigError("FTA_REPORTING_DEADLINE_HOURS has an invalid value".into()))?;
+                let secs = hours
+                    .checked_mul(3600)
+                    .ok_or_else(|| ConfigError("FTA_REPORTING_DEADLINE_HOURS is too large".into()))?;
+                if hours == 0 {
+                    return Err(ConfigError("FTA_REPORTING_DEADLINE_HOURS must be above 0".into()));
+                }
+                if hours > 366 * 24 {
+                    return Err(ConfigError("FTA_REPORTING_DEADLINE_HOURS is at most 8784 (a year)".into()));
+                }
+                Duration::from_secs(secs)
+            }
+            (None, None) => d.fta_reporting_deadline,
+        };
+    let mls_deadline_minutes: u64 = env.parsed("MLS_DEADLINE_MINUTES", 10)?;
+    if mls_deadline_minutes == 0 || mls_deadline_minutes > 366 * 24 * 60 {
+        return Err(ConfigError("MLS_DEADLINE_MINUTES must be between 1 and 527040 (a year)".into()));
+    }
+    let mls_deadline = Duration::from_secs(mls_deadline_minutes * 60);
+    let mls_grace = Duration::from_secs(env.parsed("MLS_GRACE_SECONDS", 300)?);
+    if mls_grace.as_secs() > 3600 || mls_grace >= mls_deadline {
+        return Err(ConfigError("MLS_GRACE_SECONDS must be at most 3600 and less than MLS_DEADLINE_MINUTES".into()));
+    }
     let c = Cluster {
         db_max_connections: env.parsed("DATABASE_MAX_CONNECTIONS", d.db_max_connections)?,
         database_read_url: env.var("DATABASE_READ_URL").map(Secret),
@@ -840,14 +902,18 @@ fn cluster(env: &Env<'_>, stage: Stage, service: Service, soft_fail: bool) -> Re
         max_body_bytes_in_flight: env.parsed("MAX_BODY_BYTES_IN_FLIGHT", d.max_body_bytes_in_flight)?,
         c5_confirmation: match env.var("FTA_C5_CONFIRMATION").as_deref() {
             None | Some("mls") => C5Confirmation::Mls,
+            Some("receipt") if stage == Stage::Production => {
+                return Err(ConfigError(
+                    "FTA_C5_CONFIRMATION=receipt is a test-stage setting; production requires FTA_C5_CONFIRMATION=mls"
+                        .into(),
+                ));
+            }
             Some("receipt") => C5Confirmation::Receipt,
             Some(_) => return Err(ConfigError("FTA_C5_CONFIRMATION is mls or receipt".into())),
         },
-        fta_reporting_deadline: Duration::from_secs(
-            env.parsed::<u64>("FTA_REPORTING_DEADLINE_HOURS", 24)?
-                .checked_mul(3600)
-                .ok_or_else(|| ConfigError("FTA_REPORTING_DEADLINE_HOURS is too large".into()))?,
-        ),
+        fta_reporting_deadline,
+        mls_grace,
+        mls_deadline,
         transmission_deadline_days: env.parsed("TRANSMISSION_DEADLINE_BUSINESS_DAYS", 14)?,
         business_holidays: crate::deadlines::parse_holidays(&env.var("BUSINESS_HOLIDAYS").unwrap_or_default())
             .map_err(ConfigError)?,
@@ -866,16 +932,11 @@ fn cluster(env: &Env<'_>, stage: Stage, service: Service, soft_fail: bool) -> Re
     if !(1..=366).contains(&c.sandbox_retention_days) || c.sandbox_step.as_secs() > 3600 {
         return Err(ConfigError("SANDBOX_RETENTION_DAYS is 1 to 366, SANDBOX_STEP_SECS at most 3600".into()));
     }
-    if c.fta_reporting_deadline.is_zero() || c.transmission_deadline_days == 0 {
-        return Err(ConfigError(
-            "FTA_REPORTING_DEADLINE_HOURS and TRANSMISSION_DEADLINE_BUSINESS_DAYS must be above 0".into(),
-        ));
+    if c.transmission_deadline_days == 0 {
+        return Err(ConfigError("TRANSMISSION_DEADLINE_BUSINESS_DAYS must be above 0".into()));
     }
-    if c.fta_reporting_deadline.as_secs() > 366 * 24 * 3600 || c.transmission_deadline_days > 366 {
-        return Err(ConfigError(
-            "FTA_REPORTING_DEADLINE_HOURS is at most 8784 and TRANSMISSION_DEADLINE_BUSINESS_DAYS at most 366 (a year)"
-                .into(),
-        ));
+    if c.transmission_deadline_days > 366 {
+        return Err(ConfigError("TRANSMISSION_DEADLINE_BUSINESS_DAYS is at most 366 (a year)".into()));
     }
     if c.header_read_timeout.is_zero() || c.max_connections == 0 || c.max_connections_per_ip == 0 {
         return Err(ConfigError(
@@ -1058,7 +1119,19 @@ mod tests {
         assert!(c.revocation_check && !c.allow_private_network && !c.trust_any && !c.purge_expired);
         assert_eq!(
             (c.retention_years, c.max_document_bytes, c.mls_type.as_str()),
-            (5, 20 * 1024 * 1024, "ALWAYS_SEND")
+            (7, 20 * 1024 * 1024, "ALWAYS_SEND")
+        );
+        assert_eq!(
+            (
+                c.cluster.fta_reporting_deadline.as_secs(),
+                c.cluster.mls_grace.as_secs(),
+                c.cluster.mls_deadline.as_secs(),
+            ),
+            (15 * 60, 300, 10 * 60)
+        );
+        assert_eq!(
+            c.report_only_endpoints,
+            vec!["0235:9900000097".to_string(), "0235:9900000098".to_string(), "0235:9900000099".to_string()]
         );
         assert!(format!("{c:?}").contains("k1") && !format!("{c:?}").contains("AAECAw"), "no key material in logs");
         let mut m = base();
@@ -1067,6 +1140,17 @@ mod tests {
         let c = load(&m).unwrap();
         assert_eq!(c.dns_servers.len(), 2);
         assert_eq!(c.report_only_endpoints, vec!["0235:9900000099".to_string()]);
+        // Explicit empty override disables report-only endpoints.
+        m.insert("REPORT_ONLY_ENDPOINTS", "".into());
+        assert!(load(&m).unwrap().report_only_endpoints.is_empty());
+        // Backwards-compatible FTA_REPORTING_DEADLINE_HOURS still works when _MINUTES is unset.
+        m.insert("FTA_REPORTING_DEADLINE_HOURS", "2".into());
+        assert_eq!(load(&m).unwrap().cluster.fta_reporting_deadline.as_secs(), 7200);
+        // Setting both _MINUTES and _HOURS is refused.
+        m.insert("FTA_REPORTING_DEADLINE_MINUTES", "15".into());
+        refused(&m, "not both");
+        m.remove("FTA_REPORTING_DEADLINE_HOURS");
+        assert_eq!(load(&m).unwrap().cluster.fta_reporting_deadline.as_secs(), 900);
     }
 
     #[test]
@@ -1093,8 +1177,16 @@ mod tests {
             ("FTA_C5_PARTICIPANT", None, "FTA_C5_PARTICIPANT is required"),
             ("FTA_C5_PARTICIPANT", Some("000773"), "0242:"),
             ("MLS_TYPE", Some("SOMETIMES"), "MLS_TYPE"),
-            ("RETENTION_YEARS", Some("3"), "at least 5"),
+            ("MLS_TYPE", Some("FAILURE_ONLY"), "MLS_TYPE=FAILURE_ONLY is a test-stage setting"),
+            ("FTA_C5_CONFIRMATION", Some("receipt"), "FTA_C5_CONFIRMATION=receipt is a test-stage setting"),
+            ("RETENTION_YEARS", Some("6"), "at least 7"),
             ("RETENTION_YEARS", Some("five"), "RETENTION_YEARS has an invalid value"),
+            ("FTA_REPORTING_DEADLINE_MINUTES", Some("0"), "above 0"),
+            ("FTA_REPORTING_DEADLINE_MINUTES", Some("527041"), "at most 527040"),
+            ("MLS_DEADLINE_MINUTES", Some("0"), "MLS_DEADLINE_MINUTES"),
+            ("MLS_DEADLINE_MINUTES", Some("527041"), "MLS_DEADLINE_MINUTES"),
+            ("MLS_GRACE_SECONDS", Some("600"), "less than MLS_DEADLINE_MINUTES"),
+            ("MLS_GRACE_SECONDS", Some("3601"), "MLS_GRACE_SECONDS"),
             ("MAX_DOCUMENT_BYTES", Some("10"), "MAX_DOCUMENT_BYTES"),
             ("HTTP_TIMEOUT_SECS", Some("0"), "above 0"),
             ("MAX_CONCURRENT_REQUESTS", Some("0"), "above 0"),
@@ -1200,6 +1292,17 @@ mod tests {
     fn scaling_settings_and_their_refusals() {
         let mut m = base();
         let c = load(&m).unwrap();
+        assert!(c.enable_tdd_withdraw, "ENABLE_TDD_WITHDRAW defaults to true");
+        // Allowed to be turned off in production during rolling upgrades from pre-PASR releases.
+        m.insert("ENABLE_TDD_WITHDRAW", "false".into());
+        assert!(!load(&m).unwrap().enable_tdd_withdraw);
+        m.insert("ENABLE_TDD_WITHDRAW", "off".into());
+        assert!(!load(&m).unwrap().enable_tdd_withdraw);
+        m.insert("ENABLE_TDD_WITHDRAW", "on".into());
+        assert!(load(&m).unwrap().enable_tdd_withdraw);
+        m.insert("ENABLE_TDD_WITHDRAW", "maybe".into());
+        refused(&m, "ENABLE_TDD_WITHDRAW");
+        m.remove("ENABLE_TDD_WITHDRAW");
         assert_eq!(c.cluster.blob_store, BlobStore::Db);
         assert_eq!(c.cluster.revocation_methods, vec![RevocationMethod::Ocsp, RevocationMethod::Crl]);
         assert!(!c.cluster.revocation_soft_fail && c.cluster.ocsp_nonce && !c.cluster.ocsp_require_nonce);

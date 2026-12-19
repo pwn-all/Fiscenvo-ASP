@@ -194,15 +194,16 @@ pub fn valid_uae_participant(v: &str) -> bool {
         .is_some_and(|tin| tin.len() == 10 && tin.starts_with('1') && tin.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// The MoF's predefined buyer endpoints (0235:99000000xx: deemed supply 97, buyer outside the system 98,
-/// export 99), allowed as receivers but never as registered participants.
+/// The MoF's published predefined buyer endpoints (`0235:9900000097` deemed supply, `0235:9900000098` buyer
+/// outside the system, `0235:9900000099` export), allowed as receivers but never as registered participants.
 pub fn predefined_endpoint(v: &str) -> bool {
-    v.strip_prefix("0235:99000000").is_some_and(|t| t.len() == 2 && t.bytes().all(|b| b.is_ascii_digit()))
+    matches!(v, "0235:9900000097" | "0235:9900000098" | "0235:9900000099")
 }
 
-/// The submission policy on endpoints, stricter than the profile on purpose: we send as a registered UAE
-/// participant (scheme 0235, the 10-digit TIN) to another one, or to a MoF predefined buyer endpoint. A 15-digit
-/// TRN or a TIN with spaces or dashes is no Peppol participant: refused here, not after a failed SML lookup.
+/// The submission policy on endpoints: we send as a registered UAE participant (scheme 0235, 10-digit TIN) to
+/// another UAE participant, a MoF predefined buyer endpoint (`0235:9900000097`/`98`/`99`), or a cross-border
+/// Peppol receiver on another ISO 6523 scheme (UAE DCTCE SA 1.0.5 Chapter 4, `TDT-011=IP`). A malformed 0235
+/// value (15-digit TRN, spaces, dashes) is refused here rather than after a failed SML lookup.
 pub fn submission_endpoints(u: &Ubl) -> Result<(), Violation> {
     let (s, r) = u.sender_receiver();
     let (sender_term, receiver_term) = if u.self_billed { ("ibt-049", "ibt-034") } else { ("ibt-034", "ibt-049") };
@@ -213,11 +214,20 @@ pub fn submission_endpoints(u: &Ubl) -> Result<(), Violation> {
         ));
     }
     let r = r.endpoint.as_deref().unwrap_or_default();
-    if !(valid_uae_participant(r) || (!u.self_billed && predefined_endpoint(r))) {
+    let receiver_ok = if r.to_ascii_lowercase().starts_with("0235:") {
+        valid_uae_participant(r) || (!u.self_billed && predefined_endpoint(r))
+    } else if !u.self_billed {
+        // Cross-border Peppol participant: valid EAS scheme (never 0242 SPIS), 1..=50 graphic ASCII characters,
+        // and scheme-specific format/length/checksum checks (e.g. 0088 GLN = 13 digits + GS1 Mod-10).
+        r.split_once(':').is_some_and(|(scheme, val)| crate::pint::codes::valid_foreign_endpoint(scheme, val))
+    } else {
+        false
+    };
+    if !receiver_ok {
         return Err(fatal(
             &format!("asp-{receiver_term}"),
             format!(
-                "Submission requires a UAE receiver under scheme 0235 with a 10-digit TIN or a MoF predefined buyer endpoint, not {r:?}"
+                "Submission requires a valid UAE receiver (0235:<10-digit TIN> or MoF predefined endpoint) or cross-border Peppol receiver, not {r:?}"
             ),
         ));
     }
@@ -438,6 +448,22 @@ mod tests {
         }
         let seller = INVOICE.replace(">1001234567</cbc:EndpointID>", ">9900000097</cbc:EndpointID>");
         assert_eq!(policy(&seller), Err("asp-ibt-034".into()));
+        // Cross-border Peppol receiver (non-0235 ISO 6523 scheme) is allowed for outbound billing,
+        // subject to scheme-specific length and checksum rules.
+        let intl = |scheme: &str, val: &str| {
+            INVOICE.replace(
+                "<cbc:EndpointID schemeID=\"0235\">1007654321</cbc:EndpointID>",
+                &format!("<cbc:EndpointID schemeID=\"{scheme}\">{val}</cbc:EndpointID>"),
+            )
+        };
+        assert_eq!(policy(&intl("0088", "7300010000001")), Ok(()));
+        assert_eq!(policy(&intl("0088", "0")), Err("asp-ibt-049".into()));
+        assert_eq!(policy(&intl("0088", "7300010000000")), Err("asp-ibt-049".into()));
+        assert_eq!(policy(&intl("0192", "991825827")), Ok(()));
+        assert_eq!(policy(&intl("0192", "123")), Err("asp-ibt-049".into()));
+        assert_eq!(policy(&intl("0007", "5560360793")), Ok(()));
+        assert_eq!(policy(&intl("0007", "12345")), Err("asp-ibt-049".into()));
+        assert_eq!(policy(&intl("0242", "000001")), Err("asp-ibt-049".into()));
     }
 
     #[test]

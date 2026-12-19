@@ -93,7 +93,61 @@ manifest digest before promoting any public tag. To deploy the exact manifest yo
 
 ### 0.1.0-beta
 
-First public beta release of Fiscenvo ASP (multi-arch container image and static Linux archives).
+First public beta release of Fiscenvo ASP (multi-arch container image and static Linux archives), with full alignment
+to published UAE PASR (2025.06.10), UAE – Peppol DCTCE EIA 1.0.0 / SA 1.0.5, and OpenPeppol eDEC (2026-07-02 / Code
+Lists v9.8) specifications:
+
+- **FTA corner-5 TDD lifecycle:** every TDD/TDS SBDH sets `MLS_TYPE=ALWAYS_SEND` (SA 1.0.5 §3.2/§15.5); dynamic
+  `TDT-011` (`D` domestic, `IP` cross-border Peppol, `INP` predefined/report-only endpoints `0235:9900000097`,
+  `0235:9900000098`, `0235:9900000099`); automatic Withdraw TDD (`TDT-006=W`, `fta_state=withdrawn`) when C3 rejects
+  an outbound document after TDD submission; operator `fiscenvo-asp document-retry` queues Resubmit TDD (`TDT-006=R`)
+  with a fresh SBDH `InstanceIdentifier` when C5 rejects a TDD (`fta_state=rejected`); C3 inbound skips TDD reporting
+  (`fta_state=not_required`) for international non-`0235:*` senders (SA 1.0.5 §8, EIA 1.0.0 §5.4).
+- **OpenPeppol eDEC 2026-07-02 MLS & Reporting:** strict `MLS_TO` SPIS 1.0.0 §3.4 syntax and C2 certificate SPID
+  correlation validation (SBDH 2.0.2 §2.6.1, SPOG on MLS 1.0.0 §5.1) with SMP fallback to `0242:<c2_spid>`; PNP
+  Rule MLS-3 default `FAILURE_ONLY` for non-PINT-AE documents while preserving UAE PASR §6 mandatory positive and
+  negative MLS for PINT AE documents; inbound MLS recorded in TSR with `ReceiverCountry=AE` and excluded from EUSR
+  (SPOG on MLS 1.0.0 §10–10.1).
+- **UAE PASR SLAs & retention defaults (upgrade notes):**
+  - `RETENTION_YEARS` default and minimum raised from `5` to `7` (UAE PASR Annexure Item 5). Deployments explicitly
+    setting `RETENTION_YEARS=5` or `6` (including older copies of `deploy/k8s/config.yaml`) must raise it to at least
+    `7` before upgrading. Pure additive DDL runs in `0030` and `0032` (fast `lock_timeout = '5s'`, zero blocking table
+    backfills); after migrations finish, `fiscenvo-asp migrate` runs bounded 5 000-row per-transaction online backfills
+    raising all real documents (including inbound rejected Peppol transactions with `TDT-006=F`, exempting only sandbox
+    and client-API-refused outbound documents) to the 7-year floor while preserving longer deadlines (such as 15-year
+    real-estate records), reconstructing `tdd_attempts`, and setting `positive_mls_expected` / `mls_required` /
+    `tdd_withdraw_requested_at`. `purge_expired` also enforces the 7-year floor at runtime.
+  - Production (`PEPPOL_STAGE=production`) now enforces `MLS_TYPE=ALWAYS_SEND` and `FTA_C5_CONFIRMATION=mls` (UAE DCTCE
+    SA 1.0.5 §3.1/§3.2); `MLS_TYPE=FAILURE_ONLY` and `FTA_C5_CONFIRMATION=receipt` remain test-stage settings. Sites
+    upgrading from historical `MLS_TYPE=FAILURE_ONLY` with domestic `sent` rows should run the cutover SQL in
+    `docs/OPERATIONS.md` ("Migrations") so those historical rows do not keep `asp_mls_overdue` firing.
+  - `FTA_REPORTING_DEADLINE_MINUTES` added with default `15` (UAE PASR Annexure Items 2–4); legacy
+    `FTA_REPORTING_DEADLINE_HOURS` remains supported when `_MINUTES` is unset (setting both is refused).
+  - `MLS_GRACE_SECONDS` added with default `300` (5 minutes; was hardcoded 600 s) and `MLS_DEADLINE_MINUTES` added with
+    default `10` (UAE PASR Annexure Item 1), exporting Prometheus gauge `asp_mls_overdue` and alert `AspMlsOverdue`.
+  - **Upgrade & rollback sequence (from pre-PASR releases up to migration `0026`):** raise `RETENTION_YEARS >= 7` and
+    `MLS_TYPE=ALWAYS_SEND` / `FTA_C5_CONFIRMATION=mls` (production), then run `fiscenvo-asp migrate` (applying additive
+    migrations `0027`–`0033`: schema DDL `0027`/`0030`/`0032`, concurrent index builds `0028`/`0029`/`0031`/`0033`,
+    followed by idempotent 5 000-row batched online backfills, including backfilling `mls_sent_at` before
+    `mls_required`). Because pre-PASR `asp-worker` replicas do not recognize `report_withdraw` jobs and would mark
+    them permanently done, choose one of two zero-downtime rollout orders:
+    1. **Gated rolling upgrade (any service order):** set `ENABLE_TDD_WITHDRAW=false` while rolling `asp-ap` and
+       `asp-worker` to the new binary. During cutover, `asp-ap` still records `mls_rejected = true` and
+       `tdd_withdraw_requested_at` without enqueueing `report_withdraw`. Once **all** `asp-worker` replicas run the
+       new binary (no pre-PASR worker remains), run `fiscenvo-asp migrate` again (the idempotent backfill sets
+       `mls_sent_at` from `peer_acceptances` for any inbound MLS delivered by a pre-PASR worker during the roll),
+       flip `ENABLE_TDD_WITHDRAW=true`, roll `asp-ap` and `asp-worker`, and run `fiscenvo-asp document-retry <id>` for
+       any document with `tdd_withdraw_requested_at IS NOT NULL AND tdd_withdraw_sent_at IS NULL` (also flagged by
+       `asp_fta_reports_overdue` if left disabled).
+    2. **Worker-first rolling upgrade:** roll **all** `asp-worker` replicas to the new binary strictly **before**
+       rolling `asp-ap` (`asp-api` and `asp-smp` may roll before or after). Once all `asp-ap` replicas are on the new
+       binary, run `fiscenvo-asp document-retry <id>` for any already-reported outbound document whose `mls_rejected = true`
+       was recorded by a pre-PASR `asp-ap` without a Withdraw TDD (`tdd_withdraw_receipt IS NULL`).
+    Do not run operator `document-retry` W/R lifecycle retries while any pre-PASR `asp-worker` replica is still active,
+    and before rolling back to a pre-PASR release set `ENABLE_TDD_WITHDRAW=false` and drain any open `report_withdraw`
+    or resubmitted `tdd-r-*`/`tdd-w-*` jobs. Overdue missing-C5-MLS retries (`fta_state = 'reported'` past
+    `MLS_DEADLINE_MINUTES`) require explicit operator confirmation via
+    `fiscenvo-asp document-retry <id> --confirm-c5-missing` after reconciling status with corner 5.
 
 **What is in it**
 
@@ -131,8 +185,9 @@ First public beta release of Fiscenvo ASP (multi-arch container image and static
 
 - The EmaraTax end-user verification API is not publicly specified and is not implemented; participant ownership is
   verified manually by the operator (`fiscenvo-asp participant-verify`).
-- The UAE Peppol Authority Specific Requirements (PASR) are not public; operators must review the configuration and
-  implementation against the PASR obtained from the MoF.
+- Production deployment still requires live Peppol Testbed runs, SML/FTA corner-5 onboarding, production Peppol PKI
+  certificates, and organisational accreditation requirements (ISO 27001, ISO 22301, insurance, MoF operations
+  meetings, explicit end-user consent, 3-working-day SMP deregistration).
 - Run-time validation uses the built-in Rust PINT AE engine (differential-tested against the official XSD and
   Schematron in CI); sites that also want external Schematron execution at run time can configure `VALIDATOR_URL`.
 - The codebase has not undergone an external security audit yet.

@@ -7,11 +7,14 @@
 //!   (`BUSINESS_HOLIDAYS`). The Date of Business Transaction is the earlier of the transaction and the payment,
 //!   which the invoice does not always carry; its issue date is never earlier, so a document late by its issue
 //!   date is late. A late document is still sent and reported (the obligation stays the issuer's), with a note.
-//! * Reporting to the FTA: "within the timeline prescribed by the Minister" (MD 243/2025 Art. 6(6)); no such
-//!   decision was published. The MoF Guidelines v2.1 (25 November 2026) have corner 2 report "in parallel" with
-//!   the exchange and ASPs inform their clients "on an event-driven basis and without undue delay" (§5.1, §16.2.4).
-//!   `FTA_REPORTING_DEADLINE_HOURS` is therefore our own service level, alerting through
-//!   `asp_fta_reports_overdue`.
+//! * Reporting to the FTA: UAE PASR (2025.06.10, Annexure Items 2, 3, 4) mandates C2 send the Tax Data Document
+//!   (TDD) to C5 within 15 minutes for domestic, cross-border, and no-exchange scenarios (`FTA_REPORTING_DEADLINE_MINUTES`,
+//!   default `15`; backwards-compatible `FTA_REPORTING_DEADLINE_HOURS`), alerting through `asp_fta_reports_overdue`.
+//! * Message Level Status (MLS): UAE PASR (2025.06.10, Annexure Item 1) mandates MLS receipt by C2 within 10 minutes
+//!   of C2 transmission (`MLS_DEADLINE_MINUTES`, default `10`; C3 grace delay `MLS_GRACE_SECONDS`, default `300`),
+//!   alerting through `asp_mls_overdue`.
+//! * Transaction log and archive retention: UAE PASR (2025.06.10, Annexure Item 5) mandates 7 years (`RETENTION_YEARS`,
+//!   default and minimum `7`).
 
 use time::{Date, Weekday};
 

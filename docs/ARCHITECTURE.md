@@ -25,14 +25,14 @@ There is no third-party access point, SMP or validator in a deployment.
 
 | Area | Specification | Where |
 | ---- | ------------- | ----- |
-| Invoice format | PINT AE Billing 1.0.5 and Self-Billing 1.0.5, released 2026-11-17 ([docs.peppol.eu/poac/ae/v1.0.5](https://docs.peppol.eu/poac/ae/v1.0.5/)); 1.0.4 (2026-07-29) is accepted as the previous release | `asp::ubl` |
-| FTA reporting | Peppol AE Tax Data Document 1.0.5, Final, 2026-11-17, maintained by the UAE Peppol Authority ([release notes](https://docs.peppol.eu/poac/ae/v1.0.5/ae-tdd/release-notes/)) | `asp::tdd` |
-| Transport | Peppol AS4 Profile 2.0.3, 2024-04-22, on CEF eDelivery AS4 1.14 ([spec](https://docs.peppol.eu/edelivery/as4/specification/)) | `peppol::as4`, `dsig`, `xenc`, `mime` |
-| Envelope | Peppol Business Message Envelope (SBDH) 2.0.x, with `COUNTRY_C1`, `MLS_TO`, `MLS_TYPE` | `peppol::sbdh` |
-| Discovery | Peppol SMP 1.4.0 and SML 1.3.0 (BDXL U-NAPTR, SHA-256 + base32 names), Policy for use of Identifiers 4.4.0 (PINT: `peppol-doctype-wildcard`) | `peppol::smp`, `asp::transport`, `asp::ap` |
+| Invoice format | [PINT AE Billing 1.0.5 and Self-Billing 1.0.5](https://docs.peppol.eu/poac/ae/v1.0.5/), released 2026-11-17 ([index](https://docs.peppol.eu/poac/ae/)); 1.0.4 (2026-07-29) is accepted as the previous release; [MoF Mandatory Field Requirements](https://mof.gov.ae/wp-content/uploads/2026/10/UAE-Electronic-Invoice-Mandatory-Field-Requirements.pdf) | `asp::ubl` |
+| FTA reporting | [Peppol AE Tax Data Document 1.0.5](https://docs.peppol.eu/poac/ae/v1.0.5/ae-tdd/), Final, 2026-11-17 ([release notes](https://docs.peppol.eu/poac/ae/v1.0.5/ae-tdd/release-notes/)); [UAE – Peppol DCTCE Enterprise Interoperability Architecture 1.0.0 & Solution Architecture 1.0.5](https://openpeppol.atlassian.net/wiki/spaces/PAE/pages/4267835414/Peppol+UAE+DCTCE); [UAE PASR (2025.06.10)](https://peppol.org/documentation/governance-documentation/peppol-authority-specific-requirements/) | `asp::tdd`, `asp::jobs`, `asp::ap` |
+| Transport | Peppol AS4 Profile 2.0.3, 2024-04-22, on CEF eDelivery AS4 1.14 ([spec](https://docs.peppol.eu/edelivery/as4/specification/), [eDEC index](https://docs.peppol.eu/edelivery/)) | `peppol::as4`, `dsig`, `xenc`, `mime` |
+| Envelope | [Peppol Business Message Envelope (SBDH) 2.0.2](https://docs.peppol.eu/edelivery/) (2026-07-02), with `COUNTRY_C1`, `MLS_TO`, `MLS_TYPE` | `peppol::sbdh`, `asp::pipeline` |
+| Discovery | [Peppol SMP 1.4.0, SML 1.3.0, Policy for use of Identifiers 4.4.0, OpenPeppol SPIS 1.0.0](https://docs.peppol.eu/edelivery/) (BDXL U-NAPTR, SHA-256 + base32 names; PINT: `peppol-doctype-wildcard`), [eDEC Code Lists 9.8](https://docs.peppol.eu/edelivery/codelists/) (2026-11-26) | `peppol::smp`, `asp::transport`, `asp::ap` |
 | PKI | Peppol PKI G3 (RSA-2048, SHA-256), chain to the AP or SMP CA; revocation by OCSP (RFC 6960) and CRL | `peppol::pki`, `peppol::ocsp`, `asp::revocation` |
-| Delivery status | Peppol MLS 1.1.0 (2026-07-02) | `peppol::mls`, `asp::ap`, `asp::jobs` |
-| Network reporting | Peppol TSR 1.0 and EUSR 1.1 (to `9925:be0848934496`, monthly) | `peppol::reporting`, `asp::peppol_reporting` |
+| Delivery status | [Peppol MLS 1.1.0, Peppol Network Policy 1.0.0, and SPOG on MLS 1.0.0](https://docs.peppol.eu/edelivery/) (2026-07-02) | `peppol::mls`, `asp::ap`, `asp::jobs` |
+| Network reporting | [Peppol TSR 1.0, EUSR 1.1, Peppol Reporting SPOG 1.0.2, and SPOG on MLS 1.0.0 §10](https://docs.peppol.eu/edelivery/) (to `9925:be0848934496`, monthly) | `peppol::reporting`, `asp::peppol_reporting` |
 
 Identifiers used: participants `iso6523-actorid-upis::0235:<10-digit TIN>` (code list 9.8: `0235` = AE:TIN, issued by
 the FTA); PINT AE document types `peppol-doctype-wildcard::urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:peppol:pint:billing-1@ae-1::2.1`
@@ -337,14 +337,28 @@ corner-5 report.
 
 `state`: `received` → `validated` | `rejected` → `sent` (signed AS4 receipt from the receiving AP: delivery
 evidence, kept sealed) → `delivered` (MLS AP/AB from the receiving AP) | `failed` (permanent AS4 error, MLS RE,
-or retries exhausted). Report-only receivers (MoF predefined endpoints) stay `validated`.
+or retries exhausted). Report-only receivers (the three UAE DCTCE SA 1.0.5 §13.4 predefined endpoints:
+`0235:9900000097` deemed supply, `0235:9900000098` buyer not subject to UAE e-invoicing, `0235:9900000099`
+non-Peppol exports) stay `validated` and report to corner 5 with `TDT-011=INP`.
 
-`fta_state`: `pending` → `reported` (AS4 receipt from corner 5) → `accepted` | `rejected` (corner 5's MLS for
-the TDD's SBDH instance id) | `failed`; `not_required` for rejected documents and when reporting is off.
+`fta_state`: `pending` → `reported` (AS4 receipt from corner 5, official SPIS `0242:000773`) → `accepted` |
+`rejected` (corner 5's MLS for the TDD's SBDH instance id) | `withdrawn` (after a Withdraw TDD `TDT-006=W` is
+confirmed by corner 5) | `failed`; `not_required` for rejected submissions, international (non-`0235:*`) inbound
+senders (SA 1.0.5 §8, EIA 1.0.0 §5.4), outbound documents rejected by C3 before TDD submission, and when reporting
+is off. Every TDD sent to corner 5 sets SBDH `MLS_TYPE=ALWAYS_SEND` and dynamic `TDT-011` (`D` domestic, `IP`
+cross-border Peppol, `INP` predefined/report-only). When C3 rejects an outbound document after its TDD was
+submitted, C2 automatically queues a Withdraw TDD (`TDT-006=W`) with a fresh SBDH `InstanceIdentifier`. When C5
+rejects a TDD (`fta_state=rejected`), `fiscenvo-asp document-retry` queues a Resubmit TDD (`TDT-006=R`) with a
+fresh SBDH `InstanceIdentifier` and a distinct transmission key.
 
-Inbound (we are corner 3): `received` → `validated` (TDD role 02 reported; MLS `AP` once the client acknowledges,
-else `AB` after 10 minutes, inside the 20-minute MLS SLA) | `rejected` (a TDD of type `F` — the "TDS" — is reported
-and MLS `RE` with the rule ids goes back to corner 2, as the MoF guidelines require).
+Inbound (we are corner 3): `received` → `validated` (for UAE `0235:*` senders, TDD role 02 with `TDT-011=D` is
+reported to corner 5; MLS `AP` once the client acknowledges, else `AB` after `MLS_GRACE_SECONDS`, default 300 s,
+inside the 10-minute UAE PASR MLS SLA; positive MLS is always sent for PINT AE documents per PASR §6, while
+non-PINT-AE documents follow Peppol Network Policy 1.0.0 Rule MLS-3 default `FAILURE_ONLY`) | `rejected` (for
+UAE `0235:*` senders, a TDD of type `F` — the "TDS" — is reported, and MLS `RE` with the rule ids goes back to
+corner 2 immediately). Inbound `MLS_TO` values are validated against SPIS 1.0.0 §3.4 and correlated to the signing
+C2 certificate's 6-digit SPID (SBDH 2.0.2 §2.6.1, SPOG on MLS 1.0.0 §5.1); invalid, uncorrelated, or unregistered
+values fall back to `0242:<c2_spid>`.
 
 The API's `status` maps this onto the vocabulary of Fiscenvo's `http` connector: `submitted`, `accepted` (sent),
 `delivered`, `rejected`, `failed`.
@@ -439,7 +453,7 @@ a job's effects (a receipt, a transmission record, a state change) are recorded 
 its job row and checks the lease (`jobs::fence`). Failures retry with exponential backoff (30 s doubling to 6 h,
 jitter) until the kind's attempt budget is spent; a job whose worker dies during its last attempt is failed when
 its lease expires; a poison job therefore stops at its budget, its document gets its final `failed` state, and the
-job stays as a dead letter with its last error (`asp_jobs_dead`). Priorities: MLS (20-minute SLA) before sending,
+job stays as a dead letter with its last error (`asp_jobs_dead`). Priorities: MLS (10-minute UAE PASR SLA) before sending,
 before reporting, before webhooks and registrations, before monthly statistics. A worker that is stopped claims
 nothing more, lets running jobs finish within `SHUTDOWN_DRAIN_SECS`, then hands the others back (the attempt not
 counted) so another worker takes them at once.
@@ -616,37 +630,41 @@ The service assumes every dependency fails, and each failure has one tested beha
 Document payloads, Tax Data Documents, AS4 receipts (ours and corner 5's), validation errors, event details, webhook
 payloads and webhook secrets are sealed with XChaCha20-Poly1305 under `ARCHIVE_KEYS`; the row id and column are authenticated, so a
 ciphertext cannot be moved to another row. Identifiers, states and dates stay in clear for queries. API keys are
-stored as HMAC-SHA256 with a pepper. Retention is `RETENTION_YEARS` (default 5).
+stored as HMAC-SHA256 with a pepper. Retention is `RETENTION_YEARS` (default and minimum 7 per UAE PASR Annexure Item 5).
 
-## Open questions
+## Open questions and resolved specifications
 
 1. **Run-time official validation.** Not needed: the Rust rules agree with the official XSD and Schematron of both
    releases on the generated corpus ("Validation"); no Java at run time, the official artefacts run in CI
    (`make pint-diff`). What remains is the residual risk listed there.
-2. **FTA corner 5.** The C5 participant id, the exact TDD transport rules (SBDH sender of a TDD) and test/production
-   differences are in the PASR, which is not public. The MoF Guidelines v2.1 (25 November 2026, §5.1 steps 8-9) say
-   only that corner 5 "sends electronic confirmation" once the tax data is reported, and §16.2.4 that ASPs inform
-   their clients "on an event-driven basis and without undue delay"; the AE TDD 1.0.5 specification defines no
-   confirmation message. So the form is a setting: `FTA_C5_CONFIRMATION=mls` (default; an MLS, as the fake corner 5
-   sends) or `receipt` (corner 5's signed AS4 receipt is the confirmation; an MLS RE from corner 5 that follows
-   still turns `accepted` into `rejected`: the only change out of a final state besides the operator's
-   `document-retry`; with `mls` an acceptance is corner 5's own MLS and stays final). Every change reaches the client as a webhook at once.
-3. **Reporting deadline.** MD 243/2025 Art. 6(6) says "within the timeline prescribed by the Minister"; no such
-   instrument is published (as of 16 December 2026 the MoF e-invoicing page lists decisions up to MD 197/2026 and
-   Cabinet Decision 173/2026, October 2026). Implemented: the published transmission deadline, 14 Business Days
-   from the Date of Business Transaction (MD 197/2026, in force 1 October 2026; Business Days exclude weekends and
-   federal holidays, `BUSINESS_HOLIDAYS`), as a note on late documents (still sent and reported); and the
-   service's own reporting service level `FTA_REPORTING_DEADLINE_HOURS` (default 24) with the gauge `asp_fta_reports_overdue`
-   (`asp::deadlines`, `crates/asp/tests/fta_deadlines.rs`).
-4. **MLS default.** When a sender gives no `MLS_TYPE`, the Peppol Network Policy defines the default; the service
-   assumes `ALWAYS_SEND`.
-5. **Peppol Reporting scope.** Whether TDDs and MLS messages count in TSR/EUSR; the service counts them in TSR, and
-   TDDs (with the reporting taxable person as end user) in EUSR.
+2. **FTA corner 5 (resolved by UAE DCTCE SA 1.0.5 & EIA 1.0.0).** SA 1.0.5 §13.5 publishes `0242:000773` as the
+   FTA corner-5 participant identifier (`FTA_C5_PARTICIPANT` remains configurable for testbed/sandbox overrides),
+   SA 1.0.5 §3.2/§4.2/§5.2/§7.2/§15.5 mandate `MLS_TYPE=ALWAYS_SEND` on every TDD and confirm TDDs by MLS
+   (`FTA_C5_CONFIRMATION=mls`, default; `receipt` remains available for test peers), and SA 1.0.5 specifies TDD
+   Withdraw (`TDT-006=W`) on C3 rejection, Resubmit (`TDT-006=R`) on C5 rejection, dynamic `TDT-011` (`D`/`IP`/`INP`),
+   the three predefined endpoints (`0235:9900000097`/`98`/`99`), and skipping C3 TDD reporting for non-UAE senders (§8).
+3. **Reporting and MLS deadlines (resolved by UAE PASR 2025.06.10 Annexure).** UAE PASR Annexure mandates:
+   10-minute MLS receipt SLA (`MLS_DEADLINE_MINUTES=10`, `MLS_GRACE_SECONDS=300`, gauge `asp_mls_overdue`),
+   15-minute C2→C5 TDD submission SLA (`FTA_REPORTING_DEADLINE_MINUTES=15`, gauge `asp_fta_reports_overdue`), and
+   7-year transaction log and archive retention (`RETENTION_YEARS=7`, minimum 7). The published 14-Business-Day
+   issuance and transmission deadline (MD 197/2026, `TRANSMISSION_DEADLINE_BUSINESS_DAYS=14`, `BUSINESS_HOLIDAYS`)
+   remains recorded as an audit note on late submissions (`asp::deadlines`, `crates/asp/tests/fta_deadlines.rs`).
+4. **MLS default and `MLS_TO` routing (resolved by OpenPeppol eDEC 2026-07-02 & UAE PASR §6).** Peppol Network
+   Policy 1.0.0 Rule MLS-3 sets the network default when `MLS_TYPE` is absent/invalid to `FAILURE_ONLY`, while UAE
+   PASR §6 mandates both positive and negative MLS for all UAE PINT AE business documents. Inbound `MLS_TO` is
+   validated against SPIS 1.0.0 §3.4 and correlated to C2's certificate SPID (SBDH 2.0.2 §2.6.1, SPOG on MLS
+   1.0.0 §5.1) with SMP fallback to `0242:<c2_spid>`.
+5. **Peppol Reporting scope (resolved by SPOG on MLS 1.0.0 §10–10.1).** MLS messages are Peppol Dataset exchanges
+   and are counted in TSR as a distinct Dataset Type (with `SenderCountry = COUNTRY_C1` and `ReceiverCountry = AE`
+   for inbound MLS, and `ReceiverCountry` omitted for outbound MLS), and excluded from EUSR because MLS is an
+   SP-to-SP exchange with no end-user participation. TDDs are counted in TSR and (with the reporting taxable person
+   as end user) in EUSR.
 6. **SML client.** Tested against a loopback emulator of the official SML 1.3.0 management WSDLs and
    schemas (v1.2.0), including mutual TLS, SMP records, participant jobs, migration and BDXL DNS.
    With a Peppol test SMP certificate, verify the live SMK server certificate chain, certificate-to-SMP
    mapping, Read input, fault responses and DNS propagation delays. Production SML onboarding and checks
    with the production SMP certificate remain separate. See [SML management](OPERATIONS.md#sml-management).
-7. **EmaraTax end-user verification API** (MD 168/2026 Art. 12): not specified publicly; not implemented. Until it
-   is, the operator verifies every production participant by hand, partners' too. There is no "trusted to verify"
-   partner flag: it would delegate the ASP's verification and let a leaked partner key publish any TIN.
+7. **EmaraTax end-user verification API** (MD 168/2026 Art. 12, UAE PASR §1): not specified publicly; not
+   implemented. Until it is, the operator verifies every production participant by hand, partners' too, and must
+   obtain explicit end-user consent before SMP/SML registration. There is no "trusted to verify" partner flag: it
+   would delegate the ASP's verification and let a leaked partner key publish any TIN.

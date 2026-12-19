@@ -703,40 +703,26 @@ PY
   do_soak_fault "network-partition ${APP_HOST}<->${DB_HOST} 40s" partition "$APP_HOST" "$DB_HOST" 40
 
   log "SOAK: all 6 faults injected & recovered; continuing steady soak tail until asp-load finishes"
-  wait "$load_pid" || true
+  local load_rc=0
+  wait "$load_pid" || load_rc=$?
   kill "$mon_pid" 2>/dev/null || true; wait "$mon_pid" 2>/dev/null || true
   t1=$(date +%s)
   cpu_snap > "$a_cpu"
   sleep 5; settle
-  local chk ev_res
+  local chk ev_res ev_rc=0
   chk=$(check)
 
-  log "SOAK: verifying /v1/documents/{id}/evidence on 100% of accepted invoices"
-  ev_res=$(python3 - "$API" "$KA" "$RUN/soak-ids.txt" <<'PY'
-import concurrent.futures, json, sys, urllib.request, urllib.error
-api, key, path = sys.argv[1], sys.argv[2], sys.argv[3]
-ids = [l.strip() for l in open(path) if l.strip()]
-def check_one(doc_id):
-    req = urllib.request.Request(f"{api}/v1/documents/{doc_id}/evidence", headers={"Authorization": f"Bearer {key}"})
-    try:
-        with urllib.request.urlopen(req, timeout=20) as r:
-            body = r.read().decode("utf-8", "replace")
-            ok = r.status == 200 and ("Receipt" in body) and ("Signature" in body)
-            return (doc_id, ok, r.status, len(body))
-    except Exception as e:
-        return (doc_id, False, 0, str(e))
-ok_n = 0; bad = []
-with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
-    for doc_id, ok, code, info in ex.map(check_one, ids):
-        if ok: ok_n += 1
-        else: bad.append({"id": doc_id, "code": code, "info": info})
-print(json.dumps({"total": len(ids), "verified_signed_receipts": ok_n, "missing_or_invalid": len(bad), "first_bad": bad[:5]}))
-PY
-  )
-  log "SOAK EVIDENCE: $ev_res"
+  log "SOAK: cryptographically verifying /v1/documents/{id}/evidence on 100% of accepted invoices (AP + C5)"
+  if ! ev_res=$("$LOAD" --mode verify-evidence --api "$API" --seller-key "$KA" \
+      --ids "$RUN/soak-ids.txt" --ap-cert "$RUN/secrets/ap.pem" --c5-cert "$RUN/secrets/c5.pem" \
+      --concurrency 16); then
+    ev_rc=$?
+  fi
+  [ -n "$ev_res" ] || ev_res='{"total":0,"cryptographically_verified":0,"missing_or_invalid":1,"error":"verify-evidence produced no output"}'
+  log "SOAK EVIDENCE (rc=$ev_rc): $ev_res"
 
   local final_mem; final_mem=$(mem_snap | python3 -c 'import json,sys; d={}; [d.setdefault(f[0], {}) .__setitem__(f[1].replace("asptest-","").replace(".service",""), float(f[2])) for l in sys.stdin for f in [l.split()] if len(f)==3]; print(json.dumps(d))')
-  python3 - "$RUN/soak-load.json" "$(cpu_report "$b_cpu" "$a_cpu" "$((t1 - t0))")" "$chk" "$ev_res" "$final_mem" "$RUN/soak-faults.jsonl" "$RUN/soak-mem.jsonl" <<'PY' | tee "$RUN/soak-summary.json"
+  python3 - "$RUN/soak-load.json" "$(cpu_report "$b_cpu" "$a_cpu" "$((t1 - t0))")" "$chk" "$ev_res" "$final_mem" "$RUN/soak-faults.jsonl" "$RUN/soak-mem.jsonl" "$load_rc" "$ev_rc" <<'PY' | tee "$RUN/soak-summary.json"
 import json, sys
 load = json.load(open(sys.argv[1])) if sys.argv[1] else {}
 cpu = json.loads(sys.argv[2])
@@ -745,9 +731,14 @@ ev = json.loads(sys.argv[4])
 fmem = json.loads(sys.argv[5])
 faults = [json.loads(l) for l in open(sys.argv[6]) if l.strip()]
 mem = [json.loads(l) for l in open(sys.argv[7]) if l.strip()]
-print(json.dumps({"load": load, "cpu": cpu, "check": chk, "evidence": ev, "final_mem_mib": fmem, "faults": faults, "mem_samples": mem}, indent=2))
+load_rc, ev_rc = int(sys.argv[8]), int(sys.argv[9])
+print(json.dumps({"load_exit_code": load_rc, "evidence_exit_code": ev_rc, "load": load, "cpu": cpu, "check": chk, "evidence": ev, "final_mem_mib": fmem, "faults": faults, "mem_samples": mem}, indent=2))
 PY
   rm -f "$b_cpu" "$a_cpu"
+  if [ "$load_rc" -ne 0 ] || [ "$ev_rc" -ne 0 ]; then
+    log "SOAK FAILED: load_rc=$load_rc evidence_rc=$ev_rc"
+    return 1
+  fi
 }
 
 # --- cleanup -----------------------------------------------------------------------------------------------------

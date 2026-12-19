@@ -64,7 +64,11 @@ groups:
       - alert: AspFtaReportsOverdue
         expr: max(asp_fta_reports_overdue) > 0
         labels: { severity: page }
-        annotations: { summary: "FTA reports not confirmed within FTA_REPORTING_DEADLINE_HOURS: check corner 5" }
+        annotations: { summary: "pending FTA reports not delivered within FTA_REPORTING_DEADLINE_MINUTES: check corner 5" }
+      - alert: AspMlsOverdue
+        expr: max(asp_mls_overdue) > 0
+        labels: { severity: page }
+        annotations: { summary: "documents awaiting or missing an MLS response past MLS_DEADLINE_MINUTES" }
       - alert: AspPartitionsAhead
         expr: min(asp_partitions_ahead_days) < 31
         for: 1h

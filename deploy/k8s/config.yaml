@@ -17,7 +17,7 @@ data:
   MLS_TYPE: "ALWAYS_SEND"
   FTA_REPORTING: "on"
   PINT_AE_VERSIONS: "1.0.5,1.0.4"
-  RETENTION_YEARS: "5"
+  RETENTION_YEARS: "7"
   BLOB_STORE: "s3"
   S3_ENDPOINT: "https://s3.me-central-1.amazonaws.com"
   S3_REGION: "me-central-1"

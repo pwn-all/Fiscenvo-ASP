@@ -106,12 +106,38 @@ async fn receive(State(st): State<AppState>, headers: HeaderMap, body: Bytes) ->
         Err(e) => Err(Answer::Refuse(EbmsError::value_inconsistent(e))),
     };
     match outcome {
-        Ok(()) => {
+        Ok(release_mls_for) => {
             let Ok(creds) = st.ap_creds() else { return unavailable("access point key") };
             let refs = inbound.signed_references.clone();
             let domain = st.cfg.message_domain.clone();
             match tokio::task::spawn_blocking(move || as4::build_receipt(&creds, &msg_id, &refs, &domain)).await {
-                Ok(xml) => soap(xml),
+                Ok(xml) => {
+                    if let Some(doc_id) = release_mls_for {
+                        // Release the held negative MLS (RE) only AFTER the signed AS4 Receipt is built, with a
+                        // short flush cushion so the HTTP 200 receipt is on the wire first (SPOG MLS §6.1).
+                        let st_rel = st.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            if sqlx::query(
+                                "UPDATE jobs
+                                    SET run_at = now()
+                                  WHERE kind = 'mls'
+                                    AND ref_id = $1
+                                    AND done_at IS NULL
+                                    AND attempts = 0
+                                    AND run_at > now() + interval '1 second'",
+                            )
+                            .bind(doc_id)
+                            .execute(&st_rel.db)
+                            .await
+                            .is_ok()
+                            {
+                                st_rel.wake.notify_one();
+                            }
+                        });
+                    }
+                    soap(xml)
+                }
                 Err(e) => {
                     tracing::error!(error = %e, "building a receipt");
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -123,8 +149,15 @@ async fn receive(State(st): State<AppState>, headers: HeaderMap, body: Bytes) ->
     }
 }
 
-/// Business checks after the AS4 layer: envelope consistency, duplicates, routing.
-async fn handle(st: &AppState, inbound: &as4::Inbound, h: &sbdh::Header, payload: &str) -> Result<(), Answer> {
+/// Business checks after the AS4 layer: envelope consistency, duplicates, routing. Returns `Some(doc_id)`
+/// when a newly stored rejected inbound business document's negative MLS should be released after the AS4
+/// Receipt is built.
+async fn handle(
+    st: &AppState,
+    inbound: &as4::Inbound,
+    h: &sbdh::Header,
+    payload: &str,
+) -> Result<Option<uuid::Uuid>, Answer> {
     let m = &inbound.meta;
     // Peppol AS4 profile §4.6 and CEF 4.2: the ebMS header must say what the SBDH says.
     if !m.original_sender.same_participant(&h.sender) || !m.final_recipient.same_participant(&h.receiver) {
@@ -164,7 +197,8 @@ async fn handle(st: &AppState, inbound: &as4::Inbound, h: &sbdh::Header, payload
         }
     };
     match outcome {
-        Received::Stored | Received::Duplicate => Ok(()),
+        Received::Stored | Received::Duplicate => Ok(None),
+        Received::StoredRejected(doc_id) => Ok(Some(doc_id)),
         Received::NotServiced => Err(Answer::Refuse(EbmsError::not_serviced())),
         Received::Conflict(why) => Err(Answer::Refuse(EbmsError::value_inconsistent(why))),
         // Sandbox accounts only; never for a message from the network.
@@ -187,9 +221,17 @@ async fn peer_slot(st: &AppState, peer: &str) -> Result<Option<crate::limits::Sl
     Ok(slot)
 }
 
+/// Whether two SPIS / SPID values are both syntactically valid per OpenPeppol SPIS 1.0.0 §3.4 and belong
+/// to the same service provider (identical 6-digit SPIS Main ID, e.g. `000333` and `000333-MLS`).
+/// Byte-safe: never slices arbitrary UTF-8 strings and never accepts malformed suffixes.
+fn same_spid(a: &str, b: &str) -> bool {
+    pipeline::is_valid_spis_value(a) && pipeline::is_valid_spis_value(b) && a.as_bytes()[..6] == b.as_bytes()[..6]
+}
+
 /// An MLS addressed to us: about a document we sent (C2 role) or a Tax Data Document (C5's answer). It may
-/// change a state only when it comes from the access point the transmission went to (and, for a TDD, from
-/// the FTA's corner 5); anything else is receipted and ignored.
+/// change a state only when it passes MLS payload & envelope-parity validation and comes from the access point
+/// the transmission went to (and, for a TDD, from the FTA's corner 5); anything else is receipted and ignored
+/// (SPOG on MLS 1.0.0 §6.3.3).
 async fn on_mls(
     st: &AppState,
     msg: &pipeline::As4Message<'_>,
@@ -199,10 +241,58 @@ async fn on_mls(
     if !h.receiver.value.eq_ignore_ascii_case(&format!("0242:{}", st.spid)) {
         return Ok(Received::NotServiced);
     }
-    let m = mls::parse(payload).map_err(|e| Answer::Refuse(EbmsError::value_inconsistent(e)))?;
-    if !m.receiver_spid.eq_ignore_ascii_case(&st.spid) {
-        return Err(Answer::Refuse(EbmsError::value_inconsistent("the MLS is addressed to another service provider")));
+    if h.process != mls::process() {
+        return Err(Answer::Refuse(EbmsError::value_inconsistent("MLS process identifier mismatch")));
     }
+    // Malformed XML is refused at AS4; semantic MLS payload errors are receipted and ignored per SPOG §6.3.3.
+    peppol::xml::Document::parse(payload).map_err(|e| Answer::Refuse(EbmsError::value_inconsistent(e.0)))?;
+    let parsed_mls = match mls::parse(payload) {
+        Ok(m) => {
+            if !same_spid(&m.receiver_spid, &st.spid) {
+                tracing::warn!(
+                    reference = %m.reference,
+                    peer = %msg.peer,
+                    payload_receiver = %m.receiver_spid,
+                    our_spid = %st.spid,
+                    "MLS payload receiver does not match our SPID; receipted and ignored (SPOG §6.3.3)"
+                );
+                None
+            } else {
+                // Verify envelope-to-payload and certificate-to-payload sender parity before accepting the verdict.
+                let h_sender_spis = h
+                    .sender
+                    .scheme
+                    .eq_ignore_ascii_case(sbdh::PARTICIPANT_SCHEME)
+                    .then(|| h.sender.value.strip_prefix("0242:"))
+                    .flatten();
+                let peer_spid = pipeline::spid_from_cn(msg.peer);
+                let sender_parity = h_sender_spis.is_some_and(|hs| same_spid(&m.sender_spid, hs))
+                    && pipeline::is_valid_spid(&peer_spid)
+                    && same_spid(&m.sender_spid, &peer_spid);
+                if !sender_parity {
+                    tracing::warn!(
+                        reference = %m.reference,
+                        peer = %msg.peer,
+                        h_sender = %h.sender.value,
+                        payload_sender = %m.sender_spid,
+                        "MLS payload sender does not match authenticated envelope/certificate; receipted and ignored (SPOG §6.3.3)"
+                    );
+                    None
+                } else {
+                    Some(m)
+                }
+            }
+        }
+        Err(reason) => {
+            tracing::warn!(
+                peer = %msg.peer,
+                sender = %h.sender.value,
+                %reason,
+                "semantically invalid MLS payload; receipted and ignored (SPOG §6.3.3)"
+            );
+            None
+        }
+    };
     let db = |e: sqlx::Error| {
         tracing::error!(error = %e, "storing an MLS");
         Answer::Unavailable("storage".into())
@@ -212,55 +302,325 @@ async fn on_mls(
         drop(tx);
         return Ok(pipeline::seen_before(st, msg).await.map_err(db)?.unwrap_or(Received::Duplicate));
     }
-    let found: Option<(uuid::Uuid, bool, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT id, sbdh_instance_id = $1, peer_ap, tdd_peer_ap FROM documents WHERE (sbdh_instance_id = $1 AND direction = 'outbound') OR tdd_instance_id = $1",
-    )
-    .bind(&m.reference)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(db)?;
-    match found {
-        None => tracing::info!(reference = %m.reference, "MLS for an unknown transmission ignored"),
-        Some((id, about_document, peer_ap, tdd_peer_ap)) => {
-            let expected = if about_document { peer_ap } else { tdd_peer_ap };
-            let from_c5 = st.cfg.fta_c5_participant.as_deref().is_some_and(|c| h.sender.value.eq_ignore_ascii_case(c));
-            if expected.as_deref() != Some(msg.peer) || (!about_document && !from_c5) {
-                tracing::warn!(reference = %m.reference, peer = %msg.peer, sender = %h.sender.value, "MLS from an access point the transmission did not go to; ignored");
-            } else {
-                let reasons: Vec<String> =
-                    m.issues.iter().map(|i| format!("[{}] {}", i.reason, i.description)).collect();
-                let detail = format!(
-                    "MLS {}{}{}",
-                    m.code.as_str(),
-                    m.description.as_deref().map(|d| format!(": {d}")).unwrap_or_default(),
-                    if reasons.is_empty() { String::new() } else { format!(" ({})", reasons.join("; ")) }
-                );
-                let (state, fta) = match (about_document, m.code) {
-                    (true, mls::Code::Accepted | mls::Code::AcknowledgedOnly) => (Some("delivered"), None),
-                    (true, mls::Code::Rejected) => (Some("failed"), None),
-                    (false, mls::Code::Accepted | mls::Code::AcknowledgedOnly) => (None, Some("accepted")),
-                    (false, mls::Code::Rejected) => (None, Some("rejected")),
+    if let Some(m) = parsed_mls {
+        let doc_id: Option<uuid::Uuid> = sqlx::query_scalar(
+            "SELECT id FROM documents
+              WHERE (sbdh_instance_id = $1 AND direction = 'outbound')
+                 OR tdd_instance_id = $1
+                 OR tdd_withdraw_instance_id = $1
+             UNION
+             SELECT document_id FROM tdd_attempts WHERE instance_id = $1
+             LIMIT 1",
+        )
+        .bind(&m.reference)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        match doc_id {
+            None => tracing::info!(reference = %m.reference, "MLS for an unknown transmission ignored"),
+            Some(id) => {
+                // Lock the document row BEFORE correlating active vs superseded attempt and checking peer,
+                // serializing strictly against concurrent document-retry, report, and report_withdraw commits.
+                #[allow(clippy::type_complexity)]
+                let doc_row: Option<(
+                    String,
+                    String,
+                    String,
+                    bool,
+                    bool,
+                    String,
+                    Option<String>,
+                    Option<String>,
+                    Option<String>,
+                    Option<String>,
+                    Option<String>,
+                )> = sqlx::query_as(
+                    "SELECT direction, state, fta_state, mls_rejected, tdd_withdraw_mls_rejected,
+                            sbdh_instance_id, peer_ap,
+                            tdd_instance_id, tdd_peer_ap,
+                            tdd_withdraw_instance_id, tdd_withdraw_peer_ap
+                       FROM documents WHERE id = $1 FOR UPDATE",
+                )
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db)?;
+                let Some((
+                    direction,
+                    _cur_state,
+                    cur_fta,
+                    cur_mls_rejected,
+                    cur_withdraw_mls_rejected,
+                    sbdh_instance_id,
+                    peer_ap,
+                    tdd_instance_id,
+                    tdd_peer_ap,
+                    tdd_withdraw_instance_id,
+                    tdd_withdraw_peer_ap,
+                )) = doc_row
+                else {
+                    crate::peppol_reporting::record_rx_in(&mut tx, msg.peer, h, "AE").await.map_err(db)?;
+                    tx.commit().await.map_err(db)?;
+                    st.wake.notify_one();
+                    return Ok(Received::Stored);
                 };
-                pipeline::transition_in(&mut tx, st, id, state, fta, Some(&detail)).await.map_err(db)?;
-                if about_document && m.code == mls::Code::Rejected {
-                    sqlx::query("UPDATE documents SET mls_rejected = true WHERE id = $1 AND state = 'failed'")
-                        .bind(id)
+                let attempt_row: Option<(uuid::Uuid, String, Option<String>, Option<String>)> = sqlx::query_as(
+                    "SELECT id, kind, peer_ap, mls_code
+                       FROM tdd_attempts
+                      WHERE document_id = $1 AND instance_id = $2
+                      FOR UPDATE",
+                )
+                .bind(id)
+                .bind(&m.reference)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db)?;
+                let about_document = direction == pipeline::OUTBOUND && sbdh_instance_id == m.reference;
+                let about_withdraw = tdd_withdraw_instance_id.as_deref() == Some(m.reference.as_str());
+                let about_current_tdd =
+                    !about_document && !about_withdraw && tdd_instance_id.as_deref() == Some(m.reference.as_str());
+                let about_superseded_tdd =
+                    !about_document && !about_withdraw && !about_current_tdd && attempt_row.is_some();
+                let attempt_peer = attempt_row.as_ref().and_then(|r| r.2.as_deref());
+                let expected = if about_document {
+                    peer_ap.as_deref()
+                } else if about_withdraw {
+                    tdd_withdraw_peer_ap.as_deref().or(attempt_peer)
+                } else if about_current_tdd {
+                    tdd_peer_ap.as_deref().or(attempt_peer)
+                } else if about_superseded_tdd {
+                    attempt_peer
+                } else {
+                    None
+                };
+                let from_c5 = st.cfg.fta_c5_participant.as_deref().is_some_and(|c| {
+                    let c_spis = c.strip_prefix("0242:").unwrap_or(c);
+                    h.sender.value.eq_ignore_ascii_case(c) && same_spid(&m.sender_spid, c_spis)
+                });
+                if expected != Some(msg.peer) || (!about_document && !from_c5) {
+                    tracing::warn!(
+                        reference = %m.reference,
+                        peer = %msg.peer,
+                        sender = %h.sender.value,
+                        "MLS from an access point the transmission did not go to; ignored"
+                    );
+                } else {
+                    let reasons: Vec<String> =
+                        m.issues.iter().map(|i| format!("[{}] {}", i.reason, i.description)).collect();
+                    let detail = format!(
+                        "MLS {}{}{}",
+                        m.code.as_str(),
+                        m.description.as_deref().map(|d| format!(": {d}")).unwrap_or_default(),
+                        if reasons.is_empty() { String::new() } else { format!(" ({})", reasons.join("; ")) }
+                    );
+                    // First authenticated verdict wins per attempt: record any prior verdict before updating.
+                    let prior_attempt_mls = attempt_row.as_ref().and_then(|r| r.3.clone());
+                    if let Some((attempt_id, _, _, existing_mls)) = &attempt_row
+                        && existing_mls.is_none()
+                    {
+                        let sealed_detail = st.vault.seal(&format!("doc:{id}:tdd_attempt_mls"), detail.as_bytes());
+                        sqlx::query(
+                            "UPDATE tdd_attempts SET mls_code = $2, mls_at = now(), mls_detail = $3
+                              WHERE id = $1 AND mls_code IS NULL",
+                        )
+                        .bind(attempt_id)
+                        .bind(m.code.as_str())
+                        .bind(sealed_detail)
                         .execute(&mut *tx)
                         .await
                         .map_err(db)?;
-                } else if !about_document && m.code == mls::Code::Rejected {
-                    sqlx::query(
-                        "UPDATE documents SET fta_mls_rejected = true WHERE id = $1 AND fta_state = 'rejected'",
-                    )
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(db)?;
+                    }
+                    if about_document {
+                        let state = match m.code {
+                            mls::Code::Accepted | mls::Code::AcknowledgedOnly => Some("delivered"),
+                            mls::Code::Rejected => Some("failed"),
+                        };
+                        pipeline::transition_in(&mut tx, st, id, state, None, Some(&detail)).await.map_err(db)?;
+                        if m.code == mls::Code::Rejected {
+                            let rejected: Option<(String, bool, bool, bool)> = sqlx::query_as(
+                                "UPDATE documents SET mls_rejected = true
+                                  WHERE id = $1 AND state = 'failed'
+                                 RETURNING fta_state,
+                                           (tdd IS NOT NULL OR tdd_instance_id IS NOT NULL OR tdd_receipt IS NOT NULL
+                                            OR tdd_peer_ap IS NOT NULL OR tdd_dispatched_at IS NOT NULL),
+                                           EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = $1 AND (transmission = 'tdd' OR transmission LIKE 'tdd-r-%')),
+                                           EXISTS (SELECT 1 FROM tdd_attempts WHERE document_id = $1 AND kind <> 'W')",
+                            )
+                            .bind(id)
+                            .fetch_optional(&mut *tx)
+                            .await
+                            .map_err(db)?;
+                            if let Some((fta_state, tdd_started, has_tdd_acceptance, has_tdd_attempt)) = rejected
+                                && st.cfg.fta_reporting
+                                && !matches!(fta_state.as_str(), "not_required" | "withdrawn")
+                            {
+                                if tdd_started
+                                    || has_tdd_acceptance
+                                    || has_tdd_attempt
+                                    || matches!(fta_state.as_str(), "reported" | "accepted" | "rejected")
+                                {
+                                    sqlx::query(
+                                        "UPDATE documents
+                                            SET tdd_withdraw_requested_at = coalesce(tdd_withdraw_requested_at, now())
+                                          WHERE id = $1",
+                                    )
+                                    .bind(id)
+                                    .execute(&mut *tx)
+                                    .await
+                                    .map_err(db)?;
+                                    if st.cfg.enable_tdd_withdraw {
+                                        pipeline::enqueue_in(&mut tx, pipeline::JOB_REPORT_WITHDRAW, id, 0)
+                                            .await
+                                            .map_err(db)?;
+                                    } else {
+                                        pipeline::record_event_in(
+                                            &mut tx,
+                                            st,
+                                            id,
+                                            "note",
+                                            Some("Withdraw Tax Data Document (TDT-006=W) deferred (ENABLE_TDD_WITHDRAW=false); run document-retry once enabled"),
+                                        )
+                                        .await
+                                        .map_err(db)?;
+                                    }
+                                } else {
+                                    pipeline::transition_in(
+                                        &mut tx,
+                                        st,
+                                        id,
+                                        None,
+                                        Some("not_required"),
+                                        Some("C3 rejected the document before Tax Data Document submission; reporting skipped"),
+                                    )
+                                    .await
+                                    .map_err(db)?;
+                                }
+                            }
+                        }
+                    } else if let Some(prev_code) = prior_attempt_mls.as_deref().filter(|p| *p != m.code.as_str()) {
+                        let note = format!(
+                            "Conflicting C5 {detail} for Tax Data Document attempt ignored (first authenticated verdict was MLS {prev_code})"
+                        );
+                        pipeline::record_event_in(&mut tx, st, id, "note", Some(&note)).await.map_err(db)?;
+                    } else if about_withdraw {
+                        match m.code {
+                            mls::Code::Accepted | mls::Code::AcknowledgedOnly => {
+                                if cur_withdraw_mls_rejected || cur_fta == "withdrawn" {
+                                    let note = format!(
+                                        "Conflicting C5 {detail} for Withdraw TDD ignored (verdict already finalized)"
+                                    );
+                                    pipeline::record_event_in(&mut tx, st, id, "note", Some(&note))
+                                        .await
+                                        .map_err(db)?;
+                                } else {
+                                    pipeline::transition_in(&mut tx, st, id, None, Some("withdrawn"), Some(&detail))
+                                        .await
+                                        .map_err(db)?;
+                                }
+                            }
+                            mls::Code::Rejected => {
+                                if cur_fta == "withdrawn" {
+                                    let note = format!("Late C5 {detail} for Withdraw TDD ignored (already withdrawn)");
+                                    pipeline::record_event_in(&mut tx, st, id, "note", Some(&note))
+                                        .await
+                                        .map_err(db)?;
+                                } else {
+                                    sqlx::query("UPDATE documents SET tdd_withdraw_mls_rejected = true WHERE id = $1")
+                                        .bind(id)
+                                        .execute(&mut *tx)
+                                        .await
+                                        .map_err(db)?;
+                                    if cur_fta == "rejected" {
+                                        if !cur_withdraw_mls_rejected {
+                                            pipeline::record_event_in(&mut tx, st, id, "fta_rejected", Some(&detail))
+                                                .await
+                                                .map_err(db)?;
+                                        }
+                                    } else {
+                                        pipeline::transition_in_with(
+                                            &mut tx,
+                                            st,
+                                            id,
+                                            None,
+                                            Some("rejected"),
+                                            Some(&detail),
+                                            true,
+                                        )
+                                        .await
+                                        .map_err(db)?;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        // C5 MLS for an S/F/R attempt (current or superseded).
+                        let withdraw_active =
+                            tdd_withdraw_instance_id.is_some() || (direction == pipeline::OUTBOUND && cur_mls_rejected);
+                        if withdraw_active {
+                            if direction == pipeline::OUTBOUND
+                                && cur_mls_rejected
+                                && tdd_withdraw_instance_id.is_none()
+                                && cur_fta == "not_required"
+                                && st.cfg.fta_reporting
+                                && m.code != mls::Code::Rejected
+                            {
+                                // Late authenticated C5 evidence proves C5 holds the original TDD despite an
+                                // earlier not_required decision: escape not_required and queue Withdraw TDD.
+                                sqlx::query(
+                                    "UPDATE documents
+                                        SET fta_state = 'reported',
+                                            tdd_withdraw_requested_at = coalesce(tdd_withdraw_requested_at, now()),
+                                            updated_at = now()
+                                      WHERE id = $1",
+                                )
+                                .bind(id)
+                                .execute(&mut *tx)
+                                .await
+                                .map_err(db)?;
+                                let note = if st.cfg.enable_tdd_withdraw {
+                                    pipeline::enqueue_in(&mut tx, pipeline::JOB_REPORT_WITHDRAW, id, 0)
+                                        .await
+                                        .map_err(db)?;
+                                    format!(
+                                        "Late C5 {detail} arrived after not_required; queueing Withdraw Tax Data Document (TDT-006=W)"
+                                    )
+                                } else {
+                                    format!(
+                                        "Late C5 {detail} arrived after not_required; Withdraw Tax Data Document (TDT-006=W) deferred (ENABLE_TDD_WITHDRAW=false); run document-retry once enabled"
+                                    )
+                                };
+                                pipeline::record_event_in(&mut tx, st, id, "note", Some(&note)).await.map_err(db)?;
+                            } else {
+                                let note = format!(
+                                    "Late C5 {detail} for superseded Tax Data Document ignored while withdrawal is active"
+                                );
+                                pipeline::record_event_in(&mut tx, st, id, "note", Some(&note)).await.map_err(db)?;
+                            }
+                        } else if about_superseded_tdd {
+                            let note = format!("Late C5 {detail} for superseded Tax Data Document attempt ignored");
+                            pipeline::record_event_in(&mut tx, st, id, "note", Some(&note)).await.map_err(db)?;
+                        } else if about_current_tdd {
+                            let fta = match m.code {
+                                mls::Code::Accepted | mls::Code::AcknowledgedOnly => Some("accepted"),
+                                mls::Code::Rejected => Some("rejected"),
+                            };
+                            pipeline::transition_in(&mut tx, st, id, None, fta, Some(&detail)).await.map_err(db)?;
+                            if m.code == mls::Code::Rejected {
+                                sqlx::query(
+                                    "UPDATE documents SET fta_mls_rejected = true WHERE id = $1 AND fta_state = 'rejected'",
+                                )
+                                .bind(id)
+                                .execute(&mut *tx)
+                                .await
+                                .map_err(db)?;
+                            }
+                        }
+                    }
                 }
             }
         }
     }
-    crate::peppol_reporting::record_rx_in(&mut tx, msg.peer, h).await.map_err(db)?;
+    crate::peppol_reporting::record_rx_in(&mut tx, msg.peer, h, "AE").await.map_err(db)?;
     tx.commit().await.map_err(db)?;
     st.wake.notify_one();
     Ok(Received::Stored)
@@ -372,4 +732,24 @@ async fn service_metadata(
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     xml(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_spid;
+
+    #[test]
+    fn same_spid_is_utf8_safe_and_enforces_strict_spis_syntax() {
+        assert!(same_spid("000333", "000333"));
+        assert!(same_spid("000333", "000333-MLS"));
+        assert!(same_spid("000333-MLS", "000333-mls.sub_01"));
+        assert!(!same_spid("000333", "000773"));
+        // Multi-byte UTF-8 straddling byte index 6 must never panic.
+        assert!(!same_spid("00001é", "000010"));
+        assert!(!same_spid("00001é", "00001é"));
+        // Malformed SPIS suffixes must never match even against themselves.
+        assert!(!same_spid("000333garbage", "000333"));
+        assert!(!same_spid("000333garbage", "000333garbage"));
+        assert!(!same_spid("", ""));
+    }
 }

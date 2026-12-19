@@ -44,6 +44,13 @@ upgrading from before migration 0020, migration 0022 preserves `clients.disabled
 suspensions so still-running pre-0020 API replicas never reactivate suspended accounts during a rolling upgrade or
 rollback; drain pre-0020 API replicas before issuing new operator suspensions or reactivations.
 
+Upgrading from a pre-PASR release (migration `0026` or earlier): raise `RETENTION_YEARS >= 7` (and
+`MLS_TYPE=ALWAYS_SEND`, `FTA_C5_CONFIRMATION=mls` in production) and run `fiscenvo-asp migrate` first. Because older
+`asp-worker` replicas do not recognize `report_withdraw` jobs, either set `ENABLE_TDD_WITHDRAW=false` while rolling
+`asp-ap` and `asp-worker` (then flip `ENABLE_TDD_WITHDRAW=true` once every `asp-worker` runs the new binary and run
+`fiscenvo-asp document-retry` for any withdrawals requested during cutover), or roll **all** `asp-worker` replicas
+strictly before rolling `asp-ap` ([RELEASES.md](RELEASES.md), [OPERATIONS.md](OPERATIONS.md)).
+
 ## docker compose: the `cluster` profile
 
 On one machine, for testing the scaled setup and for the benchmark: PostgreSQL, MinIO, 2× `asp-api`, 2× `asp-ap`,

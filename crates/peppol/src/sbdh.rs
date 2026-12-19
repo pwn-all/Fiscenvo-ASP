@@ -156,6 +156,10 @@ pub fn parse(sbd: &str) -> Result<(Header, String), SbdhError> {
         mls_type: None,
     };
     let bs = doc.one_child(h, SBDH_NS, "BusinessScope")?;
+    let mut mls_to_seen = false;
+    let mut mls_to_invalid = false;
+    let mut mls_type_seen = false;
+    let mut mls_type_invalid = false;
     for s in doc.children_named(bs, SBDH_NS, "Scope") {
         let kind = text_of(&doc, s, "Type")?;
         let instance = text_of(&doc, s, "InstanceIdentifier")?;
@@ -176,8 +180,33 @@ pub fn parse(sbd: &str) -> Result<(Header, String), SbdhError> {
                 unique(header.country_c1.is_some())?;
                 header.country_c1 = Some(instance);
             }
-            "MLS_TO" => header.mls_to = Some(Id::new(ident.as_deref().unwrap_or(PARTICIPANT_SCHEME), &instance)),
-            "MLS_TYPE" => header.mls_type = Some(instance),
+            // Per SBDH 2.0.2 §2.6.1 / SPOG on MLS §5.1: MLS_TO requires an explicit <Identifier>
+            // (do not synthesize iso6523-actorid-upis), and duplicate MLS_TO scopes are invalid so
+            // C3 falls back to the sender's default 0242:<SPID>.
+            "MLS_TO" => {
+                if mls_to_seen {
+                    mls_to_invalid = true;
+                    header.mls_to = None;
+                } else {
+                    mls_to_seen = true;
+                    if !mls_to_invalid {
+                        header.mls_to = ident.filter(|i| !i.is_empty()).map(|scheme| Id::new(&scheme, &instance));
+                    }
+                }
+            }
+            // Per Peppol Network Policy Rule MLS-3: duplicate MLS_TYPE scopes are invalid so the
+            // network default (FAILURE_ONLY) applies rather than silently letting the last win.
+            "MLS_TYPE" => {
+                if mls_type_seen {
+                    mls_type_invalid = true;
+                    header.mls_type = None;
+                } else {
+                    mls_type_seen = true;
+                    if !mls_type_invalid {
+                        header.mls_type = Some(instance);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -256,5 +285,30 @@ mod tests {
     fn rejects_mismatch() {
         let sbd = wrap(&header(), "<CreditNote xmlns=\"urn:oasis:names:specification:ubl:schema:xsd:CreditNote-2\"/>");
         assert!(parse(&sbd).is_err());
+    }
+
+    #[test]
+    fn mls_to_requires_identifier_and_duplicates_are_invalidated() {
+        let inv = "<Invoice xmlns=\"urn:oasis:names:specification:ubl:schema:xsd:Invoice-2\"/>";
+        // Missing <Identifier> on MLS_TO is NOT synthesized to iso6523-actorid-upis.
+        let sbd_no_id = wrap(&header(), inv).replace("<Identifier>iso6523-actorid-upis</Identifier>", "");
+        let (h, _) = parse(&sbd_no_id).unwrap();
+        assert_eq!(h.mls_to, None, "MLS_TO without <Identifier> must be ignored");
+
+        // Duplicate MLS_TO is invalidated rather than letting last win.
+        let dup_to = wrap(&header(), inv).replace(
+            "</BusinessScope>",
+            "<Scope><Type>MLS_TO</Type><InstanceIdentifier>0242:000123-MLS</InstanceIdentifier><Identifier>iso6523-actorid-upis</Identifier></Scope></BusinessScope>",
+        );
+        let (h, _) = parse(&dup_to).unwrap();
+        assert_eq!(h.mls_to, None, "duplicate MLS_TO must be invalidated");
+
+        // Duplicate MLS_TYPE is invalidated rather than letting last win.
+        let dup_type = wrap(&header(), inv).replace(
+            "</BusinessScope>",
+            "<Scope><Type>MLS_TYPE</Type><InstanceIdentifier>FAILURE_ONLY</InstanceIdentifier></Scope></BusinessScope>",
+        );
+        let (h, _) = parse(&dup_type).unwrap();
+        assert_eq!(h.mls_type, None, "duplicate MLS_TYPE must be invalidated");
     }
 }

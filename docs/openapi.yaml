@@ -616,15 +616,26 @@ paths:
       tags: [Documents]
       operationId: getDocumentTdd
       summary: The Tax Data Document
-      description: The Peppol AE Tax Data Document built for the FTA (`404` "no Tax Data Document yet" before then).
+      description: >-
+        The Peppol AE Tax Data Document built for the FTA (`404` "no Tax Data Document yet" before then). Pass
+        `part=withdraw` to retrieve the Withdraw Tax Data Document (`TDT-006=W`).
       security:
         - clientKey: [documents:read]
         - sandboxKey: [documents:read]
       parameters:
         - $ref: '#/components/parameters/traceparent'
+        - name: part
+          in: query
+          required: false
+          description: Which Tax Data Document to return (`current` default, or `withdraw`).
+          schema:
+            type: string
+            enum: [current, withdraw]
       responses:
         '200':
           $ref: '#/components/responses/Xml'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -645,18 +656,27 @@ paths:
     get:
       tags: [Documents]
       operationId: getDocumentEvidence
-      summary: The receiving access point's AS4 receipt
+      summary: Signed AS4 receipt and TDD evidence
       description: >-
-        The signed AS4 receipt of the receiving access point (non-repudiation of receipt). `404` "no delivery
-        receipt yet" before delivery, and always in the sandbox (it has no AS4 receipt).
+        By default (`part=document`), returns the signed AS4 receipt of the receiving access point
+        (non-repudiation of receipt; `404` "no delivery receipt yet" before delivery and in the sandbox). Pass
+        `part=tdd` or `part=tdd_withdraw` for corner 5's signed AS4 receipt, or `part=all` for a JSON bundle of
+        all retained receipts and immutable TDD attempt history (`S`/`F`/`R`/`W`).
       security:
         - clientKey: [documents:read]
         - sandboxKey: [documents:read]
       parameters:
         - $ref: '#/components/parameters/traceparent'
+        - name: part
+          in: query
+          required: false
+          description: Which evidence part to return (`document` default, `tdd`, `tdd_withdraw`, or `all`).
+          schema:
+            type: string
+            enum: [document, tdd, tdd_withdraw, all]
       responses:
         '200':
-          description: The SOAP envelope of the receipt.
+          description: The SOAP envelope of the receipt, or JSON evidence bundle when `part=all`.
           headers:
             X-Request-Id:
               $ref: '#/components/headers/X-Request-Id'
@@ -666,6 +686,11 @@ paths:
             application/soap+xml:
               schema:
                 type: string
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentEvidence'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -1350,7 +1375,7 @@ paths:
         company's participants, as if another access point had sent it. It then flows like a real received
         document: validation (a refused one is `rejected`, with MLS `RE` to the sender), the `document.received`
         webhook, the report to the simulated FTA, and the MLS `AP` once the company acknowledges it (`AB` after
-        ten minutes otherwise). A sender of `0235:1999999903` gets the report refused.
+        5 minutes otherwise, `MLS_GRACE_SECONDS`, default `300` s). A sender of `0235:1999999903` gets the report refused.
 
         With an `Idempotency-Key` a repeat is the same message again: `200` with the document it stored, never a
         second one.
@@ -3081,9 +3106,10 @@ components:
     FtaState:
       type: string
       description: >-
-        The FTA report's state: `pending`, `reported` (handed to corner 5), then `accepted`, `rejected` or `failed`;
-        `not_required` for a refused document.
-      enum: [pending, reported, accepted, rejected, failed, not_required]
+        The FTA report's state: `pending`, `reported` (handed to corner 5), then `accepted`, `rejected`, `withdrawn`
+        (after a Withdraw TDD `TDT-006=W` is confirmed by corner 5) or `failed`; `not_required` for a refused document,
+        an international non-UAE inbound document, or when reporting is turned off.
+      enum: [pending, reported, accepted, rejected, failed, not_required, withdrawn]
     Document:
       type: object
       description: An invoice or credit note, sent (`outbound`) or received (`inbound`).
@@ -3495,9 +3521,147 @@ components:
                 type: integer
         total:
           $ref: '#/components/schemas/Counts'
+    TddAttempt:
+      type: object
+      description: One immutable Tax Data Document attempt (`S`, `F`, `R`, or `W`) retained until `retain_until`.
+      required:
+        - attempt_no
+        - kind
+        - transmission_key
+        - instance_id
+        - as4_message_id
+        - ref_digests
+        - peer_ap
+        - xml_base64
+        - receipt_base64
+        - dispatched_at
+        - sent_at
+        - mls_code
+        - mls_at
+        - mls_detail
+        - created_at
+      properties:
+        attempt_no:
+          type: integer
+        kind:
+          type: string
+          enum: [S, F, R, W]
+        transmission_key:
+          type: string
+        instance_id:
+          type: string
+        as4_message_id:
+          type: [string, 'null']
+        ref_digests:
+          type: [array, 'null']
+          description: Base64-encoded SHA-256 non-repudiation reference digests (`[uri, digest_base64]`) signed on the wire.
+          items:
+            type: array
+            minItems: 2
+            maxItems: 2
+            items:
+              type: string
+        peer_ap:
+          type: [string, 'null']
+        xml_base64:
+          type: string
+          contentEncoding: base64
+        receipt_base64:
+          type: [string, 'null']
+          contentEncoding: base64
+        dispatched_at:
+          type: [string, 'null']
+          format: date-time
+        sent_at:
+          type: [string, 'null']
+          format: date-time
+        mls_code:
+          type: [string, 'null']
+          enum: [AP, AB, RE, null]
+        mls_at:
+          type: [string, 'null']
+          format: date-time
+        mls_detail:
+          type: [string, 'null']
+        created_at:
+          type: string
+          format: date-time
+    DocumentEvidence:
+      type: object
+      description: All retained AS4 receipts, signed reference digests, and immutable TDD attempts for a document (`?part=all`).
+      required:
+        - id
+        - as4_message_id
+        - sent_ref_digests
+        - receipt_base64
+        - tdd_base64
+        - tdd_as4_message_id
+        - tdd_ref_digests
+        - tdd_receipt_base64
+        - tdd_withdraw_base64
+        - tdd_withdraw_as4_message_id
+        - tdd_withdraw_ref_digests
+        - tdd_withdraw_receipt_base64
+        - tdd_attempts
+      properties:
+        id:
+          type: string
+          format: uuid
+        as4_message_id:
+          type: [string, 'null']
+        sent_ref_digests:
+          type: [array, 'null']
+          description: Base64-encoded SHA-256 non-repudiation reference digests (`[uri, digest_base64]`) for the outbound business-document AS4 transmission.
+          items:
+            type: array
+            minItems: 2
+            maxItems: 2
+            items:
+              type: string
+        receipt_base64:
+          type: [string, 'null']
+          contentEncoding: base64
+        tdd_base64:
+          type: [string, 'null']
+          contentEncoding: base64
+        tdd_as4_message_id:
+          type: [string, 'null']
+        tdd_ref_digests:
+          type: [array, 'null']
+          description: Base64-encoded SHA-256 non-repudiation reference digests (`[uri, digest_base64]`) for the current TDD AS4 transmission to corner 5.
+          items:
+            type: array
+            minItems: 2
+            maxItems: 2
+            items:
+              type: string
+        tdd_receipt_base64:
+          type: [string, 'null']
+          contentEncoding: base64
+        tdd_withdraw_base64:
+          type: [string, 'null']
+          contentEncoding: base64
+        tdd_withdraw_as4_message_id:
+          type: [string, 'null']
+        tdd_withdraw_ref_digests:
+          type: [array, 'null']
+          description: Base64-encoded SHA-256 non-repudiation reference digests (`[uri, digest_base64]`) for the Withdraw TDD (`TDT-006=W`) AS4 transmission to corner 5.
+          items:
+            type: array
+            minItems: 2
+            maxItems: 2
+            items:
+              type: string
+        tdd_withdraw_receipt_base64:
+          type: [string, 'null']
+          contentEncoding: base64
+        tdd_attempts:
+          type: array
+          items:
+            $ref: '#/components/schemas/TddAttempt'
     ArchiveLine:
       type: object
-      description: One document of an archive export, with its records (base64) and every event.
+      description: One document of an archive export, with its records (base64), immutable TDD attempt history, and every event.
       required:
         - id
         - direction
@@ -3511,6 +3675,9 @@ components:
         - tdd_base64
         - receipt_base64
         - tdd_receipt_base64
+        - tdd_withdraw_base64
+        - tdd_withdraw_receipt_base64
+        - tdd_attempts
         - pint_version
         - events
       properties:
@@ -3540,7 +3707,7 @@ components:
         tdd_base64:
           type: [string, 'null']
           contentEncoding: base64
-          description: The Tax Data Document.
+          description: The current Tax Data Document.
         receipt_base64:
           type: [string, 'null']
           contentEncoding: base64
@@ -3548,7 +3715,20 @@ components:
         tdd_receipt_base64:
           type: [string, 'null']
           contentEncoding: base64
-          description: Corner 5's receipt for the Tax Data Document.
+          description: Corner 5's receipt for the current Tax Data Document.
+        tdd_withdraw_base64:
+          type: [string, 'null']
+          contentEncoding: base64
+          description: The Withdraw Tax Data Document (`TDT-006=W`), if sent.
+        tdd_withdraw_receipt_base64:
+          type: [string, 'null']
+          contentEncoding: base64
+          description: Corner 5's receipt for the Withdraw Tax Data Document, if sent.
+        tdd_attempts:
+          type: array
+          description: Immutable chronological history of every TDD attempt (`S`, `F`, `R`, `W`).
+          items:
+            $ref: '#/components/schemas/TddAttempt'
         pint_version:
           type: [string, 'null']
         events:

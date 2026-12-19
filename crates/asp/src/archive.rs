@@ -1,5 +1,5 @@
 //! The archive: every document, report, receipt and status is kept (sealed) at least `RETENTION_YEARS`
-//! (default 5, UAE VAT record keeping; real-estate records need longer, see docs/OPERATIONS.md). Clients
+//! (default and minimum 7, UAE PASR transaction log and archive retention; see docs/OPERATIONS.md). Clients
 //! export their archive as NDJSON; expired documents (and their records) are purged only when
 //! `PURGE_EXPIRED=true`; operational records go after their own retention regardless.
 
@@ -137,8 +137,96 @@ type ExportRow = (
     Option<Vec<u8>>,
     time::OffsetDateTime,
     Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
     Option<String>,
 );
+
+/// Loads and decrypts all immutable TDD attempts (S, F, R, W) for `id` in chronological order.
+pub(crate) async fn load_tdd_attempts(
+    st: &AppState,
+    pool: &sqlx::PgPool,
+    id: Uuid,
+) -> Result<Vec<serde_json::Value>, String> {
+    let b64 = |v: Vec<u8>| base64::engine::general_purpose::STANDARD.encode(v);
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(
+        i32,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<serde_json::Value>,
+        Option<String>,
+        Vec<u8>,
+        Option<Vec<u8>>,
+        Option<time::OffsetDateTime>,
+        Option<time::OffsetDateTime>,
+        Option<String>,
+        Option<time::OffsetDateTime>,
+        Option<Vec<u8>>,
+        time::OffsetDateTime,
+    )> = sqlx::query_as(
+        "SELECT attempt_no, kind, transmission_key, instance_id, as4_message_id, ref_digests, peer_ap, xml, receipt,
+                dispatched_at, sent_at, mls_code, mls_at, mls_detail, created_at
+           FROM tdd_attempts
+          WHERE document_id = $1
+          ORDER BY created_at, attempt_no, id",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (
+        attempt_no,
+        kind,
+        transmission_key,
+        instance_id,
+        as4_message_id,
+        ref_digests,
+        peer_ap,
+        xml,
+        receipt,
+        dispatched_at,
+        sent_at,
+        mls_code,
+        mls_at,
+        mls_detail,
+        created_at,
+    ) in rows
+    {
+        let (xml_field, rcpt_field) =
+            if kind == "W" { ("tdd_withdraw", "tdd_withdraw_receipt") } else { ("tdd", "tdd_receipt") };
+        let xml_plain =
+            st.blobs.get(&st.vault, &format!("doc:{id}:{xml_field}"), &xml).await.map_err(|e| e.to_string())?;
+        let rcpt_plain = match receipt {
+            Some(r) => {
+                Some(st.blobs.get(&st.vault, &format!("doc:{id}:{rcpt_field}"), &r).await.map_err(|e| e.to_string())?)
+            }
+            None => None,
+        };
+        let detail = mls_detail.and_then(|d| st.vault.open_string(&format!("doc:{id}:tdd_attempt_mls"), &d).ok());
+        out.push(json!({
+            "attempt_no": attempt_no,
+            "kind": kind,
+            "transmission_key": transmission_key,
+            "instance_id": instance_id,
+            "as4_message_id": as4_message_id,
+            "ref_digests": ref_digests,
+            "peer_ap": peer_ap,
+            "xml_base64": b64(xml_plain),
+            "receipt_base64": rcpt_plain.map(b64),
+            "dispatched_at": dispatched_at.map(crate::rfc3339),
+            "sent_at": sent_at.map(crate::rfc3339),
+            "mls_code": mls_code,
+            "mls_at": mls_at.map(crate::rfc3339),
+            "mls_detail": detail,
+            "created_at": crate::rfc3339(created_at),
+        }));
+    }
+    Ok(out)
+}
 
 async fn write_lines(
     st: &AppState,
@@ -153,10 +241,12 @@ async fn write_lines(
     loop {
         // One document per query, after the last one sent: the connection goes back to the pool at once.
         let row: Option<ExportRow> = sqlx::query_as(
-            "SELECT id, direction, state, fta_state, number, sender, receiver, payload, tdd, receipt, created_at, tdd_receipt, pint_version FROM documents
-             WHERE client_id = $1 AND created_at >= $2 AND created_at < $3
-               AND ($4::timestamptz IS NULL OR (created_at, id) > ($4, $5))
-             ORDER BY created_at, id LIMIT 1",
+            "SELECT id, direction, state, fta_state, number, sender, receiver, payload, tdd, receipt, created_at,
+                    tdd_receipt, tdd_withdraw, tdd_withdraw_receipt, pint_version
+               FROM documents
+              WHERE client_id = $1 AND created_at >= $2 AND created_at < $3
+                AND ($4::timestamptz IS NULL OR (created_at, id) > ($4, $5))
+              ORDER BY created_at, id LIMIT 1",
         )
         .bind(client)
         .bind(from)
@@ -179,6 +269,8 @@ async fn write_lines(
             receipt,
             created,
             tdd_receipt,
+            tdd_withdraw,
+            tdd_withdraw_receipt,
             pint,
         )) = row
         else {
@@ -205,6 +297,7 @@ async fn write_lines(
             .into_iter()
             .map(|(s, d, at)| json!({ "event": s, "detail": d.and_then(|d| st.vault.open_string(&format!("event:{id}"), &d).ok()), "at": crate::rfc3339(at) }))
             .collect();
+        let tdd_attempts = load_tdd_attempts(st, &st.read_db, id).await?;
         let line = json!({
             "id": id, "direction": direction, "state": state, "fta_state": fta_state, "number": number, "sender": sender, "receiver": receiver,
             "created_at": crate::rfc3339(created),
@@ -212,6 +305,9 @@ async fn write_lines(
             "tdd_base64": open("tdd", tdd).await?.map(b64),
             "receipt_base64": open("receipt", receipt).await?.map(b64),
             "tdd_receipt_base64": open("tdd_receipt", tdd_receipt).await?.map(b64),
+            "tdd_withdraw_base64": open("tdd_withdraw", tdd_withdraw).await?.map(b64),
+            "tdd_withdraw_receipt_base64": open("tdd_withdraw_receipt", tdd_withdraw_receipt).await?.map(b64),
+            "tdd_attempts": tdd_attempts,
             "pint_version": pint,
             "events": events,
         });
@@ -236,6 +332,7 @@ pub async fn purge_expired(st: &AppState) -> Result<u64, sqlx::Error> {
         if !st.cfg.purge_expired {
             break;
         }
+        let min_retention_days = 366i32 * st.cfg.retention_years as i32;
         #[allow(clippy::type_complexity)]
         let batch: Vec<(
             Uuid,
@@ -244,21 +341,44 @@ pub async fn purge_expired(st: &AppState) -> Result<u64, sqlx::Error> {
             Option<Vec<u8>>,
             Option<Vec<u8>>,
             Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
         )> = sqlx::query_as(
-            "SELECT id, retain_until, payload, tdd, receipt, tdd_receipt FROM documents
-                 WHERE retain_until < now() AND ($1::timestamptz IS NULL OR (retain_until, id) > ($1, $2))
-                 ORDER BY retain_until, id LIMIT 500",
+            "SELECT id, retain_until, payload, tdd, receipt, tdd_receipt, tdd_withdraw, tdd_withdraw_receipt
+               FROM documents
+              WHERE retain_until < now()
+                AND (sandbox OR (direction = 'outbound' AND state = 'rejected') OR created_at <= now() - make_interval(days => $3))
+                AND ($1::timestamptz IS NULL OR (retain_until, id) > ($1, $2))
+              ORDER BY retain_until, id LIMIT 500",
         )
         .bind(after.map(|a| a.0))
         .bind(after.map(|a| a.1))
+        .bind(min_retention_days)
         .fetch_all(&st.db)
         .await?;
         let Some(last) = batch.last() else { break };
         after = Some((last.1, last.0));
         let mut ids = Vec::with_capacity(batch.len());
-        for (id, _, payload, tdd, receipt, tdd_receipt) in batch {
+        for (id, _, payload, tdd, receipt, tdd_receipt, tdd_withdraw, tdd_withdraw_receipt) in batch {
+            let attempt_blobs: Vec<(Vec<u8>, Option<Vec<u8>>)> =
+                sqlx::query_as("SELECT xml, receipt FROM tdd_attempts WHERE document_id = $1")
+                    .bind(id)
+                    .fetch_all(&st.db)
+                    .await?;
+            let mut blobs = std::collections::HashSet::<Vec<u8>>::new();
+            for column in
+                [Some(payload), tdd, receipt, tdd_receipt, tdd_withdraw, tdd_withdraw_receipt].into_iter().flatten()
+            {
+                blobs.insert(column);
+            }
+            for (axml, arcpt) in attempt_blobs {
+                blobs.insert(axml);
+                if let Some(r) = arcpt {
+                    blobs.insert(r);
+                }
+            }
             let mut gone = true;
-            for column in [Some(payload), tdd, receipt, tdd_receipt].into_iter().flatten() {
+            for column in blobs {
                 if let Err(e) = st.blobs.delete(&column).await {
                     tracing::warn!(%id, error = %e, "retention purge: object not deleted; the document stays for the next run");
                     gone = false;

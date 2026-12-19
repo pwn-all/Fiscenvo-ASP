@@ -124,14 +124,14 @@ curl -sS -X POST https://api.example.ae/v1/documents/$ID/acknowledge -H "Authori
 ```
 
 Acknowledge once your system has taken the document: the sender's access point then gets the MLS `AP` ("accepted
-by the receiver"). Unacknowledged documents get `AB` ("made available") after ten minutes, within the Peppol MLS
+by the receiver"). Unacknowledged documents get `AB` ("made available") after 5 minutes (`MLS_GRACE_SECONDS`, default `300` s), within the 10-minute UAE PASR MLS
 time limit. Documents that fail validation are `rejected`; the sender gets an MLS `RE` with the rule ids, and the
 FTA a report of the failure, as the UAE rules require. Your received documents are reported to the FTA on your
 behalf too.
 
 ## 7. Keep your archive
 
-Everything is kept, sealed, for at least five years (`RETENTION_YEARS`). Export yours whenever you like:
+Everything is kept, sealed, for at least seven years (`RETENTION_YEARS`, UAE PASR). Export yours whenever you like:
 
 ```sh
 curl -sS 'https://api.example.ae/v1/archive/export?from=2026-01-01&to=2026-12-31' -H "Authorization: Bearer $ASP_KEY" > 2026.ndjson

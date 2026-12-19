@@ -33,7 +33,7 @@ pub enum SendError {
     /// the receiver has a message with this id. Whether it kept it depends on what it said before (the caller
     /// knows); the signed answer is the evidence.
     #[error("the receiving access point already has this message (EBMS:4001 DuplicateDetected)")]
-    Duplicate(Delivered),
+    Duplicate(Box<Delivered>),
 }
 
 #[derive(Deserialize)]
@@ -306,6 +306,27 @@ pub struct Delivered {
     /// Recorded from a signed duplicate notice (EBMS:4001), not a receipt: the receipt of an earlier attempt
     /// was lost on the way.
     pub duplicate: bool,
+    /// Durable acceptance timestamp (`peer_acceptances.accepted_at`), so reconciliation after outages
+    /// stamps the actual acceptance time rather than `now()`.
+    pub accepted_at: Option<time::OffsetDateTime>,
+    /// Base64-encoded SHA-256 non-repudiation reference digests (`(uri, base64_sha256)`) signed on the wire.
+    pub ref_digests: Vec<(String, String)>,
+}
+
+/// Outcome of [`post_with_preflight`], distinguishing transport errors from pre-dispatch fencing/abort checks.
+pub(crate) enum PostError {
+    Send(SendError),
+    LeaseLost,
+    Aborted,
+}
+
+fn encode_digests(digests: &[(String, Vec<u8>)]) -> Vec<(String, String)> {
+    use base64::Engine;
+    digests.iter().map(|(u, d)| (u.clone(), base64::engine::general_purpose::STANDARD.encode(d))).collect()
+}
+
+pub(crate) fn digests_json(ref_digests: &[(String, String)]) -> Option<serde_json::Value> {
+    if ref_digests.is_empty() { None } else { serde_json::to_value(ref_digests).ok() }
 }
 
 /// The receiver's access point, its certificate trusted. Before a final refusal, and when the certificate it names
@@ -386,18 +407,20 @@ pub(crate) enum AcceptanceError {
 
 /// Loads the durably recorded verified signed AS4 Receipt and transmission metadata for `key`, if any.
 pub(crate) async fn accepted(st: &AppState, key: (uuid::Uuid, &str)) -> Result<Option<Delivered>, AcceptanceError> {
-    let row: Option<(String, String, Vec<u8>)> = sqlx::query_as(
-        "SELECT as4_message_id, peer_ap, receipt FROM peer_acceptances WHERE ref_id = $1 AND transmission = $2",
+    let row: Option<(String, String, Vec<u8>, time::OffsetDateTime, Option<serde_json::Value>)> = sqlx::query_as(
+        "SELECT as4_message_id, peer_ap, receipt, accepted_at, ref_digests
+           FROM peer_acceptances WHERE ref_id = $1 AND transmission = $2",
     )
     .bind(key.0)
     .bind(key.1)
     .fetch_optional(&st.db)
     .await?;
-    let Some((message_id, peer, sealed)) = row else {
+    let Some((message_id, peer, sealed, accepted_at, digests)) = row else {
         return Ok(None);
     };
     let receipt = st.vault.open_string(&acceptance_ctx(key), &sealed)?;
-    Ok(Some(Delivered { message_id, receipt, peer, duplicate: false }))
+    let ref_digests: Vec<(String, String)> = digests.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+    Ok(Some(Delivered { message_id, receipt, peer, duplicate: false, accepted_at: Some(accepted_at), ref_digests }))
 }
 
 /// Whether a verified signed AS4 Receipt was already durably recorded for `key` (migration 0024).
@@ -425,16 +448,25 @@ async fn record_refusal(st: &AppState, key: (uuid::Uuid, &str)) -> Result<(), sq
     .map(|_| ())
 }
 
-/// Durably records that a verified signed Receipt proved the receiver accepted `key`, along with the sealed
-/// receipt and transmission metadata (monotonic: inserts into `peer_acceptances` and removes any earlier
-/// `peer_refusals` row so neither new nor older workers treat a subsequent duplicate notice as a refusal).
+/// Durably records that a verified signed Receipt (or signed EBMS:4001 without prior refusal) proved the
+/// receiver accepted `key`, along with the sealed receipt, reference digests, and transmission metadata
+/// (monotonic: inserts into `peer_acceptances` and removes any earlier `peer_refusals` row so neither new nor
+/// older workers treat a subsequent duplicate notice as a refusal). Returns the durable `accepted_at` timestamp.
 /// Retries briefly on transient database errors so an isolated blip does not force a retry of a delivered
 /// message.
-async fn record_acceptance(st: &AppState, key: (uuid::Uuid, &str), delivered: &Delivered) -> Result<(), sqlx::Error> {
+pub(crate) async fn record_acceptance(
+    st: &AppState,
+    key: (uuid::Uuid, &str),
+    delivered: &Delivered,
+) -> Result<time::OffsetDateTime, sqlx::Error> {
     let sealed = st.vault.seal(&acceptance_ctx(key), delivered.receipt.as_bytes());
+    let ref_digests = digests_json(&delivered.ref_digests);
     let job_spec = match key.1 {
         "document" => Some(crate::pipeline::JOB_SEND),
         "tdd" => Some(crate::pipeline::JOB_REPORT),
+        t if t.starts_with("tdd-r-") => Some(crate::pipeline::JOB_REPORT),
+        "tdd-w" => Some(crate::pipeline::JOB_REPORT_WITHDRAW),
+        t if t.starts_with("tdd-w-") => Some(crate::pipeline::JOB_REPORT_WITHDRAW),
         t if t.starts_with("mls-") => Some(crate::pipeline::JOB_MLS),
         _ => None,
     };
@@ -466,8 +498,8 @@ async fn record_acceptance(st: &AppState, key: (uuid::Uuid, &str), delivered: &D
             };
             sqlx::query(
                 "WITH accepted AS (
-                     INSERT INTO peer_acceptances (ref_id, transmission, as4_message_id, peer_ap, receipt)
-                     VALUES ($1, $2, $3, $4, $5)
+                     INSERT INTO peer_acceptances (ref_id, transmission, as4_message_id, peer_ap, receipt, ref_digests)
+                     VALUES ($1, $2, $3, $4, $5, $6)
                      ON CONFLICT (ref_id, transmission) DO NOTHING
                  )
                  DELETE FROM peer_refusals WHERE ref_id = $1 AND transmission = $2",
@@ -477,8 +509,15 @@ async fn record_acceptance(st: &AppState, key: (uuid::Uuid, &str), delivered: &D
             .bind(&delivered.message_id)
             .bind(&delivered.peer)
             .bind(&sealed)
+            .bind(&ref_digests)
             .execute(&mut *tx)
             .await?;
+            let accepted_at: time::OffsetDateTime =
+                sqlx::query_scalar("SELECT accepted_at FROM peer_acceptances WHERE ref_id = $1 AND transmission = $2")
+                    .bind(key.0)
+                    .bind(key.1)
+                    .fetch_one(&mut *tx)
+                    .await?;
             let mut woke = false;
             if let (Some(spec), Some(true)) = (job_spec, closed_failed)
                 && crate::jobs::needs_acceptance_reconciliation(&mut tx, spec.0, key.0).await?
@@ -487,14 +526,14 @@ async fn record_acceptance(st: &AppState, key: (uuid::Uuid, &str), delivered: &D
                 woke = true;
             }
             tx.commit().await?;
-            Ok::<bool, sqlx::Error>(woke)
+            Ok::<(bool, time::OffsetDateTime), sqlx::Error>((woke, accepted_at))
         };
         match attempt.await {
-            Ok(woke) => {
+            Ok((woke, accepted_at)) => {
                 if woke {
                     st.wake.notify_one();
                 }
-                return Ok(());
+                return Ok(accepted_at);
             }
             Err(e) => last = Some(e),
         }
@@ -534,10 +573,37 @@ pub async fn post(
     process: &Id,
     sbd: Vec<u8>,
 ) -> Result<Delivered, SendError> {
+    match post_with_preflight(st, key, ep, sender, receiver, doctype, process, sbd, |_| async { Ok(()) }).await {
+        Ok(d) => Ok(d),
+        Err(PostError::Send(e)) => Err(e),
+        Err(PostError::LeaseLost | PostError::Aborted) => unreachable!("no-op preflight hook"),
+    }
+}
+
+/// [`post`] with a `before_post` hook that runs AFTER local preflight, send-quota acquisition, and AS4 message
+/// construction — immediately before the HTTP POST goes on the wire. A busy send quota (`SendError::Busy`) or
+/// expired AP certificate returns before `before_post` runs, so local deferrals never persist false dispatch
+/// markers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn post_with_preflight<F, Fut>(
+    st: &AppState,
+    key: (uuid::Uuid, &str),
+    ep: &Endpoint,
+    sender: &Id,
+    receiver: &Id,
+    doctype: &Id,
+    process: &Id,
+    sbd: Vec<u8>,
+    before_post: F,
+) -> Result<Delivered, PostError>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), PostError>>,
+{
     // Nothing of a sandbox account leaves this service, however it got here.
-    crate::sandbox::guard(st, key.0).await?;
+    crate::sandbox::guard(st, key.0).await.map_err(PostError::Send)?;
     let target = net::check_target(&ep.url, st.cfg.allow_private_network)
-        .map_err(|e| SendError::Permanent(format!("AS4 endpoint: {e}")))?;
+        .map_err(|e| PostError::Send(SendError::Permanent(format!("AS4 endpoint: {e}"))))?;
     let meta = UserMessage {
         message_id: format!("{}@{}", uuid::Uuid::new_v5(&key.0, key.1.as_bytes()), st.cfg.message_domain),
         timestamp: as4::now(),
@@ -550,12 +616,14 @@ pub async fn post(
         original_sender: sender.clone(),
         final_recipient: receiver.clone(),
     };
-    let creds = st.ap_creds().map_err(SendError::Transient)?;
+    let creds = st.ap_creds().map_err(|e| PostError::Send(SendError::Transient(e)))?;
     // Signing with an expired certificate only earns refusals (a signed one would fail the document for good):
     // wait for the operator to rotate it (asp_certificate_expiry_seconds alerts before this happens).
     if let Some(m) = outside_validity(&creds.cert) {
         crate::metrics::inc(&st.metrics.as4_send_failed);
-        return Err(SendError::Transient(format!("our access point certificate {m}; renew it (docs/OPERATIONS.md)")));
+        return Err(PostError::Send(SendError::Transient(format!(
+            "our access point certificate {m}; renew it (docs/OPERATIONS.md)"
+        ))));
     }
     let peer = ep.cert.common_name().unwrap_or_default();
     // Cluster-wide: at most PEER_SEND_MAX_CONCURRENT messages to one access point at once.
@@ -566,18 +634,22 @@ pub async fn post(
         st.cfg.http_timeout + std::time::Duration::from_secs(30),
     )
     .await
-    .map_err(|e| SendError::Transient(format!("quota: {e}")))?
-    .ok_or(SendError::Busy)?;
+    .map_err(|e| PostError::Send(SendError::Transient(format!("quota: {e}"))))?
+    .ok_or(PostError::Send(SendError::Busy))?;
     let started = std::time::Instant::now();
     let cert = ep.cert.clone();
     let domain = st.cfg.message_domain.clone();
     let built = std::time::Instant::now();
     let sent = tokio::task::spawn_blocking(move || as4::build_user_message(&creds, &cert, &meta, &sbd, &domain))
         .await
-        .map_err(|e| SendError::Transient(e.to_string()))?
-        .map_err(SendError::Permanent)?;
+        .map_err(|e| PostError::Send(SendError::Transient(e.to_string())))?
+        .map_err(|e| PostError::Send(SendError::Permanent(e)))?;
     st.metrics.as4_build_latency.observe(built.elapsed().as_secs_f64());
-    let http = st.http.client().map_err(SendError::Permanent)?;
+    let ref_digests = encode_digests(&sent.digests);
+    let http = st.http.client().map_err(|e| PostError::Send(SendError::Permanent(e)))?;
+    // Preflight and quota admission succeeded; commit dispatch intent (with final locked rejection check) right
+    // before the HTTP POST goes on the wire.
+    before_post(peer.clone()).await?;
     let mut req = http.post(target).header("Content-Type", &sent.content_type).header("MIME-Version", "1.0");
     if let Some(tp) = crate::trace::current_traceparent() {
         req = req.header("traceparent", tp);
@@ -585,7 +657,7 @@ pub async fn post(
     // Every failed attempt counts (asp_as4_send_failed_total), the unreachable and half-answering peers too.
     let failed = |m: String| {
         crate::metrics::inc(&st.metrics.as4_send_failed);
-        SendError::Transient(m)
+        PostError::Send(SendError::Transient(m))
     };
     let res = req
         .body(sent.body.clone())
@@ -605,7 +677,7 @@ pub async fn post(
     let (read, body) =
         tokio::task::spawn_blocking(move || (as4::read_response(&ct, &body, &sent, &receiver_cert), body))
             .await
-            .map_err(|e| SendError::Transient(e.to_string()))?;
+            .map_err(|e| PostError::Send(SendError::Transient(e.to_string())))?;
     // EBMS:0102 proves the receiver cannot decrypt with the cached certificate: drop the cached SMP answer. An
     // unreadable or unsigned answer may mean a rotated certificate or a broken front end during an outage: mark
     // the cache stale so the next attempt asks the SMP again, yet still serves the cached answer if the SMP is
@@ -617,21 +689,29 @@ pub async fn post(
     }
     match read {
         Ok(Response::Receipt { message_id, soap, .. }) => {
-            let delivered = Delivered { message_id, receipt: soap, peer, duplicate: false };
-            if let Err(e) = record_acceptance(st, key, &delivered).await {
-                tracing::error!(error = %e, ref_id = %key.0, transmission = key.1, "could not persist signed receipt acceptance");
-                return Err(SendError::Transient("database unavailable".into()));
+            let mut delivered =
+                Delivered { message_id, receipt: soap, peer, duplicate: false, accepted_at: None, ref_digests };
+            match record_acceptance(st, key, &delivered).await {
+                Ok(accepted_at) => delivered.accepted_at = Some(accepted_at),
+                Err(e) => {
+                    tracing::error!(error = %e, ref_id = %key.0, transmission = key.1, "could not persist signed receipt acceptance");
+                    return Err(PostError::Send(SendError::Transient("database unavailable".into())));
+                }
             }
             crate::metrics::inc(&st.metrics.as4_sent);
             st.metrics.send_latency.observe(started.elapsed().as_secs_f64());
             Ok(delivered)
         }
-        Ok(Response::Error { code, signed: true, .. }) if code == "EBMS:4001" => Err(SendError::Duplicate(Delivered {
-            message_id: meta_id,
-            receipt: String::from_utf8_lossy(&body).into_owned(),
-            peer,
-            duplicate: true,
-        })),
+        Ok(Response::Error { code, signed: true, .. }) if code == "EBMS:4001" => {
+            Err(PostError::Send(SendError::Duplicate(Box::new(Delivered {
+                message_id: meta_id,
+                receipt: String::from_utf8_lossy(&body).into_owned(),
+                peer,
+                duplicate: true,
+                accepted_at: None,
+                ref_digests,
+            }))))
+        }
         Ok(Response::Error { code, detail, signed }) => {
             crate::metrics::inc(&st.metrics.as4_send_failed);
             let m = format!("receiving AP refused the message: {code} {detail}");
@@ -641,11 +721,11 @@ pub async fn post(
             // EBMS:4001 then counts as delivery. Retry the insert if that ever shows in the logs.
             if signed && let Err(e) = record_refusal(st, key).await {
                 tracing::error!(error = %e, ref_id = %key.0, transmission = key.1, "a receiver's refusal was not recorded");
-                return Err(SendError::Transient("database unavailable".into()));
+                return Err(PostError::Send(SendError::Transient("database unavailable".into())));
             }
             // Only a signed refusal of this very message is final, and only when sending again cannot help and
             // we have not already recorded a verified signed Receipt for this transmission.
-            Err(if !signed {
+            Err(PostError::Send(if !signed {
                 SendError::Transient(format!("{m} (unsigned)"))
             } else if as4::EbmsError::retriable(&code, &detail) {
                 SendError::Transient(m)
@@ -660,11 +740,11 @@ pub async fn post(
                         SendError::Transient("database unavailable".into())
                     }
                 }
-            })
+            }))
         }
         Err(e) => {
             crate::metrics::inc(&st.metrics.as4_send_failed);
-            Err(SendError::Transient(format!("unusable AS4 answer (HTTP {status}): {e}")))
+            Err(PostError::Send(SendError::Transient(format!("unusable AS4 answer (HTTP {status}): {e}"))))
         }
     }
 }

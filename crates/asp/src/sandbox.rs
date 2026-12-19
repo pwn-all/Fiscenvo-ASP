@@ -276,7 +276,7 @@ async fn simulate_inbound(
         mls_type: None,
     };
     let status = match pipeline::receive_for(&st, &h, xml, &m, c.client_id, &country, true).await {
-        Ok(Received::Stored) => StatusCode::ACCEPTED,
+        Ok(Received::Stored | Received::StoredRejected(_)) => StatusCode::ACCEPTED,
         Ok(Received::Duplicate) => StatusCode::OK,
         Ok(Received::Conflict(_)) => {
             return Err(ApiError::conflict("this Idempotency-Key was already used for a different document"));
@@ -325,6 +325,7 @@ pub async fn run(st: &AppState, job: &Job) -> Outcome {
 
 struct Doc {
     outbound: bool,
+    report_only: bool,
     state: String,
     fta_state: String,
     sender: String,
@@ -342,17 +343,27 @@ impl Doc {
 
 /// A sandbox document (never a production one, whatever the job says).
 async fn doc(st: &AppState, id: Uuid) -> Result<Doc, Outcome> {
-    let row: Option<(String, String, String, String, String, bool, bool)> = sqlx::query_as(
-        "SELECT direction, state, fta_state, sender, receiver, acknowledged_at IS NOT NULL, tdd IS NOT NULL
+    #[allow(clippy::type_complexity)]
+    let row: Option<(String, bool, String, String, String, String, bool, bool)> = sqlx::query_as(
+        "SELECT direction, report_only, state, fta_state, sender, receiver, acknowledged_at IS NOT NULL, tdd IS NOT NULL
            FROM documents WHERE id = $1 AND sandbox",
     )
     .bind(id)
     .fetch_optional(&st.db)
     .await
     .map_err(db)?;
-    let (direction, state, fta_state, sender, receiver, acknowledged, has_tdd) =
+    let (direction, report_only, state, fta_state, sender, receiver, acknowledged, has_tdd) =
         row.ok_or_else(|| Outcome::Fail("no such sandbox document".into()))?;
-    Ok(Doc { outbound: direction == pipeline::OUTBOUND, state, fta_state, sender, receiver, acknowledged, has_tdd })
+    Ok(Doc {
+        outbound: direction == pipeline::OUTBOUND,
+        report_only,
+        state,
+        fta_state,
+        sender,
+        receiver,
+        acknowledged,
+        has_tdd,
+    })
 }
 
 fn db(e: sqlx::Error) -> Outcome {
@@ -466,6 +477,7 @@ async fn build_tdd(st: &AppState, id: Uuid, d: &Doc) -> Result<(), Outcome> {
     })?;
     let failed = !d.outbound && d.state == "rejected";
     let reporter = if d.outbound { d.sender.clone() } else { d.receiver.clone() };
+    let scope = crate::tdd::scope(d.outbound, d.report_only, &d.receiver);
     let (outbound, spid) = (d.outbound, st.spid.clone());
     let now = time::OffsetDateTime::now_utc();
     let date = now.date().to_string();
@@ -476,7 +488,7 @@ async fn build_tdd(st: &AppState, id: Uuid, d: &Doc) -> Result<(), Outcome> {
         let r = crate::tdd::Reporting {
             role: if outbound { crate::tdd::Role::Sender } else { crate::tdd::Role::Receiver },
             type_code: if failed { "F" } else { "S" },
-            scope: "D",
+            scope,
             reporter: &reporter,
             c5_id: "000000",
             representative_id: &spid,

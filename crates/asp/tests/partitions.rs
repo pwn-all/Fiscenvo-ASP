@@ -249,10 +249,10 @@ async fn rows_land_in_their_month_and_retention_drops_whole_months_only() {
 async fn the_purge_drops_months_after_the_documents_and_the_leader_keeps_partitions_ahead() {
     let env = need_db!(common::setup_with("part_purge", |c| c.purge_expired = true).await);
     let db = env.st.db.clone();
-    common::monthly_partitions(&db, 65).await;
+    common::monthly_partitions(&db, 90).await;
     let c = client(&db).await;
-    let expired = document(&db, c, 64 * 31, -1).await;
-    event_at(&db, expired, at(months_ago(64))).await.unwrap();
+    let expired = document(&db, c, 89 * 31, -1).await;
+    event_at(&db, expired, at(months_ago(89))).await.unwrap();
     // A finished job ten days old leaves the queue for the history; a recent one and an open one stay.
     for (age, done) in [(10, true), (1, true), (0, false)] {
         sqlx::query("INSERT INTO jobs (kind, ref_id, max_attempts, done_at, created_at) VALUES ('webhook', $1, 5, CASE WHEN $2 THEN now() - make_interval(days => $3) END, now() - make_interval(days => $3))")
@@ -265,7 +265,7 @@ async fn the_purge_drops_months_after_the_documents_and_the_leader_keeps_partiti
     }
 
     assert_eq!(fiscenvo_asp::archive::purge_expired(&env.st).await.unwrap(), 1);
-    assert!(!partitions_of(&db, "document_events").await.contains(&month_name("document_events", at(months_ago(64)))));
+    assert!(!partitions_of(&db, "document_events").await.contains(&month_name("document_events", at(months_ago(89)))));
 
     // The leader's "partitions" task: months ahead, finished jobs moved.
     exec(&db, "INSERT INTO leader_leases (name, holder, token, expires_at) VALUES ('periodic', 'me', 7, now() + interval '1 minute')").await;
@@ -279,7 +279,9 @@ async fn the_purge_drops_months_after_the_documents_and_the_leader_keeps_partiti
             .await
             .unwrap();
     assert_eq!((queue, history), (2, 1));
-    let q = fiscenvo_asp::metrics::queue(&db, std::time::Duration::from_secs(86_400)).await.unwrap();
+    let q = fiscenvo_asp::metrics::queue(&db, std::time::Duration::from_secs(900), std::time::Duration::from_secs(600))
+        .await
+        .unwrap();
     assert!(q.partitions_ahead_days > 85.0, "{}", q.partitions_ahead_days);
     let text = env.st.metrics.render("worker", Some(q));
     assert!(text.contains("asp_partitions_ahead_days "), "{text}");

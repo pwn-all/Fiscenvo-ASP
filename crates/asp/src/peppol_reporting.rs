@@ -36,15 +36,23 @@ pub async fn record_tx_in(
     Ok(())
 }
 
-/// Records an incoming transmission that has no end user (an MLS).
-pub async fn record_rx_in(conn: &mut sqlx::PgConnection, peer: &str, h: &Header) -> Result<(), sqlx::Error> {
+/// Records an incoming transmission that has no end user (an MLS). Per SPOG on MLS 1.0.0 §10–10.1, MLS
+/// messages are included in TSR (with `SenderCountry` from the MLS SBDH `COUNTRY_C1` and `ReceiverCountry` set to
+/// this service provider's country) and excluded from EUSR (`end_user` is NULL).
+pub async fn record_rx_in(
+    conn: &mut sqlx::PgConnection,
+    peer: &str,
+    h: &Header,
+    c4_country: &str,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO transmissions (direction, other_ap, doctype, process, c1_country) VALUES ('rx', $1, $2, $3, $4)",
+        "INSERT INTO transmissions (direction, other_ap, doctype, process, c1_country, c4_country) VALUES ('rx', $1, $2, $3, $4, $5)",
     )
     .bind(peer)
     .bind(h.document_type.uri())
     .bind(h.process.uri())
     .bind(&h.country_c1)
+    .bind(c4_country)
     .execute(conn)
     .await?;
     Ok(())

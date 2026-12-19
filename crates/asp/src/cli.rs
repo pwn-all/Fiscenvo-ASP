@@ -19,7 +19,7 @@ pub const USAGE: &str = "usage: (and the partner and account commands below)
   fiscenvo-asp participant-migrate-in <participant-id> <key-file>   (after verifying the TIN)
   fiscenvo-asp participant-migrate-finish <participant-id> <new-smp-url>   (old SMP after DNS cutover)
   fiscenvo-asp report-preview <YYYY-MM>   (prints that month's Peppol TSR and EUSR without sending them)
-  fiscenvo-asp document-retry <document-id>   (sends or reports again a document whose attempts ran out)
+  fiscenvo-asp document-retry <document-id> [--confirm-c5-missing]   (retries a failed send/report/withdraw, resubmits a C5-rejected TDD as TDT-006=R, reconciles a pending receipt, or with --confirm-c5-missing retries an overdue missing-C5-MLS TDD after status reconciliation)
   fiscenvo-asp keygen            (prints a random 32-byte base64 value for ARCHIVE_KEYS / API_KEY_PEPPER)
   fiscenvo-asp --version         (prints the version)
   fiscenvo-asp fake-peer         (development only: a stand-in corner 5 / access point, see docs/OPERATIONS.md)";
@@ -95,13 +95,28 @@ pub async fn command(st: &AppState, cmd: &str, args: &[String]) -> Result<(), St
             println!("{tsr}\n{eusr}");
             Ok(())
         }
-        ("document-retry", [id]) => {
-            let id = Uuid::parse_str(id).map_err(|_| "document id is a UUID".to_string())?;
-            let queued = crate::pipeline::retry(st, id).await.map_err(|e| e.to_string())?;
-            if queued.is_empty() {
-                return Err("nothing to retry: the document has no failed sending (before delivery) or FTA report, or its job is still running".into());
+        ("document-retry", [_]) | ("document-retry", [_, _]) => {
+            let (id_str, confirm_c5_missing) = match args {
+                [id] => (id.as_str(), false),
+                [id, flag] if flag == "--confirm-c5-missing" => (id.as_str(), true),
+                [flag, id] if flag == "--confirm-c5-missing" => (id.as_str(), true),
+                _ => return Err("usage: fiscenvo-asp document-retry <document-id> [--confirm-c5-missing]".into()),
+            };
+            let id = Uuid::parse_str(id_str).map_err(|_| "document id is a UUID".to_string())?;
+            let outcome = crate::pipeline::retry_with(st, id, confirm_c5_missing).await.map_err(|e| e.to_string())?;
+            if outcome.queued.is_empty() {
+                if outcome.needs_c5_confirmation {
+                    return Err(
+                        "document has an overdue Tax Data Document awaiting C5 MLS past MLS_DEADLINE_MINUTES; reconcile C5 status first (UAE DCTCE SA §§3.2.2/4.2.2/5.2.2/7.2.2), then re-run with --confirm-c5-missing to mint a fresh attempt"
+                            .into(),
+                    );
+                }
+                return Err(
+                    "nothing to retry: the document has no failed sending (before delivery), failed or C5-rejected Tax Data Document (TDT-006=R), or failed/rejected Withdraw TDD (TDT-006=W), or its job is still running"
+                        .into(),
+                );
             }
-            println!("{id}: {} queued again", queued.join(" and "));
+            println!("{id}: {} queued again", outcome.queued.join(" and "));
             Ok(())
         }
         ("sml-smp-register" | "sml-smp-read" | "sml-smp-update", [ip]) => {

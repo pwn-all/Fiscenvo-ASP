@@ -165,7 +165,13 @@ async fn t1499_a_backlog_shows_in_the_queue_gauges_and_drains() {
         env.submit(&a, &invoice(i), None).await;
     }
     sqlx::query("UPDATE jobs SET run_at = now() - interval '10 minutes'").execute(&env.st.db).await.unwrap();
-    let q = fiscenvo_asp::metrics::queue(&env.st.db, env.st.cfg.cluster.fta_reporting_deadline).await.unwrap();
+    let q = fiscenvo_asp::metrics::queue(
+        &env.st.db,
+        env.st.cfg.cluster.fta_reporting_deadline,
+        env.st.cfg.cluster.mls_deadline,
+    )
+    .await
+    .unwrap();
     assert!(q.ready >= 10, "send and report jobs waiting: {}", q.ready);
     assert!(q.oldest_ready_secs > 500.0, "the alert on asp_jobs_oldest_ready_seconds > 300 fires");
     let text = env.st.metrics.render("worker", Some(q));
@@ -174,7 +180,13 @@ async fn t1499_a_backlog_shows_in_the_queue_gauges_and_drains() {
         env.count("SELECT count(*) FROM jobs WHERE kind IN ('send', 'report') AND done_at IS NULL").await == 0
     })
     .await;
-    let q = fiscenvo_asp::metrics::queue(&env.st.db, env.st.cfg.cluster.fta_reporting_deadline).await.unwrap();
+    let q = fiscenvo_asp::metrics::queue(
+        &env.st.db,
+        env.st.cfg.cluster.fta_reporting_deadline,
+        env.st.cfg.cluster.mls_deadline,
+    )
+    .await
+    .unwrap();
     assert_eq!((q.dead_7d, q.oldest_ready_secs < 60.0), (0, true));
 }
 

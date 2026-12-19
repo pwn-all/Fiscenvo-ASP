@@ -65,6 +65,54 @@ fn icd(s: &str, legacy: bool) -> bool {
         || !legacy && matches!(s, "0249" | "0250" | "0251")
 }
 
+pub(crate) fn is_eas_scheme(s: &str) -> bool {
+    eas(s, false)
+}
+
+/// Submission-policy validation for cross-border Peppol participant endpoints (non-`0235`):
+/// requires a valid EAS scheme (never `0242` SPIS), 1..=50 graphic ASCII characters, and
+/// scheme-specific length/checksum rules for major fixed-format ISO 6523 ICD schemes (e.g.
+/// `0088` GS1 GLN requires exact 13 ASCII digits plus valid GS1 Mod-10 check digit).
+pub(crate) fn valid_foreign_endpoint(scheme: &str, val: &str) -> bool {
+    if scheme == "0242"
+        || !is_eas_scheme(scheme)
+        || val.is_empty()
+        || val.len() > 50
+        || !val.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return false;
+    }
+    match scheme {
+        "0088" => val.len() == 13 && checksum(val, true),
+        "0002" => (val.len() == 9 || val.len() == 14) && digits(val),
+        "0007" => val.len() == 10 && digits(val),
+        "0106" => val.len() == 8 && digits(val),
+        "0151" => {
+            val.len() == 11
+                && digits(val)
+                && val
+                    .bytes()
+                    .zip([10, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19])
+                    .map(|(b, w)| i32::from(b - b'0') * w)
+                    .sum::<i32>()
+                    % 89
+                    == 10
+        }
+        "0184" => val.len() == 10 && val.strip_prefix("DK").is_some_and(digits),
+        "0192" => val.len() == 9 && checksum(val, false),
+        "0201" => val.len() == 6 && val.bytes().all(|b| b.is_ascii_alphanumeric()),
+        "0208" => {
+            val.len() == 10
+                && digits(val)
+                && val.starts_with(['0', '1'])
+                && val[..8].parse::<u32>().is_ok_and(|n| val[8..].parse() == Ok(97 - n % 97))
+        }
+        "0210" | "9907" => italian_tax(val),
+        "0211" | "9906" => italian_vat_digits(val.strip_prefix("IT").or_else(|| val.strip_prefix("it")).unwrap_or(val)),
+        _ => true,
+    }
+}
+
 fn eas(s: &str, legacy: bool) -> bool {
     s.len() == 4
         && digits(s)
@@ -221,6 +269,10 @@ fn italian_tax(s: &str) -> bool {
 }
 fn italian_vat(s: &str) -> bool {
     let Some(n) = s.strip_prefix("IT").or_else(|| s.strip_prefix("it")) else { return true };
+    italian_vat_digits(n)
+}
+
+fn italian_vat_digits(n: &str) -> bool {
     n.len() == 11
         && digits(n)
         && n.bytes()
@@ -550,6 +602,18 @@ fn identifier_check_digits() {
     assert!(!italian_vat("IT00743110158") && !italian_vat("IT0074311015") && !italian_vat("ITABCDEFGHIJK"));
     assert!(italian_tax("00743110157") && italian_tax("RSSMRA85T10A562S"));
     assert!(!italian_tax("RSSMRA85T10A56") && !italian_tax("1SSMRA85T10A562S") && !italian_tax("RSSMRA85T1XA562S"));
+    // Cross-border submission policy (`valid_foreign_endpoint`) enforces strict 11-digit Italian VAT check
+    // with or without IT/it prefix for 0211 and 9906, rejecting bogus short values like 0211:0 / 9906:0.
+    assert!(valid_foreign_endpoint("0211", "IT00743110157"));
+    assert!(valid_foreign_endpoint("0211", "it00488410010"));
+    assert!(valid_foreign_endpoint("0211", "00743110157"));
+    assert!(!valid_foreign_endpoint("0211", "0"));
+    assert!(!valid_foreign_endpoint("9906", "0"));
+    assert!(!valid_foreign_endpoint("0211", "00743110158"));
+    assert!(!valid_foreign_endpoint("0211", "IT00743110158"));
+    assert!(!valid_foreign_endpoint("0211", "XX00743110157"));
+    assert!(!valid_foreign_endpoint("0211", "0074311015"));
+    assert!(italian_vat_digits("00743110157") && !italian_vat_digits("0") && !italian_vat_digits("00743110158"));
     // Payment means (UNCL4461 subset of the releases).
     assert!(payment("30") && payment("58") && payment("ZZZ") && payment("Z01"));
     assert!(!payment("0") && !payment("030") && !payment("69") && !payment("99") && !payment("Z09"));

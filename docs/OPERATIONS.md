@@ -113,9 +113,9 @@ docker compose --env-file secrets/.env.dev --profile dev up --build
 `fiscenvo-asp migrate` applies the migrations under an advisory lock it polls, so several processes may start at
 once; one that waits logs "waiting for another process's migrations" every 10 s and gives up after 15 minutes
 (start it again once the other is done). Migrations of a later release are left alone, so the previous release
-still starts on the newer schema (a rolling upgrade, a rollback). Migrations 0010, 0012, 0015, 0016, 0018 and 0026 build indexes (on `documents`, `clients`, `participants`, `jobs`) with
+still starts on the newer schema (a rolling upgrade, a rollback). Migrations 0010, 0012, 0015, 0016, 0018, 0026, 0028, 0029, 0031 and 0033 build indexes (on `documents`, `clients`, `participants`, `jobs`) with
 `CREATE INDEX CONCURRENTLY`: writes go on, and the build waits for transactions older than itself (a long report
-query delays it). 0011 and 0017 then swap indexes and check a foreign key with `lock_timeout` set (a lock they wait
+query delays it). After applying schema migrations, `fiscenvo-asp migrate` runs idempotent bounded 5 000-row per-transaction online backfills for the PASR columns without holding any `ALTER TABLE` lock. 0011 and 0017 then swap indexes and check a foreign key with `lock_timeout` set (a lock they wait
 for longer than 5 s fails them; run `migrate` again). 0017 locks several tables in one transaction, so on a live
 database it can also meet a worker locking them the other way round: PostgreSQL then cancels one of the two
 (`deadlock detected`); the migration rolls back whole, run `migrate` again. Migrations from 0019 on lock one
@@ -139,8 +139,27 @@ issuer, kind and number were stored from that day until 0007 was applied (a data
 0007 on or after that day; the published repository has 0007 to 0018 from its first commit); otherwise a failure means a long
 transaction or a lock timeout, and running `migrate` again completes it. To look for duplicates: `SELECT lower(sender), kind, number, count(*) FROM documents WHERE direction = 'outbound' AND
 state <> 'rejected' AND number IS NOT NULL AND created_at >= '2026-12-16' GROUP BY 1, 2, 3 HAVING count(*) > 1`.
-Never edit a tax record to make an index build. Before creating the first partner or sandbox account, roll every
-worker to this release (docs/DEPLOYMENT.md).
+Never edit a tax record to make an index build. When upgrading from a pre-PASR release (migration `0026` or earlier),
+raise `RETENTION_YEARS` to at least `7` (including `deploy/k8s/config.yaml`), set `MLS_TYPE=ALWAYS_SEND` and
+`FTA_C5_CONFIRMATION=mls` in production, and run `fiscenvo-asp migrate`. To prevent pre-PASR `asp-worker` replicas
+from dead-lettering automatic `report_withdraw` jobs during a rolling upgrade, either set `ENABLE_TDD_WITHDRAW=false`
+while rolling `asp-ap` and `asp-worker` (once no pre-PASR worker is running, run `fiscenvo-asp migrate` again so the
+idempotent backfill records `mls_sent_at` for any inbound MLS sent by a pre-PASR worker during the roll, then flip
+`ENABLE_TDD_WITHDRAW=true` and run `fiscenvo-asp document-retry <id>` for any rows with `tdd_withdraw_requested_at IS NOT NULL AND tdd_withdraw_sent_at IS NULL`),
+or roll **all** `asp-worker` replicas strictly before rolling `asp-ap` (and run `document-retry` for any pre-PASR
+`mls_rejected` outbound document that already has a TDD receipt and no Withdraw TDD). Do not issue W/R lifecycle retries
+(`document-retry` resubmissions or withdrawals) until every worker is on the new binary, and before rolling back to a
+pre-PASR binary set `ENABLE_TDD_WITHDRAW=false` and drain any open `report_withdraw` or resubmitted `tdd-r-*`/`tdd-w-*`
+jobs first.
+Sites upgrading from historical `MLS_TYPE=FAILURE_ONLY` with pre-cutover domestic rows still in `state = 'sent'`
+(where receivers were asked not to send positive MLS) should run once after migration so `asp_mls_overdue` does not
+page on those historical rows:
+
+```sql
+UPDATE documents SET positive_mls_expected = false WHERE direction = 'outbound' AND state = 'sent' AND created_at < '<cutover>';
+```
+
+Before creating the first partner or sandbox account, roll every worker to this release (docs/DEPLOYMENT.md).
 
 ## Connecting Fiscenvo
 
@@ -250,7 +269,7 @@ Peppol AP and SMP certificates are valid for a limited time and must be renewed 
 ## Encryption key rotation (`ARCHIVE_KEYS`)
 
 Prepend a new key (`k2:<new>,k1:<old>`) and restart: new data is sealed with `k2`, old data still opens with `k1`.
-Keep every key as long as data sealed with it is retained (5+ years). Re-sealing old rows with the new key is not
+Keep every key as long as data sealed with it is retained (7+ years per UAE PASR Annexure Item 5). Re-sealing old rows with the new key is not
 automated yet. `API_KEY_PEPPER` cannot rotate without reissuing every API key.
 
 ## Backups and restore
@@ -263,15 +282,17 @@ automated yet. `API_KEY_PEPPER` cannot rotate without reissuing every API key.
   quota slots, shared cache) are not in backups and need not be.
 * Back up the **keys separately** from the database (secrets manager / KMS): a database backup is useless without
   `ARCHIVE_KEYS`, and leaked backups are useless without them.
-* Clients can export their own archive at any time (`GET /v1/archive/export`), e.g. for their own 5-year storage.
+* Clients can export their own archive at any time (`GET /v1/archive/export`), e.g. for their own 7-year storage.
 
 ## Retention
 
-`RETENTION_YEARS` (default 5) sets `retain_until`. UAE rules: Tax Procedures Executive Regulation (Cabinet
-Decision 74/2023) Art. 3: 5 years after the tax period, 7 for real estate, longer during audits or disputes; the
-VAT Executive Regulation Art. 71(2) keeps **15 years** for real-estate records. MD 243/2025 Art. 11 (as amended by
-MD 197/2026) ties e-invoice retention to the Tax Procedures Law period. Purging (`PURGE_EXPIRED=true`) deletes
-documents after `retain_until`; leave it off until the retention policy per client is settled.
+`RETENTION_YEARS` (default and minimum `7` per UAE PASR Annexure Item 5, covering ASP transaction logs, business
+documents, acknowledgements, and MLS with timestamps) sets `retain_until`. UAE statutory rules also include Tax
+Procedures Executive Regulation (Cabinet Decision 74/2023) Art. 3 (5 years after the tax period, 7 for real estate,
+longer during audits or disputes) and VAT Executive Regulation Art. 71(2) (**15 years** for real-estate records).
+MD 243/2025 Art. 11 (as amended by MD 197/2026) ties e-invoice retention to the Tax Procedures Law period. Purging
+(`PURGE_EXPIRED=true`) deletes documents after `retain_until`; leave it off until the retention policy per client is
+settled.
 
 Sandbox documents are no tax records: they are kept `SANDBOX_RETENTION_DAYS` (default 30) and the leader removes
 them every hour with their objects and events, whatever `PURGE_EXPIRED` says (`fiscenvo-asp sandbox-cleanup` runs it
@@ -306,7 +327,8 @@ the region per client in the contract.
   OCSP, by CRL, soft-failed; latency histograms (`asp_validate_seconds`, `asp_as4_build_seconds`,
   `asp_as4_send_seconds`, `asp_as4_receive_seconds`, `asp_job_seconds{kind}`). Workers add the cluster-wide queue:
   `asp_jobs_due`, `asp_jobs_ready`, `asp_jobs_running`, `asp_jobs_oldest_ready_seconds`, `asp_jobs_dead`,
-  `asp_partitions_ahead_days`, `asp_fta_reports_overdue` (take the max across workers, not the sum). Every listener
+  `asp_partitions_ahead_days`, `asp_fta_reports_overdue`, `asp_mls_overdue` (take the max across workers, not the
+  sum). Every listener
   counts `asp_connections_refused_total` and `asp_slow_clients_cut_total`; `asp_documents_late_total` counts
   submissions after the 14-Business-Day transmission deadline. Sandbox documents count in none of the document
   counters (`asp_documents_*`): they are no tax records.
@@ -320,11 +342,12 @@ the region per client in the contract.
 * Alert on: `asp_jobs_dead > 0`; `asp_jobs_oldest_ready_seconds > 300` (workers too few or stuck); `sum(asp_leader)
   != 1` for 5 minutes; `asp_job_lease_expiries_total` rising (workers dying); `asp_as4_send_failed_total` rising;
   `asp_revocation_soft_failed_total > 0` in production (should be impossible); `fta_state = failed` documents;
-  `asp_fta_reports_overdue > 0` (reports not confirmed within `FTA_REPORTING_DEADLINE_HOURS`);
+  `asp_fta_reports_overdue > 0` (pending TDD submissions or withdrawals not delivered to corner 5 within `FTA_REPORTING_DEADLINE_MINUTES`, default 15 min per
+  UAE PASR Annexure Items 2–4); `asp_mls_overdue > 0` (documents awaiting or missing an MLS past
+  `MLS_DEADLINE_MINUTES`, default 10 min per UAE PASR Annexure Item 1);
   `asp_partitions_ahead_days < 31` (the leader has not created partitions ahead); `asp_slow_clients_cut_total` or
   `asp_connections_refused_total` rising fast (a slow-client or connection flood);
-  certificates expiring within 30 days; MLS not received for sent documents after 25 minutes (Peppol MLS SLA,
-  mandatory from 2027-03-31).
+  certificates expiring within 30 days.
 * JSON submissions (docs/JSON-INVOICES.md) need nothing to configure. They cost CPU in the API: reading the JSON
   and writing its UBL (bounded by `MAX_DOCUMENT_BYTES` and `REQUEST_TIMEOUT_SECS`, off the async runtime), and for a
   document the rules refuse, up to 120 validations of cut-down copies to name the field (only for bodies up to
@@ -367,14 +390,22 @@ answers again after an outage, everything waiting for it is due at once instead 
   documents are reported once service is restored (check `fta_state = pending` and the jobs table).
 * **Our AP down:** senders retry; after restore, check `jobs` for `send` jobs that ran out of attempts
   (`last_error`, `done_at`).
-* **A document whose attempts ran out** (`state` or `fta_state` `failed`, the job a dead letter): once the
-  receiver or corner 5 answers again, `fiscenvo-asp document-retry <document-id>` moves a sending that failed
-  before delivery back to `validated` and an FTA report that failed back to `pending`, with an event and a webhook,
-  and queues the job again (in one transaction). A receiver's earlier signed refusal of the same message stays recorded
-  (`peer_refusals`, kept with the document): if it then answers EBMS:4001, the document fails again with that
-  reason. A document already delivered, an FTA report corner 5 already gave its receipt for, one rejected by its
-  receiver's MLS after delivery, or one whose job is still running is left alone (the command says so). Inserting
-  a job by hand does not leave `failed`.
+* **A document whose attempts ran out or whose TDD was rejected by corner 5** (`state` or `fta_state` `failed`, or
+  `fta_state = rejected`): once the receiver or corner 5 answers again, `fiscenvo-asp document-retry <document-id>`
+  moves a sending that failed before delivery back to `validated`, moves an FTA report that failed back to `pending`,
+  reconciles any durable `peer_acceptances` receipt, or (for an authenticated corner-5 MLS rejection `fta_state = rejected`
+  or rejected Withdraw TDD, even if the synchronous AS4 receipt was lost) preserves the prior attempt immutably in
+  `tdd_attempts`, increments `tdd_attempt`/`tdd_withdraw_attempt` and queues a fresh Resubmit TDD (`TDT-006=R`) or
+  Withdraw TDD (`TDT-006=W`) with a new SBDH `InstanceIdentifier` (UAE DCTCE SA 1.0.5 §3.2.1/§4.2.1/§5.2.1/§7.2.1),
+  each with an event and a webhook in one transaction. For an overdue `fta_state = 'reported'` document awaiting a
+  missing C5 MLS past `MLS_DEADLINE_MINUTES` (UAE DCTCE SA §§3.2.2/4.2.2/5.2.2/7.2.2), reconcile status with corner 5
+  first and then pass `--confirm-c5-missing` (`fiscenvo-asp document-retry <document-id> --confirm-c5-missing`), which
+  records an audited operator confirmation note before minting a fresh attempt. When C3 rejects an outbound document
+  via MLS `RE` after its TDD was already submitted or dispatched, a Withdraw TDD (`TDT-006=W`) is queued automatically
+  (`fta_state = withdrawn` once C5 confirms). A receiver's earlier signed refusal of the same message stays recorded
+  (`peer_refusals`, kept with the document): if it then answers EBMS:4001, the document fails again with that reason.
+  A document already delivered, one rejected by its receiver's MLS after delivery (sending is not retried), or one
+  whose job is still running is left alone (the command says so). Inserting a job by hand does not leave `failed`.
 * **A worker or node lost:** nothing to do; its jobs are taken over when their leases expire and the leader lease
   moves to another worker (`asp_leader_terms_total`). If every worker is down, the queue grows
   (`asp_jobs_oldest_ready_seconds`) and drains when they return.

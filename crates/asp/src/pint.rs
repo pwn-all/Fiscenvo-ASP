@@ -7,7 +7,7 @@
 //!
 //! See docs/ARCHITECTURE.md for the release differences and the differential tests.
 
-mod codes;
+pub(crate) mod codes;
 mod groups;
 mod money;
 mod parties;

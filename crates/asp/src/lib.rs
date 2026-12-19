@@ -175,10 +175,269 @@ pub async fn migrate_with(pool: &PgPool, target: Option<i64>, wait: std::time::D
         Some(v) => MIGRATOR.run_to(v, &mut *conn).await,
         None => MIGRATOR.run(&mut *conn).await,
     };
+    let ran = match ran {
+        Ok(()) if target.is_none_or(|v| v >= 32) => backfill_pasr_batched(&mut conn).await,
+        Ok(()) => Ok(()),
+        Err(x) => Err(e(&x)),
+    };
     // Close the session now so the advisory lock is released before returning (close_on_drop still covers early
     // returns and cancelled futures).
     let _ = conn.close().await;
-    ran.map_err(|x| e(&x))
+    ran
+}
+
+/// Online, idempotent, bounded batched backfills (at most 5 000 rows per transaction, `lock_timeout = '5s'`)
+/// for the UAE PASR / DCTCE columns introduced in migrations 0030–0032. Runs outside any `ALTER TABLE` lock
+/// so live traffic is never blocked while upgrading from pre-PASR schemas.
+async fn backfill_pasr_batched(conn: &mut sqlx::PgConnection) -> Result<(), String> {
+    use sqlx::Connection;
+    const BATCHES: &[(&str, &str)] = &[
+        (
+            "7-year retention floor",
+            "WITH batch AS (
+                 SELECT id FROM documents
+                  WHERE NOT sandbox
+                    AND NOT (direction = 'outbound' AND state = 'rejected')
+                    AND retain_until < created_at + interval '2562 days'
+                  LIMIT 5000
+             )
+             UPDATE documents d
+                SET retain_until = d.created_at + interval '2562 days'
+               FROM batch
+              WHERE d.id = batch.id",
+        ),
+        (
+            "positive_mls_expected",
+            "WITH batch AS (
+                 SELECT id FROM documents
+                  WHERE positive_mls_expected
+                    AND (NOT lower(receiver) LIKE '0235:%' OR report_only)
+                  LIMIT 5000
+             )
+             UPDATE documents d
+                SET positive_mls_expected = false
+               FROM batch
+              WHERE d.id = batch.id",
+        ),
+        (
+            "inbound mls_sent_at",
+            "WITH batch AS (
+                 SELECT d.id,
+                        coalesce(pa.accepted_at, j.done_at, jh.done_at) AS sent_at,
+                        pa.outcome
+                   FROM documents d
+                   LEFT JOIN LATERAL (
+                        SELECT accepted_at, substring(transmission from 5) AS outcome
+                          FROM peer_acceptances
+                         WHERE ref_id = d.id AND transmission LIKE 'mls-%'
+                         ORDER BY accepted_at ASC
+                         LIMIT 1
+                   ) pa ON true
+                   LEFT JOIN LATERAL (
+                        SELECT done_at
+                          FROM jobs
+                         WHERE kind = 'mls' AND ref_id = d.id AND done_at IS NOT NULL AND last_error IS NULL
+                         ORDER BY id DESC
+                         LIMIT 1
+                   ) j ON pa.accepted_at IS NULL
+                   LEFT JOIN LATERAL (
+                        SELECT done_at
+                          FROM job_history
+                         WHERE kind = 'mls' AND ref_id = d.id AND done_at IS NOT NULL AND last_error IS NULL
+                         ORDER BY done_at DESC
+                         LIMIT 1
+                   ) jh ON pa.accepted_at IS NULL AND j.done_at IS NULL
+                  WHERE d.direction = 'inbound'
+                    AND NOT d.sandbox
+                    AND d.mls_sent_at IS NULL
+                    AND NOT EXISTS (SELECT 1 FROM jobs oj WHERE oj.kind = 'mls' AND oj.ref_id = d.id AND oj.done_at IS NULL)
+                    AND coalesce(pa.accepted_at, j.done_at, jh.done_at) IS NOT NULL
+                  LIMIT 5000
+             )
+             UPDATE documents d
+                SET mls_sent_at = batch.sent_at,
+                    mls_outcome = coalesce(d.mls_outcome, batch.outcome)
+               FROM batch
+              WHERE d.id = batch.id",
+        ),
+        (
+            "inbound mls_required",
+            "WITH batch AS (
+                 SELECT d.id FROM documents d
+                  WHERE d.direction = 'inbound'
+                    AND NOT d.sandbox
+                    AND NOT d.mls_required
+                    AND d.mls_sent_at IS NULL
+                    AND (d.state = 'rejected'
+                         OR EXISTS (SELECT 1 FROM jobs j WHERE j.kind = 'mls' AND j.ref_id = d.id AND j.done_at IS NULL))
+                  LIMIT 5000
+             )
+             UPDATE documents d
+                SET mls_required = true
+               FROM batch
+              WHERE d.id = batch.id",
+        ),
+        (
+            "tdd_withdraw_mls_rejected",
+            "WITH batch AS (
+                 SELECT d.id FROM documents d
+                  WHERE d.tdd_withdraw IS NOT NULL
+                    AND d.fta_state = 'rejected'
+                    AND NOT d.tdd_withdraw_mls_rejected
+                    AND EXISTS (
+                        SELECT 1 FROM tdd_attempts a
+                         WHERE a.document_id = d.id
+                           AND a.kind = 'W'
+                           AND a.instance_id = d.tdd_withdraw_instance_id
+                           AND a.mls_code = 'RE'
+                    )
+                  LIMIT 5000
+             )
+             UPDATE documents d
+                SET tdd_withdraw_mls_rejected = true
+               FROM batch
+              WHERE d.id = batch.id",
+        ),
+        (
+            "tdd_withdraw_requested_at",
+            "WITH batch AS (
+                 SELECT d.id FROM documents d
+                  WHERE d.direction = 'outbound'
+                    AND d.mls_rejected
+                    AND d.fta_state NOT IN ('not_required', 'withdrawn')
+                    AND d.tdd_withdraw_requested_at IS NULL
+                    AND (d.tdd_withdraw IS NOT NULL
+                         OR EXISTS (SELECT 1 FROM jobs j WHERE j.kind = 'report_withdraw' AND j.ref_id = d.id AND j.done_at IS NULL))
+                  LIMIT 5000
+             )
+             UPDATE documents d
+                SET tdd_withdraw_requested_at = coalesce(d.tdd_withdraw_dispatched_at, d.updated_at, d.created_at)
+               FROM batch
+              WHERE d.id = batch.id",
+        ),
+        (
+            "tdd_attempts (S/F/R)",
+            "WITH batch AS (
+                 SELECT d.id,
+                        d.tdd_attempt,
+                        CASE
+                            WHEN d.tdd_attempt > 0 THEN 'R'
+                            WHEN d.direction = 'inbound' AND d.state = 'rejected' THEN 'F'
+                            ELSE 'S'
+                        END AS kind,
+                        CASE
+                            WHEN d.tdd_attempt = 0 THEN 'tdd'
+                            ELSE 'tdd-r-' || d.tdd_attempt
+                        END AS tx_key,
+                        d.tdd_instance_id,
+                        coalesce(d.tdd_as4_message_id, pa.as4_message_id) AS as4_message_id,
+                        coalesce(d.tdd_ref_digests, pa.ref_digests) AS ref_digests,
+                        coalesce(d.tdd_peer_ap, pa.peer_ap) AS peer_ap,
+                        d.tdd,
+                        d.tdd_receipt,
+                        coalesce(d.tdd_dispatched_at, d.tdd_sent_at, pa.accepted_at, d.created_at) AS dispatched_at,
+                        coalesce(d.tdd_sent_at, pa.accepted_at) AS sent_at,
+                        CASE
+                            WHEN d.fta_mls_rejected THEN 'RE'
+                            WHEN d.fta_state = 'accepted' AND d.tdd_withdraw IS NULL THEN 'AP'
+                            ELSE NULL
+                        END AS mls_code,
+                        d.created_at
+                   FROM documents d
+                   LEFT JOIN peer_acceptances pa
+                     ON pa.ref_id = d.id
+                    AND pa.transmission = CASE WHEN d.tdd_attempt = 0 THEN 'tdd' ELSE 'tdd-r-' || d.tdd_attempt END
+                  WHERE d.tdd IS NOT NULL
+                    AND d.tdd_instance_id IS NOT NULL
+                    AND NOT EXISTS (
+                        SELECT 1 FROM tdd_attempts a
+                         WHERE (a.document_id = d.id
+                                AND a.transmission_key = CASE WHEN d.tdd_attempt = 0 THEN 'tdd' ELSE 'tdd-r-' || d.tdd_attempt END)
+                            OR a.instance_id = d.tdd_instance_id
+                    )
+                  LIMIT 5000
+             )
+             INSERT INTO tdd_attempts (
+                 document_id, attempt_no, kind, transmission_key, instance_id,
+                 as4_message_id, ref_digests, peer_ap, xml, receipt,
+                 dispatched_at, sent_at, mls_code, created_at
+             )
+             SELECT id, tdd_attempt, kind, tx_key, tdd_instance_id,
+                    as4_message_id, ref_digests, peer_ap, tdd, tdd_receipt,
+                    dispatched_at, sent_at, mls_code, created_at
+               FROM batch
+             ON CONFLICT DO NOTHING",
+        ),
+        (
+            "tdd_attempts (W)",
+            "WITH batch AS (
+                 SELECT d.id,
+                        d.tdd_withdraw_attempt,
+                        CASE
+                            WHEN d.tdd_withdraw_attempt = 0 THEN 'tdd-w'
+                            ELSE 'tdd-w-' || d.tdd_withdraw_attempt
+                        END AS tx_key,
+                        d.tdd_withdraw_instance_id,
+                        coalesce(d.tdd_withdraw_as4_message_id, pa.as4_message_id) AS as4_message_id,
+                        coalesce(d.tdd_withdraw_ref_digests, pa.ref_digests) AS ref_digests,
+                        coalesce(d.tdd_withdraw_peer_ap, pa.peer_ap) AS peer_ap,
+                        d.tdd_withdraw,
+                        d.tdd_withdraw_receipt,
+                        coalesce(d.tdd_withdraw_dispatched_at, d.tdd_withdraw_sent_at, pa.accepted_at, d.updated_at, d.created_at) AS dispatched_at,
+                        coalesce(d.tdd_withdraw_sent_at, pa.accepted_at) AS sent_at,
+                        CASE
+                            WHEN d.tdd_withdraw_mls_rejected THEN 'RE'
+                            WHEN d.fta_state = 'withdrawn' THEN 'AP'
+                            ELSE NULL
+                        END AS mls_code,
+                        coalesce(d.tdd_withdraw_requested_at, d.updated_at, d.created_at) AS created_at
+                   FROM documents d
+                   LEFT JOIN peer_acceptances pa
+                     ON pa.ref_id = d.id
+                    AND pa.transmission = CASE WHEN d.tdd_withdraw_attempt = 0 THEN 'tdd-w' ELSE 'tdd-w-' || d.tdd_withdraw_attempt END
+                  WHERE d.tdd_withdraw IS NOT NULL
+                    AND d.tdd_withdraw_instance_id IS NOT NULL
+                    AND NOT EXISTS (
+                        SELECT 1 FROM tdd_attempts a
+                         WHERE (a.document_id = d.id
+                                AND a.transmission_key = CASE WHEN d.tdd_withdraw_attempt = 0 THEN 'tdd-w' ELSE 'tdd-w-' || d.tdd_withdraw_attempt END)
+                            OR a.instance_id = d.tdd_withdraw_instance_id
+                    )
+                  LIMIT 5000
+             )
+             INSERT INTO tdd_attempts (
+                 document_id, attempt_no, kind, transmission_key, instance_id,
+                 as4_message_id, ref_digests, peer_ap, xml, receipt,
+                 dispatched_at, sent_at, mls_code, created_at
+             )
+             SELECT id, tdd_withdraw_attempt, 'W', tx_key, tdd_withdraw_instance_id,
+                    as4_message_id, ref_digests, peer_ap, tdd_withdraw, tdd_withdraw_receipt,
+                    dispatched_at, sent_at, mls_code, created_at
+               FROM batch
+             ON CONFLICT DO NOTHING",
+        ),
+    ];
+    for &(name, sql) in BATCHES {
+        let mut total = 0u64;
+        loop {
+            let mut tx = conn.begin().await.map_err(|e| format!("backfill {name}: {e}"))?;
+            sqlx::query("SET LOCAL lock_timeout = '5s'")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| format!("backfill {name}: {e}"))?;
+            let n =
+                sqlx::query(sql).execute(&mut *tx).await.map_err(|e| format!("backfill {name}: {e}"))?.rows_affected();
+            tx.commit().await.map_err(|e| format!("backfill {name}: {e}"))?;
+            total += n;
+            if n == 0 {
+                break;
+            }
+        }
+        if total > 0 {
+            tracing::info!(backfill = name, rows = total, "online PASR backfill completed");
+        }
+    }
+    Ok(())
 }
 
 /// Checks that every migration this binary knows is applied and succeeded. Extra migrations of a newer release
@@ -388,8 +647,11 @@ async fn readyz(State(st): State<AppState>) -> impl IntoResponse {
 }
 
 async fn metrics_text(State(st): State<AppState>) -> impl IntoResponse {
-    let queue =
-        if st.service.runs_jobs() { metrics::queue(&st.db, st.cfg.cluster.fta_reporting_deadline).await } else { None };
+    let queue = if st.service.runs_jobs() {
+        metrics::queue(&st.db, st.cfg.cluster.fta_reporting_deadline, st.cfg.cluster.mls_deadline).await
+    } else {
+        None
+    };
     let mut out = st.metrics.render(st.service.name(), queue);
     let mut certs = vec![("ap", &st.ap_cert)];
     if let Some(s) = &st.smp {

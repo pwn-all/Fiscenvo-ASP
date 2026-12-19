@@ -17,6 +17,7 @@ pub const INBOUND: &str = "inbound";
 /// Job kinds and their attempt budgets (backoff doubles from 30 s up to 6 h between attempts).
 pub const JOB_SEND: (&str, i32) = ("send", 14);
 pub const JOB_REPORT: (&str, i32) = ("report", 40);
+pub const JOB_REPORT_WITHDRAW: (&str, i32) = ("report_withdraw", 40);
 pub const JOB_MLS: (&str, i32) = ("mls", 14);
 pub const JOB_WEBHOOK: (&str, i32) = ("webhook", 15);
 pub const JOB_SMP_REGISTER: (&str, i32) = ("smp_register", 12);
@@ -39,7 +40,7 @@ pub fn priority(kind: &str) -> i16 {
     match kind {
         "mls" | "sim_mls" => 0,
         "send" => 1,
-        "report" | "sim_fta" => 2,
+        "report" | "report_withdraw" | "sim_fta" => 2,
         "webhook" | "smp_register" | "smp_delete" => 3,
         _ => 5,
     }
@@ -119,6 +120,20 @@ pub async fn transition_in(
     fta_state: Option<&str>,
     detail: Option<&str>,
 ) -> Result<(), sqlx::Error> {
+    transition_in_with(conn, st, id, state, fta_state, detail, false).await
+}
+
+/// [`transition_in`] with optional `allow_withdraw_reject_override`: when true, an authenticated corner-5 MLS
+/// `RE` about a Withdraw TDD (`TDT-006=W`) overrides `accepted`, `reported`, and `failed` (never `withdrawn`).
+pub async fn transition_in_with(
+    conn: &mut Conn,
+    st: &AppState,
+    id: Uuid,
+    state: Option<&str>,
+    fta_state: Option<&str>,
+    detail: Option<&str>,
+    allow_withdraw_reject_override: bool,
+) -> Result<(), sqlx::Error> {
     let row: Option<(Uuid, String, String, bool)> =
         sqlx::query_as("SELECT client_id, state, fta_state, report_only FROM documents WHERE id = $1 FOR UPDATE")
             .bind(id)
@@ -128,12 +143,18 @@ pub async fn transition_in(
         return Ok(());
     };
     // Corner 5's authenticated MLS RE overrides an exhausted transport failure (`failed`) in either
-    // confirmation mode, and with FTA_C5_CONFIRMATION=receipt it also overrides the receipt-based
-    // `accepted` state (with MLS confirmation, an acceptance is corner 5's own MLS and final).
+    // confirmation mode, overrides `accepted` when `FTA_C5_CONFIRMATION=receipt`, and overrides
+    // `accepted`/`reported`/`failed` when it is an authenticated rejection of a Withdraw TDD.
     let receipt_accepts = st.cfg.cluster.c5_confirmation == crate::config::C5Confirmation::Receipt;
     let keep = |new: Option<&str>, cur: &str, is_fta: bool| {
         new.filter(|n| {
-            let overridden = is_fta && *n == "rejected" && (cur == "failed" || (receipt_accepts && cur == "accepted"));
+            let overridden = is_fta
+                && ((*n == "rejected"
+                    && (cur == "failed"
+                        || (receipt_accepts && cur == "accepted")
+                        || (allow_withdraw_reject_override
+                            && matches!(cur, "pending" | "reported" | "accepted" | "failed"))))
+                    || (*n == "withdrawn" && cur != "withdrawn"));
             rank(n) >= rank(cur) && !(rank(cur) == 4 && *n != cur && !overridden)
         })
         .map(str::to_string)
@@ -181,45 +202,170 @@ pub async fn record_event_in(
 }
 
 /// The operator's retry of a document whose sending or FTA reporting ran out of attempts (`fiscenvo-asp
-/// document-retry`), in one transaction: `failed` before any receipt goes back to `validated` with a new send job,
-/// an FTA report that `failed` back to `pending` with a new report job, each with its event and webhook; an
-/// accepted transmission whose receipt evidence is still pending reconciliation has its open job woken (or
-/// queued if none is open) immediately. The only way out of a final `failed`. The receiver's earlier refusals of
-/// the same message stay recorded (`peer_refusals`, by message: a duplicate notice then still means "refused",
-/// not "delivered"). Returns the job kinds queued or woken (none: nothing to retry).
-pub async fn retry(st: &AppState, id: Uuid) -> Result<Vec<&'static str>, sqlx::Error> {
+/// document-retry`), or whose Tax Data Document was rejected by corner 5 (`TDT-006 = "R"` Resubmit per UAE DCTCE
+/// SA 1.0.5 §3.2.1/§4.2.1/§5.2.1/§7.2.1), in one transaction: `failed` before any receipt goes back to `validated`
+/// with a new send job; an FTA report that `failed` goes back to `pending` with a new report job; a reconciled
+/// corner-5 MLS rejection (`fta_state = 'rejected'`) increments `tdd_attempt`, clears the rejected TDD and queues
+/// a fresh Resubmit TDD (`TDT-006 = "R"`); an accepted transmission whose receipt evidence is still pending
+/// reconciliation has its open job woken (or queued if none is open) immediately without resetting a business
+/// rejection. The receiver's earlier refusals of the same message stay recorded (`peer_refusals`, by message: a
+/// duplicate notice then still means "refused", not "delivered"). Returns the job kinds queued or woken (none:
+/// nothing to retry).
+/// Outcome of [`retry_with`].
+pub struct RetryOutcome {
+    pub queued: Vec<&'static str>,
+    /// True when the document has an overdue `reported` TDD awaiting C5 MLS past `MLS_DEADLINE_MINUTES` and
+    /// requires explicit operator confirmation (`--confirm-c5-missing`) before minting a fresh R/W identity.
+    pub needs_c5_confirmation: bool,
+}
+
+/// Failure modes for [`retry`] / [`retry_with`].
+#[derive(Debug, thiserror::Error)]
+pub enum RetryError {
+    #[error(transparent)]
+    Db(#[from] sqlx::Error),
+    #[error("could not read stored document payload: {0}")]
+    Blob(String),
+    #[error("{0}")]
+    InvalidResubmit(String),
+}
+
+#[derive(sqlx::FromRow)]
+struct RetryRow {
+    client_id: Uuid,
+    direction: String,
+    report_only: bool,
+    state: String,
+    fta_state: String,
+    mls_rejected: bool,
+    fta_mls_rejected: bool,
+    tdd_withdraw_mls_rejected: bool,
+    send_failed: bool,
+    report_failed: bool,
+    send_reconcile: bool,
+    report_reconcile: bool,
+    report_resubmit: bool,
+    withdraw_failed: bool,
+    withdraw_reconcile: bool,
+    withdraw_resubmit: bool,
+    overdue_needs_confirm: bool,
+    tdd_attempt: i32,
+    tdd_withdraw_attempt: i32,
+    payload: Vec<u8>,
+    tdd: Option<Vec<u8>>,
+    tdd_instance_id: Option<String>,
+    tdd_receipt: Option<Vec<u8>>,
+    tdd_peer_ap: Option<String>,
+    tdd_withdraw: Option<Vec<u8>>,
+    tdd_withdraw_instance_id: Option<String>,
+    tdd_withdraw_receipt: Option<Vec<u8>>,
+    tdd_withdraw_peer_ap: Option<String>,
+}
+
+pub async fn retry(st: &AppState, id: Uuid) -> Result<Vec<&'static str>, RetryError> {
+    Ok(retry_with(st, id, false).await?.queued)
+}
+
+pub async fn retry_with(st: &AppState, id: Uuid, confirm_c5_missing: bool) -> Result<RetryOutcome, RetryError> {
     let mut tx = st.db.begin().await?;
-    #[allow(clippy::type_complexity)]
-    let row: Option<(Uuid, bool, String, String, bool, bool, bool, bool, bool, bool)> = sqlx::query_as(
-        "SELECT client_id, report_only, state, fta_state, mls_rejected, fta_mls_rejected,
-                direction = 'outbound' AND state = 'failed' AND NOT mls_rejected AND receipt IS NULL
-                  AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'send' AND ref_id = d.id AND done_at IS NULL),
-                fta_state = 'failed' AND NOT fta_mls_rejected AND tdd_receipt IS NULL
-                  AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'report' AND ref_id = d.id AND done_at IS NULL),
-                direction = 'outbound' AND receipt IS NULL AND state NOT IN ('received', 'rejected')
-                  AND EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = d.id AND transmission = 'document'),
-                tdd_receipt IS NULL AND fta_state <> 'not_required'
+    let mls_deadline_secs = st.cfg.cluster.mls_deadline.as_secs_f64();
+    let row: Option<RetryRow> = sqlx::query_as(
+        "SELECT client_id, direction, report_only, state, fta_state, mls_rejected, fta_mls_rejected,
+                tdd_withdraw_mls_rejected,
+                (direction = 'outbound' AND state = 'failed' AND NOT mls_rejected AND receipt IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'send' AND ref_id = d.id AND done_at IS NULL)) AS send_failed,
+                (fta_state = 'failed' AND NOT fta_mls_rejected AND NOT mls_rejected AND tdd_receipt IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'report' AND ref_id = d.id AND done_at IS NULL)) AS report_failed,
+                (direction = 'outbound' AND receipt IS NULL AND state NOT IN ('received', 'rejected')
+                  AND EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = d.id AND transmission = 'document')) AS send_reconcile,
+                (tdd_receipt IS NULL AND fta_state NOT IN ('not_required', 'withdrawn')
                   AND NOT (direction = 'outbound' AND state = 'rejected')
-                  AND EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = d.id AND transmission = 'tdd')
+                  AND EXISTS (
+                      SELECT 1 FROM peer_acceptances
+                       WHERE ref_id = d.id
+                         AND transmission = CASE WHEN d.tdd_attempt = 0 THEN 'tdd' ELSE 'tdd-r-' || d.tdd_attempt END
+                  )) AS report_reconcile,
+                (((fta_state = 'rejected' AND fta_mls_rejected)
+                  OR ($3 AND fta_state = 'reported' AND tdd_receipt IS NOT NULL
+                      AND coalesce(tdd_sent_at, created_at) < now() - make_interval(secs => $2)))
+                  AND NOT mls_rejected
+                  AND NOT (direction = 'outbound' AND state = 'rejected')
+                  AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'report' AND ref_id = d.id AND done_at IS NULL)) AS report_resubmit,
+                (direction = 'outbound' AND mls_rejected
+                  AND (tdd_receipt IS NOT NULL OR tdd_peer_ap IS NOT NULL OR tdd_dispatched_at IS NOT NULL
+                       OR tdd_withdraw_requested_at IS NOT NULL
+                       OR EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = d.id AND (transmission = 'tdd' OR transmission LIKE 'tdd-r-%'))
+                       OR EXISTS (SELECT 1 FROM tdd_attempts WHERE document_id = d.id AND kind <> 'W'
+                                   AND (receipt IS NOT NULL OR dispatched_at IS NOT NULL OR mls_code IS NOT NULL)))
+                  AND tdd_withdraw_receipt IS NULL AND NOT tdd_withdraw_mls_rejected
+                  AND fta_state NOT IN ('not_required', 'withdrawn')
+                  AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'report_withdraw' AND ref_id = d.id AND done_at IS NULL)) AS withdraw_failed,
+                (direction = 'outbound' AND mls_rejected AND tdd_withdraw_receipt IS NULL
+                  AND EXISTS (
+                      SELECT 1 FROM peer_acceptances
+                       WHERE ref_id = d.id
+                         AND transmission = CASE WHEN d.tdd_withdraw_attempt = 0 THEN 'tdd-w' ELSE 'tdd-w-' || d.tdd_withdraw_attempt END
+                  )) AS withdraw_reconcile,
+                (direction = 'outbound' AND mls_rejected
+                  AND (tdd_withdraw_mls_rejected
+                       OR ($3 AND fta_state = 'reported' AND tdd_withdraw_receipt IS NOT NULL
+                           AND coalesce(tdd_withdraw_sent_at, created_at) < now() - make_interval(secs => $2)))
+                  AND fta_state NOT IN ('not_required', 'withdrawn')
+                  AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'report_withdraw' AND ref_id = d.id AND done_at IS NULL)) AS withdraw_resubmit,
+                (NOT $3 AND fta_state = 'reported' AND (
+                    (tdd_receipt IS NOT NULL AND NOT mls_rejected
+                     AND NOT (direction = 'outbound' AND state = 'rejected')
+                     AND coalesce(tdd_sent_at, created_at) < now() - make_interval(secs => $2)
+                     AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'report' AND ref_id = d.id AND done_at IS NULL))
+                    OR
+                    (direction = 'outbound' AND mls_rejected AND tdd_withdraw_receipt IS NOT NULL
+                     AND NOT tdd_withdraw_mls_rejected
+                     AND coalesce(tdd_withdraw_sent_at, created_at) < now() - make_interval(secs => $2)
+                     AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'report_withdraw' AND ref_id = d.id AND done_at IS NULL))
+                )) AS overdue_needs_confirm,
+                tdd_attempt, tdd_withdraw_attempt,
+                payload,
+                tdd, tdd_instance_id, tdd_receipt, tdd_peer_ap,
+                tdd_withdraw, tdd_withdraw_instance_id, tdd_withdraw_receipt, tdd_withdraw_peer_ap
          FROM documents d WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
+    .bind(mls_deadline_secs)
+    .bind(confirm_c5_missing)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((
+    let Some(RetryRow {
         client_id,
+        direction,
         report_only,
         mut state,
-        mut fta,
+        fta_state: mut fta,
         mls_rejected,
         fta_mls_rejected,
+        tdd_withdraw_mls_rejected,
         send_failed,
         report_failed,
         send_reconcile,
         report_reconcile,
-    )) = row
+        report_resubmit,
+        withdraw_failed,
+        withdraw_reconcile,
+        withdraw_resubmit,
+        overdue_needs_confirm,
+        tdd_attempt,
+        tdd_withdraw_attempt,
+        payload: payload_blob,
+        tdd: old_tdd,
+        tdd_instance_id: old_tdd_instance_id,
+        tdd_receipt: old_tdd_receipt,
+        tdd_peer_ap: old_tdd_peer_ap,
+        tdd_withdraw: old_tdd_withdraw,
+        tdd_withdraw_instance_id: old_tdd_withdraw_instance_id,
+        tdd_withdraw_receipt: old_tdd_withdraw_receipt,
+        tdd_withdraw_peer_ap: old_tdd_withdraw_peer_ap,
+    }) = row
     else {
-        return Ok(vec![]);
+        return Ok(RetryOutcome { queued: vec![], needs_c5_confirmation: false });
     };
     let mut queued = vec![];
     for (job, failed, reconcile, label, reset_sql) in [
@@ -237,15 +383,29 @@ pub async fn retry(st: &AppState, id: Uuid) -> Result<Vec<&'static str>, sqlx::E
             "fta_pending",
             "UPDATE documents SET fta_state = 'pending', updated_at = now() WHERE id = $1 RETURNING state, fta_state",
         ),
+        (
+            JOB_REPORT_WITHDRAW,
+            withdraw_failed,
+            withdraw_reconcile,
+            "fta_pending",
+            "UPDATE documents SET fta_state = 'pending', tdd_withdraw_requested_at = coalesce(tdd_withdraw_requested_at, now()), updated_at = now() WHERE id = $1 RETURNING state, fta_state",
+        ),
     ] {
         if !failed && !reconcile {
             continue;
         }
-        let need_reset = failed
-            || (job.0 == "send" && state == "failed" && !mls_rejected)
-            || (job.0 == "report" && fta == "failed" && !fta_mls_rejected);
+        let need_reset = (job.0 == "send" && (failed || (state == "failed" && !mls_rejected)))
+            || (job.0 == "report" && (failed || (fta == "failed" && !fta_mls_rejected)))
+            || (job.0 == "report_withdraw" && fta == "failed");
         if need_reset {
             (state, fta) = sqlx::query_as(reset_sql).bind(id).fetch_one(&mut *tx).await?;
+        } else if job.0 == "report_withdraw" {
+            sqlx::query(
+                "UPDATE documents SET tdd_withdraw_requested_at = coalesce(tdd_withdraw_requested_at, now()) WHERE id = $1",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
         }
         let woken = sqlx::query("UPDATE jobs SET run_at = now() WHERE kind = $1 AND ref_id = $2 AND done_at IS NULL")
             .bind(job.0)
@@ -259,6 +419,8 @@ pub async fn retry(st: &AppState, id: Uuid) -> Result<Vec<&'static str>, sqlx::E
         let now = Current { client_id, state: &state, fta_state: &fta, report_only };
         let detail = if reconcile && !need_reset {
             "evidence reconciliation woken by the operator"
+        } else if job.0 == "report_withdraw" && !need_reset {
+            "Withdraw Tax Data Document (TDT-006=W) queued by the operator"
         } else {
             "retried by the operator after the attempts ran out"
         };
@@ -266,9 +428,153 @@ pub async fn retry(st: &AppState, id: Uuid) -> Result<Vec<&'static str>, sqlx::E
         event_in(&mut tx, st, id, event_label, &now, Some(detail)).await?;
         queued.push(job.0);
     }
+    if report_resubmit && !report_failed && !report_reconcile {
+        // Pre-validate that the stored payload can build a complete Resubmit TDD (TDT-006=R) BEFORE
+        // clearing fta_mls_rejected or mutating fta_state, so an un-resubmittable document preserves its
+        // authenticated C5 rejection intact.
+        let payload_xml = st
+            .blobs
+            .get_string(&st.vault, &format!("doc:{id}:payload"), &payload_blob)
+            .await
+            .map_err(|e| RetryError::Blob(e.to_string()))?;
+        tokio::task::spawn_blocking(move || crate::tdd::validate_resubmit_payload(&payload_xml))
+            .await
+            .map_err(|e| RetryError::InvalidResubmit(format!("internal error validating payload: {e}")))?
+            .map_err(RetryError::InvalidResubmit)?;
+        // Ensure prior attempt XML and receipt (if any) are preserved immutably in tdd_attempts
+        // (never delete blobs before retain_until per UAE PASR Annexure Item 5).
+        if let (Some(xml_blob), Some(inst)) = (old_tdd.as_ref(), old_tdd_instance_id.as_ref()) {
+            let old_kind = if tdd_attempt > 0 {
+                "R"
+            } else if direction == INBOUND && state == "rejected" {
+                "F"
+            } else {
+                "S"
+            };
+            let old_tx = crate::jobs::tdd_transmission(tdd_attempt);
+            sqlx::query(
+                "INSERT INTO tdd_attempts (document_id, attempt_no, kind, transmission_key, instance_id, peer_ap, xml, receipt)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                 ON CONFLICT (document_id, transmission_key) DO NOTHING",
+            )
+            .bind(id)
+            .bind(tdd_attempt)
+            .bind(old_kind)
+            .bind(&old_tx)
+            .bind(inst)
+            .bind(old_tdd_peer_ap.as_deref())
+            .bind(xml_blob)
+            .bind(old_tdd_receipt.as_deref())
+            .execute(&mut *tx)
+            .await?;
+        }
+        if !fta_mls_rejected {
+            let cur = Current { client_id, state: &state, fta_state: &fta, report_only };
+            event_in(
+                &mut tx,
+                st,
+                id,
+                "note",
+                &cur,
+                Some("Operator confirmed missing C5 MLS past deadline (--confirm-c5-missing); minting fresh Resubmit TDD (TDT-006=R)"),
+            )
+            .await?;
+        }
+        let reason = if fta_mls_rejected {
+            "Tax Data Document resubmission (TDT-006=R) queued by the operator after C5 rejection"
+        } else {
+            "Tax Data Document resubmission (TDT-006=R) queued by the operator after confirmed missing C5 MLS past deadline"
+        };
+        (state, fta) = sqlx::query_as(
+            "UPDATE documents
+                SET fta_state = 'pending',
+                    fta_mls_rejected = false,
+                    tdd_attempt = tdd_attempt + 1,
+                    tdd = NULL,
+                    tdd_instance_id = NULL,
+                    tdd_as4_message_id = NULL,
+                    tdd_ref_digests = NULL,
+                    tdd_receipt = NULL,
+                    tdd_peer_ap = NULL,
+                    tdd_dispatched_at = NULL,
+                    tdd_sent_at = NULL,
+                    updated_at = now()
+              WHERE id = $1
+             RETURNING state, fta_state",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        enqueue_in(&mut tx, JOB_REPORT, id, 0).await?;
+        let now = Current { client_id, state: &state, fta_state: &fta, report_only };
+        event_in(&mut tx, st, id, "fta_pending", &now, Some(reason)).await?;
+        queued.push(JOB_REPORT.0);
+    }
+    if withdraw_resubmit && !withdraw_failed && !withdraw_reconcile {
+        // Preserve the prior Withdraw TDD attempt immutably in tdd_attempts before queueing a new attempt.
+        if let (Some(xml_blob), Some(inst)) = (old_tdd_withdraw.as_ref(), old_tdd_withdraw_instance_id.as_ref()) {
+            let old_tx = crate::jobs::tdd_withdraw_transmission(tdd_withdraw_attempt);
+            sqlx::query(
+                "INSERT INTO tdd_attempts (document_id, attempt_no, kind, transmission_key, instance_id, peer_ap, xml, receipt)
+                 VALUES ($1, $2, 'W', $3, $4, $5, $6, $7)
+                 ON CONFLICT (document_id, transmission_key) DO NOTHING",
+            )
+            .bind(id)
+            .bind(tdd_withdraw_attempt)
+            .bind(&old_tx)
+            .bind(inst)
+            .bind(old_tdd_withdraw_peer_ap.as_deref())
+            .bind(xml_blob)
+            .bind(old_tdd_withdraw_receipt.as_deref())
+            .execute(&mut *tx)
+            .await?;
+        }
+        if !tdd_withdraw_mls_rejected {
+            let cur = Current { client_id, state: &state, fta_state: &fta, report_only };
+            event_in(
+                &mut tx,
+                st,
+                id,
+                "note",
+                &cur,
+                Some("Operator confirmed missing C5 MLS past deadline (--confirm-c5-missing); minting fresh Withdraw TDD (TDT-006=W)"),
+            )
+            .await?;
+        }
+        let reason = if tdd_withdraw_mls_rejected {
+            "Withdraw Tax Data Document retry (TDT-006=W) queued by the operator after C5 rejection"
+        } else {
+            "Withdraw Tax Data Document retry (TDT-006=W) queued by the operator after confirmed missing C5 MLS past deadline"
+        };
+        (state, fta) = sqlx::query_as(
+            "UPDATE documents
+                SET fta_state = 'pending',
+                    tdd_withdraw_mls_rejected = false,
+                    tdd_withdraw_attempt = tdd_withdraw_attempt + 1,
+                    tdd_withdraw = NULL,
+                    tdd_withdraw_instance_id = NULL,
+                    tdd_withdraw_as4_message_id = NULL,
+                    tdd_withdraw_ref_digests = NULL,
+                    tdd_withdraw_receipt = NULL,
+                    tdd_withdraw_peer_ap = NULL,
+                    tdd_withdraw_dispatched_at = NULL,
+                    tdd_withdraw_sent_at = NULL,
+                    tdd_withdraw_requested_at = now(),
+                    updated_at = now()
+              WHERE id = $1
+             RETURNING state, fta_state",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        enqueue_in(&mut tx, JOB_REPORT_WITHDRAW, id, 0).await?;
+        let now = Current { client_id, state: &state, fta_state: &fta, report_only };
+        event_in(&mut tx, st, id, "fta_pending", &now, Some(reason)).await?;
+        queued.push(JOB_REPORT_WITHDRAW.0);
+    }
     tx.commit().await?;
     st.wake.notify_one();
-    Ok(queued)
+    Ok(RetryOutcome { needs_c5_confirmation: queued.is_empty() && overdue_needs_confirm, queued })
 }
 
 /// A document's state after a change.
@@ -644,9 +950,12 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
             return Ok(Some(Err(e)));
         }
     }
+    let positive_mls_expected = !report_only
+        && receiver.to_ascii_lowercase().starts_with("0235:")
+        && st.cfg.mls_type.eq_ignore_ascii_case("ALWAYS_SEND");
     let inserted = sqlx::query(
-        "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, number, doc_uuid, issue_date, sender, receiver, doctype, process, idempotency_key, request_sha256, payload, sbdh_instance_id, retain_until, report_only, pint_version, sandbox)
-         VALUES ($1, $2, 'outbound', 'received', 'pending', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
+        "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, number, doc_uuid, issue_date, sender, receiver, doctype, process, idempotency_key, request_sha256, payload, sbdh_instance_id, retain_until, report_only, pint_version, sandbox, positive_mls_expected)
+         VALUES ($1, $2, 'outbound', 'received', 'pending', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
     )
     .bind(id)
     .bind(client)
@@ -670,6 +979,7 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
     .bind(report_only)
     .bind(u.map(|u| u.pint_version))
     .bind(sandbox)
+    .bind(positive_mls_expected)
     .execute(&mut *tx)
     .await;
     if let Err(e) = &inserted
@@ -809,6 +1119,87 @@ pub fn is_pint_ae(doctype: &Id) -> bool {
         || doctype.value.contains("##urn:peppol:pint:selfbilling-1@ae-1")
 }
 
+/// Whether C3 must send a positive MLS (`AP`/`AB`) for a validated inbound document.
+///
+/// Per Peppol Network Policy v1.0.0 Rule MLS-3 (2026-07-02), the network default when `MLS_TYPE` is absent or
+/// unrecognised is `FAILURE_ONLY`; positive MLS is sent only when `MLS_TYPE=ALWAYS_SEND`.
+/// Per UAE PASR §6 (2025.06.10), for UAE PINT AE business documents C3 MUST send an MLS for both positive and
+/// negative validation outcomes.
+pub fn should_send_positive_mls(doctype: &Id, mls_type: Option<&str>) -> bool {
+    is_pint_ae(doctype) || mls_type.is_some_and(|v| v.eq_ignore_ascii_case("ALWAYS_SEND"))
+}
+
+/// Validates a SPIS value (the part after `0242:`) against OpenPeppol SPIS v1.0.0 §3.4:
+/// `[0-9]{6}(-[0-9A-Z_]{3,12}(\.[0-9A-Z\-\._~]{3,24})?)?` (case-insensitive, max 44 characters).
+pub fn is_valid_spis_value(spis: &str) -> bool {
+    let b = spis.as_bytes();
+    if b.len() < 6 || b.len() > 44 || !b[..6].iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    if b.len() == 6 {
+        return true;
+    }
+    if b[6] != b'-' {
+        return false;
+    }
+    let rest = &spis[7..];
+    let (use_case, suffix) = match rest.split_once('.') {
+        Some((u, s)) => (u, Some(s)),
+        None => (rest, None),
+    };
+    if !(3..=12).contains(&use_case.len()) || !use_case.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+        return false;
+    }
+    if let Some(s) = suffix
+        && (!(3..=24).contains(&s.len())
+            || !s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b'_' | b'~')))
+    {
+        return false;
+    }
+    true
+}
+
+/// Validates an inbound `MLS_TO` participant identifier against SBDH v2.0.2 §2.6.1, SPIS v1.0.0 §3.4, and
+/// SPOG on MLS v1.0.0 §5.1: scheme MUST be `iso6523-actorid-upis`, participant identifier scheme MUST be `0242`,
+/// syntax MUST match SPIS, and its 6-digit Main ID MUST match the signing C2's SPID from its AP certificate CN.
+/// Invalid or uncorrelated values are ignored so C3 falls back to `0242:<c2_spid>`.
+pub fn validated_mls_to(mls_to: Option<&Id>, peer_cn: &str) -> Option<String> {
+    let id = mls_to?;
+    if !id.scheme.eq_ignore_ascii_case(sbdh::PARTICIPANT_SCHEME) {
+        return None;
+    }
+    validated_mls_to_value(Some(&id.value), peer_cn)
+}
+
+/// Whether `s` is a valid 6-digit Peppol SPIS Main ID.
+pub fn is_valid_spid(s: &str) -> bool {
+    s.len() == 6 && s.bytes().all(|c| c.is_ascii_digit())
+}
+
+/// Validates a stored `MLS_TO` value (`0242:...`) against SPIS v1.0.0 §3.4, Peppol Network Policy Rule MLS-2
+/// (Use Case ID, when present, MUST be case-insensitive `MLS`), and C2's certificate CN.
+pub fn validated_mls_to_value(mls_to: Option<&str>, peer_cn: &str) -> Option<String> {
+    let val = mls_to?;
+    let spis = val.strip_prefix("0242:")?;
+    if !is_valid_spis_value(spis) {
+        return None;
+    }
+    if spis.len() > 6 {
+        let use_case = spis[7..].split('.').next().unwrap_or("");
+        if !use_case.eq_ignore_ascii_case("MLS") {
+            return None;
+        }
+    }
+    let c2_spid = spid_from_cn(peer_cn);
+    if !is_valid_spid(&c2_spid) {
+        return None;
+    }
+    if &spis[..6] != c2_spid.as_str() {
+        return None;
+    }
+    Some(val.to_string())
+}
+
 /// The envelope must say what the document says: SBDH sender and receiver are the invoice's issuer and
 /// receiver endpoints, and the document type and process are the invoice's.
 fn envelope_matches(h: &Header, u: &Ubl) -> Result<(), Vec<Violation>> {
@@ -865,6 +1256,9 @@ pub fn envelope_digest(h: &Header, payload: &str) -> Vec<u8> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Received {
     Stored,
+    /// A newly stored rejected inbound business document whose negative MLS (`RE`) is held until `ap::receive`
+    /// builds and returns the synchronous signed AS4 Receipt (SPOG on MLS 1.0.0 §6.1).
+    StoredRejected(Uuid),
     /// The same message, or the same document from the same access point, again: answer with a receipt.
     Duplicate,
     /// The receiver is not served here (PEPPOL:NOT_SERVICED).
@@ -961,7 +1355,7 @@ pub async fn receive_for(
         store_inbound(st, h, m, &checked, client, c4_country, sandbox, id, &digest, &stored, &mut committing).await;
     // Not stored (a duplicate, a conflict or trouble before COMMIT): the object is nobody's. After an error from
     // COMMIT it stays: the row may be stored (the answer lost) and the sender's retry then gets our receipt.
-    if !matches!(outcome, Ok(Received::Stored)) && !(outcome.is_err() && committing) {
+    if !matches!(outcome, Ok(Received::Stored | Received::StoredRejected(_))) && !(outcome.is_err() && committing) {
         let _ = st.blobs.delete(&stored).await;
     }
     outcome
@@ -990,9 +1384,18 @@ async fn store_inbound(
     if sandbox && !crate::sandbox::quota_in(&mut tx, st, client).await? {
         return Ok(Received::OverQuota);
     }
+    let mls_to = validated_mls_to(h.mls_to.as_ref(), m.peer);
+    if h.mls_to.is_some() && mls_to.is_none() {
+        tracing::warn!(
+            peer = %m.peer,
+            mls_to = ?h.mls_to,
+            "ignoring invalid or uncorrelated SBDH MLS_TO; falling back to sender SPID"
+        );
+    }
+    let mls_required = checked.is_err() || should_send_positive_mls(&h.document_type, h.mls_type.as_deref());
     let inserted = sqlx::query(
-        "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, number, doc_uuid, issue_date, sender, receiver, doctype, process, request_sha256, payload, sbdh_instance_id, as4_message_id, retain_until, peer_ap, mls_to, pint_version, sandbox)
-         VALUES ($1, $2, 'inbound', 'received', 'pending', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+        "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, number, doc_uuid, issue_date, sender, receiver, doctype, process, request_sha256, payload, sbdh_instance_id, as4_message_id, retain_until, peer_ap, mls_to, pint_version, sandbox, mls_required)
+         VALUES ($1, $2, 'inbound', 'received', 'pending', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
          ON CONFLICT (peer_ap, sbdh_instance_id) WHERE direction = 'inbound' DO NOTHING",
     )
     .bind(id)
@@ -1011,9 +1414,10 @@ async fn store_inbound(
     .bind(m.message_id)
     .bind(if sandbox { retain_sandbox(st, u.is_some()) } else { retain_until(st) })
     .bind(m.peer)
-    .bind(h.mls_to.as_ref().filter(|m| m.value.starts_with("0242:")).map(|m| m.value.clone()))
+    .bind(mls_to)
     .bind(u.map(|u| u.pint_version))
     .bind(sandbox)
+    .bind(mls_required)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -1064,22 +1468,29 @@ async fn store_inbound(
                 json!({ "id": id, "sender": h.sender.value, "receiver": h.receiver.value }),
             )
             .await?;
-            // MLS: AP once the client has fetched/acknowledged it, else AB (forwarded) after a grace period
-            // that keeps within the 20-minute MLS SLA.
-            if h.mls_type.as_deref() != Some("FAILURE_ONLY") {
-                enqueue_in(&mut tx, JOB_MLS, id, 600).await?;
+            // MLS: AP once the client has fetched/acknowledged it, else AB (forwarded) after MLS_GRACE_SECONDS
+            // (default 300 s, inside the 10-minute UAE PASR MLS SLA).
+            if should_send_positive_mls(&h.document_type, h.mls_type.as_deref()) {
+                enqueue_in(&mut tx, JOB_MLS, id, st.cfg.cluster.mls_grace.as_secs() as i64).await?;
             }
         }
         Err(v) => {
             store_errors_in(&mut tx, st, id, v).await?;
             transition_in(&mut tx, st, id, Some("rejected"), None, Some(&summary(v))).await?;
-            enqueue_in(&mut tx, JOB_MLS, id, 0).await?;
+            // Built-in PINT AE validation is pure in-process Rust (zero external validator outage risk).
+            // Hold negative MLS with a 15-second crash-safe fallback so `ap::receive` releases it only
+            // AFTER the synchronous signed AS4 Receipt has been built and returned (SPOG on MLS 1.0.0 §6.1).
+            enqueue_in(&mut tx, JOB_MLS, id, if sandbox { 0 } else { 15 }).await?;
         }
     }
-    if st.cfg.fta_reporting {
+    // Per UAE DCTCE EIA 1.0.0 §4/§5.4 and SA 1.0.5 §8, C3 reports TDD/TDS to C5 only when C1 is a UAE sender (0235:*).
+    let domestic_sender = h.sender.value.to_ascii_lowercase().starts_with("0235:");
+    if st.cfg.fta_reporting && domestic_sender {
         enqueue_in(&mut tx, JOB_REPORT, id, 0).await?;
     } else {
-        transition_in(&mut tx, st, id, None, Some("not_required"), None).await?;
+        let note = (st.cfg.fta_reporting && !domestic_sender)
+            .then_some("international sender (non-UAE): FTA Tax Data Document reporting not required");
+        transition_in(&mut tx, st, id, None, Some("not_required"), note).await?;
     }
     *committing = true;
     tx.commit().await?;
@@ -1087,7 +1498,7 @@ async fn store_inbound(
     if !sandbox {
         crate::metrics::inc(&st.metrics.received);
     }
-    Ok(Received::Stored)
+    Ok(if !sandbox && checked.is_err() { Received::StoredRejected(id) } else { Received::Stored })
 }
 
 /// The SPID (scheme 0242 value) of an access point from its certificate CN: `PXX123456` -> `123456`.
@@ -1133,5 +1544,70 @@ mod tests {
         assert_eq!(super::bridge_status("sent", "failed", false), "failed");
         // A late refusal cannot turn a delivered document into a failed one.
         assert!(super::rank("delivered") >= super::rank("failed"));
+    }
+
+    #[test]
+    fn positive_mls_follows_pnp_rule_mls3_and_uae_pasr() {
+        let pint_ae = super::Id::new(
+            "peppol-doctype-wildcard",
+            "urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:peppol:pint:billing-1@ae-1::2.1",
+        );
+        let pint_sb = super::Id::new(
+            "peppol-doctype-wildcard",
+            "urn:oasis:names:specification:ubl:schema:xsd:CreditNote-2::CreditNote##urn:peppol:pint:selfbilling-1@ae-1::2.1",
+        );
+        let bis3 = super::Id::new(
+            "busdox-docid-qns",
+            "urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:cen.eu:en16931:2017#compliant#urn:fdc:peppol.eu:2017:poacc:billing:3.0::2.1",
+        );
+        // UAE PASR §6: positive MLS is always sent for PINT AE documents.
+        assert!(super::should_send_positive_mls(&pint_ae, None));
+        assert!(super::should_send_positive_mls(&pint_ae, Some("FAILURE_ONLY")));
+        assert!(super::should_send_positive_mls(&pint_ae, Some("ALWAYS_SEND")));
+        assert!(super::should_send_positive_mls(&pint_sb, None));
+        // PNP Rule MLS-3: default for non-PINT-AE is FAILURE_ONLY; positive MLS only with ALWAYS_SEND.
+        assert!(!super::should_send_positive_mls(&bis3, None));
+        assert!(!super::should_send_positive_mls(&bis3, Some("FAILURE_ONLY")));
+        assert!(!super::should_send_positive_mls(&bis3, Some("INVALID")));
+        assert!(super::should_send_positive_mls(&bis3, Some("ALWAYS_SEND")));
+        assert!(super::should_send_positive_mls(&bis3, Some("always_send")));
+    }
+
+    #[test]
+    fn mls_to_requires_valid_spis_correlated_with_sender_spid() {
+        let ok = |v: &str| Some(super::Id::participant(v));
+        // Valid Main ID, Use Case ID, and Service Provider Suffix belonging to PAE000123.
+        assert_eq!(super::validated_mls_to(ok("0242:000123").as_ref(), "PAE000123").as_deref(), Some("0242:000123"));
+        assert_eq!(
+            super::validated_mls_to(ok("0242:000123-MLS").as_ref(), "PAE000123").as_deref(),
+            Some("0242:000123-MLS")
+        );
+        assert_eq!(
+            super::validated_mls_to(ok("0242:000123-MLS.svc_01~a-b").as_ref(), "PAE000123").as_deref(),
+            Some("0242:000123-MLS.svc_01~a-b")
+        );
+        // Rogue C2 attempting to redirect MLS to another SP's SPID is rejected.
+        assert_eq!(super::validated_mls_to(ok("0242:000773").as_ref(), "PAE000123"), None);
+        assert_eq!(super::validated_mls_to(ok("0242:000773-MLS").as_ref(), "PAE000123"), None);
+        // Non-MLS SPIS Use Case ID is rejected per PNP Rule MLS-2.
+        assert_eq!(super::validated_mls_to(ok("0242:000123-TEST").as_ref(), "PAE000123"), None);
+        assert_eq!(
+            super::validated_mls_to(ok("0242:000123-mls.sub_01").as_ref(), "PAE000123").as_deref(),
+            Some("0242:000123-mls.sub_01")
+        );
+        // Wrong scheme, malformed SPIS syntax, suffix without use case, or overlong values are rejected.
+        assert_eq!(super::validated_mls_to(Some(&super::Id::new("other", "0242:000123")), "PAE000123"), None);
+        assert_eq!(super::validated_mls_to(ok("0235:000123").as_ref(), "PAE000123"), None);
+        assert_eq!(super::validated_mls_to(ok("0242:00012").as_ref(), "PAE000123"), None);
+        assert_eq!(super::validated_mls_to(ok("0242:000123.suffix").as_ref(), "PAE000123"), None);
+        assert_eq!(super::validated_mls_to(ok("0242:000123-AB").as_ref(), "PAE000123"), None);
+        assert_eq!(super::validated_mls_to(ok("0242:000123-ABCDEFGHIJKLM").as_ref(), "PAE000123"), None);
+        assert_eq!(super::validated_mls_to(ok("0242:000123-MLS.ab").as_ref(), "PAE000123"), None);
+        assert_eq!(
+            super::validated_mls_to(ok(&format!("0242:000123-MLS.{}", "a".repeat(25))).as_ref(), "PAE000123"),
+            None
+        );
+        // Non-Peppol CN (no 6-digit SPID) rejects MLS_TO override.
+        assert_eq!(super::validated_mls_to(ok("0242:000123").as_ref(), "ACME-AP"), None);
     }
 }

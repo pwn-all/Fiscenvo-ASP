@@ -56,8 +56,10 @@ flowchart LR
 - **PINT AE rules equal to the official ones.** Every fatal rule of 1.0.5 and 1.0.4 runs in Rust; on more than
   23 000 generated documents per release, verdicts and rule ids match the official XSD and Schematron.
   [Validation](docs/ARCHITECTURE.md#validation)
-- **FTA corner-5 reporting.** A Tax Data Document for every sent and received document (type `F` for a received
-  invoice that fails validation), sent over Peppol; corner 5's receipt and confirmation are kept. [Life cycle](docs/ARCHITECTURE.md#document-life-cycle)
+- **FTA corner-5 reporting.** A Tax Data Document for every sent document and UAE-originated received document
+  (`TDT-006`: `S` submit, `R` resubmit, `W` withdraw on C3 rejection, `F` failed inbound validation; dynamic `TDT-011`
+  `D`/`IP`/`INP`; `MLS_TYPE=ALWAYS_SEND`), sent over Peppol to `0242:000773` (configurable); corner 5's receipt and
+  MLS confirmation are kept. [Life cycle](docs/ARCHITECTURE.md#document-life-cycle)
 - **Client API with an OpenAPI 3.1 reference.** Scoped keys, idempotent submissions, statuses and events, inbound
   documents, an NDJSON archive export; tests keep the reference equal to the code. [API.md](docs/API.md) ·
   [openapi.yaml](docs/openapi.yaml)
@@ -71,7 +73,7 @@ flowchart LR
   PostgreSQL; each document is sent and reported once through crashes and failovers.
   [Scaling](docs/ARCHITECTURE.md#scaling) · [DEPLOYMENT.md](docs/DEPLOYMENT.md)
 - **Sealed archive.** Every document, report, receipt and event sealed with XChaCha20-Poly1305 and a rotating key
-  ring, kept at least 5 years in PostgreSQL or an S3-compatible store. [Data at rest](docs/ARCHITECTURE.md#data-at-rest)
+  ring, kept at least 7 years (`RETENTION_YEARS`, UAE PASR) in PostgreSQL or an S3-compatible store. [Data at rest](docs/ARCHITECTURE.md#data-at-rest)
 - **Security testing.** OWASP API Top 10, MITRE ATT&CK, AS4 attacks, injection, fuzzing, slow clients, outages and a
   catalogue of real-world errors, each mapped to its test. [SECURITY-TESTS.md](docs/SECURITY-TESTS.md) ·
   [REAL-WORLD-ERRORS.md](docs/REAL-WORLD-ERRORS.md)

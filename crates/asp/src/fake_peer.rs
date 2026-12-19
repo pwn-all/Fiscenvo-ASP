@@ -1,8 +1,7 @@
 //! A stand-in for the FTA's corner 5 (and any other Peppol access point) for tests and the development
 //! compose file: it receives AS4 messages with our own AS4 code, answers with a signed receipt, keeps what it
-//! got, and (when told where) confirms each Tax Data Document with an MLS "AP", the way the UAE Electronic
-//! Invoicing Guidelines (V2.1) describe corner 5 confirming to corners 2 and 3; the real confirmation format
-//! is not public (open question). Never part of a production deployment.
+//! got, and (when told where) confirms each Tax Data Document with an MLS "AP", as specified in UAE Peppol
+//! DCTCE Solution Architecture 1.0.5 (§3.2). Never part of a production deployment.
 
 use std::sync::{Arc, Mutex};
 
@@ -30,6 +29,8 @@ pub struct FakePeer {
     pub delay_ms: Arc<std::sync::atomic::AtomicU64>,
     /// Answer HTTP 500 to this many requests first (to exercise retries).
     pub fail_next: Arc<Mutex<u32>>,
+    /// While true, answer HTTP 503 to every AS4 POST (simulates a Corner 5 outage without losing stats).
+    pub down: Arc<std::sync::atomic::AtomicBool>,
     /// Where to send MLS confirmations for Tax Data Documents: AS4 URL and certificate of the reporter's AP.
     pub confirm_to: Option<(String, Cert)>,
     pub http: reqwest::Client,
@@ -50,6 +51,7 @@ impl FakePeer {
             duplicates: Default::default(),
             delay_ms: Default::default(),
             fail_next: Default::default(),
+            down: Default::default(),
             confirm_to,
             verdict: Arc::new(Mutex::new(Some(Code::Accepted))),
             http: reqwest::Client::new(),
@@ -62,6 +64,7 @@ impl FakePeer {
             .route("/as4", post(receive))
             .route("/received", get(list))
             .route("/stats", get(stats))
+            .route("/fault", post(set_fault))
             .with_state(self)
     }
 }
@@ -96,7 +99,33 @@ async fn stats(State(p): State<FakePeer>) -> impl IntoResponse {
     }))
 }
 
+async fn set_fault(State(p): State<FakePeer>, axum::Json(v): axum::Json<serde_json::Value>) -> impl IntoResponse {
+    if let Some(d) = v.get("down").and_then(|x| x.as_bool()) {
+        p.down.store(d, std::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(ms) = v.get("delay_ms").and_then(|x| x.as_u64()) {
+        p.delay_ms.store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(verdict) = v.get("verdict").and_then(|x| x.as_str()) {
+        let mut g = p.verdict.lock().expect("lock");
+        *g = match verdict {
+            "AP" => Some(Code::Accepted),
+            "AB" => Some(Code::AcknowledgedOnly),
+            "RE" => Some(Code::Rejected),
+            "none" => None,
+            _ => *g,
+        };
+    }
+    axum::Json(serde_json::json!({
+        "down": p.down.load(std::sync::atomic::Ordering::Relaxed),
+        "delay_ms": p.delay_ms.load(std::sync::atomic::Ordering::Relaxed),
+    }))
+}
+
 async fn receive(State(p): State<FakePeer>, headers: HeaderMap, body: Bytes) -> axum::response::Response {
+    if p.down.load(std::sync::atomic::Ordering::Relaxed) {
+        return (StatusCode::SERVICE_UNAVAILABLE, "simulated corner 5 outage").into_response();
+    }
     {
         let mut f = p.fail_next.lock().expect("lock");
         if *f > 0 {

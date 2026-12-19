@@ -906,6 +906,77 @@ pub fn read_response(content_type: &str, body: &[u8], sent: &Sent, receiver_cert
     Ok(Response::Receipt { message_id: sent.message_id.clone(), signer: Box::new(signer), soap })
 }
 
+/// Independently verifies a stored signed AS4 receipt SOAP envelope (such as from `/v1/documents/{id}/evidence`):
+/// enforces `MAX_ENVELOPE`, checks XMLDSig signature against `signer_cert`, rejects any `eb:Error` signal,
+/// verifies `eb:RefToMessageId` (when `expected_ref_to` is given), verifies that every
+/// `eb:Receipt/ebbp:NonRepudiationInformation` reference uses SHA-256 (`dsig::SHA256`) with a 32-byte digest,
+/// and optionally verifies exact reference/digest parity against `expected_digests`.
+pub fn verify_receipt_soap(
+    soap: &str,
+    expected_ref_to: Option<&str>,
+    expected_digests: Option<&[(String, Vec<u8>)]>,
+    signer_cert: &Cert,
+) -> Result<(String, Vec<(String, Vec<u8>)>), String> {
+    if soap.len() > MAX_ENVELOPE {
+        return Err(format!("receipt SOAP envelope exceeds MAX_ENVELOPE ({MAX_ENVELOPE} bytes)"));
+    }
+    let env = envelope_parts(soap).map_err(|e| e.to_string())?;
+    let doc = &env.doc;
+    let kids: Vec<NodeId> = doc.children(env.messaging).collect();
+    if kids.len() != 1 || !doc.is(kids[0], EB, "SignalMessage") {
+        return Err("the evidence is not a single signal message".into());
+    }
+    let signal = kids[0];
+    if doc.child(signal, EB, "Error").is_some() {
+        return Err("signal message contains eb:Error".into());
+    }
+    let mi = doc.one_child(signal, EB, "MessageInfo").map_err(|e| e.0)?;
+    let ref_to = doc
+        .child(mi, EB, "RefToMessageId")
+        .map(|r| doc.text(r).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing eb:RefToMessageId".to_string())?;
+    if let Some(want) = expected_ref_to
+        && ref_to != want
+    {
+        return Err(format!("RefToMessageId mismatch: got {ref_to}, expected {want}"));
+    }
+    let same_signer = |c: &Cert| {
+        if c == signer_cert { Ok(()) } else { Err("signed by another certificate than expected".to_string()) }
+    };
+    verify_envelope(&env, &HashMap::new(), &same_signer).map_err(|e| format!("receipt signature: {e}"))?;
+    let receipt = doc.one_child(signal, EB, "Receipt").map_err(|e| e.0)?;
+    let nri = doc.one_child(receipt, EBBP, "NonRepudiationInformation").map_err(|e| e.0)?;
+    let mut got: Vec<(String, Vec<u8>)> = Vec::new();
+    for part in doc.children_named(nri, EBBP, "MessagePartNRInformation") {
+        let r = doc.one_child(part, DS, "Reference").map_err(|e| e.0)?;
+        let uri = doc.attr(r, None, "URI").unwrap_or("").to_string();
+        let dm = doc.one_child(r, DS, "DigestMethod").map_err(|e| e.0)?;
+        if doc.attr(dm, None, "Algorithm") != Some(dsig::SHA256) {
+            return Err(format!("non-SHA-256 DigestMethod for {uri}"));
+        }
+        let dv = doc.one_child(r, DS, "DigestValue").map_err(|e| e.0)?;
+        let digest = dsig::unb64(&doc.text(dv)).map_err(|e| e.to_string())?;
+        if digest.len() != 32 {
+            return Err(format!("non-SHA-256 digest length {} for {uri}", digest.len()));
+        }
+        got.push((uri, digest));
+    }
+    if got.is_empty() {
+        return Err("receipt contains no NonRepudiationInformation references".into());
+    }
+    if let Some(want) = expected_digests {
+        let mut want_sorted = want.to_vec();
+        let mut got_sorted = got.clone();
+        want_sorted.sort();
+        got_sorted.sort();
+        if want_sorted != got_sorted {
+            return Err("receipt NonRepudiationInformation digests do not match expected references".into());
+        }
+    }
+    Ok((ref_to, got))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -980,5 +1051,53 @@ mod tests {
         let raw = EbmsError { code: "EBMS:0007", short: "MimeInconsistency", detail: huge.clone() };
         let xml = build_unsigned_error(Some(&huge), &raw, "b.test");
         assert!(xml.len() < 8192, "unsigned ebMS error must stay bounded, got {} bytes", xml.len());
+    }
+
+    #[test]
+    fn verify_receipt_soap_checks_signature_ref_and_digests() {
+        let (a, b) = (self_signed_credentials("POP000001"), self_signed_credentials("POP000002"));
+        let meta = UserMessage {
+            message_id: new_id("a.test"),
+            timestamp: now(),
+            conversation_id: "c".into(),
+            from_party: String::new(),
+            to_party: String::new(),
+            service: "s".into(),
+            service_type: "t".into(),
+            action: "a".into(),
+            original_sender: Id::participant("0235:1"),
+            final_recipient: Id::participant("0235:2"),
+        };
+        let sent = build_user_message(&a, &b.cert, &meta, b"<StandardBusinessDocument/>", "a.test").unwrap();
+        let inbound = receive(&sent.content_type, &sent.body, &b, &|_| Ok(()), Limits::default()).unwrap();
+        let soap = build_receipt(&b, &inbound.meta.message_id, &inbound.signed_references, "b.test");
+        let (ref_to, digests) =
+            verify_receipt_soap(&soap, Some(&sent.message_id), Some(&sent.digests), &b.cert).unwrap();
+        assert_eq!(ref_to, sent.message_id);
+        assert!(!digests.is_empty());
+        assert!(verify_receipt_soap(&soap, Some("wrong-id"), None, &b.cert).is_err());
+        assert!(verify_receipt_soap(&soap, Some(&sent.message_id), None, &a.cert).is_err());
+        // Mismatched expected digests must fail.
+        let bad_digests = vec![("#wrong".to_string(), vec![0u8; 32])];
+        assert!(verify_receipt_soap(&soap, Some(&sent.message_id), Some(&bad_digests), &b.cert).is_err());
+        // Oversized envelope must fail.
+        let huge = format!("{soap}{}", " ".repeat(MAX_ENVELOPE));
+        assert!(verify_receipt_soap(&huge, None, None, &b.cert).is_err());
+        // A signed eb:Error signal must fail.
+        let err_soap = build_error(&b, Some(&sent.message_id), &EbmsError::not_serviced(), "b.test");
+        assert!(verify_receipt_soap(&err_soap, Some(&sent.message_id), None, &b.cert).is_err());
+        // A non-SHA-256 DigestMethod in NRI (even if validly re-signed) must fail.
+        let u = uuid::Uuid::new_v4();
+        let ids = (format!("id-body-{u}"), format!("id-messaging-{u}"), format!("X509-sig-{u}"));
+        let bad_nri = format!(
+            "<eb:Messaging xmlns:eb=\"{EB}\" xmlns:ebbp=\"{EBBP}\" xmlns:ds=\"{DS}\" xmlns:wsu=\"{WSU}\" wsu:Id=\"{}\"><eb:SignalMessage><eb:MessageInfo><eb:Timestamp>{}</eb:Timestamp><eb:MessageId>{}</eb:MessageId><eb:RefToMessageId>{}</eb:RefToMessageId></eb:MessageInfo><eb:Receipt><ebbp:NonRepudiationInformation><ebbp:MessagePartNRInformation><ds:Reference URI=\"#body\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2000/09/xmldsig#sha1\"/><ds:DigestValue>{}</ds:DigestValue></ds:Reference></ebbp:MessagePartNRInformation></ebbp:NonRepudiationInformation></eb:Receipt></eb:SignalMessage></eb:Messaging>",
+            ids.1,
+            now(),
+            new_id("b.test"),
+            sent.message_id,
+            dsig::b64(&[0u8; 32]),
+        );
+        let signed_bad_alg = sign_envelope(&b, &bst(&ids.2, &b.cert), &bad_nri, (&ids.0, &ids.1, &ids.2), &[]);
+        assert!(verify_receipt_soap(&signed_bad_alg, Some(&sent.message_id), None, &b.cert).is_err());
     }
 }

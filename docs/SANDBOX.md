@@ -117,8 +117,8 @@ the sandbox (`"sandbox": true` in the answer).
 `POST /v1/sandbox/inbound` (documents:write, sandbox keys only) takes a UBL document whose receiver is one of the
 company's participants, as if another access point had sent it. It then flows like a real inbound document:
 validation (a refused one is `rejected`, MLS `RE` to the sender, a Tax Data Document of type `F`), the
-`document.received` webhook, the report to corner 5, and the MLS `AP` once you acknowledge it (`AB` after ten
-minutes otherwise). A sender of `0235:1999999903` gets the report refused. With an `Idempotency-Key` header a
+`document.received` webhook, the report to corner 5, and the MLS `AP` once you acknowledge it (`AB` after 5
+minutes otherwise, `MLS_GRACE_SECONDS`, default `300` s). A sender of `0235:1999999903` gets the report refused. With an `Idempotency-Key` header a
 repeat of the request (after a timeout or a `503`) is the same message again: `200` with the document it stored,
 never a second one.
 
@@ -159,7 +159,7 @@ curl -sS $ASP_API/v1/webhook/deliveries -H "Authorization: Bearer $KEY"
 | Peppol Reporting (TSR/EUSR) | not counted | counted |
 | Rate limit | `SANDBOX_RATE_LIMIT_PER_MINUTE` per key (default 120) | `RATE_LIMIT_PER_MINUTE` (default 600) |
 | Volume | `SANDBOX_DAILY_DOCUMENTS` per company in any 24 hours (default 1000; `429 quota_exceeded`, also for requests sent at the same moment; the partner gets `quota.reached` once a day; a retry with the `Idempotency-Key` of a document already stored gets it, quota or not) | no quota |
-| Kept | `SANDBOX_RETENTION_DAYS` (default 30), then removed by the hourly cleanup | `RETENTION_YEARS` (at least 5): tax records |
+| Kept | `SANDBOX_RETENTION_DAYS` (default 30), then removed by the hourly cleanup | `RETENTION_YEARS` (default and minimum 7, UAE PASR): tax records |
 
 Sandbox documents are not tax records: nothing about them reaches the FTA, and they are deleted after the
 retention period.

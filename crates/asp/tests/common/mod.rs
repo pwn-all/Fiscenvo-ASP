@@ -217,7 +217,7 @@ pub fn config(ap_cert: &str, ap_key: &str, as4_endpoint: &str, directory_path: &
         ops_addr: "127.0.0.1:0".parse().unwrap(),
         archive_keys: vec![("t1".into(), [9u8; 32])],
         api_key_pepper: vec![7u8; 32],
-        retention_years: 5,
+        retention_years: 7,
         max_document_bytes: 5 * 1024 * 1024,
         rate_limit_per_minute: 10_000,
         ap_cert_pem: ap_cert.into(),
@@ -238,6 +238,7 @@ pub fn config(ap_cert: &str, ap_key: &str, as4_endpoint: &str, directory_path: &
         sml_smp_id: None,
         fta_c5_participant: Some("0242:000773".into()),
         fta_reporting: true,
+        enable_tdd_withdraw: true,
         report_only_endpoints: vec!["0235:9900000097".into(), "0235:9900000098".into(), "0235:9900000099".into()],
         peppol_reporting_receiver: "9925:be0848934496".into(),
         mls_type: "ALWAYS_SEND".into(),
@@ -624,12 +625,17 @@ pub fn invoice_header(sender: &str, receiver: &str, instance: &str) -> Header {
 
 /// An MLS (`code`) about the transmission `reference`, from `from_spid` to our SPID 000001.
 pub fn mls_message(from_spid: &str, reference: &str, code: peppol::mls::Code) -> (Header, String) {
+    let description = match code {
+        peppol::mls::Code::Accepted => None,
+        peppol::mls::Code::AcknowledgedOnly => Some("The document was made available to the receiver.".into()),
+        peppol::mls::Code::Rejected => Some("The document failed validation".into()),
+    };
     let m = peppol::mls::Mls {
         id: Uuid::new_v4().to_string(),
         sender_spid: from_spid.into(),
         receiver_spid: "000001".into(),
         code,
-        description: None,
+        description,
         reference: reference.into(),
         issues: vec![],
         issue_date: "2026-12-16".into(),

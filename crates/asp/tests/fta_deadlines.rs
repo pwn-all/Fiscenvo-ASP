@@ -1,8 +1,8 @@
-//! What the MoF and FTA publications fix, and what they leave to configuration (`asp::deadlines`, docs/
+//! What the UAE MoF and FTA publications fix, and what they leave to configuration (`asp::deadlines`, docs/
 //! OPERATIONS.md "Corner 5 and deadlines"): the 14-Business-Day transmission deadline of MD 197/2026 (a late
-//! document is still sent and reported, with a note), corner 5's confirmation by MLS or by its signed receipt
-//! (FTA_C5_CONFIRMATION; the format is in the PASR, which is not public), and our own reporting service level
-//! (FTA_REPORTING_DEADLINE_HOURS, gauge asp_fta_reports_overdue).
+//! document is still sent and reported, with a note), corner 5's confirmation by MLS (UAE DCTCE SA 1.0.5) or by
+//! its signed receipt (`FTA_C5_CONFIRMATION`), the 15-minute FTA reporting SLA (`FTA_REPORTING_DEADLINE_MINUTES`,
+//! gauge `asp_fta_reports_overdue`), and the 10-minute MLS SLA (`MLS_DEADLINE_MINUTES`, gauge `asp_mls_overdue`).
 
 mod common;
 
@@ -118,21 +118,33 @@ async fn reports_not_confirmed_within_the_service_level_show_as_overdue() {
     let ((_, key), _) = env.seller_and_buyer().await;
     let (_, doc) = env.submit(&key, &invoice(1), None).await;
     let id = doc["id"].as_str().unwrap();
-    let day = Duration::from_secs(86_400);
-    let q = fiscenvo_asp::metrics::queue(&env.st.db, day).await.unwrap();
+    let fta = Duration::from_secs(15 * 60);
+    let mls = Duration::from_secs(10 * 60);
+    let q = fiscenvo_asp::metrics::queue(&env.st.db, fta, mls).await.unwrap();
     assert_eq!(q.fta_overdue, 0, "a fresh document is not overdue");
-    sqlx::query("UPDATE documents SET created_at = now() - interval '25 hours' WHERE id = $1::uuid")
+    sqlx::query("UPDATE documents SET created_at = now() - interval '16 minutes' WHERE id = $1::uuid")
         .bind(id)
         .execute(&env.st.db)
         .await
         .unwrap();
-    assert_eq!(fiscenvo_asp::metrics::queue(&env.st.db, day).await.unwrap().fta_overdue, 1);
-    let text = env.st.metrics.render("worker", fiscenvo_asp::metrics::queue(&env.st.db, day).await);
+    assert_eq!(fiscenvo_asp::metrics::queue(&env.st.db, fta, mls).await.unwrap().fta_overdue, 1);
+    let text = env.st.metrics.render("worker", fiscenvo_asp::metrics::queue(&env.st.db, fta, mls).await);
     assert!(text.contains("asp_fta_reports_overdue 1\n"), "{text}");
-    sqlx::query("UPDATE documents SET fta_state = 'accepted' WHERE id = $1::uuid")
+    assert!(text.contains("asp_mls_overdue 0\n"), "pending (unsent) document is not awaiting MLS yet: {text}");
+    sqlx::query("UPDATE documents SET state = 'sent', fta_state = 'reported' WHERE id = $1::uuid")
         .bind(id)
         .execute(&env.st.db)
         .await
         .unwrap();
-    assert_eq!(fiscenvo_asp::metrics::queue(&env.st.db, day).await.unwrap().fta_overdue, 0);
+    let q = fiscenvo_asp::metrics::queue(&env.st.db, fta, mls).await.unwrap();
+    assert_eq!(q.mls_overdue, 1, "document awaiting C3 and C5 MLS past 10 minutes counts once");
+    let text = env.st.metrics.render("worker", Some(q));
+    assert!(text.contains("asp_mls_overdue 1\n"), "{text}");
+    sqlx::query("UPDATE documents SET state = 'delivered', fta_state = 'accepted' WHERE id = $1::uuid")
+        .bind(id)
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    let q = fiscenvo_asp::metrics::queue(&env.st.db, fta, mls).await.unwrap();
+    assert_eq!((q.fta_overdue, q.mls_overdue), (0, 0));
 }

@@ -827,7 +827,7 @@
     },
     "schemas": {
       "ArchiveLine": {
-        "description": "One document of an archive export, with its records (base64) and every event.",
+        "description": "One document of an archive export, with its records (base64), immutable TDD attempt history, and every event.",
         "properties": {
           "created_at": {
             "format": "date-time",
@@ -890,9 +890,16 @@
           "state": {
             "$ref": "#/components/schemas/State"
           },
+          "tdd_attempts": {
+            "description": "Immutable chronological history of every TDD attempt (`S`, `F`, `R`, `W`).",
+            "items": {
+              "$ref": "#/components/schemas/TddAttempt"
+            },
+            "type": "array"
+          },
           "tdd_base64": {
             "contentEncoding": "base64",
-            "description": "The Tax Data Document.",
+            "description": "The current Tax Data Document.",
             "type": [
               "string",
               "null"
@@ -900,7 +907,23 @@
           },
           "tdd_receipt_base64": {
             "contentEncoding": "base64",
-            "description": "Corner 5's receipt for the Tax Data Document.",
+            "description": "Corner 5's receipt for the current Tax Data Document.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tdd_withdraw_base64": {
+            "contentEncoding": "base64",
+            "description": "The Withdraw Tax Data Document (`TDT-006=W`), if sent.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tdd_withdraw_receipt_base64": {
+            "contentEncoding": "base64",
+            "description": "Corner 5's receipt for the Withdraw Tax Data Document, if sent.",
             "type": [
               "string",
               "null"
@@ -920,6 +943,9 @@
           "tdd_base64",
           "receipt_base64",
           "tdd_receipt_base64",
+          "tdd_withdraw_base64",
+          "tdd_withdraw_receipt_base64",
+          "tdd_attempts",
           "pint_version",
           "events"
         ],
@@ -1357,6 +1383,135 @@
         ],
         "type": "object"
       },
+      "DocumentEvidence": {
+        "description": "All retained AS4 receipts, signed reference digests, and immutable TDD attempts for a document (`?part=all`).",
+        "properties": {
+          "as4_message_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "receipt_base64": {
+            "contentEncoding": "base64",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sent_ref_digests": {
+            "description": "Base64-encoded SHA-256 non-repudiation reference digests (`[uri, digest_base64]`) for the outbound business-document AS4 transmission.",
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "tdd_as4_message_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tdd_attempts": {
+            "items": {
+              "$ref": "#/components/schemas/TddAttempt"
+            },
+            "type": "array"
+          },
+          "tdd_base64": {
+            "contentEncoding": "base64",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tdd_receipt_base64": {
+            "contentEncoding": "base64",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tdd_ref_digests": {
+            "description": "Base64-encoded SHA-256 non-repudiation reference digests (`[uri, digest_base64]`) for the current TDD AS4 transmission to corner 5.",
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "tdd_withdraw_as4_message_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tdd_withdraw_base64": {
+            "contentEncoding": "base64",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tdd_withdraw_receipt_base64": {
+            "contentEncoding": "base64",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tdd_withdraw_ref_digests": {
+            "description": "Base64-encoded SHA-256 non-repudiation reference digests (`[uri, digest_base64]`) for the Withdraw TDD (`TDT-006=W`) AS4 transmission to corner 5.",
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "as4_message_id",
+          "sent_ref_digests",
+          "receipt_base64",
+          "tdd_base64",
+          "tdd_as4_message_id",
+          "tdd_ref_digests",
+          "tdd_receipt_base64",
+          "tdd_withdraw_base64",
+          "tdd_withdraw_as4_message_id",
+          "tdd_withdraw_ref_digests",
+          "tdd_withdraw_receipt_base64",
+          "tdd_attempts"
+        ],
+        "type": "object"
+      },
       "DocumentPage": {
         "properties": {
           "items": {
@@ -1540,14 +1695,15 @@
         "type": "object"
       },
       "FtaState": {
-        "description": "The FTA report's state: `pending`, `reported` (handed to corner 5), then `accepted`, `rejected` or `failed`; `not_required` for a refused document.",
+        "description": "The FTA report's state: `pending`, `reported` (handed to corner 5), then `accepted`, `rejected`, `withdrawn` (after a Withdraw TDD `TDT-006=W` is confirmed by corner 5) or `failed`; `not_required` for a refused document, an international non-UAE inbound document, or when reporting is turned off.",
         "enum": [
           "pending",
           "reported",
           "accepted",
           "rejected",
           "failed",
-          "not_required"
+          "not_required",
+          "withdrawn"
         ],
         "type": "string"
       },
@@ -2408,6 +2564,128 @@
           "failed"
         ],
         "type": "string"
+      },
+      "TddAttempt": {
+        "description": "One immutable Tax Data Document attempt (`S`, `F`, `R`, or `W`) retained until `retain_until`.",
+        "properties": {
+          "as4_message_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "attempt_no": {
+            "type": "integer"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "dispatched_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "instance_id": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "S",
+              "F",
+              "R",
+              "W"
+            ],
+            "type": "string"
+          },
+          "mls_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mls_code": {
+            "enum": [
+              "AP",
+              "AB",
+              "RE",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mls_detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "peer_ap": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "receipt_base64": {
+            "contentEncoding": "base64",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ref_digests": {
+            "description": "Base64-encoded SHA-256 non-repudiation reference digests (`[uri, digest_base64]`) signed on the wire.",
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "sent_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "transmission_key": {
+            "type": "string"
+          },
+          "xml_base64": {
+            "contentEncoding": "base64",
+            "type": "string"
+          }
+        },
+        "required": [
+          "attempt_no",
+          "kind",
+          "transmission_key",
+          "instance_id",
+          "as4_message_id",
+          "ref_digests",
+          "peer_ap",
+          "xml_base64",
+          "receipt_base64",
+          "dispatched_at",
+          "sent_at",
+          "mls_code",
+          "mls_at",
+          "mls_detail",
+          "created_at"
+        ],
+        "type": "object"
       },
       "Usage": {
         "properties": {
@@ -3338,23 +3616,43 @@
     },
     "/v1/documents/{id}/evidence": {
       "get": {
-        "description": "The signed AS4 receipt of the receiving access point (non-repudiation of receipt). `404` \"no delivery receipt yet\" before delivery, and always in the sandbox (it has no AS4 receipt).",
+        "description": "By default (`part=document`), returns the signed AS4 receipt of the receiving access point (non-repudiation of receipt; `404` \"no delivery receipt yet\" before delivery and in the sandbox). Pass `part=tdd` or `part=tdd_withdraw` for corner 5's signed AS4 receipt, or `part=all` for a JSON bundle of all retained receipts and immutable TDD attempt history (`S`/`F`/`R`/`W`).",
         "operationId": "getDocumentEvidence",
         "parameters": [
           {
             "$ref": "#/components/parameters/traceparent"
+          },
+          {
+            "description": "Which evidence part to return (`document` default, `tdd`, `tdd_withdraw`, or `all`).",
+            "in": "query",
+            "name": "part",
+            "required": false,
+            "schema": {
+              "enum": [
+                "document",
+                "tdd",
+                "tdd_withdraw",
+                "all"
+              ],
+              "type": "string"
+            }
           }
         ],
         "responses": {
           "200": {
             "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocumentEvidence"
+                }
+              },
               "application/soap+xml": {
                 "schema": {
                   "type": "string"
                 }
               }
             },
-            "description": "The SOAP envelope of the receipt.",
+            "description": "The SOAP envelope of the receipt, or JSON evidence bundle when `part=all`.",
             "headers": {
               "X-Request-Id": {
                 "$ref": "#/components/headers/X-Request-Id"
@@ -3363,6 +3661,9 @@
                 "$ref": "#/components/headers/traceparent"
               }
             }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -3398,7 +3699,7 @@
             ]
           }
         ],
-        "summary": "The receiving access point's AS4 receipt",
+        "summary": "Signed AS4 receipt and TDD evidence",
         "tags": [
           "Documents"
         ]
@@ -3411,16 +3712,32 @@
     },
     "/v1/documents/{id}/tdd": {
       "get": {
-        "description": "The Peppol AE Tax Data Document built for the FTA (`404` \"no Tax Data Document yet\" before then).",
+        "description": "The Peppol AE Tax Data Document built for the FTA (`404` \"no Tax Data Document yet\" before then). Pass `part=withdraw` to retrieve the Withdraw Tax Data Document (`TDT-006=W`).",
         "operationId": "getDocumentTdd",
         "parameters": [
           {
             "$ref": "#/components/parameters/traceparent"
+          },
+          {
+            "description": "Which Tax Data Document to return (`current` default, or `withdraw`).",
+            "in": "query",
+            "name": "part",
+            "required": false,
+            "schema": {
+              "enum": [
+                "current",
+                "withdraw"
+              ],
+              "type": "string"
+            }
           }
         ],
         "responses": {
           "200": {
             "$ref": "#/components/responses/Xml"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -5304,7 +5621,7 @@
     },
     "/v1/sandbox/inbound": {
       "post": {
-        "description": "Sandbox keys only (a production key gets `403`). Takes a UBL document whose receiver is one of the\ncompany's participants, as if another access point had sent it. It then flows like a real received\ndocument: validation (a refused one is `rejected`, with MLS `RE` to the sender), the `document.received`\nwebhook, the report to the simulated FTA, and the MLS `AP` once the company acknowledges it (`AB` after\nten minutes otherwise). A sender of `0235:1999999903` gets the report refused.\n\nWith an `Idempotency-Key` a repeat is the same message again: `200` with the document it stored, never a\nsecond one.\n",
+        "description": "Sandbox keys only (a production key gets `403`). Takes a UBL document whose receiver is one of the\ncompany's participants, as if another access point had sent it. It then flows like a real received\ndocument: validation (a refused one is `rejected`, with MLS `RE` to the sender), the `document.received`\nwebhook, the report to the simulated FTA, and the MLS `AP` once the company acknowledges it (`AB` after\n5 minutes otherwise, `MLS_GRACE_SECONDS`, default `300` s). A sender of `0235:1999999903` gets the report refused.\n\nWith an `Idempotency-Key` a repeat is the same message again: `200` with the document it stored, never a\nsecond one.\n",
         "operationId": "simulateInbound",
         "parameters": [
           {

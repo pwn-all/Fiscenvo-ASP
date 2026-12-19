@@ -405,3 +405,67 @@ async fn hung_or_half_answering_responders_cost_bounded_time_then_the_crl_or_a_r
     let (out, _) = timed(704).await;
     assert!(out.is_ok(), "{out:?}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measurement; run explicitly"]
+async fn ocsp_crl_cold_vs_warm_vs_disabled() {
+    let (r, ocsp, crl) = responder().await;
+    let ca_pem = r.ca.pem.clone();
+    let env_off = need_db!(
+        setup_with("rev_bench_off", move |c| {
+            c.revocation_check = false;
+            c.trust_any = false;
+            c.ap_trust_roots_pem = Some(ca_pem);
+        })
+        .await
+    );
+    let ca = r.ca.clone();
+    let env_on = need_db!(setup_with("rev_bench_on", with_ca(&ca, BOTH())).await);
+    let certs: Vec<Cert> = (1..=100u64).map(|s| cert(&r, 1000 + s, Some(&ocsp), Some(&crl))).collect();
+
+    let run = |label: &str, st: AppState, cs: Vec<Cert>| {
+        let label = label.to_string();
+        async move {
+            let mut lats = Vec::with_capacity(cs.len());
+            let t0 = std::time::Instant::now();
+            for c in &cs {
+                let s = std::time::Instant::now();
+                check(&st, c).await.expect("trust");
+                lats.push(s.elapsed().as_secs_f64() * 1000.0);
+            }
+            let total_s = t0.elapsed().as_secs_f64();
+            lats.sort_by(f64::total_cmp);
+            let pct = |q: f64| lats[((lats.len() as f64 - 1.0) * q).round() as usize];
+            println!(
+                "REV_BENCH {label}: count={} total_s={:.3} rate={:.1}/s p50={:.3}ms p95={:.3}ms p99={:.3}ms max={:.3}ms",
+                lats.len(),
+                total_s,
+                lats.len() as f64 / total_s,
+                pct(0.50),
+                pct(0.95),
+                pct(0.99),
+                pct(1.0)
+            );
+        }
+    };
+
+    run("disabled_100", env_off.st.clone(), certs.clone()).await;
+    let ocsp_before = r.ocsp_calls.load(Ordering::SeqCst);
+    run("ocsp_cold_100", env_on.st.clone(), certs.clone()).await;
+    let ocsp_after_cold = r.ocsp_calls.load(Ordering::SeqCst);
+    run("ocsp_warm_100", env_on.st.clone(), certs.clone()).await;
+    let ocsp_after_warm = r.ocsp_calls.load(Ordering::SeqCst);
+    // Warm across 1,000 checks (10 passes over 100 certs) to measure steady-state cost
+    let mut many = Vec::with_capacity(1000);
+    for _ in 0..10 {
+        many.extend(certs.iter().cloned());
+    }
+    run("disabled_1000", env_off.st.clone(), many.clone()).await;
+    run("ocsp_warm_1000", env_on.st.clone(), many).await;
+    println!(
+        "REV_BENCH calls: cold_ocsp={} warm_ocsp={} crl={}",
+        ocsp_after_cold - ocsp_before,
+        ocsp_after_warm - ocsp_after_cold,
+        r.crl_calls.load(Ordering::SeqCst)
+    );
+}

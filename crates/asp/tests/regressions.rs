@@ -668,7 +668,7 @@ async fn a_sender_whose_crl_cannot_be_fetched_is_asked_to_retry_not_refused() {
 // ---- an MLS addressed to another service provider -------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_mls_for_another_service_provider_is_refused() {
+async fn an_mls_for_another_service_provider_is_ignored() {
     let env = need_db!(setup("reg_mls_receiver").await);
     let ((_, ka), _) = env.seller_and_buyer().await;
     let (_, d) = env.submit(&ka, &invoice(1), None).await;
@@ -678,8 +678,10 @@ async fn an_mls_for_another_service_provider_is_refused() {
     let (h, x) = mls_message("000001", &sbdh, Code::Rejected);
     let x = x.replace("schemeID=\"0242\">000001<", "schemeID=\"0242\">000999<");
     assert!(x.contains(">000999<"), "{x}");
-    let (_, body) = env.as4_send(env.st.ap.as_deref().unwrap(), &h, &x, &new_message_id()).await;
-    assert_eq!(ebms_code(&body).as_deref(), Some("EBMS:0003"), "{body}");
+    let (code, body) = env.as4_send(env.st.ap.as_deref().unwrap(), &h, &x, &new_message_id()).await;
+    // Per SPOG on MLS 1.0.0 §6.3.3, semantic MLS payload mismatches are receipted and ignored.
+    assert_eq!(code, 200);
+    assert!(body.contains("eb:Receipt"), "{body}");
     assert_eq!(env.doc(&ka, &id).await["state"], "sent");
 }
 

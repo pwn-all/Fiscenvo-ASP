@@ -67,7 +67,8 @@ Three fields follow it:
 * `state`, the Peppol side: `received`, `validated` (or `rejected`), `sent` (the receiving access point signed a
   receipt; `GET /v1/documents/{id}/evidence`), `delivered` (its MLS said accepted) or `failed`.
 * `fta_state`, the report: `pending`, `reported` (the Tax Data Document reached the FTA's corner 5;
-  `GET /v1/documents/{id}/tdd`), `accepted`, `rejected` or `failed`.
+  `GET /v1/documents/{id}/tdd`), `accepted`, `rejected`, `withdrawn` (Withdraw TDD confirmed after C3 rejection),
+  `not_required` or `failed`.
 * `status`, one word for software that wants one: `submitted`, `accepted`, `delivered`, `rejected` or `failed`. It
   is the vocabulary of Fiscenvo's generic `http` ASP connector, so Fiscenvo works with endpoint `https://<host>/v1`
   and no code change.
@@ -100,7 +101,7 @@ answers are final.
 Documents for your participants arrive with `direction` `inbound`. Poll
 `GET /v1/documents?direction=inbound&acknowledged=false`, or wait for the `document.received` webhook. Fetch the
 UBL, then `POST /v1/documents/{id}/acknowledge`: the sender's access point then gets the MLS `AP` ("delivered, and
-the receiver has it"). Without an acknowledgement it gets `AB` after ten minutes.
+the receiver has it"). Without an acknowledgement it gets `AB` after 5 minutes (`MLS_GRACE_SECONDS`, default `300` s).
 
 ## Participants
 

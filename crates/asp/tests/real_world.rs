@@ -2163,11 +2163,38 @@ async fn assert_late_tdd_reconciliation_preserves_fta_mls_rejection(
         2,
         "both the closed attempt and the reconciliation job must be complete"
     );
+    // Once reconciled, operator document-retry queues a TDD Resubmit (TDT-006=R) with a fresh instance id
+    // and bumped tdd_attempt (UAE DCTCE SA 1.0.5 §3.2.1).
+    let old_tdd_id: Option<String> = sqlx::query_scalar("SELECT tdd_instance_id FROM documents WHERE id = $1::uuid")
+        .bind(&id)
+        .fetch_one(&f.direct)
+        .await
+        .unwrap();
+    fiscenvo_asp::cli::command(&env.st, "document-retry", std::slice::from_ref(&id))
+        .await
+        .expect("document-retry should queue TDD Resubmit (TDT-006=R) once rejected attempt is reconciled");
+    assert_eq!(env.doc(&a, &id).await["fta_state"], "pending");
+    let (attempt, cleared_id): (i32, Option<String>) =
+        sqlx::query_as("SELECT tdd_attempt, tdd_instance_id FROM documents WHERE id = $1::uuid")
+            .bind(&id)
+            .fetch_one(&f.direct)
+            .await
+            .unwrap();
+    assert_eq!(attempt, 1);
+    assert!(cleared_id.is_none());
+    f.c5.set(common::fault::Fault::None);
+    fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+    let new_tdd_id: Option<String> = sqlx::query_scalar("SELECT tdd_instance_id FROM documents WHERE id = $1::uuid")
+        .bind(&id)
+        .fetch_one(&f.direct)
+        .await
+        .unwrap();
+    assert!(new_tdd_id.is_some() && new_tdd_id != old_tdd_id, "Resubmit TDD must use a fresh instance id");
+    let received = env.c5.received.lock().unwrap().clone();
     assert!(
-        fiscenvo_asp::cli::command(&env.st, "document-retry", std::slice::from_ref(&id)).await.is_err(),
-        "document-retry must refuse to retry a business-rejected FTA report once reconciled"
+        received.iter().any(|s| s.contains("<pxs:DocumentTypeCode>R</pxs:DocumentTypeCode>")),
+        "Corner 5 must receive a Resubmit TDD (TDT-006=R): {received:?}"
     );
-    assert_eq!(env.doc(&a, &id).await["fta_state"], "rejected");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

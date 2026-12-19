@@ -63,7 +63,7 @@ pub(crate) async fn duplicate(
     r: Result<transport::Delivered, SendError>,
 ) -> Result<transport::Delivered, SendError> {
     match r {
-        Err(SendError::Duplicate(d)) => {
+        Err(SendError::Duplicate(mut d)) => {
             match transport::accepted(st, key).await {
                 Ok(Some(accepted)) => return Ok(accepted),
                 Ok(None) => {}
@@ -80,7 +80,16 @@ pub(crate) async fn duplicate(
             .fetch_one(&st.db)
             .await;
             match refused {
-                Ok(false) => Ok(d),
+                Ok(false) => {
+                    match transport::record_acceptance(st, key, &d).await {
+                        Ok(accepted_at) => d.accepted_at = Some(accepted_at),
+                        Err(e) => {
+                            tracing::error!(error = %e, "job database error persisting duplicate acceptance");
+                            return Err(SendError::Transient("database unavailable".into()));
+                        }
+                    }
+                    Ok(*d)
+                }
                 Ok(true) => Err(SendError::Permanent(
                     "the receiving access point refused our earlier attempt and now refuses the repeat as a duplicate (EBMS:4001): it does not have the document; ask its operator".into(),
                 )),
@@ -159,24 +168,39 @@ pub async fn fence_done(conn: &mut Conn, job: &Job) -> Result<(), sqlx::Error> {
     if done.rows_affected() == 1 { Ok(()) } else { Err(sqlx::Error::RowNotFound) }
 }
 
+/// All job kinds handled by this binary; [`claim`] and [`abandoned`] filter by this list so an older worker
+/// during a rolling upgrade never claims or dead-letters a job kind introduced by a newer release.
+pub const KNOWN_JOB_KINDS: &[&str] = &[
+    "send",
+    "report",
+    "report_withdraw",
+    "mls",
+    "webhook",
+    "smp_register",
+    "smp_delete",
+    "peppol_report",
+    "sim_mls",
+    "sim_fta",
+];
+
 /// Claims up to `n` due jobs: lanes (priority, client) in priority order and by their oldest due job, each lane
 /// at most its share of `n`; locked rows are skipped, so concurrent workers never claim the same job. A job
 /// whose lease expired (its worker died) is due again and counted in `reclaims`.
 pub async fn claim(st: &AppState, n: i64) -> Result<Vec<Job>, sqlx::Error> {
     let rows: Vec<(i64, String, Uuid, i32, i32, Uuid, Option<String>, bool, bool)> = sqlx::query_as(
         "WITH RECURSIVE lanes(priority, client_id) AS (
-             (SELECT priority, client_id FROM jobs WHERE done_at IS NULL ORDER BY priority, client_id LIMIT 1)
+             (SELECT priority, client_id FROM jobs WHERE done_at IS NULL AND kind = ANY($3) ORDER BY priority, client_id LIMIT 1)
            UNION ALL
              SELECT nx.priority, nx.client_id FROM lanes l
              CROSS JOIN LATERAL (SELECT priority, client_id FROM jobs
-                 WHERE done_at IS NULL AND (priority, client_id) > (l.priority, l.client_id)
+                 WHERE done_at IS NULL AND kind = ANY($3) AND (priority, client_id) > (l.priority, l.client_id)
                  ORDER BY priority, client_id LIMIT 1) nx
          ),
          heads AS (
              SELECT l.priority, l.client_id, h.run_at FROM lanes l
              CROSS JOIN LATERAL (SELECT run_at FROM jobs
-                 WHERE priority = l.priority AND client_id = l.client_id AND done_at IS NULL AND run_at <= now()
-                   AND attempts < max_attempts AND (locked_until IS NULL OR locked_until < now())
+                 WHERE priority = l.priority AND client_id = l.client_id AND done_at IS NULL AND kind = ANY($3)
+                   AND run_at <= now() AND attempts < max_attempts AND (locked_until IS NULL OR locked_until < now())
                  ORDER BY run_at LIMIT 1) h
              ORDER BY l.priority, h.run_at LIMIT $1
          ),
@@ -184,8 +208,8 @@ pub async fn claim(st: &AppState, n: i64) -> Result<Vec<Job>, sqlx::Error> {
          picked AS (
              SELECT j.id, j.expired FROM quota q
              CROSS JOIN LATERAL (SELECT id, locked_until IS NOT NULL AS expired FROM jobs
-                 WHERE priority = q.priority AND client_id = q.client_id AND done_at IS NULL AND run_at <= now()
-                   AND attempts < max_attempts AND (locked_until IS NULL OR locked_until < now())
+                 WHERE priority = q.priority AND client_id = q.client_id AND done_at IS NULL AND kind = ANY($3)
+                   AND run_at <= now() AND attempts < max_attempts AND (locked_until IS NULL OR locked_until < now())
                  ORDER BY run_at LIMIT q.n FOR UPDATE SKIP LOCKED) j
              LIMIT $1
          )
@@ -197,6 +221,7 @@ pub async fn claim(st: &AppState, n: i64) -> Result<Vec<Job>, sqlx::Error> {
     )
     .bind(n)
     .bind(st.cfg.cluster.job_lease.as_secs_f64())
+    .bind(KNOWN_JOB_KINDS)
     .fetch_all(&st.db)
     .await?;
     Ok(rows
@@ -219,9 +244,10 @@ async fn abandoned(st: &AppState) -> Result<(), sqlx::Error> {
     let mut tx = st.db.begin().await?;
     let rows: Vec<(i64, String, Uuid)> = sqlx::query_as(
         "SELECT id, kind, ref_id FROM jobs
-          WHERE done_at IS NULL AND attempts >= max_attempts AND locked_until < now()
+          WHERE done_at IS NULL AND kind = ANY($1) AND attempts >= max_attempts AND locked_until < now()
           LIMIT 16 FOR UPDATE SKIP LOCKED",
     )
+    .bind(KNOWN_JOB_KINDS)
     .fetch_all(&mut *tx)
     .await?;
     let mut woke = false;
@@ -515,7 +541,7 @@ async fn recovered(st: &AppState, job: &Job) -> Result<(), sqlx::Error> {
                  WHEN 'send' THEN EXISTS (SELECT 1 FROM documents d JOIN documents me ON me.id = $3
                                           WHERE d.id = j.ref_id AND d.peer_ap = me.peer_ap)
                  WHEN 'webhook' THEN j.client_id = (SELECT client_id FROM jobs WHERE id = $2)
-                 ELSE $1 = 'report'
+                 ELSE $1 IN ('report', 'report_withdraw')
                END",
     )
     .bind(&job.kind)
@@ -538,6 +564,16 @@ async fn accepted_in(conn: &mut Conn, ref_id: Uuid, transmission: &str) -> Resul
         .bind(transmission)
         .fetch_one(&mut *conn)
         .await
+}
+
+/// Transmission key for a document's TDD submission (`"tdd"` for attempt 0, `"tdd-r-<n>"` for resubmissions).
+pub(crate) fn tdd_transmission(attempt: i32) -> String {
+    if attempt == 0 { "tdd".into() } else { format!("tdd-r-{attempt}") }
+}
+
+/// Transmission key for a document's Withdraw TDD (`"tdd-w"` for attempt 0, `"tdd-w-<n>"` for retries).
+pub(crate) fn tdd_withdraw_transmission(attempt: i32) -> String {
+    if attempt == 0 { "tdd-w".into() } else { format!("tdd-w-{attempt}") }
 }
 
 /// Whether `kind` / `ref_id` has a durable peer acceptance whose receipt evidence and monthly reporting still
@@ -572,10 +608,25 @@ pub(crate) async fn needs_acceptance_reconciliation(
                        FROM peer_acceptances pa
                        JOIN documents d ON d.id = pa.ref_id
                       WHERE pa.ref_id = $1
-                        AND pa.transmission = 'tdd'
+                        AND pa.transmission = CASE WHEN d.tdd_attempt = 0 THEN 'tdd' ELSE 'tdd-r-' || d.tdd_attempt END
                         AND d.tdd_receipt IS NULL
-                        AND d.fta_state <> 'not_required'
+                        AND d.fta_state NOT IN ('not_required', 'withdrawn')
                         AND NOT (d.direction = 'outbound' AND d.state = 'rejected')
+                 )",
+            )
+            .bind(ref_id)
+            .fetch_one(&mut *conn)
+            .await
+        }
+        "report_withdraw" => {
+            sqlx::query_scalar(
+                "SELECT EXISTS (
+                     SELECT 1
+                       FROM peer_acceptances pa
+                       JOIN documents d ON d.id = pa.ref_id
+                      WHERE pa.ref_id = $1
+                        AND pa.transmission = CASE WHEN d.tdd_withdraw_attempt = 0 THEN 'tdd-w' ELSE 'tdd-w-' || d.tdd_withdraw_attempt END
+                        AND d.tdd_withdraw_receipt IS NULL
                  )",
             )
             .bind(ref_id)
@@ -590,11 +641,8 @@ pub(crate) async fn needs_acceptance_reconciliation(
                        JOIN documents d ON d.id = pa.ref_id
                       WHERE pa.ref_id = $1
                         AND d.direction = 'inbound'
-                        AND pa.transmission = CASE
-                            WHEN d.state = 'rejected' THEN 'mls-RE'
-                            WHEN d.acknowledged_at IS NOT NULL THEN 'mls-AP'
-                            ELSE 'mls-AB'
-                        END
+                        AND d.mls_sent_at IS NULL
+                        AND pa.transmission LIKE 'mls-%'
                  )",
             )
             .bind(ref_id)
@@ -663,10 +711,50 @@ async fn give_up(
                 reopen_for_reconciliation(conn, job_id, "accepted by peer; pending evidence reconciliation").await?;
                 return Ok(true);
             }
-            if accepted_in(conn, ref_id, "tdd").await? {
+            let row: Option<(i32, String, bool)> = sqlx::query_as(
+                "SELECT tdd_attempt, fta_state, fta_mls_rejected FROM documents WHERE id = $1 FOR UPDATE",
+            )
+            .bind(ref_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+            let Some((attempt, cur_fta, fta_mls_rejected)) = row else {
+                return Ok(false);
+            };
+            let tx_key = tdd_transmission(attempt);
+            if accepted_in(conn, ref_id, &tx_key).await? {
+                return Ok(false);
+            }
+            if fta_mls_rejected || matches!(cur_fta.as_str(), "accepted" | "rejected" | "withdrawn") {
                 return Ok(false);
             }
             transition_in(conn, st, ref_id, None, Some("failed"), Some(msg)).await?;
+            Ok(false)
+        }
+        "report_withdraw" => {
+            if needs_acceptance_reconciliation(conn, kind, ref_id).await? {
+                reopen_for_reconciliation(conn, job_id, "accepted by peer; pending evidence reconciliation").await?;
+                return Ok(true);
+            }
+            let row: Option<(i32, String, bool)> = sqlx::query_as(
+                "SELECT tdd_withdraw_attempt, fta_state, tdd_withdraw_mls_rejected FROM documents WHERE id = $1 FOR UPDATE",
+            )
+            .bind(ref_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+            let Some((w_attempt, cur_fta, tdd_withdraw_mls_rejected)) = row else {
+                return Ok(false);
+            };
+            let w_key = tdd_withdraw_transmission(w_attempt);
+            if accepted_in(conn, ref_id, &w_key).await? {
+                return Ok(false);
+            }
+            if tdd_withdraw_mls_rejected || cur_fta == "withdrawn" {
+                return Ok(false);
+            }
+            // Leave fta_state unchanged (whether accepted, reported, rejected, or pending after a retry) so an
+            // undelivered withdrawal never misreports C5's state; document-retry (withdraw_failed) still recovers it.
+            let detail = format!("Withdraw Tax Data Document (TDT-006=W) delivery failed after retries: {msg}");
+            pipeline::record_event_in(conn, st, ref_id, "note", Some(&detail)).await?;
             Ok(false)
         }
         "mls" => {
@@ -707,6 +795,7 @@ async fn run(st: &AppState, job: &Job) -> Outcome {
     match job.kind.as_str() {
         "send" => send(st, job).await,
         "report" => report(st, job).await,
+        "report_withdraw" => report_withdraw(st, job).await,
         "mls" => send_mls(st, job).await,
         "webhook" => match crate::webhooks::deliver(st, ref_id).await {
             Ok(()) => Outcome::Done,
@@ -722,6 +811,8 @@ struct Doc {
     direction: String,
     state: String,
     fta_state: String,
+    report_only: bool,
+    mls_rejected: bool,
     kind: String,
     sender: String,
     receiver: String,
@@ -731,6 +822,14 @@ struct Doc {
     payload: String,
     tdd: Option<String>,
     tdd_instance_id: Option<String>,
+    tdd_attempt: i32,
+    tdd_peer_ap: Option<String>,
+    tdd_dispatched_at: Option<time::OffsetDateTime>,
+    tdd_withdraw: Option<String>,
+    tdd_withdraw_instance_id: Option<String>,
+    tdd_withdraw_attempt: i32,
+    tdd_withdraw_peer_ap: Option<String>,
+    tdd_withdraw_dispatched_at: Option<time::OffsetDateTime>,
     /// When it was stored (received, for an inbound document) and when its receiver acknowledged it: the times
     /// its MLS states, the same on every attempt.
     created_at: time::OffsetDateTime,
@@ -738,8 +837,13 @@ struct Doc {
     /// The receiving AP's (corner 5's) receipt is recorded: the transmission is done.
     has_receipt: bool,
     has_tdd_receipt: bool,
+    has_tdd_withdraw_receipt: bool,
     peer_ap: Option<String>,
     mls_to: Option<String>,
+    mls_sent_at: Option<time::OffsetDateTime>,
+    mls_outcome: Option<String>,
+    mls_target: Option<String>,
+    mls_instance_id: Option<String>,
     errors: Value,
 }
 
@@ -747,6 +851,8 @@ struct Doc {
 struct Row {
     direction: String,
     state: String,
+    report_only: bool,
+    mls_rejected: bool,
     kind: String,
     sender: String,
     receiver: String,
@@ -756,21 +862,39 @@ struct Row {
     payload: Vec<u8>,
     tdd: Option<Vec<u8>>,
     tdd_instance_id: Option<String>,
+    tdd_attempt: i32,
+    tdd_peer_ap: Option<String>,
+    tdd_dispatched_at: Option<time::OffsetDateTime>,
+    tdd_withdraw: Option<Vec<u8>>,
+    tdd_withdraw_instance_id: Option<String>,
+    tdd_withdraw_attempt: i32,
+    tdd_withdraw_peer_ap: Option<String>,
+    tdd_withdraw_dispatched_at: Option<time::OffsetDateTime>,
     acknowledged_at: Option<time::OffsetDateTime>,
     created_at: time::OffsetDateTime,
     peer_ap: Option<String>,
     mls_to: Option<String>,
+    mls_sent_at: Option<time::OffsetDateTime>,
+    mls_outcome: Option<String>,
+    mls_target: Option<String>,
+    mls_instance_id: Option<String>,
     errors: Option<Vec<u8>>,
     fta_state: String,
     has_receipt: bool,
     has_tdd_receipt: bool,
+    has_tdd_withdraw_receipt: bool,
 }
 
 async fn load(st: &AppState, id: Uuid) -> Result<Doc, Outcome> {
     let row: Option<Row> = sqlx::query_as(
-        "SELECT direction, state, kind, sender, receiver, doctype, process, sbdh_instance_id, payload, tdd, tdd_instance_id,
-                acknowledged_at, created_at, peer_ap, mls_to, errors, fta_state, receipt IS NOT NULL AS has_receipt,
-                tdd_receipt IS NOT NULL AS has_tdd_receipt
+        "SELECT direction, state, report_only, mls_rejected, kind, sender, receiver, doctype, process,
+                sbdh_instance_id, payload, tdd, tdd_instance_id, tdd_attempt, tdd_peer_ap, tdd_dispatched_at,
+                tdd_withdraw, tdd_withdraw_instance_id, tdd_withdraw_attempt, tdd_withdraw_peer_ap,
+                tdd_withdraw_dispatched_at, acknowledged_at, created_at, peer_ap, mls_to,
+                mls_sent_at, mls_outcome, mls_target, mls_instance_id, errors, fta_state,
+                receipt IS NOT NULL AS has_receipt,
+                tdd_receipt IS NOT NULL AS has_tdd_receipt,
+                tdd_withdraw_receipt IS NOT NULL AS has_tdd_withdraw_receipt
          FROM documents WHERE id = $1",
     )
     .bind(id)
@@ -788,6 +912,10 @@ async fn load(st: &AppState, id: Uuid) -> Result<Doc, Outcome> {
         Some(t) => Some(blob(st, id, "tdd", t).await?),
         None => None,
     };
+    let tdd_withdraw = match &r.tdd_withdraw {
+        Some(t) => Some(blob(st, id, "tdd_withdraw", t).await?),
+        None => None,
+    };
     Ok(Doc {
         errors: match &r.errors {
             Some(e) => serde_json::from_str(&open("errors", e)?).unwrap_or(Value::Null),
@@ -796,6 +924,8 @@ async fn load(st: &AppState, id: Uuid) -> Result<Doc, Outcome> {
         direction: r.direction,
         state: r.state,
         fta_state: r.fta_state,
+        report_only: r.report_only,
+        mls_rejected: r.mls_rejected,
         kind: r.kind,
         sender: r.sender,
         receiver: r.receiver,
@@ -805,12 +935,25 @@ async fn load(st: &AppState, id: Uuid) -> Result<Doc, Outcome> {
         payload,
         tdd,
         tdd_instance_id: r.tdd_instance_id,
+        tdd_attempt: r.tdd_attempt,
+        tdd_peer_ap: r.tdd_peer_ap,
+        tdd_dispatched_at: r.tdd_dispatched_at,
+        tdd_withdraw,
+        tdd_withdraw_instance_id: r.tdd_withdraw_instance_id,
+        tdd_withdraw_attempt: r.tdd_withdraw_attempt,
+        tdd_withdraw_peer_ap: r.tdd_withdraw_peer_ap,
+        tdd_withdraw_dispatched_at: r.tdd_withdraw_dispatched_at,
         created_at: r.created_at,
         acknowledged_at: r.acknowledged_at,
         has_receipt: r.has_receipt,
         has_tdd_receipt: r.has_tdd_receipt,
+        has_tdd_withdraw_receipt: r.has_tdd_withdraw_receipt,
         peer_ap: r.peer_ap,
         mls_to: r.mls_to,
+        mls_sent_at: r.mls_sent_at,
+        mls_outcome: r.mls_outcome,
+        mls_target: r.mls_target,
+        mls_instance_id: r.mls_instance_id,
     })
 }
 
@@ -842,6 +985,7 @@ fn parts(t: time::OffsetDateTime) -> (String, String, String) {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn header(
     sender: &str,
     receiver: &str,
@@ -849,6 +993,7 @@ fn header(
     process: &Id,
     instance: &str,
     standard: &str,
+    type_version: &str,
     root: &str,
     country: &str,
     mls_type: Option<&str>,
@@ -860,7 +1005,7 @@ fn header(
         process: process.clone(),
         instance_id: instance.into(),
         standard: standard.into(),
-        type_version: "2.1".into(),
+        type_version: type_version.into(),
         doc_type: root.into(),
         created: now_parts().0,
         country_c1: Some(country.into()),
@@ -907,6 +1052,7 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
                 &process,
                 &d.sbdh_instance_id,
                 ns,
+                "2.1",
                 root,
                 &country,
                 Some(&st.cfg.mls_type),
@@ -916,14 +1062,35 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
                 Ok(ep) => ep,
                 Err(e) => return e.into(),
             };
-            // Recorded before sending: the receiver's MLS may arrive before this job has recorded the receipt, and
-            // only that access point may answer.
-            let peer = ep.cert.common_name().unwrap_or_default();
-            if let Err(e) = record_peer(st, job, "UPDATE documents SET peer_ap = $2 WHERE id = $1", &peer).await {
-                return db(e);
-            }
-            let sent =
-                transport::post(st, (id, "document"), &ep, &h.sender, &h.receiver, &doctype, &process, sbd).await;
+            // Recorded after preflight and quota admission, right before HTTP POST: the receiver's MLS may
+            // arrive before this job has recorded the receipt, and only that access point may answer.
+            let sent = match transport::post_with_preflight(
+                st,
+                (id, "document"),
+                &ep,
+                &h.sender,
+                &h.receiver,
+                &doctype,
+                &process,
+                sbd,
+                |peer| async move {
+                    match record_peer(st, job, "UPDATE documents SET peer_ap = $2 WHERE id = $1", &peer).await {
+                        Ok(()) => Ok(()),
+                        Err(sqlx::Error::RowNotFound) => Err(transport::PostError::LeaseLost),
+                        Err(e) => {
+                            tracing::error!(error = %e, "job database error");
+                            Err(transport::PostError::Send(SendError::Transient("database unavailable".into())))
+                        }
+                    }
+                },
+            )
+            .await
+            {
+                Ok(d) => Ok(d),
+                Err(transport::PostError::Send(e)) => Err(e),
+                Err(transport::PostError::LeaseLost) => return Outcome::LeaseLost,
+                Err(transport::PostError::Aborted) => return Outcome::Done,
+            };
             match duplicate(st, (id, "document"), sent).await {
                 Ok(delivered) => delivered,
                 Err(e) => return e.into(),
@@ -935,13 +1102,15 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
         Ok(s) => s,
         Err(o) => return o,
     };
+    let ref_digests = transport::digests_json(&delivered.ref_digests);
     let mut committing = false;
     let mut updated = 0u64;
     let recorded = async {
         let mut tx = st.db.begin().await?;
         fence_done(&mut tx, job).await?;
         let cur: Option<(String, bool)> = sqlx::query_as(
-            "UPDATE documents SET as4_message_id = $2, receipt = $3, peer_ap = $4
+            "UPDATE documents SET as4_message_id = $2, receipt = $3, peer_ap = $4,
+                    sent_at = coalesce(sent_at, $5, now()), sent_ref_digests = coalesce(sent_ref_digests, $6)
               WHERE id = $1 AND receipt IS NULL
               RETURNING state, mls_rejected",
         )
@@ -949,6 +1118,8 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
         .bind(&delivered.message_id)
         .bind(&sealed)
         .bind(&delivered.peer)
+        .bind(delivered.accepted_at)
+        .bind(&ref_digests)
         .fetch_optional(&mut *tx)
         .await?;
         if let Some((cur_state, mls_rejected)) = cur {
@@ -1041,37 +1212,528 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
     // Reported already (a retry after the transition), or nothing to report.
     // Done once corner 5's receipt is recorded (its confirmation may come first, when a worker died after
     // sending), or when there is nothing to report.
-    if d.has_tdd_receipt || d.fta_state == "not_required" || (outbound && d.state == "rejected") {
+    if d.has_tdd_receipt
+        || matches!(d.fta_state.as_str(), "not_required" | "withdrawn")
+        || (outbound && d.state == "rejected")
+    {
         return Outcome::Done;
     }
     let reporter = if outbound { &d.sender } else { &d.receiver };
     let doctype = Id::new(tdd::DOCUMENT_TYPE_SCHEME, tdd::DOCUMENT_TYPE);
     let process = Id::new("cenbii-procid-ubl", tdd::PROFILE_ID);
-    let delivered = match load_acceptance(st, (id, "tdd")).await {
+    let transmission = tdd_transmission(d.tdd_attempt);
+    let delivered = match load_acceptance(st, (id, &transmission)).await {
         Ok(Some(delivered)) => delivered,
         Ok(None) => {
+            // Only skip submitting when C3 rejected before any wire dispatch occurred. If tdd_peer_ap or
+            // tdd_dispatched_at is already set, C5 may already hold this TDD (lost-receipt crash window):
+            // finish/reconcile with C5 (receipt or signed EBMS:4001) so report_withdraw runs reliably.
+            if outbound && d.mls_rejected && d.tdd_peer_ap.is_none() && d.tdd_dispatched_at.is_none() {
+                return Outcome::Done;
+            }
             let (c5_participant, c5_spid) = match c5(st) {
                 Ok(v) => v,
                 Err(o) => return o,
             };
-            // Build once; retries resend the same report (same SBDH instance id, so C5 can drop duplicates).
+            // Build once per attempt; retries resend the same report (same SBDH instance id, so C5 can drop duplicates).
             let (xml, instance) = match (d.tdd.clone(), d.tdd_instance_id.clone()) {
                 (Some(x), Some(i)) => (x, i),
                 _ => {
-                    let failed = !outbound && d.state == "rejected";
+                    // Prioritize resubmission ("R") over inbound rejected ("F") per UAE DCTCE SA 1.0.5 §7.2.1.
+                    let type_code: &'static str = if d.tdd_attempt > 0 {
+                        "R"
+                    } else if !outbound && d.state == "rejected" {
+                        "F"
+                    } else {
+                        "S"
+                    };
+                    let scope = tdd::scope(outbound, d.report_only, &d.receiver);
                     let (_, date, time) = now_parts();
                     let reporter = if outbound { d.sender.clone() } else { d.receiver.clone() };
                     let (payload, sbdh_id, spid, c5) =
                         (d.payload.clone(), d.sbdh_instance_id.clone(), st.spid.clone(), c5_spid.clone());
                     // Parsing and copying a large invoice is CPU work: off the async runtime.
                     let built = tokio::task::spawn_blocking(move || {
+                        let source = Document::parse(&payload).map_err(|_| {
+                            "the received document is not XML; no Tax Data Document can carry it".to_string()
+                        })?;
+                        let ubl = ubl::parse(&payload).ok().map(|(u, _)| u);
+                        if type_code == "R" {
+                            let Some(u) = ubl.as_ref() else {
+                                return Err(
+                                    "cannot build Resubmit TDD (TDT-006=R): document is not valid UBL XML".to_string(),
+                                );
+                            };
+                            if let Err(missing) = tdd::validate_reported_document(u, &source) {
+                                return Err(format!(
+                                    "cannot build Resubmit TDD (TDT-006=R): source invoice is missing required reporting fields: {}",
+                                    missing.join(", ")
+                                ));
+                            }
+                        }
+                        let r = tdd::Reporting {
+                            role: if outbound { tdd::Role::Sender } else { tdd::Role::Receiver },
+                            type_code,
+                            scope,
+                            reporter: &reporter,
+                            c5_id: &c5,
+                            representative_id: &spid,
+                            transport_header_id: Some(&sbdh_id),
+                            date: &date,
+                            time: &time,
+                        };
+                        Ok(tdd::build(&r, ubl.as_ref(), &source))
+                    })
+                    .await;
+                    let xml = match built {
+                        Ok(Ok(xml)) => xml,
+                        Ok(Err(msg)) => return Outcome::Fail(msg),
+                        Err(e) => {
+                            tracing::error!(%id, error = %e, "building a Tax Data Document");
+                            return Outcome::Retry("internal error".into());
+                        }
+                    };
+                    let instance = Uuid::new_v4().to_string();
+                    let sealed = match put_blob(st, id, "tdd", xml.as_bytes()).await {
+                        Ok(s) => s,
+                        Err(o) => return o,
+                    };
+                    // One report per document attempt: store on documents and in immutable tdd_attempts atomically.
+                    let stored = async {
+                        let mut tx = st.db.begin().await?;
+                        let rows = sqlx::query(
+                            "UPDATE documents SET tdd = $2, tdd_instance_id = $3
+                              WHERE id = $1 AND tdd IS NULL AND tdd_attempt = $4
+                                AND fta_state NOT IN ('not_required', 'withdrawn')
+                                AND NOT (direction = 'outbound' AND (state = 'rejected' OR mls_rejected))",
+                        )
+                        .bind(id)
+                        .bind(&sealed)
+                        .bind(&instance)
+                        .bind(d.tdd_attempt)
+                        .execute(&mut *tx)
+                        .await?
+                        .rows_affected();
+                        if rows == 1 {
+                            sqlx::query(
+                                "INSERT INTO tdd_attempts (document_id, attempt_no, kind, transmission_key, instance_id, xml)
+                                 VALUES ($1, $2, $3, $4, $5, $6)
+                                 ON CONFLICT (document_id, transmission_key) DO NOTHING",
+                            )
+                            .bind(id)
+                            .bind(d.tdd_attempt)
+                            .bind(type_code)
+                            .bind(&transmission)
+                            .bind(&instance)
+                            .bind(&sealed)
+                            .execute(&mut *tx)
+                            .await?;
+                        }
+                        tx.commit().await?;
+                        Ok::<u64, sqlx::Error>(rows)
+                    }
+                    .await;
+                    match stored {
+                        Ok(1) => (xml, instance),
+                        Ok(_) => {
+                            let _ = st.blobs.delete(&sealed).await;
+                            let skip: Result<bool, _> = sqlx::query_scalar(
+                                "SELECT fta_state IN ('not_required', 'withdrawn')
+                                     OR (direction = 'outbound' AND (state = 'rejected' OR mls_rejected))
+                                   FROM documents WHERE id = $1",
+                            )
+                            .bind(id)
+                            .fetch_one(&st.db)
+                            .await;
+                            return match skip {
+                                Ok(true) => Outcome::Done,
+                                Ok(false) => Outcome::Retry("another worker built the Tax Data Document first".into()),
+                                Err(e) => db(e),
+                            };
+                        }
+                        Err(e) => {
+                            if pipeline::surely_unwritten(&e) {
+                                let _ = st.blobs.delete(&sealed).await;
+                            }
+                            return db(e);
+                        }
+                    }
+                }
+            };
+            // Per UAE DCTCE SA 1.0.5 (§3.2, §4.2, §5.2, §7.2, §15.5) and EIA 1.0.0 (§4.1),
+            // every TDD/TDS sent to C5 MUST use TypeVersion=1.0 and MLS_TYPE=ALWAYS_SEND.
+            let h = header(
+                reporter,
+                &c5_participant,
+                &doctype,
+                &process,
+                &instance,
+                tdd::TDD_NS,
+                "1.0",
+                "TaxData",
+                "AE",
+                Some("ALWAYS_SEND"),
+            );
+            let ep = match transport::resolve(st, &h.receiver, &doctype, &process).await {
+                Ok(ep) => ep,
+                Err(e) => return e.into(),
+            };
+            let sbd = sbdh::wrap(&h, &xml).into_bytes();
+            let tx_key_ref = transmission.as_str();
+            // Persist dispatch intent AFTER preflight and quota admission, immediately before HTTP POST,
+            // with a final locked rejection check so a busy quota deferral never creates a false marker.
+            let sent = match transport::post_with_preflight(
+                st,
+                (id, tx_key_ref),
+                &ep,
+                &h.sender,
+                &h.receiver,
+                &doctype,
+                &process,
+                sbd,
+                |peer| async move {
+                    let mut tx = match st.db.begin().await {
+                        Ok(t) => t,
+                        Err(e) => {
+                            tracing::error!(error = %e, "job database error");
+                            return Err(transport::PostError::Send(SendError::Transient("database unavailable".into())));
+                        }
+                    };
+                    if let Err(e) = fence(&mut tx, job).await {
+                        return Err(if matches!(e, sqlx::Error::RowNotFound) {
+                            transport::PostError::LeaseLost
+                        } else {
+                            tracing::error!(error = %e, "job database error");
+                            transport::PostError::Send(SendError::Transient("database unavailable".into()))
+                        });
+                    }
+                    let state_row: Result<(bool, Option<String>, Option<time::OffsetDateTime>), sqlx::Error> =
+                        sqlx::query_as(
+                            "SELECT mls_rejected, tdd_peer_ap, tdd_dispatched_at FROM documents WHERE id = $1 FOR UPDATE",
+                        )
+                        .bind(id)
+                        .fetch_one(&mut *tx)
+                        .await;
+                    let (cur_mls_rejected, cur_peer_ap, cur_dispatched) = match state_row {
+                        Ok(r) => r,
+                        Err(e) => {
+                            tracing::error!(error = %e, "job database error");
+                            return Err(transport::PostError::Send(SendError::Transient("database unavailable".into())));
+                        }
+                    };
+                    if outbound && cur_mls_rejected && cur_peer_ap.is_none() && cur_dispatched.is_none() {
+                        return Err(transport::PostError::Aborted);
+                    }
+                    let marked = async {
+                        sqlx::query(
+                            "UPDATE documents SET tdd_peer_ap = $2, tdd_dispatched_at = coalesce(tdd_dispatched_at, now())
+                              WHERE id = $1",
+                        )
+                        .bind(id)
+                        .bind(&peer)
+                        .execute(&mut *tx)
+                        .await?;
+                        sqlx::query(
+                            "UPDATE tdd_attempts SET peer_ap = $2, dispatched_at = coalesce(dispatched_at, now())
+                              WHERE document_id = $1 AND transmission_key = $3",
+                        )
+                        .bind(id)
+                        .bind(&peer)
+                        .bind(tx_key_ref)
+                        .execute(&mut *tx)
+                        .await?;
+                        tx.commit().await
+                    }
+                    .await;
+                    match marked {
+                        Ok(()) => Ok(()),
+                        Err(e) => {
+                            tracing::error!(error = %e, "job database error");
+                            Err(transport::PostError::Send(SendError::Transient("database unavailable".into())))
+                        }
+                    }
+                },
+            )
+            .await
+            {
+                Ok(d) => Ok(d),
+                Err(transport::PostError::Send(e)) => Err(e),
+                Err(transport::PostError::LeaseLost) => return Outcome::LeaseLost,
+                Err(transport::PostError::Aborted) => return Outcome::Done,
+            };
+            match duplicate(st, (id, &transmission), sent).await {
+                Ok(delivered) => delivered,
+                Err(e) => return e.into(),
+            }
+        }
+        Err(o) => return o,
+    };
+    let sealed = match put_blob(st, id, "tdd_receipt", delivered.receipt.as_bytes()).await {
+        Ok(s) => s,
+        Err(o) => return o,
+    };
+    let ref_digests = transport::digests_json(&delivered.ref_digests);
+    let mut committing = false;
+    let mut updated = 0u64;
+    let mut queued_withdraw = false;
+    let recorded = async {
+        let mut tx = st.db.begin().await?;
+        fence_done(&mut tx, job).await?;
+        let cur: Option<(String, bool, bool)> = sqlx::query_as(
+            "UPDATE documents SET tdd_receipt = $2, tdd_peer_ap = $3, tdd_as4_message_id = $5,
+                    tdd_ref_digests = coalesce(tdd_ref_digests, $6), tdd_sent_at = coalesce(tdd_sent_at, $7, now())
+              WHERE id = $1 AND tdd_receipt IS NULL AND tdd_attempt = $4
+              RETURNING fta_state, fta_mls_rejected, mls_rejected",
+        )
+        .bind(id)
+        .bind(&sealed)
+        .bind(&delivered.peer)
+        .bind(d.tdd_attempt)
+        .bind(&delivered.message_id)
+        .bind(&ref_digests)
+        .bind(delivered.accepted_at)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((cur_fta, fta_mls_rejected, cur_mls_rejected)) = cur {
+            updated = 1;
+            sqlx::query(
+                "UPDATE tdd_attempts
+                    SET receipt = $2,
+                        peer_ap = $3,
+                        as4_message_id = coalesce(as4_message_id, $5),
+                        ref_digests = coalesce(ref_digests, $6),
+                        sent_at = coalesce(sent_at, $7, now())
+                  WHERE document_id = $1 AND transmission_key = $4",
+            )
+            .bind(id)
+            .bind(&sealed)
+            .bind(&delivered.peer)
+            .bind(&transmission)
+            .bind(&delivered.message_id)
+            .bind(&ref_digests)
+            .bind(delivered.accepted_at)
+            .execute(&mut *tx)
+            .await?;
+            crate::peppol_reporting::record_tx_in(
+                &mut tx,
+                &delivered.peer,
+                &doctype,
+                &process,
+                Some("AE"),
+                Some((reporter, "AE")),
+            )
+            .await?;
+            let kind_note =
+                if d.tdd_attempt > 0 { "Resubmitted Tax Data Document (TDT-006=R)" } else { "Tax Data Document" };
+            let (fta, detail) = match st.cfg.cluster.c5_confirmation {
+                crate::config::C5Confirmation::Mls => {
+                    ("reported", format!("{kind_note} delivered to the FTA's corner 5 ({})", delivered.peer))
+                }
+                crate::config::C5Confirmation::Receipt => (
+                    "accepted",
+                    format!(
+                        "{kind_note} delivered to the FTA's corner 5 ({}); its signed receipt is the confirmation",
+                        delivered.peer
+                    ),
+                ),
+            };
+            if cur_fta == "failed" && !fta_mls_rejected {
+                // Late acceptance superseded an exhausted transport failure; never override an FTA MLS rejection.
+                sqlx::query("UPDATE documents SET fta_state = 'pending', updated_at = now() WHERE id = $1")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            if !fta_mls_rejected && !matches!(cur_fta.as_str(), "rejected" | "withdrawn") {
+                if cur_fta == "accepted" && fta == "reported" {
+                    pipeline::record_event_in(&mut tx, st, id, "fta_reported", Some(&detail)).await?;
+                } else {
+                    pipeline::transition_in(&mut tx, st, id, None, Some(fta), Some(&detail)).await?;
+                }
+            }
+            if outbound && cur_mls_rejected && cur_fta != "withdrawn" {
+                sqlx::query(
+                    "UPDATE documents
+                        SET tdd_withdraw_requested_at = coalesce(tdd_withdraw_requested_at, now())
+                      WHERE id = $1",
+                )
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+                if st.cfg.enable_tdd_withdraw {
+                    pipeline::enqueue_in(&mut tx, pipeline::JOB_REPORT_WITHDRAW, id, 0).await?;
+                    queued_withdraw = true;
+                } else {
+                    pipeline::record_event_in(
+                        &mut tx,
+                        st,
+                        id,
+                        "note",
+                        Some("Withdraw Tax Data Document (TDT-006=W) deferred (ENABLE_TDD_WITHDRAW=false); run document-retry once enabled"),
+                    )
+                    .await?;
+                }
+            }
+        }
+        committing = true;
+        tx.commit().await
+    };
+    match recorded.await {
+        Ok(()) => {
+            if updated == 1 {
+                crate::metrics::inc(&st.metrics.tdd_reported);
+            } else {
+                let _ = st.blobs.delete(&sealed).await;
+            }
+            if queued_withdraw {
+                st.wake.notify_one();
+            }
+            Outcome::Done
+        }
+        Err(e) => {
+            if !committing {
+                let _ = st.blobs.delete(&sealed).await;
+            }
+            db(e)
+        }
+    }
+}
+
+/// Sends a Withdraw Tax Data Document (`TDT-006 = "W"`) to corner 5 after C3 rejects an outbound document via
+/// negative MLS (`RE`), per UAE DCTCE SA 1.0.5 (§3.1.1–3.1.3, §4.1.1–4.1.3). Waits if the initial `report` job
+/// is still in flight; if no TDD was ever delivered to corner 5, marks `fta_state = 'not_required'` and skips.
+async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
+    let id = job.ref_id;
+    if let Err(e) = crate::sandbox::guard(st, id).await {
+        return e.into();
+    }
+    let d = match load(st, id).await {
+        Ok(d) => d,
+        Err(o) => return o,
+    };
+    // Do not return Done on `fta_state == "withdrawn"` when `tdd_withdraw_receipt` is still NULL: an early
+    // C5 MLS AP can advance `fta_state` to `withdrawn` before receipt evidence and reporting commit.
+    if d.direction != pipeline::OUTBOUND
+        || !d.mls_rejected
+        || d.has_tdd_withdraw_receipt
+        || d.fta_state == "not_required"
+    {
+        return Outcome::Done;
+    }
+    // Wait for any in-flight `report` job to complete before deciding whether a Withdraw TDD is needed.
+    let report_open: bool = match sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM jobs WHERE kind = 'report' AND ref_id = $1 AND done_at IS NULL)",
+    )
+    .bind(id)
+    .fetch_one(&st.db)
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return db(e),
+    };
+    if report_open {
+        return Outcome::Defer(Duration::from_secs(2));
+    }
+    let any_tdd_evidence: bool = match sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = $1 AND (transmission = 'tdd' OR transmission LIKE 'tdd-r-%'))
+             OR EXISTS (SELECT 1 FROM tdd_attempts WHERE document_id = $1 AND kind <> 'W'
+                         AND (receipt IS NOT NULL OR dispatched_at IS NOT NULL OR mls_code IS NOT NULL))",
+    )
+    .bind(id)
+    .fetch_one(&st.db)
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return db(e),
+    };
+    // Treat any prior dispatch or historical non-W attempt evidence as potentially delivered to C5 so an
+    // ambiguous lost-receipt crash or duplicate-confirmed historical S never suppresses a required Withdraw TDD.
+    let had_submission = d.has_tdd_receipt
+        || any_tdd_evidence
+        || d.tdd_peer_ap.is_some()
+        || d.tdd_dispatched_at.is_some()
+        || d.tdd_withdraw_peer_ap.is_some()
+        || d.tdd_withdraw_dispatched_at.is_some()
+        || matches!(d.fta_state.as_str(), "reported" | "accepted" | "rejected" | "withdrawn");
+    if !had_submission {
+        // Recheck ALL submission evidence under the document row lock before committing `not_required`.
+        let skip_res: Result<Option<Outcome>, sqlx::Error> = async {
+            let mut tx = st.db.begin().await?;
+            fence(&mut tx, job).await?;
+            let (locked_evidence, locked_report_open): (bool, bool) = sqlx::query_as(
+                "SELECT (tdd_receipt IS NOT NULL OR tdd_peer_ap IS NOT NULL OR tdd_dispatched_at IS NOT NULL
+                         OR tdd_withdraw_peer_ap IS NOT NULL OR tdd_withdraw_dispatched_at IS NOT NULL
+                         OR fta_state IN ('reported', 'accepted', 'rejected', 'withdrawn')
+                         OR EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = d.id AND (transmission = 'tdd' OR transmission LIKE 'tdd-r-%'))
+                         OR EXISTS (SELECT 1 FROM tdd_attempts WHERE document_id = d.id AND kind <> 'W'
+                                     AND (receipt IS NOT NULL OR dispatched_at IS NOT NULL OR mls_code IS NOT NULL))),
+                        EXISTS (SELECT 1 FROM jobs WHERE kind = 'report' AND ref_id = d.id AND done_at IS NULL)
+                   FROM documents d WHERE id = $1 FOR UPDATE",
+            )
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if locked_report_open {
+                return Ok(Some(Outcome::Defer(Duration::from_secs(2))));
+            }
+            if locked_evidence {
+                return Ok(None);
+            }
+            fence_done(&mut tx, job).await?;
+            sqlx::query("UPDATE documents SET tdd_withdraw_requested_at = NULL WHERE id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            pipeline::transition_in(
+                &mut tx,
+                st,
+                id,
+                None,
+                Some("not_required"),
+                Some("C3 rejected the document before Tax Data Document delivery; withdrawal not required"),
+            )
+            .await?;
+            tx.commit().await?;
+            Ok(Some(Outcome::Done))
+        }
+        .await;
+        match skip_res {
+            Ok(Some(outcome)) => return outcome,
+            Ok(None) => {} // Evidence appeared concurrently: proceed to send Withdraw TDD.
+            Err(e) => return db(e),
+        }
+    }
+    let reporter = &d.sender;
+    let doctype = Id::new(tdd::DOCUMENT_TYPE_SCHEME, tdd::DOCUMENT_TYPE);
+    let process = Id::new("cenbii-procid-ubl", tdd::PROFILE_ID);
+    let w_transmission = tdd_withdraw_transmission(d.tdd_withdraw_attempt);
+    let delivered = match load_acceptance(st, (id, &w_transmission)).await {
+        Ok(Some(delivered)) => delivered,
+        Ok(None) => {
+            let (c5_participant, c5_spid) = match c5(st) {
+                Ok(v) => v,
+                Err(o) => return o,
+            };
+            let (xml, instance) = match (d.tdd_withdraw.clone(), d.tdd_withdraw_instance_id.clone()) {
+                (Some(x), Some(i)) => (x, i),
+                _ => {
+                    let scope = tdd::scope(true, d.report_only, &d.receiver);
+                    let (_, date, time) = now_parts();
+                    let (reporter_owned, payload, sbdh_id, spid, c5) = (
+                        d.sender.clone(),
+                        d.payload.clone(),
+                        d.sbdh_instance_id.clone(),
+                        st.spid.clone(),
+                        c5_spid.clone(),
+                    );
+                    let built = tokio::task::spawn_blocking(move || {
                         let source = Document::parse(&payload).ok()?;
                         let ubl = ubl::parse(&payload).ok().map(|(u, _)| u);
                         let r = tdd::Reporting {
-                            role: if outbound { tdd::Role::Sender } else { tdd::Role::Receiver },
-                            type_code: if failed { "F" } else { "S" },
-                            scope: "D",
-                            reporter: &reporter,
+                            role: tdd::Role::Sender,
+                            type_code: "W",
+                            scope,
+                            reporter: &reporter_owned,
                             c5_id: &c5,
                             representative_id: &spid,
                             transport_header_id: Some(&sbdh_id),
@@ -1084,34 +1746,54 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                     let xml = match built {
                         Ok(Some(xml)) => xml,
                         Ok(None) => {
-                            return Outcome::Fail(
-                                "the received document is not XML; no Tax Data Document can carry it".into(),
-                            );
+                            return Outcome::Fail("the document is not XML; no Withdraw TDD can carry it".into());
                         }
                         Err(e) => {
-                            tracing::error!(%id, error = %e, "building a Tax Data Document");
+                            tracing::error!(%id, error = %e, "building a Withdraw Tax Data Document");
                             return Outcome::Retry("internal error".into());
                         }
                     };
                     let instance = Uuid::new_v4().to_string();
-                    let sealed = match put_blob(st, id, "tdd", xml.as_bytes()).await {
+                    let sealed = match put_blob(st, id, "tdd_withdraw", xml.as_bytes()).await {
                         Ok(s) => s,
                         Err(o) => return o,
                     };
-                    // One report per document: when another worker stored one first, that one is sent.
-                    match sqlx::query(
-                        "UPDATE documents SET tdd = $2, tdd_instance_id = $3 WHERE id = $1 AND tdd IS NULL",
-                    )
-                    .bind(id)
-                    .bind(&sealed)
-                    .bind(&instance)
-                    .execute(&st.db)
-                    .await
-                    {
-                        Ok(r) if r.rows_affected() == 1 => (xml, instance),
+                    let stored = async {
+                        let mut tx = st.db.begin().await?;
+                        let rows = sqlx::query(
+                            "UPDATE documents SET tdd_withdraw = $2, tdd_withdraw_instance_id = $3
+                              WHERE id = $1 AND tdd_withdraw IS NULL AND tdd_withdraw_attempt = $4",
+                        )
+                        .bind(id)
+                        .bind(&sealed)
+                        .bind(&instance)
+                        .bind(d.tdd_withdraw_attempt)
+                        .execute(&mut *tx)
+                        .await?
+                        .rows_affected();
+                        if rows == 1 {
+                            sqlx::query(
+                                "INSERT INTO tdd_attempts (document_id, attempt_no, kind, transmission_key, instance_id, xml)
+                                 VALUES ($1, $2, 'W', $3, $4, $5)
+                                 ON CONFLICT (document_id, transmission_key) DO NOTHING",
+                            )
+                            .bind(id)
+                            .bind(d.tdd_withdraw_attempt)
+                            .bind(&w_transmission)
+                            .bind(&instance)
+                            .bind(&sealed)
+                            .execute(&mut *tx)
+                            .await?;
+                        }
+                        tx.commit().await?;
+                        Ok::<u64, sqlx::Error>(rows)
+                    }
+                    .await;
+                    match stored {
+                        Ok(1) => (xml, instance),
                         Ok(_) => {
                             let _ = st.blobs.delete(&sealed).await;
-                            return Outcome::Retry("another worker built the Tax Data Document first".into());
+                            return Outcome::Retry("another worker built the Withdraw Tax Data Document first".into());
                         }
                         Err(e) => {
                             if pipeline::surely_unwritten(&e) {
@@ -1122,47 +1804,128 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                     }
                 }
             };
-            let h =
-                header(reporter, &c5_participant, &doctype, &process, &instance, tdd::TDD_NS, "TaxData", "AE", None);
+            let h = header(
+                reporter,
+                &c5_participant,
+                &doctype,
+                &process,
+                &instance,
+                tdd::TDD_NS,
+                "1.0",
+                "TaxData",
+                "AE",
+                Some("ALWAYS_SEND"),
+            );
             let ep = match transport::resolve(st, &h.receiver, &doctype, &process).await {
                 Ok(ep) => ep,
                 Err(e) => return e.into(),
             };
-            // Corner 5's access point, recorded before sending: its MLS may come before this job finishes.
-            let peer = ep.cert.common_name().unwrap_or_default();
-            if let Err(e) = record_peer(st, job, "UPDATE documents SET tdd_peer_ap = $2 WHERE id = $1", &peer).await {
-                return db(e);
-            }
             let sbd = sbdh::wrap(&h, &xml).into_bytes();
-            let sent = transport::post(st, (id, "tdd"), &ep, &h.sender, &h.receiver, &doctype, &process, sbd).await;
-            match duplicate(st, (id, "tdd"), sent).await {
+            let w_tx_ref = w_transmission.as_str();
+            let sent = match transport::post_with_preflight(
+                st,
+                (id, w_tx_ref),
+                &ep,
+                &h.sender,
+                &h.receiver,
+                &doctype,
+                &process,
+                sbd,
+                |peer| async move {
+                    let marked = async {
+                        let mut tx = st.db.begin().await?;
+                        fence(&mut tx, job).await?;
+                        sqlx::query(
+                            "UPDATE documents
+                                SET tdd_withdraw_peer_ap = $2,
+                                    tdd_withdraw_dispatched_at = coalesce(tdd_withdraw_dispatched_at, now())
+                              WHERE id = $1",
+                        )
+                        .bind(id)
+                        .bind(&peer)
+                        .execute(&mut *tx)
+                        .await?;
+                        sqlx::query(
+                            "UPDATE tdd_attempts SET peer_ap = $2, dispatched_at = coalesce(dispatched_at, now())
+                              WHERE document_id = $1 AND transmission_key = $3",
+                        )
+                        .bind(id)
+                        .bind(&peer)
+                        .bind(w_tx_ref)
+                        .execute(&mut *tx)
+                        .await?;
+                        tx.commit().await
+                    }
+                    .await;
+                    match marked {
+                        Ok(()) => Ok(()),
+                        Err(sqlx::Error::RowNotFound) => Err(transport::PostError::LeaseLost),
+                        Err(e) => {
+                            tracing::error!(error = %e, "job database error");
+                            Err(transport::PostError::Send(SendError::Transient("database unavailable".into())))
+                        }
+                    }
+                },
+            )
+            .await
+            {
+                Ok(d) => Ok(d),
+                Err(transport::PostError::Send(e)) => Err(e),
+                Err(transport::PostError::LeaseLost) => return Outcome::LeaseLost,
+                Err(transport::PostError::Aborted) => return Outcome::Done,
+            };
+            match duplicate(st, (id, &w_transmission), sent).await {
                 Ok(delivered) => delivered,
                 Err(e) => return e.into(),
             }
         }
         Err(o) => return o,
     };
-    let sealed = match put_blob(st, id, "tdd_receipt", delivered.receipt.as_bytes()).await {
+    let sealed = match put_blob(st, id, "tdd_withdraw_receipt", delivered.receipt.as_bytes()).await {
         Ok(s) => s,
         Err(o) => return o,
     };
+    let ref_digests = transport::digests_json(&delivered.ref_digests);
     let mut committing = false;
     let mut updated = 0u64;
     let recorded = async {
         let mut tx = st.db.begin().await?;
         fence_done(&mut tx, job).await?;
         let cur: Option<(String, bool)> = sqlx::query_as(
-            "UPDATE documents SET tdd_receipt = $2, tdd_peer_ap = $3
-              WHERE id = $1 AND tdd_receipt IS NULL
-              RETURNING fta_state, fta_mls_rejected",
+            "UPDATE documents SET tdd_withdraw_receipt = $2, tdd_withdraw_peer_ap = $3, tdd_withdraw_as4_message_id = $5,
+                    tdd_withdraw_ref_digests = coalesce(tdd_withdraw_ref_digests, $6), tdd_withdraw_sent_at = coalesce(tdd_withdraw_sent_at, $7, now())
+              WHERE id = $1 AND tdd_withdraw_receipt IS NULL AND tdd_withdraw_attempt = $4
+              RETURNING fta_state, tdd_withdraw_mls_rejected",
         )
         .bind(id)
         .bind(&sealed)
         .bind(&delivered.peer)
+        .bind(d.tdd_withdraw_attempt)
+        .bind(&delivered.message_id)
+        .bind(&ref_digests)
+        .bind(delivered.accepted_at)
         .fetch_optional(&mut *tx)
         .await?;
-        if let Some((cur_fta, fta_mls_rejected)) = cur {
+        if let Some((cur_fta, tdd_withdraw_mls_rejected)) = cur {
             updated = 1;
+            sqlx::query(
+                "UPDATE tdd_attempts
+                    SET receipt = $2,
+                        peer_ap = $3,
+                        as4_message_id = coalesce(as4_message_id, $5),
+                        ref_digests = coalesce(ref_digests, $6),
+                        sent_at = coalesce(sent_at, $7, now())
+                  WHERE document_id = $1 AND transmission_key = $4",
+            )
+            .bind(id)
+            .bind(&sealed)
+            .bind(&delivered.peer)
+            .bind(&w_transmission)
+            .bind(&delivered.message_id)
+            .bind(&ref_digests)
+            .bind(delivered.accepted_at)
+            .execute(&mut *tx)
+            .await?;
             crate::peppol_reporting::record_tx_in(
                 &mut tx,
                 &delivered.peer,
@@ -1172,31 +1935,30 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                 Some((reporter, "AE")),
             )
             .await?;
-            // Whether the receipt is corner 5's confirmation or an MLS will follow is not published (the PASR).
-            let (fta, detail) = match st.cfg.cluster.c5_confirmation {
-                crate::config::C5Confirmation::Mls => {
-                    ("reported", format!("Tax Data Document delivered to the FTA's corner 5 ({})", delivered.peer))
-                }
-                crate::config::C5Confirmation::Receipt => (
-                    "accepted",
-                    format!(
-                        "Tax Data Document delivered to the FTA's corner 5 ({}); its signed receipt is the confirmation",
+            match st.cfg.cluster.c5_confirmation {
+                crate::config::C5Confirmation::Receipt => {
+                    let detail = format!(
+                        "Withdraw Tax Data Document (TDT-006=W) delivered to the FTA's corner 5 ({}); its signed receipt is the confirmation",
                         delivered.peer
-                    ),
-                ),
-            };
-            if cur_fta == "failed" && !fta_mls_rejected {
-                // Late acceptance superseded an exhausted transport failure; never override an FTA MLS rejection.
-                sqlx::query("UPDATE documents SET fta_state = 'pending', updated_at = now() WHERE id = $1")
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            if !fta_mls_rejected && cur_fta != "rejected" {
-                if cur_fta == "accepted" && fta == "reported" {
-                    pipeline::record_event_in(&mut tx, st, id, "fta_reported", Some(&detail)).await?;
-                } else {
-                    pipeline::transition_in(&mut tx, st, id, None, Some(fta), Some(&detail)).await?;
+                    );
+                    if tdd_withdraw_mls_rejected {
+                        pipeline::record_event_in(&mut tx, st, id, "fta_withdraw_reported", Some(&detail)).await?;
+                    } else {
+                        pipeline::transition_in(&mut tx, st, id, None, Some("withdrawn"), Some(&detail)).await?;
+                    }
+                }
+                crate::config::C5Confirmation::Mls => {
+                    let detail = format!(
+                        "Withdraw Tax Data Document (TDT-006=W) delivered to the FTA's corner 5 ({})",
+                        delivered.peer
+                    );
+                    if !tdd_withdraw_mls_rejected && cur_fta != "withdrawn" {
+                        sqlx::query("UPDATE documents SET fta_state = 'reported', updated_at = now() WHERE id = $1")
+                            .bind(id)
+                            .execute(&mut *tx)
+                            .await?;
+                    }
+                    pipeline::record_event_in(&mut tx, st, id, "fta_withdraw_reported", Some(&detail)).await?;
                 }
             }
         }
@@ -1223,94 +1985,181 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
 
 async fn send_mls(st: &AppState, job: &Job) -> Outcome {
     let id = job.ref_id;
+    // The real MLS sender never acts for a sandbox document, however it got here.
+    if let Err(e) = crate::sandbox::guard(st, id).await {
+        return e.into();
+    }
     let d = match load(st, id).await {
         Ok(d) => d,
         Err(o) => return o,
     };
-    if d.direction != pipeline::INBOUND {
+    if d.direction != pipeline::INBOUND || d.mls_sent_at.is_some() {
         return Outcome::Done;
     }
-    let (code, description, issues) = if d.state == "rejected" {
-        let issues: Vec<Issue> = d
-            .errors
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .map(|e| Issue {
-                        location: "NA".into(),
-                        description: format!(
-                            "[{}] {}",
-                            e["rule"].as_str().unwrap_or(""),
-                            e["message"].as_str().unwrap_or("")
-                        ),
-                        reason: if e["rule"]
-                            .as_str()
-                            .is_some_and(|r| r.starts_with("asp-xml") || r.starts_with("asp-root"))
-                        {
-                            "SV".into()
-                        } else {
-                            "BV".into()
-                        },
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        (Code::Rejected, Some("The document was rejected because it failed validation".to_string()), issues)
-    } else if d.acknowledged_at.is_some() {
-        (Code::Accepted, None, vec![])
-    } else {
-        (Code::AcknowledgedOnly, Some("The document was made available to the receiver.".to_string()), vec![])
+    // Single-outcome durability (SPOG MLS / crash safety): if ANY prior MLS transmission was already
+    // accepted by C2 in peer_acceptances (e.g. AB accepted before crash, then C4 acknowledged before retry),
+    // reconcile that exact outcome rather than sending a second AP!
+    let prior_accepted_tx: Option<String> = match sqlx::query_scalar(
+        "SELECT transmission FROM peer_acceptances
+          WHERE ref_id = $1 AND transmission LIKE 'mls-%'
+          ORDER BY accepted_at LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(&st.db)
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return db(e),
     };
-    let c2 = d
-        .mls_to
-        .clone()
-        .unwrap_or_else(|| format!("0242:{}", pipeline::spid_from_cn(d.peer_ap.as_deref().unwrap_or(""))));
-    // The same status of the same document is the same message on every attempt, to the byte (a receiver that
-    // already has it drops the repeat; one that compares content refuses another message under its MessageId):
-    // issued when the document was received (RE, AB) or acknowledged (AP), not when this attempt runs. Another
-    // status is another message.
-    let at = match code {
-        Code::Accepted => d.acknowledged_at.unwrap_or(d.created_at),
-        _ => d.created_at,
+    let locked_code = prior_accepted_tx.as_deref().and_then(|tx| tx.strip_prefix("mls-")).or(d.mls_outcome.as_deref());
+    let (code, description, issues) = match locked_code {
+        Some("RE") => {
+            let issues: Vec<Issue> = mls_issues(&d.errors);
+            (Code::Rejected, Some("The document was rejected because it failed validation".to_string()), issues)
+        }
+        Some("AP") => (Code::Accepted, None, vec![]),
+        Some("AB") => {
+            (Code::AcknowledgedOnly, Some("The document was made available to the receiver.".to_string()), vec![])
+        }
+        _ => {
+            if d.state == "rejected" {
+                let issues: Vec<Issue> = mls_issues(&d.errors);
+                (Code::Rejected, Some("The document was rejected because it failed validation".to_string()), issues)
+            } else if d.acknowledged_at.is_some() {
+                (Code::Accepted, None, vec![])
+            } else {
+                (Code::AcknowledgedOnly, Some("The document was made available to the receiver.".to_string()), vec![])
+            }
+        }
     };
-    let (_, date, time) = parts(at);
-    let m = Mls {
-        id: Uuid::new_v5(&id, code.as_str().as_bytes()).to_string(),
-        sender_spid: st.spid.clone(),
-        receiver_spid: c2.trim_start_matches("0242:").to_string(),
-        code,
-        description,
-        reference: d.sbdh_instance_id.clone(),
-        issues,
-        issue_date: date,
-        issue_time: time,
-    };
-    let xml = mls::build(&m);
-    let h = header(
-        &format!("0242:{}", st.spid),
-        &c2,
-        &mls::document_type(),
-        &mls::process(),
-        &m.id,
-        mls::AR_NS,
-        "ApplicationResponse",
-        "AE",
-        None,
-    );
     let transmission = format!("mls-{}", code.as_str());
     let delivered = match load_acceptance(st, (id, &transmission)).await {
         Ok(Some(delivered)) => delivered,
         Ok(None) => {
-            let sent = transport::send(
-                st,
-                (id, &transmission),
-                &h.sender,
-                &h.receiver,
-                &mls::document_type(),
-                &mls::process(),
-                sbdh::wrap(&h, &xml).into_bytes(),
-            )
+            let peer_cn = d.peer_ap.as_deref().unwrap_or("");
+            let c2_spid = pipeline::spid_from_cn(peer_cn);
+            if !pipeline::is_valid_spid(&c2_spid) {
+                return Outcome::Fail(format!(
+                    "cannot route MLS: sender certificate CN {peer_cn:?} does not yield a valid 6-digit SPID"
+                ));
+            }
+            let default_c2 = format!("0242:{c2_spid}");
+            let requested_c2 = d
+                .mls_target
+                .clone()
+                .or_else(|| pipeline::validated_mls_to_value(d.mls_to.as_deref(), peer_cn))
+                .unwrap_or_else(|| default_c2.clone());
+            let mls_dt = mls::document_type();
+            let mls_proc = mls::process();
+            // Per SPOG on MLS 1.0.0 §5.1, §5.4 & §5.5:
+            // - If a non-default MLS_TO is not registered in the SMP (and not yet locked), fall back to
+            //   the sender's default SPIS Main ID (0242:<c2_spid>).
+            // - If the default SPID lookup returns Permanent (e.g. temporary SMP registration gap),
+            //   queue and retry with backoff up to the job retry budget rather than immediately dropping!
+            let (target_c2, ep) =
+                match transport::resolve(st, &Id::participant(&requested_c2), &mls_dt, &mls_proc).await {
+                    Ok(ep) => (requested_c2.clone(), ep),
+                    Err(SendError::Permanent(reason))
+                        if d.mls_target.is_none() && !requested_c2.eq_ignore_ascii_case(&default_c2) =>
+                    {
+                        tracing::warn!(
+                            %id,
+                            requested = %requested_c2,
+                            fallback = %default_c2,
+                            %reason,
+                            "MLS_TO not registered for MLS in SMP; falling back to sender SPIS Main ID"
+                        );
+                        match transport::resolve(st, &Id::participant(&default_c2), &mls_dt, &mls_proc).await {
+                            Ok(ep) => (default_c2.clone(), ep),
+                            Err(SendError::Permanent(r2)) => {
+                                tracing::error!(
+                                    %id,
+                                    default_c2 = %default_c2,
+                                    reason = %r2,
+                                    "default MLS destination SMP lookup failed; retrying per SPOG MLS §5.4"
+                                );
+                                return Outcome::Retry(format!(
+                                    "default MLS destination {default_c2} unavailable in SMP: {r2}"
+                                ));
+                            }
+                            Err(e) => return e.into(),
+                        }
+                    }
+                    Err(SendError::Permanent(reason)) => {
+                        tracing::error!(
+                            %id,
+                            target = %requested_c2,
+                            %reason,
+                            "MLS destination SMP lookup failed; retrying per SPOG MLS §5.4"
+                        );
+                        return Outcome::Retry(format!("MLS destination {requested_c2} unavailable in SMP: {reason}"));
+                    }
+                    Err(e) => return e.into(),
+                };
+            // Lock outcome, destination, and MLS instance id before AS4 POST so retries never switch
+            // outcome (e.g. AB -> AP) or change destination under the same transmission MessageId.
+            let candidate_id =
+                d.mls_instance_id.clone().unwrap_or_else(|| Uuid::new_v5(&id, code.as_str().as_bytes()).to_string());
+            let locked: Result<(String, String, String), sqlx::Error> = async {
+                let mut tx = st.db.begin().await?;
+                fence(&mut tx, job).await?;
+                let row: (String, String, String) = sqlx::query_as(
+                    "UPDATE documents
+                        SET mls_outcome = coalesce(mls_outcome, $2),
+                            mls_target = coalesce(mls_target, $3),
+                            mls_instance_id = coalesce(mls_instance_id, $4)
+                      WHERE id = $1
+                      RETURNING mls_outcome, mls_target, mls_instance_id",
+                )
+                .bind(id)
+                .bind(code.as_str())
+                .bind(&target_c2)
+                .bind(&candidate_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                Ok(row)
+            }
             .await;
+            let (locked_out, locked_target, locked_inst) = match locked {
+                Ok(v) => v,
+                Err(e) => return db(e),
+            };
+            if locked_out != code.as_str() || !locked_target.eq_ignore_ascii_case(&target_c2) {
+                return Outcome::Retry("MLS outcome or target locked by another attempt; retrying".into());
+            }
+            let at = match code {
+                Code::Accepted => d.acknowledged_at.unwrap_or(d.created_at),
+                _ => d.created_at,
+            };
+            let (_, date, time) = parts(at);
+            let m = Mls {
+                id: locked_inst,
+                sender_spid: st.spid.clone(),
+                receiver_spid: locked_target.trim_start_matches("0242:").to_string(),
+                code,
+                description: description.clone(),
+                reference: d.sbdh_instance_id.clone(),
+                issues: issues.clone(),
+                issue_date: date,
+                issue_time: time,
+            };
+            let xml = mls::build(&m);
+            let h = header(
+                &format!("0242:{}", st.spid),
+                &locked_target,
+                &mls_dt,
+                &mls_proc,
+                &m.id,
+                mls::AR_NS,
+                "2.1",
+                "ApplicationResponse",
+                "AE",
+                None,
+            );
+            let sbd = sbdh::wrap(&h, &xml).into_bytes();
+            let sent =
+                transport::post(st, (id, &transmission), &ep, &h.sender, &h.receiver, &mls_dt, &mls_proc, sbd).await;
             match duplicate(st, (id, &transmission), sent).await {
                 Ok(delivered) => delivered,
                 Err(e) => return e.into(),
@@ -1322,6 +2171,18 @@ async fn send_mls(st: &AppState, job: &Job) -> Outcome {
     let recorded = async {
         let mut tx = st.db.begin().await?;
         fence_done(&mut tx, job).await?;
+        sqlx::query(
+            "UPDATE documents
+                SET mls_sent_at = coalesce(mls_sent_at, $3, now()),
+                    mls_outcome = coalesce(mls_outcome, $2),
+                    updated_at = now()
+              WHERE id = $1",
+        )
+        .bind(id)
+        .bind(code.as_str())
+        .bind(delivered.accepted_at)
+        .execute(&mut *tx)
+        .await?;
         crate::peppol_reporting::record_tx_in(
             &mut tx,
             &delivered.peer,
@@ -1339,6 +2200,30 @@ async fn send_mls(st: &AppState, job: &Job) -> Outcome {
         Ok(()) => Outcome::Done,
         Err(e) => db(e),
     }
+}
+
+fn mls_issues(errors: &Value) -> Vec<Issue> {
+    errors
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|e| Issue {
+                    location: "NA".into(),
+                    description: format!(
+                        "[{}] {}",
+                        e["rule"].as_str().unwrap_or(""),
+                        e["message"].as_str().unwrap_or("")
+                    ),
+                    reason: if e["rule"].as_str().is_some_and(|r| r.starts_with("asp-xml") || r.starts_with("asp-root"))
+                    {
+                        "SV".into()
+                    } else {
+                        "BV".into()
+                    },
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Registers or removes a participant in the SML, only from the state that asked for it: a registration that

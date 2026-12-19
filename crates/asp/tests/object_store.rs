@@ -167,7 +167,12 @@ async fn the_retention_purge_deletes_the_objects_then_the_rows() {
     let id = env.submit(&ka, &invoice(1), None).await.1["id"].as_str().unwrap().to_string();
     env.until("sent", async || env.doc(&ka, &id).await["state"] == "sent").await;
     let keys = [key_of(&column(&env, &id, "payload").await), key_of(&column(&env, &id, "receipt").await)];
-    sqlx::query("UPDATE documents SET retain_until = now() - interval '1 day'").execute(&env.st.db).await.unwrap();
+    sqlx::query(
+        "UPDATE documents SET created_at = now() - interval '8 years', retain_until = now() - interval '1 day'",
+    )
+    .execute(&env.st.db)
+    .await
+    .unwrap();
     assert!(fiscenvo_asp::archive::purge_expired(&env.st).await.unwrap() >= 1);
     for k in &keys {
         assert!(matches!(bucket.get(k).await, Err(S3Error::NotFound)), "{k}");

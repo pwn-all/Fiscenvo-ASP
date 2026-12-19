@@ -192,6 +192,7 @@ name = "asp-load"
 version = "0.1.0-beta"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "fiscenvo-asp",
  "peppol",
  "reqwest",
@@ -947,6 +948,7 @@ dependencies = [
  "base64 0.23.1",
  "boon",
  "chacha20poly1305",
+ "criterion",
  "futures-util",
  "getrandom 0.4.4",
  "hickory-resolver",

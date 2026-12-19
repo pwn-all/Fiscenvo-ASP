@@ -356,7 +356,8 @@ async fn list(State(st): State<AppState>, c: Caller, Params(q): Params<ListQuery
     if q.kind.as_deref().is_some_and(|k| !["invoice", "credit_note"].contains(&k)) {
         return Err(ApiError::bad_request("kind is invoice or credit_note"));
     }
-    const FTA_STATES: [&str; 6] = ["pending", "reported", "accepted", "rejected", "failed", "not_required"];
+    const FTA_STATES: [&str; 7] =
+        ["pending", "reported", "accepted", "rejected", "failed", "not_required", "withdrawn"];
     if q.fta_state.as_deref().is_some_and(|s| !FTA_STATES.contains(&s)) {
         return Err(ApiError::bad_request(format!("fta_state is one of {}", FTA_STATES.join(", "))));
     }
@@ -415,7 +416,10 @@ async fn sealed_field(st: &AppState, client: Uuid, id: Uuid, field: &str) -> Api
     let sql = match field {
         "payload" => "SELECT payload FROM documents WHERE id = $1 AND client_id = $2",
         "tdd" => "SELECT tdd FROM documents WHERE id = $1 AND client_id = $2",
+        "tdd_withdraw" => "SELECT tdd_withdraw FROM documents WHERE id = $1 AND client_id = $2",
         "receipt" => "SELECT receipt FROM documents WHERE id = $1 AND client_id = $2",
+        "tdd_receipt" => "SELECT tdd_receipt FROM documents WHERE id = $1 AND client_id = $2",
+        "tdd_withdraw_receipt" => "SELECT tdd_withdraw_receipt FROM documents WHERE id = $1 AND client_id = $2",
         _ => unreachable!("fixed field list"),
     };
     let row: Option<(Option<Vec<u8>>,)> = sqlx::query_as(sql).bind(id).bind(client).fetch_optional(&st.db).await?;
@@ -435,26 +439,138 @@ async fn sealed_field(st: &AppState, client: Uuid, id: Uuid, field: &str) -> Api
     }
 }
 
+#[derive(Deserialize)]
+struct PartQuery {
+    part: Option<String>,
+}
+
 async fn xml(State(st): State<AppState>, c: Caller, Path(id): Path<String>) -> ApiResult<Response> {
     c.require("documents:read")?;
     let x = sealed_field(&st, c.client_id, parse_id(&id)?, "payload").await?.ok_or_else(ApiError::not_found)?;
     Ok(([(header::CONTENT_TYPE, "application/xml; charset=UTF-8")], x).into_response())
 }
 
-async fn tdd(State(st): State<AppState>, c: Caller, Path(id): Path<String>) -> ApiResult<Response> {
+async fn tdd(
+    State(st): State<AppState>,
+    c: Caller,
+    Path(id): Path<String>,
+    Params(q): Params<PartQuery>,
+) -> ApiResult<Response> {
     c.require("documents:read")?;
-    let x = sealed_field(&st, c.client_id, parse_id(&id)?, "tdd")
+    let field = match q.part.as_deref() {
+        None | Some("current") => "tdd",
+        Some("withdraw") => "tdd_withdraw",
+        Some(_) => return Err(ApiError::bad_request("part must be current or withdraw")),
+    };
+    let x = sealed_field(&st, c.client_id, parse_id(&id)?, field)
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "no Tax Data Document yet"))?;
     Ok(([(header::CONTENT_TYPE, "application/xml; charset=UTF-8")], x).into_response())
 }
 
-async fn evidence(State(st): State<AppState>, c: Caller, Path(id): Path<String>) -> ApiResult<Response> {
+async fn evidence(
+    State(st): State<AppState>,
+    c: Caller,
+    Path(id): Path<String>,
+    Params(q): Params<PartQuery>,
+) -> ApiResult<Response> {
     c.require("documents:read")?;
-    let x = sealed_field(&st, c.client_id, parse_id(&id)?, "receipt")
-        .await?
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "no delivery receipt yet"))?;
-    Ok(([(header::CONTENT_TYPE, "application/soap+xml; charset=UTF-8")], x).into_response())
+    let id = parse_id(&id)?;
+    match q.part.as_deref() {
+        None | Some("document") => {
+            let x = sealed_field(&st, c.client_id, id, "receipt")
+                .await?
+                .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "no delivery receipt yet"))?;
+            Ok(([(header::CONTENT_TYPE, "application/soap+xml; charset=UTF-8")], x).into_response())
+        }
+        Some("tdd") => {
+            let x = sealed_field(&st, c.client_id, id, "tdd_receipt")
+                .await?
+                .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "no Tax Data Document receipt yet"))?;
+            Ok(([(header::CONTENT_TYPE, "application/soap+xml; charset=UTF-8")], x).into_response())
+        }
+        Some("tdd_withdraw") => {
+            let x = sealed_field(&st, c.client_id, id, "tdd_withdraw_receipt").await?.ok_or_else(|| {
+                ApiError::new(StatusCode::NOT_FOUND, "not_found", "no Withdraw Tax Data Document receipt yet")
+            })?;
+            Ok(([(header::CONTENT_TYPE, "application/soap+xml; charset=UTF-8")], x).into_response())
+        }
+        Some("all") => {
+            use base64::Engine;
+            let b64 = |v: Vec<u8>| base64::engine::general_purpose::STANDARD.encode(v);
+            #[allow(clippy::type_complexity)]
+            let row: Option<(
+                Option<String>,
+                Option<Value>,
+                Option<Vec<u8>>,
+                Option<Vec<u8>>,
+                Option<String>,
+                Option<Value>,
+                Option<Vec<u8>>,
+                Option<Vec<u8>>,
+                Option<String>,
+                Option<Value>,
+                Option<Vec<u8>>,
+            )> = sqlx::query_as(
+                "SELECT as4_message_id, sent_ref_digests, receipt,
+                        tdd, tdd_as4_message_id, tdd_ref_digests, tdd_receipt,
+                        tdd_withdraw, tdd_withdraw_as4_message_id, tdd_withdraw_ref_digests, tdd_withdraw_receipt
+                   FROM documents WHERE id = $1 AND client_id = $2",
+            )
+            .bind(id)
+            .bind(c.client_id)
+            .fetch_optional(&st.db)
+            .await?;
+            let (
+                as4_message_id,
+                sent_ref_digests,
+                receipt,
+                tdd,
+                tdd_as4_message_id,
+                tdd_ref_digests,
+                tdd_receipt,
+                tdd_withdraw,
+                tdd_withdraw_as4_message_id,
+                tdd_withdraw_ref_digests,
+                tdd_withdraw_receipt,
+            ) = row.ok_or_else(ApiError::not_found)?;
+            let open = async |field: &str, s: Option<Vec<u8>>| -> ApiResult<Option<String>> {
+                match s {
+                    Some(s) => match st.blobs.get(&st.vault, &format!("doc:{id}:{field}"), &s).await {
+                        Ok(bytes) => Ok(Some(b64(bytes))),
+                        Err(crate::blob::BlobError::Unavailable(e)) => {
+                            tracing::warn!(error = %e, "document store unavailable");
+                            Err(ApiError::new(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "storage_unavailable",
+                                "the document store is unavailable; retry later",
+                            ))
+                        }
+                        Err(e) => Err(ApiError::internal(e)),
+                    },
+                    None => Ok(None),
+                }
+            };
+            let attempts = crate::archive::load_tdd_attempts(&st, &st.db, id).await.map_err(ApiError::internal)?;
+            Ok(Json(json!({
+                "id": id,
+                "as4_message_id": as4_message_id,
+                "sent_ref_digests": sent_ref_digests,
+                "receipt_base64": open("receipt", receipt).await?,
+                "tdd_base64": open("tdd", tdd).await?,
+                "tdd_as4_message_id": tdd_as4_message_id,
+                "tdd_ref_digests": tdd_ref_digests,
+                "tdd_receipt_base64": open("tdd_receipt", tdd_receipt).await?,
+                "tdd_withdraw_base64": open("tdd_withdraw", tdd_withdraw).await?,
+                "tdd_withdraw_as4_message_id": tdd_withdraw_as4_message_id,
+                "tdd_withdraw_ref_digests": tdd_withdraw_ref_digests,
+                "tdd_withdraw_receipt_base64": open("tdd_withdraw_receipt", tdd_withdraw_receipt).await?,
+                "tdd_attempts": attempts,
+            }))
+            .into_response())
+        }
+        Some(_) => Err(ApiError::bad_request("part must be document, tdd, tdd_withdraw or all")),
+    }
 }
 
 /// The client confirms it has taken an inbound document; the MLS then says "AP" (delivered with confirmation).
@@ -482,9 +598,11 @@ async fn acknowledge(State(st): State<AppState>, c: Caller, Path(id): Path<Strin
     .bind(c.client_id)
     .execute(&st.db)
     .await?;
-    // Send the pending MLS now rather than at its grace deadline.
+    // Send the pending MLS now rather than at its grace deadline (only if not yet dispatched).
     sqlx::query(
-        "UPDATE jobs SET run_at = now() WHERE kind = 'mls' AND ref_id = $1 AND done_at IS NULL AND attempts = 0",
+        "UPDATE jobs SET run_at = now()
+          WHERE kind = 'mls' AND ref_id = $1 AND done_at IS NULL AND attempts = 0
+            AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = $1 AND d.mls_outcome IS NOT NULL)",
     )
     .bind(id)
     .execute(&st.db)

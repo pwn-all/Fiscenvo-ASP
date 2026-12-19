@@ -20,7 +20,7 @@ use fiscenvo_asp::fake_peer::FakePeer;
 use peppol::cert::Credentials;
 use peppol::mls::Code;
 use peppol::sbdh::Id;
-use peppol::testpki::{self_signed, self_signed_credentials};
+use peppol::testpki::self_signed;
 use reqwest::Method as M;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -512,7 +512,7 @@ async fn an_inbound_invoice_is_listed_downloaded_acknowledged_and_answered_with_
     let (b, kb) = env.client("Oasis Retail", ALL).await;
     env.registered(b, BUYER).await;
     env.call(&kb, M::PUT, "/v1/webhook", Some(json!({ "url": env.hook_url }))).await;
-    let peer = self_signed_credentials("POP000222");
+    let peer = env.c5.creds.clone();
     let xml = invoice(1);
     let (_, body) = env.as4_send(&peer, &inbound_header(), &xml, &new_message_id()).await;
     assert!(body.contains("eb:Receipt"), "{body}");
@@ -559,14 +559,17 @@ async fn an_unacknowledged_inbound_invoice_is_answered_with_mls_ab() {
     let env = need_db!(setup_with("uc_inbound_ab", |c| c.fta_reporting = false).await);
     let (b, _) = env.client("Oasis Retail", ALL).await;
     env.registered(b, BUYER).await;
-    let peer = self_signed_credentials("POP000222");
+    let peer = env.c5.creds.clone();
     env.as4_send(&peer, &inbound_header(), &invoice(1), &new_message_id()).await;
     let (delay,): (f64,) =
         sqlx::query_as("SELECT extract(epoch FROM run_at - created_at)::float8 FROM jobs WHERE kind = 'mls'")
             .fetch_one(&env.st.db)
             .await
             .unwrap();
-    assert!((590.0..=610.0).contains(&delay), "ten minutes of grace, inside the 20-minute MLS SLA: {delay}");
+    assert!(
+        (290.0..=310.0).contains(&delay),
+        "five minutes of grace (MLS_GRACE_SECONDS=300), inside the 10-minute UAE PASR MLS SLA: {delay}"
+    );
     sqlx::query("UPDATE jobs SET run_at = now() WHERE kind = 'mls'").execute(&env.st.db).await.unwrap();
     env.until("MLS AB", async || {
         env.c5.received.lock().unwrap().iter().any(|s| s.contains("<cbc:ResponseCode>AB</cbc:ResponseCode>"))
@@ -579,7 +582,7 @@ async fn an_invalid_inbound_invoice_gets_mls_re_and_a_type_f_report() {
     let env = need_db!(setup("uc_inbound_invalid").await);
     let (b, kb) = env.client("Oasis Retail", ALL).await;
     env.registered(b, BUYER).await;
-    let peer = self_signed_credentials("POP000222");
+    let peer = env.c5.creds.clone();
     let bad = invoice(1).replace(">1050.00</cbc:TaxInclusiveAmount>", ">1051.00</cbc:TaxInclusiveAmount>");
     let (_, body) = env.as4_send(&peer, &inbound_header(), &bad, &new_message_id()).await;
     assert!(body.contains("eb:Receipt"), "received, then rejected by validation: {body}");
