@@ -1,5 +1,7 @@
 # Peppol AS4 Inbound Access Point Comparative Benchmark
 
+![Peppol AS4 v2.0.3 Inbound Access Point Comparison](assets/as4-comparison.svg)
+
 **Stacks evaluated:**
 - **Fiscenvo-ASP** `v0.1.1-beta` (Rust, single `asp-ap` container + PostgreSQL 18 + MinIO S3)
 - **Oxalis-NG** `1.5.1` (`norstella/oxalis-ng:1.5.1`, Java / Guice / Apache CXF, local filesystem)

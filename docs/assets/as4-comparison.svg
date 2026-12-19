@@ -1,0 +1,148 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 620" width="1120" height="620" role="img" aria-labelledby="title desc">
+  <title id="title">Peppol AS4 v2.0.3 Inbound Access Point Comparison</title>
+  <desc id="desc">Four-panel comparison of Fiscenvo-ASP v0.1.1-beta, Oxalis-NG 1.5.1, phase4/phoss-ap 0.15.1, and Domibus 5.2.2.1-JEE10 under identical 2 vCPU and 2 GiB RAM container caps.</desc>
+  <defs>
+    <style>
+      .bg { fill: #ffffff; }
+      .card { fill: #fafafa; stroke: #e4e4e7; stroke-width: 1.25; }
+      .h1 { font: 700 22px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #18181b; }
+      .sub { font: 400 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #52525b; }
+      .ctitle { font: 700 15px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #18181b; }
+      .csub { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #71717a; }
+      .lbl { font: 600 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #27272a; }
+      .lbl-win { font: 700 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #0e7c66; }
+      .val { font: 600 12px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #3f3f46; }
+      .val-win { font: 700 12.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #0e7c66; }
+      .badge-txt { font: 700 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #ffffff; }
+      .foot { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #71717a; }
+      .track { fill: #ececf0; }
+      .bar-win { fill: #0e7c66; }
+      .bar-ox { fill: #64748b; }
+      .bar-ph { fill: #94a3b8; }
+      .bar-dm { fill: #cbd5e1; stroke: #94a3b8; stroke-width: 0.75; }
+      .bar-warn { fill: #dc2626; }
+    </style>
+  </defs>
+
+  <!-- Outer card -->
+  <rect class="bg" x="0.75" y="0.75" width="1118.5" height="618.5" rx="14" stroke="#e4e4e7" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text class="h1" x="32" y="42">Peppol AS4 v2.0.3 Inbound Access Point Comparison</text>
+  <text class="sub" x="32" y="64">Identical container caps (2 vCPU · 2 GiB RAM · no swap) · 100% cryptographically verified ebMS3 Receipts (XMLDSig + SHA-256 NRI)</text>
+
+  <!-- Legend -->
+  <g transform="translate(32, 82)">
+    <rect x="0" y="0" width="12" height="12" rx="3" class="bar-win"/>
+    <text class="lbl-win" x="18" y="10.5">Fiscenvo-ASP v0.1.1-beta (Rust)</text>
+    <rect x="242" y="0" width="12" height="12" rx="3" class="bar-ox"/>
+    <text class="lbl" x="260" y="10.5">Oxalis-NG 1.5.1 (Java)</text>
+    <rect x="424" y="0" width="12" height="12" rx="3" class="bar-ph"/>
+    <text class="lbl" x="442" y="10.5">phase4 / phoss-ap 0.15.1 (Java)</text>
+    <rect x="668" y="0" width="12" height="12" rx="3" class="bar-dm"/>
+    <text class="lbl" x="686" y="10.5">Domibus 5.2.2.1 (Java)</text>
+  </g>
+
+  <!-- Panel: Throughput — 5 KB PINT AE (c=32, median) -->
+  <g transform="translate(32, 112)">
+    <rect class="card" x="0" y="0" width="516" height="220" rx="10"/>
+    <text class="ctitle" x="18" y="28">Throughput — 5 KB PINT AE (c=32, median)</text>
+    <text class="csub" x="18" y="45">Messages / min · higher is better</text>
+    <rect x="365.0" y="14" width="135.0" height="20" rx="10" fill="#0e7c66"/>
+    <text class="badge-txt" x="432.5" y="27.5" text-anchor="middle">2.0x – 5.1x faster</text>
+    <text class="lbl-win" x="18" y="82">Fiscenvo-ASP</text>
+    <rect class="track" x="122" y="68" width="278" height="20" rx="5"/>
+    <rect class="bar-win" x="122" y="68" width="278.0" height="20" rx="5"/>
+    <text class="val-win" x="412" y="82.5">20,155 /min</text>
+    <text class="lbl" x="18" y="118">Oxalis-NG</text>
+    <rect class="track" x="122" y="104" width="278" height="20" rx="5"/>
+    <rect class="bar-ox" x="122" y="104" width="139.1" height="20" rx="5"/>
+    <text class="val" x="412" y="118.5">10,082 /min</text>
+    <text class="lbl" x="18" y="154">phoss-ap</text>
+    <rect class="track" x="122" y="140" width="278" height="20" rx="5"/>
+    <rect class="bar-ph" x="122" y="140" width="91.3" height="20" rx="5"/>
+    <text class="val" x="412" y="154.5">6,617 /min</text>
+    <text class="lbl" x="18" y="190">Domibus</text>
+    <rect class="track" x="122" y="176" width="278" height="20" rx="5"/>
+    <rect class="bar-dm" x="122" y="176" width="54.2" height="20" rx="5"/>
+    <text class="val" x="412" y="190.5">3,933 /min</text>
+  </g>
+
+  <!-- Panel: Peak AP Memory — 5 KB Load (c=32) -->
+  <g transform="translate(572, 112)">
+    <rect class="card" x="0" y="0" width="516" height="220" rx="10"/>
+    <text class="ctitle" x="18" y="28">Peak AP Memory — 5 KB Load (c=32)</text>
+    <text class="csub" x="18" y="45">Cgroup memory.peak (MiB) · lower is better</text>
+    <rect x="378.0" y="14" width="122.0" height="20" rx="10" fill="#0e7c66"/>
+    <text class="badge-txt" x="439.0" y="27.5" text-anchor="middle">19x – 69x leaner</text>
+    <text class="lbl-win" x="18" y="82">Fiscenvo-ASP</text>
+    <rect class="track" x="122" y="68" width="278" height="20" rx="5"/>
+    <rect class="bar-win" x="122" y="68" width="5.0" height="20" rx="5"/>
+    <text class="val-win" x="412" y="82.5">29.7 MiB</text>
+    <text class="lbl" x="18" y="118">Oxalis-NG</text>
+    <rect class="track" x="122" y="104" width="278" height="20" rx="5"/>
+    <rect class="bar-ox" x="122" y="104" width="75.7" height="20" rx="5"/>
+    <text class="val" x="412" y="118.5">558 MiB</text>
+    <text class="lbl" x="18" y="154">phoss-ap</text>
+    <rect class="track" x="122" y="140" width="278" height="20" rx="5"/>
+    <rect class="bar-ph" x="122" y="140" width="89.8" height="20" rx="5"/>
+    <text class="val" x="412" y="154.5">661 MiB</text>
+    <text class="lbl" x="18" y="190">Domibus</text>
+    <rect class="track" x="122" y="176" width="278" height="20" rx="5"/>
+    <rect class="bar-warn" x="122" y="176" width="278.0" height="20" rx="5"/>
+    <text class="val" x="412" y="190.5">2,048 MiB*</text>
+  </g>
+
+  <!-- Panel: Cold Start to 1st Verified Receipt -->
+  <g transform="translate(32, 350)">
+    <rect class="card" x="0" y="0" width="516" height="220" rx="10"/>
+    <text class="ctitle" x="18" y="28">Cold Start to 1st Verified Receipt</text>
+    <text class="csub" x="18" y="45">Seconds from container start · lower is better</text>
+    <rect x="371.5" y="14" width="128.5" height="20" rx="10" fill="#0e7c66"/>
+    <text class="badge-txt" x="435.8" y="27.5" text-anchor="middle">13x – 124x faster</text>
+    <text class="lbl-win" x="18" y="82">Fiscenvo-ASP</text>
+    <rect class="track" x="122" y="68" width="278" height="20" rx="5"/>
+    <rect class="bar-win" x="122" y="68" width="5.0" height="20" rx="5"/>
+    <text class="val-win" x="412" y="82.5">0.26 s</text>
+    <text class="lbl" x="18" y="118">Oxalis-NG</text>
+    <rect class="track" x="122" y="104" width="278" height="20" rx="5"/>
+    <rect class="bar-ox" x="122" y="104" width="28.7" height="20" rx="5"/>
+    <text class="val" x="412" y="118.5">3.27 s</text>
+    <text class="lbl" x="18" y="154">phoss-ap</text>
+    <rect class="track" x="122" y="140" width="278" height="20" rx="5"/>
+    <rect class="bar-ph" x="122" y="140" width="60.1" height="20" rx="5"/>
+    <text class="val" x="412" y="154.5">6.84 s</text>
+    <text class="lbl" x="18" y="190">Domibus</text>
+    <rect class="track" x="122" y="176" width="278" height="20" rx="5"/>
+    <rect class="bar-dm" x="122" y="176" width="278.0" height="20" rx="5"/>
+    <text class="val" x="412" y="190.5">31.64 s</text>
+  </g>
+
+  <!-- Panel: SIGKILL Recovery Under Load (c=8) -->
+  <g transform="translate(572, 350)">
+    <rect class="card" x="0" y="0" width="516" height="220" rx="10"/>
+    <text class="ctitle" x="18" y="28">SIGKILL Recovery Under Load (c=8)</text>
+    <text class="csub" x="18" y="45">Seconds to 1st verified receipt after kill · lower is better</text>
+    <rect x="378.0" y="14" width="122.0" height="20" rx="10" fill="#0e7c66"/>
+    <text class="badge-txt" x="439.0" y="27.5" text-anchor="middle">11x – 80x faster</text>
+    <text class="lbl-win" x="18" y="82">Fiscenvo-ASP</text>
+    <rect class="track" x="122" y="68" width="278" height="20" rx="5"/>
+    <rect class="bar-win" x="122" y="68" width="5.0" height="20" rx="5"/>
+    <text class="val-win" x="412" y="82.5">0.45 s</text>
+    <text class="lbl" x="18" y="118">Oxalis-NG</text>
+    <rect class="track" x="122" y="104" width="278" height="20" rx="5"/>
+    <rect class="bar-ox" x="122" y="104" width="37.2" height="20" rx="5"/>
+    <text class="val" x="412" y="118.5">4.78 s</text>
+    <text class="lbl" x="18" y="154">phoss-ap</text>
+    <rect class="track" x="122" y="140" width="278" height="20" rx="5"/>
+    <rect class="bar-ph" x="122" y="140" width="61.1" height="20" rx="5"/>
+    <text class="val" x="412" y="154.5">7.85 s</text>
+    <text class="lbl" x="18" y="190">Domibus</text>
+    <rect class="track" x="122" y="176" width="278" height="20" rx="5"/>
+    <rect class="bar-dm" x="122" y="176" width="278.0" height="20" rx="5"/>
+    <text class="val" x="412" y="190.5">35.74 s</text>
+  </g>
+
+  <!-- Footer -->
+  <text class="foot" x="32" y="596">* Domibus hit the 2 GiB cgroup cap during load and OOM-killed on boot at 256 / 512 MiB; phoss-ap OOM-killed on 1 MB burst at 256 MiB; Fiscenvo-ASP passed 256 MiB with 0 OOMs.</text>
+</svg>
