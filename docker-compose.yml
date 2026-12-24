@@ -128,7 +128,7 @@ services:
 
   minio:
     profiles: ["dev", "cluster"]
-    image: cgr.dev/chainguard/minio:latest@sha256:3614fc2e165a6ac257b6481a0ce244522e3caeff331dae97ce80620cf1720486
+    image: cgr.dev/chainguard/minio:latest@sha256:c993248207127cc1e7d551822093bfc1c23b11b23fa27dea9b97544de95571b7
     command: ["server", "/data", "--address", ":9000"]
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-unset}
