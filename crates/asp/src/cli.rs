@@ -20,6 +20,8 @@ pub const USAGE: &str = "usage: (and the partner and account commands below)
   fiscenvo-asp participant-migrate-finish <participant-id> <new-smp-url>   (old SMP after DNS cutover)
   fiscenvo-asp report-preview <YYYY-MM>   (prints that month's Peppol TSR and EUSR without sending them)
   fiscenvo-asp document-retry <document-id> [--confirm-c5-missing]   (retries a failed send/report/withdraw, resubmits a C5-rejected TDD as TDT-006=R, reconciles a pending receipt, or with --confirm-c5-missing retries an overdue missing-C5-MLS TDD after status reconciliation)
+  fiscenvo-asp country [code]    (what COUNTRY=<code> sets, what you have to obtain, what this release does not do)
+  fiscenvo-asp rules-import <file.jar>   (validation rules from a file, for `migrate` without internet access)
   fiscenvo-asp keygen            (prints a random 32-byte base64 value for ARCHIVE_KEYS / API_KEY_PEPPER)
   fiscenvo-asp --version         (prints the version)
   fiscenvo-asp fake-peer         (development only: a stand-in corner 5 / access point, see docs/OPERATIONS.md)";
@@ -36,6 +38,16 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         println!("{}", base64::engine::general_purpose::STANDARD.encode(crypto::random_bytes::<32>()));
         return Ok(());
     }
+    if cmd == "country" {
+        let text = match args.get(1) {
+            None => crate::country::list(),
+            Some(code) => crate::country::of(&code.to_ascii_uppercase())
+                .ok_or_else(|| format!("{code} has no preset\n{}", crate::country::list()))?
+                .describe(),
+        };
+        print!("{text}");
+        return Ok(());
+    }
     if cmd == "fake-peer" {
         return fake_peer().await;
     }
@@ -46,6 +58,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
                 | "migrate"
                 | "participant-verify"
                 | "report-preview"
+                | "rules-import"
                 | "document-retry"
                 | "sml-smp-register"
                 | "sml-smp-read"
@@ -89,6 +102,11 @@ pub async fn command(st: &AppState, cmd: &str, args: &[String]) -> Result<(), St
         ("migrate", _) => {
             crate::partitions::ensure(&st.db).await.map_err(|e| format!("partitions: {e}"))?;
             st.blobs.ensure().await
+        }
+        ("rules-import", [path]) => {
+            let jar = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+            println!("{} stored", crate::rules::import(&st.db, &jar).await?);
+            Ok(())
         }
         ("report-preview", [period, ..]) => {
             let (tsr, eusr) = crate::peppol_reporting::build(st, period).await?;

@@ -39,6 +39,11 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["server", "server-auto", "server-graceful", "service", "tokio", "http1"] }
 http-body = "1"
+# The XSLT engine of the official validation rules (third_party/README.md) and their archives.
+einvoice-xslt = "0.4"
+einvoice-xslt-exec = "0.4"
+einvoice-xpath = "0.4"
+flate2 = "1.1"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

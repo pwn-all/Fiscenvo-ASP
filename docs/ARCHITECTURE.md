@@ -293,9 +293,19 @@ the cases the current release refuses for ibr-co-14).
    release). The official artefacts also run on our fixtures, every Tax Data Document variant, our MLS messages and
    TSR/EUSR reports (`crates/asp/tests/official.rs`). They are **downloaded, never committed** (OpenPeppol's BIS
    terms forbid redistribution without consent); only our generated documents and the verdicts are. An optional
-   external validation service can still be configured (`VALIDATOR_URL`, contract in `asp::validator`); documents
-   of another specification than PINT AE always go through it (`asp::spec`,
-   [CONFIGURATION.md](CONFIGURATION.md#other-peppol-specifications-and-countries)).
+   external validation service can still be configured (`VALIDATOR_URL`, contract in `asp::validator`).
+
+   **Every other specification** (`asp::spec`) is checked by its official Schematron itself, compiled to XSLT and run in
+   this process (`asp::rules`) by the Rust engine of `third_party/` (MIT, with patches that are described there), after the
+   same UBL structure check. The files are those of [phive-rules](https://github.com/phax/phive-rules), pinned by SHA-256.
+   What stands behind it:
+   * `scripts/compare-rules.py` compares each of the 74 rule files in use with the publisher's own of the same release:
+     every assertion's context, severity, test and text, and every helper definition. Run it when a release is added.
+   * `crates/asp/tests/official_rules.rs` (`make official`) compares the engine with Saxon-HE on the same stylesheets:
+     for each specification and release a valid document and every one-step damage of it, 42,370 documents and 973
+     different rules on 2026-12-27, no difference; and exchanges documents of every specification end to end.
+   * Rules that stop with a type error on a document of a valid structure (Saxon-HE does too) refuse it
+     (`asp-rules`); a failure of the engine itself is no verdict (`503`).
 6. **Submission policy** (`ubl::submission_endpoints`, outbound only), stricter than the profile on purpose. PINT AE:
    the sender is a registered UAE participant (`0235:` and the 10-digit TIN); the receiver is one too, a Peppol
    participant of another country, or a MoF predefined endpoint (the last two not for self-billing). Any other
@@ -663,7 +673,7 @@ stored as HMAC-SHA256 with a pepper. Retention is `RETENTION_YEARS` (default and
    1.0.0 §5.1) with SMP fallback to `0242:<c2_spid>`.
 5. **Peppol Reporting scope (resolved by SPOG on MLS 1.0.0 §10–10.1).** MLS messages are Peppol Dataset exchanges
    and are counted in TSR as a distinct Dataset Type (with `SenderCountry = COUNTRY_C1` and
-   `SERVICE_PROVIDER_COUNTRY`, `AE` by default, as `ReceiverCountry` for inbound MLS, and `ReceiverCountry` omitted for
+   `COUNTRY`, `AE` by default, as `ReceiverCountry` for inbound MLS, and `ReceiverCountry` omitted for
    outbound MLS), and excluded from EUSR because MLS is an SP-to-SP exchange with no end-user participation. TDDs are
    counted in TSR and (with the reporting taxable person as end user) in EUSR.
 6. **SML client.** Tested against a loopback emulator of the official SML 1.3.0 management WSDLs and

@@ -1,10 +1,9 @@
-//! The Peppol billing specifications this service can exchange (`PEPPOL_SPECIFICATIONS`), with the identifiers of
-//! the OpenPeppol document type code list 9.8. PINT AE is the default and the only one whose rules run here
-//! (`pint`); every other one is checked by the official artefacts at `VALIDATOR_URL`, never less.
+//! The Peppol billing specifications this service can exchange (`PEPPOL_SPECIFICATIONS`, by default those of
+//! `COUNTRY`), with the identifiers of the OpenPeppol document type code list 9.8. PINT AE's rules are `pint`; every
+//! other one is checked by its official rules (`rules`, or the service at `VALIDATOR_URL`), never less.
 //!
 //! What a UAE participant (scheme 0235) issues is PINT AE and nothing else ([`check`]), so no other specification
-//! is a way around the FTA report. This service reports to the FTA only: specifications that need another corner 5
-//! (Oman, Slovakia, France, …) are not here, and of PINT for Singapore and Malaysia only the exchange is.
+//! is a way around the FTA report.
 
 use peppol::sbdh::Id;
 use peppol::smp::WILDCARD;
@@ -24,6 +23,7 @@ pub struct Spec {
     credit_notes: bool,
 }
 
+const BIS_PROCESS: &str = "urn:fdc:peppol.eu:2017:poacc:billing:01:1.0";
 const PINT_BILLING: &str = "urn:peppol:bis:billing";
 const PINT_SELF_BILLING: &str = "urn:peppol:bis:selfbilling";
 
@@ -35,26 +35,38 @@ pub static PINT_AE: Spec = Spec {
     credit_notes: true,
 };
 
-static OTHERS: [Spec; 6] = [
+static OTHERS: [Spec; 9] = [
     Spec {
         name: "bis-billing-3",
         scheme: "busdox-docid-qns",
-        billing: (
-            "urn:cen.eu:en16931:2017#compliant#urn:fdc:peppol.eu:2017:poacc:billing:3.0",
-            "urn:fdc:peppol.eu:2017:poacc:billing:01:1.0",
-        ),
+        billing: ("urn:cen.eu:en16931:2017#compliant#urn:fdc:peppol.eu:2017:poacc:billing:3.0", BIS_PROCESS),
         self_billing: Some((
             "urn:cen.eu:en16931:2017#compliant#urn:fdc:peppol.eu:2017:poacc:selfbilling:3.0",
             "urn:fdc:peppol.eu:2017:poacc:selfbilling:01:1.0",
         )),
         credit_notes: true,
     },
+    // Germany's and the Netherlands' usage specifications of EN 16931, in UBL.
+    cius("xrechnung", "urn:cen.eu:en16931:2017#compliant#urn:xeinkauf.de:kosit:xrechnung_3.0"),
+    cius("nlcius", "urn:cen.eu:en16931:2017#compliant#urn:fdc:nen.nl:nlcius:v1.0"),
     pint("pint-eu", "urn:peppol:pint:billing-1@eu-1", None, true),
     pint("pint-sg", "urn:peppol:pint:billing-1@sg-1", None, true),
     pint("pint-my", "urn:peppol:pint:billing-1@my-1", Some("urn:peppol:pint:selfbilling-1@my-1"), true),
     pint("pint-aunz", "urn:peppol:pint:billing-1@aunz-1", Some("urn:peppol:pint:selfbilling-1@aunz-1"), true),
     pint("pint-jp", "urn:peppol:pint:billing-1@jp-1", Some("urn:peppol:pint:selfbilling-1@jp-1"), false),
+    // Businesses that are not registered for Japan's consumption tax.
+    pint("pint-jp-nontax", "urn:peppol:pint:nontaxinvoice-1@jp-1", None, false),
 ];
+
+const fn cius(name: &'static str, customization: &'static str) -> Spec {
+    Spec {
+        name,
+        scheme: "busdox-docid-qns",
+        billing: (customization, BIS_PROCESS),
+        self_billing: None,
+        credit_notes: true,
+    }
+}
 
 const fn pint(
     name: &'static str,
@@ -73,6 +85,11 @@ fn all() -> impl Iterator<Item = &'static Spec> {
     std::iter::once(&PINT_AE).chain(&OTHERS)
 }
 
+/// The names of all specifications.
+pub fn names() -> impl Iterator<Item = &'static str> {
+    all().map(|s| s.name)
+}
+
 fn fatal(rule: &str, message: String) -> Violation {
     Violation { rule: rule.into(), severity: "fatal", message }
 }
@@ -83,7 +100,7 @@ pub fn parse_list<'a>(names: impl Iterator<Item = &'a str>) -> Result<Vec<&'stat
     let mut out: Vec<&'static Spec> = Vec::new();
     for name in names {
         let spec = all().find(|s| s.name == name).ok_or_else(|| {
-            format!("{name:?} is not a specification ({})", all().map(|s| s.name).collect::<Vec<_>>().join(", "))
+            format!("{name:?} is not a specification ({})", self::names().collect::<Vec<_>>().join(", "))
         })?;
         if out.contains(&spec) {
             return Err(format!("{name} is listed twice"));
@@ -123,6 +140,11 @@ pub fn of_transmission(doctype: &Id, process: &Id) -> Option<&'static Spec> {
 impl Spec {
     pub fn is_uae(&self) -> bool {
         self == &PINT_AE
+    }
+
+    /// Whether it has a billing (`false`) or a self-billing (`true`) document.
+    pub fn has(&self, self_billed: bool) -> bool {
+        !self_billed || self.self_billing.is_some()
     }
 
     /// Document type and process of an invoice or credit note, self-billed or not; None when the specification has

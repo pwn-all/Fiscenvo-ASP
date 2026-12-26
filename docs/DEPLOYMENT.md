@@ -51,7 +51,9 @@ Upgrading from a pre-PASR release (migration `0026` or earlier): raise `RETENTIO
 `fiscenvo-asp document-retry` for any withdrawals requested during cutover), or roll **all** `asp-worker` replicas
 strictly before rolling `asp-ap` ([RELEASES.md](RELEASES.md), [OPERATIONS.md](OPERATIONS.md)).
 
-Upgrading to other specifications (migrations `0034` and `0035`): with `DATABASE_READ_URL`, let the replica catch up with
+Upgrading to other specifications (migrations `0034` to `0036`): run `migrate` with the new `COUNTRY` or
+`PEPPOL_SPECIFICATIONS`, so that it stores their validation rules (it needs `repo1.maven.org` on port 443, or
+[`rules-import`](CONFIGURATION.md#country)): the services do not start without them. With `DATABASE_READ_URL`, let the replica catch up with
 the migration before you roll `asp-smp` (its lookups answer `503` until then). Roll **every** service to this release before you
 set `PEPPOL_SPECIFICATIONS`. Turn a specification on in every `asp-ap` and `asp-worker` first, then in `asp-smp`, then in
 `asp-api`, and only then verify its first participant: an access point without it refuses its documents for good
@@ -95,12 +97,12 @@ release, on this one:
 5. restart `asp-ap`, so that no document is still being received for them, and wait until no `mls` job is open.
 
 Do not retry their documents on the older release. It states `AE` as your own country in every MLS and Peppol report: with
-another `SERVICE_PROVIDER_COUNTRY` there is no way back to it.
+another `COUNTRY` there is no way back to it.
 
 Adding `pint-ae` to a service that ran without it: turn it on as above, with the UAE settings (`FTA_C5_PARTICIPANT`,
 `FTA_REPORTING`, `MLS_TYPE`), in **every** service and in `asp-api` last: once that has taken the first claim of a UAE
 participant outside the sandbox, no service starts without `pint-ae`. Before that, see that the service at
-`VALIDATOR_URL` runs the rules of PINT AE when asked with `?pint=` ([CONFIGURATION.md](CONFIGURATION.md)): that answer
+`VALIDATOR_URL`, if you have one, runs the rules of PINT AE when asked with `?pint=` ([CONFIGURATION.md](CONFIGURATION.md)): that answer
 does not say which rules ran, so nothing here notices others. A worker without `pint-ae` leaves the FTA reports to the
 others.
 

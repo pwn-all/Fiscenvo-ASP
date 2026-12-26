@@ -1,0 +1,35 @@
+[package]
+edition = "2024"
+rust-version = "1.99"
+name = "einvoice-xslt-exec"
+version = "0.4.0"
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Executor of the XSLT 2.0 subset used by the official e-invoicing validation stylesheets: runs the compiled Schematron and writes SVRL, with the behaviour of Saxon-HE"
+homepage = "https://einvoice-validator.github.io/"
+documentation = "https://docs.rs/einvoice-xslt-exec"
+license = "MIT"
+repository = "https://github.com/einvoice-validator/einvoice-validator"
+
+[lib]
+name = "einvoice_xslt_exec"
+path = "src/lib.rs"
+
+[dependencies.einvoice-xdm]
+version = "0.4.0"
+
+[dependencies.einvoice-xpath]
+version = "0.4.0"
+
+[dependencies.einvoice-xpath-eval]
+version = "0.4.0"
+
+[dependencies.einvoice-xslt]
+version = "0.4.0"
+
+[lints.rust]
+unsafe_code = "forbid"

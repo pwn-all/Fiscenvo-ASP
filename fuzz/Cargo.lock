@@ -643,6 +643,62 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
+name = "einvoice-bigint"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f715d7dbb97fe6332172df63fc7a1535e729cdfa3f5ff8783fde0ad588ea3737"
+
+[[package]]
+name = "einvoice-xdm"
+version = "0.4.0"
+dependencies = [
+ "einvoice-bigint",
+ "regex",
+]
+
+[[package]]
+name = "einvoice-xml"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4bfefb366a309bc0150039d3e873e159c585b2501cf281e9794a886dd487a3bd"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
+name = "einvoice-xpath"
+version = "0.4.0"
+
+[[package]]
+name = "einvoice-xpath-eval"
+version = "0.4.0"
+dependencies = [
+ "einvoice-xdm",
+ "einvoice-xml",
+ "einvoice-xpath",
+]
+
+[[package]]
+name = "einvoice-xslt"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dca3baf93e595738749e11677c8022e76ac12c7059f75e61bd5d710c34993387"
+dependencies = [
+ "einvoice-xpath",
+ "roxmltree",
+]
+
+[[package]]
+name = "einvoice-xslt-exec"
+version = "0.4.0"
+dependencies = [
+ "einvoice-xdm",
+ "einvoice-xpath",
+ "einvoice-xpath-eval",
+ "einvoice-xslt",
+]
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -700,6 +756,10 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "chacha20poly1305",
+ "einvoice-xpath",
+ "einvoice-xslt",
+ "einvoice-xslt-exec",
+ "flate2",
  "futures-util",
  "getrandom 0.4.4",
  "hickory-resolver",
@@ -1854,9 +1914,9 @@ dependencies = [
 
 [[package]]
 name = "quick-xml"
-version = "0.42.0"
+version = "0.43.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
+checksum = "d2163a4eb88ec81db00536d33b0a98bc395555c95c6df9da1e5e12b9733b40d7"
 dependencies = [
  "memchr",
 ]
@@ -2048,6 +2108,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "regex"
+version = "1.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "regex-automata"
 version = "0.4.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2119,6 +2191,15 @@ dependencies = [
  "libc",
  "untrusted 0.9.0",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "roxmltree"
+version = "0.21.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]

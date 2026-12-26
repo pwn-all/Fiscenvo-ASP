@@ -9,10 +9,12 @@ pub mod blob;
 pub mod cache;
 pub mod cli;
 pub mod config;
+pub mod country;
 pub mod crypto;
 pub mod deadlines;
 pub mod error;
 pub mod fake_peer;
+pub mod identifiers;
 pub mod jobs;
 pub mod json_doc;
 pub mod leader;
@@ -26,6 +28,7 @@ pub mod periodic;
 pub mod pint;
 pub mod pipeline;
 pub mod revocation;
+pub mod rules;
 pub mod s3;
 pub mod sandbox;
 pub mod server;
@@ -78,6 +81,9 @@ pub struct AppState {
     pub smp: Option<Arc<Credentials>>,
     pub ap_trust: Option<TrustStore>,
     pub smp_trust: Option<TrustStore>,
+    /// The official rules of the specifications other than PINT AE; empty with VALIDATOR_URL, and in the services
+    /// that check no document.
+    pub rules: Arc<rules::Rules>,
     pub cache: cache::Cache,
     pub lookup: Arc<transport::Lookup>,
     pub local_limiter: Arc<limits::LocalLimiter>,
@@ -524,7 +530,17 @@ impl AppState {
             Some(url) => pool(&url.0, &cfg.cluster).await?,
             None => db.clone(),
         };
-        AppState::build(cfg, service, db, read_db)
+        let mut st = AppState::build(cfg, service, db, read_db)?;
+        if st.cfg.validator_url.is_none() {
+            let enabled = &st.cfg.specifications;
+            if matches!(service, Service::All | Service::Migrate) {
+                rules::fetch(&st.db, st.http.client()?, enabled).await?;
+            }
+            if service.takes_bodies() {
+                st.rules = Arc::new(rules::load(&st.db, enabled).await?);
+            }
+        }
+        Ok(st)
     }
 
     /// Compatibility for tests and tools: everything in one process on one pool.
@@ -629,6 +645,7 @@ impl AppState {
             smp,
             ap_trust,
             smp_trust,
+            rules: Default::default(),
             lookup: Arc::new(lookup),
             local_limiter: Default::default(),
             metrics: Default::default(),

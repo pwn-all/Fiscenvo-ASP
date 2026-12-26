@@ -40,8 +40,8 @@ interop:               ## AS4 interop with Oxalis-NG in Docker, both directions
 pint-diff:            ## compare the generated PINT corpus with both pinned releases
 	cargo test -p fiscenvo-asp -j 3 --test pint_differential -- --ignored --test-threads=3 --nocapture
 
-official:              ## the official OpenPeppol artefacts (both PINT AE versions; needs Java, xmllint)
-	cargo test -p fiscenvo-asp -j 3 --test official --test json_documents -- --ignored
+official:              ## the official artefacts of every specification against ours (needs Java, xmllint; some tests DATABASE_URL_TEST)
+	cargo test -p fiscenvo-asp -j 3 --test official --test json_documents --test official_rules -- --ignored
 
 prod:                  ## the production profile: real secrets only (ASP_PROD_ENV_FILE, ASP_SECRETS_DIR, ASP_IMAGE)
 	docker compose --profile prod up -d

@@ -4,7 +4,8 @@
 #  - api, ap, smp: from the ingress controller on their port; ops (9090) from monitoring only.
 #  - api, ap, worker: out to the Internet on 80/443 except private ranges (other access points, SMPs, CRLs, OCSP
 #    responders, webhooks), the same rule the services enforce themselves against SSRF.
-#  - migrate: the object store's bucket (443, public addresses).
+#  - migrate: the object store's bucket and, for other specifications than PINT AE, their rules from repo1.maven.org
+#    (443, public addresses).
 #  - everyone: DNS and PostgreSQL (or PgBouncer); smp nothing else.
 #  - an object store on a private address (MinIO in the cluster): add a policy in an overlay that allows exactly its
 #    pods or its address, never a whole private range (docs/DEPLOYMENT.md, "Object store").
@@ -97,7 +98,7 @@ spec:
   podSelector: { matchLabels: { app.kubernetes.io/name: asp-migrate } }
   policyTypes: [Egress]
   egress:
-    # The object store (S3 in a public region): the bucket check. The database is in to-dns-and-database.
+    # The object store (S3 in a public region): the bucket check; repo1.maven.org: the validation rules. The database is in to-dns-and-database.
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0

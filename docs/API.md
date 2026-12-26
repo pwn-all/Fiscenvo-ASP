@@ -112,14 +112,14 @@ our SMP and the Peppol SML. Only a `registered` participant sends and receives. 
 receiver can get a document of the operator's first specification over Peppol (PINT AE by default), and at which access
 point; name another one the operator exchanges with `specification`.
 
-Where the operator exchanges [other specifications](CONFIGURATION.md#other-peppol-specifications-and-countries), a
-company outside the UAE claims its own Peppol identifier with its country and specifications, and submits its
-invoices as UBL (the JSON document is PINT AE):
+Where the operator exchanges [other specifications](CONFIGURATION.md#country), a
+company outside the UAE claims its own Peppol identifier with its country and specifications (left out: the operator's
+country, and the specifications usual in the company's), and submits its invoices as UBL (the JSON document is PINT AE):
 
 ```sh
 curl -sS $ASP_API/v1/participants -H "Authorization: Bearer $ASP_KEY" -H 'Content-Type: application/json' \
   -d '{"identifier":"0192:991825827","name":"Fjord AS","country":"NO","specifications":["bis-billing-3"]}'
-curl -sS "$ASP_API/v1/lookup?participant=9914:ATU12345678&specification=bis-billing-3" -H "Authorization: Bearer $ASP_KEY"
+curl -sS "$ASP_API/v1/lookup?participant=9914:ATU12345675&specification=bis-billing-3" -H "Authorization: Bearer $ASP_KEY"
 ```
 
 To change a participant's country or specifications, remove it and claim it again.

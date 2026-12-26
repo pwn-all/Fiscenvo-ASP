@@ -93,12 +93,12 @@ manifest digest before promoting any public tag. To deploy the exact manifest yo
 
 ### Unreleased
 
-- **Other countries and specifications:** `PEPPOL_SPECIFICATIONS` adds Peppol BIS Billing 3.0 and PINT (EU,
-  Singapore, Malaysia, Australia and New Zealand, Japan) to PINT AE, for participants of other countries, with a
-  validation service of the operator's; `SERVICE_PROVIDER_COUNTRY` names the operator's own country
-  ([CONFIGURATION.md](CONFIGURATION.md#other-peppol-specifications-and-countries)). Off by default: without them the
-  service exchanges what it did. It reports to the UAE's FTA only, not to Singapore's IRAS or Malaysia's IRBM. Migrations
-  `0034` and `0035`; roll every service before turning it on.
+- **Other countries:** `COUNTRY` presets the service for one of 22 countries ([COUNTRIES.md](COUNTRIES.md),
+  `fiscenvo-asp country`): Peppol BIS Billing 3.0, XRechnung, NLCIUS, and PINT for the EU, Singapore, Malaysia, Australia
+  and New Zealand, and Japan, beside PINT AE ([CONFIGURATION.md](CONFIGURATION.md#country)). Their official rules run in
+  this process; `migrate` downloads them (pinned by SHA-256), `rules-import` takes them from a file. The default is `AE`:
+  without the setting the service exchanges what it did. Migrations `0034` to `0036`; roll every service before turning it
+  on. What each country still needs is in [ROADMAP.md](ROADMAP.md).
 - **API and operator commands, also with the default setting:** every participant in an answer carries `specifications`
   (`["pint-ae"]`; a client that refuses unknown fields must take it), and each line of `participant-pending` ends with
   the country and the specifications, after the evidence. `GET /v1/lookup` takes `specification`.

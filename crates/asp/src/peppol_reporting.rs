@@ -92,7 +92,7 @@ pub async fn build(st: &AppState, period: &str) -> Result<(String, String), Stri
                 transport: tp,
                 c1_country: c1,
                 c4_country: c4,
-                end_user: user.map(|u| (u, user_c.unwrap_or_else(|| st.cfg.service_provider_country.clone()))),
+                end_user: user.map(|u| (u, user_c.unwrap_or_else(|| st.cfg.country.clone()))),
                 count: n as u64,
             })
         })
@@ -209,7 +209,7 @@ pub async fn send(st: &AppState, job: &crate::jobs::Job) -> Outcome {
                 type_version: if root.starts_with("End") { "1.1" } else { "1.0" }.into(),
                 doc_type: root.into(),
                 created: crate::rfc3339(time::OffsetDateTime::now_utc()),
-                country_c1: Some(st.cfg.service_provider_country.clone()),
+                country_c1: Some(st.cfg.country.clone()),
                 mls_to: None,
                 mls_type: None,
             };

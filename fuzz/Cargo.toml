@@ -127,3 +127,10 @@ path = "fuzz_targets/json_document.rs"
 test = false
 doc = false
 bench = false
+
+# As in ../Cargo.toml.
+[patch.crates-io]
+einvoice-xdm = { path = "../third_party/einvoice-xdm" }
+einvoice-xpath = { path = "../third_party/einvoice-xpath" }
+einvoice-xpath-eval = { path = "../third_party/einvoice-xpath-eval" }
+einvoice-xslt-exec = { path = "../third_party/einvoice-xslt-exec" }

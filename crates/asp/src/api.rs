@@ -644,7 +644,12 @@ async fn add_participant(
 
 /// The specifications of a new participant: PINT AE for a UAE one, and nothing else; for one of another scheme
 /// those it asks for, of the ones this service exchanges.
-fn participant_specifications(st: &AppState, value: &str, asked: Option<Vec<String>>) -> ApiResult<Vec<String>> {
+fn participant_specifications(
+    st: &AppState,
+    value: &str,
+    country: Option<&str>,
+    asked: Option<Vec<String>>,
+) -> ApiResult<Vec<String>> {
     let enabled = &st.cfg.specifications;
     if ubl::valid_uae_participant(value) && enabled.contains(&&spec::PINT_AE) {
         if asked.is_some_and(|names| names != [spec::PINT_AE.name]) {
@@ -663,7 +668,20 @@ fn participant_specifications(st: &AppState, value: &str, asked: Option<Vec<Stri
             "identifier must be a Peppol participant this service takes: <scheme>:<value>, for the UAE 0235:<10-digit TIN starting with 1> (when it exchanges pint-ae)",
         ));
     }
-    let asked = spec::parse_list(asked.iter().flatten().map(String::as_str))
+    let (scheme, number) = value.split_once(':').unwrap_or_default();
+    crate::identifiers::check(scheme, number)
+        .map_err(|expected| ApiError::bad_request(format!("identifier: scheme {scheme} is for {expected}")))?;
+    let preset = country.and_then(|c| crate::country::of(&c.to_ascii_uppercase()));
+    if let Some(c) = preset.filter(|c| c.only && !c.schemes.contains(&scheme)) {
+        let schemes = c.schemes.join(" or ");
+        return Err(ApiError::bad_request(format!("a participant in {} is identified by scheme {schemes}", c.name)));
+    }
+    // Left out: its country's, of those exchanged here.
+    let asked = asked.unwrap_or_else(|| {
+        let names = preset.map_or(&[][..], |c| c.specifications);
+        names.iter().filter(|n| others.contains(n)).map(|n| n.to_string()).collect()
+    });
+    let asked = spec::parse_list(asked.iter().map(String::as_str))
         .map_err(|e| ApiError::bad_request(format!("specifications: {e}")))?;
     if let Some(s) = asked.iter().find(|s| !others.contains(&s.name)) {
         let others = others.join(", ");
@@ -684,16 +702,18 @@ pub(crate) async fn create_participant(
     audit: Option<(&str, Uuid)>,
 ) -> ApiResult<Value> {
     let value = p.identifier.trim().to_string();
-    let specifications = participant_specifications(st, &value, p.specifications)?;
     let foreign = !ubl::is_uae(&value);
+    // An operator outside the UAE has its own country's companies as clients, unless they say otherwise.
+    let country = p.country.or_else(|| (foreign && st.cfg.country != "AE").then(|| st.cfg.country.clone()));
+    let specifications = participant_specifications(st, &value, country.as_deref(), p.specifications)?;
     let name = p.name.trim();
     if name.is_empty() || name.len() > 300 || name.chars().any(char::is_control) {
         return Err(ApiError::bad_request("name is required: 1 to 300 bytes, no control characters"));
     }
-    if foreign && p.country.is_none() {
+    if foreign && country.is_none() {
         return Err(ApiError::bad_request("country is required for a participant of another scheme than 0235"));
     }
-    let country = p.country.unwrap_or_else(|| "AE".into()).to_ascii_uppercase();
+    let country = country.unwrap_or_else(|| "AE".into()).to_ascii_uppercase();
     if foreign && country == "AE" {
         return Err(ApiError::bad_request("a participant in the UAE is identified by its TIN (scheme 0235)"));
     }

@@ -359,9 +359,7 @@ async fn on_mls(
                     tdd_withdraw_peer_ap,
                 )) = doc_row
                 else {
-                    crate::peppol_reporting::record_rx_in(&mut tx, msg.peer, h, &st.cfg.service_provider_country)
-                        .await
-                        .map_err(db)?;
+                    crate::peppol_reporting::record_rx_in(&mut tx, msg.peer, h, &st.cfg.country).await.map_err(db)?;
                     tx.commit().await.map_err(db)?;
                     st.wake.notify_one();
                     return Ok(Received::Stored);
@@ -622,7 +620,7 @@ async fn on_mls(
             }
         }
     }
-    crate::peppol_reporting::record_rx_in(&mut tx, msg.peer, h, &st.cfg.service_provider_country).await.map_err(db)?;
+    crate::peppol_reporting::record_rx_in(&mut tx, msg.peer, h, &st.cfg.country).await.map_err(db)?;
     tx.commit().await.map_err(db)?;
     st.wake.notify_one();
     Ok(Received::Stored)

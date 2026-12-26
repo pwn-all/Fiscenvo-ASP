@@ -11,6 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends cmake clang pkg
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rustfmt.toml ./
 COPY crates crates
+COPY third_party third_party
 ARG JOBS=3
 RUN cargo build --release --locked -j "$JOBS" -p fiscenvo-asp -p asp-api -p asp-ap -p asp-smp -p asp-worker \
  && mkdir /out \

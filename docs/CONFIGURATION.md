@@ -144,39 +144,44 @@ the FTA provides them.
 | -------- | ------- | ------------------ | ------------------ | ------------- |
 | `PINT_AE_VERSIONS` | The PINT AE releases accepted for submitted and received documents. Each document is checked against them, current first, and recorded with the first one it satisfies (`pint_version` in the API and the archive); it is refused only when it fails all of them, with the rule ids of the first one tried. The supported releases are listed in one place, `asp::pint::VERSIONS` (current first); see [ARCHITECTURE.md](ARCHITECTURE.md), "PINT AE versions". | comma-separated; default `1.0.5,1.0.4` (current and legacy) | Same. Drop the legacy version once the UAE Peppol Authority ends its transition. | A 1.0.4-only document is answered `pint_version: "1.0.4"`; with `PINT_AE_VERSIONS=1.0.5` it is refused with `ibr-…` rule ids. |
 
-### Other Peppol specifications and countries
+### Country
 
-By default the service is a UAE service provider's: participants of scheme `0235`, PINT AE documents. These settings
-add participants of other countries and the specifications they exchange. Give every service the same values.
+`COUNTRY` is the one setting that makes this service one of another country: it presets the specifications, the MLS your
+receivers' providers are asked for, and what a participant's identifier may be. `fiscenvo-asp country` lists the countries;
+`fiscenvo-asp country NO` prints what the choice sets, what you still have to obtain, and what this release does not do
+there ([COUNTRIES.md](COUNTRIES.md) has all of them). Every preset can be set by hand, and one service can serve
+participants of several countries. Give every service the same values.
 
 | Variable | Meaning | Format and default | How to verify |
 | -------- | ------- | ------------------ | ------------- |
-| `PEPPOL_SPECIFICATIONS` | The specifications sent and received. Any but `pint-ae` needs `VALIDATOR_URL` (the services that check documents refuse to start without it) | comma-separated; default `pint-ae`. Also `bis-billing-3`, `pint-eu`, `pint-sg`, `pint-my`, `pint-aunz`, `pint-jp` (identifiers of the OpenPeppol code list 9.8, `asp::spec`) | `GET /v1/lookup?participant=…&specification=bis-billing-3`; a participant's ServiceGroup at our SMP lists its own document types only. |
-| `SERVICE_PROVIDER_COUNTRY` | Your own country: the sender's country (`COUNTRY_C1`) of the MLS and Peppol Reporting messages you send, and the receiver's of the MLS you get | ISO 3166-1 alpha-2, upper case; default `AE` | `fiscenvo-asp report-preview YYYY-MM` of a month in which an MLS came in since: its `ReceiverCountry` in the TSR. |
+| `COUNTRY` | The country you are a service provider in. Presets `PEPPOL_SPECIFICATIONS` and `MLS_TYPE`; the country of a participant that names none (with `AE` it must name it); your own country in Peppol Reporting and MLS (`COUNTRY_C1`) | ISO 3166-1 alpha-2; default `AE`. A country without a preset needs `PEPPOL_SPECIFICATIONS` | `fiscenvo-asp country XX`; `fiscenvo-asp report-preview YYYY-MM` of a month in which an MLS came in since: its `ReceiverCountry` in the TSR. |
+| `PEPPOL_SPECIFICATIONS` | The specifications sent and received | comma-separated; default those of `COUNTRY`: `pint-ae`, `bis-billing-3`, `xrechnung`, `nlcius`, `pint-eu`, `pint-sg`, `pint-my`, `pint-aunz`, `pint-jp`, `pint-jp-nontax` (identifiers of the OpenPeppol code list 9.8, `asp::spec`) | `GET /v1/lookup?participant=…&specification=bis-billing-3`; a participant's ServiceGroup at our SMP lists its own document types only. |
 
-* **Validation.** Only PINT AE's rules run in this software. A document of another specification is checked for the
-  UBL 2.1 structure, its process and its issuer, then sent to
-  `VALIDATOR_URL?customization=<CustomizationID, percent-encoded>`. The service there runs the official artefacts of
-  that specification and answers `200` with `{"customization":"<the same CustomizationID>","errors":[…]}`. Any other
-  status, or an answer without the same `customization`, counts as an outage (`503`, the sender retries): rules that
-  were not run accept nothing. An error refuses the document unless its `severity` is `warning`, `warn`,
-  `information` or `info`. With `pint-ae` listed too, the same service checks PINT AE documents (`?pint=…`, above).
+* **Validation.** PINT AE's rules are written in Rust. Every other specification is checked for the UBL 2.1 structure, its
+  process and its issuer, then by its **official rules**, which run in this process too: no Java, no second service.
+  OpenPeppol forbids redistributing its files, so they are not in the image: `fiscenvo-asp migrate` (and `serve`) downloads
+  the archives the enabled specifications need from Maven Central (`repo1.maven.org`, HTTPS), checks their pinned SHA-256
+  and stores them in the database, where every replica finds them. Without internet access, import the files yourself:
+  `fiscenvo-asp rules-import phive-rules-peppol-5.1.4.jar`; the error of `migrate` names the one it misses. A service that
+  finds no rules does not start. Each specification changes to its next release on the day OpenPeppol makes it mandatory
+  (`asp::rules`). How the rules were checked: [ARCHITECTURE.md](ARCHITECTURE.md), "Validation".
+* **A validation service of your own** (`VALIDATOR_URL`, optional) takes the place of the rules in the process: a document
+  goes to `VALIDATOR_URL?customization=<CustomizationID, percent-encoded>`, the service answers `200` with
+  `{"customization":"<the same CustomizationID>","errors":[…]}`. Any other status, or an answer without the same
+  `customization`, counts as an outage (`503`, the sender retries): rules that were not run accept nothing. An error
+  refuses the document unless its `severity` is `warning`, `warn`, `information` or `info`. It checks PINT AE documents
+  too (`?pint=…`, above).
 * **Participants.** `POST /v1/participants` takes an identifier of any scheme participants register under (Peppol
-  code list 9.8), with `country` and `specifications`; the operator verifies it like a UAE one. They are compared
-  without regard to case by the database, whose locale must not be Turkish or Azeri (`lower('I')` is `i`). The SMP publishes, and the access point
-  accepts, the participant's own specifications only.
+  code list 9.8), with `country` and `specifications` where they differ from your country and its preset. A number that
+  breaks its scheme's rule (length, check digits) is refused; whether it is the claimant's, the operator verifies as for
+  a UAE one. Identifiers are compared without regard to case by the database, whose locale must not be Turkish or Azeri
+  (`lower('I')` is `i`). The SMP publishes, and the access point accepts, the participant's own specifications only.
 * **The UAE's rules stay.** A `0235:` participant exchanges PINT AE and nothing else, a document of another
   specification with a UAE seller or issuer is refused (`asp-uae-issuer`), and every production check
   (`FTA_REPORTING`, `FTA_C5_PARTICIPANT`, `MLS_TYPE`) applies while `pint-ae` is listed. Without `pint-ae` the services
   refuse to start on a database that ever had a UAE participant (its reports may still need a retry or a withdrawal;
   a sandbox account's is no such participant) and while a report job is open.
-* **Not included**, because they need tax reporting, clearance or rules of their own: Oman, Slovakia, Nigeria, Taiwan, France,
-  Poland, and national CIUS and extensions (XRechnung, …). This software reports to the FTA only. `RETENTION_YEARS`
-  (at least 7) applies to their tax records as to the UAE's: check your countries' law.
-* **Singapore and Malaysia: the exchange only.** Nothing here sends invoice data to Singapore's IRAS
-  ([GST InvoiceNow Requirement](https://www.iras.gov.sg/taxes/goods-services-tax-(gst)/gst-invoicenow-requirement), in
-  phases since 1 November 2025) or has an invoice validated by Malaysia's IRBM (MyInvois) before it goes out. Companies
-  with those duties need another service for them.
+* **Retention.** `RETENTION_YEARS` is at least 7 with `pint-ae`; elsewhere set what your country's tax law asks for.
 * **Turning it on.** Migrate, roll every service to this release, then set the variables everywhere
   ([DEPLOYMENT.md](DEPLOYMENT.md)).
 

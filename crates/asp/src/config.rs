@@ -393,8 +393,9 @@ pub struct Config {
     pub validator_url: Option<String>,
     /// The specifications exchanged (`PEPPOL_SPECIFICATIONS`).
     pub specifications: Vec<&'static Spec>,
-    /// Our own country: the sender's of our MLS and Peppol Reporting (`SERVICE_PROVIDER_COUNTRY`).
-    pub service_provider_country: String,
+    /// The operator's country (`COUNTRY`): the preset of other settings, and the sender's country of our MLS and Peppol
+    /// Reporting.
+    pub country: String,
     /// Outbound calls may reach private and loopback addresses (test stage only: ALLOW_PRIVATE_NETWORK=true).
     pub allow_private_network: bool,
     pub http_timeout: Duration,
@@ -524,23 +525,22 @@ impl Config {
             })
             .transpose()?
             .unwrap_or_default();
-        let specifications = crate::spec::parse_list(
-            var("PEPPOL_SPECIFICATIONS").as_deref().unwrap_or(PINT_AE.name).split(',').map(str::trim),
-        )
+        let country = var("COUNTRY").unwrap_or_else(|| "AE".into());
+        if !crate::pint::codes::iso_country(&country) {
+            return Err(ConfigError("COUNTRY is an ISO 3166-1 alpha-2 code, in upper case".into()));
+        }
+        let preset = crate::country::of(&country);
+        let specifications = match (var("PEPPOL_SPECIFICATIONS"), preset) {
+            (Some(names), _) => crate::spec::parse_list(names.split(',').map(str::trim)),
+            (None, Some(c)) => crate::spec::parse_list(c.specifications.iter().copied()),
+            (None, None) => {
+                Err(format!("COUNTRY={country} has no preset (`fiscenvo-asp country` lists them): required"))
+            }
+        }
         .map_err(|e| ConfigError(format!("PEPPOL_SPECIFICATIONS: {e}")))?;
         // Every UAE duty comes with PINT AE; without it there is nothing to report.
         let uae = specifications.contains(&&PINT_AE);
         let validator_url = var("VALIDATOR_URL");
-        if service.takes_bodies() && validator_url.is_none() && specifications.iter().any(|s| !s.is_uae()) {
-            return Err(ConfigError(
-                "PEPPOL_SPECIFICATIONS other than pint-ae need VALIDATOR_URL: their official rules do not run here"
-                    .into(),
-            ));
-        }
-        let service_provider_country = var("SERVICE_PROVIDER_COUNTRY").unwrap_or_else(|| "AE".into());
-        if !crate::pint::codes::iso_country(&service_provider_country) {
-            return Err(ConfigError("SERVICE_PROVIDER_COUNTRY is an ISO 3166-1 alpha-2 code".into()));
-        }
         let fta_reporting = env.switch("FTA_REPORTING", uae)?;
         if !fta_reporting && uae && stage == Stage::Production {
             return Err(ConfigError("FTA_REPORTING=off is a test-stage setting; not allowed in production".into()));
@@ -552,7 +552,7 @@ impl Config {
         if fta_c5_participant.as_deref().is_some_and(|p| p.strip_prefix("0242:").is_none_or(str::is_empty)) {
             return Err(ConfigError("FTA_C5_PARTICIPANT must be 0242:<SPID>".into()));
         }
-        let mls_type = var("MLS_TYPE").unwrap_or_else(|| "ALWAYS_SEND".into());
+        let mls_type = var("MLS_TYPE").unwrap_or_else(|| preset.map_or("ALWAYS_SEND", |c| c.mls_type).into());
         if !matches!(mls_type.as_str(), "ALWAYS_SEND" | "FAILURE_ONLY") {
             return Err(ConfigError("MLS_TYPE must be ALWAYS_SEND or FAILURE_ONLY".into()));
         }
@@ -627,7 +627,7 @@ impl Config {
             mls_type,
             validator_url,
             specifications,
-            service_provider_country,
+            country,
             allow_private_network: flag("ALLOW_PRIVATE_NETWORK")?,
             http_timeout: secs(&env, "HTTP_TIMEOUT_SECS", 60)?,
             max_concurrent_requests: env.parsed("MAX_CONCURRENT_REQUESTS", 64)?,
@@ -652,9 +652,9 @@ impl Config {
             crate::sml::check_base(url, cfg.allow_private_network).map_err(ConfigError)?;
         }
         // Retention is date arithmetic and PostgreSQL integers: a value past the year 9999 or i32 is a mistake.
-        if !(7..=100).contains(&cfg.retention_years) {
+        if !(if uae { 7 } else { 1 }..=100).contains(&cfg.retention_years) {
             return Err(ConfigError(
-                "RETENTION_YEARS must be at least 7 (UAE PASR transaction log and archive retention) and at most 100"
+                "RETENTION_YEARS must be at least 1, with pint-ae 7 (UAE PASR transaction log and archive retention), and at most 100"
                     .into(),
             ));
         }
@@ -1205,7 +1205,7 @@ mod tests {
             ("MLS_TYPE", Some("SOMETIMES"), "MLS_TYPE"),
             ("MLS_TYPE", Some("FAILURE_ONLY"), "MLS_TYPE=FAILURE_ONLY is a test-stage setting"),
             ("FTA_C5_CONFIRMATION", Some("receipt"), "FTA_C5_CONFIRMATION=receipt is a test-stage setting"),
-            ("RETENTION_YEARS", Some("6"), "at least 7"),
+            ("RETENTION_YEARS", Some("6"), "with pint-ae 7"),
             ("RETENTION_YEARS", Some("five"), "RETENTION_YEARS has an invalid value"),
             ("FTA_REPORTING_DEADLINE_MINUTES", Some("0"), "above 0"),
             ("FTA_REPORTING_DEADLINE_MINUTES", Some("527041"), "at most 527040"),
@@ -1271,8 +1271,8 @@ mod tests {
             ),
             ("PEPPOL_DIRECTORY", Some("statc:/tmp/d.json"), "PEPPOL_DIRECTORY is sml"),
             ("PEPPOL_SPECIFICATIONS", Some("pint-ae,bis"), "\"bis\" is not a specification"),
-            ("PEPPOL_SPECIFICATIONS", Some("pint-ae, bis-billing-3"), "need VALIDATOR_URL"),
-            ("SERVICE_PROVIDER_COUNTRY", Some("Norway"), "ISO 3166-1"),
+            ("COUNTRY", Some("Norway"), "ISO 3166-1"),
+            ("COUNTRY", Some("PL"), "COUNTRY=PL has no preset"),
         ];
         for (name, value, mentions) in cases {
             let mut m = base();
@@ -1289,17 +1289,39 @@ mod tests {
         let mut m = base();
         m.remove("FTA_C5_PARTICIPANT");
         m.insert("PEPPOL_SPECIFICATIONS", "bis-billing-3,pint-sg".into());
-        // The services that check no document need no validation service.
-        assert!(!Config::from_lookup_for(&|n| m.get(n).cloned(), Service::Smp).unwrap().fta_reporting);
-        refused(&m, "need VALIDATOR_URL");
-        m.insert("VALIDATOR_URL", "https://validator.example/".into());
-        m.insert("SERVICE_PROVIDER_COUNTRY", "SG".into());
+        m.insert("COUNTRY", "PL".into());
         let c = load(&m).unwrap();
-        assert!(!c.fta_reporting && c.service_provider_country == "SG" && c.specifications.len() == 2);
+        assert!(!c.fta_reporting && c.country == "PL" && c.specifications.len() == 2, "a country without a preset");
         m.insert("PEPPOL_SPECIFICATIONS", "bis-billing-3,pint-ae".into());
         refused(&m, "FTA_C5_PARTICIPANT is required");
         m.insert("FTA_REPORTING", "off".into());
         refused(&m, "FTA_REPORTING=off is a test-stage setting");
+    }
+
+    #[test]
+    fn a_country_presets_the_other_settings() {
+        let mut m = base();
+        let names = |c: &Config| c.specifications.iter().map(|s| s.name).collect::<Vec<_>>();
+        let c = load(&m).unwrap();
+        assert_eq!(
+            (c.country.as_str(), names(&c), c.mls_type.as_str(), c.fta_reporting),
+            ("AE", vec!["pint-ae"], "ALWAYS_SEND", true)
+        );
+        m.remove("FTA_C5_PARTICIPANT");
+        m.insert("COUNTRY", "BE".into());
+        m.insert("RETENTION_YEARS", "5".into());
+        let c = load(&m).unwrap();
+        assert_eq!((names(&c), c.mls_type.as_str(), c.fta_reporting), (vec!["bis-billing-3"], "FAILURE_ONLY", false));
+        m.insert("MLS_TYPE", "ALWAYS_SEND".into());
+        m.insert("PEPPOL_SPECIFICATIONS", "nlcius".into());
+        let c = load(&m).unwrap();
+        assert_eq!((names(&c), c.mls_type.as_str()), (vec!["nlcius"], "ALWAYS_SEND"), "each can be set by hand");
+        // Every preset is a configuration that starts, but for the UAE's own requirement.
+        for country in &crate::country::COUNTRIES {
+            let mut m = base();
+            m.insert("COUNTRY", country.code.into());
+            assert_eq!(names(&load(&m).unwrap()), country.specifications, "{}", country.code);
+        }
     }
 
     #[test]

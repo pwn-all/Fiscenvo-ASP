@@ -72,7 +72,7 @@ async fn oxalis_sends_to_our_access_point() {
         mls_type: "ALWAYS_SEND".into(),
         validator_url: None,
         specifications: vec![&fiscenvo_asp::spec::PINT_AE],
-        service_provider_country: "AE".into(),
+        country: "AE".into(),
         allow_private_network: true,
         http_timeout: Duration::from_secs(20),
         max_concurrent_requests: 16,

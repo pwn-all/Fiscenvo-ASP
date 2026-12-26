@@ -2067,14 +2067,14 @@
       "NewParticipant": {
         "properties": {
           "country": {
-            "description": "ISO 3166-1 alpha-2, any case. `AE` by default for a `0235:` participant; required for any other, and not `AE`.",
+            "description": "ISO 3166-1 alpha-2, any case. `AE` by default for a `0235:` participant; for any other the operator's own country by default, required where that is `AE`, and not `AE`.",
             "type": [
               "string",
               "null"
             ]
           },
           "identifier": {
-            "description": "`0235:` and the company's 10-digit TIN (it starts with 1): the UAE TIN scheme, Peppol code list 9.8. For a company outside the UAE, its identifier under another ISO 6523 scheme (`0192:991825827`).",
+            "description": "`0235:` and the company's 10-digit TIN (it starts with 1): the UAE TIN scheme, Peppol code list 9.8. For a company outside the UAE, its identifier under another ISO 6523 scheme (`0192:991825827`), with the length and check digits of that scheme.",
             "pattern": "^(0235:1[0-9]{9}|(0([013-9][0-9]|2[0-24-9])[0-9]|023[0-46-9]|[1-9][0-9]{3}):[A-Za-z0-9._~-]{1,130})$",
             "type": "string"
           },
@@ -2083,7 +2083,7 @@
             "type": "string"
           },
           "specifications": {
-            "description": "The Peppol specifications the participant sends and receives, of those this service exchanges (`PEPPOL_SPECIFICATIONS`). A `0235:` participant has `[pint-ae]`, always; any other names its own.",
+            "description": "The Peppol specifications the participant sends and receives, of those this service exchanges (`PEPPOL_SPECIFICATIONS`). A `0235:` participant has `[pint-ae]`, always; any other by default those usual in its country.",
             "items": {
               "$ref": "#/components/schemas/Specification"
             },
@@ -2595,15 +2595,18 @@
         "type": "object"
       },
       "Specification": {
-        "description": "A Peppol billing specification by our name for it, of those the operator exchanges (`PEPPOL_SPECIFICATIONS`, by default `pint-ae`, the UAE's, alone): Peppol BIS Billing 3.0, and PINT for the EU, Singapore, Malaysia, Australia and New Zealand, and Japan.",
+        "description": "A Peppol billing specification by our name for it, of those the operator exchanges (`PEPPOL_SPECIFICATIONS`, by default those of its `COUNTRY`): Peppol BIS Billing 3.0, Germany's XRechnung, the Netherlands' NLCIUS, and PINT for the UAE, the EU, Singapore, Malaysia, Australia and New Zealand, and Japan (`pint-jp-nontax`: businesses not registered for its consumption tax).",
         "enum": [
           "pint-ae",
           "bis-billing-3",
+          "xrechnung",
+          "nlcius",
           "pint-eu",
           "pint-sg",
           "pint-my",
           "pint-aunz",
-          "pint-jp"
+          "pint-jp",
+          "pint-jp-nontax"
         ],
         "type": "string"
       },

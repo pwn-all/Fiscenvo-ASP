@@ -1,5 +1,5 @@
-//! Optional second validation stage: the official OpenPeppol artefacts (UBL XSD + PINT AE Schematron) run by a
-//! validation service at `VALIDATOR_URL` (docs/ARCHITECTURE.md, "Validation"). Contract: `POST` the XML to
+//! Optional: the official OpenPeppol artefacts run by a validation service of the operator's, as a second stage for
+//! PINT AE and instead of `rules` for the other specifications, at `VALIDATOR_URL` (docs/ARCHITECTURE.md, "Validation"). Contract: `POST` the XML to
 //! `VALIDATOR_URL?pint=<version>` (the PINT AE release whose artefacts to run, `asp::pint::VERSIONS`; a service
 //! that ignores it runs its own), answer `200` with `{"errors":[{"rule":"…","severity":"fatal","message":"…"}]}`
 //! (empty when valid). A document of another specification goes to `VALIDATOR_URL?customization=<CustomizationID>`,

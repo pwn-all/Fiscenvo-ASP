@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 pub mod fault;
+pub mod samples;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -250,7 +251,7 @@ pub fn config(ap_cert: &str, ap_key: &str, as4_endpoint: &str, directory_path: &
         mls_type: "ALWAYS_SEND".into(),
         validator_url: None,
         specifications: vec![&fiscenvo_asp::spec::PINT_AE],
-        service_provider_country: "AE".into(),
+        country: "AE".into(),
         allow_private_network: true,
         http_timeout: Duration::from_secs(20),
         max_concurrent_requests: 64,
@@ -362,7 +363,10 @@ async fn setup_inner(schema: &str, faulty: bool, tweak: impl FnOnce(&mut Config)
         Some((f, _)) => pool_through(schema, &f.db).await,
         None => pool,
     };
-    let st = AppState::with_pool(cfg, pool).unwrap();
+    let mut st = AppState::with_pool(cfg, pool).unwrap();
+    if let Some(rules) = RULES.get() {
+        st.rules = rules.clone();
+    }
     let c5 = FakePeer::new(
         Credentials::from_pem(&c5_cert, &c5_key).unwrap(),
         Some((as4_endpoint.clone(), Cert::from_pem(&ap_cert).unwrap())),
@@ -394,6 +398,9 @@ async fn setup_inner(schema: &str, faulty: bool, tweak: impl FnOnce(&mut Config)
         faults,
     ))
 }
+
+/// The official rules of the other specifications, for the environments set up after a test has loaded them.
+pub static RULES: std::sync::OnceLock<Arc<fiscenvo_asp::rules::Rules>> = std::sync::OnceLock::new();
 
 /// `let Some(env) = env!(...)` with the skip message.
 #[macro_export]

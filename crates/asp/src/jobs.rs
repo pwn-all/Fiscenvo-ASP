@@ -2168,7 +2168,7 @@ async fn send_mls(st: &AppState, job: &Job) -> Outcome {
                 mls::AR_NS,
                 "2.1",
                 "ApplicationResponse",
-                &st.cfg.service_provider_country,
+                &st.cfg.country,
                 None,
             );
             let sbd = sbdh::wrap(&h, &xml).into_bytes();
@@ -2202,7 +2202,7 @@ async fn send_mls(st: &AppState, job: &Job) -> Outcome {
             &delivered.peer,
             &mls::document_type(),
             &mls::process(),
-            Some(&st.cfg.service_provider_country),
+            Some(&st.cfg.country),
             None,
         )
         .await?;

@@ -646,7 +646,8 @@ pub struct Unavailable(pub String);
 /// version (PINT_AE_VERSIONS, current first) and, when configured, the official artefacts of that version
 /// through the validation service. The document gets the first version it satisfies; it is refused only when
 /// it satisfies none, with the violations of the first version tried (the current one, when accepted).
-/// A document of another enabled specification gets `spec::check`, then always the official artefacts.
+/// A document of another enabled specification gets `spec::check`, then always its official rules: here (`rules`), or
+/// at the validation service when one is configured.
 pub async fn validate(st: &AppState, xml: &str) -> Result<Result<Ubl, Vec<Violation>>, Unavailable> {
     let owned = xml.to_string();
     let accepted = st.cfg.pint_versions.clone();
@@ -677,7 +678,10 @@ pub async fn validate(st: &AppState, xml: &str) -> Result<Result<Ubl, Vec<Violat
             violations = match (&st.cfg.validator_url, version) {
                 (Some(url), "") => crate::validator::official_customization(st, url, xml, &u.customization_id).await,
                 (Some(url), version) => crate::validator::official_for(st, url, xml, version).await,
-                (None, "") => Err("VALIDATOR_URL is not set".into()),
+                (None, "") => match u.spec() {
+                    Some(s) => crate::rules::check(&st.rules, s, u.self_billed, xml).await,
+                    None => Err("no specification".into()),
+                },
                 (None, _) => Ok(violations),
             }
             .map_err(Unavailable)?;

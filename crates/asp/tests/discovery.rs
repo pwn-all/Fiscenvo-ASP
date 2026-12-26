@@ -95,7 +95,7 @@ async fn a_bis_invoice_goes_between_participants_of_other_countries() {
     let net = need_db!(
         network_with("dsc_bis", None, |c| {
             international(c);
-            c.service_provider_country = "DK".into();
+            c.country = "DK".into();
             c.fta_reporting = true;
         })
         .await

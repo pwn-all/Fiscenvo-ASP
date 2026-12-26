@@ -57,8 +57,10 @@ async fn participants_of_other_countries_name_their_country_and_specifications()
         (NO_SELLER, json!("AE"), bis.clone(), "0235"),
         (NO_SELLER, json!("UK"), bis.clone(), "ISO 3166-1"),
         (NO_SELLER, json!("XI"), bis.clone(), "ISO 3166-1"),
-        (NO_SELLER, json!("NO"), json!(null), "at least one"),
+        (NO_SELLER, json!("BR"), json!(null), "at least one"),
         (NO_SELLER, json!("NO"), json!([]), "at least one"),
+        ("0192:991825828", json!("NO"), json!(null), "scheme 0192 is for 9 digits with their check digit"),
+        (NO_SELLER, json!("FI"), json!(null), "a participant in Finland is identified by scheme 0216"),
         (NO_SELLER, json!("NO"), json!(["pint-ae"]), "pint-ae is not one of bis-billing-3"),
         (NO_SELLER, json!("NO"), json!(["pint-sg"]), "pint-sg is not one of bis-billing-3"),
         (NO_SELLER, json!("NO"), json!(["x"]), "not a specification"),
@@ -82,10 +84,15 @@ async fn participants_of_other_countries_name_their_country_and_specifications()
     assert_eq!((code, &v["specifications"], v["country"].as_str()), (201, &json!(["pint-ae"]), Some("AE")), "{v}");
     assert_eq!(env.count("SELECT count(*) FROM participants WHERE scheme = '0192'").await, 1);
     // Forms the PINT AE rules refuse in an endpoint, and the code list does not.
-    for (identifier, country) in [("0184:12345678", "DK"), (&*format!("0225:{}", "a".repeat(130)), "FR")] {
-        let body = json!({ "identifier": identifier, "name": "n", "country": country, "specifications": bis });
+    for (identifier, country, specifications) in [
+        // Left out: those of its country's preset that are exchanged here.
+        ("0184:12345678", "DK", json!(null)),
+        (&*format!("0225:{}", "a".repeat(130)), "FR", bis.clone()),
+    ] {
+        let body =
+            json!({ "identifier": identifier, "name": "n", "country": country, "specifications": specifications });
         let (code, v) = env.pcall(&key, M::POST, "/v1/participants", body).await;
-        assert_eq!(code, 201, "{v}");
+        assert_eq!((code, &v["specifications"]), (201, &bis), "{v}");
     }
     // The operator who verifies the claim sees them.
     let pending = op(&env, "participant-pending", &[]).await;
@@ -228,10 +235,10 @@ async fn the_official_rules_decide_or_nothing_is_stored() {
     assert_eq!((code, v["errors"][0]["rule"].as_str()), (422, Some("asp-process")), "{v}");
     let (code, v) = env.pcall(&key, M::GET, "/v1/lookup?participant=9914:x&specification=pint-sg", json!({})).await;
     assert_eq!(code, 400, "{v}");
-    // Without a validation service there is no verdict either, whatever the start-up check let through.
+    // Without a validation service, and without the rules in this process, there is no verdict either.
     env.st.cfg = std::sync::Arc::new(fiscenvo_asp::config::Config { validator_url: None, ..(*env.st.cfg).clone() });
     let verdict = fiscenvo_asp::pipeline::validate(&env.st, &bis_invoice(7, NO_SELLER, AT_BUYER)).await;
-    assert!(verdict.unwrap_err().0.contains("VALIDATOR_URL is not set"));
+    assert!(verdict.unwrap_err().0.contains("are not loaded"));
 }
 
 /// A sandbox account tries the other specifications as a real one would.

@@ -179,7 +179,7 @@ fn missing_invalid_or_dangerous_settings_stop_startup_with_a_message_naming_the_
         (with(production(&f, db), "ARCHIVE_KEYS", Some("k1:short")), "ARCHIVE_KEYS"),
         (with(production(&f, db), "API_KEY_PEPPER", None), "API_KEY_PEPPER is required"),
         (with(production(&f, db), "FTA_C5_PARTICIPANT", None), "FTA_C5_PARTICIPANT is required in production"),
-        (with(production(&f, db), "RETENTION_YEARS", Some("2")), "RETENTION_YEARS must be at least 7"),
+        (with(production(&f, db), "RETENTION_YEARS", Some("2")), "RETENTION_YEARS must be at least 1, with pint-ae 7"),
         (with(production(&f, db), "FTA_REPORTING", Some("off")), "FTA_REPORTING=off is a test-stage setting"),
         (with(production(&f, db), "MLS_TYPE", Some("FAILURE_ONLY")), "MLS_TYPE=FAILURE_ONLY is a test-stage setting"),
         (

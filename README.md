@@ -9,7 +9,7 @@ reporting.**
 
 [![CI](https://github.com/pwn-all/Fiscenvo-ASP/actions/workflows/ci.yml/badge.svg)](https://github.com/pwn-all/Fiscenvo-ASP/actions/workflows/ci.yml)
 [![CodeQL](https://img.shields.io/github/actions/workflow/status/pwn-all/Fiscenvo-ASP/security.yml?branch=main&label=CodeQL&logo=github)](https://github.com/pwn-all/Fiscenvo-ASP/actions/workflows/security.yml)
-[![Rust](https://img.shields.io/badge/Rust-1.94%2B-orange.svg?logo=rust)](Cargo.toml)
+[![Rust](https://img.shields.io/badge/Rust-1.99%2B-orange.svg?logo=rust)](Cargo.toml)
 [![PINT AE 1.0.5 (+1.0.4)](https://img.shields.io/badge/PINT%20AE-1.0.5%20%28%2B1.0.4%29-0e7c66.svg)](docs/ARCHITECTURE.md#pint-ae-versions)
 [![Peppol AS4](https://img.shields.io/badge/Peppol-AS4%20%C2%B7%20SMP-1f6feb.svg)](docs/ARCHITECTURE.md#own-as4-access-point-and-smp-in-rust)
 [![License: AGPL v3](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
@@ -48,9 +48,10 @@ flowchart LR
   ASP --- DB[("PostgreSQL<br/>S3-compatible store")]
 ```
 
-Made for the UAE first, it can also serve companies of other countries: with a validation service of the operator's
-that runs the official rules, it exchanges Peppol BIS Billing 3.0 and PINT for the EU, Singapore, Malaysia, Australia,
-New Zealand and Japan ([settings](docs/CONFIGURATION.md#other-peppol-specifications-and-countries)).
+Made for the UAE first, it serves other countries too: `COUNTRY=NO` sets it up for Norway, and 21 more have a preset
+([docs/COUNTRIES.md](docs/COUNTRIES.md)). It exchanges Peppol BIS Billing 3.0, XRechnung, NLCIUS, and PINT for the EU,
+Singapore, Malaysia, Australia, New Zealand and Japan, each checked by its official rules in the same process
+([settings](docs/CONFIGURATION.md#country), [roadmap](docs/ROADMAP.md)).
 
 ## Highlights
 
