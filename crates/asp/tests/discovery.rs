@@ -16,7 +16,7 @@ use common::*;
 use fiscenvo_asp::config::Directory;
 use peppol::sbdh::Id;
 use peppol::testpki::TestCa;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 struct Net {
     env: Env,
@@ -85,6 +85,94 @@ async fn a_receiver_is_found_through_the_sml_dns_and_its_signed_smp_answer() {
     }
     let (code, _) = net.env.get(&ka, &format!("/v1/lookup?participant={BUYER}&document=order")).await;
     assert_eq!(code, 400);
+}
+
+/// BIS Billing 3 between a Norwegian and an Austrian participant of ours: published, found, sent, received and
+/// confirmed, with nothing of it for the FTA.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bis_invoice_goes_between_participants_of_other_countries() {
+    let international = international().await;
+    let net = need_db!(
+        network_with("dsc_bis", None, |c| {
+            international(c);
+            c.service_provider_country = "DK".into();
+            c.fta_reporting = true;
+        })
+        .await
+    );
+    let env = &net.env;
+    let (client, key) = env.client("Nordic", ALL).await;
+    for (value, country) in [(NO_SELLER, "NO"), (AT_BUYER, "AT")] {
+        let body = json!({ "identifier": value, "name": "n", "country": country, "specifications": ["bis-billing-3"] });
+        let (code, p) = env.pcall(&key, reqwest::Method::POST, "/v1/participants", body).await;
+        assert_eq!(code, 201, "{p}");
+        net.zone.lock().unwrap().insert(bdxl(value), net.smp_url.clone());
+    }
+    env.registered(client, BUYER).await;
+    net.zone.lock().unwrap().insert(bdxl(BUYER), net.smp_url.clone());
+    sqlx::query("UPDATE participants SET status = 'registered'").execute(&env.st.db).await.unwrap();
+
+    // Our SMP publishes each participant's own document types: BIS exactly, PINT AE with its wildcard.
+    let (code, v) = env.get(&key, &format!("/v1/lookup?participant={AT_BUYER}&specification=bis-billing-3")).await;
+    assert_eq!((code, v["reachable"].as_bool()), (200, Some(true)), "{v}");
+    let types: Vec<&str> = v["document_types"].as_array().unwrap().iter().map(|t| t.as_str().unwrap()).collect();
+    assert_eq!(types.len(), 4, "{v}");
+    assert!(types.iter().all(|t| t.starts_with("busdox-docid-qns::") && !t.contains('*')), "{v}");
+    let (_, v) = lookup(env, &key, AT_BUYER).await;
+    assert_eq!(v["reachable"], false, "no PINT AE: {v}");
+    let (_, v) = env.get(&key, &format!("/v1/lookup?participant={BUYER}&specification=bis-billing-3")).await;
+    assert_eq!(v["reachable"], false, "no BIS for a UAE participant: {v}");
+
+    // Two invoices, neither with a UUID; before they are sent the sender may leave us, and claim another country.
+    let mut ids = vec![];
+    for n in 1..=2 {
+        let (code, v) = env.submit(&key, &bis_invoice(n, NO_SELLER, AT_BUYER), None).await;
+        assert_eq!((code, v["fta_state"].as_str()), (202, Some("not_required")), "{v}");
+        assert!(["uuid", "pint_version"].iter().all(|k| v.get(k) == Some(&Value::Null)), "{v}");
+        assert!(v["document_type"].as_str().unwrap().starts_with("busdox-docid-qns::"), "{v}");
+        ids.push(v["id"].as_str().unwrap().to_string());
+    }
+    sqlx::query("UPDATE participants SET status = 'deleted', country = 'SE' WHERE value = $1")
+        .bind(NO_SELLER)
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    // MLS_TYPE=ALWAYS_SEND: the receiving side (us) confirms once its client has the document.
+    env.until("received", async || {
+        env.count("SELECT count(*) FROM documents WHERE direction = 'inbound' AND state = 'validated'").await == 2
+    })
+    .await;
+    net.zone.lock().unwrap().insert(bdxl("0242:000001"), net.smp_url.clone());
+    let first = "SELECT id::text FROM documents WHERE direction = 'inbound' AND number = 'NO-1'";
+    let first: String = sqlx::query_scalar(first).fetch_one(&env.st.db).await.unwrap();
+    env.call(&key, reqwest::Method::POST, &format!("/v1/documents/{first}/acknowledge"), None).await;
+    env.until("confirmed", async || {
+        // The second one's grace period is over; the first one waits for nothing.
+        sqlx::query("UPDATE jobs SET run_at = now() WHERE kind = 'mls' AND done_at IS NULL AND ref_id <> $1::uuid")
+            .bind(&first)
+            .execute(&env.st.db)
+            .await
+            .unwrap();
+        env.doc(&key, &ids[0]).await["state"] == "delivered" && env.doc(&key, &ids[1]).await["state"] == "delivered"
+    })
+    .await;
+    for (id, says) in ids.iter().zip(["MLS AP", "MLS AB"]) {
+        let events = env.doc(&key, id).await["events"].to_string();
+        assert!(events.contains(says), "the buyer acknowledged the first one only: {events}");
+    }
+    assert_eq!(env.count("SELECT count(*) FROM jobs WHERE kind LIKE 'report%'").await, 0);
+    assert_eq!(env.count("SELECT count(*) FROM documents WHERE fta_state <> 'not_required'").await, 0);
+    assert!(env.c5.received.lock().unwrap().is_empty(), "nothing went to corner 5");
+    // The statistics name the participants' countries, and ours for our own MLS (both ways: we are both sides).
+    let (tx, mls) = ("direction = 'tx' AND doctype LIKE '%billing:3.0%'", "doctype LIKE '%mls%'");
+    assert_eq!(env.count(&format!("SELECT count(*) FROM transmissions WHERE {tx} AND c1_country = 'NO'")).await, 2);
+    for way in
+        ["direction = 'tx' AND c1_country = 'DK'", "direction = 'rx' AND c1_country = 'DK' AND c4_country = 'DK'"]
+    {
+        assert_eq!(env.count(&format!("SELECT count(*) FROM transmissions WHERE {mls} AND {way}")).await, 2, "{way}");
+    }
+    let rx = "SELECT count(*) FROM transmissions WHERE direction = 'rx' AND c1_country = 'NO' AND c4_country = 'AT'";
+    assert_eq!(env.count(rx).await, 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

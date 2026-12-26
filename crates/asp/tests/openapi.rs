@@ -146,6 +146,10 @@ fn every_example_validates_against_its_schema() {
     // Partner schemas accept explicit `null` for optional fields that handlers treat as omitted.
     assert!(v.check("/components/schemas/NewKey", &json!({ "scopes": null, "label": null })).is_ok());
     assert!(v.check("/components/schemas/Rotation", &json!({ "grace_seconds": null })).is_ok());
+    for schema in ["NewParticipant", "PartnerParticipant"] {
+        let claim = json!({ "identifier": SELLER, "name": "n", "country": null, "specifications": null });
+        assert_eq!(v.check(&format!("/components/schemas/{schema}"), &claim), Ok(()));
+    }
     // The JSON document example is the repository's tested one.
     let example = &spec["components"]["requestBodies"]["Document"]["content"]["application/json"]["examples"]["standard_invoice"]
         ["value"];

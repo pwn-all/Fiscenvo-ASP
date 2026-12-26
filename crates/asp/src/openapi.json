@@ -289,12 +289,12 @@
           },
           "application/xml": {
             "schema": {
-              "description": "A UBL 2.1 Invoice or CreditNote following PINT AE (1.0.5, or the legacy 1.0.4). A complete example is `crates/asp/tests/fixtures/invoice.xml` in the repository.",
+              "description": "A UBL 2.1 Invoice or CreditNote following PINT AE (1.0.5, or the legacy 1.0.4), or another `Specification` this service exchanges. A complete PINT AE example is `crates/asp/tests/fixtures/invoice.xml` in the repository.",
               "type": "string"
             }
           }
         },
-        "description": "The PINT AE invoice or credit note as UBL 2.1 (`application/xml` or `text/xml`, UTF-8), or the JSON document (`application/json`). At most `MAX_DOCUMENT_BYTES`.",
+        "description": "The invoice or credit note as UBL 2.1 (`application/xml` or `text/xml`, UTF-8): PINT AE, or another `Specification` this service exchanges; or the JSON document (`application/json`), always PINT AE. At most `MAX_DOCUMENT_BYTES`.",
         "required": true
       },
       "ParticipantEvent": {
@@ -531,6 +531,9 @@
               "id": "6c7d8e9f-0a1b-4c2d-9e3f-4a5b6c7d8e9f",
               "identifier": "0235:1001234567",
               "name": "Falcon Trading L.L.C",
+              "specifications": [
+                "pint-ae"
+              ],
               "status": "unverified",
               "status_detail": null
             },
@@ -560,6 +563,9 @@
                   "id": "6c7d8e9f-0a1b-4c2d-9e3f-4a5b6c7d8e9f",
                   "identifier": "0235:1001234567",
                   "name": "Falcon Trading L.L.C",
+                  "specifications": [
+                    "pint-ae"
+                  ],
                   "status": "registered",
                   "status_detail": "sandbox: usable at once, never published to the SMP or the SML"
                 }
@@ -1297,7 +1303,7 @@
             ]
           },
           "pint_version": {
-            "description": "The PINT AE release the document satisfied (`1.0.5`, or the legacy `1.0.4`); `null` when refused.",
+            "description": "The PINT AE release the document satisfied (`1.0.5`, or the legacy `1.0.4`); `null` when refused or of another specification.",
             "type": [
               "string",
               "null"
@@ -1308,7 +1314,7 @@
             "type": "string"
           },
           "sender": {
-            "description": "The sender's participant id (`0235:…`); empty for a refused submission.",
+            "description": "The sender's participant id (`0235:…` in the UAE); empty for a refused submission.",
             "type": "string"
           },
           "state": {
@@ -1695,7 +1701,7 @@
         "type": "object"
       },
       "FtaState": {
-        "description": "The FTA report's state: `pending`, `reported` (handed to corner 5), then `accepted`, `rejected`, `withdrawn` (after a Withdraw TDD `TDT-006=W` is confirmed by corner 5) or `failed`; `not_required` for a refused document, an international non-UAE inbound document, or when reporting is turned off.",
+        "description": "The FTA report's state: `pending`, `reported` (handed to corner 5), then `accepted`, `rejected`, `withdrawn` (after a Withdraw TDD `TDT-006=W` is confirmed by corner 5) or `failed`; `not_required` for a refused document, an international non-UAE inbound document, a document of another specification than PINT AE, or when reporting is turned off.",
         "enum": [
           "pending",
           "reported",
@@ -2061,18 +2067,31 @@
       "NewParticipant": {
         "properties": {
           "country": {
-            "default": "AE",
-            "description": "ISO 3166-1 alpha-2, any case.",
-            "type": "string"
+            "description": "ISO 3166-1 alpha-2, any case. `AE` by default for a `0235:` participant; required for any other, and not `AE`.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "identifier": {
-            "description": "`0235:` and the company's 10-digit TIN (it starts with 1): the UAE TIN scheme, Peppol code list 9.8.",
-            "pattern": "^0235:1[0-9]{9}$",
+            "description": "`0235:` and the company's 10-digit TIN (it starts with 1): the UAE TIN scheme, Peppol code list 9.8. For a company outside the UAE, its identifier under another ISO 6523 scheme (`0192:991825827`).",
+            "pattern": "^(0235:1[0-9]{9}|(0([013-9][0-9]|2[0-24-9])[0-9]|023[0-46-9]|[1-9][0-9]{3}):[A-Za-z0-9._~-]{1,130})$",
             "type": "string"
           },
           "name": {
             "description": "1 to 300 bytes after trimming, no control characters.",
             "type": "string"
+          },
+          "specifications": {
+            "description": "The Peppol specifications the participant sends and receives, of those this service exchanges (`PEPPOL_SPECIFICATIONS`). A `0235:` participant has `[pint-ae]`, always; any other names its own.",
+            "items": {
+              "$ref": "#/components/schemas/Specification"
+            },
+            "minItems": 1,
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "required": [
@@ -2100,6 +2119,12 @@
           "name": {
             "type": "string"
           },
+          "specifications": {
+            "items": {
+              "$ref": "#/components/schemas/Specification"
+            },
+            "type": "array"
+          },
           "status": {
             "description": "`unverified` (waiting for the operator), `pending` (verified; the SML registration is queued), `registered` (it sends and receives), `failed`, `deleting`, `deleted` (removed, or refused by the operator with the reason in `status_detail`), `delete_failed`. A sandbox participant is `registered`.",
             "enum": [
@@ -2125,6 +2150,7 @@
           "identifier",
           "name",
           "country",
+          "specifications",
           "status",
           "status_detail",
           "created_at"
@@ -2302,19 +2328,34 @@
         "additionalProperties": false,
         "properties": {
           "country": {
-            "default": "AE",
-            "type": "string"
+            "description": "As in `NewParticipant`.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "evidence": {
             "description": "For the operator who verifies the participant; at most 8 KiB, kept sealed.",
             "type": "object"
           },
           "identifier": {
-            "pattern": "^0235:1[0-9]{9}$",
+            "description": "As in `NewParticipant`.",
+            "pattern": "^(0235:1[0-9]{9}|(0([013-9][0-9]|2[0-24-9])[0-9]|023[0-46-9]|[1-9][0-9]{3}):[A-Za-z0-9._~-]{1,130})$",
             "type": "string"
           },
           "name": {
             "type": "string"
+          },
+          "specifications": {
+            "description": "As in `NewParticipant`.",
+            "items": {
+              "$ref": "#/components/schemas/Specification"
+            },
+            "minItems": 1,
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "required": [
@@ -2436,7 +2477,7 @@
             "type": "string"
           },
           "rule": {
-            "description": "The PINT AE rule id (`ibr-co-15`, `ibr-167-ae`), our own (`asp-ibt-034`), or for a JSON document `json-syntax`, `json-schema`, `json-value` or `json-total` (docs/JSON-INVOICES.md, \"Errors\").",
+            "description": "The rule id of the document's specification (`ibr-co-15`, `ibr-167-ae`), our own (`asp-ibt-034`), or for a JSON document `json-syntax`, `json-schema`, `json-value` or `json-total` (docs/JSON-INVOICES.md, \"Errors\").",
             "type": "string"
           },
           "severity": {
@@ -2552,6 +2593,19 @@
           }
         },
         "type": "object"
+      },
+      "Specification": {
+        "description": "A Peppol billing specification by our name for it, of those the operator exchanges (`PEPPOL_SPECIFICATIONS`, by default `pint-ae`, the UAE's, alone): Peppol BIS Billing 3.0, and PINT for the EU, Singapore, Malaysia, Australia and New Zealand, and Japan.",
+        "enum": [
+          "pint-ae",
+          "bis-billing-3",
+          "pint-eu",
+          "pint-sg",
+          "pint-my",
+          "pint-aunz",
+          "pint-jp"
+        ],
+        "type": "string"
       },
       "State": {
         "description": "The document's Peppol state: `received`, then `validated` or `rejected`; an outbound document then `sent` and `delivered` (or `failed`).",
@@ -2811,7 +2865,11 @@
             ]
           },
           "uuid": {
-            "type": "string"
+            "description": "`null` when the document has none (PINT AE always has one).",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "valid": {
             "type": "boolean"
@@ -3223,7 +3281,7 @@
         ]
       },
       "post": {
-        "description": "Validates the document against PINT AE (the current release first, then the legacy one), stores it, and\nqueues its sending over Peppol and its report to the FTA. The document, its events and its jobs are stored\ntogether or not at all: an accepted document is always sent and reported.\n\n* The seller's endpoint (the buyer's, for self-billing) must be a registered participant of this company\n  (`403` otherwise); in the sandbox, one of its sandbox participants.\n* The same UUID (BTAE-07) cannot be submitted twice (`409`), nor the same invoice or credit note number of\n  the same seller under another UUID (`409` naming the first document).\n* A refused document is stored as `rejected` and answered `422` with its `errors`. It is kept 30 days for\n  troubleshooting; it is no tax record.\n* A JSON document (`application/json`) is read strictly, its amounts and totals are calculated as PINT AE\n  defines them, and the UBL written from it goes through the same steps. One that cannot become UBL is\n  `422 invalid_document` and nothing is stored. Its stored errors also name the JSON field (`path`).\n  The body and the UBL written from it are each limited to `MAX_DOCUMENT_BYTES`.\n",
+        "description": "Validates the document against PINT AE (the current release first, then the legacy one), stores it, and\nqueues its sending over Peppol and its report to the FTA. The document, its events and its jobs are stored\ntogether or not at all: an accepted document is always sent and, as PINT AE, reported.\n\nA UBL document of another specification this service exchanges (`Specification`) is validated against that\none's official rules and sent the same way; it is no document for the FTA (`fta_state` `not_required`). Its\nsender is a participant with that specification, never a `0235:` one.\n\n* The seller's endpoint (the buyer's, for self-billing) must be a registered participant of this company\n  (`403` otherwise); in the sandbox, one of its sandbox participants.\n* The same UUID (BTAE-07) cannot be submitted twice (`409`), nor the same invoice or credit note number of\n  the same seller under another UUID (`409` naming the first document).\n* A refused document is stored as `rejected` and answered `422` with its `errors`. It is kept 30 days for\n  troubleshooting; it is no tax record.\n* A JSON document (`application/json`) is read strictly, its amounts and totals are calculated as PINT AE\n  defines them, and the UBL written from it goes through the same steps. One that cannot become UBL is\n  `422 invalid_document` and nothing is stored. Its stored errors also name the JSON field (`path`).\n  The body and the UBL written from it are each limited to `MAX_DOCUMENT_BYTES`.\n",
         "operationId": "submitDocument",
         "parameters": [
           {
@@ -3245,7 +3303,7 @@
                 }
               }
             },
-            "description": "A repeat with the same `Idempotency-Key` and body: the document the first request stored, in its current state (a stored document PINT AE refused is `422` again).",
+            "description": "A repeat with the same `Idempotency-Key` and body: the document the first request stored, in its current state (a stored document that was refused is `422` again).",
             "headers": {
               "X-Request-Id": {
                 "$ref": "#/components/headers/X-Request-Id"
@@ -3283,7 +3341,7 @@
                 }
               }
             },
-            "description": "Accepted and validated; sending and FTA reporting are queued.",
+            "description": "Accepted and validated; sending and, for a document under FTA reporting, its report are queued.",
             "headers": {
               "X-Request-Id": {
                 "$ref": "#/components/headers/X-Request-Id"
@@ -3376,7 +3434,7 @@
                 }
               }
             },
-            "description": "Refused. A document that PINT AE refuses is stored as `rejected` and answered with its view (`status` `rejected`, `errors`). A JSON document that cannot become UBL is `invalid_document` with `errors` and nothing is stored.",
+            "description": "Refused. A document that its specification's rules refuse is stored as `rejected` and answered with its view (`status` `rejected`, `errors`). A JSON document that cannot become UBL is `invalid_document` with `errors` and nothing is stored.",
             "headers": {
               "X-Request-Id": {
                 "$ref": "#/components/headers/X-Request-Id"
@@ -3545,7 +3603,7 @@
         }
       ],
       "post": {
-        "description": "\"We have it\": for a received (`inbound`), `validated` document only (`409` for another state; `404` for a document this company sent, as for one it does not have). The sender then gets the MLS `AP` at once. It is a statement to the sender, so it needs the write scope. No body. Acknowledging twice is fine.",
+        "description": "\"We have it\": for a received (`inbound`), `validated` document only (`409` for another state; `404` for a document this company sent, as for one it does not have). The sender then gets the MLS `AP` at once (of another specification than PINT AE: if it asked for one). It is a statement to the sender, so it needs the write scope. No body. Acknowledging twice is fine.",
         "operationId": "acknowledgeDocument",
         "parameters": [
           {
@@ -3898,7 +3956,7 @@
     },
     "/v1/lookup": {
       "get": {
-        "description": "The verdict a sending job would reach: the receiver's endpoint for this PINT AE document type, and its\ncertificate valid, issued by the Peppol CA and not revoked. Through the Peppol SML the answer adds `smp`\n(the SMP the SML names) and `document_types` (every document type the receiver registered there).\n\nAnswers come from caches of the receiver's SMP for `SMP_LOOKUP_CACHE_SECS` (also while that SMP cannot be\nreached); before answering \"not reachable\" the SMP is asked again. The verdict is signed by the receiver's\nSMP and checked by the service; the other details are as that SMP lists them. In the sandbox the lookup is\nsimulated: every identifier is reachable except `0235:1999999901` (`sandbox` is `true`).\n",
+        "description": "The verdict a sending job would reach: the receiver's endpoint for this document type, and its\ncertificate valid, issued by the Peppol CA and not revoked. Through the Peppol SML the answer adds `smp`\n(the SMP the SML names) and `document_types` (every document type the receiver registered there).\n\nAnswers come from caches of the receiver's SMP for `SMP_LOOKUP_CACHE_SECS` (also while that SMP cannot be\nreached); before answering \"not reachable\" the SMP is asked again. The verdict is signed by the receiver's\nSMP and checked by the service; the other details are as that SMP lists them. In the sandbox the lookup is\nsimulated: every identifier is reachable except `0235:1999999901` (`sandbox` is `true`).\n",
         "operationId": "lookupParticipant",
         "parameters": [
           {
@@ -3927,6 +3985,14 @@
                 "self_billing_credit_note"
               ],
               "type": "string"
+            }
+          },
+          {
+            "description": "One this service exchanges; by default the first of `PEPPOL_SPECIFICATIONS`, which is `pint-ae` unless the operator changed it.",
+            "in": "query",
+            "name": "specification",
+            "schema": {
+              "$ref": "#/components/schemas/Specification"
             }
           }
         ],
@@ -4228,7 +4294,7 @@
         ]
       },
       "post": {
-        "description": "Claims the company's TIN as a Peppol participant: `0235:` and the first 10 digits of the TRN.\n\n* Production: `unverified` until the operator has checked that the company owns the TIN; then `pending`\n  (the SML registration is queued), then `registered` (in our SMP and the Peppol SML) or `failed`. Only a\n  `registered` participant sends and receives.\n* Sandbox: `registered` at once, any TIN, never published (`status_detail` says so).\n\n`409` when another company holds the TIN as a verified participant, when the participant is already this\ncompany's, or when the company has 100 claims waiting for verification (a sandbox company: 100\nparticipants).\n",
+        "description": "Claims the company's TIN as a Peppol participant: `0235:` and the first 10 digits of the TRN. Where the\noperator exchanges other specifications than PINT AE, a company outside the UAE claims its own Peppol\nidentifier, with its `country` and `specifications`.\n\n* Production: `unverified` until the operator has checked that the company owns the TIN; then `pending`\n  (the SML registration is queued), then `registered` (in our SMP and the Peppol SML) or `failed`. Only a\n  `registered` participant sends and receives.\n* Sandbox: `registered` at once, any TIN, never published (`status_detail` says so).\n\n`409` when another company holds the TIN as a verified participant, when the participant is already this\ncompany's, or when the company has 100 claims waiting for verification (a sandbox company: 100\nparticipants).\n",
         "operationId": "createParticipant",
         "parameters": [
           {
@@ -5621,7 +5687,7 @@
     },
     "/v1/sandbox/inbound": {
       "post": {
-        "description": "Sandbox keys only (a production key gets `403`). Takes a UBL document whose receiver is one of the\ncompany's participants, as if another access point had sent it. It then flows like a real received\ndocument: validation (a refused one is `rejected`, with MLS `RE` to the sender), the `document.received`\nwebhook, the report to the simulated FTA, and the MLS `AP` once the company acknowledges it (`AB` after\n5 minutes otherwise, `MLS_GRACE_SECONDS`, default `300` s). A sender of `0235:1999999903` gets the report refused.\n\nWith an `Idempotency-Key` a repeat is the same message again: `200` with the document it stored, never a\nsecond one.\n",
+        "description": "Sandbox keys only (a production key gets `403`). Takes a UBL document whose receiver is one of the\ncompany's participants, as if another access point had sent it. It then flows like a real received\ndocument: validation (a refused one is `rejected`, with MLS `RE` to the sender), the `document.received`\nwebhook, the report to the simulated FTA, and the MLS `AP` once the company acknowledges it (`AB` after\n5 minutes otherwise, `MLS_GRACE_SECONDS`, default `300` s). A sender of `0235:1999999903` gets the report refused.\nA document of another specification this service exchanges is not reported, and its MLS `AP` or `AB` is sent only\nwhere the service asks for them (`MLS_TYPE=ALWAYS_SEND`, the default).\n\nWith an `Idempotency-Key` a repeat is the same message again: `200` with the document it stored, never a\nsecond one.\n",
         "operationId": "simulateInbound",
         "parameters": [
           {

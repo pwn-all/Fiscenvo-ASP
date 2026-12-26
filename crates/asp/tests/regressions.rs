@@ -109,6 +109,79 @@ async fn the_same_message_id_with_other_content_is_refused() {
     assert_eq!(env.count("SELECT count(*) FROM documents WHERE direction = 'inbound'").await, 1);
 }
 
+/// The ebMS header is what a sender's access point signs for routing: one that says something else than the
+/// envelope it carries is refused, whatever it says it about.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ebms_header_that_contradicts_its_envelope_is_refused() {
+    use peppol::as4::{self, UserMessage};
+    let env = need_db!(setup("reg_rx_header").await);
+    env.seller_and_buyer().await;
+    let peer = self_signed_credentials("POP000222");
+    let h = invoice_header(SELLER, BUYER, &Uuid::new_v4().to_string());
+    let truthful = UserMessage {
+        message_id: new_message_id(),
+        timestamp: as4::now(),
+        conversation_id: "c".into(),
+        from_party: String::new(),
+        to_party: String::new(),
+        service: h.process.value.clone(),
+        service_type: h.process.scheme.clone(),
+        action: h.document_type.uri(),
+        original_sender: h.sender.clone(),
+        final_recipient: h.receiver.clone(),
+    };
+    let sbd = peppol::sbdh::wrap(&h, &invoice(1));
+    let post = async |m: &UserMessage, sbd: &[u8]| {
+        let sent = as4::build_user_message(&peer, &env.st.ap_cert, m, sbd, "peer.test").unwrap();
+        env.as4_post(&sent.content_type, sent.body).await.1
+    };
+    type Lie = fn(&mut UserMessage);
+    let lies: [Lie; 5] = [
+        |m| m.original_sender.value = "0235:1009999999".into(),
+        |m| m.final_recipient.value = SELLER.into(),
+        |m| m.service.push('x'),
+        |m| m.service_type.push('x'),
+        |m| m.action.push('x'),
+    ];
+    for (i, lie) in lies.into_iter().enumerate() {
+        let mut m = truthful.clone();
+        lie(&mut m);
+        let body = post(&m, sbd.as_bytes()).await;
+        assert_eq!(ebms_code(&body).as_deref(), Some("EBMS:0003"), "{i}: {body}");
+    }
+    assert!(post(&truthful, b"\xff\xfe").await.contains("not UTF-8"));
+    assert_eq!(env.count("SELECT (SELECT count(*) FROM documents) + (SELECT count(*) FROM as4_received)").await, 0);
+    assert!(post(&truthful, sbd.as_bytes()).await.contains("eb:Receipt"));
+}
+
+/// What a document does not have yet, and a part that is none, are the caller's to see: no 500, no empty file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn evidence_that_does_not_exist_is_named() {
+    let env = need_db!(setup("reg_evidence").await);
+    let ((_, key), _) = env.seller_and_buyer().await;
+    let (_, v) = env.submit(&key, &invoice(1), None).await;
+    let id = v["id"].as_str().unwrap();
+    for (path, code, says) in [
+        ("evidence", 404, "no delivery receipt yet"),
+        ("evidence?part=tdd", 404, "no Tax Data Document receipt yet"),
+        ("evidence?part=tdd_withdraw", 404, "no Withdraw Tax Data Document receipt yet"),
+        ("evidence?part=x", 400, "part must be document, tdd, tdd_withdraw or all"),
+        ("tdd", 404, "no Tax Data Document yet"),
+        ("tdd?part=withdraw", 404, "no Tax Data Document yet"),
+        ("tdd?part=x", 400, "part must be current or withdraw"),
+    ] {
+        let (got, v) = env.get(&key, &format!("/v1/documents/{id}/{path}")).await;
+        assert!(got == code && v.to_string().contains(says), "{path}: {got} {v}");
+    }
+    env.until("reported", async || env.get(&key, &format!("/v1/documents/{id}/evidence?part=tdd")).await.0 == 200)
+        .await;
+    for (path, code) in [("tdd", 200), ("tdd?part=withdraw", 404), ("evidence?part=tdd_withdraw", 404)] {
+        assert_eq!(env.get(&key, &format!("/v1/documents/{id}/{path}")).await.0, code, "{path}");
+    }
+    let (code, v) = env.get(&key, &format!("/v1/documents?number={}", "9".repeat(201))).await;
+    assert_eq!(code, 400, "{v}");
+}
+
 /// The same MessageId and the same envelope around another document: refused, never receipted (a receipt
 /// repeats the digests of what was sent, so it would sign for a document we do not hold).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -682,6 +755,24 @@ async fn an_mls_for_another_service_provider_is_ignored() {
     // Per SPOG on MLS 1.0.0 §6.3.3, semantic MLS payload mismatches are receipted and ignored.
     assert_eq!(code, 200);
     assert!(body.contains("eb:Receipt"), "{body}");
+    // So is one whose payload names another sender than its envelope, its certificate or both, or a code that is none.
+    let (h, x) = mls_message("000001", &sbdh, Code::Rejected);
+    let (h_foreign, x_foreign) = mls_message("000999", &sbdh, Code::Rejected);
+    for (h, x) in [(&h, &x_foreign), (&h_foreign, &x), (&h_foreign, &x_foreign), (&h, &x.replace(">RE<", ">XX<"))] {
+        let mut h = h.clone();
+        h.instance_id = Uuid::new_v4().to_string();
+        let (_, body) = env.as4_send(env.st.ap.as_deref().unwrap(), &h, x, &new_message_id()).await;
+        assert!(body.contains("eb:Receipt"), "{body}");
+    }
+    // Addressed to another provider, or under another process, the message itself is refused.
+    let mut elsewhere = h.clone();
+    elsewhere.receiver.value = "0242:000999".into();
+    let (_, body) = env.as4_send(env.st.ap.as_deref().unwrap(), &elsewhere, &x, &new_message_id()).await;
+    assert!(body.contains("NOT_SERVICED"), "{body}");
+    let mut process = h.clone();
+    process.process.value.push('x');
+    let (_, body) = env.as4_send(env.st.ap.as_deref().unwrap(), &process, &x, &new_message_id()).await;
+    assert_eq!(ebms_code(&body).as_deref(), Some("EBMS:0003"), "{body}");
     assert_eq!(env.doc(&ka, &id).await["state"], "sent");
 }
 
@@ -713,10 +804,9 @@ async fn the_archive_export_is_streamed() {
     for n in 1..=3 {
         assert_eq!(env.submit(&ka, &invoice(n), None).await.0, 202);
     }
-    let today = time::OffsetDateTime::now_utc().date();
     let res = env
         .http
-        .get(format!("{}/v1/archive/export?from={today}&to={}", env.api, today.next_day().unwrap()))
+        .get(format!("{}/v1/archive/export?{}", env.api, common::around_now()))
         .bearer_auth(&ka)
         .send()
         .await
@@ -792,6 +882,16 @@ async fn smp_answers_are_signed_once_and_served_from_the_cache() {
         assert!(res.text().await.unwrap().contains("SignedServiceMetadata"));
     }
     assert_eq!(env.st.cache.local_len(), 1);
+    // What is not published is not found, whatever part of the question is wrong.
+    let other = peppol::sbdh::Id::participant("0235:1009999999");
+    for path in [
+        peppol::smp::service_metadata_url(&url, &other, &doctype),
+        peppol::smp::service_group_url(&url, &other),
+        path.replace("ae-1", "ae-2"),
+        format!("{}/services/none", peppol::smp::service_group_url(&url, &peppol::sbdh::Id::participant(SELLER))),
+    ] {
+        assert_eq!(env.http.get(&path).send().await.unwrap().status(), 404, "{path}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

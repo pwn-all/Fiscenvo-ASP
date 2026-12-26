@@ -48,6 +48,10 @@ flowchart LR
   ASP --- DB[("PostgreSQL<br/>S3-compatible store")]
 ```
 
+Made for the UAE first, it can also serve companies of other countries: with a validation service of the operator's
+that runs the official rules, it exchanges Peppol BIS Billing 3.0 and PINT for the EU, Singapore, Malaysia, Australia,
+New Zealand and Japan ([settings](docs/CONFIGURATION.md#other-peppol-specifications-and-countries)).
+
 ## Highlights
 
 - **Own AS4 access point and SMP.** The whole Peppol stack is Rust: XML, canonicalisation, the XML-DSig and XML-Enc

@@ -630,6 +630,10 @@ mod tests {
         assert_eq!(d.raw(e), "<e/>");
         assert_eq!(d.raw(b), "<b a:y=\"&lt;\">t&amp;u<![CDATA[<c>]]></b>");
         assert!(!d.source.contains('\r'));
+        assert_eq!(d.one_child(d.root, "urn:d", "x").unwrap_err().0, "missing x");
+        assert_eq!(d.leaf_text(d.root).unwrap_err().0, "r must hold text only");
+        let twice = Document::parse("<r xmlns=\"urn:d\"><b/><b/></r>").unwrap();
+        assert_eq!(twice.one_child(twice.root, "urn:d", "b").unwrap_err().0, "more than one b");
     }
 
     #[test]
@@ -649,6 +653,13 @@ mod tests {
             "<r>",
             "text<r/>",
             "<r xmlns:xml=\"urn:not-xml\"/>",
+            "<r/><?xml version=\"1.0\"?>",
+            "<r xmlns=\"http://www.w3.org/2000/xmlns/\"/>",
+            "<r xmlns=\"http://www.w3.org/XML/1998/namespace\"/>",
+            "<xmlns:r/>",
+            "<r>a & b</r>",
+            "<![CDATA[x]]><r/>",
+            "<r/></r>",
         ] {
             assert!(Document::parse(bad).is_err(), "{bad}");
         }

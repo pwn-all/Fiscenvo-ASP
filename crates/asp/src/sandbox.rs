@@ -84,20 +84,32 @@ pub async fn guard(st: &AppState, document: Uuid) -> Result<(), SendError> {
 /// Refuses an SML operation for a participant of a sandbox account: the SML job and the migration commands call it
 /// for the participant they act for, whatever routed the work there. Decided on that participant's own account,
 /// never on who else claims the same TIN (a sandbox account may use any TIN; a company's real participant goes
-/// ahead).
-pub async fn sml_guard(st: &AppState, participant: Uuid) -> Result<(), (bool, String)> {
-    let row: Option<(bool,)> =
-        sqlx::query_as("SELECT c.sandbox FROM participants p JOIN clients c ON c.id = p.client_id WHERE p.id = $1")
-            .bind(participant)
-            .fetch_optional(&st.db)
-            .await
-            .map_err(|e| {
-                tracing::warn!(error = %e, "sandbox guard");
-                (true, "database unavailable".to_string())
-            })?;
+/// ahead). One to be `registered` here also needs a specification we still exchange: senders would find it and
+/// every document be refused. `db`: the caller's transaction, if it holds one (its pool may have no other connection).
+pub async fn sml_guard(
+    st: &AppState,
+    db: impl sqlx::PgExecutor<'_>,
+    participant: Uuid,
+    registered: bool,
+) -> Result<(), (bool, String)> {
+    let row: Option<(bool, Vec<String>)> = sqlx::query_as(
+        "SELECT c.sandbox, p.specifications FROM participants p JOIN clients c ON c.id = p.client_id WHERE p.id = $1",
+    )
+    .bind(participant)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| {
+        tracing::warn!(error = %e, "sandbox guard");
+        (true, "database unavailable".to_string())
+    })?;
     match row {
-        Some((false,)) => Ok(()),
-        Some((true,)) => {
+        Some((false, names))
+            if registered && !st.cfg.specifications.iter().any(|s| names.iter().any(|n| n == s.name)) =>
+        {
+            Err((true, format!("PEPPOL_SPECIFICATIONS has none of the participant's: {}", names.join(", "))))
+        }
+        Some((false, _)) => Ok(()),
+        Some((true, _)) => {
             tracing::error!(%participant, "a sandbox participant reached the SML client; refused");
             Err((false, REFUSED.into()))
         }
@@ -189,8 +201,9 @@ pub async fn check_number_in(conn: &mut sqlx::PgConnection, client: Uuid, sender
     match existing {
         None => Ok(()),
         Some((id,)) => Err(ApiError::conflict(format!(
-            "{kind} number {} of {sender} was already submitted as {id} (another UUID); a corrected document needs a credit note or a new number",
-            u.number
+            "{kind} number {} of {sender} was already submitted as {id}{}; a corrected document needs a credit note or a new number",
+            u.number,
+            pipeline::another_uuid(u)
         ))),
     }
 }
@@ -239,32 +252,44 @@ async fn simulate_inbound(
         return Err(refuse(&st, c.client_id).await);
     }
     let unreadable = |m: String| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_document", m);
-    let (u, _) = ubl::parse(xml).map_err(|v| {
+    let (mut u, _) = ubl::parse(xml).map_err(|v| {
         unreadable(format!(
             "the document cannot be read: {}",
             v.iter().map(|x| format!("[{}] {}", x.rule, x.message)).collect::<Vec<_>>().join("; ")
         ))
     })?;
+    // What is of no specification we exchange goes on as plain billing, to be refused by the validation.
+    let exchanged = u.spec().filter(|s| st.cfg.specifications.contains(s));
+    u.self_billed &= exchanged.is_some();
+    let mut document_type = u.document_type();
+    if exchanged.is_none() {
+        document_type.scheme = peppol::smp::WILDCARD.into();
+    }
     let (s, r) = u.sender_receiver();
     let (Some(sender), Some(receiver)) = (s.endpoint.clone(), r.endpoint.clone()) else {
         return Err(unreadable("the document names no sender or receiver endpoint (ibt-034, ibt-049)".into()));
     };
-    let ours: Option<(String,)> = sqlx::query_as(
-        "SELECT country FROM participants WHERE client_id = $1 AND lower(value) = lower($2) AND status = 'sandbox'",
+    let ours: Option<(String, Vec<String>)> = sqlx::query_as(
+        "SELECT country, specifications FROM participants WHERE client_id = $1 AND lower(value) = lower($2) AND status = 'sandbox'",
     )
     .bind(c.client_id)
     .bind(&receiver)
     .fetch_optional(&st.db)
     .await?;
-    let Some((country,)) = ours else {
+    let Some((country, specifications)) = ours else {
         return Err(ApiError::forbidden(format!(
             "{receiver} is not a participant of this sandbox account (POST /v1/participants first)"
         )));
     };
+    // A repeat gets the document it stored, whatever the participant exchanges now.
+    let seen = pipeline::seen_before(&st, &m).await?;
+    if let (None, Some(s)) = (&seen, exchanged.filter(|s| !specifications.iter().any(|n| n == s.name))) {
+        return Err(ApiError::forbidden(format!("{receiver} does not receive {} documents", s.name)));
+    }
     let h = Header {
         sender: Id::participant(&sender),
         receiver: Id::participant(&receiver),
-        document_type: u.document_type(),
+        document_type,
         process: u.process(),
         instance_id: keyed("instance").unwrap_or_else(Uuid::new_v4).to_string(),
         standard: u.root_ns().into(),
@@ -273,9 +298,13 @@ async fn simulate_inbound(
         created: crate::rfc3339(time::OffsetDateTime::now_utc()),
         country_c1: Some("AE".into()),
         mls_to: None,
-        mls_type: None,
+        mls_type: Some(st.cfg.mls_type.clone()),
     };
-    let status = match pipeline::receive_for(&st, &h, xml, &m, c.client_id, &country, true).await {
+    let received = match seen {
+        Some(answer) => Ok(answer),
+        None => pipeline::receive_for(&st, &h, xml, &m, c.client_id, &country, true).await,
+    };
+    let status = match received {
         Ok(Received::Stored | Received::StoredRejected(_)) => StatusCode::ACCEPTED,
         Ok(Received::Duplicate) => StatusCode::OK,
         Ok(Received::Conflict(_)) => {
@@ -424,7 +453,12 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
         return Outcome::Fail(format!("{} is not registered in the Peppol SML (sandbox test trigger)", d.receiver));
     }
     let detail = "taken by the sandbox's simulated receiving access point (nothing left this service)";
-    step(st, job, Some("sent"), None, detail, Some(pipeline::JOB_SIM_MLS)).await
+    // As in the real network: a refusal always comes, a confirmation for PINT AE, or where we ask for it
+    // (`pipeline::should_send_positive_mls`).
+    let answered = ubl::is_uae(&d.sender)
+        || st.cfg.mls_type.eq_ignore_ascii_case("ALWAYS_SEND")
+        || d.receiver.eq_ignore_ascii_case(RECEIVER_REJECTS);
+    step(st, job, Some("sent"), None, detail, answered.then_some(pipeline::JOB_SIM_MLS)).await
 }
 
 /// The receiver's MLS: AP, or RE for the trigger.

@@ -455,6 +455,16 @@ async fn a_document_whose_attempts_ran_out_is_sent_and_reported_once_the_operato
     // Once is enough: nothing failed is left to retry, and an unknown document has nothing either.
     assert!(fiscenvo_asp::cli::command(&env.st, "document-retry", &[id.to_string()]).await.is_err());
     assert!(fiscenvo_asp::cli::command(&env.st, "document-retry", &[Uuid::new_v4().to_string()]).await.is_err());
+    // The flag may stand on either side of the id; two ids are no command.
+    for (args, says) in [
+        (["--confirm-c5-missing".to_string(), id.to_string()], "nothing to retry"),
+        ([id.to_string(), "--confirm-c5-missing".to_string()], "nothing to retry"),
+        ([id.to_string(), id.to_string()], "usage:"),
+        (["x".to_string(), "--confirm-c5-missing".to_string()], "is a UUID"),
+    ] {
+        let e = fiscenvo_asp::cli::command(&env.st, "document-retry", &args).await.unwrap_err();
+        assert!(e.contains(says), "{args:?}: {e}");
+    }
     // A report corner 5 gave its receipt for is never retried, whatever its state says (its job would end at once
     // and leave it pending).
     sqlx::query("UPDATE documents SET fta_state = 'failed' WHERE id = $1").bind(id).execute(&f.direct).await.unwrap();

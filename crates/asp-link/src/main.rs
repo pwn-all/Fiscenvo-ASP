@@ -511,6 +511,11 @@ mod tests {
             (args(&["--in", "127.0.0.1:0=127.0.0.1:5432"]), "--in needs --allow"),
             (args(&["--allow", "10.0.0.2", "--in", "127.0.0.1:0=10.0.0.9:5432"]), "--in target"),
             (args(&["--out", "0.0.0.0:0=10.0.0.9:18443"]), "--out"),
+            (args(&["--ca", &p("k.pem")]), "client verifier"),
+            (args(&["--key", &p("ca.pem")]), "key"),
+            (args(&["--listen", "x"]), "unknown option --listen"),
+            (args(&["--out", "x"]), "--out A=B"),
+            (args(&["--faults"]), "--faults needs a value"),
         ] {
             let e = run_with([base.clone(), extra].concat()).await.unwrap_err();
             assert!(e.contains(mentions), "{e}");

@@ -196,9 +196,13 @@ dependencies = [
  "fiscenvo-asp",
  "peppol",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
+ "sqlx",
+ "time",
  "tokio",
+ "url",
  "uuid",
 ]
 

@@ -252,6 +252,14 @@ async fn services_start_only_on_a_current_schema_and_production_refuses_developm
     prod.ap_trust_roots_pem = Some(peppol::testpki::TestCa::new("Peppol AP CA test").pem);
     let e = AppState::build(prod, Service::Api, env.st.db.clone(), env.st.db.clone()).err().unwrap();
     assert!(e.contains("PEPPOL_AP_CERT_PATH does not chain"), "{e}");
+    // The SMP's own certificate too.
+    let (cert, key) = peppol::testpki::self_signed("SMP-1");
+    let mut prod = cfg.clone();
+    prod.stage = fiscenvo_asp::config::Stage::Production;
+    (prod.ap_trust_roots_pem, prod.smp_cert_pem, prod.smp_key_pem) = (None, Some(cert), Some(key));
+    prod.smp_trust_roots_pem = Some(peppol::testpki::TestCa::new("Peppol SMP CA test").pem);
+    let e = AppState::build(prod, Service::Smp, env.st.db.clone(), env.st.db.clone()).err().unwrap();
+    assert!(e.contains("SMP_CERT_PATH does not chain"), "{e}");
     // A service that signs needs the key; one that does not, does not.
     let mut keyless = cfg.clone();
     keyless.ap_key_pem = None;

@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
+use crate::spec::Spec;
 use crate::ubl::{self, Ubl, Violation};
 
 pub const OUTBOUND: &str = "outbound";
@@ -367,6 +368,12 @@ pub async fn retry_with(st: &AppState, id: Uuid, confirm_c5_missing: bool) -> Re
     else {
         return Ok(RetryOutcome { queued: vec![], needs_c5_confirmation: false });
     };
+    // Without PINT AE nobody would take a report job (`jobs::job_kinds`): only the sending is retried.
+    let uae = st.cfg.specifications.contains(&&crate::spec::PINT_AE);
+    let [report_failed, report_reconcile, report_resubmit, withdraw_failed, withdraw_reconcile, withdraw_resubmit] =
+        [report_failed, report_reconcile, report_resubmit, withdraw_failed, withdraw_reconcile, withdraw_resubmit]
+            .map(|due| due && uae);
+    let overdue_needs_confirm = overdue_needs_confirm && uae;
     let mut queued = vec![];
     for (job, failed, reconcile, label, reset_sql) in [
         (
@@ -639,14 +646,22 @@ pub struct Unavailable(pub String);
 /// version (PINT_AE_VERSIONS, current first) and, when configured, the official artefacts of that version
 /// through the validation service. The document gets the first version it satisfies; it is refused only when
 /// it satisfies none, with the violations of the first version tried (the current one, when accepted).
+/// A document of another enabled specification gets `spec::check`, then always the official artefacts.
 pub async fn validate(st: &AppState, xml: &str) -> Result<Result<Ubl, Vec<Violation>>, Unavailable> {
     let owned = xml.to_string();
     let accepted = st.cfg.pint_versions.clone();
+    let enabled = st.cfg.specifications.clone();
     let started = std::time::Instant::now();
     let read = tokio::task::spawn_blocking(move || {
         let (u, doc) = ubl::parse(&owned)?;
-        let per_version: Vec<(&'static str, Vec<Violation>)> =
-            crate::pint::order(&accepted).map(|v| (v, crate::pint::check(v, &u, &doc))).collect();
+        // Another specification has no version here ("").
+        let per_version: Vec<(&'static str, Vec<Violation>)> = match u.spec() {
+            Some(s) if !s.is_uae() && enabled.contains(&s) => vec![("", crate::spec::check(s, &u))],
+            _ if enabled.contains(&&crate::spec::PINT_AE) => {
+                crate::pint::order(&accepted).map(|v| (v, crate::pint::check(v, &u, &doc))).collect()
+            }
+            _ => vec![("", vec![crate::spec::not_enabled(&u, &enabled)])],
+        };
         Ok((u, per_version))
     })
     .await
@@ -658,10 +673,14 @@ pub async fn validate(st: &AppState, xml: &str) -> Result<Result<Ubl, Vec<Violat
     };
     let mut first = None;
     for (version, mut violations) in per_version {
-        if violations.is_empty()
-            && let Some(url) = &st.cfg.validator_url
-        {
-            violations = crate::validator::official_for(st, url, xml, version).await.map_err(Unavailable)?;
+        if violations.is_empty() {
+            violations = match (&st.cfg.validator_url, version) {
+                (Some(url), "") => crate::validator::official_customization(st, url, xml, &u.customization_id).await,
+                (Some(url), version) => crate::validator::official_for(st, url, xml, version).await,
+                (None, "") => Err("VALIDATOR_URL is not set".into()),
+                (None, _) => Ok(violations),
+            }
+            .map_err(Unavailable)?;
         }
         if violations.is_empty() {
             u.pint_version = version;
@@ -894,26 +913,35 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
         }
         Err(_) => Default::default(),
     };
-    if checked.is_ok() {
+    let mut sender_country = None;
+    if let Some(spec) = checked.as_ref().ok().and_then(Ubl::spec) {
         // A client may only send as a participant it registered, verified and in the SML (a sandbox account: one
-        // of its sandbox participants).
-        let owned: Option<(Uuid,)> = sqlx::query_as(
-            "SELECT id FROM participants WHERE client_id = $1 AND lower(value) = lower($2) AND status = $3",
+        // of its sandbox participants), and in a specification of that participant.
+        sender_country = sqlx::query_scalar::<_, String>(
+            "SELECT country FROM participants WHERE client_id = $1 AND lower(value) = lower($2) AND status = $3 AND $4 = ANY(specifications)",
         )
         .bind(client)
         .bind(&sender)
         .bind(if sandbox { "sandbox" } else { "registered" })
+        .bind(spec.name)
         .fetch_optional(&st.db)
         .await?;
-        if owned.is_none() {
+        if sender_country.is_none() {
+            let of = if spec.is_uae() { String::new() } else { format!(" for {}", spec.name) };
             return Err(ApiError::forbidden(format!(
-                "{sender} is not a registered participant of this account (POST /v1/participants, then the operator's verification)"
+                "{sender} is not a registered participant of this account{of} (POST /v1/participants, then the operator's verification)"
             )));
         }
     }
-    let report_only = checked.is_ok() && st.cfg.report_only_endpoints.iter().any(|e| e.eq_ignore_ascii_case(&receiver));
+    // The FTA's rules (the report, report-only buyers, the 14 Business Days) are PINT AE's.
+    let uae = checked.as_ref().ok().and_then(Ubl::spec).is_some_and(Spec::is_uae);
+    let report_only = uae && st.cfg.report_only_endpoints.iter().any(|e| e.eq_ignore_ascii_case(&receiver));
     let id = Uuid::new_v4();
     let u = checked.as_ref().ok();
+    // Final from the first event on for a document of another specification. A refused one is never reported either:
+    // where only PINT AE is exchanged its first event says `pending` all the same, as it always did.
+    let pint_ae_only = st.cfg.specifications.iter().all(|s| s.is_uae());
+    let fta_state = if uae || u.is_none() && pint_ae_only { "pending" } else { "not_required" };
     let kind = u.map(|u| match u.kind {
         ubl::Kind::Invoice => "invoice",
         ubl::Kind::CreditNote => "credit_note",
@@ -951,17 +979,17 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
         }
     }
     let positive_mls_expected = !report_only
-        && receiver.to_ascii_lowercase().starts_with("0235:")
+        && ubl::is_uae(&receiver)
         && st.cfg.mls_type.eq_ignore_ascii_case("ALWAYS_SEND");
     let inserted = sqlx::query(
-        "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, number, doc_uuid, issue_date, sender, receiver, doctype, process, idempotency_key, request_sha256, payload, sbdh_instance_id, retain_until, report_only, pint_version, sandbox, positive_mls_expected)
-         VALUES ($1, $2, 'outbound', 'received', 'pending', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
+        "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, number, doc_uuid, issue_date, sender, receiver, doctype, process, idempotency_key, request_sha256, payload, sbdh_instance_id, retain_until, report_only, pint_version, sandbox, positive_mls_expected, sender_country)
+         VALUES ($1, $2, 'outbound', 'received', $20, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $21)",
     )
     .bind(id)
     .bind(client)
     .bind(kind.unwrap_or("unknown"))
     .bind(u.map(|u| u.number.clone()))
-    .bind(u.map(|u| u.uuid.clone()))
+    .bind(u.map(|u| u.uuid.clone()).filter(|uuid| !uuid.is_empty()))
     .bind(u.map(|u| u.issue_date.clone()))
     .bind(&sender)
     .bind(&receiver)
@@ -977,9 +1005,11 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
         (false, false) => retain_refused(),
     })
     .bind(report_only)
-    .bind(u.map(|u| u.pint_version))
+    .bind(u.map(|u| u.pint_version).filter(|v| !v.is_empty()))
     .bind(sandbox)
     .bind(positive_mls_expected)
+    .bind(fta_state)
+    .bind(sender_country)
     .execute(&mut *tx)
     .await;
     if let Err(e) = &inserted
@@ -1018,9 +1048,10 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
                 .await?;
             let existing = existing.map(|e| format!(" as {}", e.0)).unwrap_or_default();
             return Ok(Some(Err(ApiError::conflict(format!(
-                "{} number {} of {sender} was already submitted{existing} (another UUID); a corrected document needs a credit note or a new number",
+                "{} number {} of {sender} was already submitted{existing}{}; a corrected document needs a credit note or a new number",
                 kind.unwrap_or("document"),
-                u.number
+                u.number,
+                another_uuid(u)
             )))));
         }
         return Ok(Some(Err(ApiError::conflict(format!(
@@ -1028,7 +1059,7 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
         )))));
     }
     inserted?;
-    let now = Current { client_id: client, state: "received", fta_state: "pending", report_only };
+    let now = Current { client_id: client, state: "received", fta_state, report_only };
     event_in(&mut tx, st, id, "received", &now, None).await?;
     match &checked {
         Err(violations) => {
@@ -1038,12 +1069,14 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
         Ok(u) => {
             transition_in(&mut tx, st, id, Some("validated"), None, None).await?;
             let c = &st.cfg.cluster;
-            if let Some(last) = crate::deadlines::transmitted_late(
-                &u.issue_date,
-                time::OffsetDateTime::now_utc().to_offset(time::macros::offset!(+4)).date(),
-                c.transmission_deadline_days,
-                &c.business_holidays,
-            ) {
+            if uae
+                && let Some(last) = crate::deadlines::transmitted_late(
+                    &u.issue_date,
+                    time::OffsetDateTime::now_utc().to_offset(time::macros::offset!(+4)).date(),
+                    c.transmission_deadline_days,
+                    &c.business_holidays,
+                )
+            {
                 // A sandbox document is no tax record: it stays out of the production counters.
                 if !sandbox {
                     crate::metrics::inc(&st.metrics.late_transmissions);
@@ -1060,7 +1093,9 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
             } else {
                 enqueue_in(&mut tx, JOB_SEND, id, 0).await?;
             }
-            if st.cfg.fta_reporting {
+            if !uae {
+                transition_in(&mut tx, st, id, None, None, Some(NOT_FTA)).await?;
+            } else if st.cfg.fta_reporting {
                 enqueue_in(&mut tx, JOB_REPORT, id, 0).await?;
             } else {
                 let note = "FTA reporting is turned off (FTA_REPORTING=off)";
@@ -1113,6 +1148,14 @@ async fn store_errors_in(
     sqlx::query("UPDATE documents SET errors = $2 WHERE id = $1").bind(id).bind(sealed).execute(conn).await?;
     Ok(())
 }
+
+/// Of a number submitted twice: the documents differ in their UUID, where the specification has one.
+pub fn another_uuid(u: &Ubl) -> &'static str {
+    if u.uuid.is_empty() { "" } else { " (another UUID)" }
+}
+
+/// Why a document of another specification has no Tax Data Document.
+const NOT_FTA: &str = "not a PINT AE document: no FTA Tax Data Document";
 
 pub fn is_pint_ae(doctype: &Id) -> bool {
     doctype.value.contains("##urn:peppol:pint:billing-1@ae-1")
@@ -1314,15 +1357,20 @@ impl From<sqlx::Error> for ReceiveError {
 /// A business document our access point received for one of our participants: validated, then stored with
 /// its duplicate marker, events, webhook, MLS and report jobs in one transaction.
 pub async fn receive(st: &AppState, h: &Header, payload: &str, m: &As4Message<'_>) -> Result<Received, ReceiveError> {
+    // Only what our SMP publishes for the receiver: the specifications it has, of those this service exchanges.
+    let Some(spec) = crate::spec::of_transmission(&h.document_type, &h.process)
+        .filter(|s| st.cfg.specifications.contains(s) && h.receiver.scheme == sbdh::PARTICIPANT_SCHEME)
+    else {
+        return Ok(Received::NotServiced);
+    };
     let owner: Option<(Uuid, String)> = sqlx::query_as(
-        "SELECT client_id, country FROM participants WHERE lower(value) = lower($1) AND status = 'registered'",
+        "SELECT client_id, country FROM participants WHERE lower(value) = lower($1) AND status = 'registered' AND $2 = ANY(specifications)",
     )
     .bind(&h.receiver.value)
+    .bind(spec.name)
     .fetch_optional(&st.db)
     .await?;
-    let Some((client, c4_country)) =
-        owner.filter(|_| h.receiver.scheme == sbdh::PARTICIPANT_SCHEME && is_pint_ae(&h.document_type))
-    else {
+    let Some((client, c4_country)) = owner else {
         return Ok(Received::NotServiced);
     };
     receive_for(st, h, payload, m, client, &c4_country, false).await
@@ -1392,17 +1440,20 @@ async fn store_inbound(
             "ignoring invalid or uncorrelated SBDH MLS_TO; falling back to sender SPID"
         );
     }
+    // A UAE participant exchanges PINT AE only, and no other participant does (`api::participant_specifications`).
+    let uae = ubl::is_uae(&h.receiver.value) && st.cfg.specifications.contains(&&crate::spec::PINT_AE);
+    let fta_state = if uae { "pending" } else { "not_required" };
     let mls_required = checked.is_err() || should_send_positive_mls(&h.document_type, h.mls_type.as_deref());
     let inserted = sqlx::query(
         "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, number, doc_uuid, issue_date, sender, receiver, doctype, process, request_sha256, payload, sbdh_instance_id, as4_message_id, retain_until, peer_ap, mls_to, pint_version, sandbox, mls_required)
-         VALUES ($1, $2, 'inbound', 'received', 'pending', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+         VALUES ($1, $2, 'inbound', 'received', $21, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
          ON CONFLICT (peer_ap, sbdh_instance_id) WHERE direction = 'inbound' DO NOTHING",
     )
     .bind(id)
     .bind(client)
     .bind(if h.doc_type == "CreditNote" { "credit_note" } else { "invoice" })
     .bind(u.map(|u| u.number.clone()))
-    .bind(u.map(|u| u.uuid.clone()))
+    .bind(u.map(|u| u.uuid.clone()).filter(|uuid| !uuid.is_empty()))
     .bind(u.map(|u| u.issue_date.clone()))
     .bind(&h.sender.value)
     .bind(&h.receiver.value)
@@ -1415,9 +1466,10 @@ async fn store_inbound(
     .bind(if sandbox { retain_sandbox(st, u.is_some()) } else { retain_until(st) })
     .bind(m.peer)
     .bind(mls_to)
-    .bind(u.map(|u| u.pint_version))
+    .bind(u.map(|u| u.pint_version).filter(|v| !v.is_empty()))
     .bind(sandbox)
     .bind(mls_required)
+    .bind(fta_state)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -1445,7 +1497,7 @@ async fn store_inbound(
     }
     // A simulated inbound document was no Peppol transmission: nothing for the Peppol Reporting.
     if !sandbox {
-        sqlx::query("INSERT INTO transmissions (direction, other_ap, doctype, process, c1_country, c4_country, end_user, end_user_country) VALUES ('rx', $1, $2, $3, $4, $5, $6, $5)")
+        sqlx::query("INSERT INTO transmissions (direction, other_ap, doctype, process, c1_country, c4_country, end_user, end_user_country) VALUES ('rx', $1, $2, $3, $4, $5, lower($6), $5)")
             .bind(m.peer)
             .bind(h.document_type.uri())
             .bind(h.process.uri())
@@ -1455,7 +1507,7 @@ async fn store_inbound(
             .execute(&mut *tx)
             .await?;
     }
-    let now = Current { client_id: client, state: "received", fta_state: "pending", report_only: false };
+    let now = Current { client_id: client, state: "received", fta_state, report_only: false };
     event_in(&mut tx, st, id, "received", &now, Some(&format!("from access point {}", m.peer))).await?;
     match checked {
         Ok(_) => {
@@ -1484,8 +1536,10 @@ async fn store_inbound(
         }
     }
     // Per UAE DCTCE EIA 1.0.0 §4/§5.4 and SA 1.0.5 §8, C3 reports TDD/TDS to C5 only when C1 is a UAE sender (0235:*).
-    let domestic_sender = h.sender.value.to_ascii_lowercase().starts_with("0235:");
-    if st.cfg.fta_reporting && domestic_sender {
+    let domestic_sender = ubl::is_uae(&h.sender.value);
+    if !uae {
+        transition_in(&mut tx, st, id, None, None, Some(NOT_FTA)).await?;
+    } else if st.cfg.fta_reporting && domestic_sender {
         enqueue_in(&mut tx, JOB_REPORT, id, 0).await?;
     } else {
         let note = (st.cfg.fta_reporting && !domestic_sender)

@@ -92,7 +92,7 @@ cannot become UBL is `422 invalid_document` and nothing is stored; errors of a s
 Send an `Idempotency-Key` with every submission (Fiscenvo sends the document's UUID). A `503`, a `502` or `504`
 from a load balancer, a timeout or a broken connection are temporary: repeat the request with the same key and
 body, back off, and honour `Retry-After`. A repeat that reaches a stored submission gets `200` with that document,
-never a second one (`422` with its view when PINT AE refused it, as the first answer said); concurrent repeats get
+never a second one (`422` with its view when it was refused, as the first answer said); concurrent repeats get
 the same document. The same key with another body is `409`. Other `4xx`
 answers are final.
 
@@ -102,13 +102,27 @@ Documents for your participants arrive with `direction` `inbound`. Poll
 `GET /v1/documents?direction=inbound&acknowledged=false`, or wait for the `document.received` webhook. Fetch the
 UBL, then `POST /v1/documents/{id}/acknowledge`: the sender's access point then gets the MLS `AP` ("delivered, and
 the receiver has it"). Without an acknowledgement it gets `AB` after 5 minutes (`MLS_GRACE_SECONDS`, default `300` s).
+The sender of a document of another specification than PINT AE gets neither unless it asked for them.
 
 ## Participants
 
 A company sends and receives as a Peppol participant: `0235:` and the first 10 digits of its TRN. Claim it with
 `POST /v1/participants`; the operator checks that the company owns the TIN, then the participant is registered in
 our SMP and the Peppol SML. Only a `registered` participant sends and receives. `GET /v1/lookup` tells whether a
-receiver can get a PINT AE document over Peppol, and at which access point.
+receiver can get a document of the operator's first specification over Peppol (PINT AE by default), and at which access
+point; name another one the operator exchanges with `specification`.
+
+Where the operator exchanges [other specifications](CONFIGURATION.md#other-peppol-specifications-and-countries), a
+company outside the UAE claims its own Peppol identifier with its country and specifications, and submits its
+invoices as UBL (the JSON document is PINT AE):
+
+```sh
+curl -sS $ASP_API/v1/participants -H "Authorization: Bearer $ASP_KEY" -H 'Content-Type: application/json' \
+  -d '{"identifier":"0192:991825827","name":"Fjord AS","country":"NO","specifications":["bis-billing-3"]}'
+curl -sS "$ASP_API/v1/lookup?participant=9914:ATU12345678&specification=bis-billing-3" -H "Authorization: Bearer $ASP_KEY"
+```
+
+To change a participant's country or specifications, remove it and claim it again.
 
 ## Webhooks
 

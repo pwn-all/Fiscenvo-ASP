@@ -191,7 +191,8 @@ async fn migrate_participant(st: &AppState, id: &str, step: sml::Migration, key:
     }
     .map_err(|e| e.to_string())?;
     let value = value.ok_or("participant missing or in the wrong state for migration")?;
-    crate::sandbox::sml_guard(st, id).await.map_err(|(_, msg)| msg)?;
+    let registered = matches!(step, sml::Migration::Complete);
+    crate::sandbox::sml_guard(st, &mut *tx, id, registered).await.map_err(|(_, msg)| msg)?;
     sml::migrate(st, &peppol::sbdh::Id::participant(&value), step, key).await.map_err(|(_, msg)| msg)?;
     tx.commit().await.map_err(|e| format!("SML accepted migration but local commit failed: {e}"))
 }
@@ -243,6 +244,7 @@ pub async fn verify_participant(st: &AppState, id: Uuid) -> Result<(), String> {
     let Some((client, value)) = row else {
         return Err("no unverified participant with this id".into());
     };
+    crate::sandbox::sml_guard(st, &mut *tx, id, true).await.map_err(|(_, msg)| msg)?;
     crate::partner::participant_event_in(&mut tx, st, client, id, &value, "participant.verified", Some("operator"))
         .await
         .map_err(|e| e.to_string())?;

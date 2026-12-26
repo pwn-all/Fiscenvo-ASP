@@ -70,7 +70,7 @@ licence, the person signing the contract), because whoever holds a participant s
 under that TIN and receives its invoices. Then:
 
 ```sh
-fiscenvo-asp participant-pending                   # id, TIN, name, client, partner, when, the partner's evidence
+fiscenvo-asp participant-pending                   # id, TIN, name, client, partner, when, the partner's evidence, country, specifications
 fiscenvo-asp participant-verify <participant-id>   # pending -> registered in the SML by the job worker
 fiscenvo-asp participant-reject <participant-id> <reason>   # the claim is removed; the client and partner see why
 ```

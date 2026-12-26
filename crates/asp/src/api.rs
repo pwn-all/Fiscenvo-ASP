@@ -16,6 +16,7 @@ use crate::auth::Caller;
 use crate::error::{ApiError, ApiResult, JsonBody, Params, RawBody};
 use crate::json_doc;
 use crate::pipeline;
+use crate::spec;
 use crate::ubl;
 
 /// JSON bodies (participants, webhook) are small; documents may be up to MAX_DOCUMENT_BYTES.
@@ -251,7 +252,9 @@ async fn validate(
     let mut answer = match pipeline::check(&st, xml).await? {
         Ok(u) => {
             let (s, r) = u.sender_receiver();
-            json!({ "valid": true, "pint_version": u.pint_version, "kind": u.kind, "number": u.number, "uuid": u.uuid,
+            // Another specification than PINT AE has no version here, and may have no UUID.
+            let some = |v: &str| (!v.is_empty()).then(|| v.to_string());
+            json!({ "valid": true, "pint_version": some(u.pint_version), "kind": u.kind, "number": u.number, "uuid": some(&u.uuid),
                     "issue_date": u.issue_date, "sender": s.endpoint, "receiver": r.endpoint,
                     "document_type": u.document_type().uri(), "errors": [] })
         }
@@ -616,14 +619,17 @@ pub struct NewParticipant {
     pub(crate) identifier: String,
     pub(crate) name: String,
     pub(crate) country: Option<String>,
+    pub(crate) specifications: Option<Vec<String>>,
 }
 
-pub(crate) fn participant_json(
-    r: &(Uuid, String, String, String, String, Option<String>, time::OffsetDateTime),
-) -> Value {
+/// id, value, name, country, status, status_detail, created_at, specifications.
+pub(crate) type ParticipantRow =
+    (Uuid, String, String, String, String, Option<String>, time::OffsetDateTime, Vec<String>);
+
+pub(crate) fn participant_json(r: &ParticipantRow) -> Value {
     // A sandbox participant is usable at once, as a registered one is (status_detail says it is never published).
     let status = if r.4 == "sandbox" { "registered" } else { r.4.as_str() };
-    json!({ "id": r.0, "identifier": r.1, "name": r.2, "country": r.3, "status": status, "status_detail": r.5, "created_at": crate::rfc3339(r.6) })
+    json!({ "id": r.0, "identifier": r.1, "name": r.2, "country": r.3, "specifications": r.7, "status": status, "status_detail": r.5, "created_at": crate::rfc3339(r.6) })
 }
 
 async fn add_participant(
@@ -634,6 +640,36 @@ async fn add_participant(
     c.require("participants:write")?;
     let v = create_participant(&st, c.client_id, c.sandbox, p, None, None).await?;
     Ok((StatusCode::CREATED, Json(v)).into_response())
+}
+
+/// The specifications of a new participant: PINT AE for a UAE one, and nothing else; for one of another scheme
+/// those it asks for, of the ones this service exchanges.
+fn participant_specifications(st: &AppState, value: &str, asked: Option<Vec<String>>) -> ApiResult<Vec<String>> {
+    let enabled = &st.cfg.specifications;
+    if ubl::valid_uae_participant(value) && enabled.contains(&&spec::PINT_AE) {
+        if asked.is_some_and(|names| names != [spec::PINT_AE.name]) {
+            return Err(ApiError::bad_request("a UAE participant (0235) exchanges pint-ae only"));
+        }
+        return Ok(vec![spec::PINT_AE.name.into()]);
+    }
+    let others: Vec<&str> = enabled.iter().filter(|s| !s.is_uae()).map(|s| s.name).collect();
+    if others.is_empty() {
+        return Err(ApiError::bad_request(
+            "identifier must be 0235:<10-digit TIN starting with 1> (the UAE TIN scheme, Peppol code list 9.8)",
+        ));
+    }
+    if !ubl::valid_foreign_participant(value) {
+        return Err(ApiError::bad_request(
+            "identifier must be a Peppol participant this service takes: <scheme>:<value>, for the UAE 0235:<10-digit TIN starting with 1> (when it exchanges pint-ae)",
+        ));
+    }
+    let asked = spec::parse_list(asked.iter().flatten().map(String::as_str))
+        .map_err(|e| ApiError::bad_request(format!("specifications: {e}")))?;
+    if let Some(s) = asked.iter().find(|s| !others.contains(&s.name)) {
+        let others = others.join(", ");
+        return Err(ApiError::bad_request(format!("specifications: {} is not one of {others}", s.name)));
+    }
+    Ok(asked.iter().map(|s| s.name.into()).collect())
 }
 
 /// A participant claim (`POST /v1/participants`, and a partner's for its client): unverified until the operator
@@ -648,17 +684,23 @@ pub(crate) async fn create_participant(
     audit: Option<(&str, Uuid)>,
 ) -> ApiResult<Value> {
     let value = p.identifier.trim().to_string();
-    if !ubl::valid_uae_participant(&value) {
-        return Err(ApiError::bad_request(
-            "identifier must be 0235:<10-digit TIN starting with 1> (the UAE TIN scheme, Peppol code list 9.8)",
-        ));
-    }
+    let specifications = participant_specifications(st, &value, p.specifications)?;
+    let foreign = !ubl::is_uae(&value);
     let name = p.name.trim();
     if name.is_empty() || name.len() > 300 || name.chars().any(char::is_control) {
         return Err(ApiError::bad_request("name is required: 1 to 300 bytes, no control characters"));
     }
+    if foreign && p.country.is_none() {
+        return Err(ApiError::bad_request("country is required for a participant of another scheme than 0235"));
+    }
     let country = p.country.unwrap_or_else(|| "AE".into()).to_ascii_uppercase();
-    if country.len() != 2 || !country.bytes().all(|b| b.is_ascii_uppercase()) {
+    if foreign && country == "AE" {
+        return Err(ApiError::bad_request("a participant in the UAE is identified by its TIN (scheme 0235)"));
+    }
+    if country.len() != 2
+        || !country.bytes().all(|b| b.is_ascii_uppercase())
+        || foreign && !crate::pint::codes::iso_country(&country)
+    {
         return Err(ApiError::bad_request("country must be an ISO 3166-1 alpha-2 code"));
     }
     // Somebody else's verified participant: refused at once (unverified claims and sandbox participants do not
@@ -683,8 +725,8 @@ pub(crate) async fn create_participant(
     let sealed = evidence.map(|e| st.vault.seal(&format!("participant:{id}:evidence"), e.to_string().as_bytes()));
     let mut tx = st.db.begin().await?;
     let inserted = sqlx::query(
-        "INSERT INTO participants (id, client_id, scheme, value, name, country, status, status_detail, evidence)
-         SELECT $1, $2, '0235', $3, $4, $5, $6, $7, $8
+        "INSERT INTO participants (id, client_id, scheme, value, name, country, status, status_detail, evidence, specifications)
+         SELECT $1, $2, split_part($3, ':', 1), $3, $4, $5, $6, $7, $8, $10
           WHERE (SELECT count(*) FROM participants WHERE client_id = $2 AND status = $6) < $9",
     )
     .bind(id)
@@ -696,6 +738,7 @@ pub(crate) async fn create_participant(
     .bind(detail)
     .bind(sealed)
     .bind(MAX_UNVERIFIED_CLAIMS)
+    .bind(&specifications)
     .execute(&mut *tx)
     .await;
     match inserted {
@@ -725,7 +768,7 @@ pub(crate) async fn create_participant(
     }
     tx.commit().await?;
     let row = sqlx::query_as(
-        "SELECT id, value, name, country, status, status_detail, created_at FROM participants WHERE id = $1",
+        "SELECT id, value, name, country, status, status_detail, created_at, specifications FROM participants WHERE id = $1",
     )
     .bind(id)
     .fetch_one(&st.db)
@@ -735,14 +778,14 @@ pub(crate) async fn create_participant(
 
 async fn participants(State(st): State<AppState>, c: Caller) -> ApiResult<Json<Value>> {
     c.require("participants:read")?;
-    let rows: Vec<(Uuid, String, String, String, String, Option<String>, time::OffsetDateTime)> =
-        sqlx::query_as("SELECT id, value, name, country, status, status_detail, created_at FROM participants WHERE client_id = $1 AND status <> 'deleted' ORDER BY created_at").bind(c.client_id).fetch_all(&st.db).await?;
+    let rows: Vec<ParticipantRow> =
+        sqlx::query_as("SELECT id, value, name, country, status, status_detail, created_at, specifications FROM participants WHERE client_id = $1 AND status <> 'deleted' ORDER BY created_at").bind(c.client_id).fetch_all(&st.db).await?;
     Ok(Json(json!({ "items": rows.iter().map(participant_json).collect::<Vec<_>>() })))
 }
 
 async fn participant(State(st): State<AppState>, c: Caller, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     c.require("participants:read")?;
-    let row = sqlx::query_as("SELECT id, value, name, country, status, status_detail, created_at FROM participants WHERE id = $1 AND client_id = $2").bind(parse_id(&id)?).bind(c.client_id).fetch_optional(&st.db).await?;
+    let row = sqlx::query_as("SELECT id, value, name, country, status, status_detail, created_at, specifications FROM participants WHERE id = $1 AND client_id = $2").bind(parse_id(&id)?).bind(c.client_id).fetch_optional(&st.db).await?;
     Ok(Json(participant_json(&row.ok_or_else(ApiError::not_found)?)))
 }
 
@@ -778,9 +821,11 @@ async fn remove_participant(State(st): State<AppState>, c: Caller, Path(id): Pat
 struct LookupQuery {
     participant: String,
     document: Option<String>,
+    specification: Option<String>,
 }
 
-/// Can this receiver get a PINT AE invoice (or credit note, self-billed or not) over Peppol? With the SMP the
+/// Can this receiver get an invoice (or credit note, self-billed or not) of a specification this service exchanges
+/// (the first of PEPPOL_SPECIFICATIONS: PINT AE) over Peppol? With the SMP the
 /// SML names, every document type the receiver registered, and the access point's certificate.
 async fn lookup(State(st): State<AppState>, c: Caller, Params(q): Params<LookupQuery>) -> ApiResult<Json<Value>> {
     use crate::transport::{SendError, registrations};
@@ -790,22 +835,28 @@ async fn lookup(State(st): State<AppState>, c: Caller, Params(q): Params<LookupQ
         return Err(ApiError::bad_request("participant is scheme:value, at most 200 bytes"));
     }
     let p = Id::participant(participant);
-    let (root, local, spec, process) = match q.document.as_deref().unwrap_or("invoice") {
-        "invoice" => ("Invoice-2", "Invoice", ubl::BILLING, "urn:peppol:bis:billing"),
-        "credit_note" => ("CreditNote-2", "CreditNote", ubl::BILLING, "urn:peppol:bis:billing"),
-        "self_billing_invoice" => ("Invoice-2", "Invoice", ubl::SELF_BILLING, "urn:peppol:bis:selfbilling"),
-        "self_billing_credit_note" => ("CreditNote-2", "CreditNote", ubl::SELF_BILLING, "urn:peppol:bis:selfbilling"),
+    let (kind, self_billed) = match q.document.as_deref().unwrap_or("invoice") {
+        "invoice" => (ubl::Kind::Invoice, false),
+        "credit_note" => (ubl::Kind::CreditNote, false),
+        "self_billing_invoice" => (ubl::Kind::Invoice, true),
+        "self_billing_credit_note" => (ubl::Kind::CreditNote, true),
         _ => {
             return Err(ApiError::bad_request(
                 "document is invoice, credit_note, self_billing_invoice or self_billing_credit_note",
             ));
         }
     };
-    let doctype = Id::new(
-        peppol::smp::WILDCARD,
-        &format!("urn:oasis:names:specification:ubl:schema:xsd:{root}::{local}##{spec}::2.1"),
-    );
-    let process = Id::new("cenbii-procid-ubl", process);
+    let enabled = &st.cfg.specifications;
+    let spec = match q.specification.as_deref() {
+        None => enabled[0],
+        Some(name) => enabled.iter().find(|s| s.name == name).ok_or_else(|| {
+            let names = enabled.iter().map(|s| s.name).collect::<Vec<_>>().join(", ");
+            ApiError::bad_request(format!("specification is one of {names}"))
+        })?,
+    };
+    let (doctype, process) = spec
+        .document_type(kind, self_billed)
+        .ok_or_else(|| ApiError::bad_request(format!("{} has no such document", spec.name)))?;
     if c.sandbox {
         let mut v = crate::sandbox::lookup(&p.value);
         v["document_type"] = json!(doctype.uri());

@@ -359,6 +359,51 @@ mod amounts {
         });
         assert!(paths.contains(&"lines[0]".to_string()), "{paths:?}");
     }
+
+    /// What the schema cannot say is refused at the field to change, and nothing else is.
+    #[test]
+    fn a_combination_ubl_cannot_carry_is_refused_at_its_field() {
+        let vat = json!({ "category": "S", "rate": 5 });
+        for (field, value, path) in [
+            ("contact", json!({}), "seller.contact"),
+            ("credit_note_reasons", json!(["DL8.61.1.A"]), "credit_note_reasons"),
+            ("sales_order_reference", json!("SO-1"), "sales_order_reference"),
+            ("contract_value", json!("1.00"), "contract_value"),
+            ("period", json!({}), "lines[0].period"),
+            ("billing_period", json!({}), "billing_period"),
+            ("delivery", json!({}), "delivery"),
+            ("attachments", json!([{ "id": "a", "content": "QQ==", "filename": "a.csv" }]), "attachments[0].mime_code"),
+            (
+                "attachments",
+                json!([{ "id": "a", "content": "QQ==", "mime_code": "text/csv" }]),
+                "attachments[0].filename",
+            ),
+            ("attachments", json!([{ "id": "a", "uri": "https://a.test/", "filename": "a" }]), "attachments[0]"),
+            ("attachments", json!([{ "id": "a" }]), "attachments[0]"),
+            ("exchange_rate", json!("3.67"), "exchange_rate"),
+            ("allowances", json!([{ "reason": "x", "vat": vat }]), "allowances[0].amount"),
+            ("allowances", json!([{ "base_amount": "9", "reason": "x", "vat": vat }]), "allowances[0].percent"),
+            ("allowances", json!([{ "percent": "9", "reason": "x", "vat": vat }]), "allowances[0].base_amount"),
+            ("gross_price", json!("0.01"), "lines[0].gross_price"),
+        ] {
+            let paths = refused(|d| {
+                for optional in ["sales_order_reference", "order_reference", "contract_value", "contract_reference"] {
+                    d.as_object_mut().unwrap().remove(optional);
+                }
+                match field {
+                    "contact" => d["seller"][field] = value.clone(),
+                    "period" | "gross_price" => d["lines"][0][field] = value.clone(),
+                    _ => d[field] = value.clone(),
+                }
+            });
+            assert_eq!(paths, [path], "{field}: {value}");
+        }
+        let paths = refused(|d| {
+            d["currency"] = json!("USD");
+            d["exchange_rate"] = json!("0");
+        });
+        assert_eq!(paths, ["exchange_rate"]);
+    }
 }
 
 #[cfg(test)]

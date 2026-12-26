@@ -132,9 +132,9 @@ below.
   to (recorded before sending), and an FTA verdict only from the configured corner 5. A client's participant is
   usable only after the operator verified the client owns the TIN; only registered participants send and receive.
 * **Nothing half-done.** A submission or an inbound document is stored with its events, webhooks, duplicate marker
-  and jobs in one transaction: a receipt always means a stored document, an accepted submission is always sent and
-  reported. Temporary trouble (database, validation service, CRLs) is a retry (HTTP 503), never a rejection, and
-  never shows internal detail to a peer.
+  and jobs in one transaction: a receipt always means a stored document, an accepted submission is always sent and, in
+  PINT AE, reported. Temporary trouble (database, validation service, CRLs) is a retry (HTTP 503), never a rejection,
+  and never shows internal detail to a peer.
 * **Retries are idempotent on the wire.** Every transmission's ebMS MessageId is derived from the document and
   what is sent, so a retry after a lost receipt is a duplicate the receiver drops, not a second invoice. Only a
   *signed* ebMS error about our message is taken as a final refusal, and only when resending cannot help
@@ -255,11 +255,12 @@ the cases the current release refuses for ibr-co-14).
    copies its text once per level; other elements only through their children. A document the XSD would
    refuse is refused as `asp-ubl` (`asp-singleton` for a repeated element); amounts that are no decimal numbers
    (`1,050.00`, `1050,00`, `AED 1050.00`) first, as `asp-amount` naming each (docs/REAL-WORLD-ERRORS.md).
-2. **The PINT AE rules** (`asp::pint`: `rules`, `codes`, `parties`, `money`, `vat`, `groups`), always, for each
-   accepted release: every fatal assertion of the official PINT AE and PINT AE Self-Billing Schematron of 1.0.5 and
-   1.0.4 (shared PINT rules `ibr-*`, `ibr-co-*`, `ibr-cl-*`, `ibr-sr-*`, the UAE rules `ibr-*-ae`, the aligned rules
-   `aligned-ibrp-*`), reported with the official rule ids; arithmetic in checked `Decimal` (no overflow, no panic),
-   rounding to the currency's precision where 1.0.5 asks for it.
+2. **The PINT AE rules** (`asp::pint`: `rules`, `codes`, `parties`, `money`, `vat`, `groups`), always for a PINT AE
+   document (another specification: 5 below), for each accepted release: every fatal assertion of the official PINT AE
+   and PINT AE Self-Billing Schematron of 1.0.5 and 1.0.4 (shared PINT rules `ibr-*`, `ibr-co-*`, `ibr-cl-*`,
+   `ibr-sr-*`, the UAE rules `ibr-*-ae`, the aligned rules `aligned-ibrp-*`), reported with the official rule ids;
+   arithmetic in checked `Decimal` (no overflow, no panic), rounding to the currency's precision where 1.0.5 asks for
+   it.
 3. **Proof of equivalence: differential testing** (`crates/asp/tests/pint_differential.rs`, generator
    `crates/asp/tests/pint_corpus`): a seeded generator derives from our fixtures 23 042 documents for 1.0.5 and
    23 030 for 1.0.4 (billing and self-billing, invoice and credit note; 5 902 and 6 140 of them valid): every VAT
@@ -292,11 +293,16 @@ the cases the current release refuses for ibr-co-14).
    release). The official artefacts also run on our fixtures, every Tax Data Document variant, our MLS messages and
    TSR/EUSR reports (`crates/asp/tests/official.rs`). They are **downloaded, never committed** (OpenPeppol's BIS
    terms forbid redistribution without consent); only our generated documents and the verdicts are. An optional
-   external validation service can still be configured (`VALIDATOR_URL`, contract in `asp::validator`).
-6. **Submission policy** (`ubl::submission_endpoints`, outbound only), stricter than the profile on purpose: the
-   sender is a registered UAE participant (`0235:` and the 10-digit TIN) and so is the receiver, or the buyer is a
-   MoF predefined endpoint. A 15-digit TRN or a TIN with spaces or dashes is no Peppol participant, so it is
-   refused at once (`asp-ibt-034`/`asp-ibt-049`) instead of failing the SML lookup later.
+   external validation service can still be configured (`VALIDATOR_URL`, contract in `asp::validator`); documents
+   of another specification than PINT AE always go through it (`asp::spec`,
+   [CONFIGURATION.md](CONFIGURATION.md#other-peppol-specifications-and-countries)).
+6. **Submission policy** (`ubl::submission_endpoints`, outbound only), stricter than the profile on purpose. PINT AE:
+   the sender is a registered UAE participant (`0235:` and the 10-digit TIN); the receiver is one too, a Peppol
+   participant of another country, or a MoF predefined endpoint (the last two not for self-billing). Any other
+   specification: the sender is a registered participant of another scheme (active and registrable in Peppol code list
+   9.8, so not `0205`; never `0242`), the receiver one of such a scheme too, or of the UAE as the buyer of ordinary
+   billing. A 15-digit TRN or a TIN with spaces or dashes is no Peppol participant, so it is refused at once
+   (`asp-ibt-034`/`asp-ibt-049`) instead of failing the SML lookup later.
 
 ## JSON documents
 
@@ -341,17 +347,17 @@ or retries exhausted). Report-only receivers (the three UAE DCTCE SA 1.0.5 §13.
 `0235:9900000097` deemed supply, `0235:9900000098` buyer not subject to UAE e-invoicing, `0235:9900000099`
 non-Peppol exports) stay `validated` and report to corner 5 with `TDT-011=INP`.
 
-`fta_state`: `pending` → `reported` (AS4 receipt from corner 5, official SPIS `0242:000773`) → `accepted` |
-`rejected` (corner 5's MLS for the TDD's SBDH instance id) | `withdrawn` (after a Withdraw TDD `TDT-006=W` is
-confirmed by corner 5) | `failed`; `not_required` for rejected submissions, international (non-`0235:*`) inbound
-senders (SA 1.0.5 §8, EIA 1.0.0 §5.4), outbound documents rejected by C3 before TDD submission, and when reporting
-is off. Every TDD sent to corner 5 sets SBDH `MLS_TYPE=ALWAYS_SEND` and dynamic `TDT-011` (`D` domestic, `IP`
-cross-border Peppol, `INP` predefined/report-only). When C3 rejects an outbound document after its TDD was
-submitted, C2 automatically queues a Withdraw TDD (`TDT-006=W`) with a fresh SBDH `InstanceIdentifier`. When C5
-rejects a TDD (`fta_state=rejected`), `fiscenvo-asp document-retry` queues a Resubmit TDD (`TDT-006=R`) with a
-fresh SBDH `InstanceIdentifier` and a distinct transmission key.
+`fta_state`: `pending` → `reported` (AS4 receipt from corner 5, official SPIS `0242:000773`) → `accepted` | `rejected`
+(corner 5's MLS for the TDD's SBDH instance id) | `withdrawn` (after a Withdraw TDD `TDT-006=W` is confirmed by corner
+5) | `failed`; `not_required` for documents of another specification, rejected submissions, international
+(non-`0235:*`) inbound senders (SA 1.0.5 §8, EIA 1.0.0 §5.4), outbound documents rejected by C3 before TDD submission,
+and when reporting is off. Every TDD sent to corner 5 sets SBDH `MLS_TYPE=ALWAYS_SEND` and dynamic `TDT-011` (`D`
+domestic, `IP` cross-border Peppol, `INP` predefined/report-only). When C3 rejects an outbound document after its TDD
+was submitted, C2 automatically queues a Withdraw TDD (`TDT-006=W`) with a fresh SBDH `InstanceIdentifier`. When C5
+rejects a TDD (`fta_state=rejected`), `fiscenvo-asp document-retry` queues a Resubmit TDD (`TDT-006=R`) with a fresh
+SBDH `InstanceIdentifier` and a distinct transmission key.
 
-Inbound (we are corner 3): `received` → `validated` (for UAE `0235:*` senders, TDD role 02 with `TDT-011=D` is
+Inbound (we are corner 3; the TDDs below only for a UAE `0235:*` receiver, with `pint-ae` enabled): `received` → `validated` (for UAE `0235:*` senders, TDD role 02 with `TDT-011=D` is
 reported to corner 5; MLS `AP` once the client acknowledges, else `AB` after `MLS_GRACE_SECONDS`, default 300 s,
 inside the 10-minute UAE PASR MLS SLA; positive MLS is always sent for PINT AE documents per PASR §6, while
 non-PINT-AE documents follow Peppol Network Policy 1.0.0 Rule MLS-3 default `FAILURE_ONLY`) | `rejected` (for
@@ -656,10 +662,10 @@ stored as HMAC-SHA256 with a pepper. Retention is `RETENTION_YEARS` (default and
    validated against SPIS 1.0.0 §3.4 and correlated to C2's certificate SPID (SBDH 2.0.2 §2.6.1, SPOG on MLS
    1.0.0 §5.1) with SMP fallback to `0242:<c2_spid>`.
 5. **Peppol Reporting scope (resolved by SPOG on MLS 1.0.0 §10–10.1).** MLS messages are Peppol Dataset exchanges
-   and are counted in TSR as a distinct Dataset Type (with `SenderCountry = COUNTRY_C1` and `ReceiverCountry = AE`
-   for inbound MLS, and `ReceiverCountry` omitted for outbound MLS), and excluded from EUSR because MLS is an
-   SP-to-SP exchange with no end-user participation. TDDs are counted in TSR and (with the reporting taxable person
-   as end user) in EUSR.
+   and are counted in TSR as a distinct Dataset Type (with `SenderCountry = COUNTRY_C1` and
+   `SERVICE_PROVIDER_COUNTRY`, `AE` by default, as `ReceiverCountry` for inbound MLS, and `ReceiverCountry` omitted for
+   outbound MLS), and excluded from EUSR because MLS is an SP-to-SP exchange with no end-user participation. TDDs are
+   counted in TSR and (with the reporting taxable person as end user) in EUSR.
 6. **SML client.** Tested against a loopback emulator of the official SML 1.3.0 management WSDLs and
    schemas (v1.2.0), including mutual TLS, SMP records, participant jobs, migration and BDXL DNS.
    With a Peppol test SMP certificate, verify the live SMK server certificate chain, certificate-to-SMP

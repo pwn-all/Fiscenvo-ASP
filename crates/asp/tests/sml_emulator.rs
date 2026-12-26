@@ -324,6 +324,8 @@ async fn migration_requires_the_old_smps_key_and_switches_dns_once() {
     );
     assert!(raw(&old, "         :migrateIn", &replay).await.1.contains("BadRequestFault"));
     let fresh = fiscenvo_asp::AppState::with_pool((*old.st.cfg).clone(), old.st.db.clone()).unwrap();
+    let own = command(&old, "participant-migrate-finish", &[&from, "https://old.example/"]).await.unwrap_err();
+    assert!(own.contains("the new SMP's HTTPS URL"), "{own}");
     cli::command(&fresh, "participant-migrate-finish", &[from.clone(), "https://new.example".into()]).await.unwrap();
     status(&old, &a, &from, "deleted", "migrated out").await;
     assert_eq!(old.count("SELECT count(*) FROM jobs WHERE kind='smp_delete'").await, 0);

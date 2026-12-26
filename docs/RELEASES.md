@@ -91,6 +91,18 @@ manifest digest before promoting any public tag. To deploy the exact manifest yo
 
 ## Release notes
 
+### Unreleased
+
+- **Other countries and specifications:** `PEPPOL_SPECIFICATIONS` adds Peppol BIS Billing 3.0 and PINT (EU,
+  Singapore, Malaysia, Australia and New Zealand, Japan) to PINT AE, for participants of other countries, with a
+  validation service of the operator's; `SERVICE_PROVIDER_COUNTRY` names the operator's own country
+  ([CONFIGURATION.md](CONFIGURATION.md#other-peppol-specifications-and-countries)). Off by default: without them the
+  service exchanges what it did. It reports to the UAE's FTA only, not to Singapore's IRAS or Malaysia's IRBM. Migrations
+  `0034` and `0035`; roll every service before turning it on.
+- **API and operator commands, also with the default setting:** every participant in an answer carries `specifications`
+  (`["pint-ae"]`; a client that refuses unknown fields must take it), and each line of `participant-pending` ends with
+  the country and the specifications, after the evidence. `GET /v1/lookup` takes `specification`.
+
 ### 0.1.1-beta
 
 First public beta release of Fiscenvo ASP (multi-arch container image and static Linux archives), with full alignment

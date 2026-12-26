@@ -394,4 +394,48 @@ mod tests {
             assert!(parse(&doc, doc.root, Profile::As4).is_err(), "case {i} must be rejected: {bad_ref}");
         }
     }
+
+    #[test]
+    fn a_signature_of_another_shape_is_refused_for_its_reason() {
+        let digest = b64(&[0x42u8; 32]);
+        let one = reference_xml(&RefKind::Element { id: "body".into(), prefixes: vec![] }, &[0x42; 32]);
+        let good = sig_with_ref(&one);
+        let signed_info = format!("<ds:SignedInfo>{}</ds:SignedInfo>", {
+            let from = good.find("<ds:SignedInfo>").unwrap() + "<ds:SignedInfo>".len();
+            &good[from..good.find("</ds:SignedInfo>").unwrap()]
+        });
+        let value = format!("<ds:SignatureValue>{digest}</ds:SignatureValue>");
+        let (method, end) =
+            (format!("<ds:CanonicalizationMethod Algorithm=\"{EXC_C14N}\""), "</ds:CanonicalizationMethod>");
+        let transforms = &one[one.find("<ds:Transforms>").unwrap()..one.find("<ds:DigestMethod").unwrap()];
+        let refused = |xml: String, profile: Profile| {
+            let doc = Document::parse(&xml).unwrap();
+            parse(&doc, doc.root, profile).expect_err(&xml).to_string()
+        };
+        for (from, to, why) in [
+            (&*format!("{method}/>"), format!("{method}><ds:X/>{end}"), "only ec:InclusiveNamespaces is allowed"),
+            (
+                &*format!("{method}/>"),
+                format!("{method}>{}{end}", "<ec:InclusiveNamespaces/>".repeat(2)),
+                "only one ec:InclusiveNamespaces",
+            ),
+            ("</ds:Signature>", "<ds:KeyInfo/><ds:KeyInfo/></ds:Signature>".into(), "more than one KeyInfo"),
+            (&*format!("{signed_info}{value}"), format!("{value}{signed_info}"), "out of order"),
+            (&*value, String::new(), "missing SignatureValue"),
+            (&*one, String::new(), "no references"),
+            (&*one, one.repeat(MAX_REFERENCES + 1), "too many references"),
+            (&*digest, "A".repeat(260), "DigestValue is too long"),
+            (&*digest, b64(&[1; 31]), "must be 32 bytes"),
+            (transforms, String::new(), "exactly one transform"),
+            (transforms, transforms.repeat(2), "exactly one transform"),
+            (" URI=", " Uri=".into(), "Reference without URI"),
+        ] {
+            assert!(good.contains(from), "{from}");
+            let e = refused(good.replacen(from, &to, 1), Profile::As4);
+            assert!(e.contains(why), "{why}: {e}");
+        }
+        let enveloped = reference_xml(&RefKind::Enveloped, &[0x42; 32]);
+        assert!(refused(sig_with_ref(&enveloped.repeat(2)), Profile::Smp).contains("exactly one reference"));
+        assert!(refused("<x/>".into(), Profile::Smp).contains("not a ds:Signature"));
+    }
 }

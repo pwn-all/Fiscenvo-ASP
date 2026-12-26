@@ -51,6 +51,59 @@ Upgrading from a pre-PASR release (migration `0026` or earlier): raise `RETENTIO
 `fiscenvo-asp document-retry` for any withdrawals requested during cutover), or roll **all** `asp-worker` replicas
 strictly before rolling `asp-ap` ([RELEASES.md](RELEASES.md), [OPERATIONS.md](OPERATIONS.md)).
 
+Upgrading to other specifications (migrations `0034` and `0035`): with `DATABASE_READ_URL`, let the replica catch up with
+the migration before you roll `asp-smp` (its lookups answer `503` until then). Roll **every** service to this release before you
+set `PEPPOL_SPECIFICATIONS`. Turn a specification on in every `asp-ap` and `asp-worker` first, then in `asp-smp`, then in
+`asp-api`, and only then verify its first participant: an access point without it refuses its documents for good
+(`PEPPOL:NOT_SERVICED`), a document sent before the SMP publishes it fails for good, and a worker or operator command
+without it does not register a participant that has no other.
+
+To turn a specification off (not `pint-ae` once there was a UAE participant outside the sandbox or while a `report` or
+`report_withdraw` job of a sandbox account is open, and not the last one: an empty setting means `pint-ae`):
+
+1. let nothing new in: take it out of `PEPPOL_SPECIFICATIONS` of `asp-api` and of your operator commands, and wait until the
+   old `asp-api` processes are gone;
+2. wait until none of its documents is still to be sent (`SELECT count(*) FROM jobs j JOIN documents d ON d.id = j.ref_id
+   WHERE j.done_at IS NULL AND j.kind = 'send' AND d.doctype LIKE ANY ('{%<its CustomizationID>%,%<its self-billing one>%}')`)
+   and no participant is `pending`. One that failed can still be sent later (`document-retry`): it was accepted before;
+3. take it out of `asp-smp` and wait until no more of its documents arrive (senders cache their lookups): a participant
+   removed before that refuses them for good;
+4. remove or migrate the participants that have no other
+   (`SELECT id, value, specifications FROM participants WHERE status = 'registered'`): they would stay registered, but
+   senders would find no document type for them;
+5. take it out of `asp-ap` and `asp-worker`.
+
+All-in-one processes do everything at once. Have the clients stop, and stop the old processes before you start the new ones,
+to turn a specification on or off; to turn one off without refusing documents of senders with a cached lookup, run
+`asp-smp` on its own for the change.
+
+An older release takes every participant for a UAE one: its SMP would publish PINT AE for a participant of another
+country, and its worker would not know the country of a sender that was removed. So before you go back to an older
+release, on this one:
+
+1. let no new foreign document in: set `PEPPOL_SPECIFICATIONS=pint-ae` on `asp-api` alone and wait until its old
+   processes are gone (with the all-in-one process, have the clients stop instead), and verify or migrate in no participant
+   of another country. A service that ran without `pint-ae` first adds it (below): the older release needs those settings
+   too;
+2. wait until no `send` and no `smp_register` job is open (`SELECT kind, count(*) FROM jobs WHERE done_at IS NULL GROUP BY kind`);
+3. set `PEPPOL_SPECIFICATIONS=pint-ae` on `asp-smp` too and wait until no more foreign documents arrive: a participant
+   removed before that refuses those of senders with a cached lookup for good (as it does where `asp-smp` cannot be set
+   apart);
+4. remove the participants of other countries (`DELETE /v1/participants/{id}`) and wait until each is `deleted`
+   (`delete_failed`: the SML has not confirmed it; look into the failure, [OPERATIONS.md](OPERATIONS.md), and remove it again),
+   with `DATABASE_READ_URL` on the replica too;
+5. restart `asp-ap`, so that no document is still being received for them, and wait until no `mls` job is open.
+
+Do not retry their documents on the older release. It states `AE` as your own country in every MLS and Peppol report: with
+another `SERVICE_PROVIDER_COUNTRY` there is no way back to it.
+
+Adding `pint-ae` to a service that ran without it: turn it on as above, with the UAE settings (`FTA_C5_PARTICIPANT`,
+`FTA_REPORTING`, `MLS_TYPE`), in **every** service and in `asp-api` last: once that has taken the first claim of a UAE
+participant outside the sandbox, no service starts without `pint-ae`. Before that, see that the service at
+`VALIDATOR_URL` runs the rules of PINT AE when asked with `?pint=` ([CONFIGURATION.md](CONFIGURATION.md)): that answer
+does not say which rules ran, so nothing here notices others. A worker without `pint-ae` leaves the FTA reports to the
+others.
+
 ## docker compose: the `cluster` profile
 
 On one machine, for testing the scaled setup and for the benchmark: PostgreSQL, MinIO, 2× `asp-api`, 2× `asp-ap`,

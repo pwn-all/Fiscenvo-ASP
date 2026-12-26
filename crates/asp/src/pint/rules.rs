@@ -147,7 +147,8 @@ impl<'a> Rules<'a> {
         let spec = &u.customization_id;
         self.require("ibr-001", !spec.is_empty());
         self.require("ibr-sr-63", !spec.contains('*'));
-        self.require("aligned-ibrp-001-ae", spec.starts_with(crate::ubl::BILLING) || u.self_billed);
+        let self_billing = spec.starts_with(crate::ubl::SELF_BILLING);
+        self.require("aligned-ibrp-001-ae", spec.starts_with(crate::ubl::BILLING) || self_billing);
         let sb = u.profile_id.starts_with("urn:peppol:bis:selfbilling");
         self.require("ibr-076", r.has("ProfileID"));
         self.require("aligned-ibrp-002-ae", sb || u.profile_id.starts_with("urn:peppol:bis:billing"));
@@ -155,7 +156,7 @@ impl<'a> Rules<'a> {
         self.require("ibr-193-ae", r.has("UUID"));
         self.require("ibr-004", !u.type_code.is_empty());
         if r.has("InvoiceTypeCode") || r.has("CreditNoteTypeCode") {
-            let self_billed = u.self_billed || (!spec.starts_with(crate::ubl::BILLING) && sb);
+            let self_billed = self_billing || (!spec.starts_with(crate::ubl::BILLING) && sb);
             let normal = match (self.invoice, self_billed) {
                 (true, true) => "389",
                 (true, false) => "380",

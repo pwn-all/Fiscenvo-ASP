@@ -273,7 +273,11 @@ paths:
       description: |
         Validates the document against PINT AE (the current release first, then the legacy one), stores it, and
         queues its sending over Peppol and its report to the FTA. The document, its events and its jobs are stored
-        together or not at all: an accepted document is always sent and reported.
+        together or not at all: an accepted document is always sent and, as PINT AE, reported.
+
+        A UBL document of another specification this service exchanges (`Specification`) is validated against that
+        one's official rules and sent the same way; it is no document for the FTA (`fta_state` `not_required`). Its
+        sender is a participant with that specification, never a `0235:` one.
 
         * The seller's endpoint (the buyer's, for self-billing) must be a registered participant of this company
           (`403` otherwise); in the sandbox, one of its sandbox participants.
@@ -295,7 +299,7 @@ paths:
         $ref: '#/components/requestBodies/Document'
       responses:
         '202':
-          description: Accepted and validated; sending and FTA reporting are queued.
+          description: Accepted and validated; sending and, for a document under FTA reporting, its report are queued.
           headers:
             X-Request-Id:
               $ref: '#/components/headers/X-Request-Id'
@@ -327,7 +331,7 @@ paths:
         '200':
           description: >-
             A repeat with the same `Idempotency-Key` and body: the document the first request stored, in its current
-            state (a stored document PINT AE refused is `422` again).
+            state (a stored document that was refused is `422` again).
           headers:
             X-Request-Id:
               $ref: '#/components/headers/X-Request-Id'
@@ -353,7 +357,7 @@ paths:
           $ref: '#/components/responses/UnsupportedMediaType'
         '422':
           description: >-
-            Refused. A document that PINT AE refuses is stored as `rejected` and answered with its view (`status`
+            Refused. A document that its specification's rules refuse is stored as `rejected` and answered with its view (`status`
             `rejected`, `errors`). A JSON document that cannot become UBL is `invalid_document` with `errors` and
             nothing is stored.
           headers:
@@ -715,7 +719,7 @@ paths:
       description: >-
         "We have it": for a received (`inbound`), `validated` document only (`409` for another state; `404` for a
         document this company sent, as for one it does not have). The sender then gets
-        the MLS `AP` at once. It is a statement to the sender, so it needs the write scope. No body.
+        the MLS `AP` at once (of another specification than PINT AE: if it asked for one). It is a statement to the sender, so it needs the write scope. No body.
         Acknowledging twice is fine.
       security:
         - clientKey: [documents:write]
@@ -905,7 +909,9 @@ paths:
       operationId: createParticipant
       summary: Claim a Peppol participant
       description: |
-        Claims the company's TIN as a Peppol participant: `0235:` and the first 10 digits of the TRN.
+        Claims the company's TIN as a Peppol participant: `0235:` and the first 10 digits of the TRN. Where the
+        operator exchanges other specifications than PINT AE, a company outside the UAE claims its own Peppol
+        identifier, with its `country` and `specifications`.
 
         * Production: `unverified` until the operator has checked that the company owns the TIN; then `pending`
           (the SML registration is queued), then `registered` (in our SMP and the Peppol SML) or `failed`. Only a
@@ -1053,7 +1059,7 @@ paths:
       operationId: lookupParticipant
       summary: Can a receiver get this document over Peppol?
       description: |
-        The verdict a sending job would reach: the receiver's endpoint for this PINT AE document type, and its
+        The verdict a sending job would reach: the receiver's endpoint for this document type, and its
         certificate valid, issued by the Peppol CA and not revoked. Through the Peppol SML the answer adds `smp`
         (the SMP the SML names) and `document_types` (every document type the receiver registered there).
 
@@ -1080,6 +1086,12 @@ paths:
             type: string
             enum: [invoice, credit_note, self_billing_invoice, self_billing_credit_note]
             default: invoice
+        - name: specification
+          in: query
+          description: One this service exchanges; by default the first of `PEPPOL_SPECIFICATIONS`, which is `pint-ae`
+            unless the operator changed it.
+          schema:
+            $ref: '#/components/schemas/Specification'
       responses:
         '200':
           description: The verdict.
@@ -1376,6 +1388,8 @@ paths:
         document: validation (a refused one is `rejected`, with MLS `RE` to the sender), the `document.received`
         webhook, the report to the simulated FTA, and the MLS `AP` once the company acknowledges it (`AB` after
         5 minutes otherwise, `MLS_GRACE_SECONDS`, default `300` s). A sender of `0235:1999999903` gets the report refused.
+        A document of another specification this service exchanges is not reported, and its MLS `AP` or `AB` is sent only
+        where the service asks for them (`MLS_TYPE=ALWAYS_SEND`, the default).
 
         With an `Idempotency-Key` a repeat is the same message again: `200` with the document it stored, never a
         second one.
@@ -2593,14 +2607,16 @@ components:
     Document:
       required: true
       description: >-
-        The PINT AE invoice or credit note as UBL 2.1 (`application/xml` or `text/xml`, UTF-8), or the JSON
-        document (`application/json`). At most `MAX_DOCUMENT_BYTES`.
+        The invoice or credit note as UBL 2.1 (`application/xml` or `text/xml`, UTF-8): PINT AE, or another
+        `Specification` this service exchanges; or the JSON document (`application/json`), always PINT AE. At most
+        `MAX_DOCUMENT_BYTES`.
       content:
         application/xml:
           schema:
             type: string
             description: >-
-              A UBL 2.1 Invoice or CreditNote following PINT AE (1.0.5, or the legacy 1.0.4). A complete example is
+              A UBL 2.1 Invoice or CreditNote following PINT AE (1.0.5, or the legacy 1.0.4), or another
+              `Specification` this service exchanges. A complete PINT AE example is
               `crates/asp/tests/fixtures/invoice.xml` in the repository.
         application/json:
           schema:
@@ -2973,6 +2989,7 @@ components:
             identifier: '0235:1001234567'
             name: Falcon Trading L.L.C
             country: AE
+            specifications: [pint-ae]
             status: unverified
             status_detail: null
             created_at: '2026-12-16T09:00:00.000000Z'
@@ -2993,6 +3010,7 @@ components:
                 identifier: '0235:1001234567'
                 name: Falcon Trading L.L.C
                 country: AE
+                specifications: [pint-ae]
                 status: registered
                 status_detail: 'sandbox: usable at once, never published to the SMP or the SML'
                 created_at: '2026-12-16T09:00:00.000000Z'
@@ -3082,7 +3100,7 @@ components:
         rule:
           type: string
           description: >-
-            The PINT AE rule id (`ibr-co-15`, `ibr-167-ae`), our own (`asp-ibt-034`), or for a JSON document
+            The rule id of the document's specification (`ibr-co-15`, `ibr-167-ae`), our own (`asp-ibt-034`), or for a JSON document
             `json-syntax`, `json-schema`, `json-value` or `json-total` (docs/JSON-INVOICES.md, "Errors").
         severity:
           type: string
@@ -3108,7 +3126,8 @@ components:
       description: >-
         The FTA report's state: `pending`, `reported` (handed to corner 5), then `accepted`, `rejected`, `withdrawn`
         (after a Withdraw TDD `TDT-006=W` is confirmed by corner 5) or `failed`; `not_required` for a refused document,
-        an international non-UAE inbound document, or when reporting is turned off.
+        an international non-UAE inbound document, a document of another specification than PINT AE, or when
+        reporting is turned off.
       enum: [pending, reported, accepted, rejected, failed, not_required, withdrawn]
     Document:
       type: object
@@ -3168,7 +3187,7 @@ components:
           format: date
         sender:
           type: string
-          description: The sender's participant id (`0235:…`); empty for a refused submission.
+          description: The sender's participant id (`0235:…` in the UAE); empty for a refused submission.
         receiver:
           type: string
           description: The receiver's participant id; empty for a refused submission.
@@ -3177,7 +3196,8 @@ components:
           description: The Peppol document type identifier; empty for a refused submission.
         pint_version:
           type: [string, 'null']
-          description: The PINT AE release the document satisfied (`1.0.5`, or the legacy `1.0.4`); `null` when refused.
+          description: The PINT AE release the document satisfied (`1.0.5`, or the legacy `1.0.4`); `null` when refused
+            or of another specification.
         errors:
           type: [array, 'null']
           description: Why it was refused; empty otherwise.
@@ -3243,7 +3263,8 @@ components:
         number:
           type: string
         uuid:
-          type: string
+          type: [string, 'null']
+          description: '`null` when the document has none (PINT AE always has one).'
         issue_date:
           type: string
           format: date
@@ -3285,24 +3306,41 @@ components:
     ClientScope:
       type: string
       enum: [documents:write, documents:read, participants:write, participants:read, webhooks:write, archive:read]
+    Specification:
+      type: string
+      description: >-
+        A Peppol billing specification by our name for it, of those the operator exchanges (`PEPPOL_SPECIFICATIONS`,
+        by default `pint-ae`, the UAE's, alone): Peppol BIS Billing 3.0, and PINT for the EU, Singapore,
+        Malaysia, Australia and New Zealand, and Japan.
+      enum: [pint-ae, bis-billing-3, pint-eu, pint-sg, pint-my, pint-aunz, pint-jp]
     NewParticipant:
       type: object
       required: [identifier, name]
       properties:
         identifier:
           type: string
-          description: '`0235:` and the company''s 10-digit TIN (it starts with 1): the UAE TIN scheme, Peppol code list 9.8.'
-          pattern: '^0235:1[0-9]{9}$'
+          description: >-
+            `0235:` and the company's 10-digit TIN (it starts with 1): the UAE TIN scheme, Peppol code list 9.8. For a
+            company outside the UAE, its identifier under another ISO 6523 scheme (`0192:991825827`).
+          pattern: '^(0235:1[0-9]{9}|(0([013-9][0-9]|2[0-24-9])[0-9]|023[0-46-9]|[1-9][0-9]{3}):[A-Za-z0-9._~-]{1,130})$'
         name:
           type: string
           description: 1 to 300 bytes after trimming, no control characters.
         country:
-          type: string
-          description: ISO 3166-1 alpha-2, any case.
-          default: AE
+          type: [string, 'null']
+          description: ISO 3166-1 alpha-2, any case. `AE` by default for a `0235:` participant; required for any other,
+            and not `AE`.
+        specifications:
+          type: [array, 'null']
+          minItems: 1
+          description: >-
+            The Peppol specifications the participant sends and receives, of those this service exchanges
+            (`PEPPOL_SPECIFICATIONS`). A `0235:` participant has `[pint-ae]`, always; any other names its own.
+          items:
+            $ref: '#/components/schemas/Specification'
     Participant:
       type: object
-      required: [id, identifier, name, country, status, status_detail, created_at]
+      required: [id, identifier, name, country, specifications, status, status_detail, created_at]
       properties:
         id:
           type: string
@@ -3313,6 +3351,10 @@ components:
           type: string
         country:
           type: string
+        specifications:
+          type: array
+          items:
+            $ref: '#/components/schemas/Specification'
         status:
           type: string
           description: >-
@@ -3914,12 +3956,19 @@ components:
       properties:
         identifier:
           type: string
-          pattern: '^0235:1[0-9]{9}$'
+          description: As in `NewParticipant`.
+          pattern: '^(0235:1[0-9]{9}|(0([013-9][0-9]|2[0-24-9])[0-9]|023[0-46-9]|[1-9][0-9]{3}):[A-Za-z0-9._~-]{1,130})$'
         name:
           type: string
         country:
-          type: string
-          default: AE
+          type: [string, 'null']
+          description: As in `NewParticipant`.
+        specifications:
+          type: [array, 'null']
+          minItems: 1
+          description: As in `NewParticipant`.
+          items:
+            $ref: '#/components/schemas/Specification'
         evidence:
           type: object
           description: For the operator who verifies the participant; at most 8 KiB, kept sealed.

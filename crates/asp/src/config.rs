@@ -4,6 +4,8 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use crate::spec::{PINT_AE, Spec};
+
 #[derive(Debug, thiserror::Error)]
 #[error("configuration: {0}")]
 pub struct ConfigError(pub String);
@@ -389,6 +391,10 @@ pub struct Config {
     pub peppol_reporting_receiver: String,
     pub mls_type: String,
     pub validator_url: Option<String>,
+    /// The specifications exchanged (`PEPPOL_SPECIFICATIONS`).
+    pub specifications: Vec<&'static Spec>,
+    /// Our own country: the sender's of our MLS and Peppol Reporting (`SERVICE_PROVIDER_COUNTRY`).
+    pub service_provider_country: String,
     /// Outbound calls may reach private and loopback addresses (test stage only: ALLOW_PRIVATE_NETWORK=true).
     pub allow_private_network: bool,
     pub http_timeout: Duration,
@@ -415,6 +421,7 @@ impl std::fmt::Debug for Config {
             .field("directory", &self.directory)
             .field("fta_c5_participant", &self.fta_c5_participant)
             .field("fta_reporting", &self.fta_reporting)
+            .field("specifications", &self.specifications.iter().map(|s| s.name).collect::<Vec<_>>())
             .field("enable_tdd_withdraw", &self.enable_tdd_withdraw)
             .field("cluster", &self.cluster)
             .finish_non_exhaustive()
@@ -517,8 +524,25 @@ impl Config {
             })
             .transpose()?
             .unwrap_or_default();
-        let fta_reporting = env.switch("FTA_REPORTING", true)?;
-        if !fta_reporting && stage == Stage::Production {
+        let specifications = crate::spec::parse_list(
+            var("PEPPOL_SPECIFICATIONS").as_deref().unwrap_or(PINT_AE.name).split(',').map(str::trim),
+        )
+        .map_err(|e| ConfigError(format!("PEPPOL_SPECIFICATIONS: {e}")))?;
+        // Every UAE duty comes with PINT AE; without it there is nothing to report.
+        let uae = specifications.contains(&&PINT_AE);
+        let validator_url = var("VALIDATOR_URL");
+        if service.takes_bodies() && validator_url.is_none() && specifications.iter().any(|s| !s.is_uae()) {
+            return Err(ConfigError(
+                "PEPPOL_SPECIFICATIONS other than pint-ae need VALIDATOR_URL: their official rules do not run here"
+                    .into(),
+            ));
+        }
+        let service_provider_country = var("SERVICE_PROVIDER_COUNTRY").unwrap_or_else(|| "AE".into());
+        if !crate::pint::codes::iso_country(&service_provider_country) {
+            return Err(ConfigError("SERVICE_PROVIDER_COUNTRY is an ISO 3166-1 alpha-2 code".into()));
+        }
+        let fta_reporting = env.switch("FTA_REPORTING", uae)?;
+        if !fta_reporting && uae && stage == Stage::Production {
             return Err(ConfigError("FTA_REPORTING=off is a test-stage setting; not allowed in production".into()));
         }
         let fta_c5_participant = var("FTA_C5_PARTICIPANT");
@@ -601,7 +625,9 @@ impl Config {
             },
             peppol_reporting_receiver: var("PEPPOL_REPORTING_RECEIVER").unwrap_or_else(|| "9925:be0848934496".into()),
             mls_type,
-            validator_url: var("VALIDATOR_URL"),
+            validator_url,
+            specifications,
+            service_provider_country,
             allow_private_network: flag("ALLOW_PRIVATE_NETWORK")?,
             http_timeout: secs(&env, "HTTP_TIMEOUT_SECS", 60)?,
             max_concurrent_requests: env.parsed("MAX_CONCURRENT_REQUESTS", 64)?,
@@ -1229,6 +1255,9 @@ mod tests {
             ("REQUEST_TIMEOUT_SECS", Some("31622401"), "REQUEST_TIMEOUT_SECS is at most"),
             ("TRANSMISSION_DEADLINE_BUSINESS_DAYS", Some("4000000000"), "at most 366"),
             ("FTA_REPORTING_DEADLINE_HOURS", Some("8785"), "at most 8784"),
+            ("FTA_REPORTING_DEADLINE_HOURS", Some("0"), "FTA_REPORTING_DEADLINE_HOURS must be above 0"),
+            ("TRANSMISSION_DEADLINE_BUSINESS_DAYS", Some("0"), "TRANSMISSION_DEADLINE_BUSINESS_DAYS must be above 0"),
+            ("FTA_C5_CONFIRMATION", Some("x"), "FTA_C5_CONFIRMATION is mls or receipt"),
             // Published or logged URLs: no credentials, no query; https where peers reach us in production.
             ("AP_PUBLIC_URL", Some("https://user:pw@ap.example.ae/as4"), "without credentials"),
             ("AP_PUBLIC_URL", Some("not a url"), "AP_PUBLIC_URL is not a URL"),
@@ -1241,6 +1270,9 @@ mod tests {
                 "OTEL_EXPORTER_OTLP_ENDPOINT",
             ),
             ("PEPPOL_DIRECTORY", Some("statc:/tmp/d.json"), "PEPPOL_DIRECTORY is sml"),
+            ("PEPPOL_SPECIFICATIONS", Some("pint-ae,bis"), "\"bis\" is not a specification"),
+            ("PEPPOL_SPECIFICATIONS", Some("pint-ae, bis-billing-3"), "need VALIDATOR_URL"),
+            ("SERVICE_PROVIDER_COUNTRY", Some("Norway"), "ISO 3166-1"),
         ];
         for (name, value, mentions) in cases {
             let mut m = base();
@@ -1250,6 +1282,24 @@ mod tests {
             };
             refused(&m, mentions);
         }
+    }
+
+    #[test]
+    fn the_fta_is_left_out_only_without_pint_ae() {
+        let mut m = base();
+        m.remove("FTA_C5_PARTICIPANT");
+        m.insert("PEPPOL_SPECIFICATIONS", "bis-billing-3,pint-sg".into());
+        // The services that check no document need no validation service.
+        assert!(!Config::from_lookup_for(&|n| m.get(n).cloned(), Service::Smp).unwrap().fta_reporting);
+        refused(&m, "need VALIDATOR_URL");
+        m.insert("VALIDATOR_URL", "https://validator.example/".into());
+        m.insert("SERVICE_PROVIDER_COUNTRY", "SG".into());
+        let c = load(&m).unwrap();
+        assert!(!c.fta_reporting && c.service_provider_country == "SG" && c.specifications.len() == 2);
+        m.insert("PEPPOL_SPECIFICATIONS", "bis-billing-3,pint-ae".into());
+        refused(&m, "FTA_C5_PARTICIPANT is required");
+        m.insert("FTA_REPORTING", "off".into());
+        refused(&m, "FTA_REPORTING=off is a test-stage setting");
     }
 
     #[test]

@@ -352,6 +352,54 @@ mod tests {
         assert!(instant("2026-01-01").is_some() && instant("2026-01-01+04:00").is_some());
     }
 
+    /// A correctly signed answer to another question, of another time, or of another kind is no answer.
+    #[test]
+    fn signed_metadata_answers_only_what_was_asked() {
+        let (smp, ap) = (
+            crate::testpki::self_signed_credentials("PSM000001"),
+            crate::testpki::self_signed_credentials("POP000001"),
+        );
+        let (p, d) = (Id::participant("0235:1000000001"), Id::new("busdox-docid-qns", "urn:x::X##c::2.1"));
+        let process = Id::new("cenbii-procid-ubl", "urn:p");
+        let ask = |xml: &str, p: &Id, d: &Id, process: &Id, now: &str| {
+            read_signed_metadata(xml, p, d, process, &|_| Ok(()), now).map(|e| e.url).map_err(|e| e.0)
+        };
+        let xml = signed_metadata_xml(&smp, &p, &d, std::slice::from_ref(&process), "https://ap.test/as4", &ap.cert);
+        let now = "2026-12-16T10:00:00Z";
+        assert_eq!(ask(&xml, &p, &d, &process, now).unwrap(), "https://ap.test/as4");
+        let other = Id::new("x", "y");
+        for (answer, why) in [
+            (ask(&xml, &other, &d, &process, now), "another participant"),
+            (ask(&xml, &p, &other, &process, now), "another document type"),
+            (ask(&xml, &p, &d, &other, now), "no active AS4 endpoint"),
+            (ask(&xml, &p, &d, &process, "today"), "bad current time"),
+            (ask("<x/>", &p, &d, &process, now), "not a SignedServiceMetadata"),
+            (ask(&xml.replace("https://ap.test/as4", "https://evil.test/"), &p, &d, &process, now), "digest mismatch"),
+            (
+                ask(&format!("<s:SignedServiceMetadata xmlns:s=\"{SMP_NS}\"/>"), &p, &d, &process, now),
+                "must hold ServiceMetadata and one Signature",
+            ),
+            (
+                read_signed_metadata(&xml, &p, &d, &process, &|_| Err("stranger".into()), now)
+                    .map(|e| e.url)
+                    .map_err(|e| e.0),
+                "stranger",
+            ),
+        ] {
+            let e = answer.expect_err(why);
+            assert!(e.contains(why), "{why}: {e}");
+        }
+        assert_eq!(service_group_doctypes("<x/>").unwrap_err().0, "not a ServiceGroup");
+        // Dates without a zone are UTC; an endpoint is active from the first moment up to, not at, the last.
+        let (at, day) = (instant("2026-12-16T10:00:00").unwrap(), |s: &str| Some(s.to_string()));
+        assert_eq!(Some(at), instant(now));
+        assert!(
+            active(day(now), day("2026-12-17"), at)
+                && !active(None, day(now), at)
+                && !active(day("2026-12-17"), None, at)
+        );
+    }
+
     #[test]
     fn naptr_targets() {
         assert_eq!(naptr_target("!^.*$!https://smp.example.ae!", false).unwrap(), "https://smp.example.ae");

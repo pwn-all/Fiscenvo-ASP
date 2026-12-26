@@ -141,6 +141,8 @@ fn database(db: &str) -> Vec<(&'static str, String)> {
 
 #[test]
 fn keygen_needs_no_configuration_and_prints_32_random_bytes() {
+    let (code, version, _) = run(&[], &["--version"]);
+    assert_eq!((code, version.trim()), (0, concat!("fiscenvo-asp ", env!("CARGO_PKG_VERSION"))));
     let (code, a, _) = run(&[], &["keygen"]);
     let (_, b, _) = run(&[], &["keygen"]);
     assert_eq!(code, 0);

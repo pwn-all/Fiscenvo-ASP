@@ -42,6 +42,22 @@ fn hooks(env: &Env, kind: &str, secret: &str) -> Vec<Value> {
         .collect()
 }
 
+/// One partner's requests in progress are bounded in the whole cluster; another partner's are not touched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partner_has_its_own_share_of_the_requests_in_progress() {
+    let env = need_db!(setup_with("pt_concurrency", |c| c.cluster.client_max_concurrent = 1).await);
+    let (partner, pkey) = env.partner("Desert ERP", false).await;
+    let (_, other) = env.partner("Oasis ERP", false).await;
+    let busy = format!("partner:{partner}");
+    let slot = fiscenvo_asp::limits::acquire(&env.st, &busy, 1, std::time::Duration::from_secs(60)).await.unwrap();
+    let (code, v) = env.get(&pkey, "/v1/partner/clients?status=active").await;
+    assert_eq!((code, v.to_string().contains("too many requests in progress for this partner")), (429, true), "{v}");
+    assert_eq!(env.get(&other, "/v1/partner/clients?status=active").await.0, 200);
+    drop(slot);
+    env.until("the share is free again", async || env.get(&pkey, "/v1/partner/clients?status=active").await.0 == 200)
+        .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_partner_manages_its_clients() {
     let env = need_db!(setup("pt_clients").await);
@@ -279,8 +295,7 @@ async fn usage_per_client_and_in_total() {
         assert_eq!(env.submit(k, &invoice(n), None).await.0, 202);
     }
     assert_eq!(env.submit(&ka, "<Invoice/>", None).await.0, 422);
-    let today = time::OffsetDateTime::now_utc().date();
-    let range = format!("from={today}&to={}", today.next_day().unwrap());
+    let range = common::around_now();
     let (code, u) = env.get(&pkey, &format!("/v1/partner/usage?{range}")).await;
     assert_eq!(code, 200, "{u}");
     // Test documents are counted apart: `total` is what a bill is made from.

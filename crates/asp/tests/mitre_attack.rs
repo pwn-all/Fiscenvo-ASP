@@ -825,9 +825,8 @@ async fn t1213_the_archive_gives_each_client_its_own_documents_only() {
         env.count("SELECT count(*) FROM documents WHERE direction = 'inbound'").await == 1
     })
     .await;
-    let today = time::OffsetDateTime::now_utc().date();
     let export = async |key: &str| {
-        let url = format!("{}/v1/archive/export?from={today}&to={}", env.api, today.next_day().unwrap());
+        let url = format!("{}/v1/archive/export?{}", env.api, common::around_now());
         let text = env.http.get(url).bearer_auth(key).send().await.unwrap().text().await.unwrap();
         text.lines()
             .map(|l| serde_json::from_str::<Value>(l).unwrap()["id"].as_str().unwrap().to_string())

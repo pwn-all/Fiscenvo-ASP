@@ -3,7 +3,9 @@
 Software that cannot write PINT AE UBL can send our JSON document instead. We check it, calculate the line
 amounts, the VAT breakdown and the totals, write the PINT AE UBL 2.1 document, and submit that UBL exactly as
 if you had sent it: the same validation, idempotency, duplicate checks, archive, Peppol sending and FTA
-reporting, with the same statuses and errors. The UBL is the tax record; the JSON is not kept.
+reporting, with the same statuses and errors. The UBL is the tax record; the JSON is not kept. The JSON document is
+PINT AE only: other specifications ([CONFIGURATION.md](CONFIGURATION.md#other-peppol-specifications-and-countries)) are
+submitted as UBL.
 
 Endpoints (reference in [API.md](API.md)):
 

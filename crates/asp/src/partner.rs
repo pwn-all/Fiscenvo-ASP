@@ -755,6 +755,7 @@ pub struct PartnerParticipant {
     identifier: String,
     name: String,
     country: Option<String>,
+    specifications: Option<Vec<String>>,
     evidence: Option<Value>,
 }
 
@@ -773,7 +774,8 @@ async fn add_participant(
     {
         return Err(ApiError::bad_request(format!("evidence is a JSON object of at most {MAX_EVIDENCE} bytes")));
     }
-    let np = NewParticipant { identifier: b.identifier, name: b.name, country: b.country };
+    let np =
+        NewParticipant { identifier: b.identifier, name: b.name, country: b.country, specifications: b.specifications };
     let actor = p.actor();
     let v =
         crate::api::create_participant(&st, c.0, c.2, np, b.evidence.as_ref(), Some((&actor, p.partner_id))).await?;
@@ -784,8 +786,8 @@ async fn add_participant(
 async fn participants(State(st): State<AppState>, p: Partner, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     p.require("clients:read")?;
     let c = owned(&st, &p, &id).await?;
-    let rows: Vec<(Uuid, String, String, String, String, Option<String>, time::OffsetDateTime)> = sqlx::query_as(
-        "SELECT id, value, name, country, status, status_detail, created_at FROM participants WHERE client_id = $1 ORDER BY created_at, id",
+    let rows: Vec<crate::api::ParticipantRow> = sqlx::query_as(
+        "SELECT id, value, name, country, status, status_detail, created_at, specifications FROM participants WHERE client_id = $1 ORDER BY created_at, id",
     )
     .bind(c.0)
     .fetch_all(&st.db)
@@ -1171,9 +1173,9 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String]) -> Result<String, St
                 .join("\n")
         }
         ("participant-pending", []) => {
-            let rows: Vec<(Uuid, String, String, Uuid, String, Option<Uuid>, Option<Vec<u8>>, time::OffsetDateTime)> =
+            let rows: Vec<(Uuid, String, String, Uuid, String, Option<Uuid>, Option<Vec<u8>>, time::OffsetDateTime, String, Vec<String>)> =
                 sqlx::query_as(
-                    "SELECT p.id, p.value, p.name, c.id, c.name, c.partner_id, p.evidence, p.created_at
+                    "SELECT p.id, p.value, p.name, c.id, c.name, c.partner_id, p.evidence, p.created_at, p.country, p.specifications
                        FROM participants p JOIN clients c ON c.id = p.client_id
                       WHERE p.status = 'unverified' ORDER BY p.created_at, p.id",
                 )
@@ -1181,15 +1183,16 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String]) -> Result<String, St
                 .await
                 .map_err(e)?;
             rows.iter()
-                .map(|(id, value, name, client, client_name, partner, evidence, at)| {
+                .map(|(id, value, name, client, client_name, partner, evidence, at, country, specifications)| {
                     let evidence = evidence
                         .as_ref()
                         .and_then(|b| st.vault.open_string(&format!("participant:{id}:evidence"), b).ok())
                         .unwrap_or_default();
                     let partner = partner.map(|p| p.to_string()).unwrap_or_else(|| "-".into());
                     format!(
-                        "{id}\t{value}\t{name}\tclient {client} ({client_name})\tpartner {partner}\t{}\tevidence {evidence}",
-                        crate::rfc3339(*at)
+                        "{id}\t{value}\t{name}\tclient {client} ({client_name})\tpartner {partner}\t{}\tevidence {evidence}\t{country}\t{}",
+                        crate::rfc3339(*at),
+                        specifications.join(",")
                     )
                 })
                 .collect::<Vec<_>>()

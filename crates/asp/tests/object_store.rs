@@ -95,6 +95,13 @@ async fn documents_and_evidence_live_sealed_in_the_object_store() {
     let (_, inbox) = env.get(&kb, "/v1/documents?direction=inbound").await;
     let bid = inbox["items"][0]["id"].as_str().unwrap().to_string();
     assert_ne!(key_of(&column(&env, &bid, "payload").await), key_of(&column(&env, &id, "payload").await));
+    // Evidence altered in the store is not handed out as evidence.
+    let key = key_of(&column(&env, &id, "receipt").await);
+    let mut raw = bucket.get(&key).await.unwrap();
+    *raw.last_mut().unwrap() ^= 1;
+    bucket.put(&key, raw).await.unwrap();
+    let (code, v) = env.get(&ka, &format!("/v1/documents/{id}/evidence?part=all")).await;
+    assert_eq!((code, v["error"].as_str()), (503, Some("storage_unavailable")), "{v}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -140,6 +147,16 @@ async fn an_object_store_outage_stores_nothing_and_inbound_senders_retry() {
     let (code, v) = env.submit(&ka, &invoice(1), None).await;
     assert_eq!((code, v["error"].as_str()), (503, Some("storage_unavailable")), "{v}");
     assert_eq!(env.count("SELECT count(*) FROM documents").await, 0);
+    let (_, pkey) = env.partner("Desert ERP", false).await;
+    let (_, key) = env.sandbox_client(&pkey, "Falcon Trading (test)").await;
+    let inbound = async |xml: String| {
+        let url = format!("{}/v1/sandbox/inbound", env.api);
+        let req = env.http.post(url).bearer_auth(&key).header("Content-Type", "application/xml").body(xml);
+        let res = req.send().await.unwrap();
+        (res.status().as_u16(), res.text().await.unwrap())
+    };
+    let (code, v) = inbound(invoice(3).replace("1007654321", "1001234567")).await;
+    assert!(code == 503 && v.contains("the storage is unavailable; nothing was stored"), "{code} {v}");
     let peer = peppol::testpki::self_signed_credentials("POP000222");
     let (code, _) = env
         .as4_send(&peer, &invoice_header(SELLER, BUYER, &Uuid::new_v4().to_string()), &invoice(2), &new_message_id())

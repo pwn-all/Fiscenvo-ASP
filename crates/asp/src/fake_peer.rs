@@ -152,10 +152,12 @@ async fn receive(State(p): State<FakePeer>, headers: HeaderMap, body: Bytes) -> 
         p.duplicates.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     } else if let Some(sbd) = sbd {
         p.received.lock().expect("lock").push(sbd.clone());
-        if let (Some(target), Ok((h, _))) = (p.confirm_to.clone(), sbdh::parse(&sbd))
+        // The verdict of now, whatever it is by the time the answer goes out.
+        let verdict = *p.verdict.lock().expect("lock");
+        if let (Some(target), Some(code), Ok((h, _))) = (p.confirm_to.clone(), verdict, sbdh::parse(&sbd))
             && h.document_type.value.contains("TaxData")
         {
-            tokio::spawn(confirm(p.clone(), target, h));
+            tokio::spawn(confirm(p.clone(), target, h, code));
         }
     }
     // Slow after taking the message: a sender that gives up now has delivered it without knowing.
@@ -167,8 +169,7 @@ async fn receive(State(p): State<FakePeer>, headers: HeaderMap, body: Bytes) -> 
 }
 
 /// Sends an MLS AP for a received TDD back to the reporter's access point.
-async fn confirm(p: FakePeer, (url, cert): (String, Cert), tdd: Header) {
-    let Some(code) = *p.verdict.lock().expect("lock") else { return };
+async fn confirm(p: FakePeer, (url, cert): (String, Cert), tdd: Header, code: Code) {
     let Ok(_turn) = p.sending.clone().acquire_owned().await else { return };
     let our_spid = crate::pipeline::spid_from_cn(&p.creds.cert.common_name().unwrap_or_default());
     let their_spid = crate::pipeline::spid_from_cn(&cert.common_name().unwrap_or_default());
@@ -237,4 +238,43 @@ async fn confirm(p: FakePeer, (url, cert): (String, Cert), tdd: Header) {
         wait = (wait * 2).min(std::time::Duration::from_secs(8));
     }
     tracing::warn!(reference = %m.reference, "confirmation not delivered");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tower::ServiceExt;
+
+    /// The switch the multi-host tests break corner 5 with.
+    #[tokio::test]
+    async fn a_fault_changes_what_it_names_and_nothing_else() {
+        let peer = FakePeer::new(peppol::testpki::self_signed_credentials("POP000773"), None);
+        let post = async |path: &str, body: String| {
+            let r = axum::http::Request::post(path).header("Content-Type", "application/json");
+            peer.clone()
+                .router()
+                .oneshot(r.body(axum::body::Body::from(body)).unwrap())
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        };
+        assert_eq!(post("/fault", r#"{"down":true,"delay_ms":7}"#.into()).await, 200);
+        let delay = || peer.delay_ms.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(post("/as4", "x".into()).await, 503);
+        for (verdict, now) in [
+            ("RE", Some(Code::Rejected)),
+            ("unknown", Some(Code::Rejected)),
+            ("AB", Some(Code::AcknowledgedOnly)),
+            ("none", None),
+            ("AP", Some(Code::Accepted)),
+        ] {
+            assert_eq!(post("/fault", format!(r#"{{"verdict":"{verdict}"}}"#)).await, 200);
+            assert_eq!((*peer.verdict.lock().unwrap(), delay()), (now, 7), "{verdict}");
+        }
+        assert_eq!(post("/as4", "x".into()).await, 503, "still down");
+        post("/fault", r#"{"down":false,"delay_ms":0}"#.into()).await;
+        assert_eq!(delay(), 0);
+        assert_ne!(post("/as4", "x".into()).await, 503);
+    }
 }

@@ -1036,6 +1036,128 @@ mod tests {
         ));
     }
 
+    /// Signs an edited envelope again, as a peer with its own idea of the profile would: every digest and the
+    /// signature value fit, only the content is wrong.
+    fn sign_again(soap: &str, creds: &Credentials, attachment: &[u8]) -> String {
+        let parsed = |soap: &str| {
+            let doc = Document::parse(soap).unwrap();
+            let sig = (0..doc.nodes.len()).find(|&i| doc.is(i, DS, "Signature")).unwrap();
+            let sig = dsig::parse(&doc, sig, Profile::As4).unwrap();
+            (doc, sig)
+        };
+        let (doc, sig) = parsed(soap);
+        let mut out = soap.to_string();
+        for r in &sig.references {
+            let digest = match &r.kind {
+                RefKind::Element { id, prefixes } => dsig::element_digest(&doc, doc.by_id(id)[0], prefixes),
+                _ => dsig::sha256(attachment),
+            };
+            out = out.replace(&dsig::b64(&r.digest), &dsig::b64(&digest));
+        }
+        let (doc, sig) = parsed(&out);
+        let value = dsig::b64(&dsig::sign(&dsig::signed_info_c14n(&doc, &sig), &creds.key));
+        out.replace(&dsig::b64(&sig.value), &value)
+    }
+
+    #[test]
+    fn a_trusted_peer_that_breaks_the_profile_is_refused() {
+        let (a, b) = (self_signed_credentials("POP000001"), self_signed_credentials("POP000002"));
+        let meta = UserMessage {
+            message_id: new_id("a.test"),
+            timestamp: now(),
+            conversation_id: "c".into(),
+            from_party: String::new(),
+            to_party: String::new(),
+            service: "s".into(),
+            service_type: "t".into(),
+            action: "a".into(),
+            original_sender: Id::participant("0235:1"),
+            final_recipient: Id::participant("0235:2"),
+        };
+        let sent = build_user_message(&a, &b.cert, &meta, b"<x/>", "a.test").unwrap();
+        let parts = mime::parse(&sent.content_type, &sent.body, 10).unwrap();
+        let soap = String::from_utf8(parts[0].body.clone()).unwrap();
+        let mut attachments = HashMap::from([("p".to_string(), parts[1].body.clone())]);
+        let gz = {
+            let renamed = soap.replace(parts[1].content_id.as_deref().unwrap(), "p");
+            decrypt(&envelope_parts(&renamed).unwrap(), &b, &mut attachments).unwrap();
+            attachments.remove("p").unwrap()
+        };
+        let receive_with = |limits: Limits, soap: String| {
+            let mut parts = parts.clone();
+            parts[0].body = sign_again(&soap, &a, &gz).into_bytes();
+            let (ct, body) = mime::build(&parts);
+            receive(&ct, &body, &b, &|_| Ok(()), limits)
+        };
+        // The element of the envelope that starts with `open`, up to its end tag.
+        let element = |open: &str, end: &str| {
+            let from = soap.find(open).unwrap_or_else(|| panic!("{open}"));
+            let to = from + soap[from..].find(end).unwrap() + end.len();
+            soap[from..to].to_string()
+        };
+        assert_eq!(receive_with(Limits::default(), soap.clone()).unwrap().sbd, b"<x/>", "unchanged");
+        let encrypted_key = element("<xenc:EncryptedKey ", "</xenc:EncryptedKey>");
+        let encrypted_data = element("<xenc:EncryptedData ", "</xenc:EncryptedData>");
+        let last_reference = {
+            let refs = element("<ds:Reference ", "</ds:SignedInfo>");
+            refs[refs.rfind("<ds:Reference ").unwrap()..].trim_end_matches("</ds:SignedInfo>").to_string()
+        };
+        let first_reference = element("<ds:Reference ", "</ds:Reference>");
+        let twice = |x: &str| x.repeat(2);
+        for (from, to, why) in [
+            (PARTY_TYPE, "urn:other", "From PartyId type must be"),
+            (ROLE_INITIATOR, "urn:other", "From Role must be"),
+            (ROLE_RESPONDER, "urn:other", "To Role must be"),
+            (">POP000001<", ">POP000009<", "not the signing certificate's CN"),
+            (">POP000002<", ">POP000009<", "not this access point"),
+            ("<eb:UserMessage>", "<eb:UserMessage mpc=\"urn:other\">", "default MPC"),
+            ("</eb:MessageInfo>", "<eb:RefToMessageId>x</eb:RefToMessageId></eb:MessageInfo>", "RefToMessageId is not"),
+            (AGREEMENT, "urn:other", "AgreementRef must be"),
+            ("name=\"finalRecipient\"", "name=\"originalSender\"", "originalSender given twice"),
+            ("name=\"finalRecipient\"", "name=\"other\"", "finalRecipient is required"),
+            (
+                "</eb:MessageProperties>",
+                "<eb:Property name=\"trackingIdentifier\">x</eb:Property></eb:MessageProperties>",
+                "trackingIdentifier",
+            ),
+            ("</eb:UserMessage>", "</eb:UserMessage><eb:SignalMessage/>", "exactly one UserMessage"),
+            ("href=\"cid:", "href=\"http:", "must be MIME attachments"),
+            ("<eb:PayloadInfo>", "<eb:PayloadInfo><eb:PartInfo href=\"cid:x\"/>", "exactly one payload"),
+            ("href=\"cid:", "href=\"cid:x", "is missing"),
+            (">application/gzip<", ">application/zip<", "unsupported CompressionType"),
+            ("\"/></S12:Envelope>", "\">x</S12:Body></S12:Envelope>", "Body must be empty"),
+            (&encrypted_key, "", "must be encrypted"),
+            (&encrypted_key, &twice(&encrypted_key), "more than one EncryptedKey"),
+            (&encrypted_data, &twice(&encrypted_data), "exactly one EncryptedData"),
+            ("DataReference URI=\"#ED-", "DataReference URI=\"#EK-", "must point at an EncryptedData"),
+            ("CipherReference URI=\"cid:", "CipherReference URI=\"http:", "must name an attachment"),
+            (&last_reference, "", "must cover the Body, eb:Messaging and every attachment"),
+            (&last_reference, &twice(&last_reference), "attachment is signed twice"),
+            (&first_reference, "", "must cover the Body, eb:Messaging and every attachment"),
+            (&first_reference, &twice(&first_reference), "element is signed twice"),
+        ] {
+            assert!(soap.contains(from), "{from}");
+            let refused = receive_with(Limits::default(), soap.replacen(from, to, 1)).expect_err(why).error;
+            assert!(refused.detail.contains(why), "{why}: {refused}");
+        }
+        // A payload sent as it is (the profile allows it) is held to the same size.
+        let compression = "<eb:Property name=\"CompressionType\">application/gzip</eb:Property>";
+        let plain =
+            soap.replace(compression, "").replace("MimeType=\"application/gzip\"", "MimeType=\"application/xml\"");
+        assert_eq!(receive_with(Limits::default(), plain.clone()).unwrap().sbd, gz);
+        let small = Limits { max_payload: gz.len() - 1, ..Limits::default() };
+        assert!(receive_with(small, plain).unwrap_err().error.detail.contains("payload too large"));
+        // Not signed, or signed twice over.
+        let signature = element("<ds:Signature ", "</ds:Signature>");
+        for (to, why) in [(String::new(), "not signed"), (twice(&signature), "more than one signature")] {
+            let mut parts = parts.clone();
+            parts[0].body = soap.replace(&signature, &to).into_bytes();
+            let (ct, body) = mime::build(&parts);
+            let refused = receive(&ct, &body, &b, &|_| Ok(()), Limits::default()).unwrap_err();
+            assert!(refused.error.detail.contains(why) && !refused.authenticated, "{}", refused.error);
+        }
+    }
+
     #[test]
     fn ebms_error_detail_and_ref_to_are_bounded() {
         let huge = "&".repeat(10_000);

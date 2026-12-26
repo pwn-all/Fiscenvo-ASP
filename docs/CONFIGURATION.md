@@ -64,7 +64,7 @@ Paths are paths inside the container. "Test" and "production" refer to `PEPPOL_S
 
 | Variable | Meaning | Format and default | Test vs production | How to verify |
 | -------- | ------- | ------------------ | ------------------ | ------------- |
-| `PEPPOL_STAGE` | Network | `test` or `production`; **required** (a forgotten variable must not mean "test stage") | Production enforces: CA files set, revocation on, FTA reporting on, https AP URL, no static directory, `FTA_C5_PARTICIPANT` set, SML registration configured (worker), private keys not world-readable, no test-stage flags. | Start-up refuses inconsistent settings with a message naming the variable. |
+| `PEPPOL_STAGE` | Network | `test` or `production`; **required** (a forgotten variable must not mean "test stage") | Production enforces: CA files set, revocation on, FTA reporting on and `FTA_C5_PARTICIPANT` set (with `pint-ae`), https AP URL, no static directory, SML registration configured (worker), private keys not world-readable, no test-stage flags. | Start-up refuses inconsistent settings with a message naming the variable. |
 | `PEPPOL_AP_CERT_PATH` | Our AP certificate, then its chain | PEM; the certificate's CN is our seat ID and the AS4 PartyId | Test certificate from the Peppol test CA; production from the production CA. | `openssl x509 -in FILE -noout -subject -issuer -dates`; CN must match `P[A-Z]{2}[0-9]{6}`. |
 | `PEPPOL_AP_KEY_PATH` | Its private key | unencrypted PKCS#8 PEM. From a `.p12`: `openssl pkcs12 -in ap.p12 -nocerts -nodes \| openssl pkcs8 -topk8 -nocrypt -out ap.key` | Mount read-only, owner-only: production refuses to start when every user can read it. | Start-up checks the key matches the certificate. |
 | `AP_PUBLIC_URL` | Our AS4 endpoint as published in our SMP | `https://ap.example.ae/as4` (port 443); no credentials, query or fragment | Must be https in production. | It appears in our SignedServiceMetadata; the Testbed's receiving tests post to it. |
@@ -117,8 +117,8 @@ Every participant SOAPAction includes nine spaces before the colon. The SMP acti
 
 | Variable | Meaning | Format and default | Test vs production | How to verify |
 | -------- | ------- | ------------------ | ------------------ | ------------- |
-| `FTA_C5_PARTICIPANT` | The FTA's corner-5 service provider on Peppol; Tax Data Documents are sent there and its SPID is the TDD `ReceivingParty` | `0242:<SPID>` (official value `0242:000773` per UAE DCTCE SA 1.0.5 §13.5) | Required in production; override for testbed/sandbox environments as instructed by the MoF. | Documents reach `fta_state: reported` (AS4 receipt from C5); `accepted` once C5's MLS arrives. |
-| `FTA_REPORTING` | Report Tax Data Documents | `on` (default) / `off`; anything else refuses to start | `off` only in the test stage (production refuses to start). | – |
+| `FTA_C5_PARTICIPANT` | The FTA's corner-5 service provider on Peppol; Tax Data Documents are sent there and its SPID is the TDD `ReceivingParty` | `0242:<SPID>` (official value `0242:000773` per UAE DCTCE SA 1.0.5 §13.5) | Required in production (with `pint-ae`); override for testbed/sandbox environments as instructed by the MoF. | Documents reach `fta_state: reported` (AS4 receipt from C5); `accepted` once C5's MLS arrives. |
+| `FTA_REPORTING` | Report Tax Data Documents | `on` (default) / `off`; anything else refuses to start. Without `pint-ae` in `PEPPOL_SPECIFICATIONS` the default is `off` | `off` only in the test stage (production refuses to start), or without `pint-ae`. | – |
 | `ENABLE_TDD_WITHDRAW` | Automatically enqueue Withdraw Tax Data Document (`TDT-006=W`, `report_withdraw`) jobs when C3 rejects an outbound document after TDD submission | `on` / `true` (default) or `off` / `false`; anything else refuses to start | Keep `true` in steady-state production. Set `false` only while rolling from a pre-PASR (migration `0026`) release so legacy `asp-worker` replicas cannot dead-letter `report_withdraw` jobs; when `false`, `tdd_withdraw_requested_at` is still recorded (`asp_fta_reports_overdue` flags it if left disabled) and `fiscenvo-asp document-retry` queues the withdrawal once re-enabled. | C3 MLS `RE` on a reported outbound invoice queues `report_withdraw` when `true`, or records a deferred note and `tdd_withdraw_requested_at` when `false`. |
 | `REPORT_ONLY_ENDPOINTS` | Predefined / substitute buyer endpoints reported to the FTA (`TDT-011=INP`) without Peppol C2→C3 exchange (UAE DCTCE SA 1.0.5 §5.2, §13.4) | comma-separated; default `0235:9900000097,0235:9900000098,0235:9900000099` (`97` deemed supply `X1XXXXXX`, `98` buyer not subject to UAE e-invoicing, `99` non-Peppol exports `XXXXXXX1`); set empty or `none` to disable | – | Such documents stay `validated`, send TDD with `TDT-011=INP`, and become `delivered` once reported. |
 | `FTA_C5_CONFIRMATION` | How corner 5 confirms a Tax Data Document: `mls` = with a Peppol MLS (standard per UAE DCTCE SA 1.0.5 §3.2; AS4 receipt means `reported`, MLS means `accepted`/`rejected`/`withdrawn`); `receipt` = its signed AS4 receipt is the confirmation (`accepted`/`withdrawn` at once; a subsequent MLS `RE` still turns `accepted` into `rejected`) | `mls` (default) / `receipt` | Production requires `mls`; `receipt` is refused in production and intended only for test environments without a corner-5 MLS responder. | `fta_state` after the report job; the event says which. |
@@ -135,7 +135,7 @@ the FTA provides them.
 | Variable | Meaning | Format and default | How to verify |
 | -------- | ------- | ------------------ | ------------- |
 | `PEPPOL_REPORTING_RECEIVER` | Where the monthly TSR and EUSR go | default `9925:be0848934496` (OpenPeppol) | `fiscenvo-asp report-preview YYYY-MM`; `peppol_reports.sent_at`. |
-| `VALIDATOR_URL` | Optional second validation stage with the official XSD and Schematron (docs/ARCHITECTURE.md, "Validation"); the operator's own service, so it may be on a private network | an http(s) URL without credentials (checked at start); `POST` XML → `{"errors":[{"rule","severity","message"}]}` (answer at most 4 MiB). When it cannot answer, submissions get `503` and inbound messages HTTP 503 (the sender retries): an outage never rejects a document. | A known-bad document is rejected with the official rule id. |
+| `VALIDATOR_URL` | Optional second validation stage with the official XSD and Schematron (docs/ARCHITECTURE.md, "Validation"); the operator's own service, so it may be on a private network | an http(s) URL without credentials (checked at start); `POST` XML with `?pint=<PINT AE release>` → `{"errors":[{"rule","severity","message"}]}` (answer at most 4 MiB). When it cannot answer, submissions get `503` and inbound messages HTTP 503 (the sender retries): an outage never rejects a document. | A known-bad document is rejected with the official rule id. |
 | `ALLOW_PRIVATE_NETWORK` | Let outbound calls (AS4, SMP, CRL, SML, webhooks) reach loopback and private addresses, and webhooks use http | `true` only in the test stage (refused in production); default `false`: every outbound call to an address someone else chose must resolve to public addresses only (checked at connection time, so DNS rebinding does not help). With `true`, SML NAPTR records may also point at plain-http SMPs. | Development stacks where peers run on a private network. | `GET /v1/lookup` for an SMP that publishes a private endpoint answers "not a public address". |
 
 ### PINT AE versions
@@ -143,6 +143,42 @@ the FTA provides them.
 | Variable | Meaning | Format and default | Test vs production | How to verify |
 | -------- | ------- | ------------------ | ------------------ | ------------- |
 | `PINT_AE_VERSIONS` | The PINT AE releases accepted for submitted and received documents. Each document is checked against them, current first, and recorded with the first one it satisfies (`pint_version` in the API and the archive); it is refused only when it fails all of them, with the rule ids of the first one tried. The supported releases are listed in one place, `asp::pint::VERSIONS` (current first); see [ARCHITECTURE.md](ARCHITECTURE.md), "PINT AE versions". | comma-separated; default `1.0.5,1.0.4` (current and legacy) | Same. Drop the legacy version once the UAE Peppol Authority ends its transition. | A 1.0.4-only document is answered `pint_version: "1.0.4"`; with `PINT_AE_VERSIONS=1.0.5` it is refused with `ibr-…` rule ids. |
+
+### Other Peppol specifications and countries
+
+By default the service is a UAE service provider's: participants of scheme `0235`, PINT AE documents. These settings
+add participants of other countries and the specifications they exchange. Give every service the same values.
+
+| Variable | Meaning | Format and default | How to verify |
+| -------- | ------- | ------------------ | ------------- |
+| `PEPPOL_SPECIFICATIONS` | The specifications sent and received. Any but `pint-ae` needs `VALIDATOR_URL` (the services that check documents refuse to start without it) | comma-separated; default `pint-ae`. Also `bis-billing-3`, `pint-eu`, `pint-sg`, `pint-my`, `pint-aunz`, `pint-jp` (identifiers of the OpenPeppol code list 9.8, `asp::spec`) | `GET /v1/lookup?participant=…&specification=bis-billing-3`; a participant's ServiceGroup at our SMP lists its own document types only. |
+| `SERVICE_PROVIDER_COUNTRY` | Your own country: the sender's country (`COUNTRY_C1`) of the MLS and Peppol Reporting messages you send, and the receiver's of the MLS you get | ISO 3166-1 alpha-2, upper case; default `AE` | `fiscenvo-asp report-preview YYYY-MM` of a month in which an MLS came in since: its `ReceiverCountry` in the TSR. |
+
+* **Validation.** Only PINT AE's rules run in this software. A document of another specification is checked for the
+  UBL 2.1 structure, its process and its issuer, then sent to
+  `VALIDATOR_URL?customization=<CustomizationID, percent-encoded>`. The service there runs the official artefacts of
+  that specification and answers `200` with `{"customization":"<the same CustomizationID>","errors":[…]}`. Any other
+  status, or an answer without the same `customization`, counts as an outage (`503`, the sender retries): rules that
+  were not run accept nothing. An error refuses the document unless its `severity` is `warning`, `warn`,
+  `information` or `info`. With `pint-ae` listed too, the same service checks PINT AE documents (`?pint=…`, above).
+* **Participants.** `POST /v1/participants` takes an identifier of any scheme participants register under (Peppol
+  code list 9.8), with `country` and `specifications`; the operator verifies it like a UAE one. They are compared
+  without regard to case by the database, whose locale must not be Turkish or Azeri (`lower('I')` is `i`). The SMP publishes, and the access point
+  accepts, the participant's own specifications only.
+* **The UAE's rules stay.** A `0235:` participant exchanges PINT AE and nothing else, a document of another
+  specification with a UAE seller or issuer is refused (`asp-uae-issuer`), and every production check
+  (`FTA_REPORTING`, `FTA_C5_PARTICIPANT`, `MLS_TYPE`) applies while `pint-ae` is listed. Without `pint-ae` the services
+  refuse to start on a database that ever had a UAE participant (its reports may still need a retry or a withdrawal;
+  a sandbox account's is no such participant) and while a report job is open.
+* **Not included**, because they need tax reporting, clearance or rules of their own: Oman, Slovakia, Nigeria, Taiwan, France,
+  Poland, and national CIUS and extensions (XRechnung, …). This software reports to the FTA only. `RETENTION_YEARS`
+  (at least 7) applies to their tax records as to the UAE's: check your countries' law.
+* **Singapore and Malaysia: the exchange only.** Nothing here sends invoice data to Singapore's IRAS
+  ([GST InvoiceNow Requirement](https://www.iras.gov.sg/taxes/goods-services-tax-(gst)/gst-invoicenow-requirement), in
+  phases since 1 November 2025) or has an invoice validated by Malaysia's IRBM (MyInvois) before it goes out. Companies
+  with those duties need another service for them.
+* **Turning it on.** Migrate, roll every service to this release, then set the variables everywhere
+  ([DEPLOYMENT.md](DEPLOYMENT.md)).
 
 ### Scaling: services, database, queue, storage, caches, limits
 

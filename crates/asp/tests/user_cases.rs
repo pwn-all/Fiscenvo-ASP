@@ -727,7 +727,7 @@ async fn the_archive_export_holds_each_clients_own_documents_with_report_receipt
             (res.status().as_u16(), res.text().await.unwrap())
         }
     };
-    let range = format!("from={today}&to={}", today.next_day().unwrap());
+    let range = common::around_now();
     let (code, a) = export(ka.clone(), range.clone()).await;
     assert_eq!(code, 200);
     let lines: Vec<Value> = a.lines().map(|l| serde_json::from_str(l).unwrap()).collect();

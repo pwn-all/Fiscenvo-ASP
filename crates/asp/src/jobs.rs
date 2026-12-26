@@ -168,7 +168,7 @@ pub async fn fence_done(conn: &mut Conn, job: &Job) -> Result<(), sqlx::Error> {
     if done.rows_affected() == 1 { Ok(()) } else { Err(sqlx::Error::RowNotFound) }
 }
 
-/// All job kinds handled by this binary; [`claim`] and [`abandoned`] filter by this list so an older worker
+/// All job kinds handled by this binary; [`claim`] and [`abandoned`] filter by this list ([`job_kinds`]) so an older worker
 /// during a rolling upgrade never claims or dead-letters a job kind introduced by a newer release.
 pub const KNOWN_JOB_KINDS: &[&str] = &[
     "send",
@@ -182,6 +182,13 @@ pub const KNOWN_JOB_KINDS: &[&str] = &[
     "sim_mls",
     "sim_fta",
 ];
+
+/// Those of them this worker takes: without PINT AE (a rollout that is turning it on) the reports wait for a worker
+/// that knows the FTA.
+fn job_kinds(st: &AppState) -> Vec<&'static str> {
+    let uae = st.cfg.specifications.contains(&&crate::spec::PINT_AE);
+    KNOWN_JOB_KINDS.iter().copied().filter(|k| uae || !k.starts_with("report")).collect()
+}
 
 /// Claims up to `n` due jobs: lanes (priority, client) in priority order and by their oldest due job, each lane
 /// at most its share of `n`; locked rows are skipped, so concurrent workers never claim the same job. A job
@@ -221,7 +228,7 @@ pub async fn claim(st: &AppState, n: i64) -> Result<Vec<Job>, sqlx::Error> {
     )
     .bind(n)
     .bind(st.cfg.cluster.job_lease.as_secs_f64())
-    .bind(KNOWN_JOB_KINDS)
+    .bind(job_kinds(st))
     .fetch_all(&st.db)
     .await?;
     Ok(rows
@@ -247,7 +254,7 @@ async fn abandoned(st: &AppState) -> Result<(), sqlx::Error> {
           WHERE done_at IS NULL AND kind = ANY($1) AND attempts >= max_attempts AND locked_until < now()
           LIMIT 16 FOR UPDATE SKIP LOCKED",
     )
-    .bind(KNOWN_JOB_KINDS)
+    .bind(job_kinds(st))
     .fetch_all(&mut *tx)
     .await?;
     let mut woke = false;
@@ -815,6 +822,7 @@ struct Doc {
     mls_rejected: bool,
     kind: String,
     sender: String,
+    sender_country: Option<String>,
     receiver: String,
     doctype: String,
     process: String,
@@ -855,6 +863,7 @@ struct Row {
     mls_rejected: bool,
     kind: String,
     sender: String,
+    sender_country: Option<String>,
     receiver: String,
     doctype: String,
     process: String,
@@ -887,7 +896,7 @@ struct Row {
 
 async fn load(st: &AppState, id: Uuid) -> Result<Doc, Outcome> {
     let row: Option<Row> = sqlx::query_as(
-        "SELECT direction, state, report_only, mls_rejected, kind, sender, receiver, doctype, process,
+        "SELECT direction, state, report_only, mls_rejected, kind, sender, sender_country, receiver, doctype, process,
                 sbdh_instance_id, payload, tdd, tdd_instance_id, tdd_attempt, tdd_peer_ap, tdd_dispatched_at,
                 tdd_withdraw, tdd_withdraw_instance_id, tdd_withdraw_attempt, tdd_withdraw_peer_ap,
                 tdd_withdraw_dispatched_at, acknowledged_at, created_at, peer_ap, mls_to,
@@ -928,6 +937,7 @@ async fn load(st: &AppState, id: Uuid) -> Result<Doc, Outcome> {
         mls_rejected: r.mls_rejected,
         kind: r.kind,
         sender: r.sender,
+        sender_country: r.sender_country,
         receiver: r.receiver,
         doctype: r.doctype,
         process: r.process,
@@ -1031,17 +1041,21 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
     let (ns, root) =
         if d.kind == "credit_note" { (ubl::CREDIT_NOTE_NS, "CreditNote") } else { (ubl::INVOICE_NS, "Invoice") };
     // A database error is a retry, never a guess (the country goes into the envelope and the Peppol statistics).
-    let country: Option<(String,)> =
-        // The verified participant (one at most: participants_value), never an unverified claim or a sandbox one.
-        match sqlx::query_as("SELECT country FROM participants WHERE lower(value) = lower($1) AND status NOT IN ('deleted', 'unverified', 'sandbox')")
-            .bind(&d.sender)
-            .fetch_optional(&st.db)
-            .await
-        {
-            Ok(c) => c,
-            Err(e) => return db(e),
-        };
-    let country = country.map(|c| c.0).unwrap_or_else(|| "AE".into());
+    let country = match d.sender_country {
+        Some(country) => country,
+        // Submitted before migration 0035: the verified participant (one at most: participants_value), never an
+        // unverified claim or a sandbox one.
+        None => {
+            match sqlx::query_scalar("SELECT country FROM participants WHERE lower(value) = lower($1) AND status NOT IN ('deleted', 'unverified', 'sandbox')")
+                .bind(&d.sender)
+                .fetch_optional(&st.db)
+                .await
+            {
+                Ok(country) => country.unwrap_or_else(|| "AE".into()),
+                Err(e) => return db(e),
+            }
+        }
+    };
     let delivered = match load_acceptance(st, (id, "document")).await {
         Ok(Some(delivered)) => delivered,
         Ok(None) => {
@@ -2154,7 +2168,7 @@ async fn send_mls(st: &AppState, job: &Job) -> Outcome {
                 mls::AR_NS,
                 "2.1",
                 "ApplicationResponse",
-                "AE",
+                &st.cfg.service_provider_country,
                 None,
             );
             let sbd = sbdh::wrap(&h, &xml).into_bytes();
@@ -2188,7 +2202,7 @@ async fn send_mls(st: &AppState, job: &Job) -> Outcome {
             &delivered.peer,
             &mls::document_type(),
             &mls::process(),
-            Some("AE"),
+            Some(&st.cfg.service_provider_country),
             None,
         )
         .await?;
@@ -2249,7 +2263,7 @@ async fn smp(st: &AppState, job: &Job, create: bool) -> Outcome {
         tracing::info!(%participant, status, "SML job no longer wanted");
         return Outcome::Done;
     }
-    if let Err((retry, m)) = crate::sandbox::sml_guard(st, participant).await {
+    if let Err((retry, m)) = crate::sandbox::sml_guard(st, &st.db, participant, create).await {
         return if retry { Outcome::Retry(m) } else { Outcome::Fail(m) };
     }
     match crate::sml::manage(st, create, &Id::participant(&value)).await {

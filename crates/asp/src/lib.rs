@@ -30,6 +30,7 @@ pub mod s3;
 pub mod sandbox;
 pub mod server;
 pub mod sml;
+pub mod spec;
 pub mod tdd;
 pub mod trace;
 pub mod transport;
@@ -476,6 +477,23 @@ async fn check_schema(db: &PgPool) -> Result<(), String> {
     Ok(())
 }
 
+/// Without PINT AE nothing is reported to the FTA, nor resubmitted or withdrawn there: refused on a database that
+/// ever had a UAE participant (its row stays when it is removed), and while a sandbox report waits for a worker.
+async fn no_uae_duties(db: &PgPool) -> Result<(), String> {
+    let uae: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM participants p JOIN clients c ON c.id = p.client_id
+                         WHERE 'pint-ae' = ANY(p.specifications) AND NOT c.sandbox)
+             OR EXISTS (SELECT 1 FROM jobs WHERE done_at IS NULL AND kind IN ('report', 'report_withdraw'))",
+    )
+    .fetch_one(db)
+    .await
+    .map_err(|e| format!("UAE participants check: {e}"))?;
+    if uae {
+        return Err("PEPPOL_SPECIFICATIONS leaves out pint-ae, but this database has or had UAE participants, whose documents may still need the FTA, or open report jobs: keep pint-ae".into());
+    }
+    Ok(())
+}
+
 impl AppState {
     /// Connects for `service`. The all-in-one process and `fiscenvo-asp migrate` apply the migrations (sqlx
     /// takes a lock, so concurrent starts are safe; through PgBouncer run `migrate` against the database
@@ -498,6 +516,9 @@ impl AppState {
             }
         } else {
             check_schema(&db).await?;
+        }
+        if !cfg.specifications.contains(&&spec::PINT_AE) && !matches!(service, Service::Migrate | Service::Cli) {
+            no_uae_duties(&db).await?;
         }
         let read_db = match &cfg.cluster.database_read_url {
             Some(url) => pool(&url.0, &cfg.cluster).await?,

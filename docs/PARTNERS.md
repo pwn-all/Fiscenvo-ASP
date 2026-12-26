@@ -131,7 +131,7 @@ revocation is in the audit log and goes to your webhook (`key.created`, `key.rev
 
 | Call | Scope | |
 | ---- | ----- | - |
-| `POST /v1/partner/clients/{id}/participants` `{"identifier":"0235:<TIN>","name":"…","country":"AE","evidence":{…}}` | clients:write | `201`. A production client's participant is `unverified` until the operator verifies it; a sandbox client's is usable at once. `evidence` is optional: a JSON object of at most 8 KiB, kept sealed, for the operator. |
+| `POST /v1/partner/clients/{id}/participants` `{"identifier":"0235:<TIN>","name":"…","country":"AE","evidence":{…}}` | clients:write | `201`. A production client's participant is `unverified` until the operator verifies it; a sandbox client's is usable at once. `evidence` is optional: a JSON object of at most 8 KiB, kept sealed, for the operator. A company outside the UAE: its own identifier, `country` and `specifications` ([API.md](API.md#participants)). |
 | `GET /v1/partner/clients/{id}/participants` | clients:read | Every participant with its `status` and `status_detail`, removed and refused ones too. |
 
 Statuses: `unverified` (waiting for the operator) → `pending` (verified; the SML registration is queued) →

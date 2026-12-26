@@ -322,7 +322,7 @@ async fn api3_answers_expose_only_documented_properties() {
     let (_, parts) = env.get(&ka, "/v1/participants").await;
     assert_eq!(
         keys(&parts["items"][0]),
-        ["country", "created_at", "id", "identifier", "name", "status", "status_detail"]
+        ["country", "created_at", "id", "identifier", "name", "specifications", "status", "status_detail"]
     );
     // The webhook secret is shown once, never again.
     let (_, w) = env.call(&ka, M::PUT, "/v1/webhook", Some(json!({"url": "https://a.example/h"}))).await;

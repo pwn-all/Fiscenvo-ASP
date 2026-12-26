@@ -249,6 +249,8 @@ pub fn config(ap_cert: &str, ap_key: &str, as4_endpoint: &str, directory_path: &
         peppol_reporting_receiver: "9925:be0848934496".into(),
         mls_type: "ALWAYS_SEND".into(),
         validator_url: None,
+        specifications: vec![&fiscenvo_asp::spec::PINT_AE],
+        service_provider_country: "AE".into(),
         allow_private_network: true,
         http_timeout: Duration::from_secs(20),
         max_concurrent_requests: 64,
@@ -493,7 +495,7 @@ impl Env {
     /// A participant the operator has verified and the SML has registered.
     pub async fn registered(&self, client: Uuid, value: &str) -> Uuid {
         let id = Uuid::new_v4();
-        sqlx::query("INSERT INTO participants (id, client_id, scheme, value, name, status) VALUES ($1, $2, '0235', $3, 'Test company', 'registered')")
+        sqlx::query("INSERT INTO participants (id, client_id, scheme, value, name, status) VALUES ($1, $2, split_part($3, ':', 1), $3, 'Test company', 'registered')")
             .bind(id)
             .bind(client)
             .bind(value)
@@ -672,4 +674,67 @@ pub fn new_message_id() -> String {
 pub fn ebms_code(body: &str) -> Option<String> {
     let i = body.find("errorCode=\"")? + "errorCode=\"".len();
     Some(body[i..i + body[i..].find('"')?].to_string())
+}
+
+/// A Norwegian and an Austrian participant (schemes 0192 and 9914).
+pub const NO_SELLER: &str = "0192:991825827";
+pub const AT_BUYER: &str = "9914:ATU12345678";
+pub const BIS3: &str = "urn:cen.eu:en16931:2017#compliant#urn:fdc:peppol.eu:2017:poacc:billing:3.0";
+
+/// A BIS Billing 3 invoice as its official rules accept it: UBL 2.1 without a UUID, in euro.
+pub fn bis_invoice(n: u32, seller: &str, buyer: &str) -> String {
+    let party = |role: &str, id: &str, country: &str, vat_id: &str| {
+        let (scheme, value) = id.split_once(':').unwrap();
+        format!(
+            "<cac:{role}><cac:Party><cbc:EndpointID schemeID=\"{scheme}\">{value}</cbc:EndpointID>\
+             <cac:PostalAddress><cac:Country><cbc:IdentificationCode>{country}</cbc:IdentificationCode></cac:Country></cac:PostalAddress>\
+             <cac:PartyTaxScheme><cbc:CompanyID>{vat_id}</cbc:CompanyID><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:PartyTaxScheme>\
+             <cac:PartyLegalEntity><cbc:RegistrationName>{role}</cbc:RegistrationName></cac:PartyLegalEntity></cac:Party></cac:{role}>"
+        )
+    };
+    let vat = "<cbc:ID>Z</cbc:ID><cbc:Percent>0</cbc:Percent><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme>";
+    format!(
+        "<Invoice xmlns=\"urn:oasis:names:specification:ubl:schema:xsd:Invoice-2\" xmlns:cac=\"{}\" xmlns:cbc=\"{}\">\
+         <cbc:CustomizationID>{BIS3}</cbc:CustomizationID><cbc:ProfileID>urn:fdc:peppol.eu:2017:poacc:billing:01:1.0</cbc:ProfileID>\
+         <cbc:ID>NO-{n}</cbc:ID><cbc:IssueDate>2026-12-15</cbc:IssueDate><cbc:DueDate>2027-01-15</cbc:DueDate><cbc:InvoiceTypeCode>380</cbc:InvoiceTypeCode>\
+         <cbc:DocumentCurrencyCode>EUR</cbc:DocumentCurrencyCode><cbc:BuyerReference>r</cbc:BuyerReference>{}{}\
+         <cac:TaxTotal><cbc:TaxAmount currencyID=\"EUR\">0.00</cbc:TaxAmount><cac:TaxSubtotal><cbc:TaxableAmount currencyID=\"EUR\">100.00</cbc:TaxableAmount>\
+         <cbc:TaxAmount currencyID=\"EUR\">0.00</cbc:TaxAmount><cac:TaxCategory>{vat}</cac:TaxCategory></cac:TaxSubtotal></cac:TaxTotal>\
+         <cac:LegalMonetaryTotal><cbc:LineExtensionAmount currencyID=\"EUR\">100.00</cbc:LineExtensionAmount>\
+         <cbc:TaxExclusiveAmount currencyID=\"EUR\">100.00</cbc:TaxExclusiveAmount><cbc:TaxInclusiveAmount currencyID=\"EUR\">100.00</cbc:TaxInclusiveAmount>\
+         <cbc:PayableAmount currencyID=\"EUR\">100.00</cbc:PayableAmount></cac:LegalMonetaryTotal>\
+         <cac:InvoiceLine><cbc:ID>1</cbc:ID><cbc:InvoicedQuantity unitCode=\"C62\">1</cbc:InvoicedQuantity><cbc:LineExtensionAmount currencyID=\"EUR\">100.00</cbc:LineExtensionAmount>\
+         <cac:Item><cbc:Name>i</cbc:Name><cac:ClassifiedTaxCategory>{vat}</cac:ClassifiedTaxCategory></cac:Item>\
+         <cac:Price><cbc:PriceAmount currencyID=\"EUR\">100.00</cbc:PriceAmount></cac:Price></cac:InvoiceLine></Invoice>",
+        fiscenvo_asp::ubl::CAC,
+        fiscenvo_asp::ubl::CBC,
+        party("AccountingSupplierParty", seller, "NO", "NO991825827MVA"),
+        party("AccountingCustomerParty", buyer, "AT", "ATU12345678"),
+    )
+}
+
+/// PINT AE and BIS Billing 3, with a validation service that has the rules of what the document says it is: it refuses one
+/// that holds `REFUSE`, names no specification for one that holds `UNNAMED`, another for `MISNAMED`, and only takes
+/// `ACCEPTED` in (202).
+pub async fn international() -> impl FnOnce(&mut Config) {
+    let (l, url) = bind().await;
+    let validate = |axum::extract::RawQuery(q): axum::extract::RawQuery, body: String| async move {
+        let q = q.unwrap_or_default();
+        let asked = url::form_urlencoded::parse(q.as_bytes()).find(|(k, _)| k == "customization");
+        let named = match asked {
+            Some((_, v)) if !body.contains(&format!("<cbc:CustomizationID>{v}</cbc:CustomizationID>")) => None,
+            Some((_, v)) if body.contains("MISNAMED") => Some(format!("{v}#other")),
+            Some((_, v)) if !body.contains("UNNAMED") => Some(v.into_owned()),
+            _ => None,
+        };
+        let errors = if body.contains("REFUSE") { json!([{ "rule": "BR-01", "message": "m" }]) } else { json!([]) };
+        let status =
+            if body.contains("ACCEPTED") { axum::http::StatusCode::ACCEPTED } else { axum::http::StatusCode::OK };
+        (status, axum::Json(json!({ "errors": errors, "customization": named })))
+    };
+    serve(l, Router::new().route("/validate", post(validate)));
+    move |cfg| {
+        cfg.validator_url = Some(format!("{url}/validate"));
+        cfg.specifications = fiscenvo_asp::spec::parse_list(["pint-ae", "bis-billing-3"].into_iter()).unwrap();
+    }
 }

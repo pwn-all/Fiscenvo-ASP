@@ -359,7 +359,9 @@ async fn on_mls(
                     tdd_withdraw_peer_ap,
                 )) = doc_row
                 else {
-                    crate::peppol_reporting::record_rx_in(&mut tx, msg.peer, h, "AE").await.map_err(db)?;
+                    crate::peppol_reporting::record_rx_in(&mut tx, msg.peer, h, &st.cfg.service_provider_country)
+                        .await
+                        .map_err(db)?;
                     tx.commit().await.map_err(db)?;
                     st.wake.notify_one();
                     return Ok(Received::Stored);
@@ -620,25 +622,10 @@ async fn on_mls(
             }
         }
     }
-    crate::peppol_reporting::record_rx_in(&mut tx, msg.peer, h, "AE").await.map_err(db)?;
+    crate::peppol_reporting::record_rx_in(&mut tx, msg.peer, h, &st.cfg.service_provider_country).await.map_err(db)?;
     tx.commit().await.map_err(db)?;
     st.wake.notify_one();
     Ok(Received::Stored)
-}
-
-/// Document types every participant of ours is registered for.
-pub fn registered_doctypes() -> Vec<(Id, Id)> {
-    let billing = Id::new("cenbii-procid-ubl", "urn:peppol:bis:billing");
-    let selfbilling = Id::new("cenbii-procid-ubl", "urn:peppol:bis:selfbilling");
-    let w = |root: &str, local: &str, cust: &str| {
-        Id::new(smp::WILDCARD, &format!("urn:oasis:names:specification:ubl:schema:xsd:{root}::{local}##{cust}*::2.1"))
-    };
-    vec![
-        (w("Invoice-2", "Invoice", "urn:peppol:pint:billing-1@ae-1"), billing.clone()),
-        (w("CreditNote-2", "CreditNote", "urn:peppol:pint:billing-1@ae-1"), billing),
-        (w("Invoice-2", "Invoice", "urn:peppol:pint:selfbilling-1@ae-1"), selfbilling.clone()),
-        (w("CreditNote-2", "CreditNote", "urn:peppol:pint:selfbilling-1@ae-1"), selfbilling),
-    ]
 }
 
 /// The SMP read API (Peppol SMP 1.x): `GET /{participant}` and `GET /{participant}/services/{doctype}`.
@@ -667,16 +654,20 @@ async fn served(st: &AppState, raw: &str) -> Result<Option<(Id, Vec<(Id, Id)>)>,
     if id.value.eq_ignore_ascii_case(&ours) {
         return Ok(Some((Id::participant(&ours), vec![(mls::document_type(), mls::process())])));
     }
-    let row: Option<(String,)> =
-        sqlx::query_as("SELECT value FROM participants WHERE lower(value) = lower($1) AND status = 'registered'")
-            .bind(&id.value)
-            .fetch_optional(&st.read_db)
-            .await
-            .map_err(|e| {
-                tracing::warn!(error = %e, "SMP lookup");
-                unavailable("database")
-            })?;
-    Ok(row.map(|(v,)| (Id::participant(&v), registered_doctypes())))
+    let row: Option<(String, Vec<String>)> = sqlx::query_as(
+        "SELECT value, specifications FROM participants WHERE lower(value) = lower($1) AND status = 'registered'",
+    )
+    .bind(&id.value)
+    .fetch_optional(&st.read_db)
+    .await
+    .map_err(|e| {
+        tracing::warn!(error = %e, "SMP lookup");
+        unavailable("database")
+    })?;
+    Ok(row.map(|(value, names)| {
+        let served = st.cfg.specifications.iter().filter(|s| names.iter().any(|n| n == s.name));
+        (Id::participant(&value), served.flat_map(|s| s.registrations()).collect())
+    }))
 }
 
 async fn service_group(State(st): State<AppState>, Path(participant): Path<String>) -> Response {

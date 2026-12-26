@@ -13,7 +13,7 @@ use crate::transport;
 pub const JOB: (&str, i32) = ("peppol_report", 30);
 
 /// Records an outgoing transmission, in the transaction that records its result (so a retry cannot count it
-/// twice).
+/// twice). End users are counted by their identifier, which has no case.
 pub async fn record_tx_in(
     conn: &mut sqlx::PgConnection,
     peer: &str,
@@ -23,7 +23,7 @@ pub async fn record_tx_in(
     end_user: Option<(&str, &str)>,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO transmissions (direction, other_ap, doctype, process, c1_country, end_user, end_user_country) VALUES ('tx', $1, $2, $3, $4, $5, $6)",
+        "INSERT INTO transmissions (direction, other_ap, doctype, process, c1_country, end_user, end_user_country) VALUES ('tx', $1, $2, $3, $4, lower($5), $6)",
     )
     .bind(peer)
     .bind(doctype.uri())
@@ -92,7 +92,7 @@ pub async fn build(st: &AppState, period: &str) -> Result<(String, String), Stri
                 transport: tp,
                 c1_country: c1,
                 c4_country: c4,
-                end_user: user.map(|u| (u, user_c.unwrap_or_else(|| "AE".into()))),
+                end_user: user.map(|u| (u, user_c.unwrap_or_else(|| st.cfg.service_provider_country.clone()))),
                 count: n as u64,
             })
         })
@@ -209,7 +209,7 @@ pub async fn send(st: &AppState, job: &crate::jobs::Job) -> Outcome {
                 type_version: if root.starts_with("End") { "1.1" } else { "1.0" }.into(),
                 doc_type: root.into(),
                 created: crate::rfc3339(time::OffsetDateTime::now_utc()),
-                country_c1: Some("AE".into()),
+                country_c1: Some(st.cfg.service_provider_country.clone()),
                 mls_to: None,
                 mls_type: None,
             };

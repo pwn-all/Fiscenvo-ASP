@@ -335,6 +335,48 @@ mod tests {
         }
     }
 
+    /// Only the WSDL's own fault, in its own place, says what the SML decided; anything else decides nothing.
+    #[test]
+    fn a_fault_is_read_only_where_the_wsdl_puts_it() {
+        let ns = super::NS;
+        let answer = |body: &str| {
+            format!(
+                "<s:Envelope xmlns:s=\"{}\" xmlns:n=\"{ns}\"><s:Header/><s:Body>{body}</s:Body></s:Envelope>",
+                super::SOAP11
+            )
+        };
+        let fault = "<s:Fault><faultcode>s:Server</faultcode><faultstring>why</faultstring><faultactor/><detail><n:NotFoundFault/></detail></s:Fault>";
+        let read = |body: &str| super::answer_fault(&answer(body));
+        let not_found = |why: &str| Some(("NotFoundFault".to_string(), why.to_string()));
+        assert_eq!(read(fault), not_found("why"), "the faultstring, without a FaultMessage");
+        let message = fault
+            .replace("<n:NotFoundFault/>", "<n:NotFoundFault><n:FaultMessage>m</n:FaultMessage></n:NotFoundFault>");
+        assert_eq!(read(&message), not_found("m"));
+        for (from, to) in [
+            ("<n:NotFoundFault/>", ""),
+            ("<n:NotFoundFault/>", "<n:OtherFault/>"),
+            ("<n:NotFoundFault/>", "<NotFoundFault/>"),
+            ("<n:NotFoundFault/>", "<n:NotFoundFault><n:Other/></n:NotFoundFault>"),
+            ("<faultactor/>", "<other/>"),
+            ("<faultactor/>", "<faultactor/><other/>"),
+            ("faultcode", "code"),
+            ("s:Fault>", "n:Fault>"),
+        ] {
+            assert_eq!(read(&fault.replace(from, to)), None, "{from} as {to}");
+        }
+        assert_eq!(read(&fault.repeat(2)), None);
+        let good = answer(fault);
+        for bad in [
+            good.replace("<s:Header/>", "<s:Other/>"),
+            good.replace("<s:Header/>", "<s:Header/><s:Header/>"),
+            good.replace("<s:Header/>", "text"),
+            good.replace("s:Envelope", "n:Envelope"),
+            "not XML".into(),
+        ] {
+            assert_eq!(super::answer_fault(&bad), None, "{bad}");
+        }
+    }
+
     #[test]
     fn envelope_shape() {
         let x = super::envelope(&super::participant(
