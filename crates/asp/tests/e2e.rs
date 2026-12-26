@@ -182,10 +182,9 @@ async fn invoice_round_trip_over_peppol_with_fta_reporting() {
         .await
         .unwrap();
     assert!(tdd.contains("urn:peppol:taxdata:ae-1"));
-    let today = time::OffsetDateTime::now_utc().date();
     let export = env
         .http
-        .get(format!("{}/v1/archive/export?from={}&to={}", env.api, today, today.next_day().unwrap()))
+        .get(format!("{}/v1/archive/export?{}", env.api, common::around_now()))
         .bearer_auth(&ka)
         .send()
         .await

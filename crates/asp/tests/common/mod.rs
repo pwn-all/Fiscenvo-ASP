@@ -93,6 +93,12 @@ pub async fn fresh(schema: &str) -> Option<(String, Option<String>)> {
     Some((service, direct))
 }
 
+/// The range of a request for what a test just stored: a day more on both sides, so midnight (UTC) may pass.
+pub fn around_now() -> String {
+    let day = |d| (time::OffsetDateTime::now_utc() + time::Duration::days(d)).date();
+    format!("from={}&to={}", day(-1), day(2))
+}
+
 /// A pool on `url` as the services open one (`fiscenvo_asp::pool`).
 pub async fn connect(url: &str) -> sqlx::PgPool {
     let cfg = fiscenvo_asp::config::Cluster { pgbouncer: pgbouncer().is_some(), ..Default::default() };

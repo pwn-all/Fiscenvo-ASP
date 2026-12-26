@@ -607,18 +607,17 @@ async fn one_accounts_slow_readers_never_starve_another_accounts_large_answers()
     let addr: std::net::SocketAddr = api.trim_start_matches("http://").parse().unwrap();
     // Account A opens three stalled readers (using both of its keys): only the first fits in its share.
     let mut stalled = Vec::new();
-    for key in [&ka, &ka2, &ka] {
+    for (key, status) in [(&ka, "200"), (&ka2, "503"), (&ka, "503")] {
         let sock = tokio::net::TcpSocket::new_v4().unwrap();
         sock.set_recv_buffer_size(4096).unwrap();
         let mut s = sock.connect(addr).await.unwrap();
         let head = format!("GET /v1/documents/{doc_a}/xml HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {key}\r\n\r\n");
         s.write_all(head.as_bytes()).await.unwrap();
+        // The others (even on another key of the same account) are refused with 503.
+        let got = status_within(&mut s, std::time::Duration::from_secs(20)).await;
+        assert!(got.as_deref().is_some_and(|l| l.contains(status)), "account A's share, not {status}: {got:?}");
         stalled.push(s);
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
-    // Account A's second reader (even on another key of the same account) is refused with 503.
-    let second = status_within(&mut stalled[1], std::time::Duration::from_secs(2)).await;
-    assert!(second.as_deref().is_some_and(|l| l.contains("503")), "account A over its share: {second:?}");
     // Account B still gets its 7 MiB answer while A's slow reader holds its share.
     let res = env.http.get(format!("{api}/v1/documents/{doc_b}/xml")).bearer_auth(&kb).send().await.unwrap();
     assert_eq!(res.status().as_u16(), 200, "account B must not be starved by account A");

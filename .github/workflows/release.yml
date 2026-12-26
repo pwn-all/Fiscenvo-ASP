@@ -154,13 +154,14 @@ jobs:
       - name: Build static musl binaries
         run: |
           mkdir -p out
+          builder=$(scripts/pull.sh "$MUSL_BUILDER_IMAGE")
           docker run --rm \
             -v "$PWD:/src:ro" \
             -v "$PWD/out:/out" \
             -e "HOST_UID=$(id -u)" \
             -e "HOST_GID=$(id -g)" \
             -w /work \
-            "$MUSL_BUILDER_IMAGE" \
+            "$builder" \
             sh -eu -c '
               apk add --no-cache build-base cmake clang linux-headers pkgconfig
               cp -a /src/Cargo.toml /src/Cargo.lock /src/rustfmt.toml /src/crates .
@@ -247,11 +248,11 @@ jobs:
           BUILT: ${{ needs.identity.outputs.built }}
         run: |
           docker buildx create --use --name release --driver-opt "image=$BUILDKIT_IMAGE"
-          docker buildx build --platform "$PLATFORM" --provenance=false --load \
+          scripts/build-image.sh --platform "$PLATFORM" --provenance=false --load \
             --build-arg "VERSION=$VERSION" \
             --build-arg "REVISION=$GITHUB_SHA" \
             --build-arg "CREATED=$BUILT" \
-            -t fiscenvo-asp:release .
+            -t fiscenvo-asp:release
           scripts/check-image.sh fiscenvo-asp:release
           got=$(docker run --rm fiscenvo-asp:release --version)
           echo "$got"
@@ -269,11 +270,11 @@ jobs:
           VERSION: ${{ needs.identity.outputs.version }}
           BUILT: ${{ needs.identity.outputs.built }}
         run: |
-          docker buildx build --platform "$PLATFORM" --provenance=false --metadata-file meta.json \
+          scripts/build-image.sh --platform "$PLATFORM" --provenance=false --metadata-file meta.json \
             --build-arg "VERSION=$VERSION" \
             --build-arg "REVISION=$GITHUB_SHA" \
             --build-arg "CREATED=$BUILT" \
-            --output "type=image,name=$IMAGE,oci-mediatypes=true,push-by-digest=true,name-canonical=true,push=true" .
+            --output "type=image,name=$IMAGE,oci-mediatypes=true,push-by-digest=true,name-canonical=true,push=true"
           mkdir -p digests
           digest=$(jq -r '."containerimage.digest"' meta.json)
           printf '%s' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'

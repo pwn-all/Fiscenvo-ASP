@@ -41,6 +41,8 @@ pub struct Proxy {
     pub upstreams: Arc<Mutex<Vec<SocketAddr>>>,
     /// Connections accepted so far.
     pub accepted: Arc<AtomicUsize>,
+    /// A request waits at the current [`Fault::StallAt`].
+    stalled: Arc<AtomicBool>,
 }
 
 /// An HTTP answer with this status line and body, as a dependency or a proxy in front of it would send.
@@ -63,8 +65,10 @@ impl Proxy {
             conns: Default::default(),
             upstreams: Arc::new(Mutex::new(upstreams)),
             accepted: Default::default(),
+            stalled: Default::default(),
         };
         let (fault, conns, ups, accepted) = (p.fault.clone(), p.conns.clone(), p.upstreams.clone(), p.accepted.clone());
+        let stalled = p.stalled.clone();
         tokio::spawn(async move {
             let next = AtomicUsize::new(0);
             while let Ok((client, _)) = l.accept().await {
@@ -72,8 +76,8 @@ impl Proxy {
                 let _ = client.set_nodelay(true);
                 let ups: Vec<SocketAddr> = ups.lock().unwrap().clone();
                 let start = next.fetch_add(1, Ordering::Relaxed);
-                let fault = fault.clone();
-                let task = tokio::spawn(async move { connection(client, ups, start, fault).await });
+                let (fault, stalled) = (fault.clone(), stalled.clone());
+                let task = tokio::spawn(async move { connection(client, ups, start, fault, stalled).await });
                 let mut c = conns.lock().unwrap();
                 c.retain(|h| !h.is_finished());
                 c.push(task.abort_handle());
@@ -106,10 +110,24 @@ impl Proxy {
     /// connections would otherwise go on working); a hang or latency affects open connections in place.
     pub fn set(&self, f: Fault) {
         let restart = matches!(f, Fault::Down | Fault::Respond(_) | Fault::Truncate(_));
-        *self.fault.lock().unwrap() = f;
+        let mut fault = self.fault.lock().unwrap();
+        self.stalled.store(false, Ordering::Relaxed);
+        *fault = f;
+        drop(fault);
         if restart {
             self.cut();
         }
+    }
+
+    /// Waits until a request has reached the [`Fault::StallAt`] that is set, however busy the machine is.
+    pub async fn stalled(&self) {
+        for _ in 0..1500 {
+            if self.stalled.load(Ordering::Relaxed) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("nothing reached {:?}", self.fault());
     }
 
     /// Drops every open connection (a restart: the other side sees the connection die).
@@ -141,7 +159,13 @@ fn current(f: &Mutex<Fault>) -> Fault {
     f.lock().unwrap().clone()
 }
 
-async fn connection(mut client: TcpStream, ups: Vec<SocketAddr>, start: usize, fault: Arc<Mutex<Fault>>) {
+async fn connection(
+    mut client: TcpStream,
+    ups: Vec<SocketAddr>,
+    start: usize,
+    fault: Arc<Mutex<Fault>>,
+    stalled: Arc<AtomicBool>,
+) {
     match current(&fault) {
         Fault::Down => {
             reset(&client);
@@ -176,8 +200,8 @@ async fn connection(mut client: TcpStream, ups: Vec<SocketAddr>, start: usize, f
     let (ur, uw) = upstream.into_split();
     // Set while an answer is being lost: the server-to-client direction drops what it reads.
     let mute = Arc::new(AtomicBool::new(false));
-    let up = pump(cr, uw, fault.clone(), None, mute.clone(), true);
-    let down = pump(ur, cw, fault, truncate, mute, false);
+    let up = pump(cr, uw, fault.clone(), None, mute.clone(), Some(stalled));
+    let down = pump(ur, cw, fault, truncate, mute, None);
     // Either direction ending ends the connection (as a reset would).
     tokio::select! {
         _ = up => {}
@@ -199,14 +223,14 @@ fn take(f: &Mutex<Fault>, armed: &Fault) -> bool {
     mine
 }
 
-/// One direction of a connection: `up` from the client to the dependency.
+/// One direction of a connection: from the client to the dependency with `up` (set while a request is stalled).
 async fn pump(
     mut from: tokio::net::tcp::OwnedReadHalf,
     mut to: tokio::net::tcp::OwnedWriteHalf,
     fault: Arc<Mutex<Fault>>,
     mut budget: Option<usize>,
     mute: Arc<AtomicBool>,
-    up: bool,
+    up: Option<Arc<AtomicBool>>,
 ) {
     let mut buf = vec![0u8; 32 * 1024];
     let mut armed = false;
@@ -215,12 +239,13 @@ async fn pump(
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
-        if !up && mute.load(Ordering::Relaxed) {
+        if up.is_none() && mute.load(Ordering::Relaxed) {
             continue;
         }
-        if up {
+        if let Some(stalled) = &up {
             match current(&fault) {
                 Fault::StallAt(p) if contains(&buf[..n], &p) => {
+                    stalled.store(true, Ordering::Relaxed);
                     while matches!(current(&fault), Fault::StallAt(_)) {
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }

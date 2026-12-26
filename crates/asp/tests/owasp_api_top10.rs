@@ -115,11 +115,10 @@ async fn api1_no_participant_route_serves_or_deletes_another_clients_participant
 async fn api1_the_archive_export_holds_only_the_callers_documents() {
     let env = need_db!(setup("ow_api1_export").await);
     let (ka, kb, a_doc, b_doc, _, _) = exchanged(&env).await;
-    let today = time::OffsetDateTime::now_utc().date();
     for (key, mine, theirs) in [(&ka, &a_doc, &b_doc), (&kb, &b_doc, &a_doc)] {
         let res = env
             .http
-            .get(format!("{}/v1/archive/export?from={today}&to={}", env.api, today.next_day().unwrap()))
+            .get(format!("{}/v1/archive/export?{}", env.api, common::around_now()))
             .bearer_auth(key)
             .send()
             .await
@@ -364,30 +363,33 @@ async fn api3_database_errors_never_reach_events_or_webhooks() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn api4_each_key_is_rate_limited_and_wrong_secrets_never_count() {
     let env = need_db!(setup_with("ow_api4_rate", |c| c.rate_limit_per_minute = 3).await);
-    let (client, key) = env.client("Falcon Trading", ALL).await;
-    let other = env.key(client, ALL).await;
+    let (client, _) = env.client("Falcon Trading", ALL).await;
     let minute = || fiscenvo_asp::now_secs() / 60;
     for _ in 0..3 {
+        // New keys for each try: a try cut by the minute's end has used up part of the next window.
+        let (key, other) = (env.key(client, ALL).await, env.key(client, ALL).await);
         let start = minute();
         let mut codes = Vec::new();
         for _ in 0..4 {
             codes.push(status(&env, &key, M::GET, "/v1/me").await);
         }
-        if minute() != start {
-            continue; // the window rolled over mid-test; try again
-        }
-        assert_eq!(codes, [200, 200, 200, 429]);
         let (_, body) = env.get(&key, "/v1/me").await;
-        assert_eq!(body["error"], "rate_limited");
-        assert_eq!(status(&env, &other, M::GET, "/v1/me").await, 200, "per key");
+        let per_key = status(&env, &other, M::GET, "/v1/me").await;
         // Guessing the secret of a known key id (ids are not secret) never uses up that key's limit.
         let guess = format!("fasp_{}_{}", other.split('_').nth(1).unwrap(), "f".repeat(64));
         let mut guesses = Vec::new();
         for _ in 0..5 {
             guesses.push(status(&env, &guess, M::GET, "/v1/me").await);
         }
+        let owner = status(&env, &other, M::GET, "/v1/me").await;
+        if minute() != start {
+            continue; // the window rolled over mid-test; try again
+        }
+        assert_eq!(codes, [200, 200, 200, 429]);
+        assert_eq!(body["error"], "rate_limited");
+        assert_eq!(per_key, 200, "per key");
         assert_eq!(guesses, [401; 5]);
-        assert_eq!(status(&env, &other, M::GET, "/v1/me").await, 200, "the owner keeps its limit");
+        assert_eq!(owner, 200, "the owner keeps its limit");
         return;
     }
     panic!("could not run within one rate-limit window");
@@ -1544,19 +1546,24 @@ async fn api3_partner_bodies_cannot_set_what_they_do_not_name_and_answers_hold_n
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn api4_partner_keys_are_rate_limited_and_partner_bodies_are_bounded() {
     let env = need_db!(setup_with("ow_api4_partner", |c| c.cluster.partner_rate_limit_per_minute = 3).await);
-    let (partner, pkey) = env.partner("Desert ERP", true).await;
-    let other = op(&env, "partner-key-create", &[&partner.to_string()]).await;
+    let (partner, _) = env.partner("Desert ERP", true).await;
+    let partner = partner.to_string();
+    let other = op(&env, "partner-key-create", &[&partner]).await;
     let minute = || fiscenvo_asp::now_secs() / 60;
     let mut done = false;
     for _ in 0..3 {
+        // New keys for each try: a try cut by the minute's end has used up part of the next window.
+        let pkey = op(&env, "partner-key-create", &[&partner]).await;
+        let fresh = op(&env, "partner-key-create", &[&partner]).await;
         let start = minute();
         let mut codes = Vec::new();
         for _ in 0..4 {
             codes.push(status(&env, &pkey, M::GET, "/v1/partner/me").await);
         }
+        let per_key = status(&env, &fresh, M::GET, "/v1/partner/me").await;
         if minute() == start {
             assert_eq!(codes, [200, 200, 200, 429]);
-            assert_eq!(status(&env, &other, M::GET, "/v1/partner/me").await, 200, "per key");
+            assert_eq!(per_key, 200, "per key");
             done = true;
             break;
         }

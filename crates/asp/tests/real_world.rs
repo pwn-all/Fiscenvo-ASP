@@ -467,6 +467,20 @@ fn duplicate_notice() -> EbmsError {
     EbmsError::new("EBMS:4001", "DuplicateDetected", "Duplicate message")
 }
 
+/// Waits until the receipt of a transmission is on record: a worker held at its next statement has done that much,
+/// however busy the machine is.
+async fn receipt_recorded(db: &sqlx::PgPool, id: &impl std::fmt::Display, transmission: &str) {
+    for _ in 0..600 {
+        let recorded = "SELECT EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = $1::uuid AND transmission = $2)";
+        let found = sqlx::query_scalar(recorded).bind(id.to_string()).bind(transmission).fetch_one(db).await;
+        if found.unwrap() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("no receipt of {transmission} for {id}");
+}
+
 /// Runs the send jobs once per scripted answer, each due at once.
 async fn attempts(env: &Env, rounds: usize) {
     for _ in 0..rounds {
@@ -643,7 +657,7 @@ async fn rw31_a_refusal_is_remembered_when_the_database_fails_before_the_attempt
         fiscenvo_asp::AppState::with_pool((*env.st.cfg).clone(), pool_through("rw_refused_db", &f.db).await).unwrap();
     f.db.set(common::fault::Fault::StallAt(b"UPDATE jobs SET run_at".to_vec()));
     let run = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&worker).await });
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    f.db.stalled().await;
     f.db.set(common::fault::Fault::Down);
     let _ = tokio::time::timeout(Duration::from_secs(10), run).await.expect("the worker gives up on the database");
     f.db.set(common::fault::Fault::None);
@@ -731,7 +745,7 @@ async fn rw31_a_signed_receipt_clears_an_earlier_refusal_and_delivered_report_pa
             .unwrap();
     f.db.set(common::fault::Fault::StallAt(b"INSERT INTO document_events".to_vec()));
     let run = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&worker).await });
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    receipt_recorded(&f.direct, &id, "document").await;
     f.db.set(common::fault::Fault::Down);
     let _ = tokio::time::timeout(Duration::from_secs(10), run).await.expect("worker exits on DB down");
     f.db.set(common::fault::Fault::None);
@@ -781,7 +795,7 @@ async fn rw31_signed_acceptance_is_monotonic_and_persisted() {
             .unwrap();
     f.db.set(common::fault::Fault::StallAt(b"INSERT INTO document_events".to_vec()));
     let run = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&worker).await });
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    receipt_recorded(&f.direct, &id, "document").await;
     f.db.set(common::fault::Fault::Down);
     let _ = tokio::time::timeout(Duration::from_secs(10), run).await.expect("worker exits on DB down");
     f.db.set(common::fault::Fault::None);
@@ -841,7 +855,7 @@ async fn rw31_signed_acceptance_is_monotonic_and_persisted() {
         )
         .await
     });
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    f.db.stalled().await;
     f.db.set(common::fault::Fault::Down);
     let res = tokio::time::timeout(Duration::from_secs(10), post).await.expect("post finishes").unwrap();
     f.db.set(common::fault::Fault::None);
@@ -888,7 +902,7 @@ async fn rw32_signed_permanent_error_cannot_fail_previously_accepted_document() 
             .unwrap();
     f.db.set(common::fault::Fault::StallAt(b"INSERT INTO document_events".to_vec()));
     let run = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&worker).await });
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    receipt_recorded(&f.direct, &id, "document").await;
     f.db.set(common::fault::Fault::Down);
     let _ = tokio::time::timeout(Duration::from_secs(10), run).await.expect("worker exits on DB down");
     f.db.set(common::fault::Fault::None);
@@ -935,7 +949,7 @@ async fn rw32_signed_permanent_error_cannot_fail_previously_accepted_document() 
             .unwrap();
     f.db.set(common::fault::Fault::StallAt(b"INSERT INTO document_events".to_vec()));
     let run = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&worker2).await });
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    receipt_recorded(&f.direct, &id2, "document").await;
     f.db.set(common::fault::Fault::Down);
     let _ = tokio::time::timeout(Duration::from_secs(10), run).await.expect("worker exits on DB down");
     f.db.set(common::fault::Fault::None);
@@ -1265,7 +1279,7 @@ async fn rw32_abandoned_job_after_acceptance_reconciles_evidence_and_reporting()
             .unwrap();
     f.db.set(common::fault::Fault::StallAt(b"INSERT INTO document_events".to_vec()));
     let run = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&worker).await });
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    receipt_recorded(&f.direct, &id, "document").await;
     f.db.set(common::fault::Fault::Down);
     let _ = tokio::time::timeout(Duration::from_secs(10), run).await.expect("worker exits on DB down");
     f.db.set(common::fault::Fault::None);
@@ -1332,7 +1346,7 @@ async fn rw32_abandoned_job_after_acceptance_reconciles_evidence_and_reporting()
             .unwrap();
     f.db.set(common::fault::Fault::StallAt(b"INSERT INTO document_events".to_vec()));
     let run2 = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&worker2).await });
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    receipt_recorded(&f.direct, &id, "tdd").await;
     f.db.set(common::fault::Fault::Down);
     let _ = tokio::time::timeout(Duration::from_secs(10), run2).await.expect("worker exits on DB down");
     f.db.set(common::fault::Fault::None);
@@ -1643,21 +1657,8 @@ async fn rw35_late_acceptance_while_abandoned_closes_job_reopens_reconciliation(
             .unwrap();
     f.db.set(common::fault::Fault::StallAt(b"ORDER BY (done_at IS NULL) DESC".to_vec()));
     let run1 = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&worker1).await });
-    // Wait until the worker has claimed the job, received the signed receipt, and reached record_acceptance.
-    for _ in 0..50 {
-        let claimed: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM jobs WHERE kind = 'send' AND ref_id = $1::uuid AND attempts = 1 AND done_at IS NULL",
-        )
-        .bind(&id1)
-        .fetch_one(&f.direct)
-        .await
-        .unwrap();
-        if claimed == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    // The worker has claimed the job, received the signed receipt, and reached record_acceptance.
+    f.db.stalled().await;
 
     // Expire worker1's lease and let abandoned() close the job before acceptance commits.
     sqlx::query("UPDATE jobs SET locked_until = now() - interval '1 second' WHERE kind = 'send' AND ref_id = $1::uuid")
@@ -1724,7 +1725,7 @@ async fn rw35_late_acceptance_while_abandoned_closes_job_reopens_reconciliation(
             .unwrap();
     f.db.set(common::fault::Fault::StallAt(b"the last attempt did not finish".to_vec()));
     let clean = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&cleaner).await });
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    f.db.stalled().await;
 
     // While abandoned() is between its initial check and give_up(), commit the verified receipt acceptance directly.
     let sealed_receipt = env.st.vault.seal(
@@ -1976,7 +1977,7 @@ async fn rw38_mls_acceptance_reconciles_on_final_attempt_db_failure() {
             .unwrap();
     f.db.set(common::fault::Fault::StallAt(b"VALUES ('tx'".to_vec()));
     let run = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&worker).await });
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    receipt_recorded(&f.direct, &inbound_id, "mls-AB").await;
     f.db.set(common::fault::Fault::Down);
     let _ = tokio::time::timeout(Duration::from_secs(10), run).await.expect("worker exits on DB down");
     f.db.set(common::fault::Fault::None);
@@ -2065,21 +2066,8 @@ async fn assert_late_tdd_reconciliation_preserves_fta_mls_rejection(
     let worker1 = fiscenvo_asp::AppState::with_pool((*env.st.cfg).clone(), pool_through(schema, &f.db).await).unwrap();
     f.db.set(common::fault::Fault::StallAt(b"ORDER BY (done_at IS NULL) DESC".to_vec()));
     let run1 = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&worker1).await });
-    for _ in 0..80 {
-        let ready: bool = sqlx::query_scalar(
-            "SELECT tdd_peer_ap IS NOT NULL AND tdd_instance_id IS NOT NULL FROM documents WHERE id = $1::uuid",
-        )
-        .bind(&id)
-        .fetch_one(&f.direct)
-        .await
-        .unwrap();
-        if ready && env.c5.received.lock().unwrap().len() == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    f.db.stalled().await;
     assert_eq!(env.c5.received.lock().unwrap().len(), 1, "C5 must have received the TDD");
-    tokio::time::sleep(Duration::from_millis(300)).await;
 
     // Expire worker1's lease and let abandoned()/give_up() close the report job as failed.
     sqlx::query(

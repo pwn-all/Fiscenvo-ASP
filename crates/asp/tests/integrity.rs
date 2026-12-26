@@ -250,7 +250,7 @@ async fn a_participant_registered_while_the_database_goes_away_is_told_to_its_pa
     let worker = fresh_replica(&env, "in_smp_event", &f).await;
     f.db.set(Fault::StallAt(b"participant.registered".to_vec()));
     let run = tokio::spawn(async move { jobs::run_due(&worker).await });
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    f.db.stalled().await;
     f.db.set(Fault::Down);
     let _ = tokio::time::timeout(Duration::from_secs(10), run).await.expect("the worker gives up on the database");
     f.db.set(Fault::None);
@@ -399,7 +399,7 @@ async fn a_worker_that_lost_its_lease_never_overwrites_where_the_document_went()
         let st = a_st.clone();
         async move { jobs::run_due(&st).await }
     });
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    link.stalled().await;
     link.set(Fault::Hang);
     // Worker B, meanwhile, sends the invoice to where the buyer is now and records the receipt (if it can take
     // the job over).

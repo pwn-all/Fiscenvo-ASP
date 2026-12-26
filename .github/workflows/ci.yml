@@ -181,7 +181,7 @@ jobs:
             fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
           git checkout -q FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-      - run: docker build -t fiscenvo-asp:ci .
+      - run: scripts/build-image.sh -t fiscenvo-asp:ci
       - run: scripts/check-image.sh fiscenvo-asp:ci
   official:
     runs-on: ubuntu-24.04
