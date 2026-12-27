@@ -28,7 +28,8 @@ fn cached(name: &str, url: &str) -> Vec<u8> {
     let file = cache().join(name);
     if !file.exists() {
         std::fs::create_dir_all(cache()).unwrap();
-        let part = cache().join(format!("{name}.{}", std::process::id()));
+        // (A name of its own: several tests may miss the same file at once.)
+        let part = cache().join(format!("{name}.{}", uuid::Uuid::new_v4()));
         let out = run(Command::new("curl").args(["-fsSL", "--retry", "3", "-o"]).arg(&part).arg(url));
         assert!(out.status.success(), "{url}: {}", String::from_utf8_lossy(&out.stderr));
         std::fs::rename(part, &file).unwrap();
