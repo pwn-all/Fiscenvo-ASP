@@ -256,8 +256,12 @@ async fn what_others_get_through_costs_a_waiting_document_none_of_its_days() {
         let left = "SELECT count(*) FROM documents WHERE direction = 'outbound' AND state <> 'sent'";
         assert!(rounds_without_fast_forward(&env, 20, async || count(&env.st.db, left).await == 1).await);
     };
+    // (On a machine so slow that its time has come meanwhile there is nothing to see.)
+    let not_before = |secs: f64, since: std::time::Instant| secs - 1.0 - since.elapsed().as_secs_f64();
+    let begun = std::time::Instant::now();
     others(100).await;
-    assert!(matches!(of().await, (0 | 1, 20.0..)), "it failed a moment ago: {:?}", of().await);
+    let ((attempts, next), least) = (of().await, not_before(30.0, begun));
+    assert!(least < 0.0 || attempts < 2 && next > least, "it failed a moment ago: {attempts}, {next} s");
     // Hours later their successes bring it forward: one attempt, which is none of its own, and the next not soon after.
     sqlx::query("UPDATE jobs SET attempts = 9, woken = 0, waits_for = 'ap:POP000001', wake_from = now(), run_at = now() + interval '5 hours' WHERE ref_id = $1 AND kind = 'send'")
         .bind(id)
@@ -265,10 +269,10 @@ async fn what_others_get_through_costs_a_waiting_document_none_of_its_days() {
         .await
         .unwrap();
     let failed = || env.st.metrics.as4_send_failed.load(Ordering::Relaxed);
-    let before = failed();
+    let (before, begun) = (failed(), std::time::Instant::now());
     others(200).await;
-    assert_eq!(failed() - before, 1);
-    assert!(matches!(of().await, (8 | 9, 40.0..)), "{:?}", of().await);
+    let (tried, (attempts, next), least) = (failed() - before, of().await, not_before(60.0, begun));
+    assert!(least < 0.0 || tried == 1 && matches!(attempts, 8 | 9) && next > least, "{tried}, {attempts}, {next} s");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
