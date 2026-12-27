@@ -391,7 +391,9 @@ corner-5 report.
 `state`: `received` → `validated` | `rejected` → `sent` (signed AS4 receipt from the receiving AP: delivery
 evidence, kept sealed; the last state with an eDelivery partner, which sends no MLS) → `delivered` (MLS AP/AB from the
 receiving AP) | `failed` (permanent AS4 error, MLS RE, or retries exhausted). Outside the UAE a corrected document can take
-the number of one that the receiver refused, which then becomes `rejected`.
+the number of one that the receiver refused, which then becomes `rejected`. A document that a tax authority hears of at once
+(`Authority::withdraws_refused`) is refused with the request when the network says that its receiver is not there: later its number
+would be taken and its report out (`pipeline::not_on_peppol`; no answer within 5 s is no such word).
 Report-only receivers (the three UAE DCTCE SA 1.0.5 §13.4 predefined endpoints:
 `0235:9900000097` deemed supply, `0235:9900000098` buyer not subject to UAE e-invoicing, `0235:9900000099`
 non-Peppol exports) stay `validated` and report to corner 5 with `TDT-011=INP`. So do Oman's five (`0248:997770000095` to
@@ -416,14 +418,21 @@ or a proxy, whatever its status, is a failed attempt.
 (non-`0235:*`) inbound senders (SA 1.0.5 §8, EIA 1.0.0 §5.4), outbound documents rejected by C3 before TDD submission,
 and when reporting is off. Every TDD sent to corner 5 sets SBDH `MLS_TYPE=ALWAYS_SEND` and dynamic `TDT-011` (`D`
 domestic, `IP` cross-border Peppol, `INP` predefined/report-only). When C3 rejects an outbound document after its TDD
-was submitted, C2 automatically queues a Withdraw TDD (`TDT-006=W`) with a fresh SBDH `InstanceIdentifier`. When C5
+was submitted, or the document cannot be delivered for good (SA 1.0.5 table 16.3, rows 3, 7 and 8), C2 automatically queues a
+Withdraw TDD (`TDT-006=W`) with a fresh SBDH `InstanceIdentifier` (`pipeline::unsent_in`); so does a cancellation by the
+client (`pipeline::cancel`). A report that never went out or that C5 refused is not withdrawn (row 6; `not_required`,
+`jobs::report_withdraw`). A document that was only not delivered (`undelivered`) can be sent again until it is cancelled, and gets
+a new `S` (`tdd_kind`); so does one that its receiver confirms after all. Its first report counts again as long as no withdrawal of
+it has gone out (`pipeline::keep_report_in`; `tdd_attempts` knows). When C5
 rejects a TDD (`fta_state=rejected`), `fiscenvo-asp document-retry` queues a Resubmit TDD (`TDT-006=R`) with a fresh
-SBDH `InstanceIdentifier` and a distinct transmission key.
+SBDH `InstanceIdentifier` and a distinct transmission key; one that C5 never answers it sends again as what it was
+(§3.2.2, §7.2.2), and an answer to either counts.
 
 Oman and Slovakia (`asp::corner5`) use the same jobs, columns and states with a report of their own and these differences:
 what is exempt (`Authority::exempt`), the code that takes a report back (`D`), and what a refusal by C3 means. In Oman the report is
 withdrawn, as in the UAE. In Slovakia it stands (`report_stands`) until the client submits the corrected document under the
-same number, whose report is then an `R` with the `UUID` of the first (`tdd_uuid`), or cancels it. In both countries a
+same number, whose report is then an `R` with the `UUID` of the first (`tdd_uuid`), or cancels it (or, where it was only not
+delivered, until it is sent again). In both countries a
 withdrawal or replacement waits for corner 5's answer to the report before it, until `MLS_DEADLINE_MINUTES`: whatever corner 5
 processes last stands. Their reports take the
 fields over from the invoice as they are written there; the UAE's is built from the parsed invoice (`asp::tdd`).

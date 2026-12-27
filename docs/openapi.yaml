@@ -51,6 +51,7 @@ info:
     | `payload_too_large` | 413 | The body is over its limit. Not worth retrying. |
     | `unsupported_media_type` | 415 | Another `Content-Type` than the call takes. |
     | `invalid_document` | 422 | A JSON document that cannot become UBL, or a simulated inbound document that cannot be read. Nothing was stored. |
+    | `receiver_not_on_peppol` | 422 | A document of a UAE or Omani seller to somebody who cannot get it over Peppol. Nothing was stored or reported, and no number taken. |
     | `rate_limited` | 429 | Over the key's per-minute limit, or too many requests in progress. |
     | `quota_exceeded` | 429 | A sandbox company stored its daily number of documents. |
     | `internal` | 500 | An unexpected failure. Quote `X-Request-Id`. |
@@ -289,6 +290,11 @@ paths:
           the same seller under another UUID (`409` naming the first document). Outside the UAE a document that the
           receiver's access point refused with an MLS `RE` (`state` `failed`) is corrected under the same number: the
           new one takes its place, and the refused one becomes `rejected`.
+        * In the UAE and Oman the sale is reported while the document is on its way. So a receiver of whom the network says
+          that he cannot get it over Peppol is `422 receiver_not_on_peppol` before anything is stored; the message names the
+          endpoint that the authority has for such a buyer (or, for a self-billed import in Oman, seller), with which the sale is
+          only reported. When the network does
+          not answer within seconds the document is accepted, and sent once it does.
         * A refused document is stored as `rejected` and answered `422` with its `errors`. It is kept 30 days for
           troubleshooting; it is no tax record.
         * A JSON document (`application/json`) is read strictly, its amounts and totals are calculated as PINT AE
@@ -388,8 +394,8 @@ paths:
         '422':
           description: >-
             Refused. A document that its specification's rules refuse is stored as `rejected` and answered with its view (`status`
-            `rejected`, `errors`). A JSON document that cannot become UBL is `invalid_document` with `errors` and
-            nothing is stored.
+            `rejected`, `errors`). A JSON document that cannot become UBL is `invalid_document` with `errors`, a receiver who
+            is not there `receiver_not_on_peppol` (UAE and Oman); nothing is stored then.
           headers:
             X-Request-Id:
               $ref: '#/components/headers/X-Request-Id'
@@ -437,6 +443,15 @@ paths:
                         message: totals.amount_due is 1050.01, but it is 1050.00
                         path: totals.amount_due
                         expected: '1050.00'
+                nobody_there:
+                  summary: The buyer is not on Peppol (nothing stored)
+                  value:
+                    error: receiver_not_on_peppol
+                    message: >-
+                      the receiver cannot get this document over Peppol (0235:1999999999 is not registered in the Peppol SML);
+                      nothing was stored or reported. A sale to a buyer outside Peppol is only reported: name the endpoint that
+                      the FTA has for such a buyer (0235:9900000098 for one that e-invoicing in the UAE does not cover,
+                      0235:9900000099 for one abroad), and give the buyer the document yourself
         '429':
           $ref: '#/components/responses/RateLimited'
         '500':
@@ -799,9 +814,13 @@ paths:
         answer is an event of the document, and `clearance.state` becomes `cancelled`. A document not yet sent is then not
         sent; one that was sent stays with its receiver, whom you have to tell.
 
-        Also for a Slovak document (sender `0245:…`) that the receiver's access point refused (`state` `failed`) and that you
-        do not correct: its report to the Financial Administration is withdrawn, and `fta_state` becomes `withdrawn`, or
-        `not_required` when it was never sent.
+        Also for a document of the UAE, Oman or Slovakia that has a report and has not reached its receiver: one that is still
+        being tried (`state` `validated`), one that could not be delivered (`failed`; the operator cannot send it again then), a
+        Slovak one that the receiver's access point refused (`failed`), and in the UAE one whose receiver signed for it and never
+        said what became of it (`sent` for longer than `MLS_DEADLINE_MINUTES`). It is not sent any more: `state` is `failed`,
+        its report is withdrawn, and `fta_state` becomes `withdrawn`, or `not_required` when the authority has no report of it.
+        The receiver may have it all the same: tell them. `409` while it is being sent at that moment, or its receiver's receipt
+        is not recorded yet: ask again in a minute.
       security:
         - clientKey: [documents:write]
         - sandboxKey: [documents:write]
@@ -866,7 +885,8 @@ paths:
       description: >-
         The checks of `POST /v1/documents` without the submission: nothing is stored, sent or reported, and the
         number stays free. Whether this company may send as the seller is not checked (that depends on its
-        participants, at submission), nor what MyInvois asks for (`asp-myinvois-…`). `200` either way; `errors` are
+        participants, at submission), nor what MyInvois asks for (`asp-myinvois-…`), nor whether the receiver can be reached
+        (`receiver_not_on_peppol`; `GET /v1/lookup` tells). `200` either way; `errors` are
         what a submission gets in its `422`. For a
         JSON document the answer adds `ubl` (the UBL written from it, or `null`) and `totals` (ours, or `null`).
       security:
@@ -3192,6 +3212,7 @@ components:
             - payload_too_large
             - unsupported_media_type
             - invalid_document
+            - receiver_not_on_peppol
             - rate_limited
             - quota_exceeded
             - internal

@@ -27,11 +27,18 @@ pub struct Authority {
     pub document_type: &'static str,
     /// The type code of a report that takes back an earlier one.
     pub withdraw: &'static str,
-    /// The receiver's access point refused a document: its report is taken back at once, or stands until the document
-    /// is sent again corrected (a report `R`) or cancelled.
+    /// The receiver's access point refused a document, or it could not be delivered: its report is taken back at once, or
+    /// stands until the document is sent again corrected (a report `R`) or cancelled.
     pub withdraws_refused: bool,
+    /// The issuer may give up a document that was delivered and whose status message never came (UAE SA 1.0.5 §3.1.3);
+    /// elsewhere the two access points have to settle that.
+    pub cancels_unanswered: bool,
     /// Receivers that stand for somebody outside Peppol: reported, never sent.
     pub report_only: &'static [&'static str],
+    /// What to do with a sale to a buyer who is not on Peppol, as the client reads it; and with a self-billed one whose
+    /// seller is not.
+    pub instead: &'static str,
+    pub instead_self_billed: &'static str,
 }
 
 pub static AUTHORITIES: [Authority; 3] = [
@@ -45,7 +52,10 @@ pub static AUTHORITIES: [Authority; 3] = [
         document_type: tdd::DOCUMENT_TYPE,
         withdraw: "W",
         withdraws_refused: true,
+        cancels_unanswered: true,
         report_only: &["0235:9900000097", "0235:9900000098", "0235:9900000099"],
+        instead: "A sale to a buyer outside Peppol is only reported: name the endpoint that the FTA has for such a buyer (0235:9900000098 for one that e-invoicing in the UAE does not cover, 0235:9900000099 for one abroad), and give the buyer the document yourself",
+        instead_self_billed: "A self-billed document needs a seller who is on Peppol: the FTA has no endpoint for others",
     },
     Authority {
         country: "OM",
@@ -57,8 +67,11 @@ pub static AUTHORITIES: [Authority; 3] = [
         document_type: "urn:peppol:schema:om-taxdata:1.0::TaxData##urn:peppol:taxdata:om-1::1.0",
         withdraw: "D",
         withdraws_refused: true,
+        cancels_unanswered: false,
         // Solution Architecture 11.3.1: not on Peppol yet, deemed supply, export, import (the seller), consumer.
         report_only: &["0248:997770000095", "0248:997770000096", OMANI_EXPORT, OMANI_IMPORT, "0248:997770000099"],
+        instead: "A sale to a buyer outside Peppol is only reported: name the endpoint that the OTA has for such a buyer (0248:997770000095 for one that is not on Peppol yet, 0248:997770000097 for one abroad), and give the buyer the document yourself",
+        instead_self_billed: "An import is only reported: name the endpoint that the OTA has for its seller (0248:997770000098)",
     },
     Authority {
         country: "SK",
@@ -70,8 +83,11 @@ pub static AUTHORITIES: [Authority; 3] = [
         document_type: "urn:peppol:schema:sk-taxdata:1.0::TaxData##urn:peppol:taxdata:sk-1::1.0",
         withdraw: "D",
         withdraws_refused: false,
+        cancels_unanswered: false,
         // Slovakia names the buyer by its real number; whether it is on Peppol is the lookup's answer.
         report_only: &[],
+        instead: "",
+        instead_self_billed: "",
     },
 ];
 

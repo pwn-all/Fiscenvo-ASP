@@ -186,7 +186,7 @@ async fn a_refused_slovak_invoice_is_corrected_or_cancelled() {
     assert_eq!(code, 202, "{v}");
     // The answer was lost, and the client asks again.
     let (code, v) = w.cancel(&second).await;
-    assert!(code == 409 && v.to_string().contains("cancelled already"), "{code} {v}");
+    assert!(code == 409 && v.to_string().contains("nothing is left to cancel"), "{code} {v}");
     w.reaches(&second, "failed", "withdrawn").await;
     let d = w.reports("SK");
     assert_eq!((d.len(), d[2].0.as_str(), &d[2].2), (3, "D", &s[0].2), "{d:?}");

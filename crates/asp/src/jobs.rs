@@ -810,6 +810,7 @@ async fn give_up(
                 return Ok(false);
             }
             transition_in(conn, st, ref_id, Some("failed"), None, Some(msg)).await?;
+            pipeline::unsent_in(conn, st, ref_id, pipeline::Unsent::Undelivered).await?;
             Ok(false)
         }
         "report" => {
@@ -931,14 +932,13 @@ struct Doc {
     tdd: Option<String>,
     tdd_instance_id: Option<String>,
     tdd_attempt: i32,
+    tdd_kind: Option<String>,
     tdd_uuid: Option<Uuid>,
     tdd_peer_ap: Option<String>,
     tdd_dispatched_at: Option<time::OffsetDateTime>,
     tdd_withdraw: Option<String>,
     tdd_withdraw_instance_id: Option<String>,
     tdd_withdraw_attempt: i32,
-    tdd_withdraw_peer_ap: Option<String>,
-    tdd_withdraw_dispatched_at: Option<time::OffsetDateTime>,
     /// When it was stored (received, for an inbound document) and when its receiver acknowledged it: the times
     /// its MLS states, the same on every attempt.
     created_at: time::OffsetDateTime,
@@ -981,14 +981,13 @@ struct Row {
     tdd: Option<Vec<u8>>,
     tdd_instance_id: Option<String>,
     tdd_attempt: i32,
+    tdd_kind: Option<String>,
     tdd_uuid: Option<Uuid>,
     tdd_peer_ap: Option<String>,
     tdd_dispatched_at: Option<time::OffsetDateTime>,
     tdd_withdraw: Option<Vec<u8>>,
     tdd_withdraw_instance_id: Option<String>,
     tdd_withdraw_attempt: i32,
-    tdd_withdraw_peer_ap: Option<String>,
-    tdd_withdraw_dispatched_at: Option<time::OffsetDateTime>,
     acknowledged_at: Option<time::OffsetDateTime>,
     created_at: time::OffsetDateTime,
     peer_ap: Option<String>,
@@ -1009,10 +1008,9 @@ struct Row {
 async fn load(st: &AppState, id: Uuid) -> Result<Doc, Outcome> {
     let row: Option<Row> = sqlx::query_as(
         "SELECT direction, state, report_only, mls_rejected, kind, sender, sender_country, receiver, doctype, process,
-                sbdh_instance_id, payload, tdd, tdd_instance_id, tdd_attempt, tdd_uuid, tdd_peer_ap, tdd_dispatched_at,
-                tdd_withdraw, tdd_withdraw_instance_id, tdd_withdraw_attempt, tdd_withdraw_peer_ap,
-                tdd_withdraw_dispatched_at, acknowledged_at, created_at, peer_ap, mls_type, mls_to,
-                mls_sent_at, mls_outcome, mls_target, mls_instance_id, errors, fta_state,
+                sbdh_instance_id, payload, tdd, tdd_instance_id, tdd_attempt, tdd_kind, tdd_uuid, tdd_peer_ap, tdd_dispatched_at,
+                tdd_withdraw, tdd_withdraw_instance_id, tdd_withdraw_attempt, acknowledged_at, created_at, peer_ap, mls_type,
+                mls_to, mls_sent_at, mls_outcome, mls_target, mls_instance_id, errors, fta_state,
                 receipt IS NOT NULL AS has_receipt,
                 tdd_receipt IS NOT NULL AS has_tdd_receipt,
                 tdd_withdraw_receipt IS NOT NULL AS has_tdd_withdraw_receipt,
@@ -1057,14 +1055,13 @@ async fn load(st: &AppState, id: Uuid) -> Result<Doc, Outcome> {
         tdd,
         tdd_instance_id: r.tdd_instance_id,
         tdd_attempt: r.tdd_attempt,
+        tdd_kind: r.tdd_kind,
         tdd_uuid: r.tdd_uuid,
         tdd_peer_ap: r.tdd_peer_ap,
         tdd_dispatched_at: r.tdd_dispatched_at,
         tdd_withdraw,
         tdd_withdraw_instance_id: r.tdd_withdraw_instance_id,
         tdd_withdraw_attempt: r.tdd_withdraw_attempt,
-        tdd_withdraw_peer_ap: r.tdd_withdraw_peer_ap,
-        tdd_withdraw_dispatched_at: r.tdd_withdraw_dispatched_at,
         created_at: r.created_at,
         acknowledged_at: r.acknowledged_at,
         has_receipt: r.has_receipt,
@@ -1273,7 +1270,7 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
             "UPDATE documents SET as4_message_id = $2, receipt = $3, peer_ap = $4,
                     sent_ref_digests = coalesce(sent_ref_digests, $5)
               WHERE id = $1 AND receipt IS NULL
-              RETURNING state, mls_rejected OR report_stands",
+              RETURNING state, (mls_rejected OR report_stands) AND NOT undelivered",
         )
         .bind(id)
         .bind(&delivered.message_id)
@@ -1304,6 +1301,7 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
             } else {
                 pipeline::transition_in(&mut tx, st, id, Some("sent"), None, Some(&detail)).await?;
             }
+            pipeline::arrived_after_all_in(&mut tx, st, id).await?;
             settle_in(&mut tx, st, id, delivered.accepted_at).await?;
         }
         committing = true;
@@ -1613,14 +1611,8 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
             let (xml, instance) = match (d.tdd.clone(), d.tdd_instance_id.clone()) {
                 (Some(x), Some(i)) => (x, i),
                 _ => {
-                    // Prioritize resubmission ("R") over inbound rejected ("F") per UAE DCTCE SA 1.0.5 §7.2.1.
-                    let type_code: &'static str = if d.tdd_attempt > 0 {
-                        "R"
-                    } else if !outbound && d.state == "rejected" {
-                        "F"
-                    } else {
-                        "S"
-                    };
+                    let failed = !outbound && d.state == "rejected";
+                    let type_code = pipeline::report_kind(d.tdd_kind.as_deref(), d.tdd_attempt, failed);
                     let (partner, bare) = of_partner(st, &d);
                     let scope = a.scope(outbound, d.report_only, partner, &d.receiver);
                     let (_, date, time) = now_parts();
@@ -1909,8 +1901,8 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                 Some((reporter, a.country)),
             )
             .await?;
-            let kind_note =
-                if d.tdd_attempt > 0 { "Resubmitted Tax Data Document (TDT-006=R)" } else { "Tax Data Document" };
+            let resubmitted = d.tdd_attempt > 0 && d.tdd_kind.is_none();
+            let kind_note = if resubmitted { "Resubmitted Tax Data Document (TDT-006=R)" } else { "Tax Data Document" };
             let (fta, detail) = match st.cfg.cluster.c5_confirmation {
                 crate::config::C5Confirmation::Mls => {
                     ("reported", format!("{kind_note} delivered to the {}'s corner 5 ({})", a.name, delivered.peer))
@@ -1938,27 +1930,8 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                 }
             }
             if outbound && cur_mls_rejected && cur_fta != "withdrawn" {
-                sqlx::query(
-                    "UPDATE documents
-                        SET tdd_withdraw_requested_at = coalesce(tdd_withdraw_requested_at, now())
-                      WHERE id = $1",
-                )
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-                if st.cfg.enable_tdd_withdraw {
-                    pipeline::enqueue_in(&mut tx, pipeline::JOB_REPORT_WITHDRAW, id, 0).await?;
-                    queued_withdraw = true;
-                } else {
-                    pipeline::record_event_in(
-                        &mut tx,
-                        st,
-                        id,
-                        "note",
-                        Some("Withdraw Tax Data Document (TDT-006=W) deferred (ENABLE_TDD_WITHDRAW=false); run document-retry once enabled"),
-                    )
-                    .await?;
-                }
+                pipeline::request_withdrawal_in(&mut tx, st, id).await?;
+                queued_withdraw = true;
             }
         }
         committing = true;
@@ -1986,8 +1959,9 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
 }
 
 /// Sends a Withdraw Tax Data Document (`TDT-006 = "W"`) to corner 5 after C3 rejects an outbound document via
-/// negative MLS (`RE`), per UAE DCTCE SA 1.0.5 (§3.1.1–3.1.3, §4.1.1–4.1.3). Waits if the initial `report` job
-/// is still in flight; if no TDD was ever delivered to corner 5, marks `fta_state = 'not_required'` and skips.
+/// negative MLS (`RE`), it could not be delivered, or its issuer has given it up, per UAE DCTCE SA 1.0.5 (§3.1.1–3.1.3,
+/// §4.1.1–4.1.3). Waits if the initial `report` job is still in flight; if no TDD was ever delivered to corner 5,
+/// marks `fta_state = 'not_required'` and skips.
 async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
     let id = job.ref_id;
     if let Err(e) = crate::sandbox::guard(st, id).await {
@@ -2043,75 +2017,54 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
             Err(e) => return db(e),
         }
     }
-    let any_tdd_evidence: bool = match sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = $1 AND (transmission = 'tdd' OR transmission LIKE 'tdd-r-%'))
-             OR EXISTS (SELECT 1 FROM tdd_attempts WHERE document_id = $1 AND kind <> 'W'
-                         AND (receipt IS NOT NULL OR dispatched_at IS NOT NULL OR mls_code IS NOT NULL))",
-    )
-    .bind(id)
-    .fetch_one(&st.db)
-    .await
-    {
-        Ok(v) => v,
-        Err(e) => return db(e),
-    };
-    // Treat any prior dispatch or historical non-W attempt evidence as potentially delivered to C5 so an
-    // ambiguous lost-receipt crash or duplicate-confirmed historical S never suppresses a required Withdraw TDD.
-    let had_submission = d.has_tdd_receipt
-        || any_tdd_evidence
-        || d.tdd_uuid.is_some()
-        || d.tdd_peer_ap.is_some()
-        || d.tdd_dispatched_at.is_some()
-        || d.tdd_withdraw_peer_ap.is_some()
-        || d.tdd_withdraw_dispatched_at.is_some()
-        || matches!(d.fta_state.as_str(), "reported" | "accepted" | "rejected" | "withdrawn");
-    if !had_submission {
-        // Recheck ALL submission evidence under the document row lock before committing `not_required`.
-        let skip_res: Result<Option<Outcome>, sqlx::Error> = async {
-            let mut tx = st.db.begin().await?;
-            fence(&mut tx, job).await?;
-            let (locked_evidence, locked_report_open): (bool, bool) = sqlx::query_as(
-                "SELECT (tdd_receipt IS NOT NULL OR tdd_peer_ap IS NOT NULL OR tdd_dispatched_at IS NOT NULL
-                         OR tdd_withdraw_peer_ap IS NOT NULL OR tdd_withdraw_dispatched_at IS NOT NULL
-                         OR fta_state IN ('reported', 'accepted', 'rejected', 'withdrawn')
-                         OR EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = d.id AND (transmission = 'tdd' OR transmission LIKE 'tdd-r-%'))
-                         OR EXISTS (SELECT 1 FROM tdd_attempts WHERE document_id = d.id AND kind <> 'W'
-                                     AND (receipt IS NOT NULL OR dispatched_at IS NOT NULL OR mls_code IS NOT NULL))),
-                        EXISTS (SELECT 1 FROM jobs WHERE kind = 'report' AND ref_id = d.id AND done_at IS NULL)
-                   FROM documents d WHERE id = $1 FOR UPDATE",
-            )
+    // A report that may have reached corner 5, also one whose receipt was lost, is taken back; decided under the document's
+    // lock, as an answer may be coming in. Not one that corner 5 has refused (UAE SA 1.0.5, table 16.3 row 6), unless it stands
+    // for an earlier document's as well (`Authority::withdraws_refused`: Slovakia).
+    let nothing_there: Result<Option<Outcome>, sqlx::Error> = async {
+        let mut tx = st.db.begin().await?;
+        fence(&mut tx, job).await?;
+        let (sent, refused, withdrawing, report_open): (bool, bool, bool, bool) = sqlx::query_as(
+            "SELECT tdd_uuid IS NOT NULL OR tdd_receipt IS NOT NULL OR tdd_peer_ap IS NOT NULL OR tdd_dispatched_at IS NOT NULL
+                    OR fta_state IN ('reported', 'accepted', 'rejected', 'withdrawn')
+                    OR EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = d.id AND (transmission = 'tdd' OR transmission LIKE 'tdd-r-%'))
+                    OR EXISTS (SELECT 1 FROM tdd_attempts WHERE document_id = d.id AND kind <> 'W'
+                                AND (receipt IS NOT NULL OR dispatched_at IS NOT NULL OR mls_code IS NOT NULL)),
+                    $2 AND coalesce((SELECT bool_and(coalesce(mls_code, '') = 'RE') FROM tdd_attempts
+                                      WHERE document_id = d.id AND kind <> 'W' AND (dispatched_at IS NOT NULL OR mls_code IS NOT NULL)), false),
+                    tdd_withdraw_peer_ap IS NOT NULL OR tdd_withdraw_dispatched_at IS NOT NULL,
+                    EXISTS (SELECT 1 FROM jobs WHERE kind = 'report' AND ref_id = d.id AND done_at IS NULL)
+               FROM documents d WHERE id = $1 FOR UPDATE",
+        )
+        .bind(id)
+        .bind(corner5::of(&d.sender).is_some_and(|a| a.withdraws_refused))
+        .fetch_one(&mut *tx)
+        .await?;
+        if report_open {
+            return Ok(Some(Outcome::Defer(Duration::from_secs(2))));
+        }
+        if withdrawing || sent && !refused {
+            return Ok(None);
+        }
+        fence_done(&mut tx, job).await?;
+        sqlx::query("UPDATE documents SET tdd_withdraw_requested_at = NULL WHERE id = $1")
             .bind(id)
-            .fetch_one(&mut *tx)
+            .execute(&mut *tx)
             .await?;
-            if locked_report_open {
-                return Ok(Some(Outcome::Defer(Duration::from_secs(2))));
-            }
-            if locked_evidence {
-                return Ok(None);
-            }
-            fence_done(&mut tx, job).await?;
-            sqlx::query("UPDATE documents SET tdd_withdraw_requested_at = NULL WHERE id = $1")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-            pipeline::transition_in(
-                &mut tx,
-                st,
-                id,
-                None,
-                Some("not_required"),
-                Some("C3 rejected the document before Tax Data Document delivery; withdrawal not required"),
-            )
-            .await?;
-            tx.commit().await?;
-            Ok(Some(Outcome::Done))
-        }
-        .await;
-        match skip_res {
-            Ok(Some(outcome)) => return outcome,
-            Ok(None) => {} // Evidence appeared concurrently: proceed to send Withdraw TDD.
-            Err(e) => return db(e),
-        }
+        let why = if refused {
+            "the document did not reach its receiver, and corner 5 has refused its Tax Data Document; nothing to withdraw"
+        } else {
+            "the document did not reach its receiver, and no Tax Data Document had gone out; nothing to withdraw"
+        };
+        pipeline::transition_in(&mut tx, st, id, None, Some("not_required"), Some(why)).await?;
+        pipeline::arrived_after_all_in(&mut tx, st, id).await?;
+        tx.commit().await?;
+        Ok(Some(Outcome::Done))
+    }
+    .await;
+    match nothing_there {
+        Ok(Some(outcome)) => return outcome,
+        Ok(None) => {}
+        Err(e) => return db(e),
     }
     let reporter = &d.sender;
     let a = match authority(reporter) {
@@ -2361,6 +2314,7 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
                         pipeline::record_event_in(&mut tx, st, id, "fta_withdraw_reported", Some(&detail)).await?;
                     } else {
                         pipeline::transition_in(&mut tx, st, id, None, Some("withdrawn"), Some(&detail)).await?;
+                        pipeline::arrived_after_all_in(&mut tx, st, id).await?;
                     }
                 }
                 crate::config::C5Confirmation::Mls => {

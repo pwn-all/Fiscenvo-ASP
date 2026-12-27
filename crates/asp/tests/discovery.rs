@@ -87,6 +87,39 @@ async fn a_receiver_is_found_through_the_sml_dns_and_its_signed_smp_answer() {
     assert_eq!(code, 400);
 }
 
+/// A buyer who is not there is told at once, so that no number is taken and nothing reported; a network that does not answer
+/// says nothing about the buyer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_submission_is_refused_when_the_network_says_that_the_receiver_is_not_there() {
+    let net = need_db!(network_with("dsc_nobody", None, |c| c.fta_reporting = true).await);
+    let env = &net.env;
+    let ((_, key), _) = env.seller_and_buyer().await;
+    let refused = async |why: &str| {
+        let (code, v) = env.submit(&key, &invoice(1), None).await;
+        assert_eq!((code, v["error"].as_str()), (422, Some("receiver_not_on_peppol")), "{v}");
+        assert!(v["message"].as_str().unwrap().contains(why), "{v}");
+    };
+    refused("not registered in the Peppol SML").await;
+    // Registered, but not for this document; our SMP says so (the answer before is not remembered).
+    net.zone.lock().unwrap().insert(bdxl(BUYER), net.smp_url.clone());
+    sqlx::query("UPDATE participants SET specifications = '{bis-billing-3}' WHERE value = $1")
+        .bind(BUYER)
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    refused("cannot receive").await;
+    sqlx::query("UPDATE participants SET specifications = '{pint-ae}'").execute(&env.st.db).await.unwrap();
+    assert_eq!(env.submit(&key, &invoice(1), None).await.0, 202);
+    // The DNS has a bad moment, or does not answer at all.
+    for (n, trouble) in [(2, "servfail"), (3, "hang")] {
+        net.zone.lock().unwrap().insert(bdxl(&format!("0235:199999990{n}")), trouble.into());
+        let started = std::time::Instant::now();
+        let (code, v) = env.submit(&key, &invoice_to(n, &format!("0235:199999990{n}")), None).await;
+        assert_eq!(code, 202, "{trouble}: {v}");
+        assert!(started.elapsed().as_secs() < 10, "{trouble}");
+    }
+}
+
 /// BIS Billing 3 between a Norwegian and an Austrian participant of ours: published, found, sent, received and
 /// confirmed, with nothing of it for the FTA.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

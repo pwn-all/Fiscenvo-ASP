@@ -1,0 +1,690 @@
+//! What becomes of a report when its document does not reach its receiver: given up, cancelled by its issuer, or confirmed
+//! after all, for each authority that takes reports over Peppol; and a buyer who is not on Peppol, told before anything is
+//! stored. A document that the receiver refuses is in tests/pasr_edec.rs and tests/corner5.rs.
+mod common;
+
+use std::sync::atomic::Ordering::Relaxed;
+
+use common::samples::{SAMPLES, SLOVAK, Sample};
+use common::*;
+use fiscenvo_asp::fake_peer::FakePeer;
+use fiscenvo_asp::ubl::Kind;
+use peppol::cert::Credentials;
+use peppol::mls::Code;
+use peppol::sbdh;
+use peppol::testpki::self_signed;
+use reqwest::Method as M;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+struct World {
+    env: Env,
+    /// The access point of every buyer.
+    c3: FakePeer,
+    key: String,
+}
+
+fn omani() -> &'static Sample {
+    SAMPLES.iter().find(|s| s.spec == "pint-om" && !s.self_billed).unwrap()
+}
+
+fn document(country: &str, n: u32) -> String {
+    match country {
+        "AE" => invoice(n),
+        "OM" => omani().document(Kind::Invoice, n).unwrap(),
+        _ => SLOVAK.document(Kind::Invoice, n).unwrap(),
+    }
+}
+
+/// A seller in each of the three countries, their buyers at another access point, and every authority's corner 5.
+async fn world(schema: &str) -> Option<World> {
+    let (cert, key) = self_signed("POP000333");
+    let c3 = FakePeer::new(Credentials::from_pem(&cert, &key).unwrap(), None);
+    let (l, url) = bind().await;
+    serve(l, c3.clone().router());
+    let international = international().await;
+    let env = setup_with(schema, |c| {
+        international(c);
+        c.specifications = fiscenvo_asp::spec::parse_list(["pint-ae", "pint-om", "bis-billing-3"].into_iter()).unwrap();
+        c.c5 = ["AE", "OM", "SK"].map(|country| (country, "0242:000773".to_string())).into();
+        let fiscenvo_asp::config::Directory::Static { path } = &c.directory else { unreachable!() };
+        let mut peers: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        for buyer in [BUYER, omani().buyer.endpoint, SLOVAK.buyer.endpoint] {
+            peers[buyer] = json!({ "url": format!("{url}/as4"), "cert_pem": cert });
+        }
+        std::fs::write(path, peers.to_string()).unwrap();
+    })
+    .await?;
+    let (client, key) = env.client("Seller", ALL).await;
+    env.registered(client, SELLER).await;
+    for s in [&SLOVAK, omani()] {
+        let id = env.registered(client, s.seller.endpoint).await;
+        sqlx::query("UPDATE participants SET country = $2, specifications = ARRAY[$3] WHERE id = $1")
+            .bind(id)
+            .bind(s.seller.country)
+            .bind(s.spec)
+            .execute(&env.st.db)
+            .await
+            .unwrap();
+    }
+    Some(World { env, c3, key })
+}
+
+impl World {
+    async fn accepted(&self, xml: &str) -> String {
+        let (code, v) = self.env.submit(&self.key, xml, None).await;
+        assert_eq!(code, 202, "{v}");
+        v["id"].as_str().unwrap().into()
+    }
+
+    async fn reaches(&self, id: &str, state: &str, fta: &str) -> Value {
+        self.env
+            .until(&format!("{state}, {fta}"), async || {
+                let d = self.env.doc(&self.key, id).await;
+                d["state"] == state && d["fta_state"] == fta
+            })
+            .await;
+        self.env.doc(&self.key, id).await
+    }
+
+    /// The buyers' access point does not answer (or does again).
+    fn down(&self, down: bool) {
+        self.c3.down.store(down, Relaxed);
+    }
+
+    /// Corner 5's answer to the reports from now on.
+    fn verdict(&self, code: Option<Code>) {
+        *self.env.c5.verdict.lock().unwrap() = code;
+    }
+
+    async fn sql(&self, statement: &'static str, id: &str) {
+        sqlx::query(statement).bind(Uuid::parse_str(id).unwrap()).execute(&self.env.st.db).await.unwrap();
+    }
+
+    /// A status message about the transmission in `column` of the document, from `peer`.
+    async fn answer(&self, id: &str, column: &'static str, peer: &FakePeer, code: Code) {
+        let sql = format!("SELECT {column} FROM documents WHERE id = $1::uuid");
+        let instance: String =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).bind(id).fetch_one(&self.env.st.db).await.unwrap();
+        let spid = fiscenvo_asp::pipeline::spid_from_cn(&peer.creds.cert.common_name().unwrap());
+        let (h, mls) = mls_message(&spid, &instance, code);
+        assert_eq!(self.env.as4_send(&peer.creds, &h, &mls, &new_message_id()).await.0, 200);
+    }
+
+    async fn receiver_says(&self, id: &str, code: Code) {
+        self.answer(id, "sbdh_instance_id", &self.c3, code).await;
+    }
+
+    async fn cancel(&self, id: &str) -> (u16, String) {
+        let body = Some(json!({ "reason": "wrong buyer" }));
+        let (code, v) = self.env.call(&self.key, M::POST, &format!("/v1/documents/{id}/cancel"), body).await;
+        (code, v.to_string())
+    }
+
+    /// The operator's `document-retry`.
+    async fn retry(&self, id: &str) -> Result<(), String> {
+        fiscenvo_asp::cli::command(&self.env.st, "document-retry", &[id.to_string()]).await
+    }
+
+    /// The reports corner 5 has about this document, in their order: the letters of their type codes, and their UUIDs (the
+    /// UAE's have none of their own: the first one in them is the invoice's).
+    async fn reported(&self, id: &str) -> (String, Vec<String>) {
+        let this = self.marks(id).await;
+        let of = |xml: &str, tag: &str| {
+            let from = xml.find(&format!(":{tag}>")).unwrap() + tag.len() + 2;
+            xml[from..from + xml[from..].find('<').unwrap()].to_string()
+        };
+        let all = self.env.c5.received.lock().unwrap().clone();
+        let reports =
+            all.iter().filter(|sbd| this.iter().all(|m| sbd.contains(m))).map(|sbd| sbdh::parse(sbd).unwrap().1);
+        reports
+            .map(|xml| {
+                let slovak = xml.contains("TaxDataTypeCode>");
+                (of(&xml, if slovak { "TaxDataTypeCode" } else { "DocumentTypeCode" }), of(&xml, "UUID"))
+            })
+            .unzip()
+    }
+
+    /// How many times the buyers' access point has got this document.
+    async fn arrived(&self, id: &str) -> usize {
+        let this = self.marks(id).await;
+        self.c3.received.lock().unwrap().iter().filter(|sbd| this.iter().all(|m| sbd.contains(m))).count()
+    }
+
+    /// Its number and its seller, as they stand in the document.
+    async fn marks(&self, id: &str) -> [String; 2] {
+        let d = self.env.doc(&self.key, id).await;
+        let seller = d["sender"].as_str().unwrap().split_once(':').unwrap().1;
+        [format!(">{}</cbc:ID>", d["number"].as_str().unwrap()), format!(">{seller}</cbc:EndpointID>")]
+    }
+
+    /// Some rounds of the workers, for what must not happen.
+    async fn rounds(&self) {
+        for _ in 0..4 {
+            self.env.run_jobs().await;
+        }
+    }
+
+    /// Reported and not delivered; then its last attempt fails, and nothing else runs.
+    async fn given_up(&self, country: &str, n: u32, fta: &str) -> String {
+        self.down(true);
+        let id = self.accepted(&document(country, n)).await;
+        self.reaches(&id, "validated", fta).await;
+        self.last_attempt(&id).await;
+        self.reaches(&id, "failed", fta).await;
+        id
+    }
+
+    async fn last_attempt(&self, id: &str) {
+        let now = "UPDATE jobs SET max_attempts = attempts + 1, run_at = now() WHERE ref_id = $1 AND done_at IS NULL AND kind = 'send'";
+        self.sql(now, id).await;
+        fiscenvo_asp::jobs::run_due(&self.env.st).await.unwrap();
+    }
+
+    /// Corner 5 gets as many messages at once as it may, so that others wait (or again not).
+    async fn c5_busy(&self, busy: bool) {
+        let statement = if busy {
+            "INSERT INTO quota_slots (key, slot, holder, expires_at)
+             SELECT 'send:POP000773', s, gen_random_uuid(), now() + interval '10 minutes' FROM generate_series(0, 15) s
+             ON CONFLICT (key, slot) DO UPDATE SET expires_at = EXCLUDED.expires_at"
+        } else {
+            "DELETE FROM quota_slots WHERE key = 'send:POP000773'"
+        };
+        sqlx::raw_sql(statement).execute(&self.env.st.db).await.unwrap();
+    }
+
+    /// The operator says that corner 5 has not got what it does not answer.
+    async fn retry_unanswered(&self, id: &str) -> Result<(), String> {
+        self.sql("UPDATE documents SET tdd_sent_at = now() - interval '1 hour', tdd_withdraw_sent_at = now() - interval '1 hour' WHERE id = $1", id).await;
+        fiscenvo_asp::cli::command(&self.env.st, "document-retry", &[id.to_string(), "--confirm-c5-missing".into()])
+            .await
+    }
+
+    async fn events(&self, id: &str) -> String {
+        self.env.doc(&self.key, id).await["events"].to_string()
+    }
+}
+
+/// UAE SA 1.0.5, table 16.3, row 7; Oman the same with its own letter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_report_of_a_document_that_never_arrives_is_taken_back_and_comes_anew_with_it() {
+    let w = need_db!(world("und_back").await);
+    for (country, back) in [("AE", "W"), ("OM", "D")] {
+        w.down(true);
+        let id = w.accepted(&document(country, 1)).await;
+        let d = w.reaches(&id, "failed", "withdrawn").await;
+        assert_eq!(d["status"], "failed", "{d}");
+        let (story, uuids) = w.reported(&id).await;
+        assert_eq!((story, &uuids[0]), (format!("S{back}"), &uuids[1]), "{country}");
+
+        // The receiver is back, and so is the document: with a report of its own, as the first one is gone.
+        w.down(false);
+        w.retry(&id).await.unwrap();
+        w.reaches(&id, "sent", "accepted").await;
+        let (story, uuids) = w.reported(&id).await;
+        assert_eq!((story, w.arrived(&id).await), (format!("S{back}S"), 1), "{country}");
+        assert!(country == "AE" || uuids[2] != uuids[0], "{country}: {uuids:?}");
+
+        // Refused now, for good: that report is taken back as well.
+        w.receiver_says(&id, Code::Rejected).await;
+        w.reaches(&id, "failed", "withdrawn").await;
+        let (story, uuids) = w.reported(&id).await;
+        assert_eq!((story, &uuids[3]), (format!("S{back}S{back}"), &uuids[2]), "{country}");
+        assert!(w.retry(&id).await.unwrap_err().contains("nothing to retry"));
+    }
+}
+
+/// Sent again before the withdrawal has begun, or before the report itself has arrived: the first report is the only one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_document_sent_again_at_once_keeps_its_report() {
+    let w = need_db!(world("und_kept").await);
+    // `accepted`: corner 5 has the report. `failed`: it was down as long as the receiver. `pending`: a worker that was about
+    // to report found the document given up.
+    for (n, fta) in [(1, "accepted"), (2, "failed"), (3, "pending")] {
+        w.down(true);
+        w.env.c5.down.store(fta == "failed", Relaxed);
+        let id = w.accepted(&document("AE", n)).await;
+        if fta == "accepted" {
+            w.reaches(&id, "validated", fta).await;
+        } else if fta == "pending" {
+            w.sql("UPDATE jobs SET done_at = now() WHERE ref_id = $1 AND kind = 'report'", &id).await;
+            w.sql("UPDATE documents SET tdd_instance_id = 'built' WHERE id = $1", &id).await;
+        }
+        if fta == "failed" {
+            w.sql("UPDATE jobs SET max_attempts = attempts + 1, run_at = now() + CASE kind WHEN 'send' THEN '1 hour' ELSE '0' END::interval
+                    WHERE ref_id = $1 AND done_at IS NULL", &id).await;
+            fiscenvo_asp::jobs::run_due(&w.env.st).await.unwrap();
+        }
+        w.last_attempt(&id).await;
+        let d = w.env.doc(&w.key, &id).await;
+        assert_eq!((d["state"].as_str(), d["fta_state"].as_str()), (Some("failed"), Some(fta)), "{d}");
+        w.down(false);
+        w.env.c5.down.store(false, Relaxed);
+        w.sql("UPDATE documents SET tdd_instance_id = NULL WHERE id = $1 AND tdd_instance_id = 'built'", &id).await;
+        w.retry(&id).await.unwrap();
+        w.reaches(&id, "sent", "accepted").await;
+        w.rounds().await;
+        assert_eq!((w.reported(&id).await.0.as_str(), w.arrived(&id).await), ("S", 1), "{fta}");
+    }
+}
+
+/// The receiver's access point refuses the message itself (a signed ebMS error) before the report has gone out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_report_that_never_went_out_is_not_taken_back() {
+    let w = need_db!(world("und_none").await);
+    w.c3.refuse.store(true, Relaxed);
+    let id = w.accepted(&document("AE", 1)).await;
+    w.sql("UPDATE jobs SET kind = 'held' WHERE ref_id = $1 AND kind = 'report'", &id).await;
+    let d = w.reaches(&id, "failed", "not_required").await;
+    assert!(d["events"].to_string().contains("not reported yet"), "{d}");
+    w.sql("UPDATE jobs SET kind = 'report' WHERE ref_id = $1 AND kind = 'held'", &id).await;
+    w.rounds().await;
+    assert_eq!(w.reported(&id).await.0, "");
+    w.c3.refuse.store(false, Relaxed);
+    w.retry(&id).await.unwrap();
+    w.reaches(&id, "sent", "accepted").await;
+    assert_eq!((w.reported(&id).await.0.as_str(), w.arrived(&id).await), ("S", 1));
+}
+
+/// Slovakia (SA 1.2.2 §5.3): the report stands until the document is sent again, corrected or cancelled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slovak_report_stands_while_its_document_waits_for_somebody_to_decide() {
+    let w = need_db!(world("und_sk").await);
+    w.down(true);
+    let mut ids = vec![];
+    for n in 1..=3 {
+        ids.push(w.accepted(&document("SK", n)).await);
+    }
+    for id in &ids {
+        let d = w.reaches(id, "failed", "accepted").await;
+        assert!(d["events"].to_string().contains("stands until the document is sent again"), "{d}");
+    }
+    w.down(false);
+    let [again, cancelled, corrected] = &ids[..] else { unreachable!() };
+    w.retry(again).await.unwrap();
+    w.reaches(again, "sent", "accepted").await;
+    assert_eq!((w.reported(again).await.0.as_str(), w.arrived(again).await), ("S", 1));
+
+    assert_eq!(w.cancel(cancelled).await.0, 202);
+    w.reaches(cancelled, "failed", "withdrawn").await;
+    assert_eq!((w.reported(cancelled).await.0.as_str(), w.arrived(cancelled).await), ("SD", 0));
+
+    let new = w.accepted(&document("SK", 3).replace("Street 1", "Street 2")).await;
+    w.reaches(&new, "sent", "accepted").await;
+    assert_eq!(w.env.doc(&w.key, corrected).await["state"], "rejected");
+    let (story, uuids) = w.reported(&new).await;
+    assert_eq!((story.as_str(), &uuids[0]), ("SR", &uuids[1]));
+}
+
+/// The receiver had it all the time, and only its answers were lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_document_confirmed_after_it_was_given_up_has_one_report_that_counts() {
+    let w = need_db!(world("und_late").await);
+    w.down(true);
+    // Before the withdrawal has begun: the report stands.
+    let id = w.accepted(&document("AE", 1)).await;
+    w.reaches(&id, "validated", "accepted").await;
+    w.env.until("given up", async || w.env.doc(&w.key, &id).await["state"] == "failed").await;
+    w.receiver_says(&id, Code::Accepted).await;
+    w.rounds().await;
+    w.reaches(&id, "delivered", "accepted").await;
+    assert_eq!(w.reported(&id).await.0, "S");
+
+    // After it: a new one.
+    let id = w.accepted(&document("AE", 2)).await;
+    w.reaches(&id, "failed", "withdrawn").await;
+    w.receiver_says(&id, Code::Accepted).await;
+    w.reaches(&id, "delivered", "accepted").await;
+    assert_eq!(w.reported(&id).await.0, "SWS");
+
+    // In the middle of it: a new one once corner 5 has confirmed the withdrawal. Nothing is sent again meanwhile.
+    let id = w.accepted(&document("AE", 3)).await;
+    w.reaches(&id, "validated", "accepted").await;
+    w.verdict(None);
+    w.reaches(&id, "failed", "reported").await;
+    assert!(w.retry(&id).await.unwrap_err().contains("being taken back"));
+    w.receiver_says(&id, Code::Accepted).await;
+    w.rounds().await;
+    w.reaches(&id, "delivered", "reported").await;
+    assert_eq!(w.reported(&id).await.0, "SW");
+    w.verdict(Some(Code::Accepted));
+    w.answer(&id, "tdd_withdraw_instance_id", &w.env.c5, Code::Accepted).await;
+    w.reaches(&id, "delivered", "accepted").await;
+    assert_eq!((w.reported(&id).await.0.as_str(), w.arrived(&id).await), ("SWS", 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_issuer_gives_up_a_document_that_has_not_arrived() {
+    let w = need_db!(world("und_cancel").await);
+    for (country, back) in [("AE", "W"), ("OM", "D"), ("SK", "D")] {
+        w.down(true);
+        let id = w.accepted(&document(country, 1)).await;
+        w.reaches(&id, "validated", "accepted").await;
+        // Not under the hands of a worker that is sending it.
+        w.sql("UPDATE jobs SET locked_until = now() + interval '1 minute' WHERE ref_id = $1 AND kind = 'send'", &id)
+            .await;
+        let (code, v) = w.cancel(&id).await;
+        assert!(code == 409 && v.contains("being sent at this moment"), "{country}: {code} {v}");
+        w.sql("UPDATE jobs SET locked_until = NULL WHERE ref_id = $1 AND kind = 'send'", &id).await;
+        let (code, v) = w.cancel(&id).await;
+        assert_eq!(code, 202, "{country}: {v}");
+        w.down(false);
+        w.reaches(&id, "failed", "withdrawn").await;
+        w.rounds().await;
+        assert_eq!((w.reported(&id).await.0, w.arrived(&id).await), (format!("S{back}"), 0), "{country}");
+        assert!(w.retry(&id).await.unwrap_err().contains("nothing to retry"), "{country}");
+        let (code, v) = w.cancel(&id).await;
+        assert!(code == 409 && v.contains("nothing is left to cancel"), "{country}: {code} {v}");
+    }
+    // Nobody has to be woken for it.
+    let dead = "SELECT count(*) FROM jobs WHERE done_at IS NOT NULL AND last_error IS NOT NULL";
+    assert_eq!(w.env.count(dead).await, 0);
+
+    // Delivered, and the status message never comes (UAE SA 1.0.5 §3.1.3): cancelled once it is overdue. In Oman the two
+    // access points settle it (SA 1.0.5 §5.6).
+    for (country, allowed) in [("AE", true), ("OM", false)] {
+        let id = w.accepted(&document(country, 2)).await;
+        w.reaches(&id, "sent", "accepted").await;
+        let (code, v) = w.cancel(&id).await;
+        assert!(code == 409 && v.contains("to say what became of it") == allowed, "{country}: {code} {v}");
+        w.sql("UPDATE documents SET sent_at = now() - interval '1 hour' WHERE id = $1", &id).await;
+        assert_eq!(w.cancel(&id).await.0, if allowed { 202 } else { 409 }, "{country}");
+        if allowed {
+            let d = w.reaches(&id, "failed", "withdrawn").await;
+            assert!(d["events"].to_string().contains("has to be told: wrong buyer"), "{d}");
+        }
+    }
+    // Given up already, and so for the operator to send again: not any more once its issuer has cancelled it.
+    for (country, back) in [("AE", "W"), ("OM", "D")] {
+        w.down(true);
+        for (n, fta) in [(4, "accepted"), (5, "withdrawn")] {
+            let id = w.given_up(country, n, "accepted").await;
+            w.reaches(&id, "failed", fta).await;
+            let (code, v) = w.cancel(&id).await;
+            assert_eq!(code, 202, "{country} {fta}: {v}");
+            w.reaches(&id, "failed", "withdrawn").await;
+            w.down(false);
+            assert!(w.retry(&id).await.unwrap_err().contains("nothing to retry"), "{country} {fta}");
+            w.rounds().await;
+            assert_eq!((w.reported(&id).await.0, w.arrived(&id).await), (format!("S{back}"), 0), "{country} {fta}");
+            // The receiver had it all the same: nothing changes any more, but its issuer hears of it.
+            w.receiver_says(&id, Code::Accepted).await;
+            w.reaches(&id, "failed", "withdrawn").await;
+            let told = w.events(&id).await;
+            assert!(told.contains("MLS AP: the receiver has this document, though it was cancelled"), "{told}");
+        }
+    }
+    // Nor somebody else's.
+    let (_, other) = w.env.client("Other", ALL).await;
+    let id = w.accepted(&document("AE", 3)).await;
+    let body = Some(json!({ "reason": "x" }));
+    assert_eq!(w.env.call(&other, M::POST, &format!("/v1/documents/{id}/cancel"), body).await.0, 404);
+}
+
+/// The number would be taken and the sale reported before the sending finds nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_buyer_who_is_not_on_peppol_is_told_before_anything_is_stored() {
+    let w = need_db!(world("und_nobody").await);
+    let nobody = [
+        (invoice_to(1, "0235:1999999999"), "0235:9900000098"),
+        (
+            document("OM", 1).replace(omani().buyer.endpoint.split_once(':').unwrap().1, "OM1999999999"),
+            "0248:997770000095",
+        ),
+    ];
+    for (xml, instead) in &nobody {
+        let (code, v) = w.env.submit(&w.key, xml, Some("a key")).await;
+        assert_eq!((code, v["error"].as_str()), (422, Some("receiver_not_on_peppol")), "{v}");
+        assert!(v["message"].as_str().unwrap().contains(instead), "{v}");
+    }
+    w.rounds().await;
+    assert_eq!(w.env.count("SELECT count(*) FROM documents").await, 0);
+    assert_eq!(w.env.c5.received.lock().unwrap().len(), 0);
+    // Under the same number, with the endpoint that the authority has for such a buyer: only reported.
+    let id = w.accepted(&nobody[0].0.replace(">1999999999<", ">9900000098<")).await;
+    w.reaches(&id, "validated", "accepted").await;
+    // In Slovakia the report is due all the same.
+    w.accepted(&document("SK", 1).replace(">2020317079<", ">2020317090<")).await;
+}
+
+/// The receiver's access point has signed for it, and the storage failed before that was recorded with the document.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_document_that_was_signed_for_is_not_cancelled() {
+    let w = need_db!(world("und_signed").await);
+    let broken = "CREATE FUNCTION broken() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'storage'; END $$;
+                  CREATE TRIGGER broken BEFORE UPDATE ON documents FOR EACH ROW WHEN (NEW.receipt IS NOT NULL AND OLD.receipt IS NULL)
+                      EXECUTE FUNCTION broken()";
+    sqlx::raw_sql(broken).execute(&w.env.st.db).await.unwrap();
+    let id = w.accepted(&document("AE", 1)).await;
+    w.reaches(&id, "validated", "accepted").await;
+    w.env.until("signed for", async || w.arrived(&id).await == 1).await;
+    let (code, v) = w.cancel(&id).await;
+    assert!(code == 409 && v.contains("has signed for it"), "{code} {v}");
+    sqlx::raw_sql("DROP TRIGGER broken ON documents").execute(&w.env.st.db).await.unwrap();
+    w.reaches(&id, "sent", "accepted").await;
+    assert_eq!(w.reported(&id).await.0, "S");
+}
+
+/// Corner 5 may answer before the withdrawal goes out, or after the report counts again: it is heard both times.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn corner_5_is_heard_about_a_report_that_was_nearly_taken_back() {
+    let w = need_db!(world("und_heard").await);
+    w.verdict(None);
+    for (n, code, fta) in [(1, Code::Accepted, "accepted"), (2, Code::Rejected, "rejected")] {
+        // The withdrawal is built, and waits for its turn at corner 5.
+        w.c5_busy(true).await;
+        w.down(true);
+        let id = w.accepted(&document("AE", n)).await;
+        w.c5_busy(false).await;
+        w.reaches(&id, "validated", "reported").await;
+        w.c5_busy(true).await;
+        w.last_attempt(&id).await;
+        w.rounds().await;
+        w.receiver_says(&id, Code::Accepted).await;
+        w.c5_busy(false).await;
+        w.answer(&id, "tdd_instance_id", &w.env.c5, code).await;
+        w.reaches(&id, "delivered", fta).await;
+        w.rounds().await;
+        assert_eq!(w.reported(&id).await.0, "S", "{fta}");
+    }
+    for (country, code, fta) in [("AE", Code::Accepted, "accepted"), ("OM", Code::Rejected, "rejected")] {
+        let id = w.given_up(country, 3, "reported").await;
+        w.answer(&id, "tdd_instance_id", &w.env.c5, code).await;
+        w.receiver_says(&id, Code::Accepted).await;
+        w.reaches(&id, "delivered", fta).await;
+        assert!(w.events(&id).await.contains("counts again"), "{country}");
+        w.rounds().await;
+        assert_eq!(w.reported(&id).await.0, "S", "{country}");
+    }
+}
+
+/// Corner 5 has the withdrawal and does not answer it, so the operator has it sent again: that one is still to go out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_withdrawal_that_corner_5_may_have_is_not_forgotten() {
+    let w = need_db!(world("und_unanswered").await);
+    for n in [1, 2] {
+        w.verdict(Some(Code::Accepted));
+        let id = w.given_up("AE", n, "accepted").await;
+        w.verdict(None);
+        w.reaches(&id, "failed", "reported").await;
+        w.retry_unanswered(&id).await.unwrap();
+        if n == 1 {
+            assert!(w.retry(&id).await.unwrap_err().contains("being taken back"));
+        }
+        w.receiver_says(&id, Code::Accepted).await;
+        w.reaches(&id, "delivered", "reported").await;
+        assert_eq!(w.reported(&id).await.0, "SWW");
+        w.verdict(Some(Code::Accepted));
+        w.answer(&id, "tdd_withdraw_instance_id", &w.env.c5, Code::Accepted).await;
+        w.reaches(&id, "delivered", "accepted").await;
+        assert_eq!(w.reported(&id).await.0, "SWWS");
+    }
+    // Refused, it has taken back nothing: the first report counts for the document that goes out again, or has arrived.
+    let id = w.given_up("AE", 3, "accepted").await;
+    w.verdict(Some(Code::Rejected));
+    w.reaches(&id, "failed", "rejected").await;
+    w.down(false);
+    w.retry(&id).await.unwrap();
+    w.reaches(&id, "sent", "accepted").await;
+    assert_eq!((w.reported(&id).await.0.as_str(), w.arrived(&id).await), ("SW", 1));
+    w.verdict(Some(Code::Accepted));
+    let id = w.given_up("AE", 4, "accepted").await;
+    w.verdict(None);
+    w.reaches(&id, "failed", "reported").await;
+    w.receiver_says(&id, Code::Accepted).await;
+    w.answer(&id, "tdd_withdraw_instance_id", &w.env.c5, Code::Rejected).await;
+    w.reaches(&id, "delivered", "accepted").await;
+    assert_eq!(w.reported(&id).await.0, "SW");
+}
+
+/// UAE SA 1.0.5, table 16.3, row 6: what corner 5 has refused it does not have.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_report_that_corner_5_refused_is_not_taken_back() {
+    let w = need_db!(world("und_refused").await);
+    for country in ["AE", "OM"] {
+        w.verdict(Some(Code::Rejected));
+        let id = w.given_up(country, 1, "rejected").await;
+        let d = w.reaches(&id, "failed", "not_required").await;
+        assert!(d["events"].to_string().contains("corner 5 has refused its Tax Data Document"), "{d}");
+        w.verdict(Some(Code::Accepted));
+        w.down(false);
+        w.retry(&id).await.unwrap();
+        w.reaches(&id, "sent", "accepted").await;
+        assert_eq!((w.reported(&id).await.0.as_str(), w.arrived(&id).await), ("SS", 1), "{country}");
+
+        // Refused by the receiver too, or cancelled.
+        w.verdict(Some(Code::Rejected));
+        let id = w.accepted(&document(country, 2)).await;
+        w.reaches(&id, "sent", "rejected").await;
+        w.receiver_says(&id, Code::Rejected).await;
+        w.reaches(&id, "failed", "not_required").await;
+        w.down(true);
+        let id = w.accepted(&document(country, 3)).await;
+        w.reaches(&id, "validated", "rejected").await;
+        assert_eq!(w.cancel(&id).await.0, 202, "{country}");
+        w.reaches(&id, "failed", "not_required").await;
+        assert_eq!(w.reported(&id).await.0, "S", "{country}");
+    }
+    // Its number is free for the corrected one.
+    w.verdict(Some(Code::Accepted));
+    w.down(false);
+    let id = w.accepted(&document("OM", 2).replace("Street 1", "Street 2")).await;
+    w.reaches(&id, "sent", "accepted").await;
+}
+
+/// The confirmation comes while a worker ends the report's job, as the document had been given up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_report_of_a_document_that_arrived_after_all_is_not_lost_with_its_job() {
+    let w = need_db!(world("und_job").await);
+    let slow = "CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(1.5); RETURN NEW; END $$;
+                CREATE TRIGGER slow BEFORE UPDATE ON jobs FOR EACH ROW
+                    WHEN (NEW.kind = 'report' AND NEW.done_at IS NOT NULL AND OLD.done_at IS NULL) EXECUTE FUNCTION slow()";
+    sqlx::raw_sql(slow).execute(&w.env.st.db).await.unwrap();
+    for n in [1, 2] {
+        w.down(true);
+        w.c5_busy(true).await;
+        let id = w.accepted(&document("AE", n)).await;
+        w.env.run_jobs().await;
+        w.last_attempt(&id).await;
+        w.sql("UPDATE jobs SET run_at = now() + CASE kind WHEN 'report' THEN '0' ELSE '1 hour' END::interval WHERE ref_id = $1 AND done_at IS NULL", &id).await;
+        let st = w.env.st.clone();
+        let worker = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&st).await.unwrap() });
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        w.down(false);
+        if n == 1 {
+            w.receiver_says(&id, Code::Accepted).await;
+        } else {
+            w.retry(&id).await.unwrap();
+        }
+        worker.await.unwrap();
+        w.c5_busy(false).await;
+        w.reaches(&id, if n == 1 { "delivered" } else { "sent" }, "accepted").await;
+        assert_eq!(w.reported(&id).await.0, "S");
+    }
+}
+
+/// The receipt comes after the document was given up and its withdrawal went out; the operator is faster than the worker
+/// that records it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_document_retried_before_its_late_receipt_is_recorded_gets_its_new_report() {
+    let w = need_db!(world("und_receipt").await);
+    w.down(true);
+    let id = w.accepted(&document("AE", 1)).await;
+    w.reaches(&id, "validated", "accepted").await;
+    w.verdict(None);
+    w.down(false);
+    w.c3.delay_ms.store(2500, Relaxed);
+    w.sql("UPDATE jobs SET run_at = now() WHERE ref_id = $1 AND done_at IS NULL", &id).await;
+    let st = w.env.st.clone();
+    let cut_off = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&st).await.unwrap() });
+    while w.arrived(&id).await == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // Its worker is taken for dead in its last attempt: another one gives the document up and sends the withdrawal.
+    let dead = "UPDATE jobs SET attempts = max_attempts, locked_until = now() - interval '1 second' WHERE ref_id = $1 AND kind = 'send'";
+    w.sql(dead, &id).await;
+    w.reaches(&id, "failed", "reported").await;
+    cut_off.await.unwrap();
+    w.retry(&id).await.unwrap();
+    w.c3.delay_ms.store(0, Relaxed);
+    w.reaches(&id, "sent", "reported").await;
+    w.verdict(Some(Code::Accepted));
+    w.answer(&id, "tdd_withdraw_instance_id", &w.env.c5, Code::Accepted).await;
+    w.reaches(&id, "sent", "accepted").await;
+    assert_eq!((w.reported(&id).await.0.as_str(), w.arrived(&id).await), ("SWS", 1));
+}
+
+/// While release 2.0.0 still runs beside this one, or with ENABLE_TDD_WITHDRAW=false.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn during_an_upgrade_the_operator_can_mend_what_an_old_node_leaves() {
+    let mut w = need_db!(world("und_upgrade").await);
+    let id = w.given_up("AE", 1, "accepted").await;
+    w.verdict(None);
+    w.reaches(&id, "failed", "reported").await;
+    w.receiver_says(&id, Code::Accepted).await;
+    let (code, v) = w.cancel(&id).await;
+    assert!(code == 409 && !v.contains("did not reach its receiver"), "{code} {v}");
+    // Corner 5's answer comes to an access point that does not know what is to follow.
+    w.sql("UPDATE documents SET fta_state = 'withdrawn' WHERE id = $1", &id).await;
+    w.verdict(Some(Code::Accepted));
+    w.retry(&id).await.unwrap();
+    w.reaches(&id, "delivered", "accepted").await;
+    assert_eq!(w.reported(&id).await.0, "SWS");
+
+    let on = w.env.st.cfg.clone();
+    let mut off = (*on).clone();
+    off.enable_tdd_withdraw = false;
+    w.env.st.cfg = std::sync::Arc::new(off);
+    let id = w.given_up("AE", 2, "accepted").await;
+    assert!(w.events(&id).await.contains("cancel the document to have its report withdrawn"));
+    w.env.st.cfg = on;
+    assert_eq!(w.cancel(&id).await.0, 202);
+    w.reaches(&id, "failed", "withdrawn").await;
+}
+
+/// The buyer writes the invoice, and its seller is not on Peppol: other endpoints, or none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_self_billing_buyer_is_told_what_goes_for_the_seller() {
+    let w = need_db!(world("und_self_billed").await);
+    let om = SAMPLES.iter().find(|s| s.spec == "pint-om" && s.self_billed).unwrap();
+    let client: Uuid =
+        sqlx::query_scalar("SELECT client_id FROM participants LIMIT 1").fetch_one(&w.env.st.db).await.unwrap();
+    let buyer = w.env.registered(client, om.buyer.endpoint).await;
+    let omani = "UPDATE participants SET country = 'OM', specifications = ARRAY['pint-om'] WHERE id = $1";
+    sqlx::query(omani).bind(buyer).execute(&w.env.st.db).await.unwrap();
+    w.env.registered(client, BUYER).await;
+    let seller = |s: &str| format!(">{}</cbc:EndpointID>", s.split_once(':').unwrap().1);
+    let import = om.document(Kind::Invoice, 1).unwrap();
+    let nobody = common::samples::own_uuid(&import.replace(&seller(om.seller.endpoint), &seller("0248:OM1999999999")));
+    let emirati = invoice(1)
+        .replace("urn:peppol:pint:billing-1@ae-1", "urn:peppol:pint:selfbilling-1@ae-1")
+        .replace("urn:peppol:bis:billing", "urn:peppol:bis:selfbilling")
+        .replace(">380</cbc:InvoiceTypeCode>", ">389</cbc:InvoiceTypeCode>")
+        .replace(&seller(SELLER), &seller("0235:1999999999"));
+    for (xml, says) in [(nobody, "0248:997770000098"), (emirati, "needs a seller who is on Peppol")] {
+        let (code, v) = w.env.submit(&w.key, &xml, None).await;
+        assert_eq!((code, v["error"].as_str()), (422, Some("receiver_not_on_peppol")), "{v}");
+        let message = v["message"].as_str().unwrap();
+        assert!(message.contains(says) && !message.contains("997770000097") && !message.contains("9900000098"), "{v}");
+    }
+}

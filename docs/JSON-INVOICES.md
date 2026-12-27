@@ -20,7 +20,7 @@ Endpoints (reference in [API.md](API.md)):
 
 1. Build the document from your invoice: the parties, the lines, the VAT category of each line. You do not
    need to send any total: we calculate them. Start from one of the [examples](#examples).
-2. Send it to `POST /v1/validate` while you develop. `valid: true` means the document itself would be accepted; whether the issuer is your participant and the number still free is checked at submission. The
+2. Send it to `POST /v1/validate` while you develop. `valid: true` means the document itself would be accepted; whether the issuer is your participant, the receiver can be reached and the number is still free is checked at submission. The
    answer shows the UBL we wrote (`ubl`) and our totals (`totals`): compare them with your own figures.
 3. Submit it to `POST /v1/documents` with an `Idempotency-Key` (your document's UUID is a good one). Retry a
    timeout, a `408` or a `503` with the same key and the same body.

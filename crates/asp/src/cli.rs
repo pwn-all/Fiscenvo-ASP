@@ -135,7 +135,13 @@ pub async fn command(st: &AppState, cmd: &str, args: &[String]) -> Result<(), St
             if outcome.queued.is_empty() {
                 if outcome.needs_c5_confirmation {
                     return Err(
-                        "document has an overdue Tax Data Document awaiting C5 MLS past MLS_DEADLINE_MINUTES; reconcile C5 status first (UAE DCTCE SA §§3.2.2/4.2.2/5.2.2/7.2.2), then re-run with --confirm-c5-missing to mint a fresh attempt"
+                        "document has an overdue Tax Data Document awaiting C5 MLS past MLS_DEADLINE_MINUTES; reconcile C5 status first (UAE DCTCE SA §§3.2.2/4.2.2/5.2.2/7.2.2), then re-run with --confirm-c5-missing to send it again"
+                            .into(),
+                    );
+                }
+                if outcome.withdrawing {
+                    return Err(
+                        "the document could not be delivered and its report to the tax authority is being taken back; it can be sent again, and reported anew, once its fta_state is withdrawn (or not_required)"
                             .into(),
                     );
                 }

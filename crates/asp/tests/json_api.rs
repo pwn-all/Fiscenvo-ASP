@@ -196,7 +196,8 @@ async fn the_schema_is_served_to_any_key_and_only_to_keys() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn json_submissions_keep_tenants_scopes_and_media_types() {
-    let env = need_db!(setup("json_authz").await);
+    // Without reports nobody asks whether the seller of the self-billed one is on Peppol.
+    let env = need_db!(setup_with("json_authz", |c| c.fta_reporting = false).await);
     let ((a, ka), (b, kb)) = env.seller_and_buyer().await;
     let doc = example("standard-invoice");
     // B cannot issue A's invoice; a read-only key cannot submit or validate.

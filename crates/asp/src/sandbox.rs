@@ -208,11 +208,16 @@ pub async fn check_number_in(conn: &mut sqlx::PgConnection, client: Uuid, sender
     }
 }
 
-/// The lookup's answer on the simulated network: every UAE participant can receive, except the trigger.
+/// Why nobody can send to `participant` on the simulated network, where everybody can receive except the trigger.
+pub fn unreachable(participant: &str) -> Option<String> {
+    let trigger = participant.eq_ignore_ascii_case(UNREACHABLE);
+    trigger.then(|| format!("{participant} is not registered in the Peppol SML (sandbox test trigger)"))
+}
+
+/// The lookup's answer on the simulated network.
 pub fn lookup(participant: &str) -> Value {
-    if participant.eq_ignore_ascii_case(UNREACHABLE) {
-        return json!({ "participant": participant, "reachable": false, "sandbox": true,
-                       "reason": "not registered in the Peppol SML (sandbox test trigger)" });
+    if let Some(reason) = unreachable(participant) {
+        return json!({ "participant": participant, "reachable": false, "sandbox": true, "reason": reason });
     }
     json!({ "participant": participant, "reachable": true, "sandbox": true, "endpoint": "sandbox:simulated-access-point",
             "access_point": SANDBOX_PEER })
@@ -445,8 +450,8 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
     if !d.outbound || d.state != "validated" {
         return Outcome::Done;
     }
-    if d.receiver.eq_ignore_ascii_case(UNREACHABLE) {
-        return Outcome::Fail(format!("{} is not registered in the Peppol SML (sandbox test trigger)", d.receiver));
+    if let Some(why) = unreachable(&d.receiver) {
+        return Outcome::Fail(why);
     }
     let detail = "taken by the sandbox's simulated receiving access point (nothing left this service)";
     // As in the real network: a refusal always comes, a confirmation for PINT AE, or where we ask for it
