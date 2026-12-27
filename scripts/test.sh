@@ -14,7 +14,9 @@ PW=$(openssl rand -hex 16); S3PW=$(openssl rand -hex 16)
 docker network create "$NET" >/dev/null
 PG_IMAGE=$(scripts/pull.sh public.ecr.aws/docker/library/postgres:18-alpine)
 S3_IMAGE=$(scripts/pull.sh cgr.dev/chainguard/minio:latest)
-docker run -d --name "$PG" --network "$NET" --network-alias db --cpus 2 -m 2g -e POSTGRES_USER=asp \
+# (Docker's 64 MB of shared memory are too little for PostgreSQL's parallel queries and the statistics of hundreds of schemas:
+# it refuses connections then.)
+docker run -d --name "$PG" --network "$NET" --network-alias db --cpus 2 -m 2g --shm-size 1g -e POSTGRES_USER=asp \
   -e POSTGRES_PASSWORD="$PW" -e POSTGRES_DB=asp_test_make -p 127.0.0.1::5432 "$PG_IMAGE" -c max_connections=600 >/dev/null
 docker run -d --name "$S3" --cpus 1 -m 512m -e MINIO_ROOT_USER=asptest -e MINIO_ROOT_PASSWORD="$S3PW" -p 127.0.0.1::9000 \
   "$S3_IMAGE" server /tmp/data >/dev/null

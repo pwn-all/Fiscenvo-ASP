@@ -19,7 +19,7 @@ PW=$(openssl rand -hex 16); S3PW=$(openssl rand -hex 16)
 # Fixed host ports: a container started again after a kill keeps them (a random one would change).
 free_port() { python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
 PGPORT=$(free_port); S3PORT=$(free_port); SMALLPORT=$(free_port)
-docker run -d --name "$PG" --cpus 2 --memory 1g -e POSTGRES_USER=asp -e POSTGRES_PASSWORD="$PW" \
+docker run -d --name "$PG" --cpus 2 --memory 1g --shm-size 512m -e POSTGRES_USER=asp -e POSTGRES_PASSWORD="$PW" \
   -e POSTGRES_DB=asp_test_chaos_docker -p "127.0.0.1:$PGPORT:5432" public.ecr.aws/docker/library/postgres:18-alpine -c max_connections=300 >/dev/null
 # Another one with a disk of 256 MiB (user 70 is the image's postgres). The line's container below holds it too: it fills
 # the disk, and keeps a tmpfs from being lost when PostgreSQL stops for want of room.

@@ -72,6 +72,8 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
     # Room for every replica's pool (DATABASE_MAX_CONNECTIONS each) in the cluster profile.
     command: ["postgres", "-c", "max_connections=400"]
+    # Docker gives 64 MB: PostgreSQL fails parallel queries ("could not resize shared memory segment") once tables grow.
+    shm_size: 256mb
     volumes:
       # PostgreSQL 18 keeps the cluster in a versioned directory below this path (PGDATA=/var/lib/postgresql/18/docker).
       - pgdata:/var/lib/postgresql
