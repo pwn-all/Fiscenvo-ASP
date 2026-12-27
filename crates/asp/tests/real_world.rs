@@ -1293,17 +1293,18 @@ async fn rw32_abandoned_job_after_acceptance_reconciles_evidence_and_reporting()
         .execute(&f.direct)
         .await
         .unwrap();
+    // (Its own line to the database: the receiving access point is this service too, and has the same statement to make.)
+    let line = common::fault::Proxy::start(vec![db_addr()]).await;
     let worker = fiscenvo_asp::AppState::with_pool(
         (*env.st.cfg).clone(),
-        pool_through("rw_abandoned_accept", &f.db, &env.st.cfg.cluster).await,
+        pool_through("rw_abandoned_accept", &line, &env.st.cfg.cluster).await,
     )
     .unwrap();
-    f.db.set(common::fault::Fault::StallAt(b"INSERT INTO document_events".to_vec()));
+    line.set(common::fault::Fault::StallAt(b"INSERT INTO document_events".to_vec()));
     let run = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&worker).await });
     receipt_recorded(&f.direct, &id, "document").await;
-    f.db.set(common::fault::Fault::Down);
+    line.set(common::fault::Fault::Down);
     let _ = tokio::time::timeout(Duration::from_secs(10), run).await.expect("worker exits on DB down");
-    f.db.set(common::fault::Fault::None);
 
     assert_eq!(
         env.count(&format!(
