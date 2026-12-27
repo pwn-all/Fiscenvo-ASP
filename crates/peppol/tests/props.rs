@@ -364,6 +364,7 @@ fn mutated_as4_messages_never_panic_and_are_refused() {
                 parts[0].body = mutate(&soap, &e1);
                 mime::build(&parts)
             };
+            let _ = bounded("as4", body.len(), || as4::encrypted_to(&ct, &body, &f.us.cert));
             let r = bounded("as4", body.len(), || as4::receive(&ct, &body, &f.us, &|_| Ok(()), Default::default()));
             // A change that happens to keep the message intact is possible only where nothing is signed.
             if let Ok(i) = r {
@@ -385,6 +386,7 @@ fn arbitrary_bodies_and_content_types_never_panic_the_receiver() {
     runner(500)
         .run(&(prop::collection::vec(any::<u8>(), 0..2000), "[ -~]{0,100}"), |(body, ct)| {
             for ct in [ct.as_str(), as4::SOAP_CT, "multipart/related; boundary=b"] {
+                let _ = bounded("as4", body.len(), || as4::encrypted_to(ct, &body, &f.us.cert));
                 let _ = bounded("as4", body.len(), || as4::receive(ct, &body, &f.us, &|_| Ok(()), Default::default()));
             }
             Ok(())

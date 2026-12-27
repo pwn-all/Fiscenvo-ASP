@@ -442,6 +442,41 @@ async fn each_path_takes_its_own_messages_only() {
     assert_eq!(res.status(), 404);
 }
 
+/// Without `own_cert_path` a partner knows the Peppol access point's certificate, and may do so for longer than Peppol does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partner_that_knows_our_old_certificate_still_gets_its_receipts() {
+    let (mut env, blue) = need_db!(setup_blue("edel_renewal", |_| ()).await);
+    env.seller_and_buyer().await;
+    let (new, new_key) = self_signed("POP000001");
+    let mut cfg = (*env.st.cfg).clone();
+    let old = std::mem::replace(&mut cfg.ap_cert_pem, new);
+    cfg.ap_second_pem = Some((old, cfg.ap_key_pem.replace(new_key).unwrap()));
+    let h = invoice_header(SELLER, BUYER, "instance-1");
+    let service = (h.process.value.as_str(), h.process.scheme.as_str());
+    let message = |id: &str| blue.message(id, BUYER, service, &h.document_type.uri(), &sbdh::wrap(&h, &invoice(1)));
+    let restart = async |cfg: &fiscenvo_asp::config::Config| {
+        let st = AppState::with_pool(cfg.clone(), env.st.db.clone()).unwrap();
+        let (l, url) = bind().await;
+        serve(l, fiscenvo_asp::ap::as4_router(st.clone()));
+        (format!("{url}/as4"), st)
+    };
+    let (url, st) = restart(&cfg).await;
+    // One with a pair of ours for itself has nothing to do with the access point's.
+    let files = Files::new();
+    let mut e = entry("https://blue.example/msh", &files.write("blue.pem", &blue.creds.cert.pem().unwrap()));
+    let (own, own_key) = self_signed("us");
+    e["own_cert_path"] = json!(files.write("own.pem", &own));
+    e["own_key_path"] = json!(files.write("own.key", &own_key));
+    cfg.edelivery = files.load(&json!([e])).unwrap();
+    let (separate, _) = restart(&cfg).await;
+
+    env.as4 = url;
+    blue.receipted(&env, &message("m-1@blue")).await;
+    assert_eq!(st.metrics.as4_inbound_second.load(std::sync::atomic::Ordering::Relaxed), 1);
+    env.as4 = separate;
+    blue.refused(&env, &message("m-2@blue"), "EBMS:0102").await;
+}
+
 /// The UAE and Oman take a sale outside Peppol only as a report that names a substitute buyer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn production_sends_no_uae_sale_to_a_partner() {

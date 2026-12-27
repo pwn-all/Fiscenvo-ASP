@@ -16,6 +16,7 @@ use common::*;
 use fiscenvo_asp::config::Config;
 use fiscenvo_asp::fake_peer::FakePeer;
 use fiscenvo_asp::{AppState, jobs, leader, limits, periodic};
+use peppol::as4::Response;
 use peppol::cert::{Cert, Credentials};
 use peppol::testpki::self_signed;
 use serde_json::json;
@@ -553,6 +554,97 @@ async fn a_worker_without_the_new_archive_key_leaves_the_documents_to_the_others
         doc["state"] == "sent" && doc["fta_state"] == "accepted"
     })
     .await;
+}
+
+/// The access point's certificate is renewed step by step (docs/OPERATIONS.md, "Certificate rotation"). A sender knows the
+/// old one or the new one, depending on when it asked our SMP, and believes only an answer signed with that one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn while_the_access_point_certificate_is_renewed_no_step_refuses_a_sender() {
+    let ca = peppol::testpki::TestCa::new("Test Peppol AP CA");
+    let (old, new) = (ca.issue("POP000001", 1), ca.issue("POP000001", 2));
+    let env = need_db!(
+        setup_with("cl_renewal", |c| {
+            (c.ap_cert_pem, c.ap_key_pem) = (old.0.clone(), Some(old.1.clone()));
+            c.ap_trust_roots_pem = Some(ca.pem.clone());
+            c.trust_any = false;
+        })
+        .await
+    );
+    env.seller_and_buyer().await;
+    let replica = async |current: &(String, String), second: Option<&(String, String)>| {
+        let mut cfg = (*env.st.cfg).clone();
+        (cfg.ap_cert_pem, cfg.ap_key_pem) = (current.0.clone(), Some(current.1.clone()));
+        cfg.ap_second_pem = second.cloned();
+        let st = AppState::with_pool(cfg, env.st.db.clone()).unwrap();
+        let (l, url) = bind().await;
+        serve(l, fiscenvo_asp::ap::as4_router(st.clone()));
+        (format!("{url}/as4"), st)
+    };
+    // An invoice for `receiver` from an access point that knows us by `cert`: our answer as it reads it.
+    let send = async |url: &str, from: &Credentials, cert: &str, receiver: &str| {
+        let h = invoice_header("0235:1008880001", receiver, &Uuid::new_v4().to_string());
+        let meta = peppol::as4::UserMessage {
+            message_id: new_message_id(),
+            timestamp: peppol::as4::now(),
+            conversation_id: Uuid::new_v4().to_string(),
+            from_party: String::new(),
+            to_party: String::new(),
+            service: h.process.value.clone(),
+            service_type: h.process.scheme.clone(),
+            action: h.document_type.uri(),
+            original_sender: h.sender.clone(),
+            final_recipient: h.receiver.clone(),
+        };
+        let sbd = peppol::sbdh::wrap(&h, &invoice_to(1, receiver).replace(SELLER, "0235:1008880001"));
+        let cert = Cert::from_pem(cert).unwrap();
+        let sent = peppol::as4::build_user_message(from, &cert, &meta, sbd.as_bytes(), "peer.test").unwrap();
+        let req = env.http.post(url).header("Content-Type", &sent.content_type).body(sent.body.clone());
+        let answer = req.send().await.unwrap().bytes().await.unwrap();
+        peppol::as4::read_response(peppol::as4::SOAP_CT, &answer, &sent, &cert).unwrap()
+    };
+    let refusal = |got: Response| match got {
+        Response::Error { code, detail, signed } => (code, detail, signed),
+        receipt => panic!("{receipt:?}"),
+    };
+    let (cert, key) = ca.issue("POP000555", 3);
+    let peer = Credentials::from_pem(&cert, &key).unwrap();
+    for (step, current, second, opens, counted) in [
+        ("before", &old, None, [true, false], 0),
+        ("the new pair is the second", &old, Some(&new), [true, true], 2),
+        ("the old pair is the second", &new, Some(&old), [true, true], 2),
+        ("after", &new, None, [false, true], 0),
+    ] {
+        let (url, st) = replica(current, second).await;
+        for ((cert, _), opened) in [&old, &new].into_iter().zip(opens) {
+            let got = send(&url, &peer, cert, BUYER).await;
+            // Nobody's participant here: a final refusal, which counts only when it is signed.
+            let nobodys = refusal(send(&url, &peer, cert, "0235:1000000077").await);
+            if opened {
+                assert!(matches!(got, Response::Receipt { .. }), "{step}: {got:?}");
+                assert_eq!(nobodys, ("EBMS:0004".into(), "PEPPOL:NOT_SERVICED".into(), true), "{step}");
+            } else {
+                let (code, _, signed) = refusal(got);
+                assert_eq!((code.as_str(), signed, nobodys.0.as_str()), ("EBMS:0102", false, "EBMS:0102"), "{step}");
+            }
+        }
+        // Somebody who is no access point keeps nobody from taking the old pair away.
+        let stranger = peppol::testpki::self_signed_credentials("POP000666");
+        assert_eq!(refusal(send(&url, &stranger, &old.0, BUYER).await).0, "EBMS:0101", "{step}");
+        assert_eq!(st.metrics.as4_inbound_second.load(Ordering::Relaxed), counted, "{step}");
+    }
+    assert_eq!(env.count("SELECT count(*) FROM documents WHERE direction = 'inbound'").await, 6);
+
+    // Forgotten until it expired: as if it had been taken away, and no alarm.
+    let now = fiscenvo_asp::now_secs() as i64;
+    let expired = ca.issue_with("POP000001", 4, None, Some((now - 2 * 86_400, now - 86_400)));
+    let (url, st) = replica(&new, Some(&expired)).await;
+    assert_eq!(refusal(send(&url, &peer, &expired.0, BUYER).await).0, "EBMS:0102");
+    let (l, ops) = bind().await;
+    serve(l, fiscenvo_asp::ops_router(st));
+    let metrics = env.http.get(format!("{ops}/metrics")).send().await.unwrap().text().await.unwrap();
+    assert!(metrics.contains("\nasp_as4_inbound_second_certificate_total 0\n"), "{metrics}");
+    let ends: Vec<_> = metrics.lines().filter(|l| l.starts_with("asp_certificate_expiry_seconds")).collect();
+    assert!(ends.len() == 1 && ends[0].contains("{certificate=\"ap\"} ") && !ends[0].contains(" -"), "{ends:?}");
 }
 
 /// Measurement, not a check (docs/BENCHMARK.md): cluster-wide rate-limit decisions and concurrency slots per

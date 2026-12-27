@@ -7,5 +7,6 @@ use peppol::as4::{self, Limits};
 fuzz_target!(|data: &[u8]| {
     let f = fiscenvo_asp_fuzz::fixture();
     let (ct, body) = fiscenvo_asp_fuzz::split(data);
+    let _ = as4::encrypted_to(&ct, body, &f.receiver.cert);
     let _ = as4::receive(&ct, body, &f.receiver, &|_| Ok(()), Limits::default());
 });

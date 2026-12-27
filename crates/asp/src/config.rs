@@ -370,6 +370,9 @@ pub struct Config {
     pub ap_cert_pem: String,
     /// Only services that sign or decrypt AS4 messages load it ([`Service::needs_ap_key`]).
     pub ap_key_pem: Option<String>,
+    /// While that pair is being renewed: another certificate and its key, for what is encrypted to it. Only services that
+    /// receive AS4 messages load it.
+    pub ap_second_pem: Option<(String, String)>,
     pub ap_public_url: String,
     pub ap_trust_roots_pem: Option<String>,
     pub smp_trust_roots_pem: Option<String>,
@@ -627,6 +630,19 @@ impl Config {
                         .ok_or_else(|| ConfigError("PEPPOL_AP_KEY_PATH is required".into()))?,
                 ),
                 false => None,
+            },
+            ap_second_pem: if matches!(service, Service::All | Service::Ap) {
+                match (env.file("PEPPOL_AP_SECOND_CERT_PATH")?, env.secret_file("PEPPOL_AP_SECOND_KEY_PATH", stage)?) {
+                    (Some(cert), Some(key)) => Some((cert, key)),
+                    (None, None) => None,
+                    _ => {
+                        return Err(ConfigError(
+                            "PEPPOL_AP_SECOND_CERT_PATH and PEPPOL_AP_SECOND_KEY_PATH go together".into(),
+                        ));
+                    }
+                }
+            } else {
+                None
             },
             ap_public_url,
             ap_trust_roots_pem: env.file("PEPPOL_AP_TRUST_ROOTS_PATH")?,
@@ -1786,6 +1802,32 @@ mod tests {
         let e = for_service(&worker, Service::Worker).err().unwrap();
         assert!(e.0.contains("SMP_CERT_PATH"), "{e}");
         assert_eq!(Service::Migrate.name(), "migrate");
+    }
+
+    #[test]
+    fn the_second_access_point_pair_is_complete_and_read_where_messages_arrive() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut m = base();
+        assert!(load(&m).unwrap().ap_second_pem.is_none());
+        let pair = (m["SMP_CERT_PATH"].clone(), m["SMP_KEY_PATH"].clone());
+        m.insert("PEPPOL_AP_SECOND_CERT_PATH", pair.0.clone());
+        refused(&m, "PEPPOL_AP_SECOND_CERT_PATH and PEPPOL_AP_SECOND_KEY_PATH go together");
+        m.insert("PEPPOL_AP_SECOND_KEY_PATH", pair.1.clone());
+        assert!(load(&m).unwrap().ap_second_pem.is_some());
+        std::fs::set_permissions(&pair.1, std::fs::Permissions::from_mode(0o644)).unwrap();
+        refused(&m, "PEPPOL_AP_SECOND_KEY_PATH");
+        // One settings file for every service: the others do not look for it.
+        m.insert("PEPPOL_AP_SECOND_KEY_PATH", "/nonexistent/second.key".into());
+        std::fs::set_permissions(&pair.1, std::fs::Permissions::from_mode(0o600)).unwrap();
+        m.insert("SMP_ADDR", "0.0.0.0:8082".into());
+        for s in [Service::Api, Service::Smp, Service::Worker, Service::Cli, Service::Migrate] {
+            let c = Config::from_lookup_for(&|n| m.get(n).cloned(), s).unwrap_or_else(|e| panic!("{s:?}: {e}"));
+            assert!(c.ap_second_pem.is_none());
+        }
+        for s in [Service::Ap, Service::All] {
+            let e = Config::from_lookup_for(&|n| m.get(n).cloned(), s).err().unwrap();
+            assert!(e.0.contains("PEPPOL_AP_SECOND_KEY_PATH: cannot read"), "{s:?}: {e}");
+        }
     }
 
     #[test]

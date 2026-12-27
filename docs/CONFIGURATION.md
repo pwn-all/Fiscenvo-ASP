@@ -69,6 +69,7 @@ Paths are paths inside the container. "Test" and "production" refer to `PEPPOL_S
 | `PEPPOL_STAGE` | Network | `test` or `production`; **required** (a forgotten variable must not mean "test stage") | Production enforces: CA files set, revocation on, reports on and the corner 5 of each tax authority set (with `pint-ae`, `pint-om` and `COUNTRY=SK`), https AP URL, no static directory, SML registration configured (worker; see `SML_SMP_ID`), private keys not world-readable, no test-stage flags. | Start-up refuses inconsistent settings with a message naming the variable. |
 | `PEPPOL_AP_CERT_PATH` | Our AP certificate, then its chain | PEM; the certificate's CN is our seat ID and the AS4 PartyId | Test certificate from the Peppol test CA; production from the production CA. | `openssl x509 -in FILE -noout -subject -issuer -dates`; CN must match `P[A-Z]{2}[0-9]{6}`. |
 | `PEPPOL_AP_KEY_PATH` | Its private key | unencrypted PKCS#8 PEM. From a `.p12`: `openssl pkcs12 -in ap.p12 -nocerts -nodes \| openssl pkcs8 -topk8 -nocrypt -out ap.key` | Mount read-only, owner-only: production refuses to start when every user can read it. | Start-up checks the key matches the certificate. |
+| `PEPPOL_AP_SECOND_CERT_PATH`, `PEPPOL_AP_SECOND_KEY_PATH` | A second pair while the first is being renewed ([the steps](OPERATIONS.md#the-access-point-certificate)): it opens messages encrypted to its certificate and signs the answers to them, nothing else. Not used once it has expired, and not watched by `asp_certificate_expiry_seconds`. Read by `asp-ap` and `serve` | as the two above; both or neither; default none | – | `asp_as4_inbound_second_certificate_total` counts the messages that still come for it. |
 | `AP_PUBLIC_URL` | Our AS4 endpoint as published in our SMP | `https://ap.example.ae/as4` (port 443); no credentials, query or fragment | Must be https in production. | It appears in our SignedServiceMetadata; the Testbed's receiving tests post to it. |
 | `AP_MESSAGE_DOMAIN` | Right-hand side of ebMS message ids | default: lowercased host of `AP_PUBLIC_URL` (an IPv6 address in brackets); when upgrading with in-flight jobs from a mixed-case `AP_PUBLIC_URL` host, set `AP_MESSAGE_DOMAIN` explicitly to the previous spelling until those jobs drain so retry MessageIds do not change | – | – |
 | `PEPPOL_SPID` | Our Service Provider ID (scheme `0242`) for MLS and the TDD representative | default: the digits of the certificate CN (`PAE000123` → `000123`) | – | `GET $SMP_PUBLIC_URL/iso6523-actorid-upis%3A%3A0242%3A<spid>` lists the MLS document type. |
@@ -246,7 +247,7 @@ and restart them after a change; a mistake in it stops the start.
 | `name` | Your name for it; `edelivery:<name>` in events and metrics. Documents are bound to it: keep it for this party, whatever else changes, and never give it to another | required |
 | `url`, `cert_path` | Its AS4 address, https in production, and the one certificate that signs its messages and gets ours encrypted | required |
 | `party`, `own_party` | Its and your `PartyId`, each with its `type`, if any. Messages are told apart by it: no two partners have the same | required |
-| `own_cert_path`, `own_key_path` | Your certificate and key with it | the Peppol access point's |
+| `own_cert_path`, `own_key_path` | Your certificate and key with it | the Peppol access point's (set them before [that one is renewed](OPERATIONS.md#the-access-point-certificate)) |
 | `agreement` | `AgreementRef` with its `type`; sent, and required from it | none sent, none taken |
 | `initiator_role`, `responder_role` | The roles of the sending and the receiving side | those of ebMS 3.0 |
 | `service` (`value`, `type`), `action` | What stands there for every document | the process and the document type, as in Peppol |
@@ -291,6 +292,7 @@ that is set but not used is never read, so give each service only its own):
 | `API_KEY_PEPPER` | yes | – | – | – | – | yes |
 | `S3_*` (with `BLOB_STORE=s3`) | yes | yes | – | yes | yes (the bucket) | yes |
 | `PEPPOL_AP_KEY_PATH` | – | yes | – | yes | – | `serve`, `participants-republish` |
+| `PEPPOL_AP_SECOND_KEY_PATH`, `PEPPOL_AP_SECOND_CERT_PATH` | – | yes | – | – | – | `serve` |
 | `SMP_KEY_PATH`, `SMP_CERT_PATH` | – | – | yes | yes | – | yes |
 | `MYINVOIS_CLIENT_SECRET`, `MYINVOIS_KEY_PATH`, `MYINVOIS_CERT_PATH`, `IRAS_API_KEY` | – | – | – | yes | – | `serve`, `participants-republish` |
 | `own_key_path`, `own_cert_path` of an eDelivery partner | – | yes | – | yes | – | `serve`, `participants-republish` |

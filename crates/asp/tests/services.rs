@@ -259,6 +259,24 @@ async fn services_start_only_on_a_current_schema_and_production_refuses_developm
     prod.smp_trust_roots_pem = Some(peppol::testpki::TestCa::new("Peppol SMP CA test").pem);
     let e = AppState::build(prod, Service::Smp, env.st.db.clone(), env.st.db.clone()).err().unwrap();
     assert!(e.contains("SMP_CERT_PATH does not chain"), "{e}");
+    // The second access point certificate of a renewal: the other one, and of the same CA, unless it has expired by now.
+    let ca = peppol::testpki::TestCa::new("Peppol AP CA test");
+    let now = fiscenvo_asp::now_secs() as i64;
+    let mut prod = cfg.clone();
+    prod.stage = fiscenvo_asp::config::Stage::Production;
+    prod.ap_trust_roots_pem = Some(ca.pem.clone());
+    let current = ca.issue("POP000001", 1);
+    (prod.ap_cert_pem, prod.ap_key_pem) = (current.0.clone(), Some(current.1.clone()));
+    let started = |second: (String, String)| {
+        let mut cfg = prod.clone();
+        cfg.ap_second_pem = Some(second);
+        AppState::build(cfg, Service::Ap, env.st.db.clone(), env.st.db.clone()).map(|_| ())
+    };
+    started(ca.issue("POP000001", 2)).unwrap();
+    started(ca.issue_with("POP000001", 3, None, Some((now - 2 * 86_400, now - 86_400)))).unwrap();
+    assert!(started(current).unwrap_err().contains("holds the certificate of PEPPOL_AP_CERT_PATH"));
+    let e = started(peppol::testpki::self_signed("POP000001")).unwrap_err();
+    assert!(e.contains("PEPPOL_AP_SECOND_CERT_PATH does not chain"), "{e}");
     // A service that signs needs the key; one that does not, does not.
     let mut keyless = cfg.clone();
     keyless.ap_key_pem = None;

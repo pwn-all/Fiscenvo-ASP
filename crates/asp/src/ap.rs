@@ -50,26 +50,35 @@ fn unavailable(what: &str) -> Response {
         .into_response()
 }
 
-/// What we sign and decrypt with: with a partner possibly another key than the Peppol access point's.
-fn creds(st: &AppState, partner: Option<&Partner>) -> Result<Arc<Credentials>, String> {
-    partner.map_or_else(|| st.ap_creds(), |p| p.creds(st))
-}
-
-/// An ebMS error answer: signed for an authenticated sender, unsigned (no RSA work) for anyone else.
-async fn ebms_error(
+/// What opens a message and signs the answer to it: with a partner possibly another pair than the Peppol access point's.
+/// While that one is being renewed, a message encrypted to the second certificate gets the second pair (and `true`): its
+/// sender checks the answer against the certificate that it looked up.
+async fn creds(
     st: &AppState,
     partner: Option<&Partner>,
-    ref_to: Option<String>,
-    e: EbmsError,
-    authenticated: bool,
-) -> Response {
-    crate::metrics::inc(&st.metrics.as4_inbound_refused);
-    tracing::info!(code = e.code, detail = %e.detail, authenticated, "AS4 message refused");
-    let domain = st.cfg.message_domain.clone();
-    let creds = match creds(st, partner) {
-        Ok(c) if authenticated => c,
-        _ => return soap(as4::build_unsigned_error(ref_to.as_deref(), &e, &domain)),
+    ct: &str,
+    body: &Bytes,
+) -> Result<(Arc<Credentials>, bool), String> {
+    let own = partner.map_or_else(|| st.ap_creds(), |p| p.creds(st))?;
+    // A pair that is for one partner only has no second one.
+    let second = st.ap_second.clone().filter(|_| own.cert == st.ap_cert);
+    let Some(second) = second.filter(|s| crate::transport::outside_validity(&s.cert).is_none()) else {
+        return Ok((own, false));
     };
+    let (ct, body) = (ct.to_string(), body.clone());
+    let choose = move || match as4::encrypted_to(&ct, &body, &second.cert) {
+        true => (second, true),
+        false => (own, false),
+    };
+    tokio::task::spawn_blocking(choose).await.map_err(|e| e.to_string())
+}
+
+/// An ebMS error answer: signed (`creds`) for an authenticated sender, unsigned (no RSA work) for anyone else.
+async fn ebms_error(st: &AppState, creds: Option<Arc<Credentials>>, ref_to: Option<String>, e: EbmsError) -> Response {
+    crate::metrics::inc(&st.metrics.as4_inbound_refused);
+    tracing::info!(code = e.code, detail = %e.detail, authenticated = creds.is_some(), "AS4 message refused");
+    let domain = st.cfg.message_domain.clone();
+    let Some(creds) = creds else { return soap(as4::build_unsigned_error(ref_to.as_deref(), &e, &domain)) };
     match tokio::task::spawn_blocking(move || as4::build_error(&creds, ref_to.as_deref(), &e, &domain)).await {
         Ok(xml) => soap(xml),
         Err(e) => {
@@ -107,7 +116,7 @@ async fn receive_edelivery(State(st): State<AppState>, headers: HeaderMap, body:
 /// One answer to everyone who has not shown to be a partner, so that nobody learns who is one; the log has the reason.
 async fn not_a_partner(st: &AppState, e: EbmsError) -> Response {
     tracing::info!(code = e.code, detail = %e.detail, "not a message of an eDelivery partner");
-    ebms_error(st, None, None, EbmsError::auth("not a message of a configured partner"), false).await
+    ebms_error(st, None, None, EbmsError::auth("not a message of a configured partner")).await
 }
 
 fn content_type(headers: &HeaderMap) -> String {
@@ -115,7 +124,9 @@ fn content_type(headers: &HeaderMap) -> String {
 }
 
 async fn receive(st: AppState, partner: Option<Arc<Partner>>, ct: String, body: Bytes) -> Response {
-    let Ok(our) = creds(&st, partner.as_deref()) else { return unavailable("access point key") };
+    let Ok((our, second)) = creds(&st, partner.as_deref(), &ct, &body).await else {
+        return unavailable("access point key");
+    };
     let (our2, partner2) = (our.clone(), partner.clone());
     let st2 = st.clone();
     let rt = tokio::runtime::Handle::current();
@@ -155,12 +166,21 @@ async fn receive(st: AppState, partner: Option<Arc<Partner>>, ct: String, body: 
     })
     .await;
     st.metrics.as4_receive_latency.observe(started.elapsed().as_secs_f64());
+    let authenticated = match &result {
+        Ok(Ok(_)) => true,
+        Ok(Err((r, _))) => r.authenticated,
+        Err(_) => false,
+    };
+    // What a stranger sends does not count: the operator waits for this number to stand still.
+    if second && authenticated {
+        crate::metrics::inc(&st.metrics.as4_inbound_second);
+    }
     let (inbound, parsed) = match result {
         Ok(Ok(v)) => v,
         Ok(Err((_, true))) => return unavailable("certificate revocation status"),
         Ok(Err((r, false))) if partner.is_some() && !r.authenticated => return not_a_partner(&st, r.error).await,
         Ok(Err((r, false))) => {
-            return ebms_error(&st, partner.as_deref(), r.ref_to, r.error, r.authenticated).await;
+            return ebms_error(&st, r.authenticated.then_some(our), r.ref_to, r.error).await;
         }
         Err(e) => {
             tracing::error!(error = %e, "AS4 receive task");
@@ -210,7 +230,7 @@ async fn receive(st: AppState, partner: Option<Arc<Partner>>, ct: String, body: 
                 }
             }
         }
-        Err(Answer::Refuse(e)) => ebms_error(&st, partner.as_deref(), Some(msg_id), e, true).await,
+        Err(Answer::Refuse(e)) => ebms_error(&st, Some(our), Some(msg_id), e).await,
         Err(Answer::Unavailable(what)) => unavailable(&what),
     }
 }

@@ -100,11 +100,12 @@ It implements no cryptographic primitive and no certificate arithmetic; those co
   `rsa` 0.10, which is not affected by the Marvin attack.
 * **Trust before work.** Order inbound: certificate (Peppol AP CA, OCSP or CRL) → SignatureValue over SignedInfo → Body and
   eb:Messaging digests → `From` PartyId = signer's CN, `To` = us → decrypt → attachment digest → decompress. The same at
-  `/edelivery/as4`, with the partner's configured certificate and party ids in place of the CA and the CN. A stranger's
-  refusal is answered unsigned (no RSA work for unauthenticated callers). SMP answers: signer under the
-  Peppol SMP CA → SignatureValue → digest of the whole document, off the async runtime. The receipt must be signed by
-  the certificate the receiver's SMP published; a signed ebMS error counts as final only when it refers to the
-  message we sent.
+  `/edelivery/as4`, with the partner's configured certificate and party ids in place of the CA and the CN. While our
+  certificate is being renewed we hold two pairs: the certificate that a message names, not verified yet, decides only which of
+  them is tried and signs the answer. A stranger's refusal is answered unsigned (no RSA work for unauthenticated callers).
+  SMP answers: signer under the Peppol SMP CA → SignatureValue → digest of the whole document, off the async runtime. The
+  receipt must be signed by the certificate the receiver's SMP published; a signed ebMS error counts as final only when it
+  refers to the message we sent.
 * **Resource limits.** Body size limits on every listener; concurrent requests and time per request limited per
   listener; the SOAP envelope at most 1 MiB and 10 000 nodes, SMP answers 1 MiB and 50 000 nodes, documents 500 000
   nodes, each with as many attributes in all; a document's codes and identifiers 4 096 bytes; XML depth 128, 256

@@ -921,6 +921,17 @@ pub fn claimed_sender(content_type: &str, body: &[u8]) -> Result<Id, Refusal> {
     })
 }
 
+/// Whether a message names `cert` as the certificate that it is encrypted to, nothing verified: only to choose which of
+/// our keys [`receive_in`] is given while the access point's certificate is being renewed.
+pub fn encrypted_to(content_type: &str, body: &[u8], cert: &Cert) -> bool {
+    let named = || {
+        let env = envelope_parts(&soap_parts(content_type, body).ok()?.0).ok()?;
+        let key = env.doc.child(env.security?, XENC, "EncryptedKey")?;
+        names(&env.doc, env.security?, env.doc.child(key, DS, "KeyInfo")?, cert).ok()
+    };
+    named().unwrap_or(false)
+}
+
 /// Verifies, decrypts and unpacks an inbound Peppol AS4 UserMessage. Order: the signer's certificate (`trust`: Peppol
 /// PKI chain and revocation), its signature over SignedInfo, the signed Body and eb:Messaging and the party ids;
 /// only then is anything decrypted, decompressed or digested at length.
