@@ -243,7 +243,7 @@ async fn participants_wait_for_the_operator_and_the_partner_hears_each_step() {
     // The operator sees the claim with the evidence, and verifies it; the partner hears it.
     let pending = op(&env, "participant-pending", &[]).await;
     assert!(pending.contains(&pid) && pending.contains("ER-77") && pending.contains(&partner.to_string()), "{pending}");
-    fiscenvo_asp::cli::verify_participant(&env.st, Uuid::parse_str(&pid).unwrap()).await.unwrap();
+    fiscenvo_asp::cli::verify_participant(&env.st, Uuid::parse_str(&pid).unwrap(), &Default::default()).await.unwrap();
     env.until("registered", async || {
         let (_, l) = env.get(&pkey, &path).await;
         l["items"][0]["status"] == "registered"

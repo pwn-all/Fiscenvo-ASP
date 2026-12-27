@@ -78,6 +78,11 @@ groups:
         expr: max(asp_participants_unpublished) > 0
         labels: { severity: warn }
         annotations: { summary: "the SML's DNS does not name our SMP for registered participants: nobody can send to them (OPERATIONS.md)" }
+      - alert: AspEndUsersDue
+        expr: max(asp_end_users_due) > 0
+        for: 1d
+        labels: { severity: warn }
+        annotations: { summary: "companies have changed, or nobody has checked them for a year: fiscenvo-asp end-users-due (OPERATIONS.md)" }
       - alert: AspPartitionsAhead
         expr: min(asp_partitions_ahead_days) < 31
         for: 1h

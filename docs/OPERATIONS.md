@@ -71,10 +71,16 @@ trade licence, elsewhere its country's register; the person signing the contract
 invoices and tax reports under that identifier and receives its invoices. Then:
 
 ```sh
-fiscenvo-asp participant-pending                   # id, TIN, name, client, partner, when, the partner's evidence, country, specifications
-fiscenvo-asp participant-verify <participant-id>   # pending -> registered in the SML by the job worker
+fiscenvo-asp participant-pending                   # id, TIN, name, client, partner, when, the partner's evidence, country, specifications, what the record lacks
+fiscenvo-asp end-user-evidence <participant-id>    # the company's record, to compare with the register
+fiscenvo-asp participant-verify <participant-id> --against "EmaraTax, TRN certificate" --by "Jane Doe"
+                                                   # pending -> registered in the SML by the job worker
 fiscenvo-asp participant-reject <participant-id> <reason>   # the claim is removed; the client and partner see why
 ```
+
+In production `participant-verify` refuses while [the company's record](#who-your-end-users-are) lacks something, and says what, and
+wants to know what you checked it against. In the test stage it asks for neither. A registration that failed is repeated with the
+same command, without `--against` as long as the check stands.
 
 Another client's unverified claim on the same TIN does not block a verified one; a TIN can be verified for one
 client only. A partner's submission carries its evidence (EmaraTax reference, trade licence, contact); check it
@@ -88,6 +94,76 @@ is verified with a TIN are submitted in that taxpayer's name. `fiscenvo-asp part
 <TIN[:registration number]|exempt>` corrects it for the documents still to come. The same holds in Singapore for the GST
 registration number: verify the participant once it has activated the submission to IRAS at the national SMP, and set it to
 `exempt` when it ends that: nothing is submitted for it from then on, and what still waited becomes `failed`.
+
+### Who your end users are
+
+Peppol has you know everybody you serve, check that when you take them on, when it changes and at least once a year, and show it
+to an authority that asks (OpenPeppol Internal Regulations Part II 5.0.0, §3.3.1 and §3.3.2; Service Provider Agreement 4.0.2,
+clause 9.2). The service keeps a record of the company behind each participant, sealed, with every version and every check. The
+client or its partner sends it with the claim or later ([API.md](API.md#who-the-company-is)), or you enter it. All of it is
+required in production:
+
+| Item of §3.3.1 | In the record | |
+| -------------- | ------------- | - |
+| 1. Legal identifier and its type | `legal_id` | It has to be active in its register. Of a public body without one, another official code. |
+| 2. Legal name | `legal_name` | As the register has it. The participant's `name` may be one it trades under. |
+| 3. Legal address | `address` | At least the country, and the territory where there are any. |
+| 4. What it receives and sends | – | The participant's `specifications`. |
+| 5. Its identifiers, with the name behind each | – | All participants of the client. |
+| 6. How to reach it | `contact` | A name with an e-mail address or a phone number; in Australia and New Zealand both (A-NZ Guidance Note 10). |
+| 7. Proof that the company itself gave all this | `proof_of_ownership` | In words. The Dutch authority (NPA best practice 2.4, §6) takes a small payment from the company's account, the representative's name in the trade register, or an electronic identification. |
+| – | `signatory` | Who signed, and what shows that they may: the authority requirements of Finland (§2) and Norway (§1) ask for it. |
+| 8. Intermediaries | `intermediaries` | Each with identifier, name and country; `[]` when there is none. A partner is one. |
+| – | `consent` | To being registered: which text, when, by whom. The authority requirements of the UAE and Singapore (§1) want it explicit; in Oman (§1) the company gives it in the Fawtara portal. |
+| – | `agreement_date` | Of the contract that clause 9.2 describes, with you or with the intermediary. |
+
+It is personal data in part: write what you have seen, no numbers of identity documents. The sources, read on 27 December 2026:
+[Internal Regulations](https://openpeppol.atlassian.net/wiki/spaces/AF/pages/3963191334),
+[Service Provider Agreement](https://openpeppol.atlassian.net/wiki/spaces/AF/pages/2889089036),
+[authority requirements](https://openpeppol.atlassian.net/wiki/spaces/AF/pages/2889318401),
+[A-NZ Guidance Note 10](https://github.com/A-NZ-PEPPOL/Guidance-documents/blob/master/GuidanceNote10_EndUserIdentification.md),
+[the Dutch authority's best practice](https://www.peppolautoriteit.nl/site/binaries/site-content/collections/documents/2025/08/13/end-user-identification-best-practice/eui-best-practise-npa-v2-4.pdf).
+
+```sh
+fiscenvo-asp end-user-set <participant-id> record.json --by "Jane Doe"   # any of the items, as in the API; /dev/stdin reads from a pipe
+fiscenvo-asp participant-checked <participant-id> --against "brreg.no" --by "Jane Doe"   # compared again: due again in a year
+fiscenvo-asp end-users-due                         # whose record lacks something, or is to be checked within 30 days
+fiscenvo-asp end-user-evidence <participant-id>    # everything with its history, by the items above: for an authority
+```
+
+A check is yours to make: compare the record with the register, then say so. The client reads what `--against` says, and not who
+`--by` was. The answer names the time of the version that is now recorded as checked; if it is not the one you compared, the client
+has changed it in between. A change by anybody makes the participant due for a check at once, a year does too, and it stays on the
+network meanwhile. Work through `end-users-due` every month: it lists who will be due within 30 days, and whose record lacks
+something. In production `asp_end_users_due` counts those who are due by now (`AspEndUsersDue` after a day) and
+`asp_end_users_incomplete` the incomplete records.
+
+**Participants from before release 2.1** stay on the network. Their records are empty and nobody has checked them, so all of them
+are due as soon as `migrate` has run:
+
+1. set a day by which you will have checked them, within a year: `fiscenvo-asp end-users-deadline 2027-06-30`. The alert is quiet
+   until then. Nobody is taken off the network on that day;
+2. have the clients and partners complete the records (`end_user_status` of each participant shows them what is missing), or
+   enter what your contracts say with `end-user-set`;
+3. check each with `participant-checked`, until `end-users-due` prints nothing. Whom you cannot identify you may not serve: have
+   its participant removed (`DELETE /v1/participants/{id}`), then suspend the client.
+
+Where to look a company up (where an authority points to a free automated service, you have to use it: §3.3.2):
+
+| Country | Register |
+| ------- | -------- |
+| United Arab Emirates | EmaraTax for the TIN, the issuer of the trade licence |
+| Australia | [ABN Lookup](https://abr.business.gov.au): the ABN active, one of its names |
+| New Zealand | [NZBN register](https://www.nzbn.govt.nz): the NZBN registered, one of its names |
+| Norway | [Brønnøysund Register Centre](https://www.brreg.no), the Central Coordinating Register for Legal Entities; look again regularly, and remove whom it has deleted |
+| Finland | [YTJ](https://www.ytj.fi) for the business ID, the trade register's extract for the signatory |
+| Iceland | [Company registry](https://www.skatturinn.is/fyrirtaekjaskra/) |
+| Japan | The publication sites of the corporate numbers and of the registration numbers for qualified invoices |
+| Netherlands | The Chamber of Commerce (KvK); of public bodies the OIN register of Logius |
+| Belgium | The Crossroads Bank for Enterprises |
+| Singapore | Corppass, at the national SMP |
+| Oman | The Fawtara portal, where the company also connects its account to you |
+| Every EU country | The [business registers through the e-Justice portal](https://e-justice.europa.eu/489/EN/business_registers__search_for_a_company_in_the_eu); VAT numbers in [VIES](https://ec.europa.eu/taxation_customs/vies/) |
 
 ### National SMPs and your own address
 
@@ -236,7 +312,7 @@ trusted HTTPS certificate.
    against the SMK during onboarding.
 2. Have the client create its claim with `POST /v1/participants`. Check the TIN as described under
    [Verifying participants](#verifying-participants). Run `fiscenvo-asp participant-verify "$ID"`
-   with the local participant UUID. Check `status` and `status_detail` with `GET /v1/participants/{id}`.
+   with the local participant UUID (in production also `--against`). Check `status` and `status_detail` with `GET /v1/participants/{id}`.
    Expect `registered` and an SML confirmation. A local-only registration means the worker lacks SML
    configuration. Verify the NAPTR target and the signed SMP answer after DNS propagation.
 3. When the SMP moves, change `SMP_PUBLIC_URL` and `SMP_IP` as applicable. Run
@@ -271,9 +347,10 @@ Oman, Singapore and Slovakia are moved at their national SMP: these commands ref
    The SML requires 8–24 characters, no whitespace, at least two each of lowercase letters, uppercase
    letters, digits and symbols from `@#$%()[]{}*^-!~|+=`. Send the key securely to the new operator after
    success. Keep it out of command arguments and logs.
-2. On the new SMP, prepare the endpoint and create the claim via `POST /v1/participants`. After the TIN
-   check, run `fiscenvo-asp participant-migrate-in "$NEW_ID" migration.key` in place of
-   `participant-verify`. An earlier failed registration can also be migrated. This command activates the
+2. On the new SMP, prepare the endpoint and create the claim via `POST /v1/participants`. After the
+   check, run `fiscenvo-asp participant-migrate-in "$NEW_ID" migration.key --against "EmaraTax"` in place of
+   `participant-verify`: in production it asks for the same complete record and check, whatever the old provider knew.
+   An earlier failed registration can also be migrated. This command activates the
    local participant when Migrate succeeds. Check `registered`, the new SMP's signed answer and DNS.
    Remove both copies of the key after success.
 3. Once the new operator confirms service and old DNS records have expired, run
@@ -347,7 +424,8 @@ ahead every hour (and `fiscenvo-asp migrate` does on every release); `SELECT * F
 their bounds. Whole months of webhook events and finished jobs (`job_history`, where finished jobs move a week
 after they finished) are dropped after `RETENTION_OPERATIONAL_DAYS` (90), and AS4 duplicate markers after 400
 days, whether purging is on or not. With purging on, document events and transmissions go too, after
-`RETENTION_YEARS` (a month of events only once none of its documents is left).
+`RETENTION_YEARS` (a month of events only once none of its documents is left); so does what is known of an
+[end user](#who-your-end-users-are), the partner's evidence included, `RETENTION_YEARS` after its participant was removed.
 After the upgrade to migration 0005 everything older sits in `<table>_legacy` partitions; they go as a whole once
 their newest row is past retention. If the leader was down for months (`asp_partitions_ahead_days` below 0),
 inserts into those tables fail: run `fiscenvo-asp migrate` (it creates the missing months) and investigate the
@@ -374,8 +452,8 @@ the region per client in the contract.
   `asp_as4_send_seconds`, `asp_as4_receive_seconds`, `asp_job_seconds{kind}`). Workers add the cluster-wide queue:
   `asp_jobs_due`, `asp_jobs_ready`, `asp_jobs_running`, `asp_jobs_oldest_ready_seconds`, `asp_jobs_dead`,
   `asp_documents_oldest_open_seconds` (the oldest document or report still to be sent, cleared or reported, also while it only
-  waits), `asp_partitions_ahead_days`, `asp_fta_reports_overdue`, `asp_mls_overdue`, `asp_participants_unpublished` (take the
-  max across workers, not the sum). Every listener
+  waits), `asp_partitions_ahead_days`, `asp_fta_reports_overdue`, `asp_mls_overdue`, `asp_participants_unpublished`,
+  `asp_end_users_incomplete`, `asp_end_users_due` (take the max across workers, not the sum). Every listener
   counts `asp_connections_refused_total` and `asp_slow_clients_cut_total`; `asp_documents_late_total` counts
   UAE submissions after the 14-Business-Day transmission deadline. Sandbox documents count in none of the document
   counters (`asp_documents_*_total`): they are no tax records.
@@ -394,7 +472,8 @@ the region per client in the contract.
   UAE PASR Annexure Items 2–4); `asp_mls_overdue > 0` (documents awaiting or missing an MLS past
   `MLS_DEADLINE_MINUTES`, default 10 min per UAE PASR Annexure Item 1);
   `asp_partitions_ahead_days < 31` (the leader has not created partitions ahead);
-  `asp_participants_unpublished > 0` (below, "Registered, and not in the SML's DNS"); `asp_slow_clients_cut_total` or
+  `asp_participants_unpublished > 0` (below, "Registered, and not in the SML's DNS"); `asp_end_users_due > 0`
+  for a day ([above](#who-your-end-users-are): a company has changed, or nobody has checked it for a year); `asp_slow_clients_cut_total` or
   `asp_connections_refused_total` rising fast (a slow-client or connection flood);
   certificates expiring within 30 days.
 * JSON submissions (docs/JSON-INVOICES.md) need nothing to configure where `pint-ae` is exchanged: they become PINT AE documents. They cost CPU in the API: reading the JSON

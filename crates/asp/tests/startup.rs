@@ -260,6 +260,33 @@ async fn the_operator_commands_manage_clients_keys_participants_and_report_previ
     let (code, _, err) = run(&env, &["participant-verify", &pid.to_string()]);
     assert_eq!((code, err.contains("no unverified participant")), (1, true), "{err}");
     assert_eq!(run(&env, &["participant-verify", "x"]).0, 1);
+    // The register of end users: what the service's own binary takes and prints.
+    let pid = pid.to_string();
+    let (code, out, err) = run(&env, &["participant-checked", &pid, "--against", "EmaraTax", "--by", "Jane Doe"]);
+    assert_eq!((code, out.starts_with("no record checked against EmaraTax, again by 2")), (0, true), "{out} {err}");
+    // From a pipe, as into a container that has no file of it.
+    let mut set = cmd(&env, &["end-user-set", &pid, "/dev/stdin"]);
+    let mut set = set.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    std::io::Write::write_all(&mut set.stdin.take().unwrap(), br#"{"legal_name":"Acme Trading L.L.C"}"#).unwrap();
+    let out = set.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && said.contains("record lacks legal_id, address, contact, "), "{said}");
+    let (code, out, _) = run(&env, &["participant-checked", &pid, "--against", "EmaraTax", "--by", "Jane Doe"]);
+    assert_eq!((code, out.starts_with("the record of 2")), (0, true), "{out}");
+    let (code, out, _) = run(&env, &["end-user-evidence", &pid]);
+    assert_eq!((code, out.ends_with("  operator:Jane Doe  check: against EmaraTax")), (0, true), "{out}");
+    let (code, out, _) = run(&env, &["end-users-due"]);
+    assert_eq!((code, out.starts_with(&pid), out.contains("record lacks legal_id")), (0, true, true), "{out}");
+    let (code, _, err) = run(&env, &["end-users-due", "all"]);
+    assert_eq!((code, err.contains("usage:")), (1, true), "{err}");
+    // The same database, in production: nobody is taken on whose record is empty.
+    let mut live = production(&f, &db);
+    live.extend(database(&db).into_iter().skip(1));
+    sqlx::query("UPDATE participants SET status = 'failed'").execute(&pool).await.unwrap();
+    let (code, _, err) = run(&live, &["participant-verify", &pid, "--against", "EmaraTax"]);
+    assert_eq!((code, err.contains("the end user's record lacks legal_id, address,")), (1, true), "{err}");
+    let (code, out, err) = run(&env, &["participant-verify", &pid, "--against", "EmaraTax"]);
+    assert_eq!((code, out.contains("verified")), (0, true), "{err}");
 
     let (code, out, _) = run(&env, &["report-preview", "2026-12"]);
     assert_eq!(code, 0);

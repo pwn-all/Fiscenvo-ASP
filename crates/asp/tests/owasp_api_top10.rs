@@ -103,6 +103,10 @@ async fn api1_no_participant_route_serves_or_deletes_another_clients_participant
         sqlx::query_as("SELECT id FROM participants WHERE client_id = $1").bind(a).fetch_one(&env.st.db).await.unwrap();
     assert_eq!(status(&env, &kb, M::GET, &format!("/v1/participants/{pa}")).await, 404);
     assert_eq!(status(&env, &kb, M::DELETE, &format!("/v1/participants/{pa}")).await, 404);
+    let record = format!("/v1/participants/{pa}/end-user");
+    assert_eq!(status(&env, &kb, M::GET, &record).await, 404);
+    assert_eq!(env.call(&kb, M::PATCH, &record, Some(json!({ "legal_name": "Taken over" }))).await.0, 404);
+    assert_eq!(env.get(&ka, &record).await.1["record"], json!({}), "nor did B write A's record");
     let (status_now,): (String,) =
         sqlx::query_as("SELECT status FROM participants WHERE id = $1").bind(pa).fetch_one(&env.st.db).await.unwrap();
     assert_eq!(status_now, "registered", "B's delete did not touch A's participant");
@@ -322,7 +326,17 @@ async fn api3_answers_expose_only_documented_properties() {
     let (_, parts) = env.get(&ka, "/v1/participants").await;
     assert_eq!(
         keys(&parts["items"][0]),
-        ["country", "created_at", "id", "identifier", "name", "specifications", "status", "status_detail"]
+        [
+            "country",
+            "created_at",
+            "end_user_status",
+            "id",
+            "identifier",
+            "name",
+            "specifications",
+            "status",
+            "status_detail"
+        ]
     );
     // The webhook secret is shown once, never again.
     let (_, w) = env.call(&ka, M::PUT, "/v1/webhook", Some(json!({"url": "https://a.example/h"}))).await;
@@ -517,6 +531,13 @@ fn routes() -> Vec<(M, String, &'static str, Option<(&'static str, String)>)> {
         (M::GET, "/v1/participants".into(), "participants:read", None),
         (M::GET, format!("/v1/participants/{part}"), "participants:read", None),
         (M::DELETE, format!("/v1/participants/{part}"), "participants:write", None),
+        (M::GET, format!("/v1/participants/{part}/end-user"), "participants:read", None),
+        (
+            M::PATCH,
+            format!("/v1/participants/{part}/end-user"),
+            "participants:write",
+            json(json!({ "legal_name": "x" })),
+        ),
         (M::GET, format!("/v1/lookup?participant={BUYER}"), "participants:read", None),
         (M::PUT, "/v1/webhook".into(), "webhooks:write", json(json!({"url": "https://a.example/h"}))),
         (M::DELETE, "/v1/webhook".into(), "webhooks:write", None),
@@ -581,6 +602,11 @@ async fn api5_a_read_only_key_changes_nothing() {
         ),
         (M::DELETE, format!("/v1/participants/{pid}"), None),
         (
+            M::PATCH,
+            format!("/v1/participants/{pid}/end-user"),
+            Some(("application/json", json!({ "legal_name": "x" }).to_string())),
+        ),
+        (
             M::PUT,
             "/v1/webhook".to_string(),
             Some(("application/json", json!({"url": "https://b.example/h"}).to_string())),
@@ -604,7 +630,9 @@ fn spec_resolve<'a>(spec: &'a Value, v: &'a Value) -> &'a Value {
 /// A request for an operation of docs/openapi.yaml: its path with random ids, its required query parameters from
 /// their examples, and a body (UBL that is no invoice, or the JSON example with the test's webhook receiver).
 fn spec_request(spec: &Value, path: &str, op: &Value, hook: &str) -> (String, Option<(&'static str, String)>) {
-    let mut url = path.replace("{id}", &Uuid::new_v4().to_string()).replace("{key_id}", "000000000000");
+    let random = Uuid::new_v4().to_string();
+    let mut url =
+        path.replace("{id}", &random).replace("{key_id}", "000000000000").replace("{participant_id}", &random);
     let query: Vec<String> = op["parameters"]
         .as_array()
         .into_iter()
@@ -735,8 +763,8 @@ async fn api6_claiming_a_tin_registers_nothing_and_a_verified_tin_cannot_be_hija
     assert_eq!(env.submit(&kb, &invoice(1), None).await.0, 403);
     // The operator verifies the real owner; the squatter's claim can then never be verified.
     let id = |p: &Value| Uuid::parse_str(p["id"].as_str().unwrap()).unwrap();
-    fiscenvo_asp::cli::verify_participant(&env.st, id(&pa)).await.unwrap();
-    let e = fiscenvo_asp::cli::verify_participant(&env.st, id(&pb)).await.unwrap_err();
+    fiscenvo_asp::cli::verify_participant(&env.st, id(&pa), &Default::default()).await.unwrap();
+    let e = fiscenvo_asp::cli::verify_participant(&env.st, id(&pb), &Default::default()).await.unwrap_err();
     assert!(e.contains("another client"), "{e}");
     env.until("registered", async || {
         env.get(&ka, &format!("/v1/participants/{}", id(&pa))).await.1["status"] == "registered"
@@ -1416,6 +1444,12 @@ fn partner_routes(client: &str, key_id: &str) -> Vec<(M, String, &'static str, O
         (M::DELETE, format!("{c}/keys/{key_id}"), "keys:write", None),
         (M::GET, format!("{c}/participants"), "clients:read", None),
         (M::POST, format!("{c}/participants"), "clients:write", Some(json!({ "identifier": BUYER, "name": "x" }))),
+        (
+            M::PATCH,
+            format!("{c}/participants/{}/end-user", Uuid::new_v4()),
+            "clients:write",
+            Some(json!({ "legal_name": "x" })),
+        ),
         (M::GET, format!("{c}/usage?from=2026-01-01&to=2026-02-01"), "clients:read", None),
         (M::GET, "/v1/partner/usage?from=2026-01-01&to=2026-02-01".into(), "clients:read", None),
         (M::PUT, "/v1/partner/webhook".into(), "webhooks:write", Some(json!({ "url": "https://a.example/h" }))),
@@ -1523,6 +1557,11 @@ async fn api3_partner_bodies_cannot_set_what_they_do_not_name_and_answers_hold_n
         (M::POST, format!("{c}/keys"), json!({ "scopes": [], "key": "fasp_test_aaaaaaaaaaaa_x", "hash": "00" })),
         (M::POST, format!("{c}/participants"), json!({ "identifier": BUYER, "name": "x", "status": "registered" })),
         (M::POST, format!("{c}/participants"), json!({ "identifier": BUYER, "name": "x", "client_id": ob })),
+        (
+            M::POST,
+            format!("{c}/participants"),
+            json!({ "identifier": BUYER, "name": "x", "end_user": { "checked_at": "2026-12-01" } }),
+        ),
         (M::PUT, "/v1/partner/webhook".to_string(), json!({ "url": "https://a.example/h", "secret": "mine" })),
     ] {
         let (code, v) = env.pcall(&pkey, method.clone(), &path, body.clone()).await;

@@ -1,0 +1,633 @@
+//! The end user behind a participant: who the company is, who speaks and signs for it, what it agreed to, and the
+//! operator's checks of all that, for an authority that asks. OpenPeppol's Internal Regulations Part II 5.0.0, §3.3.1,
+//! list what a service provider has to know of everybody it serves, and have it checked when somebody is taken on,
+//! when it changes and once a year; the Service Provider Agreement 4.0.2, clause 9.2, asks for the contract and for
+//! evidence of both.
+//!
+//! The client, its partner or the operator gives the record; only the operator checks it (`participant-verify`,
+//! `participant-checked`). In production nobody is published before the record is complete and checked. Every version
+//! and every check stays in `end_user_history`, sealed: the last version is the record.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::config::Stage;
+use crate::error::{ApiError, ApiResult};
+
+/// Each item is given whole or not at all. The numbers are those of the regulation; its items 4 and 5, what somebody
+/// receives and all of its identifiers, are the participants themselves.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EndUser {
+    /// 1: its identifier in the country where it is based, and of what kind.
+    legal_id: Option<LegalId>,
+    /// 2: its name there.
+    legal_name: Option<String>,
+    /// 3: at least the country, and the territory where there are any.
+    address: Option<Address>,
+    /// 6: enough to reach somebody.
+    contact: Option<Contact>,
+    /// 7: what shows that the company itself gave all this.
+    proof_of_ownership: Option<String>,
+    /// Who signed for the company, and what shows that they may (authority requirements of Finland §2 and Norway §1).
+    signatory: Option<Signatory>,
+    /// 8: who stands between the company and us; nobody: an empty list.
+    intermediaries: Option<Vec<Intermediary>>,
+    /// To being registered on the network (authority requirements of the UAE, Singapore and Oman, §1).
+    consent: Option<Consent>,
+    /// Of the contract, with us or with an intermediary (Service Provider Agreement, clause 9.2).
+    agreement_date: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegalId {
+    /// "company registration number", "VAT number", …
+    #[serde(rename = "type")]
+    kind: String,
+    value: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Address {
+    text: Option<String>,
+    territory: Option<String>,
+    country: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Contact {
+    name: String,
+    email: Option<String>,
+    phone: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Signatory {
+    name: String,
+    authority: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Intermediary {
+    legal_id: LegalId,
+    legal_name: String,
+    territory: Option<String>,
+    country: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Consent {
+    /// Which text was agreed to: its name and version, or where it is kept.
+    text: String,
+    given_on: String,
+    given_by: String,
+}
+
+/// Every item of a complete record, and what the evidence calls it (with the regulation's number).
+const ITEMS: [(&str, &str); 9] = [
+    ("legal_id", "1. Legal identifier"),
+    ("legal_name", "2. Legal name"),
+    ("address", "3. Legal address"),
+    ("contact", "6. Contact"),
+    ("proof_of_ownership", "7. Proof of ownership"),
+    ("signatory", "   Signatory"),
+    ("intermediaries", "8. Intermediaries"),
+    ("consent", "   Consent"),
+    ("agreement_date", "   Agreement date"),
+];
+
+const MAX_TEXT: usize = 1000;
+const MAX_INTERMEDIARIES: usize = 10;
+/// Versions of one record in 24 hours by keys: each is a row that stays.
+const MAX_CHANGES: i64 = 100;
+
+/// Taken on by the operator and not removed (one whose registration failed is registered again, or removed).
+const TAKEN_ON: &str = "p.status IN ('pending', 'registered', 'failed')";
+
+fn names() -> Vec<&'static str> {
+    ITEMS.iter().map(|(name, _)| *name).collect()
+}
+
+fn missing(items: &[String]) -> Vec<&'static str> {
+    names().into_iter().filter(|name| !items.iter().any(|i| i == name)).collect()
+}
+
+/// What an answer says of a participant's record without showing it.
+pub(crate) fn status(items: &[String], checked: Option<OffsetDateTime>, due: Option<OffsetDateTime>) -> Value {
+    let at = |t: Option<OffsetDateTime>| t.map(crate::rfc3339);
+    json!({ "missing": missing(items), "checked_at": at(checked), "check_due": at(due) })
+}
+
+/// Trims every text and drops what was given as null; an error names the place.
+fn clean(v: &mut Value, at: &str) -> ApiResult<()> {
+    match v {
+        Value::Object(m) => {
+            m.retain(|_, v| !v.is_null());
+            m.iter_mut().try_for_each(|(k, v)| clean(v, &format!("{at}.{k}")))
+        }
+        Value::Array(a) => a.iter_mut().enumerate().try_for_each(|(i, v)| clean(v, &format!("{at}[{i}]"))),
+        Value::String(s) => {
+            *s = crate::partner::text(s, at, MAX_TEXT)?;
+            let must = |what: &str| Err(ApiError::bad_request(format!("{at} must be {what}")));
+            match at.rsplit('.').next() {
+                Some("country") => {
+                    s.make_ascii_uppercase();
+                    if !crate::pint::codes::iso_country(s) {
+                        return must("an ISO 3166-1 alpha-2 code");
+                    }
+                }
+                Some("given_on" | "agreement_date") => {
+                    // (It is tomorrow already in some places.)
+                    let latest = OffsetDateTime::now_utc() + time::Duration::DAY;
+                    if !crate::archive::date(s).is_ok_and(|day| day <= latest) {
+                        return must("a day, YYYY-MM-DD, not in the future");
+                    }
+                }
+                Some("email") if !s.contains('@') => return must("an e-mail address"),
+                _ => {}
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+impl EndUser {
+    /// The items given, as they are stored, for a participant of `country`.
+    fn items(&self, country: &str, partner: bool) -> ApiResult<Map<String, Value>> {
+        let mut v = json!(self);
+        clean(&mut v, "end_user")?;
+        let Value::Object(items) = v else { return Err(ApiError::internal("an end user is an object")) };
+        if let Some(c) = items.get("contact") {
+            let given = ["email", "phone"].iter().filter(|k| c.get(**k).is_some()).count();
+            // A-NZ Peppol Framework Guidance Note 10, 3.vi: a confirmed e-mail address and a phone number.
+            if given == 0 || given < 2 && matches!(country, "AU" | "NZ") {
+                return Err(ApiError::bad_request(
+                    "end_user.contact needs an email or a phone, in Australia and New Zealand both",
+                ));
+            }
+        }
+        match items.get("intermediaries").and_then(Value::as_array).map(Vec::len) {
+            Some(n) if n > MAX_INTERMEDIARIES => {
+                Err(ApiError::bad_request(format!("end_user.intermediaries are at most {MAX_INTERMEDIARIES}")))
+            }
+            Some(0) if partner => {
+                Err(ApiError::bad_request("end_user.intermediaries: a partner's client has at least one, the partner"))
+            }
+            _ => Ok(items),
+        }
+    }
+}
+
+// ---- the history ----------------------------------------------------------------------------------------------------
+
+struct Entry {
+    at: OffsetDateTime,
+    actor: String,
+    event: String,
+    content: Map<String, Value>,
+}
+
+fn context(participant: Uuid, id: Uuid) -> String {
+    format!("participant:{participant}:end_user:{id}")
+}
+
+async fn add_in(
+    conn: &mut sqlx::PgConnection,
+    st: &AppState,
+    participant: Uuid,
+    actor: &str,
+    event: &str,
+    content: Value,
+) -> Result<(), sqlx::Error> {
+    let id = Uuid::new_v4();
+    sqlx::query("INSERT INTO end_user_history (id, participant_id, actor, event, content) VALUES ($1, $2, $3, $4, $5)")
+        .bind(id)
+        .bind(participant)
+        .bind(actor)
+        .bind(event)
+        .bind(st.vault.seal(&context(participant, id), content.to_string().as_bytes()))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// What happened to a participant's record, oldest first; `last`: only its last version.
+async fn history(
+    conn: &mut sqlx::PgConnection,
+    st: &AppState,
+    participant: Uuid,
+    last: bool,
+) -> Result<Vec<Entry>, sqlx::Error> {
+    let which = if last { "AND event = 'record' ORDER BY at DESC LIMIT 1" } else { "ORDER BY at" };
+    let rows: Vec<(Uuid, OffsetDateTime, String, String, Vec<u8>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT id, at, actor, event, content FROM end_user_history WHERE participant_id = $1 {which}"
+    )))
+    .bind(participant)
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|(id, at, actor, event, sealed)| {
+            // Never an empty record in place of one that cannot be read.
+            let plain =
+                st.vault.open(&context(participant, id), &sealed).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+            let content = serde_json::from_slice(&plain).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+            Ok(Entry { at, actor, event, content })
+        })
+        .collect()
+}
+
+fn record(history: &[Entry]) -> Map<String, Value> {
+    history.iter().rfind(|e| e.event == "record").map(|e| e.content.clone()).unwrap_or_default()
+}
+
+/// Completes or changes the record of a participant, for a key of `client` or its partner's (None: the operator does
+/// it): each item given takes the place of the stored one. What had been checked is due for a check again; the
+/// participant stays on the network meanwhile.
+pub(crate) async fn change_in(
+    conn: &mut sqlx::PgConnection,
+    st: &AppState,
+    participant: Uuid,
+    client: Option<Uuid>,
+    given: &EndUser,
+    actor: &str,
+) -> ApiResult<()> {
+    let row: Option<(Uuid, String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT p.client_id, p.country, c.partner_id FROM participants p JOIN clients c ON c.id = p.client_id
+          WHERE p.id = $1 AND ($2::uuid IS NULL OR p.client_id = $2) AND p.status NOT IN ('deleting', 'deleted')
+            FOR NO KEY UPDATE OF p",
+    )
+    .bind(participant)
+    .bind(client)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let (account, country, partner) = row.ok_or_else(ApiError::not_found)?;
+    let given = given.items(&country, partner.is_some())?;
+    // (Statements of their own: they see what somebody who held the lock before has stored.)
+    let before = record(&history(conn, st, participant, true).await?);
+    let changed: Vec<String> =
+        given.iter().filter(|(k, v)| before.get(*k) != Some(*v)).map(|(k, _)| k.clone()).collect();
+    if changed.is_empty() {
+        return Ok(());
+    }
+    let today: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM end_user_history WHERE participant_id = $1 AND at > now() - interval '1 day'",
+    )
+    .bind(participant)
+    .fetch_one(&mut *conn)
+    .await?;
+    if client.is_some() && today >= MAX_CHANGES {
+        return Err(ApiError::new(
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            format!("this record was changed {MAX_CHANGES} times in the last 24 hours; retry later"),
+        ));
+    }
+    let mut now = before;
+    now.extend(given);
+    let items: Vec<&String> = now.keys().collect();
+    // A deadline that the operator gave those nobody has checked yet stands. (`updated_at` is the status's:
+    // `sml::check`.)
+    sqlx::query(
+        "UPDATE participants SET end_user_items = $2,
+                check_due = CASE WHEN checked_at IS NULL THEN check_due ELSE now() END WHERE id = $1",
+    )
+    .bind(participant)
+    .bind(items)
+    .execute(&mut *conn)
+    .await?;
+    add_in(conn, st, participant, actor, "record", Value::Object(now)).await?;
+    // (The names of the items: what they say is sealed.)
+    let detail = json!({ "changed": changed });
+    crate::partner::audit(conn, actor, partner, Some(account), "end_user.change", &participant.to_string(), detail)
+        .await?;
+    Ok(())
+}
+
+/// A participant's record as its client reads it, with who changed it and what it was checked against.
+pub(crate) async fn view(st: &AppState, client: Uuid, participant: Uuid) -> ApiResult<Value> {
+    let row: Option<(Vec<String>, Option<OffsetDateTime>, Option<OffsetDateTime>)> = sqlx::query_as(
+        "SELECT end_user_items, checked_at, check_due FROM participants WHERE id = $1 AND client_id = $2",
+    )
+    .bind(participant)
+    .bind(client)
+    .fetch_optional(&st.db)
+    .await?;
+    let (items, checked, due) = row.ok_or_else(ApiError::not_found)?;
+    let history = history(&mut *st.db.acquire().await?, st, participant, false).await?;
+    let mut v = status(&items, checked, due);
+    v["record"] = record(&history).into();
+    v["history"] = history
+        .into_iter()
+        .map(|e| {
+            let by = match e.actor.split(':').next() {
+                Some("key") => "client",
+                Some("partner_key") => "partner",
+                // Not who of the operator's people it was.
+                _ => "operator",
+            };
+            let mut entry = json!({ "at": crate::rfc3339(e.at), "by": by, "event": e.event });
+            match e.event.as_str() {
+                "record" => entry["record"] = e.content.into(),
+                _ => entry["against"] = e.content.get("against").cloned().unwrap_or_default(),
+            }
+            entry
+        })
+        .collect();
+    Ok(v)
+}
+
+// ---- the operator's checks ------------------------------------------------------------------------------------------
+
+/// Who ran a command, and what they checked a record against.
+#[derive(Default)]
+pub struct Check {
+    pub by: Option<String>,
+    pub against: Option<String>,
+}
+
+impl Check {
+    /// `--by <name>` and, of a command that records a check, `--against <register or document>`.
+    pub fn from_args(args: &[String], checks: bool) -> Result<Check, String> {
+        let mut check = Check::default();
+        for option in args.chunks(2) {
+            let value = match option[0].as_str() {
+                "--by" => &mut check.by,
+                "--against" if checks => &mut check.against,
+                other => return Err(format!("{other:?} is no option of this command")),
+            };
+            let given = option.get(1).ok_or_else(|| format!("{} needs a value", option[0]))?;
+            *value = Some(crate::partner::text(given, &option[0], 300).map_err(|e| e.message)?);
+        }
+        Ok(check)
+    }
+
+    /// Who did it, as the audit log names it.
+    pub fn actor(&self) -> String {
+        self.by.as_ref().map_or("operator".into(), |name| format!("operator:{name}"))
+    }
+}
+
+/// Records the operator's check of a participant, in the transaction that has its row locked; says what was recorded.
+/// In production the record has to be complete and the check has to name what it was made against. Without that only a
+/// participant goes on whose last check still stands: a registration that failed is repeated so.
+pub(crate) async fn check_in(
+    conn: &mut sqlx::PgConnection,
+    st: &AppState,
+    participant: Uuid,
+    check: &Check,
+) -> Result<String, String> {
+    let e = |e: sqlx::Error| e.to_string();
+    let (items, stands): (Vec<String>, bool) = sqlx::query_as(
+        "SELECT end_user_items, checked_at IS NOT NULL AND check_due > now() FROM participants WHERE id = $1",
+    )
+    .bind(participant)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(e)?;
+    let missing = missing(&items);
+    let production = st.cfg.stage == Stage::Production;
+    if production && !missing.is_empty() {
+        return Err(format!(
+            "the end user's record lacks {}: its client or partner completes it (PATCH …/end-user), or you do \
+             (end-user-set)",
+            missing.join(", ")
+        ));
+    }
+    let Some(against) = &check.against else {
+        return match production && !stands {
+            true => Err("say what the end user's record was checked against: --against <register or document>".into()),
+            false => Ok(String::new()),
+        };
+    };
+    add_in(conn, st, participant, &check.actor(), "check", json!({ "against": against })).await.map_err(e)?;
+    let (client, partner, due, version): (Uuid, Option<Uuid>, OffsetDateTime, Option<OffsetDateTime>) = sqlx::query_as(
+        "UPDATE participants p SET checked_at = now(), check_due = now() + interval '1 year'
+           FROM clients c WHERE p.id = $1 AND c.id = p.client_id
+         RETURNING c.id, c.partner_id, p.check_due,
+                   (SELECT max(at) FROM end_user_history WHERE participant_id = $1 AND event = 'record')",
+    )
+    .bind(participant)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(e)?;
+    let due = crate::rfc3339(due);
+    let (actor, target) = (check.actor(), participant.to_string());
+    crate::partner::audit(conn, &actor, partner, Some(client), "end_user.check", &target, json!({ "due": due }))
+        .await
+        .map_err(e)?;
+    // The client may have changed it since the operator looked: the time tells.
+    let version = version.map_or("no record".into(), |at| format!("the record of {}", crate::rfc3339(at)));
+    Ok(format!("{version} checked against {against}, again by {due}"))
+}
+
+/// Of the participants taken on, how many have an incomplete record and how many are due for a check (never checked,
+/// changed since, or a year ago). None outside production, where nobody has to be known.
+pub(crate) async fn to_do(st: &AppState) -> Result<(i64, i64), sqlx::Error> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FILTER (WHERE NOT p.end_user_items @> $1),
+                count(*) FILTER (WHERE coalesce(p.check_due <= now(), true))
+           FROM participants p WHERE {TAKEN_ON} AND $2"
+    )))
+    .bind(names())
+    .bind(st.cfg.stage == Stage::Production)
+    .fetch_one(&st.db)
+    .await
+}
+
+/// Deletes what is known of end users whose participant was removed longer ago than documents are kept.
+pub(crate) async fn purge(st: &AppState) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "WITH gone AS (SELECT id FROM participants
+                        WHERE status = 'deleted' AND updated_at < now() - make_interval(days => $1)),
+              history AS (DELETE FROM end_user_history WHERE participant_id IN (SELECT id FROM gone))
+         UPDATE participants SET end_user_items = '{}', evidence = NULL
+          WHERE id IN (SELECT id FROM gone) AND (end_user_items <> '{}' OR evidence IS NOT NULL)",
+    )
+    .bind(366 * st.cfg.retention_years as i32)
+    .execute(&st.db)
+    .await?;
+    Ok(())
+}
+
+// ---- the operator's commands ----------------------------------------------------------------------------------------
+
+pub const CLI_COMMANDS: [&str; 5] =
+    ["participant-checked", "end-user-set", "end-user-evidence", "end-users-due", "end-users-deadline"];
+
+fn id(s: &str) -> Result<Uuid, String> {
+    Uuid::parse_str(s).map_err(|_| "participant id is a UUID".into())
+}
+
+/// Runs one of [`CLI_COMMANDS`]; Ok is what to print.
+pub async fn cli(st: &AppState, cmd: &str, args: &[String]) -> Result<String, String> {
+    let e = |e: sqlx::Error| e.to_string();
+    let mut tx = st.db.begin().await.map_err(e)?;
+    let out = match (cmd, args) {
+        ("participant-checked", [participant, options @ ..]) => {
+            let (participant, check) = (id(participant)?, Check::from_args(options, true)?);
+            if check.against.is_none() {
+                return Err("say what it was checked against: --against <register or document>".into());
+            }
+            let locked = format!("SELECT p.id FROM participants p WHERE p.id = $1 AND {TAKEN_ON} FOR NO KEY UPDATE");
+            let taken_on: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(locked))
+                .bind(participant)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(e)?;
+            taken_on.ok_or("no participant with this id was taken on (a claim is checked by participant-verify)")?;
+            check_in(&mut tx, st, participant, &check).await?
+        }
+        ("end-user-set", [participant, path, options @ ..]) => {
+            let (participant, check) = (id(participant)?, Check::from_args(options, false)?);
+            let file = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+            let given: EndUser = serde_json::from_slice(&file).map_err(|e| format!("{path}: {e}"))?;
+            let changed = change_in(&mut tx, st, participant, None, &given, &check.actor()).await;
+            changed.map_err(|e| format!("{participant}: {}", e.message))?;
+            let items: Vec<String> = sqlx::query_scalar("SELECT end_user_items FROM participants WHERE id = $1")
+                .bind(participant)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(e)?;
+            lacks(&items)
+        }
+        ("end-user-evidence", [participant]) => evidence(&mut tx, st, id(participant)?).await?,
+        ("end-users-due", []) => {
+            let rows: Vec<(Uuid, String, String, Uuid, String, String, Option<OffsetDateTime>, Vec<String>)> =
+                sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                    "SELECT p.id, p.value, p.name, c.id, c.name, p.status, p.check_due, p.end_user_items
+                       FROM participants p JOIN clients c ON c.id = p.client_id
+                      WHERE {TAKEN_ON} AND (NOT p.end_user_items @> $1
+                                            OR coalesce(p.check_due < now() + interval '30 days', true))
+                      ORDER BY p.check_due NULLS FIRST, p.value"
+                )))
+                .bind(names())
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(e)?;
+            rows.iter()
+                .map(|(id, value, name, client, client_name, status, due, items)| {
+                    let due = due.map_or("now, never checked".into(), crate::rfc3339);
+                    let lacks = lacks(items);
+                    format!(
+                        "{id}\t{value}\t{name}\tclient {client} ({client_name})\t{status}\tcheck due {due}\t{lacks}"
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        ("end-users-deadline", [day, options @ ..]) => {
+            let check = Check::from_args(options, false)?;
+            let at = crate::archive::date(day).map_err(|_| "the deadline is a day, YYYY-MM-DD")?;
+            if at > OffsetDateTime::now_utc() + time::Duration::days(366) {
+                return Err("everybody has to be checked once a year: name a day within a year".into());
+            }
+            let sql = format!("UPDATE participants p SET check_due = $1 WHERE p.checked_at IS NULL AND {TAKEN_ON}");
+            let n = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(at).execute(&mut *tx).await.map_err(e)?.rows_affected();
+            let detail = json!({ "participants": n });
+            crate::partner::audit(&mut tx, &check.actor(), None, None, "end_users.deadline", day, detail)
+                .await
+                .map_err(e)?;
+            format!("{n} participants that nobody has checked yet are due on {day}")
+        }
+        _ => return Err(crate::cli::usage()),
+    };
+    tx.commit().await.map_err(e)?;
+    Ok(out)
+}
+
+/// What a record lacks, in the words of the operator's lists.
+pub(crate) fn lacks(items: &[String]) -> String {
+    let missing = missing(items);
+    if missing.is_empty() { "record complete".into() } else { format!("record lacks {}", missing.join(", ")) }
+}
+
+/// A value of the record in one line.
+fn words(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(a) if a.is_empty() => "none".into(),
+        Value::Array(a) => a.iter().map(words).collect::<Vec<_>>().join("; "),
+        Value::Object(m) => {
+            let word = |(k, v): (&String, &Value)| match v {
+                Value::Object(_) => format!("{k} ({})", words(v)),
+                _ => format!("{k} {}", words(v)),
+            };
+            m.iter().map(word).collect::<Vec<_>>().join(", ")
+        }
+        other => other.to_string(),
+    }
+}
+
+/// Everything known of the end user behind a participant, for an authority.
+async fn evidence(conn: &mut sqlx::PgConnection, st: &AppState, participant: Uuid) -> Result<String, String> {
+    let e = |e: sqlx::Error| e.to_string();
+    let row: Option<(
+        String,
+        String,
+        Vec<String>,
+        Vec<String>,
+        Option<OffsetDateTime>,
+        Option<OffsetDateTime>,
+        Uuid,
+        String,
+        Option<String>,
+    )> = sqlx::query_as(
+        "SELECT p.value, p.status, p.specifications, p.end_user_items, p.checked_at, p.check_due, c.id, c.name, t.name
+           FROM participants p JOIN clients c ON c.id = p.client_id LEFT JOIN partners t ON t.id = c.partner_id
+          WHERE p.id = $1",
+    )
+    .bind(participant)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(e)?;
+    let (value, status, specifications, items, checked, due, client, client_name, partner) =
+        row.ok_or("no participant with this id")?;
+    let identifiers: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT value, name, status FROM participants WHERE client_id = $1 ORDER BY created_at, id")
+            .bind(client)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(e)?;
+    let history = history(conn, st, participant, false).await.map_err(e)?;
+    let record = record(&history);
+    let mut out = vec![
+        format!(
+            "End user of {value} (participant {participant}, {status}), {}",
+            crate::rfc3339(OffsetDateTime::now_utc())
+        ),
+        "By the items of OpenPeppol's Internal Regulations Part II 5.0.0, §3.3.1".into(),
+        String::new(),
+    ];
+    for (name, title) in ITEMS {
+        if name == "contact" {
+            let types = crate::national_smp::all_types(&specifications);
+            out.push("4. Receives and sends:".into());
+            out.extend(types.iter().map(|(doctype, _)| format!("     {}", doctype.uri())));
+            out.push("5. Identifiers here, with the name behind each:".into());
+            out.extend(identifiers.iter().map(|(value, name, status)| format!("     {value}  {name} ({status})")));
+        }
+        out.push(format!("{title}: {}", record.get(name).map_or("MISSING".into(), words)));
+    }
+    let when = |t: Option<OffsetDateTime>, never: &str| t.map_or(never.to_string(), crate::rfc3339);
+    out.extend([
+        String::new(),
+        format!("Account: {client_name} ({client}){}", partner.map(|p| format!(", through {p}")).unwrap_or_default()),
+        format!("Last check: {}; next: {}; {}", when(checked, "never"), when(due, "due now"), lacks(&items)),
+        String::new(),
+        "History:".into(),
+    ]);
+    out.extend(history.iter().map(|h| {
+        format!("{}  {}  {}: {}", crate::rfc3339(h.at), h.actor, h.event, words(&Value::Object(h.content.clone())))
+    }));
+    Ok(out.join("\n"))
+}

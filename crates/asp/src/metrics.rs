@@ -114,6 +114,24 @@ pub fn render_certificates(certs: &[(&str, &peppol::cert::Cert)], out: &mut Stri
     }
 }
 
+/// What the operator has to do about end users (`end_user::to_do`), from the database like the queue's gauges.
+pub fn render_end_users((incomplete, due): (i64, i64), out: &mut String) {
+    for (name, help, v) in [
+        (
+            "asp_end_users_incomplete",
+            "Participants taken on whose end user's record lacks something that Peppol requires (production only)",
+            incomplete,
+        ),
+        (
+            "asp_end_users_due",
+            "Participants taken on whose end user nobody has checked for a year, or since a change (production only)",
+            due,
+        ),
+    ] {
+        *out += &format!("# HELP {name} {help}\n# TYPE {name} gauge\n{name} {v}\n");
+    }
+}
+
 /// The work queue as autoscaling sees it.
 pub struct Queue {
     pub open: i64,

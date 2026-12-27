@@ -40,6 +40,11 @@ impl Caller {
             Err(ApiError::forbidden(format!("this API key lacks the {scope} scope")))
         }
     }
+
+    /// Who did it, as the audit log names it.
+    pub fn actor(&self) -> String {
+        format!("key:{}", self.key_id)
+    }
 }
 
 pub(crate) fn rate_limited(st: &AppState) -> ApiError {

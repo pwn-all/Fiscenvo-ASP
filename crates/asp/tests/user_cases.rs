@@ -150,7 +150,7 @@ async fn a_participant_is_claimed_verified_registered_and_removed() {
     );
     let pid = p["id"].as_str().unwrap().to_string();
     assert_eq!(env.get(&ka, "/v1/participants").await.1["items"].as_array().unwrap().len(), 1);
-    fiscenvo_asp::cli::verify_participant(&env.st, Uuid::parse_str(&pid).unwrap()).await.unwrap();
+    fiscenvo_asp::cli::verify_participant(&env.st, Uuid::parse_str(&pid).unwrap(), &Default::default()).await.unwrap();
     assert_eq!(env.get(&ka, &format!("/v1/participants/{pid}")).await.1["status"], "pending");
     env.until("registered", async || {
         env.get(&ka, &format!("/v1/participants/{pid}")).await.1["status"] == "registered"
@@ -192,9 +192,19 @@ async fn a_tin_is_verified_for_one_client_only_and_unverified_claims_are_simply_
     );
     let a = Uuid::parse_str(a["id"].as_str().unwrap()).unwrap();
     let b = Uuid::parse_str(b["id"].as_str().unwrap()).unwrap();
-    fiscenvo_asp::cli::verify_participant(&env.st, a).await.unwrap();
-    assert!(fiscenvo_asp::cli::verify_participant(&env.st, b).await.unwrap_err().contains("another client"));
-    assert!(fiscenvo_asp::cli::verify_participant(&env.st, a).await.unwrap_err().contains("no unverified"));
+    fiscenvo_asp::cli::verify_participant(&env.st, a, &Default::default()).await.unwrap();
+    assert!(
+        fiscenvo_asp::cli::verify_participant(&env.st, b, &Default::default())
+            .await
+            .unwrap_err()
+            .contains("another client")
+    );
+    assert!(
+        fiscenvo_asp::cli::verify_participant(&env.st, a, &Default::default())
+            .await
+            .unwrap_err()
+            .contains("no unverified")
+    );
     let (_, kc) = env.client("Late", ALL).await;
     assert_eq!(
         env.call(&kc, M::POST, "/v1/participants", Some(json!({"identifier": SELLER, "name": "x"}))).await.0,

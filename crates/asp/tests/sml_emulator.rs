@@ -406,6 +406,54 @@ async fn migration_requires_the_old_smps_key_and_switches_dns_once() {
     assert_eq!(server.state.lock().unwrap().owners[SELLER], "new");
 }
 
+/// Whoever comes from another provider is somebody new here: `participant-migrate-in` is no way around the record and its check.
+#[tokio::test]
+async fn in_production_a_participant_migrates_in_with_a_complete_and_checked_record_only() {
+    let server = Server::start().await;
+    let old = need_db!(server.env("sml_from_eu", "old").await);
+    let mut new = server.env("sml_to_eu", "new").await.unwrap();
+    std::sync::Arc::make_mut(&mut new.st.cfg).stage = fiscenvo_asp::config::Stage::Production;
+    register(&old).await;
+    register(&new).await;
+    let (_, from) = pending(&old).await;
+    old.run_jobs().await;
+    let (b, to) = claim(&new).await;
+    command(&old, "participant-migrate-out", &[&from]).await.unwrap();
+    let key = server.state.lock().unwrap().keys[SELLER].clone();
+    let file = std::env::temp_dir().join(format!("sml-{}", Uuid::new_v4()));
+    let path = file.to_str().unwrap();
+    std::fs::write(&file, &key).unwrap();
+    let refused = command(&new, "participant-migrate-in", &[&to, path, "--against", "EmaraTax"]).await.unwrap_err();
+    assert!(refused.contains("lacks legal_id, legal_name, address"), "{refused}");
+    let named = json!({ "type": "trade licence", "value": "CN-1" });
+    let record = json!({
+        "legal_id": named, "legal_name": "Seller", "address": { "country": "AE" }, "intermediaries": [],
+        "contact": { "name": "Mariam", "phone": "+971 4 1" }, "proof_of_ownership": "x",
+        "signatory": { "name": "Ahmed", "authority": "x" }, "agreement_date": "2026-12-01",
+        "consent": { "text": "x", "given_on": "2026-12-01", "given_by": "Ahmed" }
+    });
+    let (code, p) = new.call(&b, Method::PATCH, &format!("/v1/participants/{to}/end-user"), Some(record)).await;
+    assert_eq!((code, &p["end_user_status"]["missing"]), (200, &json!([])), "{p}");
+    let refused = command(&new, "participant-migrate-in", &[&to, path]).await.unwrap_err();
+    assert!(refused.contains("--against <register or document>"), "{refused}");
+    status(&new, &b, &to, "unverified", "").await;
+    assert_eq!(server.state.lock().unwrap().owners[SELLER], "old", "the SML was not asked");
+    // The SML refuses: nobody was taken on, and nothing was recorded.
+    std::fs::write(&file, "AAaa99##").unwrap();
+    let checked = [&to, path, "--against", "EmaraTax", "--by", "Jane Doe"];
+    assert!(command(&new, "participant-migrate-in", &checked).await.unwrap_err().contains("BadRequestFault"));
+    let checks = "SELECT count(*) FROM end_user_history WHERE event = 'check'";
+    assert_eq!(new.count(checks).await, 0);
+    std::fs::write(&file, &key).unwrap();
+    command(&new, "participant-migrate-in", &checked).await.unwrap();
+    std::fs::remove_file(&file).unwrap();
+    status(&new, &b, &to, "registered", "migrated in").await;
+    assert_eq!(server.state.lock().unwrap().owners[SELLER], "new");
+    assert_eq!(new.count(checks).await, 1);
+    let by_name = "SELECT count(*) FROM audit_log WHERE actor = 'operator:Jane Doe' AND action = 'end_user.check'";
+    assert_eq!(new.count(by_name).await, 1);
+}
+
 #[tokio::test]
 async fn a_sandbox_account_holding_the_tin_does_not_block_the_real_companys_migration_in() {
     let server = Server::start().await;

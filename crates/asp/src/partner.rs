@@ -13,7 +13,7 @@ use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, State};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -23,6 +23,7 @@ use crate::AppState;
 use crate::api::{NewParticipant, UsageQuery};
 use crate::auth::{PARTNER_KEY_PREFIX, SCOPES, refused};
 use crate::crypto;
+use crate::end_user::EndUser;
 use crate::error::{ApiError, ApiResult, JsonBody, Params};
 
 /// What a partner key may do: read its clients (with their keys' metadata, participants and usage), change them
@@ -152,6 +153,7 @@ pub fn router(st: AppState) -> Router {
         .route("/v1/partner/clients/{id}/keys/{key_id}", delete(revoke_key))
         .route("/v1/partner/clients/{id}/keys/{key_id}/rotate", post(rotate_key))
         .route("/v1/partner/clients/{id}/participants", post(add_participant).get(participants))
+        .route("/v1/partner/clients/{id}/participants/{participant_id}/end-user", patch(change_end_user))
         .route("/v1/partner/clients/{id}/usage", get(client_usage))
         .route("/v1/partner/usage", get(usage))
         .route("/v1/partner/webhook", put(set_webhook).delete(delete_webhook))
@@ -162,7 +164,7 @@ pub fn router(st: AppState) -> Router {
 }
 
 /// A name or label: 1 to `max` bytes after trimming, no control characters.
-fn text(v: &str, what: &str, max: usize) -> ApiResult<String> {
+pub(crate) fn text(v: &str, what: &str, max: usize) -> ApiResult<String> {
     let t = v.trim();
     if t.is_empty() || t.len() > max || t.chars().any(char::is_control) {
         return Err(ApiError::bad_request(format!("{what} is 1 to {max} bytes, no control characters")));
@@ -758,6 +760,7 @@ pub struct PartnerParticipant {
     specifications: Option<Vec<String>>,
     tax_id: Option<String>,
     evidence: Option<Value>,
+    end_user: Option<EndUser>,
 }
 
 pub const MAX_EVIDENCE: usize = 8 * 1024;
@@ -781,20 +784,34 @@ async fn add_participant(
         country: b.country,
         specifications: b.specifications,
         tax_id: b.tax_id,
+        end_user: b.end_user,
     };
-    let actor = p.actor();
-    let v =
-        crate::api::create_participant(&st, c.0, c.2, np, b.evidence.as_ref(), Some((&actor, p.partner_id))).await?;
+    let evidence = b.evidence.as_ref();
+    let v = crate::api::create_participant(&st, c.0, c.2, np, evidence, &p.actor(), Some(p.partner_id)).await?;
     Ok((StatusCode::CREATED, Json(v)).into_response())
+}
+
+/// Completes or changes the record of a client's end user, as the client can itself.
+async fn change_end_user(
+    State(st): State<AppState>,
+    p: Partner,
+    Path((id, participant)): Path<(String, String)>,
+    JsonBody(u): JsonBody<EndUser>,
+) -> ApiResult<Json<Value>> {
+    p.require("clients:write")?;
+    let c = owned(&st, &p, &id).await?;
+    let participant = Uuid::parse_str(&participant).map_err(|_| ApiError::not_found())?;
+    Ok(Json(crate::api::change_end_user_of(&st, c.0, participant, &u, &p.actor()).await?))
 }
 
 /// Every participant of the client, the removed and refused ones too (`deleted`, with the reason).
 async fn participants(State(st): State<AppState>, p: Partner, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     p.require("clients:read")?;
     let c = owned(&st, &p, &id).await?;
-    let rows: Vec<crate::api::ParticipantRow> = sqlx::query_as(
-        "SELECT id, value, name, country, status, status_detail, created_at, specifications, tax_id FROM participants WHERE client_id = $1 ORDER BY created_at, id",
-    )
+    let rows: Vec<crate::api::ParticipantRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {} FROM participants WHERE client_id = $1 ORDER BY created_at, id",
+        crate::api::PARTICIPANT_COLUMNS
+    )))
     .bind(c.0)
     .fetch_all(&st.db)
     .await?;
@@ -938,7 +955,7 @@ pub const CLI_USAGE: &str = "
   fiscenvo-asp partner-key-create <partner-id> [scope,scope,...] [label]
   fiscenvo-asp partner-key-revoke <key-id>
   fiscenvo-asp partner-audit <partner-id> [count]
-  fiscenvo-asp participant-pending   (claims awaiting verification, with the partner's evidence)
+  fiscenvo-asp participant-pending   (claims awaiting verification, with the partner's evidence and what the end user's record lacks)
   fiscenvo-asp participant-reject <participant-id> <reason>
   fiscenvo-asp sandbox-cleanup   (removes sandbox documents past SANDBOX_RETENTION_DAYS now)";
 
@@ -1179,9 +1196,9 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String]) -> Result<String, St
                 .join("\n")
         }
         ("participant-pending", []) => {
-            let rows: Vec<(Uuid, String, String, Uuid, String, Option<Uuid>, Option<Vec<u8>>, time::OffsetDateTime, String, Vec<String>, Option<String>)> =
+            let rows: Vec<(Uuid, String, String, Uuid, String, Option<Uuid>, Option<Vec<u8>>, time::OffsetDateTime, String, Vec<String>, Option<String>, Vec<String>)> =
                 sqlx::query_as(
-                    "SELECT p.id, p.value, p.name, c.id, c.name, c.partner_id, p.evidence, p.created_at, p.country, p.specifications, p.tax_id
+                    "SELECT p.id, p.value, p.name, c.id, c.name, c.partner_id, p.evidence, p.created_at, p.country, p.specifications, p.tax_id, p.end_user_items
                        FROM participants p JOIN clients c ON c.id = p.client_id
                       WHERE p.status = 'unverified' ORDER BY p.created_at, p.id",
                 )
@@ -1189,7 +1206,7 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String]) -> Result<String, St
                 .await
                 .map_err(e)?;
             rows.iter()
-                .map(|(id, value, name, client, client_name, partner, evidence, at, country, specifications, tax_id)| {
+                .map(|(id, value, name, client, client_name, partner, evidence, at, country, specifications, tax_id, items)| {
                     let evidence = evidence
                         .as_ref()
                         .and_then(|b| st.vault.open_string(&format!("participant:{id}:evidence"), b).ok())
@@ -1197,9 +1214,10 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String]) -> Result<String, St
                     let partner = partner.map(|p| p.to_string()).unwrap_or_else(|| "-".into());
                     let tax_id = tax_id.as_ref().map(|t| format!("\ttax id {t}")).unwrap_or_default();
                     format!(
-                        "{id}\t{value}\t{name}\tclient {client} ({client_name})\tpartner {partner}\t{}\tevidence {evidence}\t{country}\t{}{tax_id}",
+                        "{id}\t{value}\t{name}\tclient {client} ({client_name})\tpartner {partner}\t{}\tevidence {evidence}\t{country}\t{}{tax_id}\t{}",
                         crate::rfc3339(*at),
-                        specifications.join(",")
+                        specifications.join(","),
+                        crate::end_user::lacks(items)
                     )
                 })
                 .collect::<Vec<_>>()

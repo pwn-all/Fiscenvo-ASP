@@ -1050,6 +1050,10 @@ paths:
           network finds it here.
         * Sandbox: `registered` at once, any TIN, never published (`status_detail` says so).
 
+        With `end_user`, or with `PATCH /v1/participants/{id}/end-user` afterwards, the company says who it is, as Peppol has
+        the operator know of everybody it serves. `end_user_status.missing` names what is still to come: in production no
+        claim is verified before that is empty. In the sandbox nothing waits for it.
+
         `409` when another company holds the TIN as a verified participant, when the participant is already this
         company's, or when the company has 100 claims waiting for verification (a sandbox company: 100
         participants).
@@ -1180,6 +1184,84 @@ paths:
           $ref: '#/components/responses/NotFound'
         '408':
           $ref: '#/components/responses/Timeout'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/participants/{id}/end-user:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: The participant's id (not its identifier). Anything that is not an id is `404`.
+        schema:
+          type: string
+          format: uuid
+    get:
+      tags: [Participants]
+      operationId: getEndUser
+      summary: The record of the company behind a participant
+      description: >-
+        What the operator knows of the company, what its record still lacks, and its history: every version with who gave it
+        (the company, its partner, or the operator), and what the operator checked it against and when.
+      security:
+        - clientKey: [participants:read]
+        - sandboxKey: [participants:read]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      responses:
+        '200':
+          $ref: '#/components/responses/EndUserRecord'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    patch:
+      tags: [Participants]
+      operationId: updateEndUser
+      summary: Complete or change the record of the company behind a participant
+      description: >-
+        Each item given takes the place of the stored one, whole; the others stay. The operator checks what has changed: the
+        participant is due for a check at once, and stays on the network meanwhile. A body that changes nothing changes nothing.
+        At most 100 changes of a record in 24 hours (`429`). `404` for a participant that is removed.
+      security:
+        - clientKey: [participants:write]
+        - sandboxKey: [participants:write]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      requestBody:
+        $ref: '#/components/requestBodies/EndUser'
+      responses:
+        '200':
+          $ref: '#/components/responses/Participant'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/UnreadableJson'
         '429':
           $ref: '#/components/responses/RateLimited'
         '500':
@@ -2057,7 +2139,8 @@ paths:
       summary: Submit a participant for a client
       description: >-
         As `POST /v1/participants` for the client. A production client's participant is `unverified` until the
-        operator verifies it; a sandbox client's is usable at once. `evidence` is for the operator who verifies it:
+        operator verifies it; a sandbox client's is usable at once. `end_user` says who the company is (as there; you are
+        one of its `intermediaries`). `evidence` is for the operator who verifies it:
         any JSON object of at most 8 KiB, kept sealed (never document scans).
       security:
         - partnerKey: [clients:write]
@@ -2124,6 +2207,69 @@ paths:
           $ref: '#/components/responses/NotFound'
         '408':
           $ref: '#/components/responses/Timeout'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/partner/clients/{id}/participants/{participant_id}/end-user:
+    parameters:
+      - $ref: '#/components/parameters/ClientId'
+      - name: participant_id
+        in: path
+        required: true
+        description: The participant's id (not its identifier).
+        schema:
+          type: string
+          format: uuid
+    patch:
+      tags: [Partner clients]
+      operationId: updateClientEndUser
+      summary: Complete or change the record of a client behind a participant
+      description: >-
+        As `PATCH /v1/participants/{id}/end-user` by the client itself, which alone reads the record back; here the answer
+        shows what is `missing`. `intermediaries` names at least one: you.
+      security:
+        - partnerKey: [clients:write]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EndUser'
+            example:
+              contact:
+                name: Mariam Haddad
+                email: accounts@oasis.example
+                phone: '+971 2 000 0000'
+              intermediaries:
+                - legal_id:
+                    type: trade licence
+                    value: CN-998877
+                  legal_name: Desert ERP LLC
+                  country: AE
+      responses:
+        '200':
+          $ref: '#/components/responses/Participant'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/UnreadableJson'
         '429':
           $ref: '#/components/responses/RateLimited'
         '500':
@@ -2740,6 +2886,36 @@ components:
         pattern: '^t=[0-9]+,v1=[0-9a-f]{64}$'
       example: t=1765879200,v1=5d41402abc4b2a76b9719d911017c5925d41402abc4b2a76b9719d911017c592
   requestBodies:
+    EndUser:
+      required: true
+      description: Any of the items; each given takes the place of the stored one, whole. The example is a complete record.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/EndUser'
+          example:
+            legal_id:
+              type: trade licence
+              value: CN-1234567
+            legal_name: Falcon Trading L.L.C
+            address:
+              text: Office 512, Sheikh Zayed Road, Dubai
+              territory: Dubai
+              country: AE
+            contact:
+              name: Ahmed Al Mansoori
+              email: finance@falcon.example
+              phone: '+971 4 000 0000'
+            proof_of_ownership: Confirmed from the e-mail address in the commercial register, 2026-12-01
+            signatory:
+              name: Ahmed Al Mansoori
+              authority: Manager, by the trade licence
+            intermediaries: []
+            consent:
+              text: Service terms 2026-10, clause 4
+              given_on: '2026-12-01'
+              given_by: Ahmed Al Mansoori
+            agreement_date: '2026-12-01'
     Document:
       required: true
       description: >-
@@ -3131,6 +3307,35 @@ components:
             status: unverified
             status_detail: null
             created_at: '2026-12-16T09:00:00.000000Z'
+            end_user_status:
+              missing: [signatory, consent]
+              checked_at: null
+              check_due: null
+    EndUserRecord:
+      description: The record, what it lacks, and its history.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+        traceparent:
+          $ref: '#/components/headers/traceparent'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/EndUserRecord'
+          example:
+            record:
+              legal_name: Falcon Trading L.L.C
+              intermediaries: []
+            missing: [legal_id, address, contact, proof_of_ownership, signatory, consent, agreement_date]
+            checked_at: null
+            check_due: null
+            history:
+              - at: '2026-12-16T09:00:00.000000Z'
+                by: client
+                event: record
+                record:
+                  legal_name: Falcon Trading L.L.C
+                  intermediaries: []
     ParticipantList:
       description: The participants.
       headers:
@@ -3152,6 +3357,10 @@ components:
                 status: registered
                 status_detail: 'sandbox: usable at once, never published to the SMP or the SML'
                 created_at: '2026-12-16T09:00:00.000000Z'
+                end_user_status:
+                  missing: []
+                  checked_at: null
+                  check_due: null
     WebhookSecret:
       description: The URL as it will be called, and the new signing secret (shown once).
       headers:
@@ -3517,9 +3726,180 @@ components:
             `exempt`: they need no validation, or get it elsewhere. Likewise for a participant in Singapore with
             `pint-sg`: its GST registration number (its sales are submitted to IRAS once delivered), or `exempt`.
           pattern: '^(exempt|[A-Za-z0-9]{1,14}(:[A-Za-z0-9]{1,20})?)$'
+        end_user:
+          $ref: '#/components/schemas/EndUser'
+    EndUser:
+      type: object
+      additionalProperties: false
+      description: >-
+        What the operator has to know of the company behind a participant, and an authority may ask for. The numbers are the
+        items of OpenPeppol's Internal Regulations Part II 5.0.0, §3.3.1; 4 and 5, what the company receives and its
+        identifiers, are its participants themselves. An item is given whole or left out. A text is 1 to 1000 bytes without
+        control characters, a day not in the future.
+      properties:
+        legal_id:
+          $ref: '#/components/schemas/LegalId'
+          description: >-
+            1. Its identifier in the country where it is based, active there; of a public body without one, another official
+            code.
+        legal_name:
+          type: string
+          description: 2. Its name in that register. The participant's `name` may be another one that it trades under.
+        address:
+          type: object
+          required: [country]
+          additionalProperties: false
+          description: 3. Its legal address, at least the country, and the territory where there are any.
+          properties:
+            text:
+              type: string
+              description: Street, postal code and city, in one line.
+            territory:
+              type: string
+              description: The state, province or emirate.
+            country:
+              type: string
+              description: ISO 3166-1 alpha-2, any case.
+        contact:
+          type: object
+          required: [name]
+          additionalProperties: false
+          description: 6. Whom the operator reaches there, by `email` or `phone`; in Australia and New Zealand both.
+          properties:
+            name:
+              type: string
+            email:
+              type: string
+            phone:
+              type: string
+        proof_of_ownership:
+          type: string
+          description: 7. What shows that the company itself gave all this.
+        signatory:
+          type: object
+          required: [name, authority]
+          additionalProperties: false
+          description: Who signed for the company.
+          properties:
+            name:
+              type: string
+            authority:
+              type: string
+              description: >-
+                What shows that they may: their office in the trade register's extract, a power of attorney.
+        intermediaries:
+          type: array
+          maxItems: 10
+          description: >-
+            8. Who stands between the company and the operator; nobody: an empty list. A partner's client names at least the
+            partner.
+          items:
+            $ref: '#/components/schemas/Intermediary'
+        consent:
+          type: object
+          required: [text, given_on, given_by]
+          additionalProperties: false
+          description: The company's consent to being registered on the network (the UAE, Singapore and Oman ask for it by name).
+          properties:
+            text:
+              type: string
+              description: 'What it agreed to: the text''s name and version, or where it is kept.'
+            given_on:
+              type: string
+              format: date
+            given_by:
+              type: string
+        agreement_date:
+          type: string
+          format: date
+          description: The day of its contract, with the operator or with an intermediary.
+    LegalId:
+      type: object
+      required: [type, value]
+      additionalProperties: false
+      properties:
+        type:
+          type: string
+          description: 'What it is: company registration number, trade licence, VAT number.'
+        value:
+          type: string
+    Intermediary:
+      type: object
+      required: [legal_id, legal_name, country]
+      additionalProperties: false
+      properties:
+        legal_id:
+          $ref: '#/components/schemas/LegalId'
+        legal_name:
+          type: string
+        territory:
+          type: string
+        country:
+          type: string
+          description: ISO 3166-1 alpha-2, any case.
+    EndUserStatus:
+      type: object
+      required: [missing, checked_at, check_due]
+      properties:
+        missing:
+          type: array
+          description: >-
+            What the company's record lacks, by the names of `EndUser`. In production the operator verifies no claim before
+            this is empty.
+          items:
+            type: string
+        checked_at:
+          type: [string, 'null']
+          format: date-time
+          description: 'The operator''s last check of the record; `null`: none yet.'
+        check_due:
+          type: [string, 'null']
+          format: date-time
+          description: >-
+            When the next one is due: a year after the last, or when the record has changed. Before the first one: the day that
+            the operator has set for it, if any.
+    EndUserRecord:
+      type: object
+      required: [record, missing, checked_at, check_due, history]
+      properties:
+        record:
+          $ref: '#/components/schemas/EndUser'
+        missing:
+          type: array
+          description: As in `EndUserStatus`, like the next two.
+          items:
+            type: string
+        checked_at:
+          type: [string, 'null']
+          format: date-time
+        check_due:
+          type: [string, 'null']
+          format: date-time
+        history:
+          type: array
+          description: Every version of the record and every check of it, oldest first.
+          items:
+            type: object
+            required: [at, by, event]
+            properties:
+              at:
+                type: string
+                format: date-time
+              by:
+                type: string
+                enum: [client, partner, operator]
+              event:
+                type: string
+                enum: [record, check]
+              record:
+                $ref: '#/components/schemas/EndUser'
+                description: Of a `record`, the whole of it from then on.
+              against:
+                type: string
+                description: Of a `check`, the register or document that the operator compared the record with.
     Participant:
       type: object
-      required: [id, identifier, name, country, specifications, status, status_detail, created_at]
+      required: [id, identifier, name, country, specifications, status, status_detail, created_at, end_user_status]
       properties:
         id:
           type: string
@@ -3549,6 +3929,8 @@ components:
         tax_id:
           type: string
           description: As in `NewParticipant`; only there when it was given.
+        end_user_status:
+          $ref: '#/components/schemas/EndUserStatus'
     ParticipantList:
       type: object
       required: [items]
@@ -4156,6 +4538,8 @@ components:
         evidence:
           type: object
           description: For the operator who verifies the participant; at most 8 KiB, kept sealed.
+        end_user:
+          $ref: '#/components/schemas/EndUser'
     PartnerUsage:
       type: object
       required: [from, to, clients, total, sandbox_total]

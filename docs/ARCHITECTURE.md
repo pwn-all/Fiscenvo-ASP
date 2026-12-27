@@ -483,9 +483,17 @@ participants, never verify them: verification stays the operator's (`participant
 participant sends tax invoices and reports to the tax authority in that company's name, and the SML and SMP name us as its
 provider.
 Every change by a partner key, and by the operator's commands for partners, clients, keys and the verification of
-participants, is in `audit_log`; a partner webhook (the same signed
+participants, is in `audit_log`, and so is every change and check of an end user's record; a partner webhook (the same signed
 delivery and retries as client webhooks, `webhook_events.partner_id`) tells it about keys, suspensions,
 participant verification and SML outcomes, and quota use.
+
+**End users** ([OPERATIONS.md](OPERATIONS.md#who-your-end-users-are), `asp::end_user`): what the operator has to know of the company
+behind a participant (OpenPeppol Internal Regulations Part II, §3.3.1). `end_user_history` has a sealed row for every version of the
+record and every check of it, the last version is the record; `participants` has in clear only the names of the items that are
+there, the last check and when the next is due, so lists and gauges open nothing. In production `end_user::check_in` stands in the
+transaction that takes somebody on (`participant-verify`, `participant-migrate-in`): it refuses an incomplete record, and a check
+that names no source. A change sets the check due and touches neither the status nor the network; those who were there before the
+register are due without ever having been checked.
 
 **Sandbox accounts** ([SANDBOX.md](SANDBOX.md), `asp::sandbox`) are client companies with `clients.sandbox`, fixed
 when created (a trigger refuses a change). Their keys start `fasp_test_` and must match the account's kind. Their
@@ -751,9 +759,9 @@ The service assumes every dependency fails, and each failure has one tested beha
 ## Data at rest
 
 Document payloads, Tax Data Documents, what MyInvois gets, AS4 receipts (ours and corner 5's), validation errors, event
-details, a partner's evidence, webhook payloads and webhook secrets are sealed with XChaCha20-Poly1305 under `ARCHIVE_KEYS`; the row id and column are authenticated, so a
-ciphertext cannot be moved to another row. Identifiers, states and dates stay in clear for queries. API keys are
-stored as HMAC-SHA256 with a pepper. Retention is `RETENTION_YEARS` (default 7; with `pint-ae` at least 7, per UAE PASR Annexure Item 5).
+details, the records of end users, a partner's evidence, webhook payloads and webhook secrets are sealed with
+XChaCha20-Poly1305 under `ARCHIVE_KEYS`; the row id and column are authenticated, so a ciphertext cannot be moved to another
+row. Identifiers, states and dates stay in clear for queries. API keys are stored as HMAC-SHA256 with a pepper. Retention is `RETENTION_YEARS` (default 7; with `pint-ae` at least 7, per UAE PASR Annexure Item 5).
 
 ## Open questions and resolved specifications
 
@@ -791,5 +799,5 @@ Those of Peppol and the UAE; the other countries' are in [ROADMAP.md](ROADMAP.md
    with the production SMP certificate remain separate. See [SML management](OPERATIONS.md#sml-management).
 7. **EmaraTax end-user verification API** (MD 168/2026 Art. 12, UAE PASR §1): not specified publicly; not
    implemented. Until it is, the operator verifies every production participant by hand, partners' too, and must
-   obtain explicit end-user consent before SMP/SML registration. There is no "trusted to verify" partner flag: it
-   would delegate the ASP's verification and let a leaked partner key publish any TIN.
+   obtain explicit end-user consent before SMP/SML registration (it is an item of the end user's record). There is no
+   "trusted to verify" partner flag: it would delegate the ASP's verification and let a leaked partner key publish any TIN.

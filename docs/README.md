@@ -49,7 +49,7 @@ quick start; the API reference is [openapi.yaml](openapi.yaml).
 | [INSTALL.md](INSTALL.md) | Installing published releases on Linux: GHCR container image, static binaries, PostgreSQL setup, systemd units |
 | [RELEASES.md](RELEASES.md) | Published images and Linux archives, verifying `SHA256SUMS` and container signatures with `cosign`, version policy, release notes |
 | [DEPLOYMENT.md](DEPLOYMENT.md) | The services and how each scales, docker compose profiles, Kubernetes, KEDA, PgBouncer, the database, CI checks |
-| [OPERATIONS.md](OPERATIONS.md) | The runbook: first start, participant verification, Peppol onboarding, certificate and key rotation, backups, retention, monitoring, incidents |
+| [OPERATIONS.md](OPERATIONS.md) | The runbook: first start, participant verification, the register of end users, Peppol onboarding, certificate and key rotation, backups, retention, monitoring, incidents |
 | [CONFIGURATION.md](CONFIGURATION.md) | Every environment variable: meaning, format, who issues it (OpenPeppol, the tax authorities) and how to verify it; the countries and the eDelivery partner file |
 
 ## Security
