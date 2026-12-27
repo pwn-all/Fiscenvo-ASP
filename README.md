@@ -179,10 +179,10 @@ not had an external security audit yet. Report a vulnerability as [SECURITY.md](
 
 [GNU Affero General Public License v3.0 or later](LICENSE): use, modify and self-host it freely; if you offer a
 modified version as a network service, publish your changes under the same licence. The code in `third_party/` is under
-the MIT licence ([third_party/README.md](third_party/README.md)). OpenPeppol specifications and
-validation artefacts are not part of this repository or its image, because OpenPeppol's terms forbid redistributing
-them: `migrate` (or `serve`) downloads the rules that the enabled specifications need into the database, and the tests
-download theirs.
+the MIT licence ([third_party/README.md](third_party/README.md)), and the dependencies in the released programs are under
+those in [THIRD-PARTY-LICENSES](THIRD-PARTY-LICENSES). OpenPeppol specifications and validation artefacts are not part of
+this repository or its image, because OpenPeppol's terms forbid redistributing them: `migrate` (or `serve`) downloads the
+rules that the enabled specifications need into the database, and the tests download theirs.
 
 > [!CAUTION]
 > Fiscenvo ASP is provided "as is", without warranty of any kind. It is not an accredited service provider and not

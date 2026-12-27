@@ -23,7 +23,7 @@ and on any inconsistent setting.
 ## Upgrades
 
 A rolling upgrade: run `migrate` (migrations only add; the previous release keeps working on the new schema), then
-roll the services in any order (`make upgrade-test` does it under load from the last release, and back). Migrations from 0009 on apply to a live database without long strong locks: one that
+roll the services in any order (CI does it under load from the last release, and back: `make upgrade-test`). Migrations from 0009 on apply to a live database without long strong locks: one that
 runs in a transaction sets `lock_timeout` (a migration that would queue behind a long transaction fails and is run again,
 instead of blocking every query) and adds foreign keys `NOT VALID` first; indexes on existing tables are built `CONCURRENTLY`,
 in files of their own without a transaction;
@@ -338,11 +338,16 @@ objects in MinIO per 1 000 invoices), and per-stage latencies: [BENCHMARK.md](BE
 ## Continuous integration and hardening checks
 
 `.github/workflows/ci.yml` (any CI can run the same commands): `cargo fmt --check`, `cargo clippy -D warnings`,
-every suite with throw-away PostgreSQL and MinIO (`scripts/test.sh`, chaos suites included), once more through PgBouncer, `cargo audit` and
-`cargo deny check` (`scripts/audit.sh`, `deny.toml`), a short fuzzing run (`scripts/fuzz.sh short`; ten minutes
-per target nightly), clients generated from the API description (`scripts/check-client.sh`: complete, compiled, tried),
-the image check (`scripts/check-image.sh`: non-root, no shell, runs read-only without
-capabilities) and the official rules of every specification (nightly also the whole PINT AE corpus). `crates/asp/tests/hardening.rs` keeps docker-compose.yml
+every suite with throw-away PostgreSQL and MinIO (`scripts/test.sh`, chaos suites included) on PostgreSQL 18 and on 16, the
+oldest that is supported (`TEST_POSTGRES=16`), and through PgBouncer, nodes replaced under load from the last release to this
+build and back (`scripts/upgrade-test.sh`), `cargo audit`, `cargo deny check` and whether `THIRD-PARTY-LICENSES` is up to date
+(`scripts/audit.sh`, `deny.toml`; after a change of `Cargo.lock` run `scripts/licenses.sh`), a short fuzzing run
+(`scripts/fuzz.sh short`; ten minutes per target nightly), clients generated from the API description
+(`scripts/check-client.sh`: complete, compiled, tried), the image check (`scripts/check-image.sh`: non-root, no shell, runs
+read-only without capabilities, has the licences), the list of what is in the image (`scripts/sbom.sh`) and the official rules of
+every specification (nightly also the whole PINT AE corpus). Nightly the `Cargo.lock` of the newest release is audited too: a
+finding there calls for a release. A release is published only after this workflow has passed for its commit
+([RELEASES.md](RELEASES.md)). `crates/asp/tests/hardening.rs` keeps docker-compose.yml
 and deploy/k8s at the restricted level (read-only root, no capabilities, no privilege escalation, seccomp,
 no service account token, resource limits). `.github/workflows/security.yml` runs CodeQL on the Rust code and the
 workflows; `.github/dependabot.yml` proposes dependency, action and image updates weekly. Every action is pinned to

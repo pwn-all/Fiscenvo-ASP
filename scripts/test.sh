@@ -5,6 +5,7 @@
 #   TEST_PGBOUNCER=1 scripts/test.sh     (make test-pgbouncer): every suite through PgBouncer in transaction-pooling
 #     mode (deploy/pgbouncer/pgbouncer.ini, prepared statements off); each test gets a database of its own (a
 #     search_path does not survive transaction pooling) created and migrated directly.
+#   TEST_POSTGRES=16 scripts/test.sh     on another PostgreSQL: 16 is the oldest that docs/INSTALL.md promises
 set -euo pipefail
 cd "$(dirname "$0")/.."
 T="asp-make-test-$$"; NET="$T-net"; PG="$T-pg"; S3="$T-minio"; PGB="$T-pgbouncer"; TMP="$(mktemp -d)"
@@ -13,7 +14,7 @@ trap cleanup EXIT
 export TMPDIR="$TMP" # what the tests leave behind goes with it
 PW=$(openssl rand -hex 16); S3PW=$(openssl rand -hex 16)
 docker network create "$NET" >/dev/null
-PG_IMAGE=$(scripts/pull.sh public.ecr.aws/docker/library/postgres:18-alpine)
+PG_IMAGE=$(scripts/pull.sh "public.ecr.aws/docker/library/postgres:${TEST_POSTGRES:-18}-alpine")
 S3_IMAGE=$(scripts/pull.sh cgr.dev/chainguard/minio:latest)
 # (Docker's 64 MB of shared memory are too little for PostgreSQL's parallel queries and the statistics of hundreds of schemas:
 # it refuses connections then.)

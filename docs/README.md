@@ -47,7 +47,7 @@ quick start; the API reference is [openapi.yaml](openapi.yaml).
 | Guide | What it covers |
 | ----- | -------------- |
 | [INSTALL.md](INSTALL.md) | Installing published releases on Linux: GHCR container image, static binaries, PostgreSQL setup, systemd units |
-| [RELEASES.md](RELEASES.md) | Published images and Linux archives, verifying `SHA256SUMS` and container signatures with `cosign`, version policy, release notes |
+| [RELEASES.md](RELEASES.md) | Published images and Linux archives, what is inside them, verifying signatures (`cosign`) and build provenance (`gh`), version policy, release notes |
 | [DEPLOYMENT.md](DEPLOYMENT.md) | The services and how each scales, docker compose profiles, Kubernetes, KEDA, PgBouncer, the database, CI checks |
 | [OPERATIONS.md](OPERATIONS.md) | The runbook: first start, participant verification, Peppol onboarding, certificate and key rotation, backups, retention, monitoring, incidents |
 | [CONFIGURATION.md](CONFIGURATION.md) | Every environment variable: meaning, format, who issues it (OpenPeppol, the tax authorities) and how to verify it; the countries and the eDelivery partner file |
@@ -58,7 +58,7 @@ quick start; the API reference is [openapi.yaml](openapi.yaml).
 | ----- | -------------- |
 | [SECURITY-TESTS.md](SECURITY-TESTS.md) | Every security test suite, and each threat with its defence and test: OWASP API Top 10, MITRE ATT&CK, integrity under faults, outages, fuzzing |
 | [REAL-WORLD-ERRORS.md](REAL-WORLD-ERRORS.md) | Mistakes and failures seen in practice (ERP exports, other access points, SMP answers, PINT AE) with the expected behaviour and tests |
-| [SECURITY.md](../SECURITY.md) | How to report a vulnerability |
+| [SECURITY.md](../SECURITY.md) | How to report a vulnerability, which versions get fixes |
 
 ## Performance
 
@@ -73,3 +73,4 @@ quick start; the API reference is [openapi.yaml](openapi.yaml).
 | ----- | -------------- |
 | [ACCREDITATION.md](ACCREDITATION.md) | United Arab Emirates: the MoF requirements for ASPs mapped to what this code provides and what the operator must do, with sources |
 | [LICENSE](../LICENSE) | The GNU Affero General Public License v3.0 or later, the licence of this repository (`third_party/`: MIT) |
+| [THIRD-PARTY-LICENSES](../THIRD-PARTY-LICENSES) | The licences of every crate and library in the released programs |
