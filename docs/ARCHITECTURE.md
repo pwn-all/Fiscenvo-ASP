@@ -44,7 +44,7 @@ the FTA); PINT AE document types `peppol-doctype-wildcard::urn:oasis:names:speci
 ## Own AS4 access point and SMP, in Rust
 
 The whole project is Rust and depends on no third-party access point or SMP. Oxalis-NG and phoss-ap (phase4) are
-used **only as test peers**, in Docker.
+used **only as test peers**, in Docker; so is Domibus.
 
 The Peppol layer implemented here is deliberately narrow: exactly what the Peppol AS4 profile uses, refusing
 everything else. It implements no cryptographic primitive and no certificate arithmetic; those come from the crates
@@ -167,6 +167,13 @@ and the threat-by-threat map in [SECURITY-TESTS.md](SECURITY-TESTS.md). Beyond t
   receipt verifies in our code (`crates/peppol/tests/interop_oxalis.rs`); Oxalis's message to our endpoint is
   verified, decrypted, stored and validated, and Oxalis accepts our receipt (`crates/asp/tests/interop_oxalis_inbound.rs`).
   Self-signed certificates, Oxalis "LOCAL" mode: `tests/interop/oxalis-env.sh`.
+* **Interoperability with phoss AP 0.15.1** (phase4), the Peppol profile, both directions, in Docker: a document each way with its
+  receipt and its MLS. It finds us through a DNS zone and SMP of the test's own (`crates/asp/tests/interop_phoss.rs`,
+  `make interop-phoss`).
+* **Interoperability of eDelivery partners** (`make interop-edelivery`), both directions, in Docker: Domibus 5.2.2.1 with each of the three
+  key references and signed only (`crates/asp/tests/interop_domibus.rs`); phase4 4.9.3 under its CEF profile, compressed and not
+  (`crates/asp/tests/interop_phase4.rs`; the peer is a small program on phase4's libraries, `tests/interop/phase4/Peer.java`).
+  Not tried with a real partner: TLS client certificates, pull, more than one payload.
 * The SML naming example of the SML 1.3.0 specification (`0010:5798000000001` →
   `XUKHFQABQZIKI3YKVR2FHR4SNFA3PF5VPQ6K4TONV3LMVSY5ARVQ`) — `peppol::smp` tests.
 

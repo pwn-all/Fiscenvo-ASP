@@ -32,7 +32,7 @@ async fn phase4_and_we_exchange_documents() {
         "agreement": { "value": "urn:as4:agreement" },
         "bare": true,
         "compress": false,
-        "participants": [BUYER],
+        "participants": [BUYER, SELLER],
     }]);
     let file = std::env::temp_dir().join(format!("asp-phase4-{}.json", uuid::Uuid::new_v4()));
     std::fs::write(&file, entry.to_string()).unwrap();

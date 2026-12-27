@@ -220,5 +220,6 @@ async fn domibus_and_we_exchange_documents() {
     let errors = domibus.plugin("", &body).await;
     assert!(errors.contains("EBMS_0010") && errors.contains("exactly one payload"), "{errors}");
     assert_eq!(env.count("SELECT count(*) FROM documents WHERE direction = 'inbound'").await, 2);
-    assert_eq!(env.count("SELECT count(*) FROM transmissions").await, 0);
+    // Peppol's statistics have the reports to the tax authority and none of these documents.
+    assert_eq!(env.count("SELECT count(*) FROM transmissions WHERE doctype LIKE '%::Invoice##%'").await, 0);
 }
