@@ -653,8 +653,11 @@ async fn rw31_a_refusal_is_remembered_when_the_database_fails_before_the_attempt
     let id = d["id"].as_str().unwrap().to_string();
     // The receiver refuses; the database goes away as the worker records the failed attempt.
     *r.script.lock().unwrap() = [Reply::Signed(EbmsError::other("backend failure"))].into();
-    let worker =
-        fiscenvo_asp::AppState::with_pool((*env.st.cfg).clone(), pool_through("rw_refused_db", &f.db).await).unwrap();
+    let worker = fiscenvo_asp::AppState::with_pool(
+        (*env.st.cfg).clone(),
+        pool_through("rw_refused_db", &f.db, &env.st.cfg.cluster).await,
+    )
+    .unwrap();
     f.db.set(common::fault::Fault::StallAt(b"UPDATE jobs SET run_at".to_vec()));
     let run = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&worker).await });
     f.db.stalled().await;
@@ -740,9 +743,11 @@ async fn rw31_a_signed_receipt_clears_an_earlier_refusal_and_delivered_report_pa
         .execute(&f.direct)
         .await
         .unwrap();
-    let worker =
-        fiscenvo_asp::AppState::with_pool((*env2.st.cfg).clone(), pool_through("rw_receipt_clears_doc", &f.db).await)
-            .unwrap();
+    let worker = fiscenvo_asp::AppState::with_pool(
+        (*env2.st.cfg).clone(),
+        pool_through("rw_receipt_clears_doc", &f.db, &env2.st.cfg.cluster).await,
+    )
+    .unwrap();
     f.db.set(common::fault::Fault::StallAt(b"INSERT INTO document_events".to_vec()));
     let run = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&worker).await });
     receipt_recorded(&f.direct, &id, "document").await;
@@ -790,9 +795,11 @@ async fn rw31_signed_acceptance_is_monotonic_and_persisted() {
         .execute(&f.direct)
         .await
         .unwrap();
-    let worker =
-        fiscenvo_asp::AppState::with_pool((*env.st.cfg).clone(), pool_through("rw_monotonic_accept", &f.db).await)
-            .unwrap();
+    let worker = fiscenvo_asp::AppState::with_pool(
+        (*env.st.cfg).clone(),
+        pool_through("rw_monotonic_accept", &f.db, &env.st.cfg.cluster).await,
+    )
+    .unwrap();
     f.db.set(common::fault::Fault::StallAt(b"INSERT INTO document_events".to_vec()));
     let run = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&worker).await });
     receipt_recorded(&f.direct, &id, "document").await;
@@ -830,9 +837,11 @@ async fn rw31_signed_acceptance_is_monotonic_and_persisted() {
     assert_eq!(v["state"], "sent", "signed acceptance is monotonic against a later signed error: {v}");
 
     // Failure to persist acceptance on a verified signed Receipt must propagate as Transient, not silently Ok.
-    let worker2 =
-        fiscenvo_asp::AppState::with_pool((*env.st.cfg).clone(), pool_through("rw_monotonic_accept", &f.db).await)
-            .unwrap();
+    let worker2 = fiscenvo_asp::AppState::with_pool(
+        (*env.st.cfg).clone(),
+        pool_through("rw_monotonic_accept", &f.db, &env.st.cfg.cluster).await,
+    )
+    .unwrap();
     *r.script.lock().unwrap() = [Reply::Receipt].into();
     let h = invoice_header(SELLER, BUYER, &Uuid::new_v4().to_string());
     let sbd = peppol::sbdh::wrap(&h, &invoice(4)).into_bytes();
@@ -898,9 +907,11 @@ async fn rw32_signed_permanent_error_cannot_fail_previously_accepted_document() 
         .execute(&f.direct)
         .await
         .unwrap();
-    let worker =
-        fiscenvo_asp::AppState::with_pool((*env.st.cfg).clone(), pool_through("rw_perm_after_accept", &f.db).await)
-            .unwrap();
+    let worker = fiscenvo_asp::AppState::with_pool(
+        (*env.st.cfg).clone(),
+        pool_through("rw_perm_after_accept", &f.db, &env.st.cfg.cluster).await,
+    )
+    .unwrap();
     f.db.set(common::fault::Fault::StallAt(b"INSERT INTO document_events".to_vec()));
     let run = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&worker).await });
     receipt_recorded(&f.direct, &id, "document").await;
@@ -945,9 +956,11 @@ async fn rw32_signed_permanent_error_cannot_fail_previously_accepted_document() 
         .execute(&f.direct)
         .await
         .unwrap();
-    let worker2 =
-        fiscenvo_asp::AppState::with_pool((*env.st.cfg).clone(), pool_through("rw_perm_after_accept", &f.db).await)
-            .unwrap();
+    let worker2 = fiscenvo_asp::AppState::with_pool(
+        (*env.st.cfg).clone(),
+        pool_through("rw_perm_after_accept", &f.db, &env.st.cfg.cluster).await,
+    )
+    .unwrap();
     f.db.set(common::fault::Fault::StallAt(b"INSERT INTO document_events".to_vec()));
     let run = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&worker2).await });
     receipt_recorded(&f.direct, &id2, "document").await;
@@ -1276,9 +1289,11 @@ async fn rw32_abandoned_job_after_acceptance_reconciles_evidence_and_reporting()
         .execute(&f.direct)
         .await
         .unwrap();
-    let worker =
-        fiscenvo_asp::AppState::with_pool((*env.st.cfg).clone(), pool_through("rw_abandoned_accept", &f.db).await)
-            .unwrap();
+    let worker = fiscenvo_asp::AppState::with_pool(
+        (*env.st.cfg).clone(),
+        pool_through("rw_abandoned_accept", &f.db, &env.st.cfg.cluster).await,
+    )
+    .unwrap();
     f.db.set(common::fault::Fault::StallAt(b"INSERT INTO document_events".to_vec()));
     let run = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&worker).await });
     receipt_recorded(&f.direct, &id, "document").await;
@@ -1343,9 +1358,11 @@ async fn rw32_abandoned_job_after_acceptance_reconciles_evidence_and_reporting()
         .execute(&f.direct)
         .await
         .unwrap();
-    let worker2 =
-        fiscenvo_asp::AppState::with_pool((*env.st.cfg).clone(), pool_through("rw_abandoned_accept", &f.db).await)
-            .unwrap();
+    let worker2 = fiscenvo_asp::AppState::with_pool(
+        (*env.st.cfg).clone(),
+        pool_through("rw_abandoned_accept", &f.db, &env.st.cfg.cluster).await,
+    )
+    .unwrap();
     f.db.set(common::fault::Fault::StallAt(b"INSERT INTO document_events".to_vec()));
     let run2 = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&worker2).await });
     receipt_recorded(&f.direct, &id, "tdd").await;
@@ -1657,9 +1674,11 @@ async fn rw35_late_acceptance_while_abandoned_closes_job_reopens_reconciliation(
         .await
         .unwrap();
 
-    let worker1 =
-        fiscenvo_asp::AppState::with_pool((*env.st.cfg).clone(), pool_through("rw_late_accept_abandoned", &f.db).await)
-            .unwrap();
+    let worker1 = fiscenvo_asp::AppState::with_pool(
+        (*env.st.cfg).clone(),
+        pool_through("rw_late_accept_abandoned", &f.db, &env.st.cfg.cluster).await,
+    )
+    .unwrap();
     f.db.set(common::fault::Fault::StallAt(b"ORDER BY (done_at IS NULL) DESC".to_vec()));
     let run1 = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&worker1).await });
     // The worker has claimed the job, received the signed receipt, and reached record_acceptance.
@@ -1725,9 +1744,11 @@ async fn rw35_late_acceptance_while_abandoned_closes_job_reopens_reconciliation(
     // Peer is offline so the only way the document can reach `sent` is via give_up() re-opening the job and
     // reconciling from peer_acceptances without resending.
     f.peer.set(common::fault::Fault::Down);
-    let cleaner =
-        fiscenvo_asp::AppState::with_pool((*env.st.cfg).clone(), pool_through("rw_late_accept_abandoned", &f.db).await)
-            .unwrap();
+    let cleaner = fiscenvo_asp::AppState::with_pool(
+        (*env.st.cfg).clone(),
+        pool_through("rw_late_accept_abandoned", &f.db, &env.st.cfg.cluster).await,
+    )
+    .unwrap();
     f.db.set(common::fault::Fault::StallAt(b"the last attempt did not finish".to_vec()));
     let clean = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&cleaner).await });
     f.db.stalled().await;
@@ -1977,9 +1998,11 @@ async fn rw38_mls_acceptance_reconciles_on_final_attempt_db_failure() {
     .unwrap();
 
     // Stall right after peer_acceptances commits, inside send_mls's completion transaction, then fail DB.
-    let worker =
-        fiscenvo_asp::AppState::with_pool((*env.st.cfg).clone(), pool_through("rw_mls_accept_reconcile", &f.db).await)
-            .unwrap();
+    let worker = fiscenvo_asp::AppState::with_pool(
+        (*env.st.cfg).clone(),
+        pool_through("rw_mls_accept_reconcile", &f.db, &env.st.cfg.cluster).await,
+    )
+    .unwrap();
     f.db.set(common::fault::Fault::StallAt(b"VALUES ('tx'".to_vec()));
     let run = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&worker).await });
     receipt_recorded(&f.direct, &inbound_id, "mls-AB").await;
@@ -2068,7 +2091,11 @@ async fn assert_late_tdd_reconciliation_preserves_fta_mls_rejection(
         .unwrap();
 
     // Stall worker1 right after receiving C5's signed receipt, inside record_acceptance() before commit.
-    let worker1 = fiscenvo_asp::AppState::with_pool((*env.st.cfg).clone(), pool_through(schema, &f.db).await).unwrap();
+    let worker1 = fiscenvo_asp::AppState::with_pool(
+        (*env.st.cfg).clone(),
+        pool_through(schema, &f.db, &env.st.cfg.cluster).await,
+    )
+    .unwrap();
     f.db.set(common::fault::Fault::StallAt(b"ORDER BY (done_at IS NULL) DESC".to_vec()));
     let run1 = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&worker1).await });
     f.db.stalled().await;

@@ -301,18 +301,20 @@ pub async fn setup_faulty(schema: &str, tweak: impl FnOnce(&mut Config)) -> Opti
     setup_inner(schema, true, tweak).await.map(|(env, f)| (env, f.unwrap()))
 }
 
-/// A pool on `schema` whose connections go through `proxy` to the test database (as the service's own pool
-/// would be configured: small, with a bounded wait for a connection).
-pub async fn pool_through(schema: &str, proxy: &fault::Proxy) -> sqlx::PgPool {
+/// A pool on `schema` as a service configured with `cluster` opens it (small, with a short wait for a connection), whose
+/// connections go through `proxy` to the test database.
+pub async fn pool_through(schema: &str, proxy: &fault::Proxy, cluster: &fiscenvo_asp::config::Cluster) -> sqlx::PgPool {
     use std::str::FromStr;
     // url_for: the schema's search_path, or through PgBouncer the test's own database.
     let opts = sqlx::postgres::PgConnectOptions::from_str(&url_for(schema).unwrap().0)
         .unwrap()
         .host("127.0.0.1")
         .port(proxy.addr.port());
-    sqlx::postgres::PgPoolOptions::new()
+    fiscenvo_asp::pool_options(cluster)
         .max_connections(10)
         .acquire_timeout(Duration::from_secs(3))
+        // The tests' own statements go through it too, and must not meet a connection that an outage has just broken.
+        .test_before_acquire(true)
         .connect_lazy_with(opts)
 }
 
@@ -364,7 +366,7 @@ async fn setup_inner(schema: &str, faulty: bool, tweak: impl FnOnce(&mut Config)
     let mut cfg = config(&ap_cert, &ap_key, &as4_endpoint, &dir_path.to_string_lossy());
     tweak(&mut cfg);
     let pool = match &faults {
-        Some((f, _)) => pool_through(schema, &f.db).await,
+        Some((f, _)) => pool_through(schema, &f.db, &cfg.cluster).await,
         None => pool,
     };
     let mut st = AppState::with_pool(cfg, pool).unwrap();

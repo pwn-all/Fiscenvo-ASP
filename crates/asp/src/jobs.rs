@@ -19,7 +19,6 @@ use peppol::xml::Document;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::AppState;
 use crate::corner5::{self, Authority};
 use crate::iras::Verdict;
 use crate::national_smp::{self, Trouble};
@@ -27,6 +26,7 @@ use crate::pipeline::{self, Conn, transition_in};
 use crate::tdd;
 use crate::transport::{self, SendError};
 use crate::ubl;
+use crate::{AppState, answered};
 
 pub enum Outcome {
     Done,
@@ -332,6 +332,11 @@ pub async fn run_one(st: &AppState, job: Job) {
     let mut task = tokio::spawn(span);
     let _guard = AbortOnDrop(task.abort_handle());
     let lease = st.cfg.cluster.job_lease;
+    // Its statements may wait for a database host that is gone, while its lease is renewed at the next one: more time than
+    // any job needs for its calls, then another attempt.
+    let limit = 5 * lease.max(st.cfg.http_timeout);
+    let too_long = tokio::time::sleep(limit);
+    tokio::pin!(too_long);
     let outcome = loop {
         tokio::select! {
             r = &mut task => break r.unwrap_or_else(|e| {
@@ -339,14 +344,17 @@ pub async fn run_one(st: &AppState, job: Job) {
                 tracing::error!(job = job.id, error = %e, "job panicked");
                 Outcome::Retry("internal error".into())
             }),
+            _ = &mut too_long => {
+                task.abort();
+                break Outcome::Retry(format!("not finished after {} s", limit.as_secs()));
+            }
             _ = tokio::time::sleep(lease / 3) => {
-                let renewed = sqlx::query("UPDATE jobs SET locked_until = now() + make_interval(secs => $3) WHERE id = $1 AND lease = $2 AND done_at IS NULL")
+                let renewal = sqlx::query("UPDATE jobs SET locked_until = now() + make_interval(secs => $3) WHERE id = $1 AND lease = $2 AND done_at IS NULL")
                     .bind(job.id)
                     .bind(job.lease)
                     .bind(lease.as_secs_f64())
-                    .execute(&st.db)
-                    .await;
-                match renewed {
+                    .execute(&st.db);
+                match answered(lease / 3, renewal).await {
                     Ok(r) if r.rows_affected() == 1 => {}
                     Ok(_) => {
                         task.abort();
@@ -359,7 +367,7 @@ pub async fn run_one(st: &AppState, job: Job) {
         }
     };
     st.metrics.job(&job.kind).observe(started.elapsed().as_secs_f64());
-    if let Err(e) = finish(st, &job, outcome).await {
+    if let Err(e) = answered(lease, finish(st, &job, outcome)).await {
         tracing::error!(error = %e, job = job.id, "recording a job result");
     }
 }
@@ -377,14 +385,14 @@ pub async fn worker(st: AppState, mut stop: tokio::sync::watch::Receiver<bool>) 
         while running.try_join_next().is_some() {}
         if housekeeping.elapsed() > Duration::from_secs(10) {
             housekeeping = Instant::now();
-            if let Err(e) = abandoned(&st).await {
+            if let Err(e) = answered(c.job_lease, abandoned(&st)).await {
                 tracing::error!(error = %e, "job queue");
             }
         }
         let want = (slots.available_permits() as i64).min(c.worker_batch);
         let mut got = 0;
         if want > 0 {
-            match claim(&st, want).await {
+            match answered(c.job_lease, claim(&st, want)).await {
                 Ok(jobs) => {
                     got = jobs.len() as i64;
                     for job in jobs {
@@ -420,9 +428,8 @@ pub async fn worker(st: AppState, mut stop: tokio::sync::watch::Receiver<bool>) 
             let r = sqlx::query("UPDATE jobs SET locked_until = NULL, attempts = greatest(attempts - 1, 0) WHERE id = $1 AND lease = $2 AND done_at IS NULL")
                 .bind(id)
                 .bind(lease)
-                .execute(&st.db)
-                .await;
-            if r.is_ok() {
+                .execute(&st.db);
+            if answered(Duration::from_secs(5), r).await.is_ok() {
                 crate::metrics::inc(&st.metrics.leases_released);
                 tracing::info!(job = id, "job handed back at shutdown");
             }

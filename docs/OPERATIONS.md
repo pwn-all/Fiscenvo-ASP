@@ -394,6 +394,12 @@ answers again after an outage, everything waiting for it is due at once instead 
   after it is back. Through PgBouncer the same: its own errors are SQLSTATE `08P01` (the first requests wait up
   to `query_wait_timeout`, 30 s, then `server_login_retry` answers at once), which the services treat as an
   outage (checked against PgBouncer 1.26.1 with PostgreSQL stopped).
+* **PostgreSQL's host vanished** (power, network, a failover to another host) without closing its connections: no answer
+  ever comes on them. The services give up a statement of the queue after a lease (`JOB_LEASE_SECS`), a job after five, or
+  after five times `HTTP_TIMEOUT_SECS` when that is longer, and go on with new connections: no restart is needed.
+* **The host of a service vanished** in the middle of a transaction: PostgreSQL ends it, and with it its locks, after two
+  leases without a word (the services set `idle_in_transaction_session_timeout` and TCP keepalives for their sessions;
+  through PgBouncer `idle_transaction_timeout` does it), and another worker takes the work over.
 * **A receiving access point down for hours:** its documents stay `submitted`/`accepted` with the reason in the
   document's events and `jobs.last_error`; they are sent within seconds of its first successful answer. Its
   expired certificate is retried for about two days (14 attempts) before the document fails. Once it answers

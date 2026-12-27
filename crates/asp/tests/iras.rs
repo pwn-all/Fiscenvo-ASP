@@ -4,12 +4,14 @@ mod common;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use common::fault::{Fault, Proxy};
 use common::samples::SAMPLES;
 use common::*;
 use fiscenvo_asp::AppState;
@@ -295,6 +297,37 @@ async fn iras_gets_the_envelope_the_receiver_signed_for() {
     assert!(d["fta_state"] == "failed" && d["events"].to_string().contains("IRAS_REPORTING is off"), "{d}");
     fiscenvo_asp::cli::command(&w.env.st, "document-retry", std::slice::from_ref(&id)).await.unwrap();
     w.reaches(&id, "sent", "accepted").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_trouble_on_the_line_to_iras_loses_or_doubles_a_sale() {
+    const LIMIT: Duration = Duration::from_secs(1);
+    let mut w = need_db!(world("iras_troubles").await);
+    let mut cfg = (*w.env.st.cfg).clone();
+    cfg.http_timeout = LIMIT;
+    let connection = cfg.iras.as_mut().unwrap();
+    let line = Proxy::to(&connection.api).await;
+    connection.api = line.url();
+    w.env.st = AppState::with_pool(cfg, w.env.st.db.clone()).unwrap();
+    let mut ids = vec![];
+    for (n, (what, trouble)) in fault::troubles(LIMIT).into_iter().enumerate() {
+        line.set(trouble);
+        ids.push(w.accepted(&sale(n as u32 + 1)).await);
+        // The buyer has it: that does not wait for IRAS.
+        w.reaches(ids.last().unwrap(), "sent", "pending").await;
+        for _ in 0..2 {
+            w.env.run_jobs().await;
+        }
+        for id in &ids {
+            let d = w.env.doc(&w.key, id).await;
+            assert_eq!(d["fta_state"], "pending", "IRAS {what}: {d}");
+        }
+    }
+    line.set(Fault::None);
+    for id in &ids {
+        w.reaches(id, "sent", "accepted").await;
+    }
+    assert_eq!((w.kept(), w.c3.received.lock().unwrap().len()), (ids.len(), ids.len()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

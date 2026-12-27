@@ -97,12 +97,12 @@ impl Drop for Slot {
         let (key, slot, holder) = (std::mem::take(&mut self.key), self.slot, self.holder);
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move {
-                let _ = sqlx::query("DELETE FROM quota_slots WHERE key = $1 AND slot = $2 AND holder = $3")
+                let release = sqlx::query("DELETE FROM quota_slots WHERE key = $1 AND slot = $2 AND holder = $3")
                     .bind(key)
                     .bind(slot)
                     .bind(holder)
-                    .execute(&st.db)
-                    .await;
+                    .execute(&st.db);
+                let _ = crate::answered(Duration::from_secs(10), release).await;
             });
         }
     }

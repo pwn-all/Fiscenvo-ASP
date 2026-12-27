@@ -115,6 +115,9 @@ async fn run_task_in(st: &AppState, task: &Task, token: i64, now: u64, recorded:
     Ok(true)
 }
 
+/// The longest a periodic task may run: they work in batches, and what is left is for the next run.
+const TASK_MAX: Duration = Duration::from_secs(3600);
+
 /// Clears this term's record of a period whose work did not finish, so the period runs again (here or under the
 /// next leader).
 async fn unrecord(st: &AppState, task: &Task, token: i64, period: &str) -> Result<(), sqlx::Error> {
@@ -145,6 +148,9 @@ async fn leading(
 ) -> Option<Result<bool, String>> {
     let work = run_task_in(st, task, token, now, recorded);
     tokio::pin!(work);
+    // Its statement may wait for a database host that is gone, while the lease is renewed at the next one.
+    let too_long = tokio::time::sleep(TASK_MAX);
+    tokio::pin!(too_long);
     let mut due = *renewed + ttl / 3;
     loop {
         let deadline = *renewed + ttl;
@@ -161,6 +167,10 @@ async fn leading(
             // expiry or a hung renewal query never lets unfenced work continue past the lease TTL.
             _ = tokio::time::sleep_until(deadline) => {
                 tracing::warn!("leader lease expired before renewal finished");
+                return None;
+            }
+            _ = &mut too_long => {
+                tracing::warn!(task = task.name, "a periodic task did not end; leadership given up");
                 return None;
             }
             r = &mut work => return Some(r),
@@ -210,7 +220,7 @@ pub async fn leader(st: AppState, mut stop: tokio::sync::watch::Receiver<bool>) 
             tokio::select! {
                 biased;
                 Ok(_) = stop.wait_for(|stopping| *stopping) => None,
-                r = crate::leader::acquire(&st.db, LEASE, &st.instance, ttl) => Some(r),
+                r = crate::answered(ttl, crate::leader::acquire(&st.db, LEASE, &st.instance, ttl)) => Some(r),
             }
         };
         match acquired {

@@ -120,6 +120,35 @@ pub const POOL_IDLE_CHECK: std::time::Duration = std::time::Duration::from_secs(
 pub async fn pool(url: &str, cfg: &config::Cluster) -> Result<PgPool, String> {
     use std::str::FromStr;
     let opts = sqlx::postgres::PgConnectOptions::from_str(url).map_err(|e| format!("database URL: {e}"))?;
+    pool_options(cfg).connect_with(opts).await.map_err(|e| format!("database: {e}"))
+}
+
+/// A statement that waits for its answer, but no longer than `limit`. When the database's host vanishes (power, network, a
+/// failover to another host), nothing resets its connections, and no answer ever comes on them.
+pub async fn answered<T>(
+    limit: std::time::Duration,
+    statement: impl Future<Output = sqlx::Result<T>>,
+) -> sqlx::Result<T> {
+    let late = || Err(sqlx::Error::Io(std::io::ErrorKind::TimedOut.into()));
+    tokio::time::timeout(limit, statement).await.unwrap_or_else(|_| late())
+}
+
+/// How long a connection may take to say that it works.
+const PING: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The pool's settings without its database ([`pool`]).
+pub fn pool_options(cfg: &config::Cluster) -> sqlx::postgres::PgPoolOptions {
+    // The other way round: a service whose host vanished in the middle of a transaction would keep its locks until the
+    // database's kernel gives the connection up, by default after two hours. PgBouncer has settings of its own for that
+    // (deploy/pgbouncer/pgbouncer.ini).
+    let lease = cfg.job_lease.as_secs();
+    let told = (!cfg.pgbouncer).then(|| {
+        format!(
+            "SET idle_in_transaction_session_timeout = '{}s'; SET tcp_keepalives_idle = {lease};
+             SET tcp_keepalives_interval = 10; SET tcp_keepalives_count = 3",
+            2 * lease
+        )
+    });
     sqlx::postgres::PgPoolOptions::new()
         .max_connections(cfg.db_max_connections)
         .acquire_timeout(std::time::Duration::from_secs(10))
@@ -130,14 +159,25 @@ pub async fn pool(url: &str, cfg: &config::Cluster) -> Result<PgPool, String> {
         .before_acquire(|conn, meta| {
             Box::pin(async move {
                 if meta.idle_for >= POOL_IDLE_CHECK {
-                    sqlx::Connection::ping(conn).await?;
+                    answered(PING, sqlx::Connection::ping(conn)).await?;
                 }
                 Ok(true)
             })
         })
-        .connect_with(opts)
-        .await
-        .map_err(|e| format!("database: {e}"))
+        // sqlx pings what comes back to the pool, however long that takes: a dead connection would keep its place.
+        .after_release(|conn, _| {
+            Box::pin(async move { answered(PING, sqlx::Connection::ping(conn)).await.map(|()| true) })
+        })
+        .after_connect(move |conn, _| {
+            let told = told.clone();
+            Box::pin(async move {
+                if let Some(settings) = told {
+                    // A database that does not take them works without.
+                    let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(settings)).execute(conn).await;
+                }
+                Ok(())
+            })
+        })
 }
 
 /// The schema migrations; run them with [`migrate`], which locks (sqlx's own lock is off, see there). Migrations

@@ -185,7 +185,7 @@ async fn receive(st: AppState, partner: Option<Arc<Partner>>, ct: String, body: 
                         let st_rel = st.clone();
                         tokio::spawn(async move {
                             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                            if sqlx::query(
+                            let release = sqlx::query(
                                 "UPDATE jobs
                                     SET run_at = now()
                                   WHERE kind = 'mls'
@@ -195,10 +195,8 @@ async fn receive(st: AppState, partner: Option<Arc<Partner>>, ct: String, body: 
                                     AND run_at > now() + interval '1 second'",
                             )
                             .bind(doc_id)
-                            .execute(&st_rel.db)
-                            .await
-                            .is_ok()
-                            {
+                            .execute(&st_rel.db);
+                            if crate::answered(std::time::Duration::from_secs(10), release).await.is_ok() {
                                 st_rel.wake.notify_one();
                             }
                         });

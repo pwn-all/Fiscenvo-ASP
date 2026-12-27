@@ -3,6 +3,7 @@ mod common;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{Path, Query, State};
@@ -10,7 +11,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use base64::Engine;
+use common::fault::{Fault, Proxy};
 use common::*;
+use fiscenvo_asp::AppState;
 use fiscenvo_asp::myinvois::document::{self, Hints};
 use fiscenvo_asp::myinvois::{Connection, valid_tax_id};
 use peppol::cert::Credentials;
@@ -823,6 +826,100 @@ async fn a_lost_answer_makes_no_second_document() {
     irbm.lock().unwrap().others_only = Some("1.1");
     env.until("refused", async || env.doc(&key, &id).await["state"] == "rejected").await;
     assert!(env.doc(&key, &id).await.to_string().contains("DV302"));
+}
+
+/// `env` with the worker's calls to MyInvois through a line that can fail, and a timeout that costs a test little.
+async fn line_to_myinvois(env: &mut Env) -> Proxy {
+    let mut cfg = (*env.st.cfg).clone();
+    cfg.http_timeout = LIMIT;
+    let connection = cfg.myinvois.as_mut().unwrap();
+    let line = Proxy::to(&connection.api).await;
+    connection.api = line.url();
+    env.st = AppState::with_pool(cfg, env.st.db.clone()).unwrap();
+    line
+}
+
+const LIMIT: Duration = Duration::from_secs(1);
+
+/// How often MyInvois took each number.
+fn taken(irbm: &Irbm) -> Vec<usize> {
+    let mut numbers = std::collections::BTreeMap::new();
+    irbm.lock().unwrap().documents.iter().for_each(|d| *numbers.entry(d.number.clone()).or_default() += 1);
+    numbers.into_values().collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_trouble_on_the_line_to_myinvois_loses_or_doubles_an_invoice() {
+    let (mut env, irbm, key) = need_db!(malaysia("my_troubles").await);
+    let line = line_to_myinvois(&mut env).await;
+    let clearance = async |id: &str| {
+        let d = env.doc(&key, id).await;
+        (d["state"].as_str().unwrap().to_string(), d["clearance"]["state"].as_str().unwrap().to_string())
+    };
+    let mut ids = vec![];
+    for (n, (what, trouble)) in fault::troubles(LIMIT).into_iter().enumerate() {
+        // One is looked at by MyInvois when the trouble starts, the other has yet to get there.
+        for (n, wanted) in [(2 * n + 1, "submitted"), (2 * n + 2, "queued")] {
+            line.set(if wanted == "queued" { trouble.clone() } else { Fault::None });
+            let (code, v) = env.submit(&key, &malaysian(n as u32), None).await;
+            assert_eq!(code, 202, "{v}");
+            ids.push(v["id"].as_str().unwrap().to_string());
+            env.until(wanted, async || clearance(ids.last().unwrap()).await.1 == wanted).await;
+        }
+        for _ in 0..2 {
+            env.run_jobs().await;
+        }
+        // (The ones before had their chance while this one got there.)
+        for id in &ids[2 * n..] {
+            let (state, clearance) = clearance(id).await;
+            assert!(state == "validated" && clearance != "invalid", "MyInvois {what}: {state}, {clearance}");
+        }
+        assert_eq!(
+            env.count("SELECT count(*) FROM documents WHERE state IN ('failed', 'rejected')").await,
+            0,
+            "{what}"
+        );
+    }
+    line.set(Fault::None);
+    env.until("all of them sent", async || {
+        env.count("SELECT count(*) FROM documents WHERE direction = 'outbound' AND state = 'sent'").await
+            == ids.len() as i64
+    })
+    .await;
+    assert_eq!(taken(&irbm), vec![1; ids.len()], "each taken once, whatever got no answer");
+    assert_eq!(env.count("SELECT count(*) FROM documents WHERE direction = 'inbound'").await, ids.len() as i64);
+}
+
+/// The worker dies between MyInvois's answer and its record of it, and another one takes over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_lost_at_any_step_of_a_clearance_doubles_nothing() {
+    const SCHEMA: &str = "my_lost_worker";
+    let (env, irbm, key) = need_db!(malaysia(SCHEMA).await);
+    for (n, step) in ["SET state = 'submitted'", "SET state = 'valid'"].into_iter().enumerate() {
+        let (_, v) = env.submit(&key, &malaysian(n as u32 + 1), None).await;
+        let id = v["id"].as_str().unwrap();
+        let db = Proxy::start(vec![db_addr()]).await;
+        db.set(Fault::StallAt(step.into()));
+        let first =
+            AppState::with_pool((*env.st.cfg).clone(), pool_through(SCHEMA, &db, &env.st.cfg.cluster).await).unwrap();
+        let lost = tokio::spawn(async move {
+            // Until it hangs: the first looks at MyInvois come a few seconds apart.
+            while fiscenvo_asp::jobs::run_due(&first).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+        db.stalled().await;
+        db.set(Fault::Down);
+        lost.abort();
+        sqlx::query("UPDATE jobs SET locked_until = now() - interval '1 minute' WHERE locked_until IS NOT NULL")
+            .execute(&env.st.db)
+            .await
+            .unwrap();
+        env.until("another worker finished it", async || env.doc(&key, id).await["state"] == "sent").await;
+        assert_eq!(env.doc(&key, id).await["clearance"]["state"], "valid", "{step}");
+    }
+    assert_eq!(taken(&irbm), [1, 1]);
+    assert_eq!(env.count("SELECT count(*) FROM document_events WHERE state = 'sent'").await, 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

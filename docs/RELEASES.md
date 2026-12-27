@@ -122,6 +122,11 @@ manifest digest before promoting any public tag. To deploy the exact manifest yo
 - **API and operator commands, also with the default setting:** every participant in an answer carries `specifications`
   (`["pint-ae"]`; a client that refuses unknown fields must take it), and each line of `participant-pending` ends with
   the country and the specifications, after the evidence. `GET /v1/lookup` takes `specification`.
+- **A lost database host needs no restart, also with the default setting:** when PostgreSQL's host vanished without closing its
+  connections (power, network, a failover to another host), workers waited for its answers for ever. They now give up and go
+  on with the new one, and PostgreSQL ends the transactions of a service whose own host vanished after two leases instead of
+  two hours ([OPERATIONS.md](OPERATIONS.md#incidents)). With PgBouncer, take over `idle_transaction_timeout` from
+  `deploy/pgbouncer/pgbouncer.ini`.
 - **`failed` is not always the last word, also with the default setting:** when the attempts to send ran out because every
   receipt was lost, and the receiver's or corner 5's positive MLS arrives later, `state` becomes `delivered` and `fta_state`
   `accepted`; the document is counted in the Peppol reports and is not sent again.
