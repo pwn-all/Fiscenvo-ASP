@@ -940,6 +940,9 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
     // The FTA's rules (the report, report-only buyers, the 14 Business Days) are PINT AE's.
     let uae = checked.as_ref().ok().and_then(Ubl::spec).is_some_and(Spec::is_uae);
     let report_only = uae && st.cfg.report_only_endpoints.iter().any(|e| e.eq_ignore_ascii_case(&receiver));
+    // Decided here and stored (`peer_ap`), as the Peppol duties below depend on it.
+    let partner = crate::edelivery::of_receiver(st, &receiver).filter(|_| !report_only && !sandbox);
+    let uae = uae && partner.is_none();
     let id = Uuid::new_v4();
     let u = checked.as_ref().ok();
     // Final from the first event on for a document of another specification. A refused one is never reported either:
@@ -983,11 +986,12 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
         }
     }
     let positive_mls_expected = !report_only
+        && partner.is_none()
         && ubl::is_uae(&receiver)
         && st.cfg.mls_type.eq_ignore_ascii_case("ALWAYS_SEND");
     let inserted = sqlx::query(
-        "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, number, doc_uuid, issue_date, sender, receiver, doctype, process, idempotency_key, request_sha256, payload, sbdh_instance_id, retain_until, report_only, pint_version, sandbox, positive_mls_expected, sender_country)
-         VALUES ($1, $2, 'outbound', 'received', $20, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $21)",
+        "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, number, doc_uuid, issue_date, sender, receiver, doctype, process, idempotency_key, request_sha256, payload, sbdh_instance_id, retain_until, report_only, pint_version, sandbox, positive_mls_expected, sender_country, peer_ap)
+         VALUES ($1, $2, 'outbound', 'received', $20, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $21, $22)",
     )
     .bind(id)
     .bind(client)
@@ -1014,6 +1018,7 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
     .bind(positive_mls_expected)
     .bind(fta_state)
     .bind(sender_country)
+    .bind(partner.map(|p| p.peer()))
     .execute(&mut *tx)
     .await;
     if let Err(e) = &inserted
@@ -1098,7 +1103,8 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
                 enqueue_in(&mut tx, JOB_SEND, id, 0).await?;
             }
             if !uae {
-                transition_in(&mut tx, st, id, None, None, Some(NOT_FTA)).await?;
+                let note = if partner.is_some() { NOT_PEPPOL } else { NOT_FTA };
+                transition_in(&mut tx, st, id, None, None, Some(note)).await?;
             } else if st.cfg.fta_reporting {
                 enqueue_in(&mut tx, JOB_REPORT, id, 0).await?;
             } else {
@@ -1160,6 +1166,8 @@ pub fn another_uuid(u: &Ubl) -> &'static str {
 
 /// Why a document of another specification has no Tax Data Document.
 const NOT_FTA: &str = "not a PINT AE document: no FTA Tax Data Document";
+/// Why a document exchanged with an eDelivery partner has none, whatever its specification.
+const NOT_PEPPOL: &str = "exchanged with an eDelivery partner, outside Peppol: no FTA Tax Data Document, no MLS";
 
 pub fn is_pint_ae(doctype: &Id) -> bool {
     doctype.value.contains("##urn:peppol:pint:billing-1@ae-1")
@@ -1277,7 +1285,7 @@ fn envelope_matches(h: &Header, u: &Ubl) -> Result<(), Vec<Violation>> {
 /// How the AS4 layer identifies an inbound transmission.
 pub struct As4Message<'a> {
     pub message_id: &'a str,
-    /// The sending access point (certificate CN).
+    /// The sending access point (certificate CN; `edelivery::Partner::peer` for one outside Peppol).
     pub peer: &'a str,
     /// [`envelope_digest`]: the same transmission sent again has the same value.
     pub refs_sha256: &'a [u8],
@@ -1436,8 +1444,10 @@ async fn store_inbound(
     if sandbox && !crate::sandbox::quota_in(&mut tx, st, client).await? {
         return Ok(Received::OverQuota);
     }
-    let mls_to = validated_mls_to(h.mls_to.as_ref(), m.peer);
-    if h.mls_to.is_some() && mls_to.is_none() {
+    // A partner outside Peppol gets no MLS and is in no Peppol or FTA report; its receipt is all it gets.
+    let peppol = !crate::edelivery::is_peer(m.peer);
+    let mls_to = validated_mls_to(h.mls_to.as_ref(), m.peer).filter(|_| peppol);
+    if peppol && h.mls_to.is_some() && mls_to.is_none() {
         tracing::warn!(
             peer = %m.peer,
             mls_to = ?h.mls_to,
@@ -1445,9 +1455,10 @@ async fn store_inbound(
         );
     }
     // A UAE participant exchanges PINT AE only, and no other participant does (`api::participant_specifications`).
-    let uae = ubl::is_uae(&h.receiver.value) && st.cfg.specifications.contains(&&crate::spec::PINT_AE);
+    let uae = peppol && ubl::is_uae(&h.receiver.value) && st.cfg.specifications.contains(&&crate::spec::PINT_AE);
     let fta_state = if uae { "pending" } else { "not_required" };
-    let mls_required = checked.is_err() || should_send_positive_mls(&h.document_type, h.mls_type.as_deref());
+    let positive_mls = peppol && should_send_positive_mls(&h.document_type, h.mls_type.as_deref());
+    let mls_required = positive_mls || peppol && checked.is_err();
     let inserted = sqlx::query(
         "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, number, doc_uuid, issue_date, sender, receiver, doctype, process, request_sha256, payload, sbdh_instance_id, as4_message_id, retain_until, peer_ap, mls_to, pint_version, sandbox, mls_required)
          VALUES ($1, $2, 'inbound', 'received', $21, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
@@ -1500,7 +1511,7 @@ async fn store_inbound(
         return Ok(Received::Duplicate);
     }
     // A simulated inbound document was no Peppol transmission: nothing for the Peppol Reporting.
-    if !sandbox {
+    if !sandbox && peppol {
         sqlx::query("INSERT INTO transmissions (direction, other_ap, doctype, process, c1_country, c4_country, end_user, end_user_country) VALUES ('rx', $1, $2, $3, $4, $5, lower($6), $5)")
             .bind(m.peer)
             .bind(h.document_type.uri())
@@ -1526,7 +1537,7 @@ async fn store_inbound(
             .await?;
             // MLS: AP once the client has fetched/acknowledged it, else AB (forwarded) after MLS_GRACE_SECONDS
             // (default 300 s, inside the 10-minute UAE PASR MLS SLA).
-            if should_send_positive_mls(&h.document_type, h.mls_type.as_deref()) {
+            if positive_mls {
                 enqueue_in(&mut tx, JOB_MLS, id, st.cfg.cluster.mls_grace.as_secs() as i64).await?;
             }
         }
@@ -1536,13 +1547,16 @@ async fn store_inbound(
             // Built-in PINT AE validation is pure in-process Rust (zero external validator outage risk).
             // Hold negative MLS with a 15-second crash-safe fallback so `ap::receive` releases it only
             // AFTER the synchronous signed AS4 Receipt has been built and returned (SPOG on MLS 1.0.0 §6.1).
-            enqueue_in(&mut tx, JOB_MLS, id, if sandbox { 0 } else { 15 }).await?;
+            if peppol {
+                enqueue_in(&mut tx, JOB_MLS, id, if sandbox { 0 } else { 15 }).await?;
+            }
         }
     }
     // Per UAE DCTCE EIA 1.0.0 §4/§5.4 and SA 1.0.5 §8, C3 reports TDD/TDS to C5 only when C1 is a UAE sender (0235:*).
     let domestic_sender = ubl::is_uae(&h.sender.value);
     if !uae {
-        transition_in(&mut tx, st, id, None, None, Some(NOT_FTA)).await?;
+        let note = if peppol { NOT_FTA } else { NOT_PEPPOL };
+        transition_in(&mut tx, st, id, None, None, Some(note)).await?;
     } else if st.cfg.fta_reporting && domestic_sender {
         enqueue_in(&mut tx, JOB_REPORT, id, 0).await?;
     } else {
@@ -1556,7 +1570,7 @@ async fn store_inbound(
     if !sandbox {
         crate::metrics::inc(&st.metrics.received);
     }
-    Ok(if !sandbox && checked.is_err() { Received::StoredRejected(id) } else { Received::Stored })
+    Ok(if !sandbox && peppol && checked.is_err() { Received::StoredRejected(id) } else { Received::Stored })
 }
 
 /// The SPID (scheme 0242 value) of an access point from its certificate CN: `PXX123456` -> `123456`.

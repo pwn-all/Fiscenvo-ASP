@@ -1056,6 +1056,8 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
             }
         }
     };
+    // Stored for an access point outside Peppol (`pipeline::submit`).
+    let partner = d.peer_ap.as_deref().filter(|p| crate::edelivery::is_peer(p));
     let delivered = match load_acceptance(st, (id, "document")).await {
         Ok(Some(delivered)) => delivered,
         Ok(None) => {
@@ -1069,13 +1071,18 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
                 "2.1",
                 root,
                 &country,
-                Some(&st.cfg.mls_type),
+                partner.is_none().then_some(&st.cfg.mls_type),
             );
-            let sbd = sbdh::wrap(&h, &d.payload).into_bytes();
-            let ep = match transport::resolve(st, &h.receiver, &doctype, &process).await {
+            let ep = match partner {
+                Some(peer) => crate::edelivery::endpoint(st, peer),
+                None => transport::resolve(st, &h.receiver, &doctype, &process).await,
+            };
+            let ep = match ep {
                 Ok(ep) => ep,
                 Err(e) => return e.into(),
             };
+            let bare = ep.partner.as_ref().is_some_and(|p| p.bare);
+            let sbd = if bare { d.payload.clone() } else { sbdh::wrap(&h, &d.payload) }.into_bytes();
             // Recorded after preflight and quota admission, right before HTTP POST: the receiver's MLS may
             // arrive before this job has recorded the receipt, and only that access point may answer.
             let sent = match transport::post_with_preflight(
@@ -1138,15 +1145,17 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
         .await?;
         if let Some((cur_state, mls_rejected)) = cur {
             updated = 1;
-            crate::peppol_reporting::record_tx_in(
-                &mut tx,
-                &delivered.peer,
-                &doctype,
-                &process,
-                Some(&country),
-                Some((&d.sender, &country)),
-            )
-            .await?;
+            if !crate::edelivery::is_peer(&delivered.peer) {
+                crate::peppol_reporting::record_tx_in(
+                    &mut tx,
+                    &delivered.peer,
+                    &doctype,
+                    &process,
+                    Some(&country),
+                    Some((&d.sender, &country)),
+                )
+                .await?;
+            }
             let detail = if delivered.duplicate {
                 format!(
                     "access point {} already had it (signed EBMS:4001 notice; the first receipt was lost)",

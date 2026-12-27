@@ -103,6 +103,17 @@ impl Cert {
         decimal(self.parsed.tbs_certificate().serial_number().as_bytes())
     }
 
+    /// The subject key identifier, or without that extension what RFC 5280 §4.2.1.2 makes it from (as WSS4J does).
+    pub fn subject_key_id(&self) -> Vec<u8> {
+        use sha1::Digest;
+        use x509_cert::ext::pkix::SubjectKeyIdentifier;
+        let tbs = self.parsed.tbs_certificate();
+        match tbs.get_extension::<SubjectKeyIdentifier>() {
+            Ok(Some((_, id))) => id.0.as_bytes().to_vec(),
+            _ => sha1::Sha1::digest(tbs.subject_public_key_info().subject_public_key.raw_bytes()).to_vec(),
+        }
+    }
+
     pub fn public_key(&self) -> Result<PublicKey, CertError> {
         let spki = self.parsed.tbs_certificate().subject_public_key_info().to_der().map_err(e)?;
         PublicKey::from_public_key_der(&spki).map_err(|_| CertError("not an RSA public key".into()))

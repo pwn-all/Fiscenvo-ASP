@@ -1,4 +1,7 @@
-//! The public Peppol side: the AS4 receiving endpoint (`POST /as4`) and the SMP's read API.
+//! The public Peppol side: the AS4 receiving endpoint (`POST /as4`) and the SMP's read API. With eDelivery partners
+//! (`edelivery`) the same listener has a second path for them.
+
+use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Bytes;
@@ -7,12 +10,13 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use peppol::as4::{self, EbmsError, Limits};
-use peppol::cert::Cert;
+use peppol::cert::{Cert, Credentials};
 use peppol::mls;
 use peppol::sbdh::{self, Id};
 use peppol::smp;
 
 use crate::AppState;
+use crate::edelivery::{self, Partner};
 use crate::pipeline::{self, Received};
 
 /// The largest AS4 message: the document, encrypted and in MIME, plus the SOAP envelope.
@@ -20,9 +24,13 @@ pub fn max_as4_body(st: &AppState) -> usize {
     st.cfg.max_document_bytes * 2 + 1024 * 1024
 }
 
+/// The processing mode belongs to the path: what a partner may do cannot be asked for at `/as4`.
 pub fn as4_router(st: AppState) -> Router {
-    let r = Router::new()
-        .route("/as4", post(receive))
+    let mut r = Router::new().route("/as4", post(receive_peppol));
+    if !st.cfg.edelivery.is_empty() {
+        r = r.route("/edelivery/as4", post(receive_edelivery));
+    }
+    let r = r
         .layer(axum::extract::DefaultBodyLimit::disable())
         .layer(tower_http::limit::RequestBodyLimitLayer::new(max_as4_body(&st)));
     crate::limit(r, &st, max_as4_body(&st)).layer(axum::middleware::from_fn(crate::trace::middleware)).with_state(st)
@@ -40,12 +48,23 @@ fn unavailable(what: &str) -> Response {
         .into_response()
 }
 
+/// What we sign and decrypt with: with a partner possibly another key than the Peppol access point's.
+fn creds(st: &AppState, partner: Option<&Partner>) -> Result<Arc<Credentials>, String> {
+    partner.map_or_else(|| st.ap_creds(), |p| p.creds(st))
+}
+
 /// An ebMS error answer: signed for an authenticated sender, unsigned (no RSA work) for anyone else.
-async fn ebms_error(st: &AppState, ref_to: Option<String>, e: EbmsError, authenticated: bool) -> Response {
+async fn ebms_error(
+    st: &AppState,
+    partner: Option<&Partner>,
+    ref_to: Option<String>,
+    e: EbmsError,
+    authenticated: bool,
+) -> Response {
     crate::metrics::inc(&st.metrics.as4_inbound_refused);
     tracing::info!(code = e.code, detail = %e.detail, authenticated, "AS4 message refused");
     let domain = st.cfg.message_domain.clone();
-    let creds = match st.ap_creds() {
+    let creds = match creds(st, partner) {
         Ok(c) if authenticated => c,
         _ => return soap(as4::build_unsigned_error(ref_to.as_deref(), &e, &domain)),
     };
@@ -64,9 +83,32 @@ enum Answer {
     Unavailable(String),
 }
 
-async fn receive(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    let Ok(creds) = st.ap_creds() else { return unavailable("access point key") };
+async fn receive_peppol(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let ct = content_type(&headers);
+    receive(st, None, ct, body).await
+}
+
+/// A message of a configured partner, held to what was agreed with it.
+async fn receive_edelivery(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let ct = content_type(&headers);
+    let (st2, ct2, body2) = (st.clone(), ct.clone(), body.clone());
+    match tokio::task::spawn_blocking(move || edelivery::of_message(&st2, &ct2, &body2)).await {
+        Ok(Ok(partner)) => receive(st, Some(partner), ct, body).await,
+        Ok(Err(r)) => ebms_error(&st, None, r.ref_to, r.error, false).await,
+        Err(e) => {
+            tracing::error!(error = %e, "AS4 receive task");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+fn content_type(headers: &HeaderMap) -> String {
+    headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string()
+}
+
+async fn receive(st: AppState, partner: Option<Arc<Partner>>, ct: String, body: Bytes) -> Response {
+    let Ok(our) = creds(&st, partner.as_deref()) else { return unavailable("access point key") };
+    let (our2, partner2) = (our.clone(), partner.clone());
     let st2 = st.clone();
     let rt = tokio::runtime::Handle::current();
     let limits = Limits { max_payload: st.cfg.max_document_bytes, max_ratio: 1000 };
@@ -83,10 +125,24 @@ async fn receive(State(st): State<AppState>, headers: HeaderMap, body: Bytes) ->
                 "the signing certificate is not a trusted Peppol access point certificate".to_string()
             })
         };
-        let inbound = as4::receive(&ct, &body, &creds, &trust, limits).map_err(|r| (r, crl_unavailable.get()))?;
+        let pinned = |c: &Cert| match crate::transport::outside_validity(c) {
+            Some(m) => {
+                tracing::info!(reason = %m, "eDelivery partner's certificate");
+                Err("the partner's certificate has expired or is not valid yet".to_string())
+            }
+            None => Ok(()),
+        };
+        let inbound = match &partner2 {
+            Some(p) => as4::receive_in(&p.pmode, &ct, &body, &our2, &pinned, limits),
+            None => as4::receive(&ct, &body, &our2, &trust, limits),
+        }
+        .map_err(|r| (r, crl_unavailable.get()))?;
         let parsed = std::str::from_utf8(&inbound.sbd)
             .map_err(|_| "the payload is not UTF-8 XML".to_string())
-            .and_then(|sbd| sbdh::parse(sbd).map_err(|e| e.0));
+            .and_then(|sbd| match &partner2 {
+                Some(_) => edelivery::unwrap(&inbound.meta, sbd),
+                None => sbdh::parse(sbd).map_err(|e| e.0),
+            });
         Ok((inbound, parsed))
     })
     .await;
@@ -94,23 +150,26 @@ async fn receive(State(st): State<AppState>, headers: HeaderMap, body: Bytes) ->
     let (inbound, parsed) = match result {
         Ok(Ok(v)) => v,
         Ok(Err((_, true))) => return unavailable("certificate revocation status"),
-        Ok(Err((r, false))) => return ebms_error(&st, r.ref_to, r.error, r.authenticated).await,
+        Ok(Err((r, false))) => {
+            return ebms_error(&st, partner.as_deref(), r.ref_to, r.error, r.authenticated).await;
+        }
         Err(e) => {
             tracing::error!(error = %e, "AS4 receive task");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
     let msg_id = inbound.meta.message_id.clone();
+    let test = (inbound.meta.service.as_str(), inbound.meta.action.as_str()) == (as4::TEST_SERVICE, as4::TEST_ACTION);
     let outcome = match parsed {
-        Ok((h, payload)) => handle(&st, &inbound, &h, &payload).await,
+        _ if partner.is_some() && test => Ok(None),
+        Ok((h, payload)) => handle(&st, partner.as_deref(), &inbound, &h, &payload).await,
         Err(e) => Err(Answer::Refuse(EbmsError::value_inconsistent(e))),
     };
     match outcome {
         Ok(release_mls_for) => {
-            let Ok(creds) = st.ap_creds() else { return unavailable("access point key") };
             let refs = inbound.signed_references.clone();
             let domain = st.cfg.message_domain.clone();
-            match tokio::task::spawn_blocking(move || as4::build_receipt(&creds, &msg_id, &refs, &domain)).await {
+            match tokio::task::spawn_blocking(move || as4::build_receipt(&our, &msg_id, &refs, &domain)).await {
                 Ok(xml) => {
                     if let Some(doc_id) = release_mls_for {
                         // Release the held negative MLS (RE) only AFTER the signed AS4 Receipt is built, with a
@@ -144,7 +203,7 @@ async fn receive(State(st): State<AppState>, headers: HeaderMap, body: Bytes) ->
                 }
             }
         }
-        Err(Answer::Refuse(e)) => ebms_error(&st, Some(msg_id), e, true).await,
+        Err(Answer::Refuse(e)) => ebms_error(&st, partner.as_deref(), Some(msg_id), e, true).await,
         Err(Answer::Unavailable(what)) => unavailable(&what),
     }
 }
@@ -154,23 +213,35 @@ async fn receive(State(st): State<AppState>, headers: HeaderMap, body: Bytes) ->
 /// Receipt is built.
 async fn handle(
     st: &AppState,
+    partner: Option<&Partner>,
     inbound: &as4::Inbound,
     h: &sbdh::Header,
     payload: &str,
 ) -> Result<Option<uuid::Uuid>, Answer> {
     let m = &inbound.meta;
     // Peppol AS4 profile §4.6 and CEF 4.2: the ebMS header must say what the SBDH says.
-    if !m.original_sender.same_participant(&h.sender) || !m.final_recipient.same_participant(&h.receiver) {
+    let (c1, c4) = match partner {
+        Some(_) => (edelivery::participant(&m.original_sender), edelivery::participant(&m.final_recipient)),
+        None => (m.original_sender.clone(), m.final_recipient.clone()),
+    };
+    if !c1.same_participant(&h.sender) || !c4.same_participant(&h.receiver) {
         return Err(Answer::Refuse(EbmsError::value_inconsistent(
             "originalSender/finalRecipient differ from the SBDH sender/receiver",
         )));
     }
-    if m.action != h.document_type.uri() || m.service != h.process.value || m.service_type != h.process.scheme {
+    let (service, action) = match partner {
+        Some(p) => p.collaboration(&h.document_type, &h.process),
+        None => (h.process.clone(), h.document_type.uri()),
+    };
+    if m.action != action || m.service != service.value || m.service_type != service.scheme {
         return Err(Answer::Refuse(EbmsError::value_inconsistent(
             "Service/Action differ from the SBDH process/document type",
         )));
     }
-    let peer = inbound.sender_cert.common_name().unwrap_or_default();
+    let peer = match partner {
+        Some(p) => p.peer(),
+        None => inbound.sender_cert.common_name().unwrap_or_default(),
+    };
     let refs = pipeline::envelope_digest(h, payload);
     let msg = pipeline::As4Message { message_id: &m.message_id, peer: &peer, refs_sha256: &refs };
     // Duplicate elimination per sending access point and MessageId: the same message again gets the receipt
@@ -187,7 +258,7 @@ async fn handle(
             let Some(_slot) = peer_slot(st, &peer).await? else {
                 return Err(Answer::Unavailable("concurrency quota of the sending access point".into()));
             };
-            if h.document_type == mls::document_type() {
+            if partner.is_none() && h.document_type == mls::document_type() {
                 on_mls(st, &msg, h, payload).await?
             } else {
                 pipeline::receive(st, h, payload, &msg)
@@ -199,6 +270,9 @@ async fn handle(
     match outcome {
         Received::Stored | Received::Duplicate => Ok(None),
         Received::StoredRejected(doc_id) => Ok(Some(doc_id)),
+        Received::NotServiced if partner.is_some() => Err(Answer::Refuse(EbmsError::value_inconsistent(
+            "the final recipient, or this document type for it, is not served here",
+        ))),
         Received::NotServiced => Err(Answer::Refuse(EbmsError::not_serviced())),
         Received::Conflict(why) => Err(Answer::Refuse(EbmsError::value_inconsistent(why))),
         // Sandbox accounts only; never for a message from the network.

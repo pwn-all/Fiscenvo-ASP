@@ -310,6 +310,7 @@ async fn nothing_of_the_sandbox_reaches_the_network_even_when_routed_to_the_real
     let ep = transport::Endpoint {
         url: format!("{url}/as4"),
         cert: peppol::cert::Cert::from_pem(&self_signed("POP000999").0).unwrap(),
+        partner: None,
     };
     let (s, r) = (Id::participant(SELLER), Id::participant(BUYER));
     let doctype = Id::new("peppol-doctype-wildcard", "x");

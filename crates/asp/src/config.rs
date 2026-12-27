@@ -52,24 +52,27 @@ impl Env<'_> {
 
     /// A private key file: refused in production when every user on the host can read it.
     fn secret_file(&self, name: &str, stage: Stage) -> Result<Option<String>, ConfigError> {
-        #[cfg(unix)]
-        if let Some(path) = self.var(name) {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path)
-                .map_err(|e| ConfigError(format!("{name}: cannot read {path}: {e}")))?
-                .permissions()
-                .mode();
-            if mode & 0o004 != 0 {
-                if stage == Stage::Production {
-                    return Err(ConfigError(format!(
-                        "{name}: {path} is readable by every user on this host; restrict it (chmod 600 or 640)"
-                    )));
-                }
-                tracing::warn!(file = %path, "{name} is world-readable (allowed in the test stage only)");
-            }
-        }
-        self.file(name)
+        self.var(name).map(|path| secret_at(name, &path, stage)).transpose()
     }
+}
+
+/// [`Env::secret_file`] at a path that `name` (a setting) gives.
+pub(crate) fn secret_at(name: &str, path: &str, stage: Stage) -> Result<String, ConfigError> {
+    let unreadable = |e: std::io::Error| ConfigError(format!("{name}: cannot read {path}: {e}"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path).map_err(unreadable)?.permissions().mode();
+        if mode & 0o004 != 0 {
+            if stage == Stage::Production {
+                return Err(ConfigError(format!(
+                    "{name}: {path} is readable by every user on this host; restrict it (chmod 600 or 640)"
+                )));
+            }
+            tracing::warn!(file = %path, "{name} is world-readable (allowed in the test stage only)");
+        }
+    }
+    std::fs::read_to_string(path).map_err(unreadable)
 }
 
 fn b64_key(name: &str, v: &str) -> Result<Vec<u8>, ConfigError> {
@@ -406,6 +409,8 @@ pub struct Config {
     pub purge_expired: bool,
     /// Accepted PINT AE versions (`pint::VERSIONS`; default all: the current and the previous one).
     pub pint_versions: Vec<&'static str>,
+    /// Access points outside Peppol (`EDELIVERY_PARTNERS_PATH`); empty: none, and no path for them.
+    pub edelivery: Vec<std::sync::Arc<crate::edelivery::Partner>>,
     pub cluster: Cluster,
 }
 
@@ -637,6 +642,12 @@ impl Config {
                 Some(v) => crate::pint::parse_versions(&v).map_err(ConfigError)?,
                 None => crate::pint::VERSIONS.to_vec(),
             },
+            // The SMP exchanges nothing.
+            edelivery: match var("EDELIVERY_PARTNERS_PATH").filter(|_| service != Service::Smp) {
+                Some(path) => crate::edelivery::load(&path, stage, service)
+                    .map_err(|e| ConfigError(format!("EDELIVERY_PARTNERS_PATH: {e}")))?,
+                None => Vec::new(),
+            },
             cluster: cluster(&env, stage, service, flag("PEPPOL_REVOCATION_SOFT_FAIL")?)?,
         };
         if let Some(url) = &cfg.validator_url {
@@ -725,7 +736,7 @@ fn secs(env: &Env<'_>, name: &str, default: u64) -> Result<Duration, ConfigError
 
 /// A URL we publish or send to: http(s) with a host, without credentials, query or fragment (they would be
 /// published or logged); https in production when `https` says so.
-fn checked_url(name: &str, url: &str, https: bool) -> Result<(), ConfigError> {
+pub(crate) fn checked_url(name: &str, url: &str, https: bool) -> Result<(), ConfigError> {
     let u = reqwest::Url::parse(url).map_err(|_| ConfigError(format!("{name} is not a URL")))?;
     if !matches!(u.scheme(), "http" | "https")
         || u.host_str().is_none()

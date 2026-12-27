@@ -6,13 +6,18 @@
 //! Inbound processing is deliberately narrow: exactly the profile's structure is accepted, every signed
 //! element is located by a unique id *and* checked to be the Body or the eb:Messaging header at its fixed
 //! position, every attachment must be signed, and only the verified nodes are read afterwards.
+//!
+//! The same code speaks the EC eDelivery AS4 1.15/1.16 common profile (four corners, one-way push) with partners the
+//! operator configured: what differs is in [`Pmode`], and only a [`Partner`] in it loosens anything.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 
 use crate::cert::{Cert, Credentials};
 use crate::dsig::{self, DS, DsigError, Profile, RefKind};
 use crate::mime::{self, Part};
+use crate::sbdh::Id;
 use crate::xenc::{self, XENC, XENC11};
 use crate::xml::{Document, NodeId, esc, esc_attr};
 
@@ -25,17 +30,57 @@ pub const EBBP: &str = "http://docs.oasis-open.org/ebxml-bp/ebbp-signals-2.0";
 pub const X509V3: &str = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-x509-token-profile-1.0#X509v3";
 pub const BASE64_BINARY: &str =
     "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-soap-message-security-1.0#Base64Binary";
+pub const X509_SKI: &str =
+    "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-x509-token-profile-1.0#X509SubjectKeyIdentifier";
 pub const ENCRYPTED_KEY_TOKEN: &str = "http://docs.oasis-open.org/wss/oasis-wss-soap-message-security-1.1#EncryptedKey";
 pub const AGREEMENT: &str = "urn:fdc:peppol.eu:2017:agreements:tia:ap_provider";
 pub const PARTY_TYPE: &str = "urn:fdc:peppol.eu:2017:identifiers:ap";
 pub const ROLE_INITIATOR: &str = "http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/initiator";
 pub const ROLE_RESPONDER: &str = "http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/responder";
 pub const DEFAULT_MPC: &str = "http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/defaultMPC";
+/// ebMS 3.0 §5.2.2.8: a message to this Service and Action tests the connection; it is receipted, never delivered.
+pub const TEST_SERVICE: &str = "http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/service";
+pub const TEST_ACTION: &str = "http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/test";
 pub const SOAP_CT: &str = "application/soap+xml; charset=UTF-8";
 /// A Peppol SOAP envelope is a few kilobytes (headers only, payloads are attachments).
 pub const MAX_ENVELOPE: usize = 1024 * 1024;
 /// A Peppol envelope has about a hundred nodes.
 pub const MAX_ENVELOPE_NODES: usize = 10_000;
+
+/// The processing mode (ebMS 3.0 §4): what two access points agreed on beforehand. The caller binds one to an
+/// endpoint and, outside Peppol, to one partner; nothing a message says selects or loosens it.
+#[derive(Debug, Clone)]
+pub struct Pmode {
+    /// `AgreementRef`: its value and `type` ("" = no attribute). None: not sent, and refused when given.
+    pub agreement: Option<(Cow<'static, str>, Cow<'static, str>)>,
+    pub initiator_role: Cow<'static, str>,
+    pub responder_role: Cow<'static, str>,
+    /// None: Peppol, where a PartyId is the common name of the certificate, every payload is compressed and
+    /// encrypted, and a key is named by its certificate only.
+    pub partner: Option<Partner>,
+}
+
+/// An access point outside Peppol, as the operator configured it.
+#[derive(Debug, Clone)]
+pub struct Partner {
+    /// Our PartyId: the scheme is the `type` attribute ("" = none).
+    pub own: Id,
+    pub party: Id,
+    /// Pinned: it signs what we accept, and we encrypt to it. As it is known, a message may name it (and ours) by
+    /// subject key identifier or by issuer and serial number too.
+    pub cert: Cert,
+    /// false: payloads are signed only, both ways (an encrypted one is still accepted).
+    pub encrypt: bool,
+    /// Whether we send payloads compressed; both forms are accepted.
+    pub compress: bool,
+}
+
+pub static PEPPOL: Pmode = Pmode {
+    agreement: Some((Cow::Borrowed(AGREEMENT), Cow::Borrowed(""))),
+    initiator_role: Cow::Borrowed(ROLE_INITIATOR),
+    responder_role: Cow::Borrowed(ROLE_RESPONDER),
+    partner: None,
+};
 
 /// An ebMS error to answer with (ebMS 3.0 §6.7) or that the peer answered with.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -132,8 +177,8 @@ pub struct UserMessage {
     pub service_type: String,
     /// `scheme::value` of the document type.
     pub action: String,
-    pub original_sender: crate::sbdh::Id,
-    pub final_recipient: crate::sbdh::Id,
+    pub original_sender: Id,
+    pub final_recipient: Id,
 }
 
 /// Limits for inbound messages.
@@ -231,9 +276,16 @@ pub struct Sent {
     pub content_type: String,
     pub body: Vec<u8>,
     pub digests: Vec<(String, Vec<u8>)>,
+    /// Sent to a [`Partner`]: its answer may name its certificate like its messages do.
+    pub to_partner: bool,
 }
 
-/// Builds the signed and encrypted AS4 UserMessage carrying `sbd` to the AP that holds `receiver_cert`.
+/// ` type="..."`, or nothing for "".
+fn typed(kind: &str) -> String {
+    if kind.is_empty() { String::new() } else { format!(" type=\"{}\"", esc_attr(kind)) }
+}
+
+/// Builds the signed and encrypted Peppol AS4 UserMessage carrying `sbd` to the AP that holds `receiver_cert`.
 pub fn build_user_message(
     creds: &Credentials,
     receiver_cert: &Cert,
@@ -241,12 +293,34 @@ pub fn build_user_message(
     sbd: &[u8],
     domain: &str,
 ) -> Result<Sent, String> {
-    let from = creds.cert.common_name().ok_or("our AP certificate has no CN")?;
-    let to = receiver_cert.common_name().ok_or("the receiver's AP certificate has no CN")?;
+    build_user_message_in(&PEPPOL, creds, receiver_cert, m, sbd, domain)
+}
+
+/// [`build_user_message`] in another processing mode (`receiver_cert` is then the partner's).
+pub fn build_user_message_in(
+    pmode: &Pmode,
+    creds: &Credentials,
+    receiver_cert: &Cert,
+    m: &UserMessage,
+    sbd: &[u8],
+    domain: &str,
+) -> Result<Sent, String> {
+    let (from, to) = match &pmode.partner {
+        Some(p) => (p.own.clone(), p.party.clone()),
+        None => (
+            Id::new(PARTY_TYPE, &creds.cert.common_name().ok_or("our AP certificate has no CN")?),
+            Id::new(PARTY_TYPE, &receiver_cert.common_name().ok_or("the receiver's AP certificate has no CN")?),
+        ),
+    };
+    let (encrypt, compress) = pmode.partner.as_ref().map_or((true, true), |p| (p.encrypt, p.compress));
     let receiver_key = receiver_cert.public_key().map_err(|e| e.to_string())?;
-    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    gz.write_all(sbd).map_err(|e| e.to_string())?;
-    let compressed = gz.finish().map_err(|e| e.to_string())?;
+    let (payload, payload_type) = if compress {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(sbd).map_err(|e| e.to_string())?;
+        (gz.finish().map_err(|e| e.to_string())?, "application/gzip")
+    } else {
+        (sbd.to_vec(), "application/xml")
+    };
     let cid = new_id(domain);
     let u = uuid::Uuid::new_v4();
     let (body_id, messaging_id, sig_bst, enc_bst, ek_id, ed_id) = (
@@ -258,48 +332,78 @@ pub fn build_user_message(
         format!("ED-{u}"),
     );
 
+    let agreement = pmode
+        .agreement
+        .as_ref()
+        .map(|(value, kind)| format!("<eb:AgreementRef{}>{}</eb:AgreementRef>", typed(kind), esc(value)))
+        .unwrap_or_default();
     let messaging = format!(
-        "<eb:Messaging S12:mustUnderstand=\"true\" wsu:Id=\"{messaging_id}\"><eb:UserMessage><eb:MessageInfo><eb:Timestamp>{}</eb:Timestamp><eb:MessageId>{}</eb:MessageId></eb:MessageInfo><eb:PartyInfo><eb:From><eb:PartyId type=\"{PARTY_TYPE}\">{}</eb:PartyId><eb:Role>{ROLE_INITIATOR}</eb:Role></eb:From><eb:To><eb:PartyId type=\"{PARTY_TYPE}\">{}</eb:PartyId><eb:Role>{ROLE_RESPONDER}</eb:Role></eb:To></eb:PartyInfo><eb:CollaborationInfo><eb:AgreementRef>{AGREEMENT}</eb:AgreementRef><eb:Service type=\"{}\">{}</eb:Service><eb:Action>{}</eb:Action><eb:ConversationId>{}</eb:ConversationId></eb:CollaborationInfo><eb:MessageProperties><eb:Property name=\"originalSender\" type=\"{}\">{}</eb:Property><eb:Property name=\"finalRecipient\" type=\"{}\">{}</eb:Property></eb:MessageProperties><eb:PayloadInfo><eb:PartInfo href=\"cid:{}\"><eb:PartProperties><eb:Property name=\"MimeType\">application/xml</eb:Property><eb:Property name=\"CompressionType\">application/gzip</eb:Property></eb:PartProperties></eb:PartInfo></eb:PayloadInfo></eb:UserMessage></eb:Messaging>",
+        "<eb:Messaging S12:mustUnderstand=\"true\" wsu:Id=\"{messaging_id}\"><eb:UserMessage><eb:MessageInfo><eb:Timestamp>{}</eb:Timestamp><eb:MessageId>{}</eb:MessageId></eb:MessageInfo><eb:PartyInfo><eb:From><eb:PartyId{}>{}</eb:PartyId><eb:Role>{}</eb:Role></eb:From><eb:To><eb:PartyId{}>{}</eb:PartyId><eb:Role>{}</eb:Role></eb:To></eb:PartyInfo><eb:CollaborationInfo>{}<eb:Service{}>{}</eb:Service><eb:Action>{}</eb:Action><eb:ConversationId>{}</eb:ConversationId></eb:CollaborationInfo><eb:MessageProperties><eb:Property name=\"originalSender\"{}>{}</eb:Property><eb:Property name=\"finalRecipient\"{}>{}</eb:Property></eb:MessageProperties><eb:PayloadInfo><eb:PartInfo href=\"cid:{}\"><eb:PartProperties><eb:Property name=\"MimeType\">application/xml</eb:Property>{}</eb:PartProperties></eb:PartInfo></eb:PayloadInfo></eb:UserMessage></eb:Messaging>",
         esc(&m.timestamp),
         esc(&m.message_id),
-        esc(&from),
-        esc(&to),
-        esc_attr(&m.service_type),
+        typed(&from.scheme),
+        esc(&from.value),
+        esc(&pmode.initiator_role),
+        typed(&to.scheme),
+        esc(&to.value),
+        esc(&pmode.responder_role),
+        agreement,
+        typed(&m.service_type),
         esc(&m.service),
         esc(&m.action),
         esc(&m.conversation_id),
-        esc_attr(&m.original_sender.scheme),
+        typed(&m.original_sender.scheme),
         esc(&m.original_sender.value),
-        esc_attr(&m.final_recipient.scheme),
+        typed(&m.final_recipient.scheme),
         esc(&m.final_recipient.value),
         esc_attr(&cid),
+        if compress { "<eb:Property name=\"CompressionType\">application/gzip</eb:Property>" } else { "" },
     );
 
-    let key = xenc::new_key();
-    let wrapped = xenc::wrap_key(&key, &receiver_key);
-    let ciphertext = xenc::encrypt_content(&key, &compressed);
-    let security_inner = format!(
-        "{}{}<xenc:EncryptedKey Id=\"{ek_id}\"><xenc:EncryptionMethod Algorithm=\"{}\"><ds:DigestMethod Algorithm=\"{}\"/><xenc11:MGF Algorithm=\"{}\"/></xenc:EncryptionMethod><ds:KeyInfo>{}</ds:KeyInfo><xenc:CipherData><xenc:CipherValue>{}</xenc:CipherValue></xenc:CipherData><xenc:ReferenceList><xenc:DataReference URI=\"#{ed_id}\"/></xenc:ReferenceList></xenc:EncryptedKey><xenc:EncryptedData Id=\"{ed_id}\" MimeType=\"application/gzip\" Type=\"{}\"><xenc:EncryptionMethod Algorithm=\"{}\"/><ds:KeyInfo><wsse:SecurityTokenReference wsse11:TokenType=\"{ENCRYPTED_KEY_TOKEN}\"><wsse:Reference URI=\"#{ek_id}\"/></wsse:SecurityTokenReference></ds:KeyInfo><xenc:CipherData><xenc:CipherReference URI=\"cid:{}\"><xenc:Transforms><ds:Transform Algorithm=\"{}\"/></xenc:Transforms></xenc:CipherReference></xenc:CipherData></xenc:EncryptedData>",
-        bst(&sig_bst, &creds.cert),
-        bst(&enc_bst, receiver_cert),
+    let mut security_inner = bst(&sig_bst, &creds.cert);
+    let attachment = if encrypt {
+        let key = xenc::new_key();
+        security_inner += &encryption(
+            (&enc_bst, &ek_id, &ed_id),
+            receiver_cert,
+            &xenc::wrap_key(&key, &receiver_key),
+            &cid,
+            payload_type,
+        );
+        Part {
+            content_type: "application/octet-stream".into(),
+            content_id: Some(cid.clone()),
+            body: xenc::encrypt_content(&key, &payload),
+        }
+    } else {
+        Part { content_type: payload_type.into(), content_id: Some(cid.clone()), body: payload.clone() }
+    };
+    let soap =
+        sign_envelope(creds, &security_inner, &messaging, (&body_id, &messaging_id, &sig_bst), &[(&cid, &payload)]);
+    let digests = signed_digests(&soap)?;
+    let (content_type, body) =
+        mime::build(&[Part { content_type: SOAP_CT.into(), content_id: None, body: soap.into_bytes() }, attachment]);
+    let to_partner = pmode.partner.is_some();
+    Ok(Sent { message_id: m.message_id.clone(), content_type, body, digests, to_partner })
+}
+
+/// The security header's part about the one encrypted attachment: the receiver's token, the wrapped key and what it
+/// encrypts. `ids`: of the token, the EncryptedKey and the EncryptedData.
+fn encryption(ids: (&str, &str, &str), receiver: &Cert, wrapped: &[u8], cid: &str, mime_type: &str) -> String {
+    let (enc_bst, ek_id, ed_id) = ids;
+    format!(
+        "{}<xenc:EncryptedKey Id=\"{ek_id}\"><xenc:EncryptionMethod Algorithm=\"{}\"><ds:DigestMethod Algorithm=\"{}\"/><xenc11:MGF Algorithm=\"{}\"/></xenc:EncryptionMethod><ds:KeyInfo>{}</ds:KeyInfo><xenc:CipherData><xenc:CipherValue>{}</xenc:CipherValue></xenc:CipherData><xenc:ReferenceList><xenc:DataReference URI=\"#{ed_id}\"/></xenc:ReferenceList></xenc:EncryptedKey><xenc:EncryptedData Id=\"{ed_id}\" MimeType=\"{mime_type}\" Type=\"{}\"><xenc:EncryptionMethod Algorithm=\"{}\"/><ds:KeyInfo><wsse:SecurityTokenReference wsse11:TokenType=\"{ENCRYPTED_KEY_TOKEN}\"><wsse:Reference URI=\"#{ek_id}\"/></wsse:SecurityTokenReference></ds:KeyInfo><xenc:CipherData><xenc:CipherReference URI=\"cid:{}\"><xenc:Transforms><ds:Transform Algorithm=\"{}\"/></xenc:Transforms></xenc:CipherReference></xenc:CipherData></xenc:EncryptedData>",
+        bst(enc_bst, receiver),
         xenc::RSA_OAEP,
         dsig::SHA256,
         xenc::MGF1_SHA256,
-        str_reference(&enc_bst),
-        dsig::b64(&wrapped),
+        str_reference(enc_bst),
+        dsig::b64(wrapped),
         xenc::ATTACHMENT_CONTENT_ONLY,
         xenc::AES128_GCM,
-        esc_attr(&cid),
+        esc_attr(cid),
         xenc::ATTACHMENT_CIPHERTEXT,
-    );
-    let soap =
-        sign_envelope(creds, &security_inner, &messaging, (&body_id, &messaging_id, &sig_bst), &[(&cid, &compressed)]);
-    let digests = signed_digests(&soap)?;
-    let (content_type, body) = mime::build(&[
-        Part { content_type: SOAP_CT.into(), content_id: None, body: soap.into_bytes() },
-        Part { content_type: "application/octet-stream".into(), content_id: Some(cid), body: ciphertext },
-    ]);
-    Ok(Sent { message_id: m.message_id.clone(), content_type, body, digests })
+    )
 }
 
 fn signed_digests(soap: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
@@ -393,6 +497,25 @@ fn bst_cert(doc: &Document, security: NodeId, key_info: NodeId) -> Result<Cert, 
     Cert::from_base64(&doc.leaf_text(token)?).map_err(|e| EbmsError::policy(e.to_string()))
 }
 
+/// Whether a `ds:KeyInfo` names the certificate `known`: by a BinarySecurityToken that carries it, by its subject key
+/// identifier, or by its issuer and serial number (the three forms of the eDelivery common profile).
+fn names(doc: &Document, security: NodeId, key_info: NodeId, known: &Cert) -> Result<bool, EbmsError> {
+    let str_ = doc.one_child(key_info, WSSE, "SecurityTokenReference")?;
+    if let Some(id) = doc.child(str_, WSSE, "KeyIdentifier") {
+        if doc.attr(id, None, "ValueType") != Some(X509_SKI) {
+            return Err(EbmsError::policy("a KeyIdentifier must be an X.509 subject key identifier"));
+        }
+        return Ok(dsig::unb64(&doc.leaf_text(id)?)? == known.subject_key_id());
+    }
+    if let Some(x509) = doc.child(str_, DS, "X509Data") {
+        let named = doc.one_child(x509, DS, "X509IssuerSerial")?;
+        // The issuer's name is not compared (its text form varies): this only picks a key we already have, and what
+        // it signed or encrypted is then checked with that key.
+        return Ok(doc.leaf_text(doc.one_child(named, DS, "X509SerialNumber")?)? == known.serial_decimal());
+    }
+    Ok(bst_cert(doc, security, key_info)? == *known)
+}
+
 fn signature_node(doc: &Document, security: NodeId) -> Result<NodeId, EbmsError> {
     let mut sigs = doc.children_named(security, DS, "Signature");
     match (sigs.next(), sigs.next()) {
@@ -402,10 +525,12 @@ fn signature_node(doc: &Document, security: NodeId) -> Result<NodeId, EbmsError>
     }
 }
 
-/// Who signed the envelope: the signer's certificate must be trusted and its signature over SignedInfo valid.
-/// Cheap (SignedInfo is small) and done before anything else is digested or decrypted.
+/// Who signed the envelope: the signer's certificate (`partner`, when it is a configured one) must be trusted and
+/// its signature over SignedInfo valid. Cheap (SignedInfo is small) and done before anything else is digested or
+/// decrypted.
 fn authenticate(
     env: &Envelope,
+    partner: Option<&Cert>,
     trust: &dyn Fn(&Cert) -> Result<(), String>,
 ) -> Result<(Cert, dsig::ParsedSignature), EbmsError> {
     let doc = &env.doc;
@@ -413,7 +538,11 @@ fn authenticate(
     let sig_node = signature_node(doc, security)?;
     let sig = dsig::parse(doc, sig_node, Profile::As4)?;
     let key_info = sig.key_info.ok_or_else(|| EbmsError::policy("signature without KeyInfo"))?;
-    let cert = bst_cert(doc, security, key_info)?;
+    let cert = match partner {
+        None => bst_cert(doc, security, key_info)?,
+        Some(p) if names(doc, security, key_info, p)? => p.clone(),
+        Some(_) => return Err(EbmsError::auth("signed with another certificate than the partner's")),
+    };
     trust(&cert).map_err(EbmsError::auth)?;
     dsig::verify_value(doc, &sig, &cert.public_key().map_err(|e| EbmsError::auth(e.to_string()))?)?;
     Ok((cert, sig))
@@ -485,18 +614,20 @@ fn check_signed_attachments(
 fn verify_envelope(
     env: &Envelope,
     attachments: &HashMap<String, Vec<u8>>,
+    partner: Option<&Cert>,
     trust: &dyn Fn(&Cert) -> Result<(), String>,
 ) -> Result<(Cert, Vec<String>), EbmsError> {
-    let (cert, sig) = authenticate(env, trust)?;
+    let (cert, sig) = authenticate(env, partner, trust)?;
     check_signed_elements(env, &sig)?;
     Ok((cert, check_signed_attachments(env, &sig, attachments)?))
 }
 
 /// Decrypts every attachment the EncryptedKey's ReferenceList names, in place. Returns the MimeType each
-/// EncryptedData declared.
+/// EncryptedData declared. `from_partner`: our certificate may be named in any of the forms of [`names`].
 fn decrypt(
     env: &Envelope,
     creds: &Credentials,
+    from_partner: bool,
     attachments: &mut HashMap<String, Vec<u8>>,
 ) -> Result<HashMap<String, String>, EbmsError> {
     let doc = &env.doc;
@@ -519,7 +650,9 @@ fn decrypt(
     }
     // The key must be for us: a token reference to our own certificate.
     let ki = doc.one_child(ek, DS, "KeyInfo")?;
-    if bst_cert(doc, security, ki)? != creds.cert {
+    let ours =
+        if from_partner { names(doc, security, ki, &creds.cert)? } else { bst_cert(doc, security, ki)? == creds.cert };
+    if !ours {
         return Err(EbmsError::decrypt());
     }
     let wrapped =
@@ -576,11 +709,11 @@ fn eb_text(doc: &Document, parent: NodeId, local: &str) -> Result<String, EbmsEr
     Ok(doc.leaf_text(doc.one_child(parent, EB, local)?)?)
 }
 
-fn party(doc: &Document, party_info: NodeId, side: &str, role: &str) -> Result<String, EbmsError> {
+fn party(doc: &Document, party_info: NodeId, side: &str, kind: &str, role: &str) -> Result<String, EbmsError> {
     let p = doc.one_child(party_info, EB, side)?;
     let id = doc.one_child(p, EB, "PartyId")?;
-    if doc.attr(id, None, "type") != Some(PARTY_TYPE) {
-        return Err(EbmsError::mismatch(format!("{side} PartyId type must be {PARTY_TYPE}")));
+    if doc.attr(id, None, "type").unwrap_or("") != kind {
+        return Err(EbmsError::mismatch(format!("{side} PartyId type must be {kind}")));
     }
     if eb_text(doc, p, "Role")? != role {
         return Err(EbmsError::mismatch(format!("{side} Role must be {role}")));
@@ -592,7 +725,8 @@ fn party(doc: &Document, party_info: NodeId, side: &str, role: &str) -> Result<S
 type Parts = Vec<(String, HashMap<String, String>)>;
 
 /// Reads the signed eb:UserMessage.
-fn user_message(doc: &Document, messaging: NodeId) -> Result<(UserMessage, Parts), EbmsError> {
+fn user_message(doc: &Document, messaging: NodeId, pmode: &Pmode) -> Result<(UserMessage, Parts), EbmsError> {
+    let partner = pmode.partner.as_ref();
     let kids: Vec<NodeId> = doc.children(messaging).collect();
     if kids.len() != 1 || !doc.is(kids[0], EB, "UserMessage") {
         return Err(EbmsError::invalid_header("eb:Messaging must hold exactly one UserMessage"));
@@ -601,23 +735,34 @@ fn user_message(doc: &Document, messaging: NodeId) -> Result<(UserMessage, Parts
     if let Some(mpc) = doc.attr(um, None, "mpc")
         && mpc != DEFAULT_MPC
     {
-        return Err(EbmsError::mismatch("only the default MPC is used in Peppol"));
+        return Err(EbmsError::mismatch("only the default MPC is used"));
     }
     let mi = doc.one_child(um, EB, "MessageInfo")?;
     if doc.child(mi, EB, "RefToMessageId").is_some() {
-        return Err(EbmsError::mismatch("RefToMessageId is not used for Peppol user messages"));
+        return Err(EbmsError::mismatch("RefToMessageId is not used for one-way user messages"));
     }
     let pi = doc.one_child(um, EB, "PartyInfo")?;
     let ci = doc.one_child(um, EB, "CollaborationInfo")?;
-    if eb_text(doc, ci, "AgreementRef")? != AGREEMENT {
-        return Err(EbmsError::mismatch("AgreementRef must be the Peppol TIA agreement"));
+    match &pmode.agreement {
+        Some((value, kind)) => {
+            let agreement = doc.one_child(ci, EB, "AgreementRef")?;
+            // Peppol defines no type for its agreement and never looked at one.
+            let other_type = partner.is_some() && doc.attr(agreement, None, "type").unwrap_or("") != kind;
+            if doc.leaf_text(agreement)? != *value || other_type {
+                return Err(EbmsError::mismatch(format!("AgreementRef must be {value}")));
+            }
+        }
+        None if doc.child(ci, EB, "AgreementRef").is_some() => {
+            return Err(EbmsError::mismatch("no AgreementRef was agreed on"));
+        }
+        None => {}
     }
     let service = doc.one_child(ci, EB, "Service")?;
     let mut props = HashMap::new();
     if let Some(mp) = doc.child(um, EB, "MessageProperties") {
         for p in doc.children_named(mp, EB, "Property") {
             let name = doc.attr(p, None, "name").unwrap_or("").to_string();
-            let value = crate::sbdh::Id::new(doc.attr(p, None, "type").unwrap_or(""), &doc.leaf_text(p)?);
+            let value = Id::new(doc.attr(p, None, "type").unwrap_or(""), &doc.leaf_text(p)?);
             if props.insert(name.clone(), value).is_some() {
                 return Err(EbmsError::invalid_header(format!("message property {name} given twice")));
             }
@@ -626,15 +771,16 @@ fn user_message(doc: &Document, messaging: NodeId) -> Result<(UserMessage, Parts
     let prop = |n: &str| {
         props.get(n).cloned().ok_or_else(|| EbmsError::invalid_header(format!("message property {n} is required")))
     };
-    if props.contains_key("trackingIdentifier") {
+    if partner.is_none() && props.contains_key("trackingIdentifier") {
         return Err(EbmsError::mismatch("trackingIdentifier must not be used in Peppol"));
     }
+    let (from_type, to_type) = partner.map_or((PARTY_TYPE, PARTY_TYPE), |p| (&p.party.scheme, &p.own.scheme));
     let meta = UserMessage {
         message_id: eb_text(doc, mi, "MessageId")?,
         timestamp: eb_text(doc, mi, "Timestamp")?,
         conversation_id: eb_text(doc, ci, "ConversationId")?,
-        from_party: party(doc, pi, "From", ROLE_INITIATOR)?,
-        to_party: party(doc, pi, "To", ROLE_RESPONDER)?,
+        from_party: party(doc, pi, "From", from_type, &pmode.initiator_role)?,
+        to_party: party(doc, pi, "To", to_type, &pmode.responder_role)?,
         service: doc.leaf_text(service)?,
         service_type: doc.attr(service, None, "type").unwrap_or("").to_string(),
         action: eb_text(doc, ci, "Action")?,
@@ -716,7 +862,35 @@ pub struct Refusal {
     pub authenticated: bool,
 }
 
-/// Verifies, decrypts and unpacks an inbound AS4 UserMessage. Order: the signer's certificate (`trust`: Peppol
+/// The message id, for addressing an error: read before verification only for that purpose.
+fn claimed_id(env: &Envelope) -> Option<String> {
+    let doc = &env.doc;
+    let um = doc.child(env.messaging, EB, "UserMessage")?;
+    let mi = doc.child(um, EB, "MessageInfo")?;
+    Some(doc.text(doc.child(mi, EB, "MessageId")?).trim().to_string())
+}
+
+/// Whom a message says it is from (`From/PartyId`), nothing verified: only to choose the partner whose certificate
+/// and agreement [`receive_in`] then holds it to.
+pub fn claimed_sender(content_type: &str, body: &[u8]) -> Result<Id, Refusal> {
+    let refuse = |error: EbmsError| Refusal { ref_to: None, error, authenticated: false };
+    let (soap, _) = soap_parts(content_type, body).map_err(refuse)?;
+    let env = envelope_parts(&soap).map_err(refuse)?;
+    let doc = &env.doc;
+    let from = || {
+        let um = doc.one_child(env.messaging, EB, "UserMessage")?;
+        let from = doc.one_child(doc.one_child(um, EB, "PartyInfo")?, EB, "From")?;
+        let id = doc.one_child(from, EB, "PartyId")?;
+        Ok(Id::new(doc.attr(id, None, "type").unwrap_or(""), &doc.leaf_text(id)?))
+    };
+    from().map_err(|e: crate::xml::XmlError| Refusal {
+        ref_to: claimed_id(&env),
+        error: e.into(),
+        authenticated: false,
+    })
+}
+
+/// Verifies, decrypts and unpacks an inbound Peppol AS4 UserMessage. Order: the signer's certificate (`trust`: Peppol
 /// PKI chain and revocation), its signature over SignedInfo, the signed Body and eb:Messaging and the party ids;
 /// only then is anything decrypted, decompressed or digested at length.
 pub fn receive(
@@ -726,6 +900,20 @@ pub fn receive(
     trust: &dyn Fn(&Cert) -> Result<(), String>,
     limits: Limits,
 ) -> Result<Inbound, Refusal> {
+    receive_in(&PEPPOL, content_type, body, creds, trust, limits)
+}
+
+/// [`receive`] in another processing mode: the signer must be the partner's pinned certificate (`trust` may still
+/// refuse it, say because it expired).
+pub fn receive_in(
+    pmode: &Pmode,
+    content_type: &str,
+    body: &[u8],
+    creds: &Credentials,
+    trust: &dyn Fn(&Cert) -> Result<(), String>,
+    limits: Limits,
+) -> Result<Inbound, Refusal> {
+    let partner = pmode.partner.as_ref();
     let refuse = |ref_to: Option<String>, authenticated: bool| {
         move |error: EbmsError| Refusal { ref_to: ref_to.clone(), error, authenticated }
     };
@@ -733,12 +921,7 @@ pub fn receive(
     let env = envelope_parts(&soap).map_err(refuse(None, false))?;
     let security = env.security().map_err(refuse(None, false))?;
     let doc = &env.doc;
-    // The message id, for addressing an error, read before verification only for that purpose.
-    let message_id = (|| {
-        let um = doc.child(env.messaging, EB, "UserMessage")?;
-        let mi = doc.child(um, EB, "MessageInfo")?;
-        Some(doc.text(doc.child(mi, EB, "MessageId")?).trim().to_string())
-    })();
+    let message_id = claimed_id(&env);
     let fail = refuse(message_id.clone(), false);
     for c in doc.children(security) {
         let e = doc.el(c);
@@ -753,20 +936,36 @@ pub fn receive(
         }
     }
     // Who is talking: nothing below runs for a sender without a trusted key that signed this envelope.
-    let (sender_cert, sig) = authenticate(&env, trust).map_err(&fail)?;
+    let (sender_cert, sig) = authenticate(&env, partner.map(|p| &p.cert), trust).map_err(&fail)?;
     check_signed_elements(&env, &sig).map_err(&fail)?;
-    let (meta, parts) = user_message(doc, env.messaging).map_err(&fail)?;
-    if Some(meta.from_party.as_str()) != sender_cert.common_name().as_deref() {
-        return Err(fail(EbmsError::auth("From/PartyId is not the signing certificate's CN")));
+    let (meta, parts) = user_message(doc, env.messaging, pmode).map_err(&fail)?;
+    let (from, to, whose) = match partner {
+        Some(p) => (Some(p.party.value.clone()), Some(p.own.value.clone()), "the partner's"),
+        None => (sender_cert.common_name(), creds.cert.common_name(), "the signing certificate's CN"),
+    };
+    if Some(&meta.from_party) != from.as_ref() {
+        return Err(fail(EbmsError::auth(format!("From/PartyId is not {whose}"))));
     }
     let fail = refuse(message_id.clone(), true);
-    if Some(meta.to_party.as_str()) != creds.cert.common_name().as_deref() {
+    if Some(&meta.to_party) != to.as_ref() {
         return Err(fail(EbmsError::mismatch("To/PartyId is not this access point")));
     }
     if doc.children(env.body).next().is_some() || !doc.text(env.body).trim().is_empty() {
         return Err(fail(EbmsError::mismatch("the SOAP Body must be empty; payloads travel as attachments")));
     }
-    let mime_types = decrypt(&env, creds, &mut attachments).map_err(&fail)?;
+    if partner.is_some() && parts.len() != 1 {
+        // A receipt is evidence that we have all of the message, and a second payload has no place to go.
+        return Err(fail(EbmsError::mismatch(format!(
+            "exactly one payload, the business document, is accepted; the message has {}",
+            parts.len()
+        ))));
+    }
+    let must_be_encrypted = partner.is_none_or(|p| p.encrypt);
+    let mime_types = if must_be_encrypted || doc.child(security, XENC, "EncryptedKey").is_some() {
+        decrypt(&env, creds, partner.is_some(), &mut attachments).map_err(&fail)?
+    } else {
+        HashMap::new()
+    };
     let signed_references = check_signed_attachments(&env, &sig, &attachments).map_err(&fail)?;
     let [(cid, props)] = parts.as_slice() else {
         return Err(fail(EbmsError::mismatch("a Peppol message carries exactly one payload")));
@@ -867,7 +1066,8 @@ pub fn read_response(content_type: &str, body: &[u8], sent: &Sent, receiver_cert
     let same_signer = |c: &Cert| {
         if c == receiver_cert { Ok(()) } else { Err("signed by another certificate than the receiver's".to_string()) }
     };
-    let verified = verify_envelope(&env, &HashMap::new(), &same_signer);
+    let partner = sent.to_partner.then_some(receiver_cert);
+    let verified = verify_envelope(&env, &HashMap::new(), partner, &same_signer);
     if let Some(err) = doc.child(signal, EB, "Error") {
         let code = doc.attr(err, None, "errorCode").unwrap_or("").to_string();
         // The detail, or the description when the detail is missing or empty (both are optional).
@@ -944,7 +1144,7 @@ pub fn verify_receipt_soap(
     let same_signer = |c: &Cert| {
         if c == signer_cert { Ok(()) } else { Err("signed by another certificate than expected".to_string()) }
     };
-    verify_envelope(&env, &HashMap::new(), &same_signer).map_err(|e| format!("receipt signature: {e}"))?;
+    verify_envelope(&env, &HashMap::new(), None, &same_signer).map_err(|e| format!("receipt signature: {e}"))?;
     let receipt = doc.one_child(signal, EB, "Receipt").map_err(|e| e.0)?;
     let nri = doc.one_child(receipt, EBBP, "NonRepudiationInformation").map_err(|e| e.0)?;
     let mut got: Vec<(String, Vec<u8>)> = Vec::new();
@@ -980,7 +1180,6 @@ pub fn verify_receipt_soap(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sbdh::Id;
     use crate::testpki::self_signed_credentials;
 
     /// A signed error whose ebMS header `edit` changed before signing (what other access points send).
@@ -1080,7 +1279,7 @@ mod tests {
         let mut attachments = HashMap::from([("p".to_string(), parts[1].body.clone())]);
         let gz = {
             let renamed = soap.replace(parts[1].content_id.as_deref().unwrap(), "p");
-            decrypt(&envelope_parts(&renamed).unwrap(), &b, &mut attachments).unwrap();
+            decrypt(&envelope_parts(&renamed).unwrap(), &b, false, &mut attachments).unwrap();
             attachments.remove("p").unwrap()
         };
         let receive_with = |limits: Limits, soap: String| {
@@ -1156,6 +1355,52 @@ mod tests {
             let refused = receive(&ct, &body, &b, &|_| Ok(()), Limits::default()).unwrap_err();
             assert!(refused.error.detail.contains(why) && !refused.authenticated, "{}", refused.error);
         }
+    }
+
+    /// A partner may send several payloads (the profile allows it); we have a place for the business document only.
+    #[test]
+    fn a_partners_second_payload_is_refused_with_a_reason() {
+        let (a, b) = (self_signed_credentials("a"), self_signed_credentials("b"));
+        let pmode = |own: &str, party: &str, cert: &Cert| Pmode {
+            agreement: None,
+            partner: Some(Partner {
+                own: Id::new("", own),
+                party: Id::new("", party),
+                cert: cert.clone(),
+                encrypt: false,
+                compress: false,
+            }),
+            ..PEPPOL.clone()
+        };
+        let meta = UserMessage {
+            message_id: new_id("a.test"),
+            timestamp: now(),
+            conversation_id: "c".into(),
+            from_party: String::new(),
+            to_party: String::new(),
+            service: "s".into(),
+            service_type: String::new(),
+            action: "a".into(),
+            original_sender: Id::participant("0088:1"),
+            final_recipient: Id::participant("0088:2"),
+        };
+        let sent = build_user_message_in(&pmode("a", "b", &b.cert), &a, &b.cert, &meta, b"<x/>", "a.test").unwrap();
+        let mut parts = mime::parse(&sent.content_type, &sent.body, 10).unwrap();
+        let soap = String::from_utf8(parts[0].body.clone()).unwrap();
+        // The second payload is described, attached and signed like the first.
+        let reference = {
+            let from = soap.rfind("<ds:Reference ").unwrap();
+            soap[from..soap.find("</ds:SignedInfo>").unwrap()].to_string()
+        };
+        let cid = parts[1].content_id.clone().unwrap();
+        let soap = soap
+            .replace("</ds:SignedInfo>", &format!("{}</ds:SignedInfo>", reference.replace(&cid, "second")))
+            .replace("</eb:PayloadInfo>", "<eb:PartInfo href=\"cid:second\"/></eb:PayloadInfo>");
+        parts[0].body = sign_again(&soap, &a, b"<x/>").into_bytes();
+        parts.push(Part { content_id: Some("second".into()), ..parts[1].clone() });
+        let (ct, body) = mime::build(&parts);
+        let r = receive_in(&pmode("b", "a", &a.cert), &ct, &body, &b, &|_| Ok(()), Limits::default()).unwrap_err();
+        assert!(r.authenticated && r.error.detail.contains("the message has 2"), "{}", r.error);
     }
 
     #[test]

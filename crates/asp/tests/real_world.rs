@@ -839,6 +839,7 @@ async fn rw31_signed_acceptance_is_monotonic_and_persisted() {
     let ep = fiscenvo_asp::transport::Endpoint {
         url: format!("{url}/as4"),
         cert: peppol::cert::Cert::from_pem(&receiver_pem).unwrap(),
+        partner: None,
     };
     let fresh_id = Uuid::new_v4();
     f.db.set(common::fault::Fault::StallAt(b"peer_acceptances".to_vec()));
@@ -989,6 +990,7 @@ async fn rw32_signed_permanent_error_cannot_fail_previously_accepted_document() 
     let ep = fiscenvo_asp::transport::Endpoint {
         url: format!("{url}/as4"),
         cert: peppol::cert::Cert::from_pem(&receiver_pem).unwrap(),
+        partner: None,
     };
     *r.script.lock().unwrap() = [Reply::Signed(EbmsError::mismatch("late permanent error"))].into();
     let direct_res = fiscenvo_asp::transport::post(
@@ -1583,8 +1585,11 @@ async fn rw34_a_receiver_that_rotated_its_certificate_is_looked_up_again_on_the_
     {
         cached().await;
         *r.answer.lock().unwrap() = answer;
-        let ep =
-            transport::Endpoint { url: format!("{url}{path}"), cert: peppol::cert::Cert::from_pem(named).unwrap() };
+        let ep = transport::Endpoint {
+            url: format!("{url}{path}"),
+            cert: peppol::cert::Cert::from_pem(named).unwrap(),
+            partner: None,
+        };
         let sent = transport::post(
             &env.st,
             (Uuid::new_v4(), "document"),

@@ -12,6 +12,7 @@ pub mod config;
 pub mod country;
 pub mod crypto;
 pub mod deadlines;
+pub mod edelivery;
 pub mod error;
 pub mod fake_peer;
 pub mod identifiers;
@@ -695,6 +696,8 @@ async fn metrics_text(State(st): State<AppState>) -> impl IntoResponse {
     if let Some(s) = &st.smp {
         certs.push(("smp", &s.cert));
     }
+    let partners: Vec<(String, &Cert)> = st.cfg.edelivery.iter().flat_map(|p| p.certs()).collect();
+    certs.extend(partners.iter().map(|(which, cert)| (which.as_str(), *cert)));
     metrics::render_certificates(&certs, &mut out);
     out.push_str(&format!(
         "# HELP asp_log_lines_dropped_total Log lines that could not be written (full disk, closed stderr)\n# TYPE asp_log_lines_dropped_total counter\nasp_log_lines_dropped_total {}\n",
