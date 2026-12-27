@@ -53,6 +53,18 @@ pub async fn submit(
                 .into(),
         ));
     }
+    let verdict = verdict(st, to, sender, transmission, envelope).await?;
+    crate::jobs::answers(st, crate::jobs::IRAS).await;
+    Ok(verdict)
+}
+
+async fn verdict(
+    st: &AppState,
+    to: &Connection,
+    sender: &str,
+    transmission: &str,
+    envelope: String,
+) -> Result<Verdict, Unanswered> {
     let (status, body) = call(st, to, Method::POST, "/v1/submit", Some(envelope)).await?;
     let text = |v: &Value| v.as_str().unwrap_or_default().chars().take(1000).collect::<String>();
     match (status, body["errorCode"].as_str()) {

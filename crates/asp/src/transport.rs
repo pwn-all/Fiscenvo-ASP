@@ -155,6 +155,11 @@ fn smp_at(url: &str) -> String {
     format!("smp:{}", reqwest::Url::parse(url).map(|u| u.authority().to_string()).unwrap_or_default())
 }
 
+/// Whether `who` is one of these, which are asked before the access point.
+pub(crate) fn is_lookup(who: &str) -> bool {
+    who == SML || who.starts_with("smp:")
+}
+
 /// The SMP the SML's DNS points `participant` at (BDXL U-NAPTR `Meta:SMP`); None when it is not registered or
 /// there is no SML (static directory).
 pub async fn smp_of(st: &AppState, participant: &Id) -> Result<Option<String>, SendError> {
@@ -761,6 +766,7 @@ where
             Ok(delivered)
         }
         Ok(Response::Error { code, signed: true, .. }) if code == "EBMS:4001" => {
+            crate::jobs::answers(st, &who).await;
             Err(PostError::Send(SendError::Duplicate(Box::new(Delivered {
                 message_id: meta_id,
                 receipt: String::from_utf8_lossy(&body).into_owned(),

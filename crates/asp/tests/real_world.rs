@@ -1525,6 +1525,7 @@ async fn rw31_monthly_report_checkpoints_bind_receiver_and_fence_lease() {
         max: 30,
         lease: stale_lease,
         traceparent: None,
+        waits_for: None,
         sandbox: false,
     };
     *ra.script.lock().unwrap() = [Reply::Receipt, Reply::Gateway].into();

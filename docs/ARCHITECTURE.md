@@ -374,8 +374,9 @@ the request; the job signs it, stores the signed bytes before it sends them, pol
 payload by the one with the validated reference and queues the `send`. A lost answer makes no second document: a repeat
 sends the same bytes, after a search for what MyInvois itself tells a duplicate by (type, number, time of issue). When it calls
 an attempt a repeat (DV302) the document that it names is looked at, also at the first attempt: a database that failed over may
-have lost the record of the one before. Either counts as this one only when the source that MyInvois keeps has the same lines:
-another system of the taxpayer may have given another sale the same number, time and total.
+have lost the record of the one before. Either counts as this one only when the source that MyInvois keeps has the same buyer,
+lines and total: another system of the taxpayer may have given another sale the same number and time. A repeat of which neither
+the answer nor the search names the first one is not refused, which would free its number: the job goes on until its attempts run out.
 Only the authority's own answer decides about a document or a participant, here as at IRAS and at Oman's SMP: a page of a firewall
 or a proxy, whatever its status, is a failed attempt.
 
@@ -678,7 +679,7 @@ The service assumes every dependency fails, and each failure has one tested beha
 | PostgreSQL unreachable, restarting, failing over, full | client API `503 unavailable` with `Retry-After` (`error::db_unavailable`), AS4 `503`, readiness fails; jobs retry; transactions make every write all or nothing |
 | A worker or node dies, or loses the database (partition) | its leases expire and other workers take the jobs over; its late results are fenced; the leader lease moves |
 | Object store down, slow, failing, full, or answering with other bytes | submissions and inbound `503` (nothing half-stored); jobs retry, also when the store says `NoSuchKey` (a copy may lag behind the database) |
-| A receiver (access point, corner 5, webhook endpoint, SMP, DNS, OCSP/CRL) down, hung, slow, failing, half-answering | bounded by timeouts, retried with backoff (30 s doubling to 6 h, per-kind budgets), never a final refusal; a job remembers who did not answer it (`jobs.waits_for`), and whenever that one answers the next two are due, as an extra attempt (`jobs::answers`), so a backlog drains in a few doublings and does not knock a weak receiver over |
+| A receiver (access point, corner 5, webhook endpoint, SMP, DNS, OCSP/CRL) down, hung, slow, failing, half-answering | bounded by timeouts, retried with backoff (30 s doubling to 6 h, per-kind budgets), never a final refusal; a job remembers who did not answer it (`jobs.waits_for`), and whenever that one answers, or another job gets past it with what the cache kept of its answer, the next two are due, as an extra attempt (`jobs::answers`), so a backlog drains in a few doublings and does not knock a weak receiver over |
 | Certificates expiring (ours, a receiver's) | retried with the reason, an expiry gauge for alerts |
 | Clock skew between replicas | leases, leadership, rate limits and quotas use the database's clock; AS4 does not check timestamps |
 | Logs cannot be written | lines dropped and counted; the service goes on |

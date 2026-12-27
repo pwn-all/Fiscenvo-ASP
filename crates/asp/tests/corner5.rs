@@ -756,15 +756,15 @@ async fn states(w: &World) -> Vec<(String, String)> {
         .unwrap()
 }
 
-/// Each country has a corner 5 of its own: that Slovakia's answers says nothing about Oman's.
+/// Each country has a corner 5 of its own, as a rule at an access point of its own: that one answers says nothing about another.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn one_authority_that_answers_makes_no_other_authoritys_reports_due() {
+async fn an_access_point_that_answers_makes_only_the_reports_that_wait_for_it_due() {
     let w = need_db!(world("c5_wake").await);
     let waiting = [
         w.accepted(&omani().document(Kind::Invoice, 1).unwrap()).await,
         w.accepted(&SLOVAK.document(Kind::Invoice, 1).unwrap()).await,
     ];
-    // (At the test's one access point; elsewhere each has its own.)
+    // (Both are at one here: Oman's has waited for another.)
     let wait = "UPDATE jobs SET attempts = 3, waits_for = CASE ref_id WHEN $1::uuid THEN 'ap:POP000774' ELSE 'ap:POP000773' END,
                        wake_from = now(), run_at = now() + interval '1 hour' WHERE kind = 'report'";
     sqlx::query(wait).bind(&waiting[0]).execute(&w.env.st.db).await.unwrap();

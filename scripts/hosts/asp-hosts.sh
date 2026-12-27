@@ -531,11 +531,13 @@ fault() {
   local h
   case $kind in kill-host) known "${1:-}" ;; partition | slow) known "${1:-}"; known "${2:-}" ;; esac
   for h in $WORKER_HOSTS; do up_host "$h"; done; ready; idle
-  local out="$RUN/fault-$kind-$(date -u +%H%M%S).json" t0 tf tr before
-  before=$(check)
+  local out="$RUN/fault-$kind-$(date -u +%H%M%S).json" t0 tf tr before docs
+  before=$(check); docs=$(sql "SELECT count(*) FROM documents")
   t0=$(date +%s); log "fault $kind $*: $FAULT_COUNT invoices; fault at +${FAULT_AT}s for ${FAULT_FOR}s"
   measure "fault $kind $*" "$FAULT_COUNT" > "$out" &
   local m=$!
+  # From the first invoice on: earlier the load generator still sets its clients up, and would only end.
+  while kill -0 "$m" 2>/dev/null && [ "$(sql "SELECT count(*) FROM documents")" = "$docs" ]; do sleep 1; done
   sleep "$FAULT_AT"; tf=$(date +%s)
   case $kind in
     kill-host) # SIGKILL every process of ours on the host (corner 5 stands for the FTA: not ours), then start again
@@ -564,6 +566,7 @@ r["during"] = {"reclaims": r["check"]["db"]["reclaims"] - b["reclaims"], "leader
 r["times"] = {"fault_at": tf - t0, "recovered_at": tr - t0, "last_done_at": l.get("end_to_end_seconds"),
               "catch_up_after_recovery": round(l.get("end_to_end_seconds", 0) - (tr - t0), 1)}
 print(json.dumps(r))
+if not l or l["accepted"] != l["count"] or not r["check"]["ok"]: sys.exit(f"FAILED: {r['label']}")
 PY
 }
 

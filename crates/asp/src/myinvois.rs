@@ -328,23 +328,26 @@ impl Client<'_> {
         Err(Trouble::Retry("too many documents of one time to find this one at MyInvois".into()))
     }
 
-    /// MyInvois's document `uuid`, when it is this one: not cancelled, and of the same lines. Another system of the taxpayer
-    /// may have given another sale the same number, time and total.
+    /// MyInvois's document `uuid`, when it is this one: not cancelled, for the same buyer, of the same lines and total. Another
+    /// system of the taxpayer may have given another sale the same number and time.
     async fn same_sale(&self, uuid: &str, document: &str) -> Result<Option<Value>, Trouble> {
         let a = self.call(Method::GET, &format!("documents/{uuid}/raw"), None).await?;
         let Some(theirs) = a.body["document"].as_str().filter(|_| a.status == 200) else {
             return Err(Trouble::Retry(format!("MyInvois does not show its document {uuid} ({})", a.status)));
         };
-        let lines = |document: &str| -> Option<Vec<(String, Option<f64>, Option<f64>)>> {
+        let sale = |document: &str| -> Option<(Value, Option<f64>, Vec<(String, Option<f64>, Option<f64>)>)> {
             let document: Value = serde_json::from_str(document).ok()?;
+            let invoice = &document["Invoice"][0];
             let line = |l: &Value| {
                 let text = l["Item"][0]["Description"][0]["_"].as_str().unwrap_or_default().trim().to_string();
                 (text, l["InvoicedQuantity"][0]["_"].as_f64(), l["LineExtensionAmount"][0]["_"].as_f64())
             };
-            Some(document["Invoice"][0]["InvoiceLine"].as_array()?.iter().map(line).collect())
+            let payable = invoice["LegalMonetaryTotal"][0]["PayableAmount"][0]["_"].as_f64();
+            let lines = invoice["InvoiceLine"].as_array()?.iter().map(line).collect();
+            Some((invoice["AccountingCustomerParty"].clone(), payable, lines))
         };
         // (One that is no JSON is another system's.)
-        let same = lines(theirs) == lines(document) && a.body["status"] != "Cancelled";
+        let same = sale(theirs) == sale(document) && a.body["status"] != "Cancelled";
         Ok(same.then_some(a.body))
     }
 }
@@ -358,8 +361,6 @@ fn named(error: &str) -> Vec<&str> {
 }
 
 const SEARCH_PACE: Duration = Duration::from_secs(5);
-/// What came in so long ago is in the search.
-const SEARCH_LAG: Duration = Duration::from_secs(600);
 
 #[derive(sqlx::FromRow)]
 struct Row {
@@ -529,6 +530,8 @@ async fn submitted(client: &Client<'_>, job: &Job, submission: &Value, uuid: &Va
     })?;
     let note = format!("submitted to MyInvois as {uuid}");
     transition_in(&mut tx, client.st, job.ref_id, None, None, Some(&note)).await?;
+    // With it, not only by the outcome: it may have been the last attempt, and this worker may end here.
+    sqlx::query("UPDATE jobs SET attempts = 0 WHERE id = $1").bind(job.id).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(Outcome::NotYet(FIRST_LOOK))
 }
@@ -577,12 +580,11 @@ async fn poll(client: &Client<'_>, job: &Job, row: &Row) -> Result<Outcome, Trou
                 // It compares with what came in the two hours before.
                 return match client.find(job.ref_id, &document, at - time::Duration::hours(2), other).await? {
                     (Some(first), _) => submitted(client, job, &first["submissionUid"], &first["uuid"]).await,
-                    // The search is behind; rejected, the number would be free while the first one counts.
-                    (None, false) if row.attempts > 1 => Err(Trouble::Retry(
+                    // Rejected, the number would be free while a first one of ours may count.
+                    (None, false) => Err(Trouble::Retry(
                         "MyInvois calls it a repeat (DV302) of a document that its search does not show".into(),
                     )),
-                    (None, false) if OffsetDateTime::now_utc() - at < SEARCH_LAG => Err(Trouble::Wait(SEARCH_LAG)),
-                    _ => reject(client.st, job, found).await,
+                    (None, true) => reject(client.st, job, found).await,
                 };
             }
             reject(client.st, job, found).await

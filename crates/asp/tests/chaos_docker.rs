@@ -306,12 +306,12 @@ async fn a_database_whose_disk_fills_up_loses_and_doubles_nothing() {
         tokio::time::sleep(Duration::from_secs(1)).await;
         docker(&["exec", &disk, "sh", "-c", "dd if=/dev/zero of=/disk/filler bs=1M 2>/dev/null; true"]);
         // Until a client is refused, and some time with the workers' own writes refused.
-        let mut accepted = 0;
-        while let (code, v) = env.submit(&a, &invoice(1000 + accepted), None).await
+        let mut accepted = vec![];
+        while let (code, v) = env.submit(&a, &invoice(1000 + accepted.len() as u32), None).await
             && code != 503
         {
             assert_eq!(code, 202, "{v}");
-            accepted += 1;
+            accepted.push(v["id"].as_str().unwrap().to_string());
         }
         tokio::time::sleep(Duration::from_secs(12)).await;
         let up = docker(&["inspect", "-f", "{{.State.Running}}", &pg]);
@@ -319,9 +319,14 @@ async fn a_database_whose_disk_fills_up_loses_and_doubles_nothing() {
         docker(&["start", &pg]);
         (up, accepted)
     };
-    let (ids, (up, accepted)) = tokio::join!(client(&env, &a, 1, 40), full);
+    let (mut ids, (up, accepted)) = tokio::join!(client(&env, &a, 1, 40), full);
     assert_eq!(ids.len(), 40);
-    let n = i64::from(40 + accepted);
+    ids.extend(accepted);
+    let there = "SELECT (SELECT count(*) FROM documents WHERE id::text = ANY($1)), (SELECT count(*) FROM documents WHERE direction = 'outbound')";
+    let (kept, n): (i64, i64) = sqlx::query_as(there).bind(&ids).fetch_one(&env.st.db).await.unwrap();
+    // The one refused last may be there all the same, when only the answer to its COMMIT was lost.
+    let told = ids.len() as i64;
+    assert!(kept == told && (n == told || n == told + 1), "{kept} of {told} acknowledged, {n} in all");
     settled(&env, n, 240).await;
     let _ = stop.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(20), task).await;

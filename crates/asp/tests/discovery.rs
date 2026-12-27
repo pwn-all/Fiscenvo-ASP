@@ -396,6 +396,47 @@ async fn an_smp_that_is_down_hung_failing_or_cut_off_delays_sending_and_never_fa
     }
 }
 
+/// A whole provider is away, its SMP and its access point, and comes back in that order. One answer of the SMP serves every
+/// invoice to the same buyer from then on: whoever gets through with it brings the next ones, which ask nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_invoice_to_a_buyer_goes_out_soon_after_the_buyers_provider_is_back() {
+    use common::fault::{Fault, Proxy, addr_of};
+    let ap = Proxy::start(vec![]).await;
+    let mut real = String::new();
+    let net = need_db!(
+        network_with("dsc_backlog", None, |c| {
+            real = std::mem::replace(&mut c.ap_public_url, format!("{}/as4", ap.url()));
+        })
+        .await
+    );
+    let ((_, ka), _) = net.env.seller_and_buyer().await;
+    let smp = Proxy::to(&net.smp_url).await;
+    net.zone.lock().unwrap().insert(bdxl(BUYER), smp.url());
+    let env = &net.env;
+    smp.set(Fault::Down);
+    for n in 1..=20 {
+        assert_eq!(env.submit(&ka, &invoice(n), None).await.0, 202);
+    }
+    let rounds = async || {
+        for _ in 0..8 {
+            fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+        }
+    };
+    let waiting = |who: &str| format!("SELECT count(*) FROM jobs WHERE kind = 'send' AND waits_for LIKE '{who}%'");
+    rounds().await;
+    assert_eq!(env.count(&waiting("smp:")).await, 20);
+    env.waited_for_hours().await;
+    smp.set(Fault::None);
+    assert!(!one_send(env, &ka, 21).await.4);
+    rounds().await;
+    assert_eq!(env.count(&waiting("ap:")).await, 21, "all are past the SMP");
+    env.waited_for_hours().await;
+    *ap.upstreams.lock().unwrap() = vec![addr_of(&real)];
+    assert!(one_send(env, &ka, 22).await.4);
+    rounds().await;
+    assert_eq!(env.count("SELECT count(*) FROM documents WHERE direction = 'outbound' AND state = 'sent'").await, 22);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failing_or_silent_sml_dns_delays_sending_and_never_fails_it() {
     use hickory_resolver::config::{NameServerConfig, ResolverConfig};

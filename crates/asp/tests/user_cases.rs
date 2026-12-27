@@ -850,19 +850,28 @@ async fn the_monthly_tsr_and_eusr_count_transmissions_and_go_to_openpeppol() {
     fiscenvo_asp::peppol_reporting::schedule(&env.st).await.unwrap();
     fiscenvo_asp::peppol_reporting::schedule(&env.st).await.unwrap();
     assert_eq!(env.count(open).await, 1);
+    // Release 0.1.1-beta ended the job at the first lookup that failed: so did nobody's refusal.
+    let ended = "UPDATE jobs SET done_at = now(), attempts = 1 WHERE kind = 'peppol_report' AND done_at IS NULL";
+    sqlx::query(ended).execute(&env.st.db).await.unwrap();
+    fiscenvo_asp::peppol_reporting::schedule(&env.st).await.unwrap();
+    assert_eq!(env.count(open).await, 1);
     // Neither one that OpenPeppol has refused, which ends the job at once, nor one of years ago: that is for the operator.
-    let refused = "UPDATE jobs SET done_at = now(), attempts = 1, last_error = 'refused' WHERE kind = 'peppol_report' AND done_at IS NULL";
-    sqlx::query(refused).execute(&env.st.db).await.unwrap();
+    sqlx::query(ended).execute(&env.st.db).await.unwrap();
     let period_of = "SELECT id FROM peppol_reports WHERE sent_at IS NULL";
     let last: Uuid = sqlx::query_scalar(period_of).fetch_one(&env.st.db).await.unwrap();
+    let refused = "INSERT INTO peer_refusals (ref_id, transmission) VALUES ($1, 'TransactionStatisticsReport')";
+    sqlx::query(refused).bind(last).execute(&env.st.db).await.unwrap();
     let old = "INSERT INTO peppol_reports (id, period, sent_at) VALUES (gen_random_uuid(), '2024-01', NULL)";
     sqlx::query(old).execute(&env.st.db).await.unwrap();
+    // (One refused months ago has no job on record any more: RETENTION_OPERATIONAL_DAYS.)
+    let forgotten = "WITH r AS (INSERT INTO peppol_reports (id, period)
+                                VALUES (gen_random_uuid(), to_char(now() - interval '4 months', 'YYYY-MM')) RETURNING id)
+                     INSERT INTO peer_refusals (ref_id, transmission) SELECT id, 'TransactionStatisticsReport' FROM r";
+    sqlx::query(forgotten).execute(&env.st.db).await.unwrap();
     fiscenvo_asp::peppol_reporting::schedule(&env.st).await.unwrap();
     assert_eq!(env.count(open).await, 0);
-    // Its attempts ran out where the setting named the wrong one, one of them answered with a passing error. Mended, the period
-    // goes to the right one.
-    let passing = "INSERT INTO peer_refusals (ref_id, transmission) VALUES ($1, 'TransactionStatisticsReport')";
-    sqlx::query(passing).bind(last).execute(&env.st.db).await.unwrap();
+    // Its attempts ran out where the setting named the wrong one, one of them answered with a passing error, which is recorded
+    // as a refusal too. Mended, the period goes to the right one.
     let used_up = "UPDATE jobs SET attempts = max_attempts WHERE ref_id = $1";
     sqlx::query(used_up).bind(last).execute(&env.st.db).await.unwrap();
     sqlx::query("UPDATE peppol_reports SET receiver = '0242:999999' WHERE id = $1")

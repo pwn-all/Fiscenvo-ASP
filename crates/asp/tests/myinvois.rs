@@ -144,18 +144,18 @@ async fn submissions(State(a): State<Irbm>, headers: HeaderMap, body: String) ->
     assert_eq!((d["format"].as_str(), d["documentHash"].as_str()), (Some("JSON"), Some(&*hash)));
     let n = a.documents.len() + 1;
     let status = match does {
-        "Invalid" | "DV302" | "repeat" | "repeat of OTHER" => ["Submitted", "Invalid"],
+        "Invalid" | "DV302" | "repeat" | "repeat of OTHER" | "repeat of BUYER" => ["Submitted", "Invalid"],
         "Cancelled" => ["Submitted", "Cancelled"],
         _ => ["Submitted", "Valid"],
     };
     let (uuid, submission) = (format!("UUID{n}"), format!("SUB{n}"));
     // As the SDK gives its text.
-    let first = if does == "repeat" { "UUID1" } else { "OTHER" };
+    let first = does.strip_prefix("repeat of ").unwrap_or("UUID1");
     let repeats = format!(
         "Duplicated submitted document with UUID {uuid} where the values of configured attributes match with values for the document with UUID: {first}"
     );
     let (code, text) = match does {
-        "repeat" | "repeat of OTHER" => ("DV302", &*repeats),
+        "repeat" | "repeat of OTHER" | "repeat of BUYER" => ("DV302", &*repeats),
         "DV302" => ("DV302", "A duplicate"),
         _ => ("CV103", "The TIN is unknown"),
     };
@@ -250,14 +250,22 @@ async fn search(State(a): State<Irbm>, Query(q): Query<Vec<(String, String)>>) -
     answer(200, json!({ "result": found, "metadata": { "totalPages": pages, "totalCount": 101 } }))
 }
 
-/// The document as it was submitted; another system's is the last one's with a line of its own.
+/// The document as it was submitted; another system's is the last one's with a line, or a buyer, of its own.
 async fn raw(State(a): State<Irbm>, Path(uuid): Path<String>) -> Response {
     let mut a = a.lock().unwrap();
     a.calls.push("raw".into());
-    let mut found = a.documents.iter().rev().find(|d| uuid == "OTHER" || d.uuid == uuid).map(|d| d.document.clone());
-    if uuid == "OTHER" {
+    let twin = matches!(&*uuid, "OTHER" | "BUYER");
+    let mut found = a.documents.iter().rev().find(|d| twin || d.uuid == uuid).map(|d| d.document.clone());
+    if twin {
         let mut other: Value = serde_json::from_str(&found.unwrap()).unwrap();
-        other["Invoice"][0]["InvoiceLine"][0]["Item"][0]["Description"][0]["_"] = json!("Something else");
+        let invoice = &mut other["Invoice"][0];
+        let party = &mut invoice["AccountingCustomerParty"][0]["Party"][0]["PartyIdentification"][0]["ID"][0]["_"];
+        if uuid == "BUYER" {
+            assert!(party.is_string());
+            *party = json!("C9999999990");
+        } else {
+            invoice["InvoiceLine"][0]["Item"][0]["Description"][0]["_"] = json!("Something else");
+        }
         found = Some(other.to_string());
     }
     let submission = a.documents.iter().find(|d| d.uuid == uuid).map(|d| d.submission.clone());
@@ -943,18 +951,36 @@ async fn a_submission_that_the_database_forgot_is_found_again() {
     let c = env.doc(&key, &id).await["clearance"].clone();
     assert_eq!((c["state"].as_str(), c["uuid"].as_str()), (Some("valid"), Some("UUID1")), "the first one counts: {c}");
     assert_eq!(irbm.lock().unwrap().documents.len(), 2);
-    // Nothing shows a first one: once the search must have it, ours is refused, as what MyInvois says.
+    // It names none, and nothing shows one. Refused, the number would be free, and the first one may count: never by itself.
     irbm.lock().unwrap().script = ["DV302"].into();
     let id = submit(2).await;
     env.until("submitted", async || env.doc(&key, &id).await["clearance"]["state"] == "submitted").await;
+    let later = "UPDATE clearances SET attempted_at = attempted_at - interval '1 day' WHERE state = 'submitted'";
+    sqlx::query(later).execute(&env.st.db).await.unwrap();
     for _ in 0..3 {
         env.run_jobs().await;
     }
-    assert_eq!(env.doc(&key, &id).await["clearance"]["state"], "submitted", "the search may be behind");
-    let later = "UPDATE clearances SET attempted_at = attempted_at - interval '10 minutes' WHERE state = 'submitted'";
-    sqlx::query(later).execute(&env.st.db).await.unwrap();
-    env.until("rejected", async || env.doc(&key, &id).await["state"] == "rejected").await;
-    assert!(env.doc(&key, &id).await.to_string().contains("DV302"));
+    assert_eq!(env.doc(&key, &id).await["clearance"]["state"], "submitted");
+    let said = "SELECT count(*) FROM jobs WHERE done_at IS NULL AND last_error LIKE '%DV302%'";
+    assert_eq!(env.count(said).await, 1, "and the operator can see why");
+}
+
+/// MyInvois takes the document at the last attempt, and the worker ends before it has recorded the end of its job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_lost_at_the_last_attempt_does_not_fail_what_myinvois_has_taken() {
+    let (env, _irbm, key) = need_db!(malaysia("my_last_attempt").await);
+    let id = env.submit(&key, &malaysian(1), None).await.1["id"].as_str().unwrap().to_string();
+    let last = "UPDATE jobs SET attempts = max_attempts - 1 WHERE kind = 'clear'";
+    sqlx::query(last).execute(&env.st.db).await.unwrap();
+    let job = fiscenvo_asp::jobs::claim(&env.st, 16).await.unwrap().into_iter().find(|j| j.kind == "clear").unwrap();
+    assert_eq!(job.attempts, job.max);
+    fiscenvo_asp::myinvois::run(&env.st, &job).await;
+    assert_eq!(env.doc(&key, &id).await["clearance"]["state"], "submitted");
+    sqlx::query("UPDATE jobs SET locked_until = now() - interval '1 second' WHERE locked_until IS NOT NULL")
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    env.until("sent", async || env.doc(&key, &id).await["state"] == "sent").await;
 }
 
 /// Another system of the taxpayer has given another sale the same number, second and total: its validation is not ours.
@@ -962,7 +988,7 @@ async fn a_submission_that_the_database_forgot_is_found_again() {
 async fn the_validation_of_another_sale_is_never_taken_for_this_ones() {
     let (env, irbm, key) = need_db!(malaysia("my_twin").await);
     irbm.lock().unwrap().twin = true;
-    for (n, script) in [(1, "repeat of OTHER"), (2, "DV302")] {
+    for (n, script) in [(1, "repeat of OTHER"), (2, "DV302"), (3, "repeat of BUYER")] {
         irbm.lock().unwrap().script = [script].into();
         let (_, v) = env.submit(&key, &malaysian(n), None).await;
         let id = v["id"].as_str().unwrap();
@@ -1089,8 +1115,19 @@ async fn an_outage_that_nothing_got_through_costs_no_search() {
     line.set(Fault::None);
     let sent = "SELECT count(*) FROM documents WHERE direction = 'outbound' AND state = 'sent'";
     env.until("sent", async || env.count(sent).await == 3).await;
+    // Logged in as we are now, it is the submission that finds nobody there.
+    let (there, mut cfg) = (env.st.clone(), (*env.st.cfg).clone());
+    cfg.myinvois.as_mut().unwrap().api = "http://127.0.0.1:9".into();
+    env.st = AppState::with_pool(cfg, there.db.clone()).unwrap();
+    assert_eq!(env.submit(&key, &malaysian(4), None).await.0, 202);
+    for _ in 0..3 {
+        env.run_jobs().await;
+    }
+    assert_eq!(env.count(never_there).await, 1);
+    env.st = there;
+    env.until("sent", async || env.count(sent).await == 4).await;
     let a = irbm.lock().unwrap();
-    assert!(a.documents.len() == 3 && !a.calls.iter().any(|c| c == "search"), "{:?}", a.calls);
+    assert!(a.documents.len() == 4 && !a.calls.iter().any(|c| c == "search"), "{:?}", a.calls);
 }
 
 /// Three workers, and a MyInvois that takes a few requests a second and loses some answers.

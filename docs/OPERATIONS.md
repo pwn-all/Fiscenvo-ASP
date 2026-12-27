@@ -132,7 +132,7 @@ docker compose --env-file secrets/.env.dev --profile dev up --build
 `fiscenvo-asp migrate` applies the migrations under an advisory lock it polls, so several processes may start at
 once; one that waits logs "waiting for another process's migrations" every 10 s and gives up after 15 minutes
 (start it again once the other is done). Migrations of a later release are left alone, so the previous release
-still starts on the newer schema (a rolling upgrade, a rollback). Migrations 0010, 0012, 0015, 0016, 0018, 0026, 0028, 0029, 0031, 0033 and 0040 to 0042 build indexes (on `documents`, `clients`, `participants`, `jobs`) with
+still starts on the newer schema (a rolling upgrade, a rollback). Migrations 0010, 0012, 0015, 0016, 0018, 0026, 0028, 0029, 0031, 0033, 0040 to 0042 and 0044 build indexes (on `documents`, `clients`, `participants`, `jobs`) with
 `CREATE INDEX CONCURRENTLY`: writes go on, and the build waits for transactions older than itself (a long report
 query delays it). After applying schema migrations, `fiscenvo-asp migrate` runs idempotent bounded 5 000-row per-transaction online backfills for the PASR columns without holding any `ALTER TABLE` lock. 0011 and 0017 then swap indexes and check a foreign key with `lock_timeout` set (a lock they wait
 for longer than 5 s fails them; run `migrate` again). 0017 locks several tables in one transaction, so on a live
@@ -398,10 +398,10 @@ runs the in-process faults, `scripts/chaos.sh` the ones with real PostgreSQL and
 nothing accepted is lost or sent twice; clients get `503` with `Retry-After` and retry with their
 Idempotency-Key; peers get HTTP 503 and retry; jobs back off (30 s doubling to 6 h) and are taken over from dead
 workers when their leases expire; and when a receiver (an access point, corner 5, a client's webhook endpoint)
-answers again after an outage, what waits for it does not stay on its backoff schedule: each success makes the next two
+answers again after an outage, what waits for it does not stay on its backoff schedule: each success makes the next few
 due, so a backlog drains within moments, and a receiver that comes back weak is not knocked over again. Being woken so costs a
-job none of its attempts, and happens to it three times at most; a webhook endpoint that answers `429` or `503` with
-`Retry-After` is left alone that long (an hour at most).
+job none of its attempts, and each time that did not help the next is later (30 s, a minute, two and so on); a webhook endpoint
+that answers `429` or `503` with `Retry-After` is left alone that long (an hour at most).
 
 * **PostgreSQL down, restarting or failing over:** the API answers `503 unavailable` (also for writes that reach
   a standby after a failover), `/readyz` fails, the AS4 endpoint answers 503; workers retry. Nothing to do
@@ -434,7 +434,7 @@ job none of its attempts, and happens to it three times at most; a webhook endpo
 * **Registered, and not in the SML's DNS** (`asp_participants_unpublished`): once a day the leader looks up every participant
   registered in the SML and compares the SMP that DNS names with `SMP_PUBLIC_URL`. The workers' log names each one
   ("registered here, and the SML's DNS does not name our SMP for it") and what DNS shows; `SELECT value FROM participants WHERE
-  unpublished` lists them. Nobody can send to such a participant. `no SMP`: ask OpenPeppol's service desk (from 17 November to 8 December 2026 the SML confirmed
+  unpublished AND status = 'registered'` lists them. Nobody can send to such a participant. `no SMP`: ask OpenPeppol's service desk (from 17 November to 8 December 2026 the SML confirmed
   registrations that it never published). Another SMP: it moved to another provider; finish the migration (above) or
   ask the client. The number is that of the last check, so it goes down the day after the repair.
 * **A monthly Peppol report not sent** (`SELECT period, receiver, sent_at FROM peppol_reports ORDER BY period`): a period of the
