@@ -124,7 +124,8 @@ manifest digest before promoting any public tag. To deploy the exact manifest yo
   the country and the specifications, after the evidence. `GET /v1/lookup` takes `specification`.
 - **One message or document can take less, also with the default setting:** an unsigned AS4 message made of header lines took more
   than a gigabyte of memory; document checks run on as many threads as there are processors, however many requests wait or have
-  given up; a number may have more than 28 digits (Java writes 34) and is calculated with 28.
+  given up; a number may have more than 28 digits (Java writes 34) and is calculated with 28; a code or an identifier has at
+  most 4,096 bytes, an AS4 MessageId or SBDH InstanceIdentifier 512.
 - **A lost database host needs no restart, also with the default setting:** when PostgreSQL's host vanished without closing its
   connections (power, network, a failover to another host), workers waited for its answers for ever. They now give up and go
   on with the new one, and PostgreSQL ends the transactions of a service whose own host vanished after two leases instead of

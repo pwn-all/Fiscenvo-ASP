@@ -200,6 +200,24 @@ async fn evidence_that_does_not_exist_is_named() {
     assert_eq!(code, 400, "{v}");
 }
 
+/// Longer than an index of the database takes: "retry later" for ever, after a full check of the document each time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_identifier_that_cannot_be_stored_is_refused_for_good() {
+    let env = need_db!(setup("rg_long_id").await);
+    env.seller_and_buyer().await;
+    let peer = self_signed_credentials("POP000222");
+    let long = "x".repeat(6000);
+    let header = |id: &str| invoice_header(SELLER, BUYER, id);
+    for (h, msg, what) in [
+        (header(&Uuid::new_v4().to_string()), format!("{long}@x"), "MessageId"),
+        (header(&long), new_message_id(), "InstanceIdentifier"),
+    ] {
+        let (code, body) = env.as4_send(&peer, &h, &invoice(1), &msg).await;
+        assert!(code == 200 && body.contains("EBMS:0003") && body.contains(what), "{code} {body}");
+    }
+    assert_eq!(env.count("SELECT count(*) FROM documents").await, 0);
+}
+
 /// The same MessageId and the same envelope around another document: refused, never receipted (a receipt
 /// repeats the digests of what was sent, so it would sign for a document we do not hold).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

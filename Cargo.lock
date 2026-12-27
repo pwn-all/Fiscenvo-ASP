@@ -1011,6 +1011,7 @@ dependencies = [
  "chacha20poly1305",
  "criterion",
  "einvoice-xpath",
+ "einvoice-xpath-eval",
  "einvoice-xslt",
  "einvoice-xslt-exec",
  "flate2",

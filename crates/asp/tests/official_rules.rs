@@ -394,7 +394,8 @@ fn compare(s: &Sample, loaded: &rules::Rules, tmp: &Path) -> Tally {
     t
 }
 
-/// The rules' bound of work (`rules::MAX_WORK`) is for what no invoice has: one of thousands of lines is far from it.
+/// The rules' bound of work (`rules::MAX_WORK`) is for what no invoice has: one of 5 000 lines is as far from it as it should
+/// be for the largest that the parser takes, of four times as many, to stay below too.
 #[test]
 #[ignore = "downloads the official rules; run explicitly"]
 fn an_invoice_of_thousands_of_lines_is_read_by_every_rule() {
@@ -407,14 +408,21 @@ fn an_invoice_of_thousands_of_lines_is_read_by_every_rule() {
                 let close = "</cac:InvoiceLine>";
                 let start = xml.find("<cac:InvoiceLine>").unwrap();
                 let line = &xml[start..xml.find(close).unwrap() + close.len()];
+                // A period of its own (the rules look for the document's) and an end of line, as an ERP writes them.
+                let amount = "</cbc:LineExtensionAmount>";
+                let period = "<cac:InvoicePeriod><cbc:StartDate>2026-12-01</cbc:StartDate></cac:InvoicePeriod>";
+                let line = line.replacen(amount, &format!("{amount}{period}"), 1) + "\n";
                 let numbered = |n| line.replacen("ID>1<", &format!("ID>{n}<"), 1);
                 let after = &xml[xml.rfind(close).unwrap() + close.len()..];
                 let xml = format!("{}{}{after}", &xml[..start], (1..=5000).map(numbered).collect::<String>());
                 assert!(ubl::parse(&xml).is_ok() && xml.contains("ID>5000<"));
                 for release in rules::releases(s.spec(), s.self_billed) {
+                    let work = einvoice_xpath_eval::WorkLimit::from_here(0);
                     let found = loaded.check(s.spec(), s.self_billed, release.from, &xml).unwrap();
                     // Its totals are not those of its lines.
                     assert!(!found.is_empty() && found.iter().all(|v| v.rule != "asp-rules"), "{}: {found:?}", s.spec);
+                    let units = work.used();
+                    assert!(units < 500_000_000 / 4, "{} {}: {units} units of work", s.spec, release.version);
                 }
             });
         }

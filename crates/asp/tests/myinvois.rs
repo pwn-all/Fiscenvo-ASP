@@ -601,6 +601,12 @@ fn what_myinvois_would_miss_is_said_before_it_is_asked() {
         let of = format!("asp-myinvois-{rule}: ");
         assert!(found.iter().any(|f| f.starts_with(&of) && f.contains(mentions)), "{rule} {mentions}: {found:?}");
     }
+    // An extension may call anything an amount.
+    let ext = "urn:oasis:names:specification:ubl:schema:xsd:CommonExtensionComponents-2";
+    let total = format!(
+        "<ext:UBLExtensions xmlns:ext=\"{ext}\"><ext:UBLExtension><ext:ExtensionContent><x:Total xmlns:x=\"urn:x\" currencyID=\"MYR\">1,234.50</x:Total></ext:ExtensionContent></ext:UBLExtension></ext:UBLExtensions><cbc:CustomizationID>"
+    );
+    assert_eq!(mapped(&good.replacen("<cbc:CustomizationID>", &total, 1), &none), mapped(&good, &none));
     // Two IRBM types share a code of PINT MY: the client tells them apart.
     let original = "<cac:BillingReference><cac:InvoiceDocumentReference><cbc:ID>MY-0</cbc:ID><cbc:UUID>F9D425P6DS7D8IU</cbc:UUID></cac:InvoiceDocumentReference></cac:BillingReference><cac:AccountingSupplierParty>";
     let credit = good.replace(">380<", ">381<").replacen("<cac:AccountingSupplierParty>", original, 1);

@@ -1,5 +1,5 @@
 # Fiscenvo-ASP shortcuts (Docker required; see README.md).
-.PHONY: quickstart dev cluster test test-pgbouncer bench micro-bench interop interop-phoss interop-edelivery official pint-diff keda-kind bench-hosts prod down lint
+.PHONY: quickstart dev cluster test test-pgbouncer chaos upgrade-test bench micro-bench interop interop-phoss interop-edelivery official pint-diff keda-kind bench-hosts prod down lint
 
 quickstart:            ## dev PKI + secrets, build, start the dev stack, a sample invoice end to end, a demo partner and sandbox company
 	scripts/quickstart.sh
@@ -17,6 +17,12 @@ test:                  ## every suite with throw-away PostgreSQL and MinIO conta
 
 test-pgbouncer:        ## every suite through PgBouncer in transaction-pooling mode
 	TEST_PGBOUNCER=1 scripts/test.sh
+
+chaos:                 ## outages with real containers: PostgreSQL killed, frozen, its disk full; lost packets (needs sch_netem)
+	scripts/chaos.sh
+
+upgrade-test:          ## nodes replaced one by one under load, from the last release to this build and back
+	scripts/upgrade-test.sh
 
 keda-kind:             ## KEDA scales the workers out under a backlog and back in, on a local kind cluster
 	scripts/keda-kind.sh

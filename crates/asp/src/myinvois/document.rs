@@ -5,6 +5,7 @@
 //! Only what the tax authority asks for is submitted; the delivery details and the Incoterms, both optional there, are not.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 
 use peppol::cert::Credentials;
 use peppol::dsig::{b64, sha256};
@@ -107,15 +108,15 @@ fn group(name: &str, fields: Vec<Field>) -> Field {
 struct Mapping {
     currency: String,
     /// The tax of the lines so far by category and rate: before rounding, and as given (`Mapping::line_tax`).
-    taxed: RefCell<Vec<(String, Decimal, Decimal, Decimal)>>,
+    taxed: RefCell<BTreeMap<(String, Decimal), (Decimal, Decimal)>>,
     errors: RefCell<Vec<Violation>>,
 }
 
 impl Mapping {
     fn bad(&self, rule: &str, message: String) {
         let mut errors = self.errors.borrow_mut();
-        if !errors.iter().any(|e| e.message == message) {
-            errors.push(Violation { rule: format!("asp-myinvois-{rule}"), severity: "fatal", message });
+        if errors.len() < crate::rules::MAX_FINDINGS && !errors.iter().any(|e| e.message == message) {
+            errors.push(crate::ubl::fatal(&format!("asp-myinvois-{rule}"), message));
         }
     }
 
@@ -264,11 +265,7 @@ impl Mapping {
         let rate = percent.unwrap_or_default();
         let tax = net.unwrap_or_default().checked_mul(rate).unwrap_or_default() / Decimal::ONE_HUNDRED;
         let mut sums = self.taxed.borrow_mut();
-        let at = sums.iter().position(|s| s.0 == code && s.1 == rate).unwrap_or_else(|| {
-            sums.push((code.into(), rate, Decimal::ZERO, Decimal::ZERO));
-            sums.len() - 1
-        });
-        let (_, _, exact, given) = &mut sums[at];
+        let (exact, given) = sums.entry((code.into(), rate)).or_default();
         // A stated tax that is not this one rounded (its base may be left out) says nothing about the other lines.
         *exact += stated.filter(|s| (s - tax).abs() > Decimal::new(5, 3)).unwrap_or(tax);
         let tax = stated.unwrap_or_else(|| match cents(*exact) - *given {
@@ -304,11 +301,14 @@ impl Mapping {
             .or_else(|| Some(cents(given?.checked_mul(units)?.checked_div(base)?)))
             .or_else(|| price?.checked_mul(units).map(cents));
         let categories = l.all("Item/ClassifiedTaxCategory");
-        // The line's own reason of an exemption, before the document's.
-        let exempted = |code: &str| {
-            let own = categories.iter().find(|c| c.text("ID").as_deref() == Some(code));
-            own.and_then(|c| c.text("TaxExemptionReason")).or_else(|| exemption.clone())
-        };
+        // The line's own reason of an exemption (its first category of the code), before the document's.
+        let mut own = BTreeMap::new();
+        for c in &categories {
+            if let Some(code) = c.text("ID") {
+                own.entry(code).or_insert_with(|| c.text("TaxExemptionReason"));
+            }
+        }
+        let exempted = |code: &str| own.get(code).cloned().flatten().or_else(|| exemption.clone());
         let totals = self.stated(l);
         let by_unit = || {
             let what = format!("the tourism tax of line {id} by unit (its TaxTotal/TaxSubtotal with PerUnitAmount)");
@@ -442,8 +442,12 @@ pub fn build(xml: &str, tax_id: &str, hints: &Hints, now: OffsetDateTime) -> Res
         errors: Default::default(),
     };
 
-    // Far above any invoice, far below where sums of a document overflow.
-    let measured = |n: &NodeId| ["currencyID", "unitCode"].iter().any(|a| source.attr(*n, None, a).is_some());
+    // Far above any invoice, far below where sums of a document overflow. UBL's own fields only: an extension may give the
+    // attribute to anything.
+    let measured = |n: &NodeId| {
+        source.element(*n).is_some_and(|e| e.ns.as_deref() == Some(CBC))
+            && ["currencyID", "unitCode"].iter().any(|a| source.attr(*n, None, a).is_some())
+    };
     for n in (0..source.nodes.len()).filter(measured) {
         if crate::ubl::decimal(&source.text(n)).is_none_or(|v| v.abs() >= Decimal::from(10_000_000_000_000_000_u64)) {
             m.bad("number", format!("{} is a number too long for MyInvois", source.el(n).local));

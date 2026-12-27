@@ -45,10 +45,14 @@ fn empty<'s>() -> Iter<'s> {
 
 /// `fn:normalize-space`: XML whitespace trimmed, inner runs collapsed to one space.
 fn normalize_space(text: &str) -> String {
-    text.split([' ', '\t', '\r', '\n'])
-        .filter(|w| !w.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::with_capacity(text.len());
+    for word in text.split([' ', '\t', '\r', '\n']).filter(|w| !w.is_empty()) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 /// `fn:round` of a double, as `fn:substring` uses it.
@@ -491,7 +495,11 @@ impl<'a> Run<'a> {
     fn string_or_focus(&self, args: &[Expr], ctx: &Ctx, f: &str) -> Result<String> {
         match args.first() {
             Some(arg) => self.string_arg(arg, ctx, f, 0),
-            None => Ok(focus_item(ctx, f)?.string_value().into_owned()),
+            None => {
+                let text = focus_item(ctx, f)?.string_value().into_owned();
+                work(text.len() / 4);
+                Ok(text)
+            }
         }
     }
 
@@ -641,6 +649,7 @@ impl<'a> Run<'a> {
             &compiled
         };
         let text = input.unwrap_or_default();
+        work(text.len() / 2);
         Ok(match function {
             Builtin::Matches => boolean(regex.is_match(&text)),
             Builtin::Replace => {
@@ -655,6 +664,8 @@ impl<'a> Run<'a> {
                     .into_iter()
                     .map(|t| Item::Atomic(AtomicValue::String(t.to_owned())))
                     .collect();
+                // Each took a search of its own, and room.
+                work(3 * tokens.len());
                 from_vec(tokens)
             }
         })

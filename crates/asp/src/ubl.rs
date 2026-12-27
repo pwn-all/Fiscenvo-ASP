@@ -558,6 +558,16 @@ mod tests {
     }
 
     #[test]
+    fn codes_and_identifiers_are_short_and_free_text_is_not() {
+        let max = shape::MAX_CODE_BYTES;
+        let name = |n| INVOICE.replace("<cbc:Name>Falcon", &format!("<cbc:Name>{}", "F".repeat(n)));
+        assert!(parse(&name(100 * max)).is_ok());
+        let id = |n| INVOICE.replace("<cbc:CompanyID>100123456700003", &format!("<cbc:CompanyID>{}", "1".repeat(n)));
+        assert!(parse(&id(max)).is_ok());
+        assert!(parse(&id(max + 1)).unwrap_err()[0].message.contains("CompanyID is longer"));
+    }
+
+    #[test]
     fn totals_are_complete_in_the_document_currency_and_given_once() {
         // ibt-112 is mandatory; without it the sum check never ran.
         let no_inc = INVOICE.replace("<cbc:TaxInclusiveAmount currencyID=\"AED\">1050.00</cbc:TaxInclusiveAmount>", "");

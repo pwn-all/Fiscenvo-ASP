@@ -179,10 +179,10 @@ pub fn archives(enabled: &[&'static Spec]) -> BTreeMap<&'static str, &'static Ar
 /// A specification's releases, ready to run: the first day of each and its stylesheets.
 type Ready = Vec<(Date, Vec<Executable>)>;
 
-/// The most units of work (nodes read, expressions evaluated) that a stylesheet may take on a document: twice what an invoice
-/// of 20 000 lines needs. Some rules compare each element, or each digit of a number, with each other one: a number of
-/// 100 KB would keep a processor for half an hour.
-const MAX_WORK: u32 = if cfg!(test) { 1_000_000 } else { 1_000_000_000 };
+/// The most units of work (nodes read, expressions evaluated) that a stylesheet may take on a document: twice what all those
+/// of a specification take together on the largest invoice of ordinary lines that the parser reads (18 000 of them, PINT EU).
+/// Some rules compare each element, or each digit of a number, with each other one: this many units are 10 s at most.
+const MAX_WORK: u32 = if cfg!(test) { 1_000_000 } else { 500_000_000 };
 
 /// The rules a process has loaded.
 #[derive(Default)]
@@ -331,7 +331,7 @@ fn entry(zip: &[u8], name: &str) -> Result<String, String> {
 }
 
 /// As many findings as a client can use: they are stored, answered and sent on in the status message.
-const MAX_FINDINGS: usize = 100;
+pub(crate) const MAX_FINDINGS: usize = 100;
 /// A finding's text is collected this far (a value of the document can stand in it), and then cut to fit.
 const MAX_TEXT: usize = 8 * 1024;
 
@@ -508,6 +508,10 @@ mod tests {
             let refused = found(&many).pop().unwrap();
             assert!(refused.rule == "asp-rules" && refused.message.contains("units of work"), "{costly}: {refused:?}");
         }
+        // Each line asks for a period that the document has not: read from the index, not looked for among all of them.
+        let period = SHEET.replace("xs:decimal(.)", "count(for $y in //y return $y/../period/date)");
+        let found = rules(&[(NOW, &period)]).check(spec("pint-sg"), false, NOW, &elements(20_000)).unwrap();
+        assert!(found.iter().all(|v| v.rule == "F"), "{found:?}");
         // What costs far more than it reads.
         let check = |sheet: &str, xml: &str| rules(&[(NOW, sheet)]).check(spec("pint-sg"), false, NOW, xml).unwrap();
         let number = SHEET.replace("xs:decimal(.)", ". castable as xs:decimal");

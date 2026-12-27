@@ -252,7 +252,9 @@ async fn simulate_inbound(
         return Err(refuse(&st, c.client_id).await);
     }
     let unreadable = |m: String| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_document", m);
-    let (mut u, _) = ubl::parse(xml).map_err(|v| {
+    let owned = xml.to_string();
+    let read = st.compute(move || ubl::parse(&owned).map(|(u, _)| u)).await.map_err(ApiError::internal)?;
+    let mut u = read.map_err(|v| {
         unreadable(format!(
             "the document cannot be read: {}",
             v.iter().map(|x| format!("[{}] {}", x.rule, x.message)).collect::<Vec<_>>().join("; ")

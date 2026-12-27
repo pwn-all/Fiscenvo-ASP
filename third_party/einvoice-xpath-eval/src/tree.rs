@@ -227,9 +227,9 @@ pub struct Document {
     /// The texts that are not in `source`.
     text: String,
     /// The elements by expanded name, built by the second search for elements of a
-    /// name among many nodes ([`Document::elements_named`]).
+    /// name among many nodes ([`Document::listed`]).
     elements: OnceCell<ElementIndex>,
-    /// The searches [`Document::elements_named`] answered without the index.
+    /// The searches [`Document::listed`] answered without the index.
     searches: Cell<u32>,
     /// What kind of tree Saxon would hold: its `id()` and `generate-id()`.
     view: TreeView,
@@ -262,6 +262,8 @@ const INDEXED_SEARCH: u32 = 64;
 struct ElementIndex {
     names: Vec<IndexedName>,
     elements: Vec<u32>,
+    /// `elements` again, those of each name by their parents: the children of a name.
+    children: Vec<u32>,
 }
 
 /// A name of [`ElementIndex`].
@@ -510,17 +512,24 @@ impl Document {
         }
     }
 
-    /// The elements named `{namespace}local` among the nodes from `start` (included) to
-    /// `end` (excluded), in document order, read from an index of the document's
-    /// elements by name, which the second search of [`INDEXED_SEARCH`] nodes or more
-    /// builds. `None` when there is no index (yet): the caller searches the nodes.
-    pub(crate) fn elements_named(
+    /// The walk of the child, descendant or descendant-or-self axis of `node` to the
+    /// elements named `{namespace}local`, read from an index of the document's elements by
+    /// name, which the second search of [`INDEXED_SEARCH`] nodes or more builds. `None`
+    /// when there is no index (yet): the caller walks the axis.
+    pub(crate) fn listed(
         &self,
+        node: u32,
+        axis: NodeAxis,
         namespace: Option<&str>,
         local: &str,
-        start: u32,
-        end: u32,
-    ) -> Option<&[u32]> {
+    ) -> Option<Cursor> {
+        let (first_child, end) = self.descendant_range(node);
+        let (by_parent, start) = match axis {
+            NodeAxis::Child => (true, first_child),
+            NodeAxis::Descendant => (false, first_child),
+            NodeAxis::DescendantOrSelf => (false, node),
+            _ => return None,
+        };
         if end.saturating_sub(start) < INDEXED_SEARCH {
             return None;
         }
@@ -536,22 +545,37 @@ impl Document {
         };
         let hash = name_hash(namespace, local);
         let first = index.names.partition_point(|n| n.hash < hash);
-        let all = index.names[first..]
+        let named = index.names[first..]
             .iter()
             .take_while(|n| n.hash == hash)
             .find(|n| {
                 self.names.get(n.name as usize).is_some_and(|name| {
                     name.local == local && name.namespace.as_deref() == namespace
                 })
-            })
-            .and_then(|n| {
-                let start = n.start as usize;
-                index.elements.get(start..start + n.len as usize)
-            })
-            .unwrap_or_default();
-        let from = all.partition_point(|&i| i < start);
-        let to = all.partition_point(|&i| i < end);
-        all.get(from..to)
+            });
+        let Some(named) = named else {
+            return Some(Cursor::Done);
+        };
+        let block = named.start as usize..(named.start + named.len) as usize;
+        let (from, to) = if by_parent {
+            let all = &index.children[block];
+            let parent = |i: u32| self.record(i).parent;
+            (
+                all.partition_point(|&i| parent(i) < node),
+                all.partition_point(|&i| parent(i) <= node),
+            )
+        } else {
+            let all = &index.elements[block];
+            (
+                all.partition_point(|&i| i < start),
+                all.partition_point(|&i| i < end),
+            )
+        };
+        Some(Cursor::Listed {
+            by_parent,
+            next: named.start + from as u32,
+            end: named.start + to as u32,
+        })
     }
 
     /// The index of the elements by expanded name.
@@ -606,9 +630,19 @@ impl Document {
                 *next += 1;
             }
         }
+        let mut children = elements.clone();
+        for n in &names {
+            // Stable: the children of one parent stay in document order.
+            children[n.start as usize..(n.start + n.len) as usize]
+                .sort_by_key(|&i| self.record(i).parent);
+        }
         names.sort_by_key(|n| n.hash);
         names.shrink_to_fit();
-        ElementIndex { names, elements }
+        ElementIndex {
+            names,
+            elements,
+            children,
+        }
     }
 
     /// The first index after the attributes of the node at `index` and the first after
@@ -698,6 +732,13 @@ pub(crate) enum Cursor {
         next: u32,
         end: u32,
     },
+    /// The elements of a name: positions in [`ElementIndex::children`] or
+    /// [`ElementIndex::elements`].
+    Listed {
+        by_parent: bool,
+        next: u32,
+        end: u32,
+    },
     Ancestors {
         next: u32,
     },
@@ -746,6 +787,24 @@ impl Cursor {
                 // Skips the node's attributes (they directly follow an element).
                 *next = doc.record(index).first_child;
                 Some(index)
+            }
+            Self::Listed {
+                by_parent,
+                next,
+                end,
+            } => {
+                if *next >= *end {
+                    return None;
+                }
+                let index = doc.elements.get()?;
+                let list = if *by_parent {
+                    &index.children
+                } else {
+                    &index.elements
+                };
+                let found = list.get(*next as usize).copied();
+                *next += 1;
+                found
             }
             Self::Ancestors { next } => {
                 if *next == NONE {
@@ -2401,32 +2460,41 @@ mod tests {
         }
         xml.push_str("</r>");
         let doc = parse(&xml);
-        let scan = |start: u32, end: u32| -> Vec<u32> {
-            (start..end)
+        let walked = |node: u32, axis: NodeAxis, local: &str| -> Vec<u32> {
+            doc.cursor(node, axis)
+                .walk(&doc)
                 .filter(|&i| {
-                    doc.kind(i) == NodeKind::Element
-                        && doc.name(i).is_some_and(|n| {
-                            n.local == "e" && n.namespace.as_deref() == Some("urn:x")
-                        })
+                    doc.kind(i) == NodeKind::Element && doc.name(i).is_some_and(|n| n.local == local)
                 })
                 .collect()
         };
-        let (first, end) = doc.descendant_range(0);
+        let listed = |node: u32, axis: NodeAxis, local: &str| -> Option<Vec<u32>> {
+            let walk = doc.listed(node, axis, Some("urn:x"), local)?;
+            Some(walk.walk(&doc).collect())
+        };
         // The first search is answered without an index, the second builds it.
-        assert_eq!(doc.elements_named(Some("urn:x"), "e", first, end), None);
-        let all = doc.elements_named(Some("urn:x"), "e", first, end).unwrap();
-        assert_eq!(all, scan(first, end).as_slice());
-        assert_eq!(all.len(), 80);
-        // A range inside the document, and names it does not have.
-        let inner = doc.elements_named(Some("urn:x"), "e", 10, 200).unwrap();
-        assert_eq!(inner, scan(10, 200).as_slice());
-        assert_eq!(doc.elements_named(None, "e", first, end), Some(&[][..]));
-        assert_eq!(
-            doc.elements_named(Some("urn:x"), "zz", first, end),
-            Some(&[][..])
-        );
-        // Small ranges are searched.
-        assert_eq!(doc.elements_named(Some("urn:x"), "e", 10, 20), None);
+        assert_eq!(listed(0, NodeAxis::Descendant, "e"), None);
+        let axes = [
+            NodeAxis::Child,
+            NodeAxis::Descendant,
+            NodeAxis::DescendantOrSelf,
+        ];
+        // The document node and the document element; names it has and one it does not have.
+        for (node, axis, local) in [0, 1]
+            .into_iter()
+            .flat_map(|n| axes.map(|a| (n, a)))
+            .flat_map(|(n, a)| ["r", "e", "f", "g", "zz"].map(|l| (n, a, l)))
+        {
+            let of_index = listed(node, axis, local).unwrap();
+            assert_eq!(of_index, walked(node, axis, local), "{node} {axis:?} {local}");
+        }
+        assert_eq!(listed(1, NodeAxis::Descendant, "e").unwrap().len(), 80);
+        assert_eq!(listed(1, NodeAxis::Child, "e").unwrap().len(), 40);
+        assert!(doc.listed(1, NodeAxis::Child, None, "e").unwrap().walk(&doc).next().is_none());
+        // Other axes and small ranges are searched.
+        assert_eq!(listed(1, NodeAxis::FollowingSibling, "e"), None);
+        let inner = walked(1, NodeAxis::Child, "e")[7];
+        assert_eq!(listed(inner, NodeAxis::Child, "e"), None);
     }
 
     #[test]

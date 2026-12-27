@@ -21,7 +21,7 @@ the service (`/usr/local/bin/asp-api` …). Each refuses to start on a schema ol
 and on any inconsistent setting.
 
 A rolling upgrade: run `migrate` (migrations only add; the previous release keeps working on the new schema), then
-roll the services in any order. Migrations from 0009 on apply to a live database without long strong locks: each
+roll the services in any order (`make upgrade-test` does it under load from the last release, and back). Migrations from 0009 on apply to a live database without long strong locks: each
 sets `lock_timeout` (a migration that would queue behind a long transaction fails and is run again, instead of
 blocking every query), builds indexes on existing tables `CONCURRENTLY`, and adds foreign keys `NOT VALID` first;
 from 0019 on, a migration that runs in a transaction takes strong locks on one existing table at most, so it never

@@ -72,6 +72,32 @@ fn a_mime_part_of_nothing_but_header_lines_is_refused_before_it_is_taken_apart()
     assert!(bytes < 4096, "{bytes} bytes allocated");
 }
 
+#[test]
+fn a_document_for_myinvois_is_read_once_not_once_for_each_tax_of_a_line() {
+    // The official rules accept both in a second; the mapping looked through all categories for each tax (minutes of a
+    // processor at 28 000 of each), and told of every line what it misses (megabytes).
+    let build = |xml: &str| {
+        let now = time::macros::datetime!(2026-12-15 03:00 UTC);
+        fiscenvo_asp::myinvois::document::build(xml, "C2584563222", &Default::default(), now)
+    };
+    let good = common::fixture("invoice-my.xml");
+    let (i, j) =
+        (good.find("<cac:ClassifiedTaxCategory>").unwrap(), good.find("</cac:ClassifiedTaxCategory>").unwrap());
+    let category = &good[i..j + "</cac:ClassifiedTaxCategory>".len()];
+    let tax = "<cac:TaxSubtotal><cbc:TaxableAmount currencyID=\"MYR\">0.01</cbc:TaxableAmount><cbc:TaxAmount currencyID=\"MYR\">0</cbc:TaxAmount><cac:TaxCategory><cbc:ID>E</cbc:ID></cac:TaxCategory></cac:TaxSubtotal>";
+    let taxes = format!("<cac:TaxTotal>{}</cac:TaxTotal><cac:Item>", tax.repeat(2000));
+    let xml = good.replacen(category, &category.repeat(2000), 1).replacen("<cac:Item>", &taxes, 1);
+    let (out, bytes) = allocated_by(|| build(&xml));
+    assert!(out.unwrap_err().iter().any(|v| v.rule == "asp-myinvois-size"));
+    assert!(bytes < 128 * xml.len() as u64, "{} MiB allocated for {} KiB", bytes >> 20, xml.len() >> 10);
+
+    let (i, j) = (good.find("<cac:InvoiceLine>").unwrap(), good.rfind("</Invoice>").unwrap());
+    let line = &good[i..good.find("</cac:InvoiceLine>").unwrap() + "</cac:InvoiceLine>".len()];
+    let line = line.replace("listID=\"CG\"", "listID=\"HS\"");
+    let lines: String = (0..1000).map(|n| line.replacen("ID>1<", &format!("ID>{n}<"), 1)).collect();
+    assert_eq!(build(&format!("{}{lines}{}", &good[..i], &good[j..])).unwrap_err().len(), 100);
+}
+
 /// The fixture invoice with `content` as the content of its one extension.
 fn with_extension(content: &str) -> String {
     let ext = "urn:oasis:names:specification:ubl:schema:xsd:CommonExtensionComponents-2";

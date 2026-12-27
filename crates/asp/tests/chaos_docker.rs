@@ -1,6 +1,6 @@
 //! Faults that need the real thing, run by `scripts/chaos.sh` (Docker): PostgreSQL killed and started again
 //! under load (a crash, not a clean shutdown); PostgreSQL frozen (`docker pause`: every connection hangs, as in
-//! a network partition) for longer than a job lease; MinIO on a small tmpfs filling up until it refuses writes
+//! a network partition) for longer than a job lease; PostgreSQL's disk full; MinIO on a small tmpfs filling up until it refuses writes
 //! (`XMinioStorageFull`) and then freed; and lines on which the kernel itself loses, delays, doubles and reorders
 //! packets, or lets nothing through at all (`tc netem`). Each: no document lost or doubled, the client is told to
 //! retry, and everything recovers once the fault ends. Ignored unless run by the script (it names the containers).
@@ -263,6 +263,44 @@ async fn postgres_frozen_longer_than_a_lease_loses_and_doubles_nothing() {
     settled(&env, 30, 240).await;
     let _ = stop.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(20), task).await;
+}
+
+/// Something else fills PostgreSQL's disk: it refuses what needs room (53100), and stops when its journal finds none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs scripts/chaos.sh (Docker)"]
+async fn a_database_whose_disk_fills_up_loses_and_doubles_nothing() {
+    let pg = container("CHAOS_PG_CONTAINER").expect("CHAOS_PG_CONTAINER");
+    let disk = container("CHAOS_LINE_CONTAINER").expect("CHAOS_LINE_CONTAINER");
+    let env = need_db!(setup_with("dk_pg_full", |c| c.cluster.job_lease = Duration::from_secs(5)).await);
+    let ((_, a), _) = env.seller_and_buyer().await;
+    let (stop, task, w) = worker(&env).await;
+    let full = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        docker(&["exec", &disk, "sh", "-c", "dd if=/dev/zero of=/disk/filler bs=1M 2>/dev/null; true"]);
+        // Until a client is refused, and some time with the workers' own writes refused.
+        for i in 1000.. {
+            let (code, v) = env.submit(&a, &invoice(i), None).await;
+            if code == 503 {
+                break;
+            }
+            assert_eq!(code, 202, "{v}");
+        }
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        let up = docker(&["inspect", "-f", "{{.State.Running}}", &pg]);
+        docker(&["exec", &disk, "rm", "/disk/filler"]);
+        docker(&["start", &pg]);
+        up
+    };
+    let (ids, up) = tokio::join!(client(&env, &a, 1, 40), full);
+    assert_eq!(ids.len(), 40);
+    let n = env.count("SELECT count(*) FROM documents WHERE direction = 'outbound'").await;
+    settled(&env, n, 240).await;
+    let _ = stop.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(20), task).await;
+    eprintln!(
+        "{n} invoices, PostgreSQL still up: {up}, retried jobs: {}",
+        w.metrics.jobs_retried.load(Ordering::Relaxed)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

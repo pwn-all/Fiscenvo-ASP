@@ -518,8 +518,8 @@ mod tests {
             Some(Builtin::Current)
         );
         assert_eq!(
-            resolve(&fn_name("floor"), 1, false).unwrap_err().code(),
-            ErrorCode::Unsupported
+            resolve(&fn_name("floor"), 1, false).unwrap(),
+            Some(Builtin::Floor)
         );
         assert_eq!(Builtin::XsDecimal.name(), "xs:decimal");
         assert_eq!(Builtin::StringJoin.name(), "string-join");

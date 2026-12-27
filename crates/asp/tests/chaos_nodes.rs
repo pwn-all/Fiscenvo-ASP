@@ -4,6 +4,8 @@
 //! logs to a full disk (`/dev/full`) and has no usable temporary directory; with CHAOS_FAKETIME_LIB pointing at
 //! libfaketime, the joining node's clock runs two hours ahead (clock skew between replicas). Every invoice is
 //! accepted once, sent once, reported once per side; the dead node's jobs and leadership are taken over.
+//! And nodes replaced one by one under the same load: from the last release to this build and back, when
+//! ASP_OLD_BIN names the release's `fiscenvo-asp` (scripts/upgrade-test.sh), else a rolling restart.
 //!
 //! Needs DATABASE_URL_TEST (an asp_test_* database); skipped otherwise.
 
@@ -43,16 +45,40 @@ impl Drop for Node {
 
 #[derive(Default)]
 struct Quirks {
+    /// Another program than this build's.
+    bin: Option<String>,
     logs_to_full_disk: bool,
     clock_ahead: Option<String>,
 }
 
 /// One node with the test environment's keys (so the test's own helpers can create clients for it).
 fn node(db_url: &str, dir: &std::path::Path, ap_lb: &str, q: Quirks) -> Node {
-    let b64 = |b: [u8; 32]| base64::engine::general_purpose::STANDARD.encode(b);
     let (api, ap, ops) = (free_port(), free_port(), free_port());
+    let mut c = command(q.bin.as_deref().unwrap_or(BIN), db_url, dir, ap_lb, [api, ap, ops]);
+    if q.logs_to_full_disk {
+        // Every log write fails with ENOSPC; temporary files have nowhere to go.
+        c.stderr(std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap());
+        c.env("TMPDIR", "/nonexistent/asp-tmp");
+    } else {
+        c.stderr(Stdio::null());
+    }
+    if let Some(lib) = q.clock_ahead {
+        c.env("LD_PRELOAD", lib).env("FAKETIME", "+2h").env("FAKETIME_DONT_FAKE_MONOTONIC", "1");
+    }
+    let child = c.stdout(Stdio::null()).arg("serve").spawn().unwrap();
+    Node {
+        child,
+        api: format!("127.0.0.1:{api}").parse().unwrap(),
+        ap: format!("127.0.0.1:{ap}").parse().unwrap(),
+        ops: format!("http://127.0.0.1:{ops}"),
+    }
+}
+
+/// The program `bin` with a node's settings; its listeners on `ports` (client API, access point, operations).
+fn command(bin: &str, db_url: &str, dir: &std::path::Path, ap_lb: &str, [api, ap, ops]: [u16; 3]) -> Command {
+    let b64 = |b: [u8; 32]| base64::engine::general_purpose::STANDARD.encode(b);
     let path = |n: &str| dir.join(n).to_string_lossy().into_owned();
-    let mut c = Command::new(BIN);
+    let mut c = Command::new(bin);
     c.env_clear();
     for (k, v) in std::env::vars() {
         if k == "PATH" || k.starts_with("LLVM_") || k.starts_with("CARGO_LLVM_COV") {
@@ -88,24 +114,7 @@ fn node(db_url: &str, dir: &std::path::Path, ap_lb: &str, q: Quirks) -> Node {
         // Through PgBouncer: migrations reach the database itself.
         c.envs([("DATABASE_PGBOUNCER", "on".to_string()), ("DATABASE_DIRECT_URL", direct)]);
     }
-    c.stdout(Stdio::null());
-    if q.logs_to_full_disk {
-        // Every log write fails with ENOSPC; temporary files have nowhere to go.
-        c.stderr(std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap());
-        c.env("TMPDIR", "/nonexistent/asp-tmp");
-    } else {
-        c.stderr(Stdio::null());
-    }
-    if let Some(lib) = q.clock_ahead {
-        c.env("LD_PRELOAD", lib).env("FAKETIME", "+2h").env("FAKETIME_DONT_FAKE_MONOTONIC", "1");
-    }
-    let child = c.arg("serve").spawn().unwrap();
-    Node {
-        child,
-        api: format!("127.0.0.1:{api}").parse().unwrap(),
-        ap: format!("127.0.0.1:{ap}").parse().unwrap(),
-        ops: format!("http://127.0.0.1:{ops}"),
-    }
+    c
 }
 
 async fn wait_ready(n: &mut Node) {
@@ -128,12 +137,15 @@ async fn metric(n: &Node, name: &str) -> f64 {
     text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.trim().parse().ok()).unwrap_or(0.0)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_node_killed_under_load_loses_and_doubles_nothing_while_others_log_to_a_full_disk_or_run_ahead() {
-    let schema = "chn_kill";
-    // The test's own view of the database (clients, keys, checks) with the nodes' keys.
-    let env = need_db!(setup(schema).await);
-    let db_url = url_for(schema).unwrap().0;
+/// What the nodes share: their files, the load balancers in front of them, and corner 5.
+struct Site {
+    dir: std::path::PathBuf,
+    api_lb: Proxy,
+    ap_lb: Proxy,
+    c5: FakePeer,
+}
+
+async fn site() -> Site {
     let dir = std::env::temp_dir().join(format!("asp-nodes-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let (cert, key) = peppol::testpki::self_signed("POP000001");
@@ -158,39 +170,52 @@ async fn a_node_killed_under_load_loses_and_doubles_nothing_while_others_log_to_
         "0242:000773": { "url": format!("{c5_url}/as4"), "cert_pem": c5_cert },
     });
     std::fs::write(dir.join("directory.json"), directory.to_string()).unwrap();
-    let mut nodes = vec![
-        node(&db_url, &dir, &ap_lb.url(), Quirks::default()),
-        node(&db_url, &dir, &ap_lb.url(), Quirks { logs_to_full_disk: true, ..Default::default() }),
-    ];
-    for n in &mut nodes {
-        wait_ready(n).await;
-        api_lb.upstreams.lock().unwrap().push(n.api);
-        ap_lb.upstreams.lock().unwrap().push(n.ap);
-    }
-    let ((_, a), _) = env.seller_and_buyer().await;
+    Site { dir, api_lb, ap_lb, c5 }
+}
 
-    // A client submitting 60 invoices, six at a time, through the load balancer; it repeats a request with
-    // the same Idempotency-Key when the connection breaks or the answer is 5xx (docs/API.md).
-    const N: usize = 60;
-    let started = std::time::Instant::now();
-    let accepted = AtomicUsize::new(0);
-    let next = AtomicUsize::new(0);
+impl Site {
+    /// Sends the clients' and the access points' connections to `n` from now on.
+    fn add(&self, n: &Node) {
+        self.api_lb.upstreams.lock().unwrap().push(n.api);
+        self.ap_lb.upstreams.lock().unwrap().push(n.ap);
+    }
+
+    /// Takes `n` out of service as an orchestrator does: no new connections, then SIGTERM, then its end.
+    async fn retire(&self, mut n: Node) {
+        self.api_lb.upstreams.lock().unwrap().retain(|a| *a != n.api);
+        self.ap_lb.upstreams.lock().unwrap().retain(|a| *a != n.ap);
+        assert!(Command::new("kill").arg(n.child.id().to_string()).status().unwrap().success());
+        for _ in 0..200 {
+            if let Some(status) = n.child.try_wait().unwrap() {
+                assert!(status.success(), "the node ended with {status}");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the node did not end after SIGTERM");
+    }
+}
+
+/// Clients submitting the invoices `numbers`, six at a time, through the load balancer; a request is repeated with the same
+/// Idempotency-Key when the connection breaks or the answer is 5xx (docs/API.md).
+async fn submit_all(api: &str, key: &str, numbers: std::ops::RangeInclusive<usize>, accepted: &AtomicUsize) {
+    let (next, last, count) = (AtomicUsize::new(*numbers.start()), *numbers.end(), numbers.clone().count());
     let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
     let client = async |_: usize| {
         let mut ids = vec![];
         loop {
             let i = next.fetch_add(1, Ordering::SeqCst);
-            if i >= N {
+            if i > last {
                 return ids;
             }
-            let (xml, idem) = (invoice(i as u32 + 1), Uuid::new_v4().to_string());
+            let (xml, idem) = (invoice(i as u32), Uuid::new_v4().to_string());
             let mut tries = 0;
             loop {
                 tries += 1;
                 assert!(tries < 300, "invoice {i} never accepted");
                 let r = http
-                    .post(format!("{}/v1/documents", api_lb.url()))
-                    .bearer_auth(&a)
+                    .post(format!("{api}/v1/documents"))
+                    .bearer_auth(key)
                     .header("Content-Type", "application/xml")
                     .header("Idempotency-Key", &idem)
                     .body(xml.clone())
@@ -211,6 +236,66 @@ async fn a_node_killed_under_load_loses_and_doubles_nothing_while_others_log_to_
             }
         }
     };
+    let mut ids = futures_util::future::join_all((0..6).map(client)).await.concat();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), count, "every invoice accepted, each once");
+}
+
+async fn count(db: &sqlx::PgPool, sql: &str) -> i64 {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_string())).fetch_one(db).await.unwrap()
+}
+
+/// Until `n` invoices are sent and reported; then that each was so exactly once, whatever ran twice on the wire.
+async fn settled(db: &sqlx::PgPool, n: i64, c5: &FakePeer) {
+    let until = std::time::Instant::now() + Duration::from_secs(240);
+    loop {
+        let done = count(db, "SELECT count(*) FROM documents WHERE direction = 'outbound' AND state IN ('sent', 'delivered') AND fta_state = 'accepted'").await == n
+            && count(db, "SELECT count(*) FROM documents WHERE direction = 'inbound' AND fta_state = 'accepted'").await == n
+            && count(db, "SELECT count(*) FROM jobs WHERE kind IN ('send', 'report') AND done_at IS NULL").await == 0;
+        if done {
+            break;
+        }
+        assert!(std::time::Instant::now() < until, "the nodes did not finish the work");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(count(db, "SELECT count(*) FROM documents WHERE direction = 'outbound'").await, n);
+    assert_eq!(count(db, "SELECT count(*) FROM documents WHERE direction = 'inbound'").await, n);
+    assert_eq!(count(db, "SELECT count(*) FROM document_events WHERE state = 'sent'").await, n);
+    assert_eq!(count(db, "SELECT count(*) FROM (SELECT document_id, state FROM document_events WHERE state IN ('sent', 'fta_reported', 'fta_accepted', 'validated', 'received') GROUP BY 1, 2 HAVING count(*) > 1) t").await, 0);
+    assert_eq!(
+        count(db, "SELECT count(*) FROM transmissions WHERE direction = 'tx' AND doctype LIKE '%Invoice-2%'").await,
+        n
+    );
+    let tdds = c5.received.lock().unwrap().iter().filter(|s| s.contains("TaxData")).count();
+    assert_eq!(tdds as i64, 2 * n, "corner 5 has each report once");
+    assert_eq!(
+        count(db, "SELECT count(*) FROM jobs WHERE last_error IS NOT NULL AND attempts >= max_attempts").await,
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_killed_under_load_loses_and_doubles_nothing_while_others_log_to_a_full_disk_or_run_ahead() {
+    let schema = "chn_kill";
+    // The test's own view of the database (clients, keys, checks) with the nodes' keys.
+    let env = need_db!(setup(schema).await);
+    let db_url = url_for(schema).unwrap().0;
+    let site = site().await;
+    let Site { dir, api_lb, ap_lb, .. } = &site;
+    let mut nodes = vec![
+        node(&db_url, dir, &ap_lb.url(), Quirks::default()),
+        node(&db_url, dir, &ap_lb.url(), Quirks { logs_to_full_disk: true, ..Default::default() }),
+    ];
+    for n in &mut nodes {
+        wait_ready(n).await;
+        site.add(n);
+    }
+    let ((_, a), _) = env.seller_and_buyer().await;
+
+    const N: usize = 60;
+    let started = std::time::Instant::now();
+    let accepted = AtomicUsize::new(0);
     let chaos = async {
         while accepted.load(Ordering::SeqCst) < N / 3 {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -220,52 +305,23 @@ async fn a_node_killed_under_load_loses_and_doubles_nothing_while_others_log_to_
         nodes[0].child.wait().unwrap();
         let lib = std::env::var("CHAOS_FAKETIME_LIB").ok().filter(|p| std::path::Path::new(p).exists());
         let skewed = lib.is_some();
-        let mut joined = node(&db_url, &dir, &ap_lb.url(), Quirks { clock_ahead: lib, ..Default::default() });
+        let mut joined = node(&db_url, dir, &ap_lb.url(), Quirks { clock_ahead: lib, ..Default::default() });
         wait_ready(&mut joined).await;
-        api_lb.upstreams.lock().unwrap().push(joined.api);
-        ap_lb.upstreams.lock().unwrap().push(joined.ap);
+        site.add(&joined);
         (joined, skewed)
     };
-    let (results, (joined, skewed)) = tokio::join!(futures_util::future::join_all((0..6).map(client)), chaos);
-    let mut ids: Vec<String> = results.into_iter().flatten().collect();
-    ids.sort();
-    ids.dedup();
-    assert_eq!(ids.len(), N, "every invoice accepted, each once");
+    let api = api_lb.url();
+    let ((), (joined, skewed)) = tokio::join!(submit_all(&api, &a, 1..=N, &accepted), chaos);
     nodes.push(joined);
 
-    let n = N as i64;
     let accepted_all = started.elapsed();
-    let until = std::time::Instant::now() + Duration::from_secs(240);
-    loop {
-        let done = env.count("SELECT count(*) FROM documents WHERE direction = 'outbound' AND state IN ('sent', 'delivered') AND fta_state = 'accepted'").await == n
-            && env.count("SELECT count(*) FROM documents WHERE direction = 'inbound' AND fta_state = 'accepted'").await == n
-            && env.count("SELECT count(*) FROM jobs WHERE kind IN ('send', 'report') AND done_at IS NULL").await == 0;
-        if done {
-            break;
-        }
-        assert!(std::time::Instant::now() < until, "the surviving nodes did not finish the work");
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
+    let db = &env.st.db;
+    settled(db, N as i64, &site.c5).await;
     eprintln!(
         "{N} invoices with a node killed: all accepted after {accepted_all:?}, all sent and FTA-accepted after {:?}, \
          {} jobs taken over from the dead node",
         started.elapsed(),
         env.count("SELECT coalesce(sum(reclaims), 0)::bigint FROM jobs").await
-    );
-    // Exactly once, whatever ran twice on the wire.
-    assert_eq!(env.count("SELECT count(*) FROM documents WHERE direction = 'outbound'").await, n);
-    assert_eq!(env.count("SELECT count(*) FROM documents WHERE direction = 'inbound'").await, n);
-    assert_eq!(env.count("SELECT count(*) FROM document_events WHERE state = 'sent'").await, n);
-    assert_eq!(env.count("SELECT count(*) FROM (SELECT document_id, state FROM document_events WHERE state IN ('sent', 'fta_reported', 'fta_accepted', 'validated', 'received') GROUP BY 1, 2 HAVING count(*) > 1) t").await, 0);
-    assert_eq!(
-        env.count("SELECT count(*) FROM transmissions WHERE direction = 'tx' AND doctype LIKE '%Invoice-2%'").await,
-        n
-    );
-    let tdds = c5.received.lock().unwrap().iter().filter(|s| s.contains("TaxData")).count();
-    assert_eq!(tdds as i64, 2 * n, "corner 5 has each report once");
-    assert_eq!(
-        env.count("SELECT count(*) FROM jobs WHERE last_error IS NOT NULL AND attempts >= max_attempts").await,
-        0
     );
     // A live leader among the survivors.
     assert_eq!(env.count("SELECT count(*) FROM leader_leases WHERE name = 'periodic' AND expires_at > now()").await, 1);
@@ -282,4 +338,72 @@ async fn a_node_killed_under_load_loses_and_doubles_nothing_while_others_log_to_
     } else {
         eprintln!("CHAOS_FAKETIME_LIB not set: the joining node's clock was not skewed");
     }
+}
+
+/// An operator's upgrade as docs/DEPLOYMENT.md describes it, and the way back, each under load: the old nodes serve while the
+/// new release migrates the database, then one node after the other is replaced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nodes_replaced_one_by_one_under_load_lose_and_double_nothing() {
+    let schema = "chn_upgrade";
+    let (db_url, _) = need_db!(fresh(schema).await);
+    let site = site().await;
+    let old = std::env::var("ASP_OLD_BIN").ok().filter(|b| !b.is_empty()).unwrap_or(BIN.into());
+    let start =
+        |bin: &str| node(&db_url, &site.dir, &site.ap_lb.url(), Quirks { bin: Some(bin.into()), ..Default::default() });
+    let run = |bin: &str, args: &[&str]| {
+        let out = command(bin, &db_url, &site.dir, &site.ap_lb.url(), [free_port(), free_port(), free_port()])
+            .args(args)
+            .output();
+        let out = out.unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().lines().last().unwrap_or_default().to_string()
+    };
+    run(&old, &["migrate"]);
+    let mut nodes = vec![start(&old), start(&old)];
+    for n in &mut nodes {
+        wait_ready(n).await;
+        site.add(n);
+    }
+    let api = site.api_lb.url();
+    let http = reqwest::Client::new();
+    let mut keys = vec![];
+    for (client, identifier) in [("Falcon Trading", SELLER), ("Oasis Retail", BUYER)] {
+        let id = run(&old, &["client-create", client]);
+        let key = run(&old, &["key-create", &id]);
+        let body = json!({ "identifier": identifier, "name": client });
+        let v = http.post(format!("{api}/v1/participants")).bearer_auth(&key).json(&body).send().await.unwrap();
+        let v: serde_json::Value = v.json().await.unwrap();
+        run(&old, &["participant-verify", v["id"].as_str().unwrap()]);
+        keys.push(key);
+    }
+    let db = connect(&db_url).await;
+    while count(&db, "SELECT count(*) FROM participants WHERE status = 'registered'").await < 2 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    const N: usize = 60;
+    let mut submitted = 0;
+    // There, and back again: the old release on the new one's database.
+    for bin in [BIN, &old] {
+        let accepted = AtomicUsize::new(0);
+        let replacing = async {
+            while accepted.load(Ordering::SeqCst) < 5 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            run(BIN, &["migrate"]);
+            for n in std::mem::take(&mut nodes) {
+                let mut next = start(bin);
+                wait_ready(&mut next).await;
+                site.add(&next);
+                nodes.push(next);
+                site.retire(n).await;
+            }
+        };
+        tokio::join!(submit_all(&api, &keys[0], submitted + 1..=submitted + N, &accepted), replacing);
+        submitted += N;
+        settled(&db, submitted as i64, &site.c5).await;
+    }
+    // What either release stored, the other reads.
+    let list = http.get(format!("{api}/v1/documents?limit=200")).bearer_auth(&keys[0]).send().await.unwrap();
+    let list: serde_json::Value = list.json().await.unwrap();
+    assert_eq!(list["items"].as_array().map(Vec::len), Some(submitted));
 }

@@ -225,6 +225,13 @@ async fn handle(
     payload: &str,
 ) -> Result<Option<uuid::Uuid>, Answer> {
     let m = &inbound.meta;
+    // No access point's are this long, and the database's indexes take little more: refused for good, not "later".
+    for (what, id) in [("MessageId", &m.message_id), ("InstanceIdentifier", &h.instance_id)] {
+        if id.len() > crate::ubl::MAX_HEADER_ID_BYTES {
+            let max = crate::ubl::MAX_HEADER_ID_BYTES;
+            return Err(Answer::Refuse(EbmsError::value_inconsistent(format!("{what} is longer than {max} bytes"))));
+        }
+    }
     // Peppol AS4 profile §4.6 and CEF 4.2: the ebMS header must say what the SBDH says.
     let (c1, c4) = match partner {
         Some(_) => (edelivery::participant(&m.original_sender), edelivery::participant(&m.final_recipient)),

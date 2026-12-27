@@ -6,7 +6,7 @@
 //!
 //! Refused outright: DOCTYPE (so no external entities and no entity expansion), processing instructions after
 //! the XML declaration, any encoding but UTF-8, undeclared prefixes, duplicate attributes, characters outside
-//! the XML `Char` production, nesting deeper than [`MAX_DEPTH`] and more than [`MAX_NODES`] nodes.
+//! the XML `Char` production, nesting deeper than [`MAX_DEPTH`] and more than [`MAX_NODES`] nodes or attributes.
 
 use std::sync::Arc;
 
@@ -210,6 +210,7 @@ impl Document {
         let mut root = None;
         let mut seen_markup = false;
         let mut decls_total = 0usize;
+        let mut attrs_total = 0usize;
         loop {
             let start = reader.buffer_position() as usize + offset;
             let ev = reader.read_event().map_err(|e| capped(format!("{e} at byte {}", reader.error_position())))?;
@@ -275,6 +276,11 @@ impl Document {
                     decls_total += ns_decls.len();
                     if decls_total > MAX_NS_DECLS {
                         return err("too many namespace declarations");
+                    }
+                    // An attribute costs as much as a node.
+                    attrs_total += raw_attrs.len();
+                    if attrs_total > max_nodes {
+                        return err("too many attributes");
                     }
                     let id = nodes.len();
                     room(&nodes, max_nodes)?;
@@ -723,6 +729,10 @@ mod tests {
         // Refused by the scan before any node is built; end tags are no nodes and do not count.
         assert!(Document::parse_limited("<r><a></a><a></a></r>", 3).is_ok());
         assert!(Document::parse_limited("<r><a/><a/><a/></r>", 3).is_err());
+        // The attributes of all elements have a budget of their own, as large.
+        assert!(Document::parse_limited("<r><a b='1' c='2'/><a b='1'/></r>", 3).is_ok());
+        let err = Document::parse_limited("<r><a b='1' c='2'/><a b='1' c='2'/></r>", 3).unwrap_err();
+        assert!(err.0.contains("too many attributes"), "{err}");
     }
 
     #[test]

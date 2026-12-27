@@ -312,9 +312,9 @@ the cases the current release refuses for ibr-co-14).
      for each specification and release a valid document and every one-step damage of it, 47,318 documents and 1,087
      different rules on 2026-12-27, no difference; and exchanges documents of every specification end to end.
    * Rules that stop with a type error on a document of a valid structure (Saxon-HE does too) refuse it
-     (`asp-rules`), and so do those that take more work than twice that of an invoice of 20,000 lines (some rules compare
-     each element, or each digit of a number, with each other one; `rules::MAX_WORK` counts work, not time, so the verdict
-     is the same on every machine); a failure of the engine itself is no verdict (`503`).
+     (`asp-rules`), and so do those that take more work than twice that of the largest invoice of ordinary lines (some rules
+     compare each element, or each digit of a number, with each other one; `rules::MAX_WORK` counts work, not time, so the
+     verdict is the same on every machine); a failure of the engine itself is no verdict (`503`).
 6. **Submission policy** (`ubl::submission_endpoints`, outbound only), stricter than the profile on purpose. PINT AE:
    the sender is a registered UAE participant (`0235:` and the 10-digit TIN); the receiver is one too, a Peppol
    participant of another country, or a MoF predefined endpoint (the last two not for self-billing). Any other
