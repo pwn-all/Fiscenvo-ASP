@@ -156,8 +156,8 @@ copied from: leave it out. The samples of PINT OM 1.0.1 have such ones; those of
 
 ## Retrying safely
 
-Send an `Idempotency-Key` with every submission (Fiscenvo sends the document's UUID). A `503`, a `502` or `504`
-from a load balancer, a timeout or a broken connection are temporary: repeat the request with the same key and
+Send an `Idempotency-Key` with every submission (ASCII, at most 200 bytes; Fiscenvo sends the document's UUID). A `503`, a
+`408`, a `502` or `504` from a load balancer, a timeout or a broken connection are temporary: repeat the request with the same key and
 body, back off, and honour `Retry-After`. A repeat that reaches a stored submission gets `200` with that document,
 never a second one (`422` with its view when it was refused, as the first answer said); concurrent repeats get
 the same document. The same key with another body is `409`: a corrected document needs a key of its own, also where it keeps its
@@ -171,12 +171,17 @@ UBL, then `POST /v1/documents/{id}/acknowledge`: the sender's access point then 
 the receiver has it"). Without an acknowledgement it gets `AB` after 5 minutes (`MLS_GRACE_SECONDS`, default `300` s).
 The sender of a document of another specification than PINT AE gets neither unless it asked for them.
 
+A sender can send the same document twice, each time in a new envelope: that is a valid transmission in Peppol, so you get both.
+When an earlier document from the same seller has the same kind, number and UUID (without a UUID: the same issue date), the later
+one has an event `note` with "the same document was received before" and the `id` of the first. Look for it before you book.
+
 ## Participants
 
 A company sends and receives as a Peppol participant: `0235:` and the first 10 digits of its TRN. Claim it with
 `POST /v1/participants`; the operator checks that the company owns the TIN, then the participant is registered in
 our SMP and the Peppol SML (in Malaysia, Oman, Singapore and Slovakia at the national SMP; `status_detail` says what a `pending`
-one waits for). Only a `registered` participant sends and receives. `GET /v1/lookup` tells whether a
+one waits for). Only a `registered` participant sends and receives; one that a national SMP publishes receives as long as the
+network finds it here, also while it is `pending` or `deleting`. `GET /v1/lookup` tells whether a
 receiver can get a document of the operator's first specification over Peppol (PINT AE by default), and at which access
 point; name another one the operator exchanges with `specification`.
 

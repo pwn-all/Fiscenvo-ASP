@@ -132,10 +132,10 @@ async fn an_object_moved_or_altered_in_the_store_never_opens() {
     raw[last] ^= 1;
     bucket.put(&key, raw).await.unwrap();
     assert_eq!(env.get(&ko, &format!("/v1/documents/{b}/xml")).await.0, 503);
-    // A missing object is an error, never an empty document.
+    // A missing object is an error (the store may be behind), never an empty document.
     bucket.delete(&key).await.unwrap();
     assert!(matches!(bucket.get(&key).await, Err(S3Error::NotFound)));
-    assert_eq!(env.get(&ko, &format!("/v1/documents/{b}/xml")).await.0, 500);
+    assert_eq!(env.get(&ko, &format!("/v1/documents/{b}/xml")).await.0, 503);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

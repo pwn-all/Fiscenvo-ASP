@@ -5,7 +5,7 @@
 //! old rows).
 
 use crate::config::BlobStore;
-use crate::crypto::Vault;
+use crate::crypto::{Vault, VaultError};
 use crate::s3::{Bucket, S3Error};
 
 #[derive(Clone)]
@@ -16,10 +16,11 @@ pub enum Blobs {
 
 #[derive(Debug, thiserror::Error)]
 pub enum BlobError {
-    /// The store could not be reached: try again later.
+    /// The store could not be reached, does not have the object (a copy may lag behind the database), or this replica does not
+    /// have the key yet: try again later.
     #[error("{0}")]
     Unavailable(String),
-    /// The data is gone or cannot be opened.
+    /// The data cannot be opened.
     #[error("{0}")]
     Corrupt(String),
 }
@@ -58,7 +59,12 @@ impl Blobs {
     /// pointer (whatever store is configured now).
     pub async fn get(&self, vault: &Vault, ctx: &str, column: &[u8]) -> Result<Vec<u8>, BlobError> {
         let sealed = match column.strip_prefix(POINTER) {
-            None => return vault.open(ctx, column).map_err(|e| BlobError::Corrupt(e.to_string())),
+            None => {
+                return vault.open(ctx, column).map_err(|e| match e {
+                    VaultError::UnknownKey => BlobError::Unavailable(e.to_string()),
+                    VaultError::Damaged => BlobError::Corrupt(e.to_string()),
+                });
+            }
             Some(key) => {
                 let Blobs::S3(b) = self else {
                     return Err(BlobError::Unavailable(
@@ -67,7 +73,7 @@ impl Blobs {
                 };
                 let key = std::str::from_utf8(key).map_err(|_| BlobError::Corrupt("bad object pointer".into()))?;
                 b.get(key).await.map_err(|e| match e {
-                    S3Error::NotFound => BlobError::Corrupt(format!("object {key} is missing")),
+                    S3Error::NotFound => BlobError::Unavailable(format!("object {key} is missing")),
                     e => BlobError::Unavailable(e.to_string()),
                 })?
             }
@@ -77,7 +83,7 @@ impl Blobs {
         // a proxy in front of it answering 200 with something else is far likelier, so it is retried.
         vault
             .open(ctx, &sealed)
-            .map_err(|_| BlobError::Unavailable("the object store returned an object that does not open".into()))
+            .map_err(|e| BlobError::Unavailable(format!("the object store returned an object that does not open: {e}")))
     }
 
     pub async fn get_string(&self, vault: &Vault, ctx: &str, column: &[u8]) -> Result<String, BlobError> {

@@ -279,6 +279,36 @@ async fn a_participant_of_another_national_smp_counts_once_the_network_finds_it_
     env.until("deleted", async || row(&env, id).await.0 == "deleted").await;
 }
 
+/// The network finds a participant here before our own record says so, and as long as its removal waits at the national SMP.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_arrives_while_a_national_smp_publishes_or_removes_a_participant_is_taken() {
+    let env = need_db!(setup_with("smp_early", international().await).await);
+    let (client, _) = env.client("Bratislava", ALL).await;
+    let value = SLOVAK.buyer.endpoint;
+    let id = env.registered(client, value).await;
+    let peer = peppol::testpki::self_signed_credentials("POP000222");
+    let (document_type, process) = SLOVAK.spec().document_type(fiscenvo_asp::ubl::Kind::Invoice, false).unwrap();
+    for (status, taken) in
+        [("pending", true), ("registered", true), ("deleting", true), ("unverified", false), ("deleted", false)]
+    {
+        sqlx::query("UPDATE participants SET status = $2, specifications = '{bis-billing-3}' WHERE id = $1")
+            .bind(id)
+            .bind(status)
+            .execute(&env.st.db)
+            .await
+            .unwrap();
+        let mut h = invoice_header(SLOVAK.seller.endpoint, value, &uuid::Uuid::new_v4().to_string());
+        (h.document_type, h.process) = (document_type.clone(), process.clone());
+        let xml = SLOVAK.document(fiscenvo_asp::ubl::Kind::Invoice, 1).unwrap();
+        let (_, answer) = env.as4_send(&peer, &h, &xml, &new_message_id()).await;
+        assert_eq!(
+            (answer.contains("eb:Receipt"), answer.contains("PEPPOL:NOT_SERVICED")),
+            (taken, !taken),
+            "{status}: {answer}"
+        );
+    }
+}
+
 /// The answer to a removal was lost, and the taxpayer has another provider since.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_repeated_removal_leaves_the_next_providers_registration_alone() {

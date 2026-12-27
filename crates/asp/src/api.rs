@@ -187,6 +187,19 @@ async fn json_errors(st: &AppState, body: Bytes, violations: Vec<ubl::Violation>
     tokio::task::spawn_blocking(move || json_doc::errors(&body, &violations, version)).await.unwrap_or(fallback)
 }
 
+/// The Idempotency-Key of a request. One that cannot be used is refused: a client whose key was ignored would learn it only
+/// from the answer to a repeat, when it is too late.
+pub(crate) fn idempotency_key(headers: &HeaderMap) -> ApiResult<Option<&str>> {
+    let Some(key) = headers.get("Idempotency-Key") else { return Ok(None) };
+    let key = key.to_str().map(str::trim).map_err(|_| {
+        ApiError::bad_request("Idempotency-Key may have ASCII characters only, for example the document's UUID")
+    })?;
+    if key.len() > 200 {
+        return Err(ApiError::bad_request("Idempotency-Key is too long"));
+    }
+    Ok(Some(key).filter(|k| !k.is_empty()))
+}
+
 async fn submit(
     State(st): State<AppState>,
     c: Caller,
@@ -196,10 +209,7 @@ async fn submit(
 ) -> ApiResult<Response> {
     c.require("documents:write")?;
     let json = is_json(&headers, &body)?;
-    let key = headers.get("Idempotency-Key").and_then(|v| v.to_str().ok()).map(str::trim).filter(|k| !k.is_empty());
-    if key.is_some_and(|k| k.len() > 200) {
-        return Err(ApiError::bad_request("Idempotency-Key is too long"));
-    }
+    let key = idempotency_key(&headers)?;
     let (created, view) = if json {
         let prepared = match prepare_json(&st, &body).await? {
             Ok(p) => p,
@@ -377,7 +387,9 @@ async fn list(State(st): State<AppState>, c: Caller, Params(q): Params<ListQuery
         (day(q.issued_from.as_deref(), "issued_from")?, day(q.issued_to.as_deref(), "issued_to")?);
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     // One query for the whole page (from the read replica when there is one: a document submitted a moment ago
-    // may show up a moment later).
+    // may show up a moment later). What is not acknowledged yet comes from the primary: a client that acknowledges and asks
+    // again would get a document twice from a replica that is behind, and book it twice.
+    let db = if q.acknowledged == Some(false) { &st.db } else { &st.read_db };
     let rows: Vec<pipeline::ViewRow> = sqlx::query_as(concat!(
         "SELECT ",
         crate::view_columns!(),
@@ -402,7 +414,7 @@ async fn list(State(st): State<AppState>, c: Caller, Params(q): Params<ListQuery
     .bind(&q.number)
     .bind(issued_from)
     .bind(issued_to)
-    .fetch_all(&st.read_db)
+    .fetch_all(db)
     .await?;
     let items = rows.into_iter().map(|r| pipeline::view_json(&st, r)).collect::<ApiResult<Vec<_>>>()?;
     let next = items.last().and_then(|v| v["created_at"].as_str()).map(str::to_string);
@@ -989,7 +1001,8 @@ async fn lookup(State(st): State<AppState>, c: Caller, Params(q): Params<LookupQ
                     "certificate": { "subject": ep.cert.subject(), "issuer": ep.cert.issuer(),
                                      "serial": ep.cert.serial_decimal(), "not_before": at(from), "not_after": at(to) } })
         }
-        Err(SendError::Permanent(m) | SendError::Unregistered(m)) => {
+        // A certificate that has lapsed too: documents wait for a new one, and the client hears why.
+        Err(SendError::Permanent(m) | SendError::Unregistered(m) | SendError::Lapsed(m)) => {
             json!({ "participant": p.value, "reachable": false, "reason": m })
         }
         Err(e) => {

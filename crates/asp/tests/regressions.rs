@@ -266,6 +266,32 @@ async fn a_document_resent_under_a_new_message_id_gets_a_receipt_not_a_database_
     assert_eq!(env.count("SELECT count(*) FROM documents WHERE direction = 'inbound'").await, 1);
 }
 
+/// A sender's software that sends an invoice again in a new envelope: a valid transmission, delivered, and told to the client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invoice_received_again_in_a_new_envelope_names_the_first() {
+    let env = need_db!(setup("reg_rx_again").await);
+    let (_, (_, key)) = env.seller_and_buyer().await;
+    let peer = self_signed_credentials("POP000222");
+    let xml = invoice(1);
+    // Two more of the same, and one with the same number that is another document (another UUID).
+    for xml in [&xml, &xml, &xml, &invoice(1)] {
+        let h = invoice_header(SELLER, BUYER, &Uuid::new_v4().to_string());
+        let (_, body) = env.as4_send(&peer, &h, xml, &new_message_id()).await;
+        assert!(body.contains("eb:Receipt"), "{body}");
+    }
+    let (_, list) = env.get(&key, "/v1/documents?direction=inbound").await;
+    let ids: Vec<&str> = list["items"].as_array().unwrap().iter().rev().map(|d| d["id"].as_str().unwrap()).collect();
+    assert_eq!(ids.len(), 4);
+    for (n, id) in ids.iter().enumerate() {
+        let doc = env.doc(&key, id).await;
+        let events = doc["events"].as_array().unwrap();
+        let notes: Vec<&str> =
+            events.iter().filter(|e| e["event"] == "note").filter_map(|e| e["detail"].as_str()).collect();
+        let named = notes.iter().any(|d| d.contains("received before") && d.contains(ids[0]));
+        assert_eq!(named, n == 1 || n == 2, "document {n}: {notes:?}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_inbound_document_is_stored_completely_or_not_at_all() {
     let env = need_db!(setup("reg_rx_atomic").await);

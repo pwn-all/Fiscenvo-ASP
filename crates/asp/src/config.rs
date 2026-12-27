@@ -151,6 +151,11 @@ impl Service {
         self != Service::Smp
     }
 
+    /// Has queries that DATABASE_READ_URL may answer: lists, exports, usage and the SMP's answers.
+    pub fn reads_replica(self) -> bool {
+        matches!(self, Service::All | Service::Api | Service::Smp)
+    }
+
     /// Takes request bodies on a public listener (the client API, the AS4 endpoint): MAX_BODY_BYTES_IN_FLIGHT
     /// bounds them.
     pub fn takes_bodies(self) -> bool {

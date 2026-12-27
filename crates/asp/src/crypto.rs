@@ -12,9 +12,14 @@ pub struct Vault {
     keys: Vec<(String, [u8; 32])>,
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("stored data cannot be decrypted (unknown key or tampered)")]
-pub struct VaultError;
+#[derive(Debug, PartialEq, thiserror::Error)]
+pub enum VaultError {
+    /// Another replica may have it already, while the keys are rotated.
+    #[error("stored data is sealed with a key that ARCHIVE_KEYS does not have here")]
+    UnknownKey,
+    #[error("stored data cannot be decrypted (tampered or damaged)")]
+    Damaged,
+}
 
 impl Vault {
     pub fn new(keys: Vec<(String, [u8; 32])>) -> Vault {
@@ -40,20 +45,20 @@ impl Vault {
     }
 
     pub fn open(&self, context: &str, sealed: &[u8]) -> Result<Vec<u8>, VaultError> {
-        let n = *sealed.first().ok_or(VaultError)? as usize;
+        let n = *sealed.first().ok_or(VaultError::Damaged)? as usize;
         if sealed.len() < 1 + n + 24 + 16 {
-            return Err(VaultError);
+            return Err(VaultError::Damaged);
         }
-        let id = std::str::from_utf8(&sealed[1..1 + n]).map_err(|_| VaultError)?;
-        let (_, key) = self.keys.iter().find(|(k, _)| k == id).ok_or(VaultError)?;
-        let nonce: [u8; 24] = sealed[1 + n..1 + n + 24].try_into().map_err(|_| VaultError)?;
+        let id = std::str::from_utf8(&sealed[1..1 + n]).map_err(|_| VaultError::Damaged)?;
+        let (_, key) = self.keys.iter().find(|(k, _)| k == id).ok_or(VaultError::UnknownKey)?;
+        let nonce: [u8; 24] = sealed[1 + n..1 + n + 24].try_into().map_err(|_| VaultError::Damaged)?;
         XChaCha20Poly1305::new(key.into())
             .decrypt(&nonce.into(), Payload { msg: &sealed[1 + n + 24..], aad: context.as_bytes() })
-            .map_err(|_| VaultError)
+            .map_err(|_| VaultError::Damaged)
     }
 
     pub fn open_string(&self, context: &str, sealed: &[u8]) -> Result<String, VaultError> {
-        String::from_utf8(self.open(context, sealed)?).map_err(|_| VaultError)
+        String::from_utf8(self.open(context, sealed)?).map_err(|_| VaultError::Damaged)
     }
 
     /// The id of the key new data is sealed with.
@@ -159,7 +164,8 @@ mod tests {
         let mut tampered = sealed.clone();
         *tampered.last_mut().unwrap() ^= 1;
         assert!(old.open("doc:1:payload", &tampered).is_err());
-        assert!(Vault::new(vec![("k3".into(), [3; 32])]).open("doc:1:payload", &sealed).is_err());
+        let without = Vault::new(vec![("k3".into(), [3; 32])]);
+        assert_eq!(without.open("doc:1:payload", &sealed), Err(VaultError::UnknownKey));
     }
 
     #[test]

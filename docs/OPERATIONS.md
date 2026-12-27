@@ -132,7 +132,7 @@ docker compose --env-file secrets/.env.dev --profile dev up --build
 `fiscenvo-asp migrate` applies the migrations under an advisory lock it polls, so several processes may start at
 once; one that waits logs "waiting for another process's migrations" every 10 s and gives up after 15 minutes
 (start it again once the other is done). Migrations of a later release are left alone, so the previous release
-still starts on the newer schema (a rolling upgrade, a rollback). Migrations 0010, 0012, 0015, 0016, 0018, 0026, 0028, 0029, 0031 and 0033 build indexes (on `documents`, `clients`, `participants`, `jobs`) with
+still starts on the newer schema (a rolling upgrade, a rollback). Migrations 0010, 0012, 0015, 0016, 0018, 0026, 0028, 0029, 0031, 0033 and 0040 to 0042 build indexes (on `documents`, `clients`, `participants`, `jobs`) with
 `CREATE INDEX CONCURRENTLY`: writes go on, and the build waits for transactions older than itself (a long report
 query delays it). After applying schema migrations, `fiscenvo-asp migrate` runs idempotent bounded 5 000-row per-transaction online backfills for the PASR columns without holding any `ALTER TABLE` lock. 0011 and 0017 then swap indexes and check a foreign key with `lock_timeout` set (a lock they wait
 for longer than 5 s fails them; run `migrate` again). 0017 locks several tables in one transaction, so on a live
@@ -236,7 +236,9 @@ trusted HTTPS certificate.
 
 The CLI reports errors immediately. The worker retries transport failures, invalid success responses,
 any other answer without a recognized SOAP fault (a proxy's page), `InternalErrorFault`, and a `BadRequestFault`
-for a participant that DNS does not show (yet): the answer to an earlier registration may have been lost. For an ownership conflict,
+for a participant that DNS does not show (yet): the answer to an earlier registration may have been lost. An SML that is down
+for longer than its attempts last (12, in about 14 to 18 hours) leaves the participant `failed`: run `participant-verify` again
+once it is back. For an ownership conflict,
 arrange migration with the current provider. Repeat onboarding separately for production with the
 production certificates, stage, SMP ID and addresses. Clear any test overrides first.
 
@@ -292,6 +294,8 @@ Peppol AP and SMP certificates are valid for a limited time and must be renewed 
 ## Encryption key rotation (`ARCHIVE_KEYS`)
 
 Prepend a new key (`k2:<new>,k1:<old>`) and restart: new data is sealed with `k2`, old data still opens with `k1`.
+In a rolling restart, workers that do not have `k2` yet put off what is sealed with it ("sealed with a key that
+ARCHIVE_KEYS does not have here"), and the others do it.
 Keep every key as long as data sealed with it is retained (7+ years per UAE PASR Annexure Item 5). Re-sealing old rows with the new key is not
 automated yet. `API_KEY_PEPPER` cannot rotate without reissuing every API key.
 
@@ -342,7 +346,9 @@ the region per client in the contract.
 
 ## Monitoring
 
-* `/readyz` (database, object store; `503 draining` during shutdown) for load balancers and Kubernetes; `/metrics`
+* `/readyz` (the database takes writes, the read replica where it is used, the object store; `503 draining` during
+  shutdown) for load balancers and Kubernetes. It answers within 5 s, and while the database is busy not much sooner: give
+  probes a longer timeout than that (`deploy/k8s` has 6 s). `/metrics`
   for Prometheus on every service (`asp_service_info{service=…}`): submitted, rejected, received, AS4 sent and
   failed, inbound refused, TDDs reported, MLS sent, webhooks delivered and failed; jobs done, failed, retried,
   deferred; lease expiries (`asp_job_lease_expiries_total`: a worker died), leases lost and handed back; rate-limit
@@ -393,7 +399,9 @@ answers again after an outage, everything waiting for it is due at once instead 
 
 * **PostgreSQL down, restarting or failing over:** the API answers `503 unavailable` (also for writes that reach
   a standby after a failover), `/readyz` fails, the AS4 endpoint answers 503; workers retry. Nothing to do
-  after it is back. Through PgBouncer the same: its own errors are SQLSTATE `08P01` (the first requests wait up
+  after it is back: a connection whose server takes no writes (a standby, the old primary that came back as one) is
+  dropped when it returns to the pool, and `/readyz` says `the database takes no writes` until the name leads to the new
+  primary. PgBouncer keeps its own connections to the old server: run `RECONNECT` on its console. Else through PgBouncer the same: its own errors are SQLSTATE `08P01` (the first requests wait up
   to `query_wait_timeout`, 30 s, then `server_login_retry` answers at once), which the services treat as an
   outage (checked against PgBouncer 1.26.1 with PostgreSQL stopped).
 * **PostgreSQL's host vanished** (power, network, a failover to another host) without closing its connections: no answer
@@ -453,7 +461,9 @@ answers again after an outage, everything waiting for it is due at once instead 
 * **OCSP responder or CRL point down:** OCSP falls back to the CRL; with neither, deliveries and inbound messages
   are retried (hard-fail), never accepted unchecked. Cached answers keep working until their `nextUpdate`.
 * **Object store down:** submissions answer `503 storage_unavailable`, inbound senders get 503 and retry,
-  `/readyz` fails; nothing is half-stored.
+  `/readyz` fails; nothing is half-stored. An object that the store does not have (it failed over to a copy that lags
+  behind, or was restored to an earlier time) is waited for like the store itself; when the attempts run out, the document
+  is `failed` with "object … is missing" in its events: bring the object back and run `document-retry`.
 * **Key compromise (AP or SMP):** revoke at the Peppol PKI, get a new certificate, rotate as above.
 * **API key leak:** `fiscenvo-asp key-revoke <key-id>`; issue a new one.
 

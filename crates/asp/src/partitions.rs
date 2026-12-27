@@ -23,7 +23,9 @@ pub const AHEAD_MONTHS: u8 = 3;
 /// Finished jobs stay in the queue table this long (the window of `asp_jobs_dead`), then move to `job_history`.
 pub const JOB_HISTORY_AFTER_DAYS: i32 = 7;
 
-const LOCK_TIMEOUT: &str = "SET LOCAL lock_timeout = '5s'";
+/// Everybody else waits behind a statement that waits for its lock. The leader tries again every few seconds while a long read
+/// keeps the lock, so each try has to be short.
+const LOCK_TIMEOUT: &str = "SET LOCAL lock_timeout = '500ms'";
 
 fn month_start(d: Date) -> Date {
     d.replace_day(1).expect("day 1 exists")
@@ -40,7 +42,7 @@ fn bound(d: Date) -> String {
 }
 
 /// Creates the missing monthly partitions from the newest existing one up to [`AHEAD_MONTHS`] after the current
-/// month; returns their names.
+/// month; returns their names. A table that is locked does not keep the others from theirs; it is the error in the end.
 pub async fn ensure(db: &PgPool) -> Result<Vec<String>, sqlx::Error> {
     ensure_at(db, OffsetDateTime::now_utc()).await
 }
@@ -51,32 +53,46 @@ pub async fn ensure_at(db: &PgPool, now: OffsetDateTime) -> Result<Vec<String>, 
         horizon = next_month(horizon);
     }
     let mut created = Vec::new();
+    let mut failed = None;
     for (table, _) in TABLES {
-        let newest: Option<OffsetDateTime> =
-            sqlx::query_scalar("SELECT max(upper_bound) FROM asp_partitions WHERE parent = $1")
-                .bind(table)
-                .fetch_one(db)
-                .await?;
-        let mut from = newest.map(|t| t.to_offset(time::UtcOffset::UTC).date()).unwrap_or(month_start(now.date()));
-        while from < horizon {
-            let to = next_month(from);
-            let name = format!("{table}_p{:04}{:02}", from.year(), from.month() as u8);
-            let mut tx = db.begin().await?;
-            sqlx::query(LOCK_TIMEOUT).execute(&mut *tx).await?;
-            // Names and bounds come from the constants above and the calendar, never from input.
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "CREATE TABLE IF NOT EXISTS {name} PARTITION OF {table} FOR VALUES FROM ('{}') TO ('{}')",
-                bound(from),
-                bound(to)
-            )))
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            created.push(name);
-            from = to;
+        if let Err(e) = ensure_table(db, table, now, horizon, &mut created).await {
+            failed.get_or_insert(e);
         }
     }
-    Ok(created)
+    failed.map_or(Ok(created), Err)
+}
+
+async fn ensure_table(
+    db: &PgPool,
+    table: &str,
+    now: OffsetDateTime,
+    horizon: Date,
+    created: &mut Vec<String>,
+) -> Result<(), sqlx::Error> {
+    let newest: Option<OffsetDateTime> =
+        sqlx::query_scalar("SELECT max(upper_bound) FROM asp_partitions WHERE parent = $1")
+            .bind(table)
+            .fetch_one(db)
+            .await?;
+    let mut from = newest.map(|t| t.to_offset(time::UtcOffset::UTC).date()).unwrap_or(month_start(now.date()));
+    while from < horizon {
+        let to = next_month(from);
+        let name = format!("{table}_p{:04}{:02}", from.year(), from.month() as u8);
+        let mut tx = db.begin().await?;
+        sqlx::query(LOCK_TIMEOUT).execute(&mut *tx).await?;
+        // Names and bounds come from the constants above and the calendar, never from input.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TABLE IF NOT EXISTS {name} PARTITION OF {table} FOR VALUES FROM ('{}') TO ('{}')",
+            bound(from),
+            bound(to)
+        )))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        created.push(name);
+        from = to;
+    }
+    Ok(())
 }
 
 /// Retention of each partitioned table: documents' records as long as the documents (`RETENTION_YEARS`),

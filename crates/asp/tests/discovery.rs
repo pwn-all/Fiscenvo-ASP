@@ -442,6 +442,47 @@ async fn our_smp_says_retry_later_when_its_database_does_not_answer_and_is_not_r
     assert_eq!(reqwest::get(&url).await.unwrap().status().as_u16(), 404);
 }
 
+/// Its answers are not the last word: a 404 is final for senders, and a document that comes again is booked twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_replica_that_is_behind_denies_no_participant_and_brings_no_acknowledged_document_back() {
+    use fiscenvo_asp::config::Service;
+    let net = need_db!(network("dsc_behind", None).await);
+    let env = &net.env;
+    // It has got nothing yet of what the primary has.
+    let behind = common::db("dsc_behind_replica").await.unwrap();
+    let replica = |service| {
+        let cfg = (*env.st.cfg).clone();
+        fiscenvo_asp::AppState::build(cfg, service, env.st.db.clone(), behind.clone()).unwrap()
+    };
+    let (_, (_, key)) = env.seller_and_buyer().await;
+    let (l, smp) = bind().await;
+    serve(l, fiscenvo_asp::ap::smp_router(replica(Service::Smp)));
+    let h = common::invoice_header(SELLER, BUYER, "one");
+    let doctype = fiscenvo_asp::spec::PINT_AE.registrations().next().unwrap().0;
+    for (who, expected) in [(BUYER, 200), ("0235:1000000077", 404)] {
+        let who = Id::participant(who);
+        for url in [peppol::smp::service_group_url(&smp, &who), peppol::smp::service_metadata_url(&smp, &who, &doctype)]
+        {
+            assert_eq!(reqwest::get(&url).await.unwrap().status().as_u16(), expected, "{url}");
+        }
+    }
+    let (l, api) = bind().await;
+    serve(l, fiscenvo_asp::api_app(replica(Service::Api)));
+    let peer = peppol::testpki::self_signed_credentials("POP000222");
+    assert_eq!(env.as4_send(&peer, &h, &invoice(1), &new_message_id()).await.0, 200);
+    let waiting = async || {
+        let url = format!("{api}/v1/documents?direction=inbound&acknowledged=false");
+        let v: Value = reqwest::Client::new().get(url).bearer_auth(&key).send().await.unwrap().json().await.unwrap();
+        v["items"].as_array().unwrap().iter().map(|d| d["id"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    let ids = waiting().await;
+    assert_eq!(ids.len(), 1);
+    // The replica has the document by now, and not its acknowledgement.
+    let path = format!("/v1/documents/{}/acknowledge", ids[0]);
+    assert_eq!(env.call(&key, reqwest::Method::POST, &path, None).await.0, 200);
+    assert!(waiting().await.is_empty());
+}
+
 /// Another replica of our SMP that names `ap_cert_pem` as the access point's certificate.
 async fn smp_naming(net: &Net, ap_cert_pem: &str) -> String {
     let mut cfg = (*net.env.st.cfg).clone();
@@ -483,9 +524,9 @@ async fn a_receiver_whose_certificate_is_no_longer_trusted_is_waited_for_until_i
         "nothing was sent"
     );
     let (code, v) = lookup(&net.env, &ka, BUYER).await;
-    assert_eq!(code, 502, "{v}");
+    assert_eq!((code, v["reachable"].as_bool()), (200, Some(false)), "{v}");
+    assert!(v["reason"].as_str().unwrap().contains("receiver AP certificate"), "{v}");
     // It publishes its new certificate: the cached answer naming the old one does not hold the invoice.
-    sqlx::query("DELETE FROM shared_cache WHERE key LIKE 'smpserve:%'").execute(&net.env.st.db).await.unwrap();
     *smp.upstreams.lock().unwrap() = vec![addr_of(&net.smp_url)];
     smp.cut();
     // A pooled connection the cut closed may make one attempt a 502 (retry later); never a final "no".
@@ -518,13 +559,13 @@ async fn a_receiver_whose_cached_certificate_expired_is_asked_again_at_once() {
         .await
     );
     let ((_, ka), _) = net.env.seller_and_buyer().await;
-    // The receiver's SMP names its certificate that has just expired: a retry, not a refusal.
+    // The receiver's SMP names its certificate that has just expired.
     let smp = Proxy::to(&smp_naming(&net, &expired).await).await;
     net.zone.lock().unwrap().insert(bdxl(BUYER), smp.url());
     let (code, v) = lookup(&net.env, &ka, BUYER).await;
-    assert_eq!(code, 502, "{v}");
+    assert_eq!((code, v["reachable"].as_bool()), (200, Some(false)), "{v}");
+    assert!(v["reason"].as_str().unwrap().contains("retrying until its operator renews it"), "{v}");
     // Its operator renews it: the next attempt reads the SMP again instead of the cached answer (minutes old).
-    sqlx::query("DELETE FROM shared_cache WHERE key LIKE 'smpserve:%'").execute(&net.env.st.db).await.unwrap();
     *smp.upstreams.lock().unwrap() = vec![addr_of(&net.smp_url)];
     smp.cut();
     let mut answer = lookup(&net.env, &ka, BUYER).await;

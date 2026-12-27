@@ -91,8 +91,8 @@ pub struct OptionalJsonBody<T>(pub T);
 /// Query parameters, likewise.
 pub struct Params<T>(pub T);
 
-/// A raw body (a document), likewise: a body over the limit without a declared length (`413`) or one cut off for
-/// arriving too slowly (`400`) is refused in the API's JSON, not as the framework's text.
+/// A raw body (a document), likewise: a body over the limit without a declared length (`413`) is refused in the API's JSON,
+/// not as the framework's text.
 pub struct RawBody(pub axum::body::Bytes);
 
 fn rejected(status: StatusCode, text: String) -> ApiError {

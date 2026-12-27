@@ -254,6 +254,28 @@ async fn transient_failures_leave_the_job_pending_until_an_acknowledgement() {
     assert_eq!(server.state.lock().unwrap().owners[SELLER], "old");
 }
 
+/// A weekend's maintenance is longer than the attempts last.
+#[tokio::test]
+async fn a_registration_that_failed_while_the_sml_was_down_is_queued_again_by_the_operator() {
+    let server = Server::start().await;
+    let env = need_db!(server.env("sml_weekend", "old").await);
+    register(&env).await;
+    let (key, id) = pending(&env).await;
+    sqlx::query("UPDATE jobs SET attempts = max_attempts - 1 WHERE kind = 'smp_register'")
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    server.state.lock().unwrap().next = Some(Failure::Internal);
+    env.run_jobs().await;
+    status(&env, &key, &id, "failed", "Service unavailable").await;
+    command(&env, "participant-verify", &[&id]).await.unwrap();
+    env.run_jobs().await;
+    status(&env, &key, &id, "registered", "registered in the SML").await;
+    assert_eq!(server.state.lock().unwrap().owners[SELLER], "old");
+    let again = command(&env, "participant-verify", &[&id]).await.unwrap_err();
+    assert!(again.contains("no unverified participant with this id"), "{again}");
+}
+
 async fn raw(env: &Env, action: &str, body: &str) -> (u16, String) {
     let resp = env
         .st

@@ -259,12 +259,18 @@ impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WriteStall<T> {
 pub struct Reserved {
     held: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
     exceeded: std::sync::atomic::AtomicBool,
+    too_slow: std::sync::atomic::AtomicBool,
 }
 
 impl Reserved {
     /// The body found the budget used up (its read failed).
     pub fn exceeded(&self) -> bool {
         self.exceeded.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The body arrived too slowly ([`MinRate`]; its read failed): the line's fault, not the request's.
+    pub fn too_slow(&self) -> bool {
+        self.too_slow.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -298,6 +304,13 @@ impl HttpBody for Budgeted {
         let this = &mut *self;
         let frame = match Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => frame,
+            Poll::Ready(Some(Err(e))) => {
+                let mut causes = std::iter::successors(Some(&e as &(dyn std::error::Error + 'static)), |e| e.source());
+                if causes.any(|e| e.is::<TooSlow>()) {
+                    this.reserved.too_slow.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                return Poll::Ready(Some(Err(e)));
+            }
             other => return other,
         };
         let n = frame.data_ref().map_or(0, Bytes::len);
