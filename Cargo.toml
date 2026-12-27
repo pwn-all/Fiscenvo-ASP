@@ -5,7 +5,7 @@ members = ["crates/peppol", "crates/asp", "crates/asp-api", "crates/asp-ap", "cr
 [workspace.package]
 version = "0.1.1-beta"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.99"
 license = "AGPL-3.0-or-later"
 publish = false
 
@@ -14,3 +14,10 @@ publish = false
 type_complexity = "allow"
 too_many_arguments = "allow"
 large_enum_variant = "allow"
+
+# The engine that runs the official validation rules, with what those rules need added (third_party/README.md).
+[patch.crates-io]
+einvoice-xdm = { path = "third_party/einvoice-xdm" }
+einvoice-xpath = { path = "third_party/einvoice-xpath" }
+einvoice-xpath-eval = { path = "third_party/einvoice-xpath-eval" }
+einvoice-xslt-exec = { path = "third_party/einvoice-xslt-exec" }

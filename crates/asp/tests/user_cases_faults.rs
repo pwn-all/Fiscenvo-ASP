@@ -9,8 +9,14 @@
 mod common;
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::Router;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::post;
 use common::fault::Fault;
 use common::*;
 use fiscenvo_asp::{crypto, jobs};
@@ -81,6 +87,7 @@ async fn a_webhook_endpoint_down_for_hours_gets_every_event_once_soon_after_it_i
     assert!(env.hooks.lock().unwrap().is_empty());
     // The endpoint is back. The first retry that falls due finds it up ...
     f.hooks.set(Fault::None);
+    env.waited_for_hours().await;
     sqlx::query("UPDATE jobs SET run_at = now() WHERE id = (SELECT min(id) FROM jobs WHERE kind = 'webhook' AND done_at IS NULL)")
         .execute(&f.direct)
         .await
@@ -132,16 +139,11 @@ async fn a_receiving_access_point_and_corner_5_down_for_hours_get_the_backlog_so
     );
     f.peer.set(Fault::None);
     f.c5.set(Fault::None);
-    // One retry of each falls due and succeeds: the others to the same access point follow at once.
-    for kind in ["send", "report"] {
-        sqlx::query(
-            "UPDATE jobs SET run_at = now() WHERE id = (SELECT min(id) FROM jobs WHERE kind = $1 AND done_at IS NULL)",
-        )
-        .bind(kind)
-        .execute(&f.direct)
-        .await
-        .unwrap();
-    }
+    env.waited_for_hours().await;
+    // No retry falls due: the next invoice and its report get through at their first attempt, and the others to the same
+    // access point follow at once.
+    let n = n + 1;
+    assert_eq!(env.submit(&a, &invoice(n), None).await.0, 202);
     let t = std::time::Instant::now();
     let drained = rounds_without_fast_forward(&env, 30, async || {
         count(&f.direct, "SELECT count(*) FROM documents WHERE direction = 'outbound' AND state IN ('sent', 'delivered') AND fta_state IN ('reported', 'accepted')").await
@@ -151,6 +153,157 @@ async fn a_receiving_access_point_and_corner_5_down_for_hours_get_the_backlog_so
     assert!(drained, "the backlog is sent and reported as soon as the receivers answer again");
     eprintln!("backlog of {n} invoices sent and reported {:?} after the receivers answered again", t.elapsed());
     assert_eq!(count(&f.direct, "SELECT count(*) FROM document_events WHERE state = 'sent'").await, i64::from(n));
+}
+
+/// An endpoint that takes every fifth request only, until `healthy`, and the ids of the events it took.
+#[derive(Default)]
+struct Weak {
+    requests: AtomicUsize,
+    healthy: AtomicBool,
+    taken: Mutex<Vec<String>>,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_endpoint_that_comes_back_weak_costs_the_waiting_events_none_of_their_attempts() {
+    let env = need_db!(setup("ucf_weak").await);
+    let ((_, a), _) = env.seller_and_buyer().await;
+    let weak = Arc::new(Weak::default());
+    let hook = async |State(w): State<Arc<Weak>>, headers: HeaderMap| {
+        let takes = w.requests.fetch_add(1, Ordering::SeqCst).is_multiple_of(5);
+        if !takes && !w.healthy.load(Ordering::SeqCst) {
+            return StatusCode::SERVICE_UNAVAILABLE;
+        }
+        w.taken.lock().unwrap().push(headers["x-asp-delivery"].to_str().unwrap().into());
+        StatusCode::OK
+    };
+    let (l, url) = bind().await;
+    serve(l, Router::new().route("/hook", post(hook)).with_state(weak.clone()));
+    let body = Some(json!({ "url": format!("{url}/hook") }));
+    assert_eq!(env.call(&a, reqwest::Method::PUT, "/v1/webhook", body).await.0, 200);
+    // The endpoint was down for hours: 40 events have used 8 of their 15 attempts and wait on the backoff.
+    let client: Uuid = sqlx::query_scalar("SELECT client_id FROM participants WHERE value = $1")
+        .bind(SELLER)
+        .fetch_one(&env.st.db)
+        .await
+        .unwrap();
+    let mut conn = env.st.db.acquire().await.unwrap();
+    for n in 0..45 {
+        fiscenvo_asp::webhooks::emit_in(&mut conn, &env.st, client, "document.updated", json!({ "n": n }))
+            .await
+            .unwrap();
+    }
+    drop(conn);
+    let wait = "UPDATE jobs SET attempts = 8, waits_for = 'client:' || client_id || ':webhook', wake_from = now(), run_at = now() + interval '2 hours'
+                 WHERE id IN (SELECT id FROM jobs WHERE kind = 'webhook' ORDER BY id LIMIT 40)";
+    sqlx::query(wait).execute(&env.st.db).await.unwrap();
+    // It is back, takes the first of five new events and refuses most of what follows.
+    let taken = || weak.taken.lock().unwrap().len();
+    for _ in 0..30 {
+        jobs::run_due(&env.st).await.unwrap();
+    }
+    assert!((1..20).contains(&taken()), "it took {} events", taken());
+    let left = "SELECT min(max_attempts - attempts)::int8 FROM jobs WHERE done_at IS NULL AND attempts >= 8";
+    assert_eq!(count(&env.st.db, left).await, 7, "being woken costs no attempt of its own");
+    assert!(weak.requests.load(Ordering::SeqCst) < 45, "and the endpoint is not flooded");
+    // Healthy again: the next success brings the rest, two by two.
+    weak.healthy.store(true, Ordering::SeqCst);
+    env.waited_for_hours().await;
+    sqlx::query("UPDATE jobs SET run_at = now() WHERE id = (SELECT max(id) FROM jobs WHERE done_at IS NULL)")
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    assert!(rounds_without_fast_forward(&env, 20, async || taken() == 45).await, "{} of 45", taken());
+    let once: HashSet<String> = weak.taken.lock().unwrap().iter().cloned().collect();
+    assert_eq!(once.len(), 45);
+}
+
+/// A receiver may refuse one document for a reason of that document's own while it takes all others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_others_get_through_costs_a_waiting_document_none_of_its_days() {
+    // The same access point's address for this receiver is dead.
+    let elsewhere = "0235:1009999999";
+    let env = need_db!(
+        setup_with("ucf_own_trouble", |c| {
+            let fiscenvo_asp::config::Directory::Static { path } = &c.directory else { unreachable!() };
+            let mut peers: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            peers[elsewhere] = json!({ "url": "http://127.0.0.1:9/as4", "cert_pem": peers[BUYER]["cert_pem"] });
+            std::fs::write(path, peers.to_string()).unwrap();
+        })
+        .await
+    );
+    let ((_, a), _) = env.seller_and_buyer().await;
+    let (code, d) = env.submit(&a, &invoice_to(1, elsewhere), None).await;
+    assert_eq!(code, 202, "{d}");
+    let id = Uuid::parse_str(d["id"].as_str().unwrap()).unwrap();
+    jobs::run_due(&env.st).await.unwrap();
+    // Its attempts, and the seconds until the next one.
+    let of = async || -> (i32, f64) {
+        sqlx::query_as(
+            "SELECT attempts, extract(epoch FROM run_at - now())::float8 FROM jobs WHERE kind = 'send' AND ref_id = $1",
+        )
+        .bind(id)
+        .fetch_one(&env.st.db)
+        .await
+        .unwrap()
+    };
+    let others = async |from: u32| {
+        for n in from..from + 15 {
+            assert_eq!(env.submit(&a, &invoice(n), None).await.0, 202);
+            jobs::run_due(&env.st).await.unwrap();
+        }
+        let left = "SELECT count(*) FROM documents WHERE direction = 'outbound' AND state <> 'sent'";
+        assert!(rounds_without_fast_forward(&env, 20, async || count(&env.st.db, left).await == 1).await);
+    };
+    others(100).await;
+    assert!(matches!(of().await, (0 | 1, 20.0..)), "it failed a moment ago: {:?}", of().await);
+    // Hours later their successes bring it forward: one attempt, which is none of its own, and the next not soon after.
+    sqlx::query("UPDATE jobs SET attempts = 9, woken = 0, waits_for = 'ap:POP000001', wake_from = now(), run_at = now() + interval '5 hours' WHERE ref_id = $1 AND kind = 'send'")
+        .bind(id)
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    let failed = || env.st.metrics.as4_send_failed.load(Ordering::Relaxed);
+    let before = failed();
+    others(200).await;
+    assert_eq!(failed() - before, 1);
+    assert!(matches!(of().await, (8 | 9, 40.0..)), "{:?}", of().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_busy_endpoint_is_not_asked_again_before_the_time_it_names() {
+    let (env, f) = need_db!(setup_faulty("ucf_retry_after", |_| ()).await);
+    let ((_, a), _) = env.seller_and_buyer().await;
+    let (code, w) = env.call(&a, reqwest::Method::PUT, "/v1/webhook", Some(json!({ "url": env.hook_url }))).await;
+    assert_eq!(code, 200, "{w}");
+    let client: Uuid = sqlx::query_scalar("SELECT client_id FROM participants WHERE value = $1")
+        .bind(SELLER)
+        .fetch_one(&f.direct)
+        .await
+        .unwrap();
+    let event = async || {
+        let mut conn = f.direct.acquire().await.unwrap();
+        fiscenvo_asp::webhooks::emit_in(&mut conn, &env.st, client, "document.updated", json!({})).await.unwrap();
+    };
+    let busy = "HTTP/1.1 429 Too Many Requests\r\nretry-after: 1800\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+    f.hooks.set(Fault::Respond(busy.into()));
+    event().await;
+    jobs::run_due(&env.st).await.unwrap();
+    let waits = "SELECT count(*) FROM jobs WHERE kind = 'webhook' AND done_at IS NULL AND attempts = 1
+                    AND run_at > now() + interval '28 minutes' AND last_error = 'HTTP 429 Too Many Requests'";
+    assert_eq!(count(&f.direct, waits).await, 1);
+    // Another event gets through; that does not shorten the time it asked for.
+    f.hooks.set(Fault::None);
+    event().await;
+    jobs::run_due(&env.st).await.unwrap();
+    let delivered = || env.hooks.lock().unwrap().len();
+    assert_eq!((delivered(), count(&f.direct, waits).await), (1, 1));
+    // After that time (and hours of the same answer) it goes with the next one that gets through, not on its own backoff.
+    env.waited_for_hours().await;
+    event().await;
+    for _ in 0..2 {
+        jobs::run_due(&env.st).await.unwrap();
+    }
+    assert_eq!(delivered(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

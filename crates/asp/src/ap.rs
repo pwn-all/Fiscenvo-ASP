@@ -1,4 +1,7 @@
-//! The public Peppol side: the AS4 receiving endpoint (`POST /as4`) and the SMP's read API.
+//! The public Peppol side: the AS4 receiving endpoint (`POST /as4`) and the SMP's read API. With eDelivery partners
+//! (`edelivery`) the same listener has a second path for them.
+
+use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Bytes;
@@ -7,12 +10,15 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use peppol::as4::{self, EbmsError, Limits};
-use peppol::cert::Cert;
+use peppol::cert::{Cert, Credentials};
 use peppol::mls;
 use peppol::sbdh::{self, Id};
 use peppol::smp;
+use sha2::{Digest, Sha256};
 
 use crate::AppState;
+use crate::corner5;
+use crate::edelivery::{self, Partner};
 use crate::pipeline::{self, Received};
 
 /// The largest AS4 message: the document, encrypted and in MIME, plus the SOAP envelope.
@@ -20,9 +26,13 @@ pub fn max_as4_body(st: &AppState) -> usize {
     st.cfg.max_document_bytes * 2 + 1024 * 1024
 }
 
+/// The processing mode belongs to the path: what a partner may do cannot be asked for at `/as4`.
 pub fn as4_router(st: AppState) -> Router {
-    let r = Router::new()
-        .route("/as4", post(receive))
+    let mut r = Router::new().route("/as4", post(receive_peppol));
+    if !st.cfg.edelivery.is_empty() {
+        r = r.route("/edelivery/as4", post(receive_edelivery));
+    }
+    let r = r
         .layer(axum::extract::DefaultBodyLimit::disable())
         .layer(tower_http::limit::RequestBodyLimitLayer::new(max_as4_body(&st)));
     crate::limit(r, &st, max_as4_body(&st)).layer(axum::middleware::from_fn(crate::trace::middleware)).with_state(st)
@@ -40,12 +50,23 @@ fn unavailable(what: &str) -> Response {
         .into_response()
 }
 
+/// What we sign and decrypt with: with a partner possibly another key than the Peppol access point's.
+fn creds(st: &AppState, partner: Option<&Partner>) -> Result<Arc<Credentials>, String> {
+    partner.map_or_else(|| st.ap_creds(), |p| p.creds(st))
+}
+
 /// An ebMS error answer: signed for an authenticated sender, unsigned (no RSA work) for anyone else.
-async fn ebms_error(st: &AppState, ref_to: Option<String>, e: EbmsError, authenticated: bool) -> Response {
+async fn ebms_error(
+    st: &AppState,
+    partner: Option<&Partner>,
+    ref_to: Option<String>,
+    e: EbmsError,
+    authenticated: bool,
+) -> Response {
     crate::metrics::inc(&st.metrics.as4_inbound_refused);
     tracing::info!(code = e.code, detail = %e.detail, authenticated, "AS4 message refused");
     let domain = st.cfg.message_domain.clone();
-    let creds = match st.ap_creds() {
+    let creds = match creds(st, partner) {
         Ok(c) if authenticated => c,
         _ => return soap(as4::build_unsigned_error(ref_to.as_deref(), &e, &domain)),
     };
@@ -64,9 +85,38 @@ enum Answer {
     Unavailable(String),
 }
 
-async fn receive(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    let Ok(creds) = st.ap_creds() else { return unavailable("access point key") };
+async fn receive_peppol(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let ct = content_type(&headers);
+    receive(st, None, ct, body).await
+}
+
+/// A message of a configured partner, held to what was agreed with it.
+async fn receive_edelivery(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let ct = content_type(&headers);
+    let (st2, ct2, body2) = (st.clone(), ct.clone(), body.clone());
+    match tokio::task::spawn_blocking(move || edelivery::of_message(&st2, &ct2, &body2)).await {
+        Ok(Ok(partner)) => receive(st, Some(partner), ct, body).await,
+        Ok(Err(r)) => not_a_partner(&st, r.error).await,
+        Err(e) => {
+            tracing::error!(error = %e, "AS4 receive task");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// One answer to everyone who has not shown to be a partner, so that nobody learns who is one; the log has the reason.
+async fn not_a_partner(st: &AppState, e: EbmsError) -> Response {
+    tracing::info!(code = e.code, detail = %e.detail, "not a message of an eDelivery partner");
+    ebms_error(st, None, None, EbmsError::auth("not a message of a configured partner"), false).await
+}
+
+fn content_type(headers: &HeaderMap) -> String {
+    headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string()
+}
+
+async fn receive(st: AppState, partner: Option<Arc<Partner>>, ct: String, body: Bytes) -> Response {
+    let Ok(our) = creds(&st, partner.as_deref()) else { return unavailable("access point key") };
+    let (our2, partner2) = (our.clone(), partner.clone());
     let st2 = st.clone();
     let rt = tokio::runtime::Handle::current();
     let limits = Limits { max_payload: st.cfg.max_document_bytes, max_ratio: 1000 };
@@ -83,10 +133,24 @@ async fn receive(State(st): State<AppState>, headers: HeaderMap, body: Bytes) ->
                 "the signing certificate is not a trusted Peppol access point certificate".to_string()
             })
         };
-        let inbound = as4::receive(&ct, &body, &creds, &trust, limits).map_err(|r| (r, crl_unavailable.get()))?;
+        let pinned = |c: &Cert| match crate::transport::outside_validity(c) {
+            Some(m) => {
+                tracing::info!(reason = %m, "eDelivery partner's certificate");
+                Err("the partner's certificate has expired or is not valid yet".to_string())
+            }
+            None => Ok(()),
+        };
+        let inbound = match &partner2 {
+            Some(p) => as4::receive_in(&p.pmode, &ct, &body, &our2, &pinned, limits),
+            None => as4::receive(&ct, &body, &our2, &trust, limits),
+        }
+        .map_err(|r| (r, crl_unavailable.get()))?;
         let parsed = std::str::from_utf8(&inbound.sbd)
             .map_err(|_| "the payload is not UTF-8 XML".to_string())
-            .and_then(|sbd| sbdh::parse(sbd).map_err(|e| e.0));
+            .and_then(|sbd| match &partner2 {
+                Some(_) => edelivery::unwrap(&inbound.meta, sbd),
+                None => sbdh::parse(sbd).map_err(|e| e.0),
+            });
         Ok((inbound, parsed))
     })
     .await;
@@ -94,23 +158,27 @@ async fn receive(State(st): State<AppState>, headers: HeaderMap, body: Bytes) ->
     let (inbound, parsed) = match result {
         Ok(Ok(v)) => v,
         Ok(Err((_, true))) => return unavailable("certificate revocation status"),
-        Ok(Err((r, false))) => return ebms_error(&st, r.ref_to, r.error, r.authenticated).await,
+        Ok(Err((r, false))) if partner.is_some() && !r.authenticated => return not_a_partner(&st, r.error).await,
+        Ok(Err((r, false))) => {
+            return ebms_error(&st, partner.as_deref(), r.ref_to, r.error, r.authenticated).await;
+        }
         Err(e) => {
             tracing::error!(error = %e, "AS4 receive task");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
     let msg_id = inbound.meta.message_id.clone();
+    let test = (inbound.meta.service.as_str(), inbound.meta.action.as_str()) == (as4::TEST_SERVICE, as4::TEST_ACTION);
     let outcome = match parsed {
-        Ok((h, payload)) => handle(&st, &inbound, &h, &payload).await,
+        _ if partner.is_some() && test => Ok(None),
+        Ok((h, payload)) => handle(&st, partner.as_deref(), &inbound, &h, &payload).await,
         Err(e) => Err(Answer::Refuse(EbmsError::value_inconsistent(e))),
     };
     match outcome {
         Ok(release_mls_for) => {
-            let Ok(creds) = st.ap_creds() else { return unavailable("access point key") };
             let refs = inbound.signed_references.clone();
             let domain = st.cfg.message_domain.clone();
-            match tokio::task::spawn_blocking(move || as4::build_receipt(&creds, &msg_id, &refs, &domain)).await {
+            match tokio::task::spawn_blocking(move || as4::build_receipt(&our, &msg_id, &refs, &domain)).await {
                 Ok(xml) => {
                     if let Some(doc_id) = release_mls_for {
                         // Release the held negative MLS (RE) only AFTER the signed AS4 Receipt is built, with a
@@ -118,7 +186,7 @@ async fn receive(State(st): State<AppState>, headers: HeaderMap, body: Bytes) ->
                         let st_rel = st.clone();
                         tokio::spawn(async move {
                             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                            if sqlx::query(
+                            let release = sqlx::query(
                                 "UPDATE jobs
                                     SET run_at = now()
                                   WHERE kind = 'mls'
@@ -128,10 +196,8 @@ async fn receive(State(st): State<AppState>, headers: HeaderMap, body: Bytes) ->
                                     AND run_at > now() + interval '1 second'",
                             )
                             .bind(doc_id)
-                            .execute(&st_rel.db)
-                            .await
-                            .is_ok()
-                            {
+                            .execute(&st_rel.db);
+                            if crate::answered(std::time::Duration::from_secs(10), release).await.is_ok() {
                                 st_rel.wake.notify_one();
                             }
                         });
@@ -144,7 +210,7 @@ async fn receive(State(st): State<AppState>, headers: HeaderMap, body: Bytes) ->
                 }
             }
         }
-        Err(Answer::Refuse(e)) => ebms_error(&st, Some(msg_id), e, true).await,
+        Err(Answer::Refuse(e)) => ebms_error(&st, partner.as_deref(), Some(msg_id), e, true).await,
         Err(Answer::Unavailable(what)) => unavailable(&what),
     }
 }
@@ -154,23 +220,42 @@ async fn receive(State(st): State<AppState>, headers: HeaderMap, body: Bytes) ->
 /// Receipt is built.
 async fn handle(
     st: &AppState,
+    partner: Option<&Partner>,
     inbound: &as4::Inbound,
     h: &sbdh::Header,
     payload: &str,
 ) -> Result<Option<uuid::Uuid>, Answer> {
     let m = &inbound.meta;
+    // No access point's are this long, and the database's indexes take little more: refused for good, not "later".
+    for (what, id) in [("MessageId", &m.message_id), ("InstanceIdentifier", &h.instance_id)] {
+        if id.len() > crate::ubl::MAX_HEADER_ID_BYTES {
+            let max = crate::ubl::MAX_HEADER_ID_BYTES;
+            return Err(Answer::Refuse(EbmsError::value_inconsistent(format!("{what} is longer than {max} bytes"))));
+        }
+    }
     // Peppol AS4 profile §4.6 and CEF 4.2: the ebMS header must say what the SBDH says.
-    if !m.original_sender.same_participant(&h.sender) || !m.final_recipient.same_participant(&h.receiver) {
+    let (c1, c4) = match partner {
+        Some(_) => (edelivery::participant(&m.original_sender), edelivery::participant(&m.final_recipient)),
+        None => (m.original_sender.clone(), m.final_recipient.clone()),
+    };
+    if !c1.same_participant(&h.sender) || !c4.same_participant(&h.receiver) {
         return Err(Answer::Refuse(EbmsError::value_inconsistent(
             "originalSender/finalRecipient differ from the SBDH sender/receiver",
         )));
     }
-    if m.action != h.document_type.uri() || m.service != h.process.value || m.service_type != h.process.scheme {
+    let (service, action) = match partner {
+        Some(p) => p.collaboration(&h.document_type, &h.process),
+        None => (h.process.clone(), h.document_type.uri()),
+    };
+    if m.action != action || m.service != service.value || m.service_type != service.scheme {
         return Err(Answer::Refuse(EbmsError::value_inconsistent(
             "Service/Action differ from the SBDH process/document type",
         )));
     }
-    let peer = inbound.sender_cert.common_name().unwrap_or_default();
+    let peer = match partner {
+        Some(p) => p.peer(),
+        None => inbound.sender_cert.common_name().unwrap_or_default(),
+    };
     let refs = pipeline::envelope_digest(h, payload);
     let msg = pipeline::As4Message { message_id: &m.message_id, peer: &peer, refs_sha256: &refs };
     // Duplicate elimination per sending access point and MessageId: the same message again gets the receipt
@@ -182,12 +267,18 @@ async fn handle(
     let outcome = match pipeline::seen_before(st, &msg).await.map_err(db)? {
         Some(seen) => seen,
         None => {
+            // After the duplicate check: what we have already gets its receipt, whoever may send now.
+            if partner.is_some_and(|p| !p.serves(&c1.value)) {
+                return Err(Answer::Refuse(EbmsError::value_inconsistent(
+                    "originalSender is not one of the participants agreed on with this partner",
+                )));
+            }
             // Cluster-wide: at most PEER_MAX_CONCURRENT messages from one access point being stored at once (the
             // sender retries a 503); counted only for authenticated senders, so nobody uses up another's share.
             let Some(_slot) = peer_slot(st, &peer).await? else {
                 return Err(Answer::Unavailable("concurrency quota of the sending access point".into()));
             };
-            if h.document_type == mls::document_type() {
+            if partner.is_none() && h.document_type == mls::document_type() {
                 on_mls(st, &msg, h, payload).await?
             } else {
                 pipeline::receive(st, h, payload, &msg)
@@ -199,6 +290,9 @@ async fn handle(
     match outcome {
         Received::Stored | Received::Duplicate => Ok(None),
         Received::StoredRejected(doc_id) => Ok(Some(doc_id)),
+        Received::NotServiced if partner.is_some() => Err(Answer::Refuse(EbmsError::value_inconsistent(
+            "the final recipient, or this document type for it, is not served here",
+        ))),
         Received::NotServiced => Err(Answer::Refuse(EbmsError::not_serviced())),
         Received::Conflict(why) => Err(Answer::Refuse(EbmsError::value_inconsistent(why))),
         // Sandbox accounts only; never for a message from the network.
@@ -326,6 +420,8 @@ async fn on_mls(
                     String,
                     String,
                     String,
+                    String,
+                    String,
                     bool,
                     bool,
                     String,
@@ -335,7 +431,7 @@ async fn on_mls(
                     Option<String>,
                     Option<String>,
                 )> = sqlx::query_as(
-                    "SELECT direction, state, fta_state, mls_rejected, tdd_withdraw_mls_rejected,
+                    "SELECT direction, CASE direction WHEN 'outbound' THEN sender ELSE receiver END, sender, state, fta_state, mls_rejected, tdd_withdraw_mls_rejected,
                             sbdh_instance_id, peer_ap,
                             tdd_instance_id, tdd_peer_ap,
                             tdd_withdraw_instance_id, tdd_withdraw_peer_ap
@@ -347,7 +443,9 @@ async fn on_mls(
                 .map_err(db)?;
                 let Some((
                     direction,
-                    _cur_state,
+                    reporter,
+                    sender,
+                    cur_state,
                     cur_fta,
                     cur_mls_rejected,
                     cur_withdraw_mls_rejected,
@@ -359,7 +457,7 @@ async fn on_mls(
                     tdd_withdraw_peer_ap,
                 )) = doc_row
                 else {
-                    crate::peppol_reporting::record_rx_in(&mut tx, msg.peer, h, "AE").await.map_err(db)?;
+                    crate::peppol_reporting::record_rx_in(&mut tx, msg.peer, h, &st.cfg.country).await.map_err(db)?;
                     tx.commit().await.map_err(db)?;
                     st.wake.notify_one();
                     return Ok(Received::Stored);
@@ -393,9 +491,13 @@ async fn on_mls(
                 } else {
                     None
                 };
-                let from_c5 = st.cfg.fta_c5_participant.as_deref().is_some_and(|c| {
-                    let c_spis = c.strip_prefix("0242:").unwrap_or(c);
-                    h.sender.value.eq_ignore_ascii_case(c) && same_spid(&m.sender_spid, c_spis)
+                // Its MLS may come from its SPID where the reports go to an address below it (`001180-TaxAuthority.SVK`).
+                let from_c5 = corner5::of(&reporter).and_then(|a| st.cfg.c5.get(a.country)).is_some_and(|c5| {
+                    let spid = c5
+                        .split_once('-')
+                        .filter(|_| !crate::ubl::is_uae(&reporter))
+                        .map_or(c5.as_str(), |(spid, _)| spid);
+                    [c5, spid].iter().any(|c| h.sender.value.eq_ignore_ascii_case(c))
                 });
                 if expected != Some(msg.peer) || (!about_document && !from_c5) {
                     tracing::warn!(
@@ -436,22 +538,49 @@ async fn on_mls(
                             mls::Code::Rejected => Some("failed"),
                         };
                         pipeline::transition_in(&mut tx, st, id, state, None, Some(&detail)).await.map_err(db)?;
+                        if m.code != mls::Code::Rejected && cur_state == "failed" {
+                            // The attempts ran out on a lost receipt. It is not sent again, as its receiver may have moved to an
+                            // access point that would take it for a new one; what was to follow the receipt follows now.
+                            let owed: bool = sqlx::query_scalar(
+                                "SELECT state = 'delivered' AND receipt IS NULL
+                                        AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'send' AND ref_id = $1 AND done_at IS NULL)
+                                   FROM documents WHERE id = $1",
+                            )
+                            .bind(id)
+                            .fetch_one(&mut *tx)
+                            .await
+                            .map_err(db)?;
+                            if owed {
+                                crate::jobs::settle_in(&mut tx, st, id, None).await.map_err(db)?;
+                            }
+                        }
                         if m.code == mls::Code::Rejected {
-                            let rejected: Option<(String, bool, bool, bool)> = sqlx::query_as(
-                                "UPDATE documents SET mls_rejected = true
+                            // Slovakia: the report stands until the document is corrected or cancelled.
+                            let stands = corner5::of(&sender).is_some_and(|a| !a.withdraws_refused)
+                                && !matches!(cur_fta.as_str(), "not_required" | "withdrawn");
+                            let rejected: Option<(String, bool, bool, bool, bool)> = sqlx::query_as(
+                                "UPDATE documents SET mls_rejected = mls_rejected OR NOT $2,
+                                        report_stands = $2 AND NOT mls_rejected
                                   WHERE id = $1 AND state = 'failed'
                                  RETURNING fta_state,
                                            (tdd IS NOT NULL OR tdd_instance_id IS NOT NULL OR tdd_receipt IS NOT NULL
-                                            OR tdd_peer_ap IS NOT NULL OR tdd_dispatched_at IS NOT NULL),
+                                            OR tdd_peer_ap IS NOT NULL OR tdd_dispatched_at IS NOT NULL
+                                            OR tdd_uuid IS NOT NULL),
                                            EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = $1 AND (transmission = 'tdd' OR transmission LIKE 'tdd-r-%')),
-                                           EXISTS (SELECT 1 FROM tdd_attempts WHERE document_id = $1 AND kind <> 'W')",
+                                           EXISTS (SELECT 1 FROM tdd_attempts WHERE document_id = $1 AND kind <> 'W'),
+                                           report_stands",
                             )
                             .bind(id)
+                            .bind(stands)
                             .fetch_optional(&mut *tx)
                             .await
                             .map_err(db)?;
-                            if let Some((fta_state, tdd_started, has_tdd_acceptance, has_tdd_attempt)) = rejected
-                                && st.cfg.fta_reporting
+                            if rejected.as_ref().is_some_and(|r| r.4) {
+                                let note = "refused by the receiver; its report to the tax authority stands until the corrected document is submitted under the same number, or this one is cancelled";
+                                pipeline::record_event_in(&mut tx, st, id, "note", Some(note)).await.map_err(db)?;
+                            } else if let Some((fta_state, tdd_started, has_tdd_acceptance, has_tdd_attempt, _)) =
+                                rejected
+                                && corner5::of(&sender).is_some()
                                 && !matches!(fta_state.as_str(), "not_required" | "withdrawn")
                             {
                                 if tdd_started
@@ -605,6 +734,12 @@ async fn on_mls(
                                 mls::Code::Rejected => Some("rejected"),
                             };
                             pipeline::transition_in(&mut tx, st, id, None, fta, Some(&detail)).await.map_err(db)?;
+                            // It has the report, also when a repeat was refused before this answer (`jobs::still_owed`).
+                            sqlx::query("UPDATE documents SET tdd_dispatched_at = coalesce(tdd_dispatched_at, now()) WHERE id = $1")
+                                .bind(id)
+                                .execute(&mut *tx)
+                                .await
+                                .map_err(db)?;
                             if m.code == mls::Code::Rejected {
                                 sqlx::query(
                                     "UPDATE documents SET fta_mls_rejected = true WHERE id = $1 AND fta_state = 'rejected'",
@@ -620,25 +755,10 @@ async fn on_mls(
             }
         }
     }
-    crate::peppol_reporting::record_rx_in(&mut tx, msg.peer, h, "AE").await.map_err(db)?;
+    crate::peppol_reporting::record_rx_in(&mut tx, msg.peer, h, &st.cfg.country).await.map_err(db)?;
     tx.commit().await.map_err(db)?;
     st.wake.notify_one();
     Ok(Received::Stored)
-}
-
-/// Document types every participant of ours is registered for.
-pub fn registered_doctypes() -> Vec<(Id, Id)> {
-    let billing = Id::new("cenbii-procid-ubl", "urn:peppol:bis:billing");
-    let selfbilling = Id::new("cenbii-procid-ubl", "urn:peppol:bis:selfbilling");
-    let w = |root: &str, local: &str, cust: &str| {
-        Id::new(smp::WILDCARD, &format!("urn:oasis:names:specification:ubl:schema:xsd:{root}::{local}##{cust}*::2.1"))
-    };
-    vec![
-        (w("Invoice-2", "Invoice", "urn:peppol:pint:billing-1@ae-1"), billing.clone()),
-        (w("CreditNote-2", "CreditNote", "urn:peppol:pint:billing-1@ae-1"), billing),
-        (w("Invoice-2", "Invoice", "urn:peppol:pint:selfbilling-1@ae-1"), selfbilling.clone()),
-        (w("CreditNote-2", "CreditNote", "urn:peppol:pint:selfbilling-1@ae-1"), selfbilling),
-    ]
 }
 
 /// The SMP read API (Peppol SMP 1.x): `GET /{participant}` and `GET /{participant}/services/{doctype}`.
@@ -655,7 +775,8 @@ fn xml(body: String) -> Response {
 }
 
 /// Our participants (business) and our own SPID participant (MLS receiver). A database error is no answer:
-/// senders take a 404 as "not registered here" for good, so it becomes a 503 they retry.
+/// senders take a 404 as "not registered here" for good, so it becomes a 503 they retry. For the same reason the primary is
+/// asked before that is said: a read replica may be behind.
 async fn served(st: &AppState, raw: &str) -> Result<Option<(Id, Vec<(Id, Id)>)>, Response> {
     let Some(id) = smp::decode(raw).as_deref().and_then(Id::parse) else { return Ok(None) };
     // No participant of ours has a control character (the database would refuse a NUL as an error).
@@ -667,16 +788,25 @@ async fn served(st: &AppState, raw: &str) -> Result<Option<(Id, Vec<(Id, Id)>)>,
     if id.value.eq_ignore_ascii_case(&ours) {
         return Ok(Some((Id::participant(&ours), vec![(mls::document_type(), mls::process())])));
     }
-    let row: Option<(String,)> =
-        sqlx::query_as("SELECT value FROM participants WHERE lower(value) = lower($1) AND status = 'registered'")
-            .bind(&id.value)
-            .fetch_optional(&st.read_db)
-            .await
-            .map_err(|e| {
-                tracing::warn!(error = %e, "SMP lookup");
-                unavailable("database")
-            })?;
-    Ok(row.map(|(v,)| (Id::participant(&v), registered_doctypes())))
+    let mut row: Option<(String, Vec<String>)> = None;
+    // (Without a replica both are one pool.)
+    let replica = !std::sync::Arc::ptr_eq(&st.read_db.connect_options(), &st.db.connect_options());
+    for db in replica.then_some(&st.read_db).into_iter().chain([&st.db]) {
+        row = sqlx::query_as(
+            "SELECT value, specifications FROM participants WHERE lower(value) = lower($1) AND status = 'registered'",
+        )
+        .bind(&id.value)
+        .fetch_optional(db)
+        .await
+        .map_err(|e| {
+            tracing::warn!(error = %e, "SMP lookup");
+            unavailable("database")
+        })?;
+        if row.is_some() {
+            break;
+        }
+    }
+    Ok(row.map(|(value, names)| (Id::participant(&value), crate::national_smp::types(&st.cfg, &names))))
 }
 
 async fn service_group(State(st): State<AppState>, Path(participant): Path<String>) -> Response {
@@ -712,9 +842,12 @@ async fn service_metadata(
     };
     // Signed answers are cached for ten minutes, shared by every SMP replica: each costs an RSA signature and
     // anyone may ask. shortcut: a removed participant's answer may be served until it expires; DNS (the SML)
-    // takes longer anyway.
-    let key = format!("smpserve:{}|{}", id.value.to_lowercase(), d.uri());
+    // takes longer anyway. The key names what the answer is made from: a replica with a new certificate or address must not
+    // publish the old one, whose key is gone.
     let ap_url = st.cfg.ap_public_url.clone();
+    let made_from = [&ap_url, &st.ap_cert.base64(), &smp_creds.cert.base64()].map(String::as_str).join("|");
+    let made_from = crate::crypto::hex(&Sha256::digest(made_from));
+    let key = format!("smpserve:{}|{}|{made_from}", id.value.to_lowercase(), d.uri());
     let ap_cert = st.ap_cert.clone();
     let signed = st
         .cache

@@ -11,7 +11,7 @@ PORT="${OXALIS_PORT:-18080}"
 
 case "${1:-up}" in
 down)
-  docker rm -f "$NAME" >/dev/null 2>&1 || true
+  docker rm -fv "$NAME" >/dev/null 2>&1 || true
   docker run --rm -v "$DIR:/d" alpine:3 rm -rf /d/oxalis 2>/dev/null || true
   rm -rf "$DIR"
   exit 0 ;;
@@ -49,7 +49,7 @@ oxalis.path.inbound = /oxalis-ng/inbound
 access.point.isReceiverCheckEnabled = false
 CONF
 chmod -R a+rwX "$DIR/oxalis"
-docker rm -f "$NAME" >/dev/null 2>&1 || true
+docker rm -fv "$NAME" >/dev/null 2>&1 || true
 docker run -d --name "$NAME" -p "127.0.0.1:$PORT:8080" -e MODE=server \
   -v "$DIR/oxalis/conf:/oxalis-ng/conf" -v "$DIR/oxalis/inbound:/oxalis-ng/inbound" -v "$DIR/oxalis/ext:/oxalis-ng/ext" -v "$DIR/oxalis/local:/local" "$IMAGE" >/dev/null
 for _ in $(seq 1 45); do

@@ -196,9 +196,13 @@ dependencies = [
  "fiscenvo-asp",
  "peppol",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
+ "sqlx",
+ "time",
  "tokio",
+ "url",
  "uuid",
 ]
 
@@ -885,6 +889,62 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
+name = "einvoice-bigint"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f715d7dbb97fe6332172df63fc7a1535e729cdfa3f5ff8783fde0ad588ea3737"
+
+[[package]]
+name = "einvoice-xdm"
+version = "0.4.0"
+dependencies = [
+ "einvoice-bigint",
+ "regex",
+]
+
+[[package]]
+name = "einvoice-xml"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4bfefb366a309bc0150039d3e873e159c585b2501cf281e9794a886dd487a3bd"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
+name = "einvoice-xpath"
+version = "0.4.0"
+
+[[package]]
+name = "einvoice-xpath-eval"
+version = "0.4.0"
+dependencies = [
+ "einvoice-xdm",
+ "einvoice-xml",
+ "einvoice-xpath",
+]
+
+[[package]]
+name = "einvoice-xslt"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dca3baf93e595738749e11677c8022e76ac12c7059f75e61bd5d710c34993387"
+dependencies = [
+ "einvoice-xpath",
+ "roxmltree",
+]
+
+[[package]]
+name = "einvoice-xslt-exec"
+version = "0.4.0"
+dependencies = [
+ "einvoice-xdm",
+ "einvoice-xpath",
+ "einvoice-xpath-eval",
+ "einvoice-xslt",
+]
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -950,6 +1010,11 @@ dependencies = [
  "boon",
  "chacha20poly1305",
  "criterion",
+ "einvoice-xpath",
+ "einvoice-xpath-eval",
+ "einvoice-xslt",
+ "einvoice-xslt-exec",
+ "flate2",
  "futures-util",
  "getrandom 0.4.4",
  "hickory-resolver",
@@ -2479,6 +2544,15 @@ dependencies = [
  "libc",
  "untrusted 0.9.0",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "roxmltree"
+version = "0.21.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]

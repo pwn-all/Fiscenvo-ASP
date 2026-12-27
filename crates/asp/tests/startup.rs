@@ -42,10 +42,6 @@ impl Files {
     }
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
-
 /// A test-stage configuration as the development stack uses it.
 fn test_stage(f: &Files, db: &str) -> Vec<(&'static str, String)> {
     let mut v = database(db);
@@ -61,9 +57,9 @@ fn test_stage(f: &Files, db: &str) -> Vec<(&'static str, String)> {
         ("PEPPOL_REVOCATION_CHECK", "off".into()),
         ("FTA_C5_PARTICIPANT", "0242:000773".into()),
         ("ALLOW_PRIVATE_NETWORK", "true".into()),
-        ("API_ADDR", format!("127.0.0.1:{}", free_port())),
-        ("AP_ADDR", format!("127.0.0.1:{}", free_port())),
-        ("OPS_ADDR", format!("127.0.0.1:{}", free_port())),
+        ("API_ADDR", format!("127.0.0.1:{}", common::free_port())),
+        ("AP_ADDR", format!("127.0.0.1:{}", common::free_port())),
+        ("OPS_ADDR", format!("127.0.0.1:{}", common::free_port())),
     ]);
     v
 }
@@ -141,6 +137,8 @@ fn database(db: &str) -> Vec<(&'static str, String)> {
 
 #[test]
 fn keygen_needs_no_configuration_and_prints_32_random_bytes() {
+    let (code, version, _) = run(&[], &["--version"]);
+    assert_eq!((code, version.trim()), (0, concat!("fiscenvo-asp ", env!("CARGO_PKG_VERSION"))));
     let (code, a, _) = run(&[], &["keygen"]);
     let (_, b, _) = run(&[], &["keygen"]);
     assert_eq!(code, 0);
@@ -177,7 +175,7 @@ fn missing_invalid_or_dangerous_settings_stop_startup_with_a_message_naming_the_
         (with(production(&f, db), "ARCHIVE_KEYS", Some("k1:short")), "ARCHIVE_KEYS"),
         (with(production(&f, db), "API_KEY_PEPPER", None), "API_KEY_PEPPER is required"),
         (with(production(&f, db), "FTA_C5_PARTICIPANT", None), "FTA_C5_PARTICIPANT is required in production"),
-        (with(production(&f, db), "RETENTION_YEARS", Some("2")), "RETENTION_YEARS must be at least 7"),
+        (with(production(&f, db), "RETENTION_YEARS", Some("2")), "RETENTION_YEARS must be at least 1, with pint-ae 7"),
         (with(production(&f, db), "FTA_REPORTING", Some("off")), "FTA_REPORTING=off is a test-stage setting"),
         (with(production(&f, db), "MLS_TYPE", Some("FAILURE_ONLY")), "MLS_TYPE=FAILURE_ONLY is a test-stage setting"),
         (
@@ -277,7 +275,7 @@ async fn serve_answers_until_sigterm_then_drains_and_exits_cleanly() {
         return;
     };
     let f = Files::new();
-    let smp_port = free_port();
+    let smp_port = common::free_port();
     let mut env = test_stage(&f, &db);
     env.extend([
         ("SMP_ADDR", format!("127.0.0.1:{smp_port}")),
@@ -343,7 +341,7 @@ async fn the_development_fake_peer_starts_answers_and_stops_on_sigterm() {
     let f = Files::new();
     let (code, _, err) = run(&[], &["fake-peer"]);
     assert_eq!((code, err.lines().last()), (1, Some("FAKE_PEER_CERT_PATH is required")));
-    let port = free_port();
+    let port = common::free_port();
     let env = vec![
         ("FAKE_PEER_ADDR", format!("127.0.0.1:{port}")),
         ("FAKE_PEER_CERT_PATH", f.path("ap.pem")),

@@ -388,7 +388,8 @@ async fn a_send_that_keeps_failing_is_retried_and_then_failed() {
             .fetch_one(&env.st.db)
             .await
             .unwrap();
-    assert_eq!((attempts, max, done), (14, 14, true));
+    let budget = fiscenvo_asp::pipeline::JOB_SEND.1;
+    assert_eq!((attempts, max, done), (budget, budget, true));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -727,7 +728,7 @@ async fn the_archive_export_holds_each_clients_own_documents_with_report_receipt
             (res.status().as_u16(), res.text().await.unwrap())
         }
     };
-    let range = format!("from={today}&to={}", today.next_day().unwrap());
+    let range = common::around_now();
     let (code, a) = export(ka.clone(), range.clone()).await;
     assert_eq!(code, 200);
     let lines: Vec<Value> = a.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
@@ -798,7 +799,8 @@ async fn documents_are_kept_for_retention_years_and_refused_ones_for_thirty_days
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_monthly_tsr_and_eusr_count_transmissions_and_go_to_openpeppol() {
     // The reports' receiver is routed to the fake corner 5, which records what it gets.
-    let env = need_db!(setup_with("uc_peppol_reporting", |c| c.peppol_reporting_receiver = "0242:000773".into()).await);
+    let mut env =
+        need_db!(setup_with("uc_peppol_reporting", |c| c.peppol_reporting_receiver = "0242:000773".into()).await);
     let ((_, ka), _) = env.seller_and_buyer().await;
     let id = submitted(&env, &ka, &invoice(1)).await;
     env.until("sent and confirmed", async || {
@@ -835,6 +837,54 @@ async fn the_monthly_tsr_and_eusr_count_transmissions_and_go_to_openpeppol() {
     fiscenvo_asp::peppol_reporting::schedule(&env.st).await.unwrap();
     fiscenvo_asp::peppol_reporting::schedule(&env.st).await.unwrap();
     assert_eq!(env.count("SELECT count(*) FROM peppol_reports").await, 2);
+    // OpenPeppol cannot be found for a moment: the job waits.
+    let known = env.st.lookup.clone();
+    env.st.lookup = Arc::new(fiscenvo_asp::transport::Lookup::Static(Default::default()));
+    env.run_jobs().await;
+    let open = "SELECT count(*) FROM jobs WHERE kind = 'peppol_report' AND done_at IS NULL";
+    assert_eq!(env.count(open).await, 1);
+    // Its attempts run out: the next day's run queues the period again, and only that one.
+    let used_up =
+        "UPDATE jobs SET done_at = now(), attempts = max_attempts WHERE kind = 'peppol_report' AND done_at IS NULL";
+    sqlx::query(used_up).execute(&env.st.db).await.unwrap();
+    fiscenvo_asp::peppol_reporting::schedule(&env.st).await.unwrap();
+    fiscenvo_asp::peppol_reporting::schedule(&env.st).await.unwrap();
+    assert_eq!(env.count(open).await, 1);
+    // Release 0.1.1-beta ended the job at the first lookup that failed: so did nobody's refusal.
+    let ended = "UPDATE jobs SET done_at = now(), attempts = 1 WHERE kind = 'peppol_report' AND done_at IS NULL";
+    sqlx::query(ended).execute(&env.st.db).await.unwrap();
+    fiscenvo_asp::peppol_reporting::schedule(&env.st).await.unwrap();
+    assert_eq!(env.count(open).await, 1);
+    // Neither one that OpenPeppol has refused, which ends the job at once, nor one of years ago: that is for the operator.
+    sqlx::query(ended).execute(&env.st.db).await.unwrap();
+    let period_of = "SELECT id FROM peppol_reports WHERE sent_at IS NULL";
+    let last: Uuid = sqlx::query_scalar(period_of).fetch_one(&env.st.db).await.unwrap();
+    let refused = "INSERT INTO peer_refusals (ref_id, transmission) VALUES ($1, 'TransactionStatisticsReport')";
+    sqlx::query(refused).bind(last).execute(&env.st.db).await.unwrap();
+    let old = "INSERT INTO peppol_reports (id, period, sent_at) VALUES (gen_random_uuid(), '2024-01', NULL)";
+    sqlx::query(old).execute(&env.st.db).await.unwrap();
+    // (One refused months ago has no job on record any more: RETENTION_OPERATIONAL_DAYS.)
+    let forgotten = "WITH r AS (INSERT INTO peppol_reports (id, period)
+                                VALUES (gen_random_uuid(), to_char(now() - interval '4 months', 'YYYY-MM')) RETURNING id)
+                     INSERT INTO peer_refusals (ref_id, transmission) SELECT id, 'TransactionStatisticsReport' FROM r";
+    sqlx::query(forgotten).execute(&env.st.db).await.unwrap();
+    fiscenvo_asp::peppol_reporting::schedule(&env.st).await.unwrap();
+    assert_eq!(env.count(open).await, 0);
+    // Its attempts ran out where the setting named the wrong one, one of them answered with a passing error, which is recorded
+    // as a refusal too. Mended, the period goes to the right one.
+    let used_up = "UPDATE jobs SET attempts = max_attempts WHERE ref_id = $1";
+    sqlx::query(used_up).bind(last).execute(&env.st.db).await.unwrap();
+    sqlx::query("UPDATE peppol_reports SET receiver = '0242:999999' WHERE id = $1")
+        .bind(last)
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    fiscenvo_asp::peppol_reporting::schedule(&env.st).await.unwrap();
+    env.st.lookup = known;
+    env.until("last month's reports sent", async || {
+        env.count("SELECT count(*) FROM peppol_reports WHERE sent_at IS NOT NULL").await == 2
+    })
+    .await;
 }
 
 // ---- Health, readiness, metrics -------------------------------------------------------------------------------

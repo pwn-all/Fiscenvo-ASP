@@ -16,7 +16,7 @@ use common::*;
 use fiscenvo_asp::config::Directory;
 use peppol::sbdh::Id;
 use peppol::testpki::TestCa;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 struct Net {
     env: Env,
@@ -87,6 +87,94 @@ async fn a_receiver_is_found_through_the_sml_dns_and_its_signed_smp_answer() {
     assert_eq!(code, 400);
 }
 
+/// BIS Billing 3 between a Norwegian and an Austrian participant of ours: published, found, sent, received and
+/// confirmed, with nothing of it for the FTA.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bis_invoice_goes_between_participants_of_other_countries() {
+    let international = international().await;
+    let net = need_db!(
+        network_with("dsc_bis", None, |c| {
+            international(c);
+            c.country = "DK".into();
+            c.fta_reporting = true;
+        })
+        .await
+    );
+    let env = &net.env;
+    let (client, key) = env.client("Nordic", ALL).await;
+    for (value, country) in [(NO_SELLER, "NO"), (AT_BUYER, "AT")] {
+        let body = json!({ "identifier": value, "name": "n", "country": country, "specifications": ["bis-billing-3"] });
+        let (code, p) = env.pcall(&key, reqwest::Method::POST, "/v1/participants", body).await;
+        assert_eq!(code, 201, "{p}");
+        net.zone.lock().unwrap().insert(bdxl(value), net.smp_url.clone());
+    }
+    env.registered(client, BUYER).await;
+    net.zone.lock().unwrap().insert(bdxl(BUYER), net.smp_url.clone());
+    sqlx::query("UPDATE participants SET status = 'registered'").execute(&env.st.db).await.unwrap();
+
+    // Our SMP publishes each participant's own document types: BIS exactly, PINT AE with its wildcard.
+    let (code, v) = env.get(&key, &format!("/v1/lookup?participant={AT_BUYER}&specification=bis-billing-3")).await;
+    assert_eq!((code, v["reachable"].as_bool()), (200, Some(true)), "{v}");
+    let types: Vec<&str> = v["document_types"].as_array().unwrap().iter().map(|t| t.as_str().unwrap()).collect();
+    assert_eq!(types.len(), 4, "{v}");
+    assert!(types.iter().all(|t| t.starts_with("busdox-docid-qns::") && !t.contains('*')), "{v}");
+    let (_, v) = lookup(env, &key, AT_BUYER).await;
+    assert_eq!(v["reachable"], false, "no PINT AE: {v}");
+    let (_, v) = env.get(&key, &format!("/v1/lookup?participant={BUYER}&specification=bis-billing-3")).await;
+    assert_eq!(v["reachable"], false, "no BIS for a UAE participant: {v}");
+
+    // Two invoices, neither with a UUID; before they are sent the sender may leave us, and claim another country.
+    let mut ids = vec![];
+    for n in 1..=2 {
+        let (code, v) = env.submit(&key, &bis_invoice(n, NO_SELLER, AT_BUYER), None).await;
+        assert_eq!((code, v["fta_state"].as_str()), (202, Some("not_required")), "{v}");
+        assert!(["uuid", "pint_version"].iter().all(|k| v.get(k) == Some(&Value::Null)), "{v}");
+        assert!(v["document_type"].as_str().unwrap().starts_with("busdox-docid-qns::"), "{v}");
+        ids.push(v["id"].as_str().unwrap().to_string());
+    }
+    sqlx::query("UPDATE participants SET status = 'deleted', country = 'SE' WHERE value = $1")
+        .bind(NO_SELLER)
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    // MLS_TYPE=ALWAYS_SEND: the receiving side (us) confirms once its client has the document.
+    env.until("received", async || {
+        env.count("SELECT count(*) FROM documents WHERE direction = 'inbound' AND state = 'validated'").await == 2
+    })
+    .await;
+    net.zone.lock().unwrap().insert(bdxl("0242:000001"), net.smp_url.clone());
+    let first = "SELECT id::text FROM documents WHERE direction = 'inbound' AND number = 'NO-1'";
+    let first: String = sqlx::query_scalar(first).fetch_one(&env.st.db).await.unwrap();
+    env.call(&key, reqwest::Method::POST, &format!("/v1/documents/{first}/acknowledge"), None).await;
+    env.until("confirmed", async || {
+        // The second one's grace period is over; the first one waits for nothing.
+        sqlx::query("UPDATE jobs SET run_at = now() WHERE kind = 'mls' AND done_at IS NULL AND ref_id <> $1::uuid")
+            .bind(&first)
+            .execute(&env.st.db)
+            .await
+            .unwrap();
+        env.doc(&key, &ids[0]).await["state"] == "delivered" && env.doc(&key, &ids[1]).await["state"] == "delivered"
+    })
+    .await;
+    for (id, says) in ids.iter().zip(["MLS AP", "MLS AB"]) {
+        let events = env.doc(&key, id).await["events"].to_string();
+        assert!(events.contains(says), "the buyer acknowledged the first one only: {events}");
+    }
+    assert_eq!(env.count("SELECT count(*) FROM jobs WHERE kind LIKE 'report%'").await, 0);
+    assert_eq!(env.count("SELECT count(*) FROM documents WHERE fta_state <> 'not_required'").await, 0);
+    assert!(env.c5.received.lock().unwrap().is_empty(), "nothing went to corner 5");
+    // The statistics name the participants' countries, and ours for our own MLS (both ways: we are both sides).
+    let (tx, mls) = ("direction = 'tx' AND doctype LIKE '%billing:3.0%'", "doctype LIKE '%mls%'");
+    assert_eq!(env.count(&format!("SELECT count(*) FROM transmissions WHERE {tx} AND c1_country = 'NO'")).await, 2);
+    for way in
+        ["direction = 'tx' AND c1_country = 'DK'", "direction = 'rx' AND c1_country = 'DK' AND c4_country = 'DK'"]
+    {
+        assert_eq!(env.count(&format!("SELECT count(*) FROM transmissions WHERE {mls} AND {way}")).await, 2, "{way}");
+    }
+    let rx = "SELECT count(*) FROM transmissions WHERE direction = 'rx' AND c1_country = 'NO' AND c4_country = 'AT'";
+    assert_eq!(env.count(rx).await, 2);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_invoice_is_delivered_and_confirmed_through_sml_discovery() {
     let net = need_db!(network("dsc_send", None).await);
@@ -137,6 +225,42 @@ async fn an_smp_answer_signed_outside_the_peppol_smp_ca_is_refused() {
     let (_, v) = lookup(&net.env, &ka, BUYER).await;
     assert_eq!(v["reachable"], false, "{v}");
     assert!(v["reason"].as_str().unwrap().contains("SMP signature"), "{v}");
+    let (_, _, _, err, done) = one_send(&net.env, &ka, 1).await;
+    assert!(done && err.contains("SMP signature"), "final: {err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_smp_whose_certificate_ran_out_delays_sending_until_it_is_renewed() {
+    use common::fault::{Proxy, addr_of};
+    let ca = TestCa::new("Test Peppol SMP CA");
+    let now = fiscenvo_asp::now_secs() as i64;
+    let expired = ca.issue_with("PAE000009", 22, None, Some((now - 2 * 86_400, now - 86_400)));
+    let (cert, key) = ca.issue_with("PAE000009", 23, None, None);
+    let roots = ca.pem.clone();
+    let net =
+        need_db!(network_with("dsc_smp_expired", Some(expired), move |c| c.smp_trust_roots_pem = Some(roots)).await);
+    let ((_, ka), _) = net.env.seller_and_buyer().await;
+    let smp = Proxy::to(&net.smp_url).await;
+    net.zone.lock().unwrap().insert(bdxl(BUYER), smp.url());
+    let (id, attempts, next, err, done) = one_send(&net.env, &ka, 1).await;
+    assert!(!done && attempts == 1 && next > 25.0, "retried: {err}");
+    assert!(err.contains("SMP signature") && err.contains("Expired"), "{err}");
+    assert_eq!(
+        net.env.count("SELECT count(*) FROM documents WHERE direction = 'inbound'").await,
+        0,
+        "nothing was sent"
+    );
+    // The SMP signs with its new certificate: its cached answer does not hold the invoice.
+    let mut cfg = (*net.env.st.cfg).clone();
+    (cfg.smp_cert_pem, cfg.smp_key_pem) = (Some(cert), Some(key));
+    let db = net.env.st.db.clone();
+    let st = fiscenvo_asp::AppState::build(cfg, fiscenvo_asp::config::Service::Smp, db.clone(), db).unwrap();
+    let (l, renewed) = bind().await;
+    serve(l, fiscenvo_asp::ap::smp_router(st));
+    sqlx::query("DELETE FROM shared_cache WHERE key LIKE 'smpserve:%'").execute(&net.env.st.db).await.unwrap();
+    *smp.upstreams.lock().unwrap() = vec![addr_of(&renewed)];
+    smp.cut();
+    net.env.until("sent", async || net.env.doc(&ka, &id).await["state"] == "sent").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -168,10 +292,13 @@ async fn an_sml_already_exists_answer_counts_only_when_dns_points_at_our_smp() {
     );
     let p = Id::participant(SELLER);
     zone.lock().unwrap().insert(bdxl(SELLER), "http://smp.other.test".into());
-    assert!(fiscenvo_asp::sml::manage(&env.st, true, &p).await.is_err(), "held by another SMP");
+    assert!(matches!(fiscenvo_asp::sml::manage(&env.st, true, &p).await, Err((false, _))), "held by another SMP");
     // (Another participant: the resolver caches the first answer.)
     zone.lock().unwrap().insert(bdxl(BUYER), "http://smp.ours.test".into());
     assert!(fiscenvo_asp::sml::manage(&env.st, true, &Id::participant(BUYER)).await.is_ok(), "ours already");
+    // Taken a moment ago, its answer lost: DNS does not show it yet.
+    let late = fiscenvo_asp::sml::manage(&env.st, true, &Id::participant("0235:1000000099")).await;
+    assert!(matches!(&late, Err((true, why)) if why.contains("Duplicate identifier")), "{late:?}");
 }
 
 /// Sends one invoice to BUYER and runs one worker round as production would; the send job's state.
@@ -247,16 +374,82 @@ async fn an_smp_that_is_down_hung_failing_or_cut_off_delays_sending_and_never_fa
         assert!(err.contains("SMP"), "{what}: {err}");
         ids.push(id);
     }
+    // What goes to receivers at other SMPs meanwhile says nothing about this one, and costs the waiting ones nothing.
+    env.waited_for_hours().await;
+    let (kc, elsewhere) = (env.client("Desert Foods", ALL).await.0, "0235:1000000099");
+    env.registered(kc, elsewhere).await;
+    net.zone.lock().unwrap().insert(bdxl(elsewhere), net.smp_url.clone());
+    assert_eq!(env.submit(&ka, &invoice_to(19, elsewhere), None).await.0, 202);
+    fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+    let untouched = "SELECT count(*) FROM jobs WHERE kind = 'send' AND done_at IS NULL AND attempts = 1 AND woken = 0 AND run_at > now()";
+    assert_eq!(env.count(untouched).await, ids.len() as i64);
+    // It is back: the first that is found brings the others, which never got as far as an access point, hours before their
+    // own next attempts.
     smp.set(Fault::None);
-    for id in &ids {
-        env.until("sent after the SMP is back", async || env.doc(&ka, id).await["state"] == "sent").await;
+    let (.., found) = one_send(env, &ka, 20).await;
+    assert!(found);
+    for _ in 0..5 {
+        fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
     }
+    for id in &ids {
+        assert_eq!(env.doc(&ka, id).await["state"], "sent");
+    }
+}
+
+/// A whole provider is away, its SMP and its access point, and comes back in that order. One answer of the SMP serves every
+/// invoice to the same buyer from then on: whoever gets through with it brings the next ones, which ask nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_invoice_to_a_buyer_goes_out_soon_after_the_buyers_provider_is_back() {
+    use common::fault::{Fault, Proxy, addr_of};
+    let ap = Proxy::start(vec![]).await;
+    let mut real = String::new();
+    let net = need_db!(
+        network_with("dsc_backlog", None, |c| {
+            real = std::mem::replace(&mut c.ap_public_url, format!("{}/as4", ap.url()));
+        })
+        .await
+    );
+    let ((_, ka), _) = net.env.seller_and_buyer().await;
+    let smp = Proxy::to(&net.smp_url).await;
+    net.zone.lock().unwrap().insert(bdxl(BUYER), smp.url());
+    let env = &net.env;
+    smp.set(Fault::Down);
+    for n in 1..=20 {
+        assert_eq!(env.submit(&ka, &invoice(n), None).await.0, 202);
+    }
+    let rounds = async || {
+        for _ in 0..8 {
+            fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+        }
+    };
+    let waiting = |who: &str| format!("SELECT count(*) FROM jobs WHERE kind = 'send' AND waits_for LIKE '{who}%'");
+    rounds().await;
+    assert_eq!(env.count(&waiting("smp:")).await, 20);
+    env.waited_for_hours().await;
+    smp.set(Fault::None);
+    assert!(!one_send(env, &ka, 21).await.4);
+    rounds().await;
+    assert_eq!(env.count(&waiting("ap:")).await, 21, "all are past the SMP");
+    env.waited_for_hours().await;
+    *ap.upstreams.lock().unwrap() = vec![addr_of(&real)];
+    assert!(one_send(env, &ka, 22).await.4);
+    rounds().await;
+    assert_eq!(env.count("SELECT count(*) FROM documents WHERE direction = 'outbound' AND state = 'sent'").await, 22);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failing_or_silent_sml_dns_delays_sending_and_never_fails_it() {
-    let net = need_db!(network("dsc_dns_down", None).await);
+    use hickory_resolver::config::{NameServerConfig, ResolverConfig};
+    let mut net = need_db!(network("dsc_dns_down", None).await);
     let ((_, ka), _) = net.env.seller_and_buyer().await;
+    // A pod's resolver: it has search domains, and `<name>.svc.cluster.local` does not exist whatever becomes of the SML.
+    let addr = net.env.st.cfg.dns_servers[0];
+    let mut server = NameServerConfig::udp_and_tcp(addr.ip());
+    server.connections.iter_mut().for_each(|c| c.port = addr.port());
+    let search = vec!["svc.cluster.local.".parse().unwrap()];
+    let pod = ResolverConfig::from_parts(None, search, vec![server]);
+    let resolver = hickory_resolver::Resolver::builder_with_config(pod, Default::default()).build().unwrap();
+    net.env.st.lookup = std::sync::Arc::new(fiscenvo_asp::transport::Lookup::Sml { zone: ZONE.into(), resolver });
     let env = &net.env;
     for (i, what) in ["servfail", "hang"].into_iter().enumerate() {
         net.zone.lock().unwrap().insert(bdxl(BUYER), what.into());
@@ -306,6 +499,55 @@ async fn our_smp_says_retry_later_when_its_database_does_not_answer_and_is_not_r
     assert_eq!(reqwest::get(&url).await.unwrap().status().as_u16(), 404);
 }
 
+/// Its answers are not the last word: a 404 is final for senders, and a document that comes again is booked twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_replica_that_is_behind_denies_no_participant_and_brings_no_acknowledged_document_back() {
+    use fiscenvo_asp::config::Service;
+    let net = need_db!(network("dsc_behind", None).await);
+    let env = &net.env;
+    // It has got nothing yet of what the primary has.
+    let behind = common::db("dsc_behind_replica").await.unwrap();
+    let replica = |service| {
+        let cfg = (*env.st.cfg).clone();
+        fiscenvo_asp::AppState::build(cfg, service, env.st.db.clone(), behind.clone()).unwrap()
+    };
+    let (_, (_, key)) = env.seller_and_buyer().await;
+    let (l, smp) = bind().await;
+    serve(l, fiscenvo_asp::ap::smp_router(replica(Service::Smp)));
+    let h = common::invoice_header(SELLER, BUYER, "one");
+    let doctype = fiscenvo_asp::spec::PINT_AE.registrations().next().unwrap().0;
+    for (who, expected) in [(BUYER, 200), ("0235:1000000077", 404)] {
+        let who = Id::participant(who);
+        for url in [peppol::smp::service_group_url(&smp, &who), peppol::smp::service_metadata_url(&smp, &who, &doctype)]
+        {
+            assert_eq!(reqwest::get(&url).await.unwrap().status().as_u16(), expected, "{url}");
+        }
+    }
+    let (l, api) = bind().await;
+    serve(l, fiscenvo_asp::api_app(replica(Service::Api)));
+    let peer = peppol::testpki::self_signed_credentials("POP000222");
+    assert_eq!(env.as4_send(&peer, &h, &invoice(1), &new_message_id()).await.0, 200);
+    let waiting = async || {
+        let url = format!("{api}/v1/documents?direction=inbound&acknowledged=false");
+        let v: Value = reqwest::Client::new().get(url).bearer_auth(&key).send().await.unwrap().json().await.unwrap();
+        v["items"].as_array().unwrap().iter().map(|d| d["id"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    let ids = waiting().await;
+    assert_eq!(ids.len(), 1);
+    // The replica has the document by now, and not its acknowledgement.
+    for table in ["clients", "documents"] {
+        let rows = format!("SELECT coalesce(jsonb_agg(t), '[]') FROM {table} t");
+        let rows: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(rows)).fetch_one(&env.st.db).await.unwrap();
+        let copy = format!("INSERT INTO {table} SELECT * FROM jsonb_populate_recordset(NULL::{table}, $1)");
+        sqlx::query(sqlx::AssertSqlSafe(copy)).bind(rows).execute(&behind).await.unwrap();
+    }
+    let path = format!("/v1/documents/{}/acknowledge", ids[0]);
+    assert_eq!(env.call(&key, reqwest::Method::POST, &path, None).await.0, 200);
+    let stale = "SELECT count(*) FROM documents WHERE direction = 'inbound' AND acknowledged_at IS NULL";
+    assert_eq!(sqlx::query_scalar::<_, i64>(stale).fetch_one(&behind).await.unwrap(), 1);
+    assert!(waiting().await.is_empty());
+}
+
 /// Another replica of our SMP that names `ap_cert_pem` as the access point's certificate.
 async fn smp_naming(net: &Net, ap_cert_pem: &str) -> String {
     let mut cfg = (*net.env.st.cfg).clone();
@@ -319,7 +561,7 @@ async fn smp_naming(net: &Net, ap_cert_pem: &str) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_receiver_that_replaced_its_certificate_is_asked_again_before_a_final_refusal() {
+async fn a_receiver_whose_certificate_is_no_longer_trusted_is_waited_for_until_it_is_replaced() {
     use common::fault::{Proxy, addr_of};
     let ca = TestCa::new("Test Peppol AP CA");
     let (cert, key) = ca.issue_with("POP000001", 31, None, None);
@@ -333,16 +575,23 @@ async fn a_receiver_that_replaced_its_certificate_is_asked_again_before_a_final_
         .await
     );
     let ((_, ka), _) = net.env.seller_and_buyer().await;
-    // The receiver's SMP still names a certificate the Peppol CA never issued: not reachable (the lookup
-    // checks the certificate as a sending job would).
+    // The receiver's SMP still names a certificate that no Peppol CA of today issued (on 1 April 2026 the old CA's all went
+    // at once): nothing is sent to it, and the invoice waits.
     let (old, _) = peppol::testpki::self_signed("POP000001");
     let smp = Proxy::to(&smp_naming(&net, &old).await).await;
     net.zone.lock().unwrap().insert(bdxl(BUYER), smp.url());
+    let (id, attempts, next, err, done) = one_send(&net.env, &ka, 1).await;
+    assert!(!done && attempts == 1 && next > 25.0, "retried: {err}");
+    assert!(err.contains("receiver AP certificate") && err.contains("not trusted"), "{err}");
+    assert_eq!(
+        net.env.count("SELECT count(*) FROM documents WHERE direction = 'inbound'").await,
+        0,
+        "nothing was sent"
+    );
     let (code, v) = lookup(&net.env, &ka, BUYER).await;
     assert_eq!((code, v["reachable"].as_bool()), (200, Some(false)), "{v}");
     assert!(v["reason"].as_str().unwrap().contains("receiver AP certificate"), "{v}");
-    // It publishes its new certificate: the cached answer naming the old one does not refuse for good.
-    sqlx::query("DELETE FROM shared_cache WHERE key LIKE 'smpserve:%'").execute(&net.env.st.db).await.unwrap();
+    // It publishes its new certificate: the cached answer naming the old one does not hold the invoice.
     *smp.upstreams.lock().unwrap() = vec![addr_of(&net.smp_url)];
     smp.cut();
     // A pooled connection the cut closed may make one attempt a 502 (retry later); never a final "no".
@@ -355,6 +604,7 @@ async fn a_receiver_that_replaced_its_certificate_is_asked_again_before_a_final_
     }
     let (code, v) = answer;
     assert_eq!((code, v["reachable"].as_bool()), (200, Some(true)), "{v}");
+    net.env.until("sent", async || net.env.doc(&ka, &id).await["state"] == "sent").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -374,13 +624,13 @@ async fn a_receiver_whose_cached_certificate_expired_is_asked_again_at_once() {
         .await
     );
     let ((_, ka), _) = net.env.seller_and_buyer().await;
-    // The receiver's SMP names its certificate that has just expired: a retry, not a refusal.
+    // The receiver's SMP names its certificate that has just expired.
     let smp = Proxy::to(&smp_naming(&net, &expired).await).await;
     net.zone.lock().unwrap().insert(bdxl(BUYER), smp.url());
     let (code, v) = lookup(&net.env, &ka, BUYER).await;
-    assert_eq!(code, 502, "{v}");
+    assert_eq!((code, v["reachable"].as_bool()), (200, Some(false)), "{v}");
+    assert!(v["reason"].as_str().unwrap().contains("retrying until its operator renews it"), "{v}");
     // Its operator renews it: the next attempt reads the SMP again instead of the cached answer (minutes old).
-    sqlx::query("DELETE FROM shared_cache WHERE key LIKE 'smpserve:%'").execute(&net.env.st.db).await.unwrap();
     *smp.upstreams.lock().unwrap() = vec![addr_of(&net.smp_url)];
     smp.cut();
     let mut answer = lookup(&net.env, &ka, BUYER).await;

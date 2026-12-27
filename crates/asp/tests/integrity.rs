@@ -26,7 +26,7 @@ async fn count(db: &sqlx::PgPool, sql: &str) -> i64 {
 /// Another replica of the service on fresh connections through the database proxy: its statements' text goes over
 /// the wire again (a connection prepares each statement once), so a fault can wait for a given statement.
 async fn fresh_replica(env: &Env, schema: &str, f: &Faults) -> AppState {
-    AppState::with_pool((*env.st.cfg).clone(), pool_through(schema, &f.db).await).unwrap()
+    AppState::with_pool((*env.st.cfg).clone(), pool_through(schema, &f.db, &env.st.cfg.cluster).await).unwrap()
 }
 
 /// A test environment whose documents go to MinIO (bucket created as `migrate` would); None without
@@ -250,7 +250,7 @@ async fn a_participant_registered_while_the_database_goes_away_is_told_to_its_pa
     let worker = fresh_replica(&env, "in_smp_event", &f).await;
     f.db.set(Fault::StallAt(b"participant.registered".to_vec()));
     let run = tokio::spawn(async move { jobs::run_due(&worker).await });
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    f.db.stalled().await;
     f.db.set(Fault::Down);
     let _ = tokio::time::timeout(Duration::from_secs(10), run).await.expect("the worker gives up on the database");
     f.db.set(Fault::None);
@@ -292,7 +292,7 @@ async fn a_lost_commit_answer_never_deletes_the_stored_document_or_its_evidence(
     lose(b"INSERT INTO documents", &move |r| {
         let (x, k) = (x2.clone(), idem.clone());
         Box::pin(async move {
-            assert!(fiscenvo_asp::pipeline::submit(&r, ca, false, &x, Some(&k)).await.is_err());
+            assert!(fiscenvo_asp::pipeline::submit(&r, ca, false, &x, Some(&k), &Default::default()).await.is_err());
         })
     })
     .await;
@@ -392,14 +392,14 @@ async fn a_worker_that_lost_its_lease_never_overwrites_where_the_document_went()
     let mut cfg = (*env.st.cfg).clone();
     cfg.directory = fiscenvo_asp::config::Directory::Static { path: dir.to_string_lossy().into() };
     let link = common::fault::Proxy::start(vec![db_addr()]).await;
-    let a_st = AppState::with_pool(cfg, pool_through("in_peer_ap", &link).await).unwrap();
+    let a_st = AppState::with_pool(cfg, pool_through("in_peer_ap", &link, &env.st.cfg.cluster).await).unwrap();
     // A stalls (a pause, a partition) as it records where it is sending, and stops renewing its lease.
     link.set(Fault::StallAt(b"SET peer_ap".to_vec()));
     let a_worker = tokio::spawn({
         let st = a_st.clone();
         async move { jobs::run_due(&st).await }
     });
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    link.stalled().await;
     link.set(Fault::Hang);
     // Worker B, meanwhile, sends the invoice to where the buyer is now and records the receipt (if it can take
     // the job over).
@@ -455,6 +455,16 @@ async fn a_document_whose_attempts_ran_out_is_sent_and_reported_once_the_operato
     // Once is enough: nothing failed is left to retry, and an unknown document has nothing either.
     assert!(fiscenvo_asp::cli::command(&env.st, "document-retry", &[id.to_string()]).await.is_err());
     assert!(fiscenvo_asp::cli::command(&env.st, "document-retry", &[Uuid::new_v4().to_string()]).await.is_err());
+    // The flag may stand on either side of the id; two ids are no command.
+    for (args, says) in [
+        (["--confirm-c5-missing".to_string(), id.to_string()], "nothing to retry"),
+        ([id.to_string(), "--confirm-c5-missing".to_string()], "nothing to retry"),
+        ([id.to_string(), id.to_string()], "usage:"),
+        (["x".to_string(), "--confirm-c5-missing".to_string()], "is a UUID"),
+    ] {
+        let e = fiscenvo_asp::cli::command(&env.st, "document-retry", &args).await.unwrap_err();
+        assert!(e.contains(says), "{args:?}: {e}");
+    }
     // A report corner 5 gave its receipt for is never retried, whatever its state says (its job would end at once
     // and leave it pending).
     sqlx::query("UPDATE documents SET fta_state = 'failed' WHERE id = $1").bind(id).execute(&f.direct).await.unwrap();
@@ -846,9 +856,9 @@ async fn cancelling_during_commit_unrecords_an_unfinished_singleton_run() {
         .unwrap();
 
     // Open the proxied pool before enabling latency so connection setup succeeds cleanly.
-    let proxied = pool_through("in_leader_cancel_commit", &f.db).await;
+    let proxied = pool_through("in_leader_cancel_commit", &f.db, &env.st.cfg.cluster).await;
     sqlx::query("SELECT 1").execute(&proxied).await.unwrap();
-    f.db.set(common::fault::Fault::Latency(Duration::from_millis(250)));
+    f.db.set(common::fault::Fault::Latency(Duration::from_millis(120)));
     let leader_st = fiscenvo_asp::AppState::with_pool((*env.st.cfg).clone(), proxied).unwrap();
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let leader = tokio::spawn(fiscenvo_asp::periodic::leader(leader_st, stopped));

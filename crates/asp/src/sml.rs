@@ -2,10 +2,12 @@
 //! Without an SMP ID, participant jobs record development registrations locally.
 
 use std::net::IpAddr;
+use std::time::Duration;
 
 use peppol::sbdh::Id;
 use peppol::xml::{Document, Kind, NodeId, esc, esc_attr};
 
+use crate::transport::{self, Lookup, SendError};
 use crate::{AppState, net};
 
 const NS: &str = "http://busdox.org/serviceMetadata/locator/1.0/";
@@ -46,13 +48,14 @@ fn participant(op: &str, id: &str, p: &Id, key: Option<&str>) -> String {
 #[derive(Debug)]
 enum Error {
     Fault(String, String),
-    Other(bool, String),
+    /// The SML did not say anything about the request: a retry.
+    Other(String),
 }
 
 impl Error {
     fn outcome(self) -> (bool, String) {
         match self {
-            Self::Other(retry, msg) => (retry, msg),
+            Self::Other(msg) => (true, msg),
             Self::Fault(kind, msg) => (kind == "InternalErrorFault", format!("SML refused ({kind}): {msg}")),
         }
     }
@@ -97,9 +100,9 @@ impl<'a> Client<'a> {
             .body(envelope(&payload))
             .send()
             .await
-            .map_err(|e| Error::Other(true, format!("SML unreachable: {}", e.without_url())))?;
+            .map_err(|e| Error::Other(format!("SML unreachable: {}", net::why(e))))?;
         let status = res.status();
-        let body = net::capped(res, MAX_ANSWER).await.map_err(|e| Error::Other(true, format!("SML answer: {e}")))?;
+        let body = net::capped(res, MAX_ANSWER).await.map_err(|e| Error::Other(format!("SML answer: {e}")))?;
         let doc = std::str::from_utf8(&body).ok().and_then(|s| Document::parse_limited(s, 2000).ok());
         if let Some(d) = doc
             && let Some(b) = soap_body(&d)
@@ -119,9 +122,10 @@ impl<'a> Client<'a> {
             }
         }
         if status.is_success() {
-            Err(Error::Other(true, "invalid SML SOAP response".into()))
+            Err(Error::Other("invalid SML SOAP response".into()))
         } else {
-            Err(Error::Other(status.is_server_error(), format!("SML answered HTTP {status} without a SOAP fault")))
+            // A proxy's page, whatever its status.
+            Err(Error::Other(format!("SML answered HTTP {status} without a SOAP fault")))
         }
     }
 }
@@ -173,12 +177,91 @@ fn fault(d: &Document, b: NodeId) -> Option<Error> {
     Some(Error::Fault(kind.clone(), msg))
 }
 
+/// The address of our SMP, as the SML's DNS names it.
+fn our_smp(st: &AppState) -> Option<reqwest::Url> {
+    st.cfg.smp_public_url.as_deref().and_then(|url| reqwest::Url::parse(url.trim_end_matches('/')).ok())
+}
+
+/// Once a day: does the SML's DNS name our SMP for each participant that we registered there? From 17 November to 8 December
+/// 2026 it confirmed registrations and did not publish some of them: their senders were told "not registered", and nobody
+/// here heard of it. A DNS that does not answer says nothing about a participant: what the last look found stands.
+/// shortcut: 20 a second and half an hour a day, about 36 000 participants (the other periodic tasks wait meanwhile);
+/// with more of them go on the next day where this one stopped.
+pub async fn check(st: &AppState) -> Result<(), sqlx::Error> {
+    const PAGE: usize = 20;
+    let (Some(ours), Some(_), Lookup::Sml { .. }) = (our_smp(st), &st.cfg.sml_smp_id, st.lookup.as_ref()) else {
+        return Ok(());
+    };
+    let started = std::time::Instant::now();
+    let (mut last, mut silent_in_a_row) = (String::new(), 0);
+    loop {
+        // (DNS needs some minutes to show a new one.)
+        let page: Vec<String> = sqlx::query_scalar(
+            "SELECT value FROM participants WHERE status = 'registered' AND updated_at < now() - interval '1 hour' AND value > $1
+              ORDER BY value LIMIT $2",
+        )
+        .bind(&last)
+        .bind(PAGE as i64)
+        .fetch_all(&st.db)
+        .await?;
+        let Some(end) = page.last() else { break };
+        last = end.clone();
+        let mut lookups = tokio::task::JoinSet::new();
+        for value in page.iter().filter(|v| !crate::national_smp::has(v)).cloned() {
+            let st = st.clone();
+            lookups.spawn(async move { (transport::smp_of(&st, &Id::participant(&value)).await, value) });
+        }
+        let (mut fine, mut missing) = (vec![], vec![]);
+        while let Some(looked_up) = lookups.join_next().await {
+            let Ok((shown, participant)) = looked_up else { continue };
+            if shown.as_ref().is_err_and(SendError::is_passing) {
+                silent_in_a_row += 1;
+                continue;
+            }
+            silent_in_a_row = 0;
+            let shows = match shown {
+                Ok(Some(url)) if reqwest::Url::parse(&url).is_ok_and(|url| url == ours) => {
+                    fine.push(participant);
+                    continue;
+                }
+                Ok(shown) => shown.unwrap_or_else(|| "no SMP".into()),
+                Err(e) => e.to_string(),
+            };
+            tracing::error!(participant, shows, "registered here, and the SML's DNS does not name our SMP for it");
+            missing.push(participant);
+        }
+        sqlx::query(
+            "UPDATE participants SET unpublished = value = ANY($2) WHERE status = 'registered' AND unpublished <> (value = ANY($2))
+                AND (value = ANY($1) OR value = ANY($2))",
+        )
+        .bind(&fine)
+        .bind(&missing)
+        .execute(&st.db)
+        .await?;
+        if silent_in_a_row >= 3 * PAGE {
+            tracing::warn!(last, "the SML's DNS does not answer; the rest of our registrations is checked tomorrow");
+            break;
+        }
+        if started.elapsed() > Duration::from_secs(1800) {
+            tracing::warn!(last, "not every registration was compared with the SML's DNS today");
+            break;
+        }
+        if page.len() == PAGE {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+    Ok(())
+}
+
 /// Outcome of an SML job: Ok, or (retryable, message).
 pub async fn manage(st: &AppState, create: bool, p: &Id) -> Result<&'static str, (bool, String)> {
     if net::in_sandbox() {
         return Err((false, crate::sandbox::REFUSED.into()));
     }
     if st.cfg.sml_smp_id.is_none() {
+        if st.cfg.stage == crate::config::Stage::Production {
+            return Err((false, format!("{} is for our own SMP, which is not set up (SML_SMP_ID)", p.value)));
+        }
         return Ok(
             "SML registration is not configured (SML_SMP_ID, SMP_CERT_PATH, SMP_KEY_PATH); recorded locally only",
         );
@@ -192,16 +275,19 @@ pub async fn manage(st: &AppState, create: bool, p: &Id) -> Result<&'static str,
         // There is no separate duplicate fault. Reconcile BadRequest with the published record,
         // without depending on the language or wording of either message.
         Err(Error::Fault(kind, text)) if create && kind == "BadRequestFault" => {
-            let ours =
-                st.cfg.smp_public_url.as_deref().and_then(|url| reqwest::Url::parse(url.trim_end_matches('/')).ok());
-            match crate::transport::smp_of(st, p).await {
+            let ours = our_smp(st);
+            match transport::smp_of(st, p).await {
                 Ok(Some(url)) if ours.is_some() && reqwest::Url::parse(&url).ok() == ours => {
                     Ok("already registered in the SML for this SMP")
                 }
                 Ok(Some(_)) if ours.is_some() => {
                     Err((false, format!("the SML holds {} for another SMP: {text}", p.value)))
                 }
-                Ok(_) => Err(Error::Fault(kind, text).outcome()),
+                // It may have taken an earlier request whose answer was lost: DNS shows that later.
+                Ok(None) => {
+                    Err((true, format!("SML refused ({kind}): {text}; DNS does not show the participant (yet)")))
+                }
+                Ok(Some(_)) => Err(Error::Fault(kind, text).outcome()),
                 Err(e) => Err((true, format!("SML rejected registration; DNS check failed: {e}"))),
             }
         }
@@ -332,6 +418,48 @@ mod tests {
         assert!(super::valid_key("azAZ12@="));
         for bad in ["azAZ12@", "azAZ12@= ", "azAZ12@?", "azA112@=", "aaAA1@==", "azAZ12@=azAZ12@=azAZ12@=a"] {
             assert!(!super::valid_key(bad));
+        }
+    }
+
+    /// Only the WSDL's own fault, in its own place, says what the SML decided; anything else decides nothing.
+    #[test]
+    fn a_fault_is_read_only_where_the_wsdl_puts_it() {
+        let ns = super::NS;
+        let answer = |body: &str| {
+            format!(
+                "<s:Envelope xmlns:s=\"{}\" xmlns:n=\"{ns}\"><s:Header/><s:Body>{body}</s:Body></s:Envelope>",
+                super::SOAP11
+            )
+        };
+        let fault = "<s:Fault><faultcode>s:Server</faultcode><faultstring>why</faultstring><faultactor/><detail><n:NotFoundFault/></detail></s:Fault>";
+        let read = |body: &str| super::answer_fault(&answer(body));
+        let not_found = |why: &str| Some(("NotFoundFault".to_string(), why.to_string()));
+        assert_eq!(read(fault), not_found("why"), "the faultstring, without a FaultMessage");
+        let message = fault
+            .replace("<n:NotFoundFault/>", "<n:NotFoundFault><n:FaultMessage>m</n:FaultMessage></n:NotFoundFault>");
+        assert_eq!(read(&message), not_found("m"));
+        for (from, to) in [
+            ("<n:NotFoundFault/>", ""),
+            ("<n:NotFoundFault/>", "<n:OtherFault/>"),
+            ("<n:NotFoundFault/>", "<NotFoundFault/>"),
+            ("<n:NotFoundFault/>", "<n:NotFoundFault><n:Other/></n:NotFoundFault>"),
+            ("<faultactor/>", "<other/>"),
+            ("<faultactor/>", "<faultactor/><other/>"),
+            ("faultcode", "code"),
+            ("s:Fault>", "n:Fault>"),
+        ] {
+            assert_eq!(read(&fault.replace(from, to)), None, "{from} as {to}");
+        }
+        assert_eq!(read(&fault.repeat(2)), None);
+        let good = answer(fault);
+        for bad in [
+            good.replace("<s:Header/>", "<s:Other/>"),
+            good.replace("<s:Header/>", "<s:Header/><s:Header/>"),
+            good.replace("<s:Header/>", "text"),
+            good.replace("s:Envelope", "n:Envelope"),
+            "not XML".into(),
+        ] {
+            assert_eq!(super::answer_fault(&bad), None, "{bad}");
         }
     }
 

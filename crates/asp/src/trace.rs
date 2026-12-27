@@ -204,7 +204,7 @@ pub fn start_exporter(endpoint: &str, headers: &[(String, String)], service: &st
             match req.send().await {
                 Ok(r) if r.status().is_success() => {}
                 Ok(r) => tracing::warn!(status = %r.status(), "OTLP export refused"),
-                Err(e) => tracing::warn!(error = %e.without_url(), "OTLP export failed"),
+                Err(e) => tracing::warn!(error = %crate::net::why(e), "OTLP export failed"),
             }
         }
     });

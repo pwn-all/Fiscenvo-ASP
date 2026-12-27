@@ -13,7 +13,7 @@ use crate::transport;
 pub const JOB: (&str, i32) = ("peppol_report", 30);
 
 /// Records an outgoing transmission, in the transaction that records its result (so a retry cannot count it
-/// twice).
+/// twice). End users are counted by their identifier, which has no case.
 pub async fn record_tx_in(
     conn: &mut sqlx::PgConnection,
     peer: &str,
@@ -23,7 +23,7 @@ pub async fn record_tx_in(
     end_user: Option<(&str, &str)>,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO transmissions (direction, other_ap, doctype, process, c1_country, end_user, end_user_country) VALUES ('tx', $1, $2, $3, $4, $5, $6)",
+        "INSERT INTO transmissions (direction, other_ap, doctype, process, c1_country, end_user, end_user_country) VALUES ('tx', $1, $2, $3, $4, lower($5), $6)",
     )
     .bind(peer)
     .bind(doctype.uri())
@@ -92,7 +92,7 @@ pub async fn build(st: &AppState, period: &str) -> Result<(String, String), Stri
                 transport: tp,
                 c1_country: c1,
                 c4_country: c4,
-                end_user: user.map(|u| (u, user_c.unwrap_or_else(|| "AE".into()))),
+                end_user: user.map(|u| (u, user_c.unwrap_or_else(|| st.cfg.country.clone()))),
                 count: n as u64,
             })
         })
@@ -106,7 +106,7 @@ pub async fn build(st: &AppState, period: &str) -> Result<(String, String), Stri
 /// still open at midnight are in by then (the guideline allows 15 days).
 pub const BUILD_DELAY_SECS: i64 = 2 * 3600;
 
-/// Queues last month's report once (called daily).
+/// Queues last month's report, and again what is not sent yet (called daily).
 pub async fn schedule(st: &AppState) -> Result<(), sqlx::Error> {
     let mut tx = st.db.begin().await?;
     schedule_in(&mut tx, &st.cfg.peppol_reporting_receiver).await?;
@@ -116,7 +116,7 @@ pub async fn schedule(st: &AppState) -> Result<(), sqlx::Error> {
 }
 
 /// [`schedule`] in the caller's transaction: the period row (with its locked reporting receiver) and its job
-/// together, or neither (a period row without a job is never sent); a period already queued is left alone. Last
+/// together, or neither; a period already queued or sent is left alone. Last
 /// month by the database's clock (UTC), not this worker's; built [`BUILD_DELAY_SECS`] later.
 pub async fn schedule_in(tx: &mut sqlx::PgConnection, receiver: &str) -> Result<bool, sqlx::Error> {
     let id = Uuid::new_v4();
@@ -132,6 +132,29 @@ pub async fn schedule_in(tx: &mut sqlx::PgConnection, receiver: &str) -> Result<
         == 1;
     if fresh {
         crate::pipeline::enqueue_in(tx, JOB, id, BUILD_DELAY_SECS).await?;
+    }
+    // A period of the last twelve months whose job ended without sending it gets another one each day. Not one that OpenPeppol
+    // has refused, for the operator to see to: a signed error is recorded, a passing one too, and only after those does the job
+    // go on until its attempts run out. As long as nothing of it is there it goes where the setting says today.
+    let unsent: Vec<Uuid> = sqlx::query_scalar(
+        "UPDATE peppol_reports r
+            SET receiver = CASE WHEN tsr_sent_at IS NULL AND eusr_sent_at IS NULL
+                                     AND NOT EXISTS (SELECT 1 FROM peer_acceptances a WHERE a.ref_id = r.id)
+                                THEN $1 ELSE receiver END
+          WHERE sent_at IS NULL AND period >= to_char((now() AT TIME ZONE 'UTC') - interval '12 months', 'YYYY-MM')
+            AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.ref_id = r.id AND j.done_at IS NULL)
+            AND (NOT EXISTS (SELECT 1 FROM peer_refusals p WHERE p.ref_id = r.id)
+                 OR (SELECT attempts >= max_attempts
+                       FROM (SELECT id, attempts, max_attempts FROM jobs WHERE ref_id = r.id
+                             UNION ALL SELECT id, attempts, max_attempts FROM job_history WHERE ref_id = r.id) ended
+                      ORDER BY id DESC LIMIT 1))
+          RETURNING id",
+    )
+    .bind(receiver)
+    .fetch_all(&mut *tx)
+    .await?;
+    for id in unsent {
+        crate::pipeline::enqueue_in(tx, JOB, id, 0).await?;
     }
     Ok(fresh)
 }
@@ -209,13 +232,18 @@ pub async fn send(st: &AppState, job: &crate::jobs::Job) -> Outcome {
                 type_version: if root.starts_with("End") { "1.1" } else { "1.0" }.into(),
                 doc_type: root.into(),
                 created: crate::rfc3339(time::OffsetDateTime::now_utc()),
-                country_c1: Some("AE".into()),
+                country_c1: Some(st.cfg.country.clone()),
                 mls_to: None,
                 mls_type: None,
             };
-            let sent = transport::send(
+            let ep = match transport::resolve(st, &receiver, &doctype, &reporting::process()).await {
+                Ok(ep) => ep,
+                Err(e) => return crate::jobs::unfound(e),
+            };
+            let sent = transport::post(
                 st,
                 (id, root),
+                &ep,
                 &sender,
                 &receiver,
                 &doctype,

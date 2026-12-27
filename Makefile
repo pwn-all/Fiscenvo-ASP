@@ -1,5 +1,5 @@
 # Fiscenvo-ASP shortcuts (Docker required; see README.md).
-.PHONY: quickstart dev cluster test test-pgbouncer bench micro-bench interop official pint-diff keda-kind bench-hosts prod down lint
+.PHONY: quickstart dev cluster test test-pgbouncer chaos upgrade-test bench micro-bench interop interop-phoss interop-edelivery official pint-diff keda-kind bench-hosts prod down lint
 
 quickstart:            ## dev PKI + secrets, build, start the dev stack, a sample invoice end to end, a demo partner and sandbox company
 	scripts/quickstart.sh
@@ -18,13 +18,19 @@ test:                  ## every suite with throw-away PostgreSQL and MinIO conta
 test-pgbouncer:        ## every suite through PgBouncer in transaction-pooling mode
 	TEST_PGBOUNCER=1 scripts/test.sh
 
+chaos:                 ## outages with real containers: PostgreSQL killed, frozen, its disk full; lost packets (needs sch_netem)
+	scripts/chaos.sh
+
+upgrade-test:          ## nodes replaced one by one under load, from the last release to this build and back
+	scripts/upgrade-test.sh
+
 keda-kind:             ## KEDA scales the workers out under a backlog and back in, on a local kind cluster
 	scripts/keda-kind.sh
 
-bench-hosts:           ## end to end on 1, 2, 3 simulated hosts (or real servers: DOCKER_HOSTS, docs/BENCHMARK.md)
+bench-hosts:           ## end to end on 1, 2, 3 simulated hosts (or real servers: DOCKER_HOSTS, see the script)
 	scripts/bench-hosts.sh
 
-bench:                 ## the cluster benchmark (1..3 workers) and the micro-benchmarks (docs/BENCHMARK.md)
+bench:                 ## the cluster benchmark (1..3 workers) and the micro-benchmarks of crates/peppol (docs/BENCHMARK.md)
 	scripts/bench-cluster.sh
 	cargo bench -p peppol -j 3
 
@@ -37,11 +43,22 @@ interop:               ## AS4 interop with Oxalis-NG in Docker, both directions
 	  cargo test -p fiscenvo-asp --test interop_oxalis_inbound -- --ignored; status=$$((status + $$?)); \
 	  tests/interop/oxalis-env.sh down; exit $$status
 
-pint-diff:            ## compare the generated PINT corpus with both pinned releases
+interop-phoss:         ## Peppol AS4 interop with phoss AP (phase4) in Docker, both directions
+	tests/interop/phoss-env.sh up
+	cargo test -p fiscenvo-asp --test interop_phoss -- --ignored; status=$$?; tests/interop/phoss-env.sh down; exit $$status
+
+interop-edelivery:     ## eDelivery AS4 interop with Domibus (each key reference; signed only) and phase4 in Docker, both directions
+	status=0; for v in IssuerSerial,true SKIKeyIdentifier,true DirectReference,true IssuerSerial,false; do \
+	  KEY_REFERENCE=$${v%,*} ENCRYPTION=$${v#*,} tests/interop/domibus-env.sh up && \
+	  cargo test -p fiscenvo-asp --test interop_domibus -- --ignored || status=1; done; \
+	  tests/interop/phase4-env.sh up && cargo test -p fiscenvo-asp --test interop_phase4 -- --ignored || status=1; \
+	  tests/interop/domibus-env.sh down; tests/interop/phase4-env.sh down; exit $$status
+
+pint-diff:            ## compare the generated PINT AE corpus with both pinned releases
 	cargo test -p fiscenvo-asp -j 3 --test pint_differential -- --ignored --test-threads=3 --nocapture
 
-official:              ## the official OpenPeppol artefacts (both PINT AE versions; needs Java, xmllint)
-	cargo test -p fiscenvo-asp -j 3 --test official --test json_documents -- --ignored
+official:              ## the official artefacts of every specification against ours (needs Java, xmllint; some tests DATABASE_URL_TEST)
+	cargo test -p fiscenvo-asp -j 3 --test official --test json_documents --test official_rules -- --ignored
 
 prod:                  ## the production profile: real secrets only (ASP_PROD_ENV_FILE, ASP_SECRETS_DIR, ASP_IMAGE)
 	docker compose --profile prod up -d

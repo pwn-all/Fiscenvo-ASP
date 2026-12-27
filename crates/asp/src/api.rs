@@ -13,9 +13,13 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::Caller;
+use crate::config::Stage;
+use crate::corner5;
 use crate::error::{ApiError, ApiResult, JsonBody, Params, RawBody};
 use crate::json_doc;
+use crate::myinvois::document::Hints;
 use crate::pipeline;
+use crate::spec;
 use crate::ubl;
 
 /// JSON bodies (participants, webhook) are small; documents may be up to MAX_DOCUMENT_BYTES.
@@ -33,6 +37,7 @@ pub fn router(st: AppState) -> Router {
         .route("/v1/documents/{id}/tdd", get(tdd))
         .route("/v1/documents/{id}/evidence", get(evidence))
         .route("/v1/documents/{id}/acknowledge", post(acknowledge))
+        .route("/v1/documents/{id}/cancel", post(cancel))
         .route("/v1/validate", post(validate).layer(DefaultBodyLimit::disable()))
         .route("/v1/schemas/document", get(document_schema))
         .route("/v1/usage", get(usage))
@@ -182,30 +187,41 @@ async fn json_errors(st: &AppState, body: Bytes, violations: Vec<ubl::Violation>
     tokio::task::spawn_blocking(move || json_doc::errors(&body, &violations, version)).await.unwrap_or(fallback)
 }
 
+/// The Idempotency-Key of a request. One that cannot be used is refused: a client whose key was ignored would learn it only
+/// from the answer to a repeat, when it is too late.
+pub(crate) fn idempotency_key(headers: &HeaderMap) -> ApiResult<Option<&str>> {
+    let Some(key) = headers.get("Idempotency-Key") else { return Ok(None) };
+    let key = key.to_str().map(str::trim).map_err(|_| {
+        ApiError::bad_request("Idempotency-Key may have ASCII characters only, for example the document's UUID")
+    })?;
+    if key.len() > 200 {
+        return Err(ApiError::bad_request("Idempotency-Key is too long"));
+    }
+    Ok(Some(key).filter(|k| !k.is_empty()))
+}
+
 async fn submit(
     State(st): State<AppState>,
     c: Caller,
+    Params(hints): Params<Hints>,
     headers: HeaderMap,
     RawBody(body): RawBody,
 ) -> ApiResult<Response> {
     c.require("documents:write")?;
     let json = is_json(&headers, &body)?;
-    let key = headers.get("Idempotency-Key").and_then(|v| v.to_str().ok()).map(str::trim).filter(|k| !k.is_empty());
-    if key.is_some_and(|k| k.len() > 200) {
-        return Err(ApiError::bad_request("Idempotency-Key is too long"));
-    }
+    let key = idempotency_key(&headers)?;
     let (created, view) = if json {
         let prepared = match prepare_json(&st, &body).await? {
             Ok(p) => p,
             Err(r) => return Ok(refused(&st, r)),
         };
         let (state, raw) = (st.clone(), body.clone());
-        pipeline::submit_with(&st, c.client_id, c.sandbox, &prepared.xml, key, move |v| async move {
+        pipeline::submit_with(&st, c.client_id, c.sandbox, &prepared.xml, key, &hints, move |v| async move {
             json_errors(&state, raw, v).await
         })
         .await?
     } else {
-        pipeline::submit(&st, c.client_id, c.sandbox, xml_text(&body)?, key).await?
+        pipeline::submit(&st, c.client_id, c.sandbox, xml_text(&body)?, key, &hints).await?
     };
     let status = match (view["status"].as_str(), created) {
         (Some("rejected"), _) => StatusCode::UNPROCESSABLE_ENTITY,
@@ -248,10 +264,12 @@ async fn validate(
         Some(p) => p.xml.as_str(),
         None => xml_text(&body)?,
     };
-    let mut answer = match pipeline::check(&st, xml).await? {
+    let mut answer = match pipeline::check(&st, xml).await?.1 {
         Ok(u) => {
             let (s, r) = u.sender_receiver();
-            json!({ "valid": true, "pint_version": u.pint_version, "kind": u.kind, "number": u.number, "uuid": u.uuid,
+            // Another specification than PINT AE has no version here, and may have no UUID.
+            let some = |v: &str| (!v.is_empty()).then(|| v.to_string());
+            json!({ "valid": true, "pint_version": some(u.pint_version), "kind": u.kind, "number": u.number, "uuid": some(&u.uuid),
                     "issue_date": u.issue_date, "sender": s.endpoint, "receiver": r.endpoint,
                     "document_type": u.document_type().uri(), "errors": [] })
         }
@@ -369,7 +387,9 @@ async fn list(State(st): State<AppState>, c: Caller, Params(q): Params<ListQuery
         (day(q.issued_from.as_deref(), "issued_from")?, day(q.issued_to.as_deref(), "issued_to")?);
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     // One query for the whole page (from the read replica when there is one: a document submitted a moment ago
-    // may show up a moment later).
+    // may show up a moment later). What is not acknowledged yet comes from the primary: a client that acknowledges and asks
+    // again would get a document twice from a replica that is behind, and book it twice.
+    let db = if q.acknowledged == Some(false) { &st.db } else { &st.read_db };
     let rows: Vec<pipeline::ViewRow> = sqlx::query_as(concat!(
         "SELECT ",
         crate::view_columns!(),
@@ -394,7 +414,7 @@ async fn list(State(st): State<AppState>, c: Caller, Params(q): Params<ListQuery
     .bind(&q.number)
     .bind(issued_from)
     .bind(issued_to)
-    .fetch_all(&st.read_db)
+    .fetch_all(db)
     .await?;
     let items = rows.into_iter().map(|r| pipeline::view_json(&st, r)).collect::<ApiResult<Vec<_>>>()?;
     let next = items.last().and_then(|v| v["created_at"].as_str()).map(str::to_string);
@@ -612,18 +632,50 @@ async fn acknowledge(State(st): State<AppState>, c: Caller, Path(id): Path<Strin
 }
 
 #[derive(Deserialize)]
+struct Cancellation {
+    reason: String,
+}
+
+/// Has the tax authority cancel a document it validated, or takes back the report of one that the receiver refused.
+async fn cancel(
+    State(st): State<AppState>,
+    c: Caller,
+    Path(id): Path<String>,
+    JsonBody(b): JsonBody<Cancellation>,
+) -> ApiResult<Response> {
+    c.require("documents:write")?;
+    let (id, reason) = (parse_id(&id)?, b.reason.trim());
+    if !(1..=300).contains(&reason.chars().count()) || reason.chars().any(char::is_control) {
+        return Err(ApiError::bad_request("reason is required: 1 to 300 characters, no control characters"));
+    }
+    if !pipeline::cancel_refused(&st, c.client_id, id, reason).await? {
+        crate::myinvois::request_cancel(&st, c.client_id, id, reason).await?;
+    }
+    Ok((StatusCode::ACCEPTED, Json(pipeline::view(&st, c.client_id, id, false).await?)).into_response())
+}
+
+#[derive(Deserialize)]
 pub struct NewParticipant {
     pub(crate) identifier: String,
     pub(crate) name: String,
     pub(crate) country: Option<String>,
+    pub(crate) specifications: Option<Vec<String>>,
+    /// Malaysia: `TIN[:registration number]`, or `exempt`.
+    pub(crate) tax_id: Option<String>,
 }
 
-pub(crate) fn participant_json(
-    r: &(Uuid, String, String, String, String, Option<String>, time::OffsetDateTime),
-) -> Value {
+/// id, value, name, country, status, status_detail, created_at, specifications, tax_id.
+pub(crate) type ParticipantRow =
+    (Uuid, String, String, String, String, Option<String>, time::OffsetDateTime, Vec<String>, Option<String>);
+
+pub(crate) fn participant_json(r: &ParticipantRow) -> Value {
     // A sandbox participant is usable at once, as a registered one is (status_detail says it is never published).
     let status = if r.4 == "sandbox" { "registered" } else { r.4.as_str() };
-    json!({ "id": r.0, "identifier": r.1, "name": r.2, "country": r.3, "status": status, "status_detail": r.5, "created_at": crate::rfc3339(r.6) })
+    let mut v = json!({ "id": r.0, "identifier": r.1, "name": r.2, "country": r.3, "specifications": r.7, "status": status, "status_detail": r.5, "created_at": crate::rfc3339(r.6) });
+    if let Some(tax_id) = &r.8 {
+        v["tax_id"] = json!(tax_id);
+    }
+    v
 }
 
 async fn add_participant(
@@ -634,6 +686,107 @@ async fn add_participant(
     c.require("participants:write")?;
     let v = create_participant(&st, c.client_id, c.sandbox, p, None, None).await?;
     Ok((StatusCode::CREATED, Json(v)).into_response())
+}
+
+/// The specifications of a new participant: PINT AE for a UAE one, and nothing else; for one of another scheme
+/// those it asks for, of the ones this service exchanges.
+fn participant_specifications(
+    st: &AppState,
+    value: &str,
+    country: Option<&str>,
+    asked: Option<Vec<String>>,
+) -> ApiResult<Vec<String>> {
+    let enabled = &st.cfg.specifications;
+    if ubl::valid_uae_participant(value) && enabled.contains(&&spec::PINT_AE) {
+        if asked.is_some_and(|names| names != [spec::PINT_AE.name]) {
+            return Err(ApiError::bad_request("a UAE participant (0235) exchanges pint-ae only"));
+        }
+        return Ok(vec![spec::PINT_AE.name.into()]);
+    }
+    let others: Vec<&str> = enabled.iter().filter(|s| !s.is_uae()).map(|s| s.name).collect();
+    if others.is_empty() {
+        return Err(ApiError::bad_request(
+            "identifier must be 0235:<10-digit TIN starting with 1> (the UAE TIN scheme, Peppol code list 9.8)",
+        ));
+    }
+    if !ubl::valid_foreign_participant(value) {
+        return Err(ApiError::bad_request(
+            "identifier must be a Peppol participant this service takes: <scheme>:<value>, for the UAE 0235:<10-digit TIN starting with 1> (when it exchanges pint-ae)",
+        ));
+    }
+    let (scheme, number) = value.split_once(':').unwrap_or_default();
+    crate::identifiers::check(scheme, number)
+        .map_err(|expected| ApiError::bad_request(format!("identifier: scheme {scheme} is for {expected}")))?;
+    let preset = country.and_then(|c| crate::country::of(&c.to_ascii_uppercase()));
+    if let Some(c) = preset.filter(|c| c.only && !c.schemes.contains(&scheme)) {
+        let schemes = c.schemes.join(" or ");
+        return Err(ApiError::bad_request(format!("a participant in {} is identified by scheme {schemes}", c.name)));
+    }
+    // Left out: its country's, of those exchanged here.
+    let asked = asked.unwrap_or_else(|| {
+        let names = preset.map_or(&[][..], |c| c.specifications);
+        names.iter().filter(|n| others.contains(n)).map(|n| n.to_string()).collect()
+    });
+    let asked = spec::parse_list(asked.iter().map(String::as_str))
+        .map_err(|e| ApiError::bad_request(format!("specifications: {e}")))?;
+    if let Some(s) = asked.iter().find(|s| !others.contains(&s.name)) {
+        let others = others.join(", ");
+        return Err(ApiError::bad_request(format!("specifications: {} is not one of {others}", s.name)));
+    }
+    // A country's own specification is for its participants, who exchange no other.
+    let own = corner5::of(value).and_then(|a| a.specification);
+    let foreign = |name: &str| corner5::AUTHORITIES.iter().any(|a| a.specification == Some(name));
+    if let Some(s) = asked.iter().find(|s| own.map_or(foreign(s.name), |own| own != s.name)) {
+        let what = own.map_or(format!("not {}", s.name), |own| format!("{own} only"));
+        return Err(ApiError::bad_request(format!(
+            "specifications: a participant of scheme {scheme} exchanges {what}"
+        )));
+    }
+    Ok(asked.iter().map(|s| s.name.into()).collect())
+}
+
+/// For which taxpayer the authority gets a participant's documents from us, where it takes them from the service
+/// provider: a duty that nobody mentioned would be missed.
+pub(crate) fn tax_id(
+    st: &AppState,
+    identifier: &str,
+    country: &str,
+    specifications: &[String],
+    sandbox: bool,
+    given: Option<&str>,
+) -> ApiResult<Option<String>> {
+    use crate::myinvois::{EXEMPT, valid_tax_id};
+    let has = |name: &str| specifications.iter().any(|s| s == name);
+    let (authority, connected, what) = match country {
+        "MY" if has("pint-my") => (
+            "MyInvois",
+            st.cfg.myinvois.is_some(),
+            "the participant's TIN at Malaysia's tax authority (TIN, or TIN:registration number), or `exempt` when its documents need no validation by MyInvois or get it elsewhere",
+        ),
+        "SG" if has("pint-sg") => (
+            "IRAS",
+            st.cfg.iras.is_some(),
+            "the participant's GST registration number, or `exempt` when IRAS asks for no data of its sales or gets it elsewhere",
+        ),
+        _ if given.is_none() => return Ok(None),
+        _ => {
+            return Err(ApiError::bad_request(
+                "tax_id is for a participant in Malaysia with pint-my or in Singapore with pint-sg",
+            ));
+        }
+    };
+    match given.map(str::trim) {
+        None if !sandbox => Err(ApiError::bad_request(format!("tax_id is required: {what}"))),
+        None => Ok(None),
+        Some(t) if !valid_tax_id(t) => Err(ApiError::bad_request(format!("tax_id is {what}"))),
+        Some(t) if t != EXEMPT && !sandbox && !connected => Err(ApiError::bad_request(format!(
+            "tax_id: this service is not connected to {authority}; only `exempt` can be served"
+        ))),
+        Some(t) if t != EXEMPT && country == "SG" && !identifier.starts_with("0195:") => {
+            Err(ApiError::bad_request("tax_id: IRAS knows a seller by its UEN (identifier 0195:SGUEN…)"))
+        }
+        Some(t) => Ok(Some(t.to_string())),
+    }
 }
 
 /// A participant claim (`POST /v1/participants`, and a partner's for its client): unverified until the operator
@@ -648,19 +801,37 @@ pub(crate) async fn create_participant(
     audit: Option<(&str, Uuid)>,
 ) -> ApiResult<Value> {
     let value = p.identifier.trim().to_string();
-    if !ubl::valid_uae_participant(&value) {
-        return Err(ApiError::bad_request(
-            "identifier must be 0235:<10-digit TIN starting with 1> (the UAE TIN scheme, Peppol code list 9.8)",
-        ));
+    let foreign = !ubl::is_uae(&value);
+    // An operator outside the UAE has its own country's companies as clients, unless they say otherwise.
+    let country = p.country.or_else(|| (foreign && st.cfg.country != "AE").then(|| st.cfg.country.clone()));
+    let specifications = participant_specifications(st, &value, country.as_deref(), p.specifications)?;
+    if st.cfg.stage == Stage::Production
+        && !sandbox
+        && let Some(a) = corner5::of(&value).filter(|a| !st.cfg.reports_to(a))
+    {
+        return Err(ApiError::bad_request(format!(
+            "this service does not report to the {} yet, as {value}'s documents require",
+            a.name
+        )));
     }
     let name = p.name.trim();
     if name.is_empty() || name.len() > 300 || name.chars().any(char::is_control) {
         return Err(ApiError::bad_request("name is required: 1 to 300 bytes, no control characters"));
     }
-    let country = p.country.unwrap_or_else(|| "AE".into()).to_ascii_uppercase();
-    if country.len() != 2 || !country.bytes().all(|b| b.is_ascii_uppercase()) {
+    if foreign && country.is_none() {
+        return Err(ApiError::bad_request("country is required for a participant of another scheme than 0235"));
+    }
+    let country = country.unwrap_or_else(|| "AE".into()).to_ascii_uppercase();
+    if foreign && country == "AE" {
+        return Err(ApiError::bad_request("a participant in the UAE is identified by its TIN (scheme 0235)"));
+    }
+    if country.len() != 2
+        || !country.bytes().all(|b| b.is_ascii_uppercase())
+        || foreign && !crate::pint::codes::iso_country(&country)
+    {
         return Err(ApiError::bad_request("country must be an ISO 3166-1 alpha-2 code"));
     }
+    let tax_id = tax_id(st, &value, &country, &specifications, sandbox, p.tax_id.as_deref())?;
     // Somebody else's verified participant: refused at once (unverified claims and sandbox participants do not
     // block anyone; a sandbox account may use any TIN).
     let taken: Option<(Uuid,)> = sqlx::query_as(
@@ -683,8 +854,8 @@ pub(crate) async fn create_participant(
     let sealed = evidence.map(|e| st.vault.seal(&format!("participant:{id}:evidence"), e.to_string().as_bytes()));
     let mut tx = st.db.begin().await?;
     let inserted = sqlx::query(
-        "INSERT INTO participants (id, client_id, scheme, value, name, country, status, status_detail, evidence)
-         SELECT $1, $2, '0235', $3, $4, $5, $6, $7, $8
+        "INSERT INTO participants (id, client_id, scheme, value, name, country, status, status_detail, evidence, specifications, tax_id)
+         SELECT $1, $2, split_part($3, ':', 1), $3, $4, $5, $6, $7, $8, $10, $11
           WHERE (SELECT count(*) FROM participants WHERE client_id = $2 AND status = $6) < $9",
     )
     .bind(id)
@@ -696,6 +867,8 @@ pub(crate) async fn create_participant(
     .bind(detail)
     .bind(sealed)
     .bind(MAX_UNVERIFIED_CLAIMS)
+    .bind(&specifications)
+    .bind(tax_id)
     .execute(&mut *tx)
     .await;
     match inserted {
@@ -725,7 +898,7 @@ pub(crate) async fn create_participant(
     }
     tx.commit().await?;
     let row = sqlx::query_as(
-        "SELECT id, value, name, country, status, status_detail, created_at FROM participants WHERE id = $1",
+        "SELECT id, value, name, country, status, status_detail, created_at, specifications, tax_id FROM participants WHERE id = $1",
     )
     .bind(id)
     .fetch_one(&st.db)
@@ -735,14 +908,14 @@ pub(crate) async fn create_participant(
 
 async fn participants(State(st): State<AppState>, c: Caller) -> ApiResult<Json<Value>> {
     c.require("participants:read")?;
-    let rows: Vec<(Uuid, String, String, String, String, Option<String>, time::OffsetDateTime)> =
-        sqlx::query_as("SELECT id, value, name, country, status, status_detail, created_at FROM participants WHERE client_id = $1 AND status <> 'deleted' ORDER BY created_at").bind(c.client_id).fetch_all(&st.db).await?;
+    let rows: Vec<ParticipantRow> =
+        sqlx::query_as("SELECT id, value, name, country, status, status_detail, created_at, specifications, tax_id FROM participants WHERE client_id = $1 AND status <> 'deleted' ORDER BY created_at").bind(c.client_id).fetch_all(&st.db).await?;
     Ok(Json(json!({ "items": rows.iter().map(participant_json).collect::<Vec<_>>() })))
 }
 
 async fn participant(State(st): State<AppState>, c: Caller, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     c.require("participants:read")?;
-    let row = sqlx::query_as("SELECT id, value, name, country, status, status_detail, created_at FROM participants WHERE id = $1 AND client_id = $2").bind(parse_id(&id)?).bind(c.client_id).fetch_optional(&st.db).await?;
+    let row = sqlx::query_as("SELECT id, value, name, country, status, status_detail, created_at, specifications, tax_id FROM participants WHERE id = $1 AND client_id = $2").bind(parse_id(&id)?).bind(c.client_id).fetch_optional(&st.db).await?;
     Ok(Json(participant_json(&row.ok_or_else(ApiError::not_found)?)))
 }
 
@@ -778,9 +951,11 @@ async fn remove_participant(State(st): State<AppState>, c: Caller, Path(id): Pat
 struct LookupQuery {
     participant: String,
     document: Option<String>,
+    specification: Option<String>,
 }
 
-/// Can this receiver get a PINT AE invoice (or credit note, self-billed or not) over Peppol? With the SMP the
+/// Can this receiver get an invoice (or credit note, self-billed or not) of a specification this service exchanges
+/// (the first of PEPPOL_SPECIFICATIONS: PINT AE) over Peppol? With the SMP the
 /// SML names, every document type the receiver registered, and the access point's certificate.
 async fn lookup(State(st): State<AppState>, c: Caller, Params(q): Params<LookupQuery>) -> ApiResult<Json<Value>> {
     use crate::transport::{SendError, registrations};
@@ -790,22 +965,28 @@ async fn lookup(State(st): State<AppState>, c: Caller, Params(q): Params<LookupQ
         return Err(ApiError::bad_request("participant is scheme:value, at most 200 bytes"));
     }
     let p = Id::participant(participant);
-    let (root, local, spec, process) = match q.document.as_deref().unwrap_or("invoice") {
-        "invoice" => ("Invoice-2", "Invoice", ubl::BILLING, "urn:peppol:bis:billing"),
-        "credit_note" => ("CreditNote-2", "CreditNote", ubl::BILLING, "urn:peppol:bis:billing"),
-        "self_billing_invoice" => ("Invoice-2", "Invoice", ubl::SELF_BILLING, "urn:peppol:bis:selfbilling"),
-        "self_billing_credit_note" => ("CreditNote-2", "CreditNote", ubl::SELF_BILLING, "urn:peppol:bis:selfbilling"),
+    let (kind, self_billed) = match q.document.as_deref().unwrap_or("invoice") {
+        "invoice" => (ubl::Kind::Invoice, false),
+        "credit_note" => (ubl::Kind::CreditNote, false),
+        "self_billing_invoice" => (ubl::Kind::Invoice, true),
+        "self_billing_credit_note" => (ubl::Kind::CreditNote, true),
         _ => {
             return Err(ApiError::bad_request(
                 "document is invoice, credit_note, self_billing_invoice or self_billing_credit_note",
             ));
         }
     };
-    let doctype = Id::new(
-        peppol::smp::WILDCARD,
-        &format!("urn:oasis:names:specification:ubl:schema:xsd:{root}::{local}##{spec}::2.1"),
-    );
-    let process = Id::new("cenbii-procid-ubl", process);
+    let enabled = &st.cfg.specifications;
+    let spec = match q.specification.as_deref() {
+        None => enabled[0],
+        Some(name) => enabled.iter().find(|s| s.name == name).ok_or_else(|| {
+            let names = enabled.iter().map(|s| s.name).collect::<Vec<_>>().join(", ");
+            ApiError::bad_request(format!("specification is one of {names}"))
+        })?,
+    };
+    let (doctype, process) = spec
+        .document_type(kind, self_billed)
+        .ok_or_else(|| ApiError::bad_request(format!("{} has no such document", spec.name)))?;
     if c.sandbox {
         let mut v = crate::sandbox::lookup(&p.value);
         v["document_type"] = json!(doctype.uri());
@@ -820,7 +1001,10 @@ async fn lookup(State(st): State<AppState>, c: Caller, Params(q): Params<LookupQ
                     "certificate": { "subject": ep.cert.subject(), "issuer": ep.cert.issuer(),
                                      "serial": ep.cert.serial_decimal(), "not_before": at(from), "not_after": at(to) } })
         }
-        Err(SendError::Permanent(m)) => json!({ "participant": p.value, "reachable": false, "reason": m }),
+        // A certificate that has lapsed too: documents wait for a new one, and the client hears why.
+        Err(SendError::Permanent(m) | SendError::Unregistered(m) | SendError::Lapsed(m)) => {
+            json!({ "participant": p.value, "reachable": false, "reason": m })
+        }
         Err(e) => {
             // The detail (resolver addresses, upstream errors) stays in our log.
             tracing::warn!(error = %e, participant = %p.value, "lookup");

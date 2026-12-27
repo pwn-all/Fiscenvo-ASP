@@ -719,7 +719,8 @@ fn t1499_004_mime_boundary_search_stays_fast_on_adversarial_bodies() {
 
 #[test]
 fn t1499_004_no_regular_expressions_run_on_input() {
-    // Backtracking regex blowups need a regex engine applied to untrusted text; the service has none.
+    // Backtracking regex blowups need a regex engine applied to untrusted text; the service has none of its own (the official
+    // rules in third_party/ run on the `regex` crate, in linear time).
     for dir in ["src", "../peppol/src"] {
         for path in sources(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(dir)) {
             let text = std::fs::read_to_string(&path).unwrap();
@@ -825,9 +826,8 @@ async fn t1213_the_archive_gives_each_client_its_own_documents_only() {
         env.count("SELECT count(*) FROM documents WHERE direction = 'inbound'").await == 1
     })
     .await;
-    let today = time::OffsetDateTime::now_utc().date();
     let export = async |key: &str| {
-        let url = format!("{}/v1/archive/export?from={today}&to={}", env.api, today.next_day().unwrap());
+        let url = format!("{}/v1/archive/export?{}", env.api, common::around_now());
         let text = env.http.get(url).bearer_auth(key).send().await.unwrap().text().await.unwrap();
         text.lines()
             .map(|l| serde_json::from_str::<Value>(l).unwrap()["id"].as_str().unwrap().to_string())

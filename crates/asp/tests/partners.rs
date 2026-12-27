@@ -42,6 +42,22 @@ fn hooks(env: &Env, kind: &str, secret: &str) -> Vec<Value> {
         .collect()
 }
 
+/// One partner's requests in progress are bounded in the whole cluster; another partner's are not touched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partner_has_its_own_share_of_the_requests_in_progress() {
+    let env = need_db!(setup_with("pt_concurrency", |c| c.cluster.client_max_concurrent = 1).await);
+    let (partner, pkey) = env.partner("Desert ERP", false).await;
+    let (_, other) = env.partner("Oasis ERP", false).await;
+    let busy = format!("partner:{partner}");
+    let slot = fiscenvo_asp::limits::acquire(&env.st, &busy, 1, std::time::Duration::from_secs(60)).await.unwrap();
+    let (code, v) = env.get(&pkey, "/v1/partner/clients?status=active").await;
+    assert_eq!((code, v.to_string().contains("too many requests in progress for this partner")), (429, true), "{v}");
+    assert_eq!(env.get(&other, "/v1/partner/clients?status=active").await.0, 200);
+    drop(slot);
+    env.until("the share is free again", async || env.get(&pkey, "/v1/partner/clients?status=active").await.0 == 200)
+        .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_partner_manages_its_clients() {
     let env = need_db!(setup("pt_clients").await);
@@ -279,8 +295,7 @@ async fn usage_per_client_and_in_total() {
         assert_eq!(env.submit(k, &invoice(n), None).await.0, 202);
     }
     assert_eq!(env.submit(&ka, "<Invoice/>", None).await.0, 422);
-    let today = time::OffsetDateTime::now_utc().date();
-    let range = format!("from={today}&to={}", today.next_day().unwrap());
+    let range = common::around_now();
     let (code, u) = env.get(&pkey, &format!("/v1/partner/usage?{range}")).await;
     assert_eq!(code, 200, "{u}");
     // Test documents are counted apart: `total` is what a bill is made from.
@@ -338,6 +353,27 @@ async fn the_partner_webhook_is_its_own_and_signed_with_its_own_secret() {
         d["items"].as_array().unwrap().iter().all(|e| e["type"] != "key.created" && e["type"] != "client.suspended"),
         "{d}"
     );
+    // One of its events gets through: the next one that waits for the same endpoint is due, about whichever client; the
+    // clients' own endpoints have not answered.
+    let other = create(&env, &pkey, "Desert Foods", false).await;
+    env.until("all delivered", async || env.count("SELECT count(*) FROM jobs WHERE done_at IS NULL").await == 0).await;
+    issue(&env, &pkey, &other, ALL).await;
+    let mut conn = env.st.db.acquire().await.unwrap();
+    let own =
+        fiscenvo_asp::webhooks::emit_in(&mut conn, &env.st, client.parse().unwrap(), "document.updated", json!({}));
+    own.await.unwrap();
+    drop(conn);
+    let wait = "UPDATE jobs SET attempts = 3, wake_from = now(), run_at = now() + interval '1 hour',
+                       waits_for = (SELECT coalesce('partner:' || e.partner_id, 'client:' || e.client_id) || ':webhook'
+                                      FROM webhook_events e WHERE e.id = ref_id)
+                 WHERE done_at IS NULL";
+    sqlx::query(wait).execute(&env.st.db).await.unwrap();
+    issue(&env, &pkey, &client, &["documents:read"]).await;
+    for _ in 0..2 {
+        fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+    }
+    let left = "SELECT count(*) FROM webhook_events WHERE delivered_at IS NULL AND partner_id IS";
+    assert_eq!((env.count(&format!("{left} NOT NULL")).await, env.count(&format!("{left} NULL")).await), (0, 1));
     // Without a webhook, nothing is queued for the partner.
     assert_eq!(env.call(&pkey, M::DELETE, "/v1/partner/webhook", None).await.0, 204);
     let before = env.count("SELECT count(*) FROM webhook_events WHERE partner_id IS NOT NULL").await;

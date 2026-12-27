@@ -3,11 +3,14 @@
 //! signature and reject timestamps older than five minutes (docs/API.md). Only public https URLs are
 //! called, and the resolver refuses private addresses at connection time (no SSRF via DNS rebinding).
 
+use std::time::Duration;
+
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::AppState;
 use crate::crypto;
+use crate::jobs::Outcome;
 pub use crate::net::is_public;
 
 /// Checks a webhook URL when a client sets it: public https only (http to private hosts in the test stage
@@ -104,11 +107,25 @@ fn db(e: sqlx::Error) -> String {
     "database unavailable".into()
 }
 
+/// The delivery job.
+pub async fn run(st: &AppState, id: Uuid) -> Outcome {
+    match attempt(st, id).await {
+        Ok(()) => Outcome::Done,
+        Err((why, None)) => Outcome::Retry(why),
+        Err((why, Some((who, after)))) => Outcome::Unanswered { who, why, after },
+    }
+}
+
+/// [`attempt`]'s verdict in words.
+pub async fn deliver(st: &AppState, id: Uuid) -> Result<(), String> {
+    attempt(st, id).await.map_err(|(e, _)| e)
+}
+
 /// One delivery attempt; Ok when the receiver answered 2xx. A partner's event goes to the partner's webhook
 /// only, never to the client's (and the reverse), and nowhere while the partner is disabled. Two workers may
 /// deliver the same event (a lease taken over): once delivered it stays delivered, whatever the other attempt
-/// heard.
-pub async fn deliver(st: &AppState, id: Uuid) -> Result<(), String> {
+/// heard. Otherwise why not, and the endpoint that did not take it with the time that it asks for.
+async fn attempt(st: &AppState, id: Uuid) -> Result<(), (String, Option<(String, Duration)>)> {
     let row: Option<(
         String,
         Vec<u8>,
@@ -127,19 +144,20 @@ pub async fn deliver(st: &AppState, id: Uuid) -> Result<(), String> {
     .bind(id)
     .fetch_optional(&st.db)
     .await
-    .map_err(db)?;
+    .map_err(|e| (db(e), None))?;
     let Some((event, payload, client_id, partner_id, Some(url), Some(secret), None)) = row else {
         return Ok(());
     };
-    let body = st.vault.open(&format!("webhook:{id}"), &payload).map_err(|e| e.to_string())?;
+    let body = st.vault.open(&format!("webhook:{id}"), &payload).map_err(|e| (e.to_string(), None))?;
     let owner = match partner_id {
         Some(p) => format!("partner:{p}:webhook"),
         None => format!("client:{client_id}:webhook"),
     };
-    let secret = st.vault.open(&owner, &secret).map_err(|e| e.to_string())?;
+    let secret = st.vault.open(&owner, &secret).map_err(|e| (e.to_string(), None))?;
     let sig = crypto::webhook_signature(&secret, time::OffsetDateTime::now_utc().unix_timestamp(), &body);
     // Checked again as when it was set (public https), whatever put it in the database; a refusal is a failed
     // attempt like any other.
+    let mut wait = Duration::ZERO;
     let outcome = match check_url(&url, st.cfg.allow_private_network) {
         Err(e) => Err(e),
         Ok(url) => {
@@ -157,8 +175,11 @@ pub async fn deliver(st: &AppState, id: Uuid) -> Result<(), String> {
                 .await;
             match res {
                 Ok(r) if r.status().is_success() => Ok(()),
-                Ok(r) => Err(format!("HTTP {}", r.status())),
-                Err(e) => Err(format!("unreachable: {}", e.without_url())),
+                Ok(r) => {
+                    wait = crate::net::retry_after(&r).unwrap_or_default();
+                    Err(format!("HTTP {}", r.status()))
+                }
+                Err(e) => Err(format!("unreachable: {}", crate::net::why(e))),
             }
         }
     };
@@ -172,12 +193,15 @@ pub async fn deliver(st: &AppState, id: Uuid) -> Result<(), String> {
     .bind(outcome.as_ref().err())
     .execute(&st.db)
     .await
-    .map_err(db)?;
+    .map_err(|e| (db(e), None))?;
     match &outcome {
-        Ok(()) => crate::metrics::inc(&st.metrics.webhooks_delivered),
+        Ok(()) => {
+            crate::metrics::inc(&st.metrics.webhooks_delivered);
+            crate::jobs::answers(st, &owner).await;
+        }
         Err(_) => crate::metrics::inc(&st.metrics.webhooks_failed),
     }
-    outcome
+    outcome.map_err(|e| (e, Some((owner, wait))))
 }
 
 #[cfg(test)]

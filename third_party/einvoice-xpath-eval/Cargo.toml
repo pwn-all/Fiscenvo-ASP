@@ -1,0 +1,32 @@
+[package]
+edition = "2024"
+rust-version = "1.99"
+name = "einvoice-xpath-eval"
+version = "0.4.0"
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Node model and evaluator of the XPath 2.0 subset used by the official e-invoicing validation stylesheets, with the behaviour of Saxon-HE 12.10"
+homepage = "https://einvoice-validator.github.io/"
+documentation = "https://docs.rs/einvoice-xpath-eval"
+license = "MIT"
+repository = "https://github.com/einvoice-validator/einvoice-validator"
+
+[lib]
+name = "einvoice_xpath_eval"
+path = "src/lib.rs"
+
+[dependencies.einvoice-xdm]
+version = "0.4.0"
+
+[dependencies.einvoice-xml]
+version = "0.4.0"
+
+[dependencies.einvoice-xpath]
+version = "0.4.0"
+
+[lints.rust]
+unsafe_code = "forbid"

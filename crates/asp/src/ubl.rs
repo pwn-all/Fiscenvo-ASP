@@ -6,6 +6,9 @@ use peppol::xml::{Document, NodeId};
 use rust_decimal::Decimal;
 use serde::Serialize;
 
+use crate::spec::Spec;
+pub(crate) use shape::decimal;
+
 pub const INVOICE_NS: &str = "urn:oasis:names:specification:ubl:schema:xsd:Invoice-2";
 pub const CREDIT_NOTE_NS: &str = "urn:oasis:names:specification:ubl:schema:xsd:CreditNote-2";
 pub const CBC: &str = "urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2";
@@ -28,7 +31,7 @@ pub struct Violation {
     pub message: String,
 }
 
-fn fatal(rule: &str, message: impl Into<String>) -> Violation {
+pub(crate) fn fatal(rule: &str, message: impl Into<String>) -> Violation {
     const MAX: usize = 512;
     let s = message.into();
     let mut chars = s.chars();
@@ -98,10 +101,15 @@ impl Ubl {
         }
     }
 
+    /// The specification its CustomizationID names, when we know it.
+    pub fn spec(&self) -> Option<&'static Spec> {
+        crate::spec::of_customization(&self.customization_id).map(|(s, _)| s)
+    }
+
     /// Peppol document type identifier (PINT: the wildcard scheme, Policy for use of Identifiers 4.x).
     pub fn document_type(&self) -> Id {
         Id::new(
-            "peppol-doctype-wildcard",
+            self.spec().map_or(peppol::smp::WILDCARD, |s| s.scheme),
             &format!("{}::{}##{}::2.1", self.root_ns(), self.root_name(), self.customization_id),
         )
     }
@@ -194,19 +202,64 @@ pub fn valid_uae_participant(v: &str) -> bool {
         .is_some_and(|tin| tin.len() == 10 && tin.starts_with('1') && tin.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Whether a participant value is under the UAE scheme (well formed or not).
+pub fn is_uae(v: &str) -> bool {
+    v.to_ascii_lowercase().starts_with("0235:")
+}
+
 /// The MoF's published predefined buyer endpoints (`0235:9900000097` deemed supply, `0235:9900000098` buyer
 /// outside the system, `0235:9900000099` export), allowed as receivers but never as registered participants.
 pub fn predefined_endpoint(v: &str) -> bool {
     matches!(v, "0235:9900000097" | "0235:9900000098" | "0235:9900000099")
 }
 
+/// A participant of another scheme than the UAE's, for the other specifications: an active scheme of the OpenPeppol
+/// list 9.8 that participants register under (not `0242`, the service providers'), and a value of POLICY 1 of the
+/// Policy for use of Identifiers 4.4. Whether the identifier exists is for the operator, or the SML, to say.
+pub fn valid_foreign_participant(v: &str) -> bool {
+    #[rustfmt::skip]
+    let active = |scheme: &str| {
+        scheme.len() == 4 && scheme.bytes().all(|b| b.is_ascii_digit()) && matches!(
+            scheme.parse::<u16>(),
+            Ok(2 | 7 | 9 | 60 | 88 | 96 | 97 | 106 | 130 | 135 | 142 | 151 | 158 | 183 | 184 | 188 | 190..=192
+                | 195 | 196 | 198..=201 | 204 | 208..=211 | 216 | 218 | 221 | 225 | 230 | 240 | 244..=246 | 248
+                | 9910 | 9913..=9915 | 9918..=9920 | 9922..=9953 | 9957 | 9959 | 9960)
+        )
+    };
+    v.split_once(':').is_some_and(|(scheme, value)| {
+        active(scheme)
+            && (1..=130).contains(&value.len())
+            && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+    })
+}
+
 /// The submission policy on endpoints: we send as a registered UAE participant (scheme 0235, 10-digit TIN) to
 /// another UAE participant, a MoF predefined buyer endpoint (`0235:9900000097`/`98`/`99`), or a cross-border
 /// Peppol receiver on another ISO 6523 scheme (UAE DCTCE SA 1.0.5 Chapter 4, `TDT-011=IP`). A malformed 0235
 /// value (15-digit TRN, spaces, dashes) is refused here rather than after a failed SML lookup.
+/// Another specification than PINT AE goes from a participant of another scheme to any Peppol receiver (that no
+/// UAE participant issues it: `spec::check`).
 pub fn submission_endpoints(u: &Ubl) -> Result<(), Violation> {
     let (s, r) = u.sender_receiver();
     let (sender_term, receiver_term) = if u.self_billed { ("ibt-049", "ibt-034") } else { ("ibt-034", "ibt-049") };
+    if let Some(spec) = u.spec().filter(|spec| !spec.is_uae()) {
+        let (s, r) = (s.endpoint.as_deref().unwrap_or_default(), r.endpoint.as_deref().unwrap_or_default());
+        // Slovak Solution Architecture 1.2.2 §9.2.1: a report on any other specification breaks its own rules.
+        if s.starts_with("0245:") && r.starts_with("0245:") && spec.name != "bis-billing-3" {
+            return Err(fatal(
+                "asp-sk-specification",
+                "Slovak sellers and buyers exchange Peppol BIS Billing 3.0 with each other",
+            ));
+        }
+        let (term, e) = if !valid_foreign_participant(s) {
+            (sender_term, s)
+        } else if !valid_foreign_participant(r) && !valid_uae_participant(r) {
+            (receiver_term, r)
+        } else {
+            return Ok(());
+        };
+        return Err(fatal(&format!("asp-{term}"), format!("{e:?} is not a valid Peppol participant")));
+    }
     if !s.endpoint.as_deref().is_some_and(valid_uae_participant) {
         return Err(fatal(
             &format!("asp-{sender_term}"),
@@ -214,7 +267,7 @@ pub fn submission_endpoints(u: &Ubl) -> Result<(), Violation> {
         ));
     }
     let r = r.endpoint.as_deref().unwrap_or_default();
-    let receiver_ok = if r.to_ascii_lowercase().starts_with("0235:") {
+    let receiver_ok = if is_uae(r) {
         valid_uae_participant(r) || (!u.self_billed && predefined_endpoint(r))
     } else if !u.self_billed {
         // Cross-border Peppol participant: valid EAS scheme (never 0242 SPIS), 1..=50 graphic ASCII characters,
@@ -276,7 +329,7 @@ pub fn parse(xml: &str) -> Result<(Ubl, Document), Vec<Violation>> {
     shape::validate(&doc).map_err(|e| vec![e])?;
     let t = |l: &str| text(&doc, root, CBC, l);
     let customization_id = t("CustomizationID").unwrap_or_default();
-    let self_billing_spec = customization_id.starts_with(SELF_BILLING);
+    let self_billed = crate::spec::of_customization(&customization_id).is_some_and(|(_, self_billed)| self_billed);
     let profile_id = t("ProfileID").unwrap_or_default();
     let transaction_flags = t("ProfileExecutionID");
     let number = t("ID").unwrap_or_default();
@@ -319,7 +372,6 @@ pub fn parse(xml: &str) -> Result<(Ubl, Document), Vec<Violation>> {
             aed_total_incl_vat = aed_total_incl_vat.or(Some(desc));
         }
     }
-    let self_billed = self_billing_spec;
     let ubl = Ubl {
         kind,
         customization_id,
@@ -503,6 +555,16 @@ mod tests {
         ] {
             assert!(parse(&xml).is_err());
         }
+    }
+
+    #[test]
+    fn codes_and_identifiers_are_short_and_free_text_is_not() {
+        let max = shape::MAX_CODE_BYTES;
+        let name = |n| INVOICE.replace("<cbc:Name>Falcon", &format!("<cbc:Name>{}", "F".repeat(n)));
+        assert!(parse(&name(100 * max)).is_ok());
+        let id = |n| INVOICE.replace("<cbc:CompanyID>100123456700003", &format!("<cbc:CompanyID>{}", "1".repeat(n)));
+        assert!(parse(&id(max)).is_ok());
+        assert!(parse(&id(max + 1)).unwrap_err()[0].message.contains("CompanyID is longer"));
     }
 
     #[test]

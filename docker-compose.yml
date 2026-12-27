@@ -1,5 +1,5 @@
 # Development and demonstration stacks. Production differences (TLS on 443, Peppol certificates, real SML/SMP
-# lookup, backups, UAE hosting, Kubernetes) are in docs/OPERATIONS.md and docs/DEPLOYMENT.md.
+# lookup, backups, data residency, Kubernetes) are in docs/OPERATIONS.md and docs/DEPLOYMENT.md.
 #   scripts/dev-setup.sh            # throw-away certificates, keys, secrets/.env.dev and .env.cluster (gitignored)
 #
 # Profile "dev": PostgreSQL, MinIO, everything in one process (`fiscenvo-asp serve`) and a fake FTA corner 5
@@ -8,7 +8,7 @@
 #
 # Profile "cluster": the scaled services, each its own replicas on one database and MinIO for the documents:
 #   2x asp-api, 2x asp-ap, 1x asp-smp, 3x asp-worker, PostgreSQL, MinIO, the fake corner 5, and a one-shot
-#   `migrate` (schema and bucket) the services wait for:
+#   `migrate` (schema, bucket and the rules of other specifications than PINT AE) the services wait for:
 #   ASP_ENV_FILE=secrets/.env.cluster docker compose --env-file secrets/.env.cluster --profile cluster up --build
 #   (client API replicas on 127.0.0.1:18080 and 18081, the SMP on 18082; `--scale worker=N` to change workers)
 #   docker compose --env-file secrets/.env.cluster --profile cluster down -v   # removes the volumes too
@@ -72,6 +72,8 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
     # Room for every replica's pool (DATABASE_MAX_CONNECTIONS each) in the cluster profile.
     command: ["postgres", "-c", "max_connections=400"]
+    # Docker gives 64 MB: PostgreSQL fails parallel queries ("could not resize shared memory segment") once tables grow.
+    shm_size: 256mb
     volumes:
       # PostgreSQL 18 keeps the cluster in a versioned directory below this path (PGDATA=/var/lib/postgresql/18/docker).
       - pgdata:/var/lib/postgresql

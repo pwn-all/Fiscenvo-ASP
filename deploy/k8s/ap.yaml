@@ -1,4 +1,4 @@
-# asp-ap: the Peppol AS4 access point (POST /as4): verifies, decrypts and stores inbound messages; duplicates are detected in PostgreSQL across replicas.
+# asp-ap: the AS4 access point (POST /as4 for Peppol, POST /edelivery/as4 for eDelivery partners): verifies, decrypts and stores inbound messages; duplicates are detected in PostgreSQL across replicas.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -80,8 +80,10 @@ spec:
             failureThreshold: 3
           readinessProbe:
             httpGet: { path: /readyz, port: ops }
-            periodSeconds: 5
-            failureThreshold: 2
+            periodSeconds: 4
+            # /readyz answers within 5 s (READY_WITHIN), also while its query waits in the queue of a busy database.
+            timeoutSeconds: 6
+            failureThreshold: 3
           volumeMounts:
             - { name: ap-cert, mountPath: /run/secrets/asp/ap, readOnly: true }
             - { name: trust, mountPath: /run/secrets/asp/trust, readOnly: true }

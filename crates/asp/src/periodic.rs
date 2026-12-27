@@ -1,6 +1,6 @@
 //! The singleton periodic tasks, run by whichever worker holds the leader lease (`leader`): queuing the monthly
-//! Peppol Reporting, the retention purge, the sandbox cleanup, refreshing cached revocation answers before they expire, and
-//! housekeeping of the shared tables. Each task runs at most once per period: the run is recorded in the
+//! Peppol Reporting, the retention purge, the sandbox cleanup, refreshing cached revocation answers before they expire, comparing
+//! our registrations with the SML's DNS, and housekeeping of the shared tables. Each task runs at most once per period: the run is recorded in the
 //! transaction that checks the lease (fencing), so a worker that lost the lease (paused, partitioned) cannot run
 //! a period again when it wakes up, and a new leader does not repeat a period the old one finished.
 
@@ -19,13 +19,15 @@ pub struct Task {
     pub every: u64,
 }
 
-pub const TASKS: [Task; 6] = [
+pub const TASKS: [Task; 7] = [
     Task { name: "peppol_reporting", every: 86_400 },
     Task { name: "retention_purge", every: 6 * 3600 },
     Task { name: "revocation_refresh", every: 300 },
     Task { name: "housekeeping", every: 3600 },
     Task { name: "partitions", every: 3600 },
     Task { name: "sandbox_cleanup", every: 3600 },
+    // The last: it may take minutes.
+    Task { name: "sml_check", every: 86_400 },
 ];
 
 pub fn period(task: &Task, now: u64) -> String {
@@ -84,6 +86,7 @@ async fn run_task_in(st: &AppState, task: &Task, token: i64, now: u64, recorded:
                 tracing::info!(n, "revocation answers refreshed")
             }
         }),
+        "sml_check" => crate::sml::check(st).await,
         "partitions" => {
             async {
                 let created = crate::partitions::ensure(&st.db).await?;
@@ -115,6 +118,9 @@ async fn run_task_in(st: &AppState, task: &Task, token: i64, now: u64, recorded:
     Ok(true)
 }
 
+/// The longest a periodic task may run: they work in batches, and what is left is for the next run.
+const TASK_MAX: Duration = Duration::from_secs(3600);
+
 /// Clears this term's record of a period whose work did not finish, so the period runs again (here or under the
 /// next leader).
 async fn unrecord(st: &AppState, task: &Task, token: i64, period: &str) -> Result<(), sqlx::Error> {
@@ -145,6 +151,9 @@ async fn leading(
 ) -> Option<Result<bool, String>> {
     let work = run_task_in(st, task, token, now, recorded);
     tokio::pin!(work);
+    // Its statement may wait for a database host that is gone, while the lease is renewed at the next one.
+    let too_long = tokio::time::sleep(TASK_MAX);
+    tokio::pin!(too_long);
     let mut due = *renewed + ttl / 3;
     loop {
         let deadline = *renewed + ttl;
@@ -161,6 +170,10 @@ async fn leading(
             // expiry or a hung renewal query never lets unfenced work continue past the lease TTL.
             _ = tokio::time::sleep_until(deadline) => {
                 tracing::warn!("leader lease expired before renewal finished");
+                return None;
+            }
+            _ = &mut too_long => {
+                tracing::warn!(task = task.name, "a periodic task did not end; leadership given up");
                 return None;
             }
             r = &mut work => return Some(r),
@@ -210,7 +223,7 @@ pub async fn leader(st: AppState, mut stop: tokio::sync::watch::Receiver<bool>) 
             tokio::select! {
                 biased;
                 Ok(_) = stop.wait_for(|stopping| *stopping) => None,
-                r = crate::leader::acquire(&st.db, LEASE, &st.instance, ttl) => Some(r),
+                r = crate::answered(ttl, crate::leader::acquire(&st.db, LEASE, &st.instance, ttl)) => Some(r),
             }
         };
         match acquired {

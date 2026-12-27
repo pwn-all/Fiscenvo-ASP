@@ -225,7 +225,7 @@ async fn ask(
         .body(req.der.clone())
         .send()
         .await
-        .map_err(|e| e.without_url().to_string())?;
+        .map_err(net::why)?;
     if !res.status().is_success() {
         return Err(format!("HTTP {}", res.status()));
     }
@@ -293,7 +293,7 @@ async fn crl(st: &AppState, store: &TrustStore, cert: &Cert, url: &str) -> Resul
 
 async fn fetch_crl(st: &AppState, url: &str) -> Result<Vec<u8>, String> {
     let target = net::check_target(url, st.cfg.allow_private_network)?;
-    let res = st.http.client()?.get(target).send().await.map_err(|e| e.without_url().to_string())?;
+    let res = st.http.client()?.get(target).send().await.map_err(net::why)?;
     if !res.status().is_success() {
         return Err(format!("HTTP {}", res.status()));
     }

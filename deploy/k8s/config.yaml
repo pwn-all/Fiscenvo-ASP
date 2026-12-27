@@ -1,5 +1,5 @@
 # Settings that are neither secret nor operator-specific credentials. Every variable: docs/CONFIGURATION.md.
-# Operator-specific public values (URLs, SPID) are placeholders here; set them in an overlay.
+# Operator-specific public values (URLs, bucket, region) are placeholders here; set them in an overlay.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -29,7 +29,7 @@ data:
   # Every connection comes from the ingress controller's few pods (its keep-alive pool holds hundreds): the
   # per-address cap would refuse them under load and protects nobody; the ingress limits clients.
   MAX_CONNECTIONS_PER_IP: "4096"
-  # Longer than the readiness probe takes to notice (periodSeconds 5 x failureThreshold 2) and the endpoints to
+  # Longer than the readiness probe takes to notice (periodSeconds 4 x failureThreshold 3) and the endpoints to
   # be removed, so no new request reaches a pod that is draining.
   SHUTDOWN_DELAY_SECS: "15"
   SHUTDOWN_DRAIN_SECS: "60"

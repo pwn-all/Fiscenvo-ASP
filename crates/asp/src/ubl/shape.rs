@@ -3,10 +3,13 @@
 //! type and attributes of every leaf. Separate from the versioned assertions (the XSD runs first).
 use super::*;
 use std::collections::HashMap;
+use std::str::FromStr;
 use std::sync::OnceLock;
 
 const EXT: &str = "urn:oasis:names:specification:ubl:schema:xsd:CommonExtensionComponents-2";
 const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
+/// No honest code or identifier is longer; the official rules read some of them again for each line or subtotal.
+pub(super) const MAX_CODE_BYTES: usize = 4096;
 
 struct Particle {
     ns: &'static str,
@@ -100,13 +103,14 @@ fn model() -> &'static Model {
     })
 }
 
-pub(super) fn decimal(s: &str) -> Option<Decimal> {
+pub(crate) fn decimal(s: &str) -> Option<Decimal> {
     let s = s.trim_matches(WS);
     let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
     if !digits.bytes().all(|b| b.is_ascii_digit() || b == b'.') || !digits.bytes().any(|b| b.is_ascii_digit()) {
         return None;
     }
-    Decimal::from_str_exact(s).ok()
+    // More digits than we calculate with (Java's DECIMAL128 writes a third with 34) are rounded behind the 28th.
+    Decimal::from_str_exact(s).or_else(|_| Decimal::from_str(s)).ok()
 }
 
 // XSD time zones have a range of -14:00 to +14:00. The time type
@@ -216,6 +220,10 @@ fn leaf(doc: &Document, n: NodeId, leaf: &Leaf) -> Result<(), Violation> {
         "boolean" => matches!(text.trim_matches(WS), "true" | "false" | "1" | "0"),
         "decimal" => decimal(&text).is_some(),
         "base64Binary" => base64(&text),
+        // Codes and identifiers; free text is a "string".
+        "normalizedString" if text.len() > MAX_CODE_BYTES => {
+            return Err(wrong(name, format!("{name} is longer than {MAX_CODE_BYTES} bytes")));
+        }
         _ => true,
     };
     if valid { Ok(()) } else { Err(wrong(name, format!("Invalid UBL {name}"))) }

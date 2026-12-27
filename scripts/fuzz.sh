@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Coverage-guided fuzzing (cargo-fuzz, libFuzzer) of every parser and of the client API's inputs, seeded with
-# the fixtures and the real-world catalogue (fuzz/src/seeds.rs). Needs a nightly toolchain and cargo-fuzz.
+# the fixtures and the real-world catalogue (fuzz/examples/seeds.rs). Needs a nightly toolchain and cargo-fuzz.
 #   scripts/fuzz.sh            FUZZ_SECONDS (default 60) per target
 #   scripts/fuzz.sh short      15 s per target (CI)
 #   TARGETS="xml as4_mutate" scripts/fuzz.sh

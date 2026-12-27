@@ -228,6 +228,25 @@ async fn a_slow_but_steady_upload_is_accepted() {
     assert_eq!(env.count("SELECT count(*) FROM documents").await, 1);
 }
 
+/// A line that goes away for a while, long before REQUEST_TIMEOUT_SECS: nothing is wrong with the request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_that_stalls_is_told_to_try_again_not_that_it_is_wrong() {
+    let Some((env, ls, key)) = listeners("slow_stall", TIGHT, 64).await else { return };
+    let xml = invoice(1);
+    for (addr, path) in &ls[..2] {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {key}\r\nContent-Type: application/xml\r\nIdempotency-Key: k\r\nContent-Length: {}\r\n\r\n{}",
+            xml.len(),
+            &xml[..xml.len() / 2]
+        );
+        s.write_all(head.as_bytes()).await.unwrap();
+        let a = answer(&mut s, Duration::from_secs(10)).await.to_ascii_lowercase();
+        assert!(a.starts_with("http/1.1 408 ") && a.contains("\r\nretry-after: "), "{path}: {a}");
+    }
+    assert_eq!(env.submit(&key, &xml, Some("k")).await.0, 202);
+}
+
 async fn connect_from(ip: &str, addr: SocketAddr) -> TcpStream {
     let s = TcpSocket::new_v4().unwrap();
     s.bind(format!("{ip}:0").parse().unwrap()).unwrap();

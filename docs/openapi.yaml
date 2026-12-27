@@ -2,13 +2,14 @@ openapi: 3.1.0
 info:
   title: Fiscenvo-ASP API
   version: '1'
-  summary: UAE e-invoicing over Peppol with FTA reporting, for client software and partners.
+  summary: E-invoicing over Peppol with reports to the tax authority, for client software and partners.
   description: |
-    The HTTP API of Fiscenvo-ASP, a UAE e-invoicing Accredited Service Provider service. Client software submits
-    PINT AE invoices and credit notes (UBL 2.1, or a JSON document from which the service writes the UBL); the
-    service validates them, sends them over Peppol and reports them to the FTA, and receives documents for the
-    client's Peppol participants. Partners (ERP and accounting vendors) manage their client companies under
-    `/v1/partner`. A sandbox company runs the same calls on a simulated network.
+    The HTTP API of Fiscenvo-ASP, the software of an e-invoicing service provider. Client software submits invoices and
+    credit notes: UBL 2.1 of any `Specification` that the service exchanges, or a JSON document from which it writes a
+    PINT AE one. The service validates them, sends them over Peppol, gives the tax authority what the country asks for
+    (in the UAE a report of each document to the FTA), and receives documents for the client's Peppol participants.
+    Partners (ERP and accounting vendors) manage their client companies under `/v1/partner`. A sandbox company runs the
+    same calls on a simulated network.
 
     This document is the reference for every operation, answer and webhook. The guides are in the repository's
     `docs/` directory: `API.md` (overview and a first call), `CONNECTING.md`, `JSON-INVOICES.md`, `PARTNERS.md`
@@ -54,11 +55,11 @@ info:
     | `quota_exceeded` | 429 | A sandbox company stored its daily number of documents. |
     | `internal` | 500 | An unexpected failure. Quote `X-Request-Id`. |
     | `lookup_failed` | 502 | The Peppol SML, a receiver's SMP or a revocation service did not answer. |
-    | `unavailable`, `storage_unavailable`, `validation_unavailable` | 503 | A dependency is down: the database, the document store or the validation service. Nothing was stored. |
+    | `unavailable`, `storage_unavailable`, `validation_unavailable` | 503 | A dependency is down (the database, the document store, the validation service), or the official rules gave no verdict. Repeat the request with the same key and body: when the database failed at the last moment it may have been stored. |
 
     The listener's own refusals are plain text, not JSON: `503` when the service has too many requests or too
-    much request data at once, and `408` when a request takes longer than `REQUEST_TIMEOUT_SECS`. Every `503` and
-    `408` carries `Retry-After`. An unknown path or method gets `404` or `405` without a body.
+    much request data at once, and `408` when a request takes longer than `REQUEST_TIMEOUT_SECS` or its body stops
+    arriving on the way. Every `503` and `408` carries `Retry-After`. An unknown path or method gets `404` or `405` without a body.
 
     ## Limits
 
@@ -81,10 +82,12 @@ info:
     ## Idempotency
 
     `POST /v1/documents` and `POST /v1/sandbox/inbound` take an `Idempotency-Key` header. A repeat with the same
-    key and body returns the document the first request stored (`200`; `422` with it when it was rejected, as the
-    first answer was); the same key with another body is `409`.
-    Repeat a request after a timeout, a broken connection, a `503` or a `502`/`504` from a load balancer with the
-    same key and body. Other `4xx` answers are final.
+    key and body returns the document the first request stored (`200`; `422` with it when it is rejected by then); the
+    same key with another body or other query parameters is `409`. (The simulated inbound call answers `200` to every
+    repeat.)
+    Repeat a request after a timeout, a broken connection, a `408`, a `503` or a `502`/`504` from a load balancer with
+    the same key and body. Other `4xx` answers are final, but for `429` and the `409` of a correction that comes too early
+    (its message says what it waits for).
 
     ## Pages
 
@@ -95,7 +98,8 @@ info:
     ## Not part of this API
 
     The Peppol protocol endpoints are for other access points and the Peppol network, not for client software:
-    the access point's AS4 endpoint (`POST /as4`, on its own listener) and the SMP (`GET /{participant}` and
+    the access point's AS4 endpoints (`POST /as4`, and `POST /edelivery/as4` for partners outside Peppol, on a listener of
+    their own) and the SMP (`GET /{participant}` and
     `GET /{participant}/services/{document type}`, on its own listener). Health, readiness and metrics
     (`/healthz`, `/readyz`, `/metrics`) are on an internal listener. See `docs/ARCHITECTURE.md`,
     `docs/CONFIGURATION.md` and `docs/OPERATIONS.md` in the repository.
@@ -273,12 +277,18 @@ paths:
       description: |
         Validates the document against PINT AE (the current release first, then the legacy one), stores it, and
         queues its sending over Peppol and its report to the FTA. The document, its events and its jobs are stored
-        together or not at all: an accepted document is always sent and reported.
+        together or not at all, so nothing that was accepted is forgotten: its `state` and `fta_state` say what became of it.
+
+        A UBL document of another specification this service exchanges (`Specification`) is validated against that
+        one's official rules and sent the same way; `fta_state` is `not_required` unless its country gets reports (Oman, Singapore, Slovakia). Its
+        sender is a participant with that specification, never a `0235:` one.
 
         * The seller's endpoint (the buyer's, for self-billing) must be a registered participant of this company
           (`403` otherwise); in the sandbox, one of its sandbox participants.
         * The same UUID (BTAE-07) cannot be submitted twice (`409`), nor the same invoice or credit note number of
-          the same seller under another UUID (`409` naming the first document).
+          the same seller under another UUID (`409` naming the first document). Outside the UAE a document that the
+          receiver's access point refused with an MLS `RE` (`state` `failed`) is corrected under the same number: the
+          new one takes its place, and the refused one becomes `rejected`.
         * A refused document is stored as `rejected` and answered `422` with its `errors`. It is kept 30 days for
           troubleshooting; it is no tax record.
         * A JSON document (`application/json`) is read strictly, its amounts and totals are calculated as PINT AE
@@ -291,11 +301,35 @@ paths:
       parameters:
         - $ref: '#/components/parameters/traceparent'
         - $ref: '#/components/parameters/Idempotency-Key'
+        - name: myinvois_type
+          in: query
+          description: >-
+            For a document that MyInvois validates (Malaysia, see `NewParticipant.tax_id`): its exact IRBM type, where PINT MY
+            has one code for two. Left out: `02`, `11` and `12`.
+          schema:
+            type: string
+            enum: ['01', '02', '03', '04', '11', '12', '13', '14']
+        - name: counterparty_id_type
+          in: query
+          description: >-
+            For a document that MyInvois validates: what the other party's registration number is.
+          schema:
+            type: string
+            enum: [BRN, NRIC, PASSPORT, ARMY]
+            default: BRN
+        - name: iras
+          in: query
+          description: >-
+            For a sale of a Singaporean participant with a `tax_id`: `false` when IRAS is not to get it (no line of a tax
+            category that it wants).
+          schema:
+            type: boolean
+            default: true
       requestBody:
         $ref: '#/components/requestBodies/Document'
       responses:
         '202':
-          description: Accepted and validated; sending and FTA reporting are queued.
+          description: Accepted and validated; its sending and, where a tax authority gets one, its report are queued.
           headers:
             X-Request-Id:
               $ref: '#/components/headers/X-Request-Id'
@@ -327,7 +361,7 @@ paths:
         '200':
           description: >-
             A repeat with the same `Idempotency-Key` and body: the document the first request stored, in its current
-            state (a stored document PINT AE refused is `422` again).
+            state (one that is `rejected` by then is `422`).
           headers:
             X-Request-Id:
               $ref: '#/components/headers/X-Request-Id'
@@ -353,7 +387,7 @@ paths:
           $ref: '#/components/responses/UnsupportedMediaType'
         '422':
           description: >-
-            Refused. A document that PINT AE refuses is stored as `rejected` and answered with its view (`status`
+            Refused. A document that its specification's rules refuse is stored as `rejected` and answered with its view (`status`
             `rejected`, `errors`). A JSON document that cannot become UBL is `invalid_document` with `errors` and
             nothing is stored.
           headers:
@@ -415,8 +449,8 @@ paths:
       summary: List documents
       description: >-
         This company's documents, sent and received, newest first, without their events. Filters are optional and
-        combine. Answers come from the read replica when there is one, so a document submitted a moment ago may
-        show up a moment later.
+        combine. Answers come from the read replica when there is one (but for `acknowledged=false`), so a document
+        submitted a moment ago may show up a moment later.
       security:
         - clientKey: [documents:read]
         - sandboxKey: [documents:read]
@@ -586,7 +620,8 @@ paths:
       summary: The UBL document
       description: >-
         The UBL document as received (for a JSON submission, the UBL written from it; that is the stored tax
-        record).
+        record). The service adds two things: the UUID that an Omani document lacks, and MyInvois's reference to a
+        Malaysian one that it has validated.
       security:
         - clientKey: [documents:read]
         - sandboxKey: [documents:read]
@@ -617,8 +652,9 @@ paths:
       operationId: getDocumentTdd
       summary: The Tax Data Document
       description: >-
-        The Peppol AE Tax Data Document built for the FTA (`404` "no Tax Data Document yet" before then). Pass
-        `part=withdraw` to retrieve the Withdraw Tax Data Document (`TDT-006=W`).
+        The Tax Data Document built for the tax authority's corner 5, in the UAE the FTA's Peppol AE one (`404` "no
+        Tax Data Document yet" before then, and for a document without such a report). Pass `part=withdraw` to
+        retrieve the one that takes the report back (`TDT-006=W`; in Oman and Slovakia `D`).
       security:
         - clientKey: [documents:read]
         - sandboxKey: [documents:read]
@@ -715,7 +751,7 @@ paths:
       description: >-
         "We have it": for a received (`inbound`), `validated` document only (`409` for another state; `404` for a
         document this company sent, as for one it does not have). The sender then gets
-        the MLS `AP` at once. It is a statement to the sender, so it needs the write scope. No body.
+        the MLS `AP` at once (of another specification than PINT AE: if it asked for one). It is a statement to the sender, so it needs the write scope. No body.
         Acknowledging twice is fine.
       security:
         - clientKey: [documents:write]
@@ -750,6 +786,78 @@ paths:
           $ref: '#/components/responses/Internal'
         '503':
           $ref: '#/components/responses/Unavailable'
+  /v1/documents/{id}/cancel:
+    parameters:
+      - $ref: '#/components/parameters/DocumentId'
+    post:
+      tags: [Documents]
+      operationId: cancelDocument
+      summary: Cancel a document at the tax authority
+      description: >-
+        For a sent document that a tax authority validated here (`clearance.state` `valid`: MyInvois, Malaysia; `409`
+        otherwise). The authority is asked in the background, and decides: MyInvois lets the issuer cancel for 72 hours. Its
+        answer is an event of the document, and `clearance.state` becomes `cancelled`. A document not yet sent is then not
+        sent; one that was sent stays with its receiver, whom you have to tell.
+
+        Also for a Slovak document (sender `0245:…`) that the receiver's access point refused (`state` `failed`) and that you
+        do not correct: its report to the Financial Administration is withdrawn, and `fta_state` becomes `withdrawn`, or
+        `not_required` when it was never sent.
+      security:
+        - clientKey: [documents:write]
+        - sandboxKey: [documents:write]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason:
+                  type: string
+                  minLength: 1
+                  maxLength: 300
+                  description: No control characters. MyInvois gets it; elsewhere it is an event of the document.
+            example:
+              reason: Wrong buyer details
+      responses:
+        '202':
+          description: The authority will be asked. The document, without events.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            traceparent:
+              $ref: '#/components/headers/traceparent'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Document'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/UnreadableJson'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v1/validate:
     post:
       tags: [Documents]
@@ -758,7 +866,8 @@ paths:
       description: >-
         The checks of `POST /v1/documents` without the submission: nothing is stored, sent or reported, and the
         number stays free. Whether this company may send as the seller is not checked (that depends on its
-        participants, at submission). `200` either way; `errors` are what a submission gets in its `422`. For a
+        participants, at submission), nor what MyInvois asks for (`asp-myinvois-…`). `200` either way; `errors` are
+        what a submission gets in its `422`. For a
         JSON document the answer adds `ubl` (the UBL written from it, or `null`) and `totals` (ours, or `null`).
       security:
         - clientKey: [documents:write]
@@ -871,8 +980,9 @@ paths:
       summary: Documents per day, week or month
       description: >-
         This company's documents by the day the service received them (UTC). `outbound` counts accepted
-        submissions whatever happened to them afterwards, `outbound_rejected` refused ones (kept 30 days only, so
-        older periods count fewer), `inbound` and `inbound_rejected` documents received for its participants.
+        submissions whatever happened to them afterwards, but for those that MyInvois refused or a correction
+        replaced: they count as `outbound_rejected`, as refused submissions do (those are kept 30 days where the
+        operator purges, so older periods may count fewer). `inbound` and `inbound_rejected` are documents received for its participants.
         Periods without documents are left out.
       security:
         - clientKey: [documents:read]
@@ -905,11 +1015,15 @@ paths:
       operationId: createParticipant
       summary: Claim a Peppol participant
       description: |
-        Claims the company's TIN as a Peppol participant: `0235:` and the first 10 digits of the TRN.
+        Claims the company's TIN as a Peppol participant: `0235:` and the first 10 digits of the TRN. Where the
+        operator exchanges other specifications than PINT AE, a company outside the UAE claims its own Peppol
+        identifier, with its `country` and `specifications`.
 
         * Production: `unverified` until the operator has checked that the company owns the TIN; then `pending`
-          (the SML registration is queued), then `registered` (in our SMP and the Peppol SML) or `failed`. Only a
-          `registered` participant sends and receives.
+          (its registration is under way, `status_detail` says what it waits for), then `registered` (in our SMP and
+          the Peppol SML; in Malaysia, Oman, Singapore and Slovakia at the national SMP) or `failed`. Only a
+          `registered` participant sends and receives; one that a national SMP publishes receives as long as the
+          network finds it here.
         * Sandbox: `registered` at once, any TIN, never published (`status_detail` says so).
 
         `409` when another company holds the TIN as a verified participant, when the participant is already this
@@ -1020,9 +1134,10 @@ paths:
       operationId: deleteParticipant
       summary: Remove a participant
       description: >-
-        Stops sending and receiving at once. A registered participant is deregistered from the SML (`202`; its
-        `status` goes `deleting`, then `deleted`, or `delete_failed`). A claim never verified, or a sandbox
-        participant, is removed at once (`204`).
+        New submissions stop at once (documents accepted before are still sent), and receiving too, unless a national SMP publishes the participant (Malaysia, Oman,
+        Singapore, Slovakia): that one receives until the network no longer finds it here. A registered participant is
+        deregistered from the SML or the national SMP (`202`; its `status` goes `deleting`, then `deleted`, or
+        `delete_failed`). A claim never verified, or a sandbox participant, is removed at once (`204`).
       security:
         - clientKey: [participants:write]
         - sandboxKey: [participants:write]
@@ -1053,9 +1168,10 @@ paths:
       operationId: lookupParticipant
       summary: Can a receiver get this document over Peppol?
       description: |
-        The verdict a sending job would reach: the receiver's endpoint for this PINT AE document type, and its
+        The verdict a sending job would reach: the receiver's endpoint for this document type, and its
         certificate valid, issued by the Peppol CA and not revoked. Through the Peppol SML the answer adds `smp`
-        (the SMP the SML names) and `document_types` (every document type the receiver registered there).
+        (the SMP the SML names) and `document_types` (every document type the receiver registered there). It says
+        nothing of the operator's eDelivery partners: a document for one of their participants goes to the partner.
 
         Answers come from caches of the receiver's SMP for `SMP_LOOKUP_CACHE_SECS` (also while that SMP cannot be
         reached); before answering "not reachable" the SMP is asked again. The verdict is signed by the receiver's
@@ -1080,6 +1196,12 @@ paths:
             type: string
             enum: [invoice, credit_note, self_billing_invoice, self_billing_credit_note]
             default: invoice
+        - name: specification
+          in: query
+          description: One this service exchanges; by default the first of `PEPPOL_SPECIFICATIONS`, whose default is that
+            of the operator's `COUNTRY` (`pint-ae` in the UAE).
+          schema:
+            $ref: '#/components/schemas/Specification'
       responses:
         '200':
           description: The verdict.
@@ -1376,6 +1498,9 @@ paths:
         document: validation (a refused one is `rejected`, with MLS `RE` to the sender), the `document.received`
         webhook, the report to the simulated FTA, and the MLS `AP` once the company acknowledges it (`AB` after
         5 minutes otherwise, `MLS_GRACE_SECONDS`, default `300` s). A sender of `0235:1999999903` gets the report refused.
+        A document of another specification this service exchanges is not reported (but for a valid PINT OM one from an
+        Omani sender), and its MLS `AP` or `AB` is sent only where the service asks for them (`MLS_TYPE=ALWAYS_SEND`,
+        the default but in Belgium).
 
         With an `Idempotency-Key` a repeat is the same message again: `200` with the document it stored, never a
         second one.
@@ -1891,6 +2016,8 @@ paths:
           $ref: '#/components/responses/Timeout'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/RateLimited'
         '500':
@@ -2143,7 +2270,7 @@ webhooks:
       operationId: onDocumentUpdated
       security: []
       summary: A document changed state
-      description: Every state change of one of the company's documents, sent or received.
+      description: Every event of one of the company's documents, sent or received (a change of state, or a `note`).
       parameters:
         - $ref: '#/components/parameters/X-ASP-Event'
         - $ref: '#/components/parameters/X-ASP-Delivery'
@@ -2340,7 +2467,7 @@ webhooks:
       tags: [Partner]
       operationId: onParticipantRegistered
       security: []
-      summary: A participant is registered in the SMP and the SML (partner webhook)
+      summary: A participant is registered in the SMP and the SML, or at the national SMP (partner webhook)
       parameters:
         - $ref: '#/components/parameters/X-ASP-Event'
         - $ref: '#/components/parameters/X-ASP-Delivery'
@@ -2356,7 +2483,7 @@ webhooks:
       tags: [Partner]
       operationId: onParticipantFailed
       security: []
-      summary: A participant's SML registration failed for good (partner webhook)
+      summary: A participant's registration failed; the operator can repeat it (partner webhook)
       parameters:
         - $ref: '#/components/parameters/X-ASP-Event'
         - $ref: '#/components/parameters/X-ASP-Delivery'
@@ -2480,9 +2607,9 @@ components:
       name: Idempotency-Key
       in: header
       description: >-
-        Recommended. Your id of this request, for example the document's UUID; at most 200 bytes after trimming
-        (`400` above). A repeat with the same key and body returns the first request's document (`200`); the same
-        key with another body is `409`.
+        Recommended. Your id of this request, for example the document's UUID; ASCII, at most 200 bytes after trimming
+        (`400` otherwise). A repeat with the same key and body returns the first request's document (`200`); the same
+        key with another body or other query parameters is `409`.
       schema:
         type: string
         maxLength: 200
@@ -2593,14 +2720,16 @@ components:
     Document:
       required: true
       description: >-
-        The PINT AE invoice or credit note as UBL 2.1 (`application/xml` or `text/xml`, UTF-8), or the JSON
-        document (`application/json`). At most `MAX_DOCUMENT_BYTES`.
+        The invoice or credit note as UBL 2.1 (`application/xml` or `text/xml`, UTF-8): PINT AE, or another
+        `Specification` this service exchanges; or the JSON document (`application/json`), always PINT AE. At most
+        `MAX_DOCUMENT_BYTES`.
       content:
         application/xml:
           schema:
             type: string
             description: >-
-              A UBL 2.1 Invoice or CreditNote following PINT AE (1.0.5, or the legacy 1.0.4). A complete example is
+              A UBL 2.1 Invoice or CreditNote following PINT AE (1.0.5, or the legacy 1.0.4), or another
+              `Specification` this service exchanges. A complete PINT AE example is
               `crates/asp/tests/fixtures/invoice.xml` in the repository.
         application/json:
           schema:
@@ -2855,7 +2984,9 @@ components:
             error: rate_limited
             message: too many requests; retry in a minute
     Timeout:
-      description: The request took longer than `REQUEST_TIMEOUT_SECS` (body upload included). Plain text.
+      description: >-
+        The request took longer than `REQUEST_TIMEOUT_SECS` (body upload included), or its body stopped arriving or arrived too
+        slowly. Nothing was stored for the latter; send it again. Plain text.
       headers:
         X-Request-Id:
           $ref: '#/components/headers/X-Request-Id'
@@ -2973,6 +3104,7 @@ components:
             identifier: '0235:1001234567'
             name: Falcon Trading L.L.C
             country: AE
+            specifications: [pint-ae]
             status: unverified
             status_detail: null
             created_at: '2026-12-16T09:00:00.000000Z'
@@ -2993,6 +3125,7 @@ components:
                 identifier: '0235:1001234567'
                 name: Falcon Trading L.L.C
                 country: AE
+                specifications: [pint-ae]
                 status: registered
                 status_detail: 'sandbox: usable at once, never published to the SMP or the SML'
                 created_at: '2026-12-16T09:00:00.000000Z'
@@ -3082,7 +3215,8 @@ components:
         rule:
           type: string
           description: >-
-            The PINT AE rule id (`ibr-co-15`, `ibr-167-ae`), our own (`asp-ibt-034`), or for a JSON document
+            The rule id of the document's specification (`ibr-co-15`, `ibr-167-ae`), our own (`asp-ibt-034`), MyInvois's
+            code (`myinvois-CF321`), or for a JSON document
             `json-syntax`, `json-schema`, `json-value` or `json-total` (docs/JSON-INVOICES.md, "Errors").
         severity:
           type: string
@@ -3106,9 +3240,11 @@ components:
     FtaState:
       type: string
       description: >-
-        The FTA report's state: `pending`, `reported` (handed to corner 5), then `accepted`, `rejected`, `withdrawn`
-        (after a Withdraw TDD `TDT-006=W` is confirmed by corner 5) or `failed`; `not_required` for a refused document,
-        an international non-UAE inbound document, or when reporting is turned off.
+        The state of the report to the tax authority (the FTA in the UAE): `pending`, `reported` (handed to corner 5),
+        then `accepted`, `rejected`, `withdrawn` (corner 5 has confirmed that the report is taken back) or `failed`;
+        IRAS in Singapore answers at once, so nothing is `reported` there. `not_required` for a refused document, a
+        received one from abroad (in Slovakia and Singapore every received one), a sale its authority wants no report
+        of, one of a country without such reports, or when reporting is turned off.
       enum: [pending, reported, accepted, rejected, failed, not_required, withdrawn]
     Document:
       type: object
@@ -3140,8 +3276,9 @@ components:
           type: string
           description: >-
             One word for client software: `submitted` (accepted, on its way), `accepted` (sent), `delivered`
-            (delivered; for a document only reported to the FTA, reported), `rejected` (refused by validation) or
-            `failed` (sending failed, or the FTA refused or could not take the report).
+            (delivered; for a document only reported to the tax authority, reported), `rejected` (refused by
+            validation, here or by MyInvois, or replaced by its correction) or `failed` (sending failed, or the tax
+            authority refused or could not take the report).
           enum: [submitted, accepted, delivered, rejected, failed]
         message:
           type: [string, 'null']
@@ -3168,7 +3305,7 @@ components:
           format: date
         sender:
           type: string
-          description: The sender's participant id (`0235:…`); empty for a refused submission.
+          description: The sender's participant id (`0235:…` in the UAE); empty for a refused submission.
         receiver:
           type: string
           description: The receiver's participant id; empty for a refused submission.
@@ -3177,7 +3314,8 @@ components:
           description: The Peppol document type identifier; empty for a refused submission.
         pint_version:
           type: [string, 'null']
-          description: The PINT AE release the document satisfied (`1.0.5`, or the legacy `1.0.4`); `null` when refused.
+          description: The PINT AE release the document satisfied (`1.0.5`, or the legacy `1.0.4`); `null` when refused
+            or of another specification.
         errors:
           type: [array, 'null']
           description: Why it was refused; empty otherwise.
@@ -3198,6 +3336,31 @@ components:
           description: '`GET /v1/documents/{id}` only: every state change, oldest first.'
           items:
             $ref: '#/components/schemas/DocumentEvent'
+        clearance:
+          type: object
+          description: >-
+            `GET /v1/documents/{id}` and the answers to a submission and a cancellation: the validation by the tax authority
+            that comes before the sending; only for a document that needs one here (Malaysia, `NewParticipant.tax_id`).
+          required: [authority, state, uuid, link, validated_at]
+          properties:
+            authority:
+              type: string
+              enum: [MyInvois]
+            state:
+              type: string
+              description: >-
+                `queued`, `submitted` (the authority is validating it), `valid` (then it is sent), `invalid` (the document is
+                `rejected`, the authority's reasons in `errors`), `cancelled`.
+              enum: [queued, submitted, valid, invalid, cancelled]
+            uuid:
+              type: [string, 'null']
+              description: The authority's identifier of the document. A credit, debit or refund note of it names it.
+            link:
+              type: [string, 'null']
+              description: Where anyone who has it can look the validated document up; MyInvois's QR code is this link.
+            validated_at:
+              type: [string, 'null']
+              format: date-time
     DocumentEvent:
       type: object
       required: [event, detail, at]
@@ -3206,8 +3369,9 @@ components:
           type: string
           description: >-
             The new state (`received`, `validated`, `rejected`, `sent`, `delivered`, `failed`), `fta_` and the new
-            FTA state (`fta_reported`, `fta_accepted`, `fta_rejected`, `fta_failed`, `fta_pending`,
-            `fta_not_required`), or `note` (a detail without a change of state).
+            `fta_state` (`fta_reported`, `fta_accepted`, `fta_rejected`, `fta_failed`, `fta_pending`,
+            `fta_not_required`, `fta_withdrawn`), `fta_withdraw_reported` (corner 5 was asked to take the report back),
+            or `note` (a detail without a change of state).
         detail:
           type: [string, 'null']
         at:
@@ -3243,7 +3407,8 @@ components:
         number:
           type: string
         uuid:
-          type: string
+          type: [string, 'null']
+          description: '`null` when the document has none (PINT AE always has one).'
         issue_date:
           type: string
           format: date
@@ -3285,24 +3450,53 @@ components:
     ClientScope:
       type: string
       enum: [documents:write, documents:read, participants:write, participants:read, webhooks:write, archive:read]
+    Specification:
+      type: string
+      description: >-
+        A Peppol billing specification by our name for it, of those the operator exchanges (`PEPPOL_SPECIFICATIONS`,
+        by default those of its `COUNTRY`): Peppol BIS Billing 3.0, Germany's XRechnung, the Netherlands' NLCIUS, and PINT
+        for the UAE, the EU, Singapore, Malaysia, Australia and New Zealand, Oman, and Japan (`pint-jp-nontax`: businesses not
+        registered for its consumption tax).
+      enum: [pint-ae, bis-billing-3, xrechnung, nlcius, pint-eu, pint-sg, pint-my, pint-aunz, pint-jp, pint-jp-nontax, pint-om]
     NewParticipant:
       type: object
       required: [identifier, name]
       properties:
         identifier:
           type: string
-          description: '`0235:` and the company''s 10-digit TIN (it starts with 1): the UAE TIN scheme, Peppol code list 9.8.'
-          pattern: '^0235:1[0-9]{9}$'
+          description: >-
+            `0235:` and the company's 10-digit TIN (it starts with 1): the UAE TIN scheme, Peppol code list 9.8. For a
+            company outside the UAE, its identifier under another ISO 6523 scheme (`0192:991825827`), with the length and
+            check digits of that scheme.
+          pattern: '^(0235:1[0-9]{9}|(0([013-9][0-9]|2[0-24-9])[0-9]|023[0-46-9]|[1-9][0-9]{3}):[A-Za-z0-9._~-]{1,130})$'
         name:
           type: string
           description: 1 to 300 bytes after trimming, no control characters.
         country:
-          type: string
-          description: ISO 3166-1 alpha-2, any case.
-          default: AE
+          type: [string, 'null']
+          description: ISO 3166-1 alpha-2, any case. `AE` by default for a `0235:` participant; for any other the
+            operator's own country by default, required where that is `AE`, and not `AE`.
+        specifications:
+          type: [array, 'null']
+          minItems: 1
+          description: >-
+            The Peppol specifications the participant sends and receives, of those this service exchanges
+            (`PEPPOL_SPECIFICATIONS`). A `0235:` participant has `[pint-ae]`, always; any other by default those usual in
+            its country.
+          items:
+            $ref: '#/components/schemas/Specification'
+        tax_id:
+          type: [string, 'null']
+          description: >-
+            For a participant in Malaysia with `pint-my`, and required there (not in the sandbox): its TIN at the tax authority
+            IRBM, or `TIN:registration number` where one TIN has several businesses. Its documents are then submitted to
+            MyInvois on its behalf (it has to appoint the operator as its intermediary there) and sent once validated.
+            `exempt`: they need no validation, or get it elsewhere. Likewise for a participant in Singapore with
+            `pint-sg`: its GST registration number (its sales are submitted to IRAS once delivered), or `exempt`.
+          pattern: '^(exempt|[A-Za-z0-9]{1,14}(:[A-Za-z0-9]{1,20})?)$'
     Participant:
       type: object
-      required: [id, identifier, name, country, status, status_detail, created_at]
+      required: [id, identifier, name, country, specifications, status, status_detail, created_at]
       properties:
         id:
           type: string
@@ -3313,10 +3507,14 @@ components:
           type: string
         country:
           type: string
+        specifications:
+          type: array
+          items:
+            $ref: '#/components/schemas/Specification'
         status:
           type: string
           description: >-
-            `unverified` (waiting for the operator), `pending` (verified; the SML registration is queued),
+            `unverified` (waiting for the operator), `pending` (verified; its registration is under way, `status_detail` says what it waits for),
             `registered` (it sends and receives), `failed`, `deleting`, `deleted` (removed, or refused by the
             operator with the reason in `status_detail`), `delete_failed`. A sandbox participant is `registered`.
           enum: [unverified, pending, registered, failed, deleting, deleted, delete_failed]
@@ -3325,6 +3523,9 @@ components:
         created_at:
           type: string
           format: date-time
+        tax_id:
+          type: string
+          description: As in `NewParticipant`; only there when it was given.
     ParticipantList:
       type: object
       required: [items]
@@ -3914,12 +4115,23 @@ components:
       properties:
         identifier:
           type: string
-          pattern: '^0235:1[0-9]{9}$'
+          description: As in `NewParticipant`.
+          pattern: '^(0235:1[0-9]{9}|(0([013-9][0-9]|2[0-24-9])[0-9]|023[0-46-9]|[1-9][0-9]{3}):[A-Za-z0-9._~-]{1,130})$'
         name:
           type: string
         country:
-          type: string
-          default: AE
+          type: [string, 'null']
+          description: As in `NewParticipant`.
+        specifications:
+          type: [array, 'null']
+          minItems: 1
+          description: As in `NewParticipant`.
+          items:
+            $ref: '#/components/schemas/Specification'
+        tax_id:
+          type: [string, 'null']
+          description: As in `NewParticipant`.
+          pattern: '^(exempt|[A-Za-z0-9]{1,14}(:[A-Za-z0-9]{1,20})?)$'
         evidence:
           type: object
           description: For the operator who verifies the participant; at most 8 KiB, kept sealed.

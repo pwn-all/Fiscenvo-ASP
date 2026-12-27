@@ -181,7 +181,7 @@ jobs:
             fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
           git checkout -q FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-      - run: docker build -t fiscenvo-asp:ci .
+      - run: scripts/build-image.sh -t fiscenvo-asp:ci
       - run: scripts/check-image.sh fiscenvo-asp:ci
   official:
     runs-on: ubuntu-24.04
@@ -208,6 +208,11 @@ jobs:
       - run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: sudo apt-get update -q && sudo apt-get install -y default-jre-headless libxml2-utils
-      - run: cargo test -p fiscenvo-asp --locked --test official --test official_real_world --test json_documents -- --ignored
+      - name: The official artefacts against ours, and one document of every specification exchanged
+        run: |
+          docker run -d -e POSTGRES_USER=asp -e POSTGRES_PASSWORD=asp -e POSTGRES_DB=asp_test_official -p 127.0.0.1:5432:5432 \
+            "$(scripts/pull.sh public.ecr.aws/docker/library/postgres:18-alpine)"
+          export DATABASE_URL_TEST=postgres://asp:asp@127.0.0.1:5432/asp_test_official
+          cargo test -p fiscenvo-asp --locked --test official --test official_real_world --test json_documents --test official_rules -- --ignored
       - run: make pint-diff
         if: github.event_name == 'schedule'

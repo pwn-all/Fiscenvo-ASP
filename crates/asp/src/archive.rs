@@ -1,5 +1,5 @@
 //! The archive: every document, report, receipt and status is kept (sealed) at least `RETENTION_YEARS`
-//! (default and minimum 7, UAE PASR transaction log and archive retention; see docs/OPERATIONS.md). Clients
+//! (default 7, with PINT AE the minimum: UAE PASR transaction log and archive retention; see docs/OPERATIONS.md). Clients
 //! export their archive as NDJSON; expired documents (and their records) are purged only when
 //! `PURGE_EXPIRED=true`; operational records go after their own retention regardless.
 

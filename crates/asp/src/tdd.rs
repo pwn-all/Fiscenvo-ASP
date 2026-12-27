@@ -59,7 +59,7 @@ pub fn scope(outbound: bool, report_only: bool, receiver: &str) -> &'static str 
         "D"
     } else if report_only {
         "INP"
-    } else if !receiver.to_ascii_lowercase().starts_with("0235:") {
+    } else if !crate::ubl::is_uae(receiver) {
         "IP"
     } else {
         "D"
@@ -396,5 +396,37 @@ mod tests {
         no_tax.seller.tax_registration_id = None;
         let err = validate_reported_document(&no_tax, &doc).unwrap_err();
         assert!(err.contains(&"AccountingSupplierParty/PartyTaxScheme/CompanyID"), "{err:?}");
+        let empty = Document::parse("<Invoice/>").unwrap();
+        type Change = fn(&mut Ubl);
+        let changes: [(Change, &str); 10] = [
+            (|u| u.customization_id.clear(), "CustomizationID"),
+            (|u| u.profile_id.clear(), "ProfileID"),
+            (|u| u.number.clear(), "ID"),
+            (|u| u.uuid.clear(), "UUID"),
+            (|u| u.issue_date.clear(), "IssueDate"),
+            (|u| u.type_code.clear(), "DocumentTypeCode"),
+            (|u| u.buyer.name = None, "AccountingCustomerParty/PartyLegalEntity/RegistrationName"),
+            (|u| u.tax_totals.clear(), "TaxTotal/TaxAmount (document currency)"),
+            (|u| u.tax_currency = Some("USD".into()), "TaxTotal/TaxAmount (tax currency)"),
+            (|_| (), "LegalMonetaryTotal/TaxExclusiveAmount"),
+        ];
+        for (change, field) in changes {
+            let mut u = u.clone();
+            change(&mut u);
+            let source = if field.starts_with("LegalMonetaryTotal") { &empty } else { &doc };
+            assert_eq!(validate_reported_document(&u, source), Err(vec![field]));
+        }
+        let (mut usd, doc) = crate::ubl::parse(include_str!("../tests/fixtures/invoice-usd.xml")).unwrap();
+        usd.aed_total_incl_vat = None;
+        assert_eq!(validate_reported_document(&usd, &doc), Err(vec!["BTAE-20 (aedtotal-incl-vat)"]));
+        usd.currency.clear();
+        assert!(validate_reported_document(&usd, &doc).unwrap_err().contains(&"DocumentCurrencyCode"));
+        for payload in ["", "<Invoice/>"] {
+            assert!(validate_resubmit_payload(payload).unwrap_err().contains("is not valid"), "{payload}");
+        }
+        let (from, to) = ("<cbc:TaxExclusiveAmount", "</cbc:TaxExclusiveAmount>");
+        let left_out = format!("{}{}", &x[..x.find(from).unwrap()], &x[x.find(to).unwrap() + to.len()..]);
+        let e = validate_resubmit_payload(&left_out).unwrap_err();
+        assert!(e.ends_with("LegalMonetaryTotal/TaxExclusiveAmount"), "{e}");
     }
 }

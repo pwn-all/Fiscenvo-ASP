@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 pub mod fault;
+pub mod samples;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -93,6 +94,12 @@ pub async fn fresh(schema: &str) -> Option<(String, Option<String>)> {
     Some((service, direct))
 }
 
+/// The range of a request for what a test just stored: a day more on both sides, so midnight (UTC) may pass.
+pub fn around_now() -> String {
+    let day = |d| (time::OffsetDateTime::now_utc() + time::Duration::days(d)).date();
+    format!("from={}&to={}", day(-1), day(2))
+}
+
 /// A pool on `url` as the services open one (`fiscenvo_asp::pool`).
 pub async fn connect(url: &str) -> sqlx::PgPool {
     let cfg = fiscenvo_asp::config::Cluster { pgbouncer: pgbouncer().is_some(), ..Default::default() };
@@ -144,6 +151,20 @@ pub async fn bind() -> (tokio::net::TcpListener, String) {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let a = l.local_addr().unwrap();
     (l, format!("http://{a}"))
+}
+
+/// A port for a program that is started a moment later: below those that the kernel gives to outgoing connections (on Linux
+/// from 32768 on), or one of a running load could take it before the program listens.
+pub fn free_port() -> u16 {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    loop {
+        // (Other test programs run at the same time.)
+        let n = std::process::id() * 31 + NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let port = 20_000 + (n % 12_000) as u16;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 /// Serves `app` with the service's own listener loop and its default connection limits (`server`).
@@ -236,19 +257,25 @@ pub fn config(ap_cert: &str, ap_key: &str, as4_endpoint: &str, directory_path: &
         sml_api_url: None,
         sml_test_ca_pem: None,
         sml_smp_id: None,
-        fta_c5_participant: Some("0242:000773".into()),
+        om_smp_api_url: None,
+        c5: [("AE", "0242:000773".to_string())].into(),
         fta_reporting: true,
         enable_tdd_withdraw: true,
         report_only_endpoints: vec!["0235:9900000097".into(), "0235:9900000098".into(), "0235:9900000099".into()],
         peppol_reporting_receiver: "9925:be0848934496".into(),
         mls_type: "ALWAYS_SEND".into(),
         validator_url: None,
+        specifications: vec![&fiscenvo_asp::spec::PINT_AE],
+        country: "AE".into(),
+        iras: None,
+        myinvois: None,
         allow_private_network: true,
         http_timeout: Duration::from_secs(20),
         max_concurrent_requests: 64,
         request_timeout: Duration::from_secs(60),
         purge_expired: false,
         pint_versions: fiscenvo_asp::pint::VERSIONS.to_vec(),
+        edelivery: vec![],
         cluster: fiscenvo_asp::config::Cluster {
             pgbouncer: pgbouncer().is_some(),
             // The fixtures carry a fixed issue date: no "transmitted late" notes as they age (tests/fta_deadlines.rs
@@ -288,18 +315,20 @@ pub async fn setup_faulty(schema: &str, tweak: impl FnOnce(&mut Config)) -> Opti
     setup_inner(schema, true, tweak).await.map(|(env, f)| (env, f.unwrap()))
 }
 
-/// A pool on `schema` whose connections go through `proxy` to the test database (as the service's own pool
-/// would be configured: small, with a bounded wait for a connection).
-pub async fn pool_through(schema: &str, proxy: &fault::Proxy) -> sqlx::PgPool {
+/// A pool on `schema` as a service configured with `cluster` opens it (small, with a short wait for a connection), whose
+/// connections go through `proxy` to the test database.
+pub async fn pool_through(schema: &str, proxy: &fault::Proxy, cluster: &fiscenvo_asp::config::Cluster) -> sqlx::PgPool {
     use std::str::FromStr;
     // url_for: the schema's search_path, or through PgBouncer the test's own database.
     let opts = sqlx::postgres::PgConnectOptions::from_str(&url_for(schema).unwrap().0)
         .unwrap()
         .host("127.0.0.1")
         .port(proxy.addr.port());
-    sqlx::postgres::PgPoolOptions::new()
+    fiscenvo_asp::pool_options(cluster)
         .max_connections(10)
         .acquire_timeout(Duration::from_secs(3))
+        // The tests' own statements go through it too, and must not meet a connection that an outage has just broken.
+        .test_before_acquire(true)
         .connect_lazy_with(opts)
 }
 
@@ -351,10 +380,13 @@ async fn setup_inner(schema: &str, faulty: bool, tweak: impl FnOnce(&mut Config)
     let mut cfg = config(&ap_cert, &ap_key, &as4_endpoint, &dir_path.to_string_lossy());
     tweak(&mut cfg);
     let pool = match &faults {
-        Some((f, _)) => pool_through(schema, &f.db).await,
+        Some((f, _)) => pool_through(schema, &f.db, &cfg.cluster).await,
         None => pool,
     };
-    let st = AppState::with_pool(cfg, pool).unwrap();
+    let mut st = AppState::with_pool(cfg, pool).unwrap();
+    if let Some(rules) = RULES.get() {
+        st.rules = rules.clone();
+    }
     let c5 = FakePeer::new(
         Credentials::from_pem(&c5_cert, &c5_key).unwrap(),
         Some((as4_endpoint.clone(), Cert::from_pem(&ap_cert).unwrap())),
@@ -379,13 +411,17 @@ async fn setup_inner(schema: &str, faulty: bool, tweak: impl FnOnce(&mut Config)
             as4: as4_endpoint,
             hook_url,
             hooks,
-            http: reqwest::Client::new(),
+            // (A test beside this one may set a proxy in the environment for a moment.)
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
             c5,
             ap_cert_pem: ap_cert,
         },
         faults,
     ))
 }
+
+/// The official rules of the other specifications, for the environments set up after a test has loaded them.
+pub static RULES: std::sync::OnceLock<Arc<fiscenvo_asp::rules::Rules>> = std::sync::OnceLock::new();
 
 /// `let Some(env) = env!(...)` with the skip message.
 #[macro_export]
@@ -454,6 +490,13 @@ impl Env {
         jobs::run_due(&self.st).await.unwrap();
     }
 
+    /// As if the last attempts of the jobs that wait for somebody were hours ago: they go as soon as that one answers.
+    pub async fn waited_for_hours(&self) {
+        let later = "UPDATE jobs SET wake_from = now(), run_at = now() + CASE WHEN waits_for IS NULL THEN '0' ELSE '5 hours' END::interval
+                      WHERE done_at IS NULL AND wake_from IS NOT NULL";
+        sqlx::query(later).execute(&self.st.db).await.unwrap();
+    }
+
     pub async fn doc(&self, key: &str, id: &str) -> Value {
         self.get(key, &format!("/v1/documents/{id}")).await.1
     }
@@ -487,7 +530,7 @@ impl Env {
     /// A participant the operator has verified and the SML has registered.
     pub async fn registered(&self, client: Uuid, value: &str) -> Uuid {
         let id = Uuid::new_v4();
-        sqlx::query("INSERT INTO participants (id, client_id, scheme, value, name, status) VALUES ($1, $2, '0235', $3, 'Test company', 'registered')")
+        sqlx::query("INSERT INTO participants (id, client_id, scheme, value, name, status) VALUES ($1, $2, split_part($3, ':', 1), $3, 'Test company', 'registered')")
             .bind(id)
             .bind(client)
             .bind(value)
@@ -584,6 +627,34 @@ impl Env {
     }
 }
 
+/// Three workers of their own on the test database `schema`, until `done`. Only the long waits of a backoff are cut short:
+/// what a receiver asks for (a few seconds) is waited for. (In a second there are then more attempts than a job has.)
+pub async fn three_workers<F: AsyncFn() -> bool>(env: &Env, schema: &str, done: F) {
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let mut workers = tokio::task::JoinSet::new();
+    for _ in 0..3 {
+        let st = AppState::with_pool((*env.st.cfg).clone(), pool(schema).await).unwrap();
+        workers.spawn(jobs::worker(st, stopped.clone()));
+    }
+    let mut finished = false;
+    for _ in 0..600 {
+        finished = done().await;
+        if finished {
+            break;
+        }
+        sqlx::query("UPDATE jobs SET run_at = now(), attempts = 1 WHERE done_at IS NULL AND run_at > now() + interval '20 seconds' AND kind <> 'mls'")
+            .execute(&env.st.db)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    stop.send(true).unwrap();
+    while let Some(ended) = workers.join_next().await {
+        ended.unwrap();
+    }
+    assert!(finished, "the three workers did not finish in time");
+}
+
 /// Every partner scope.
 pub const PARTNER_ALL: &[&str] = &["clients:read", "clients:write", "keys:write", "webhooks:write"];
 
@@ -594,6 +665,15 @@ pub async fn op(env: &Env, cmd: &str, args: &[&str]) -> String {
 }
 
 /// The fixture invoice to `receiver` (a participant id) with a fresh UUID and number `n`.
+/// An invoice with a note of `bytes` bytes that do not compress.
+pub fn large_invoice(n: u32, bytes: usize) -> String {
+    use base64::Engine;
+    let noise: Vec<u8> = (0..bytes / 4 * 3 / 32).flat_map(|_| fiscenvo_asp::crypto::random_bytes::<32>()).collect();
+    let note = base64::engine::general_purpose::STANDARD.encode(noise);
+    let after = "</cbc:InvoiceTypeCode>";
+    invoice(n).replacen(after, &format!("{after}<cbc:Note>{note}</cbc:Note>"), 1)
+}
+
 pub fn invoice_to(n: u32, receiver: &str) -> String {
     let (scheme, value) = receiver.split_once(':').unwrap();
     invoice(n).replace(
@@ -666,4 +746,67 @@ pub fn new_message_id() -> String {
 pub fn ebms_code(body: &str) -> Option<String> {
     let i = body.find("errorCode=\"")? + "errorCode=\"".len();
     Some(body[i..i + body[i..].find('"')?].to_string())
+}
+
+/// A Norwegian and an Austrian participant (schemes 0192 and 9914).
+pub const NO_SELLER: &str = "0192:991825827";
+pub const AT_BUYER: &str = "9914:ATU12345678";
+pub const BIS3: &str = "urn:cen.eu:en16931:2017#compliant#urn:fdc:peppol.eu:2017:poacc:billing:3.0";
+
+/// A BIS Billing 3 invoice as its official rules accept it: UBL 2.1 without a UUID, in euro.
+pub fn bis_invoice(n: u32, seller: &str, buyer: &str) -> String {
+    let party = |role: &str, id: &str, country: &str, vat_id: &str| {
+        let (scheme, value) = id.split_once(':').unwrap();
+        format!(
+            "<cac:{role}><cac:Party><cbc:EndpointID schemeID=\"{scheme}\">{value}</cbc:EndpointID>\
+             <cac:PostalAddress><cac:Country><cbc:IdentificationCode>{country}</cbc:IdentificationCode></cac:Country></cac:PostalAddress>\
+             <cac:PartyTaxScheme><cbc:CompanyID>{vat_id}</cbc:CompanyID><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:PartyTaxScheme>\
+             <cac:PartyLegalEntity><cbc:RegistrationName>{role}</cbc:RegistrationName></cac:PartyLegalEntity></cac:Party></cac:{role}>"
+        )
+    };
+    let vat = "<cbc:ID>Z</cbc:ID><cbc:Percent>0</cbc:Percent><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme>";
+    format!(
+        "<Invoice xmlns=\"urn:oasis:names:specification:ubl:schema:xsd:Invoice-2\" xmlns:cac=\"{}\" xmlns:cbc=\"{}\">\
+         <cbc:CustomizationID>{BIS3}</cbc:CustomizationID><cbc:ProfileID>urn:fdc:peppol.eu:2017:poacc:billing:01:1.0</cbc:ProfileID>\
+         <cbc:ID>NO-{n}</cbc:ID><cbc:IssueDate>2026-12-15</cbc:IssueDate><cbc:DueDate>2027-01-15</cbc:DueDate><cbc:InvoiceTypeCode>380</cbc:InvoiceTypeCode>\
+         <cbc:DocumentCurrencyCode>EUR</cbc:DocumentCurrencyCode><cbc:BuyerReference>r</cbc:BuyerReference>{}{}\
+         <cac:TaxTotal><cbc:TaxAmount currencyID=\"EUR\">0.00</cbc:TaxAmount><cac:TaxSubtotal><cbc:TaxableAmount currencyID=\"EUR\">100.00</cbc:TaxableAmount>\
+         <cbc:TaxAmount currencyID=\"EUR\">0.00</cbc:TaxAmount><cac:TaxCategory>{vat}</cac:TaxCategory></cac:TaxSubtotal></cac:TaxTotal>\
+         <cac:LegalMonetaryTotal><cbc:LineExtensionAmount currencyID=\"EUR\">100.00</cbc:LineExtensionAmount>\
+         <cbc:TaxExclusiveAmount currencyID=\"EUR\">100.00</cbc:TaxExclusiveAmount><cbc:TaxInclusiveAmount currencyID=\"EUR\">100.00</cbc:TaxInclusiveAmount>\
+         <cbc:PayableAmount currencyID=\"EUR\">100.00</cbc:PayableAmount></cac:LegalMonetaryTotal>\
+         <cac:InvoiceLine><cbc:ID>1</cbc:ID><cbc:InvoicedQuantity unitCode=\"C62\">1</cbc:InvoicedQuantity><cbc:LineExtensionAmount currencyID=\"EUR\">100.00</cbc:LineExtensionAmount>\
+         <cac:Item><cbc:Name>i</cbc:Name><cac:ClassifiedTaxCategory>{vat}</cac:ClassifiedTaxCategory></cac:Item>\
+         <cac:Price><cbc:PriceAmount currencyID=\"EUR\">100.00</cbc:PriceAmount></cac:Price></cac:InvoiceLine></Invoice>",
+        fiscenvo_asp::ubl::CAC,
+        fiscenvo_asp::ubl::CBC,
+        party("AccountingSupplierParty", seller, "NO", "NO991825827MVA"),
+        party("AccountingCustomerParty", buyer, "AT", "ATU12345678"),
+    )
+}
+
+/// PINT AE and BIS Billing 3, with a validation service that has the rules of what the document says it is: it refuses one
+/// that holds `REFUSE`, names no specification for one that holds `UNNAMED`, another for `MISNAMED`, and only takes
+/// `ACCEPTED` in (202).
+pub async fn international() -> impl FnOnce(&mut Config) {
+    let (l, url) = bind().await;
+    let validate = |axum::extract::RawQuery(q): axum::extract::RawQuery, body: String| async move {
+        let (q, body) = (q.unwrap_or_default(), body.replace("&#64;", "@"));
+        let asked = url::form_urlencoded::parse(q.as_bytes()).find(|(k, _)| k == "customization");
+        let named = match asked {
+            Some((_, v)) if !body.contains(&format!("<cbc:CustomizationID>{v}</cbc:CustomizationID>")) => None,
+            Some((_, v)) if body.contains("MISNAMED") => Some(format!("{v}#other")),
+            Some((_, v)) if !body.contains("UNNAMED") => Some(v.into_owned()),
+            _ => None,
+        };
+        let errors = if body.contains("REFUSE") { json!([{ "rule": "BR-01", "message": "m" }]) } else { json!([]) };
+        let status =
+            if body.contains("ACCEPTED") { axum::http::StatusCode::ACCEPTED } else { axum::http::StatusCode::OK };
+        (status, axum::Json(json!({ "errors": errors, "customization": named })))
+    };
+    serve(l, Router::new().route("/validate", post(validate)));
+    move |cfg| {
+        cfg.validator_url = Some(format!("{url}/validate"));
+        cfg.specifications = fiscenvo_asp::spec::parse_list(["pint-ae", "bis-billing-3"].into_iter()).unwrap();
+    }
 }

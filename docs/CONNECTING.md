@@ -1,7 +1,8 @@
 # Connecting client software
 
-How accounting software — Fiscenvo or any ERP — connects to a Fiscenvo ASP operator to send and receive UAE
-e-invoices. Every call is in the reference, [openapi.yaml](openapi.yaml) (how it fits together: [API.md](API.md)); the
+How accounting software — Fiscenvo or any ERP — connects to a Fiscenvo ASP operator to send and receive
+e-invoices. The examples are of a UAE company. Elsewhere the calls are the same; the participant, the document and what
+the tax authority asks for differ ([API.md](API.md#participants)). Every call is in the reference, [openapi.yaml](openapi.yaml) (how it fits together: [API.md](API.md)); the
 example host is `https://api.example.ae`.
 
 Start in the sandbox: a sandbox account (keys `fasp_test_…`) takes the same calls on a simulated network, with test
@@ -82,7 +83,7 @@ curl -sS https://api.example.ae/v1/documents -H "Authorization: Bearer $ASP_KEY"
   `accepted`.
 * `422`: refused by validation; nothing was sent or reported; fix the document using `errors[].rule` (official
   PINT AE rule ids where they apply).
-* `409`: this UUID was already submitted (or the key was used for another document).
+* `409`: this UUID or number was already submitted (or the key was used for another document).
 * `503`: try again later with the same `Idempotency-Key` (nothing was stored, or the service is busy).
 * Network error or timeout: retry with the same `Idempotency-Key`; you get the first answer, never a second invoice.
 
@@ -126,15 +127,15 @@ curl -sS -X POST https://api.example.ae/v1/documents/$ID/acknowledge -H "Authori
 Acknowledge once your system has taken the document: the sender's access point then gets the MLS `AP` ("accepted
 by the receiver"). Unacknowledged documents get `AB` ("made available") after 5 minutes (`MLS_GRACE_SECONDS`, default `300` s), within the 10-minute UAE PASR MLS
 time limit. Documents that fail validation are `rejected`; the sender gets an MLS `RE` with the rule ids, and the
-FTA a report of the failure, as the UAE rules require. Your received documents are reported to the FTA on your
+FTA a report of the failure, as the UAE rules require. What you receive from UAE senders is reported to the FTA on your
 behalf too.
 
 ## 7. Keep your archive
 
-Everything is kept, sealed, for at least seven years (`RETENTION_YEARS`, UAE PASR). Export yours whenever you like:
+Everything but refused submissions (30 days) is kept, sealed, for at least seven years (`RETENTION_YEARS`, UAE PASR). Export yours whenever you like:
 
 ```sh
-curl -sS 'https://api.example.ae/v1/archive/export?from=2026-01-01&to=2026-12-31' -H "Authorization: Bearer $ASP_KEY" > 2026.ndjson
+curl -sS 'https://api.example.ae/v1/archive/export?from=2026-01-01&to=2027-01-01' -H "Authorization: Bearer $ASP_KEY" > 2026.ndjson
 ```
 
 ## Usage

@@ -3,7 +3,9 @@
 Software that cannot write PINT AE UBL can send our JSON document instead. We check it, calculate the line
 amounts, the VAT breakdown and the totals, write the PINT AE UBL 2.1 document, and submit that UBL exactly as
 if you had sent it: the same validation, idempotency, duplicate checks, archive, Peppol sending and FTA
-reporting, with the same statuses and errors. The UBL is the tax record; the JSON is not kept.
+reporting, with the same statuses and errors. The UBL is the tax record; the JSON is not kept. The JSON document is
+PINT AE only: other specifications ([CONFIGURATION.md](CONFIGURATION.md#country)) are
+submitted as UBL, and a service that does not exchange PINT AE refuses the JSON document (`asp-specification`).
 
 Endpoints (reference in [API.md](API.md)):
 
@@ -18,10 +20,10 @@ Endpoints (reference in [API.md](API.md)):
 
 1. Build the document from your invoice: the parties, the lines, the VAT category of each line. You do not
    need to send any total: we calculate them. Start from one of the [examples](#examples).
-2. Send it to `POST /v1/validate` while you develop. `valid: true` means the submission would be accepted. The
+2. Send it to `POST /v1/validate` while you develop. `valid: true` means the document itself would be accepted; whether the issuer is your participant and the number still free is checked at submission. The
    answer shows the UBL we wrote (`ubl`) and our totals (`totals`): compare them with your own figures.
 3. Submit it to `POST /v1/documents` with an `Idempotency-Key` (your document's UUID is a good one). Retry a
-   timeout or a `503` with the same key and the same body.
+   timeout, a `408` or a `503` with the same key and the same body.
 4. Follow it exactly like an XML submission: `GET /v1/documents/{id}`, webhooks ([CONNECTING.md](CONNECTING.md)).
    With a sandbox key (`fasp_test_…`, [SANDBOX.md](SANDBOX.md)) the UBL goes to the simulated network, as an XML
    submission does.
@@ -64,7 +66,7 @@ Endpoints (reference in [API.md](API.md)):
 
 A self-billed document is issued by the buyer: the buyer's endpoint must be a participant of your account. A
 credit note needs `credit_note_reasons` (BTAE-03: `DL8.61.1.A` … `DL8.61.1.E`, or `VD` volume discount) and
-`preceding_invoices`, except for a volume discount, which has none (PINT AE ibr-055-ae).
+`preceding_invoices`, except for a volume discount, which has none (PINT AE ibr-055-ae). A self-billed credit note (261) needs neither.
 
 `transaction_type` lists the special transaction types (BTAE-02) that apply; each needs something more:
 
@@ -609,8 +611,8 @@ single out (documents over 512 KiB are not searched; on a large document the sea
 | `rule` | Meaning | Fix |
 | ------ | ------- | --- |
 | `json-syntax` | Not JSON, or something after it. | Send one JSON object. |
-| `json-schema` | Unknown, missing or duplicate field, wrong type, blank text, a field that does not go with another (`due_date` on a credit note, `percent` without `base_amount`, both `uri` and `content` on an attachment), more than 250 000 values in the document. | See the field reference. |
-| `json-value` | A value of the right type but impossible: an exponent or comma in a decimal, too many decimals, a date that does not exist, `base_quantity` 0, a negative price, an endpoint without its scheme, amounts too large to calculate with. | Correct the value. |
+| `json-schema` | Unknown, missing or duplicate field, wrong type, blank text, a decimal with an exponent, a comma or too many decimals, a date that does not exist, a field that does not go with another (`due_date` on a credit note, `percent` without `base_amount`, both `uri` and `content` on an attachment), more than 250 000 values in the document. | See the field reference. |
+| `json-value` | A value of the right form but impossible: `base_quantity` or `exchange_rate` 0, a negative price, a `gross_price` below the price, an endpoint without its scheme, amounts too large to calculate with. | Correct the value. |
 | `json-total` | A figure you stated differs from ours. `expected` is ours. | Use our value, or fix your calculation (see above). |
 | `ibr-132-ae` | A TRN is not 15 digits starting with 1 and ending with 03. | `seller.trn`, `buyer.trn`, … |
 | `ibr-128-ae` | An address in the UAE without an emirate code. | `subdivision`: `AUH`, `DXB`, `SHJ`, `UAQ`, `FUJ`, `AJM` or `RAK`. |
@@ -621,7 +623,7 @@ single out (documents over 512 KiB are not searched; on a large document the sea
 | `ibr-184-ae`, `ibr-188-ae` | Goods without an HS classification. | `lines[].item.classifications` with `list_id` `HS`. |
 | `ibr-166-ae`, `ibr-174-ae` | Reverse charge without the nature code or the GTIN. | `item.nature_code`, `item.standard_id`. |
 | `ibr-cl-*` | A code not in its code list (currency, country, unit, payment means, reason). | The field `path` names. |
-| `asp-ibt-034`, `asp-ibt-049` | Submission requires a registered UAE `0235:` sender and a valid UAE `0235:` receiver, published MoF predefined buyer endpoint (`0235:9900000097`/`98`/`99`), or cross-border Peppol EAS receiver. | `seller.endpoint`, `buyer.endpoint`. |
+| `asp-ibt-034`, `asp-ibt-049` | Submission requires a registered UAE `0235:` sender and a valid UAE `0235:` receiver, published MoF predefined buyer endpoint (`0235:9900000097`/`98`/`99`), or cross-border Peppol EAS receiver (for a self-billed document a UAE receiver only). | `seller.endpoint`, `buyer.endpoint`. |
 
 `403` when the issuer's endpoint is not a registered participant of your account, `413` when the body or its UBL
 is too large, `415` for another `Content-Type`: as for XML ([API.md](API.md)).
@@ -649,7 +651,7 @@ curl -s "$ASP_API/v1/schemas/document" -H "Authorization: Bearer $SELLER_KEY"
 ## Not covered
 
 The JSON model covers what PINT AE needs and what its examples use. It does not cover: more than one VAT
-category on a line (only allowed on out-of-scope documents under 1.0.4), line-level delivery and document
+category on a line (1.0.5 allows it on out-of-scope documents only, 1.0.4 on all others), line-level delivery and document
 references (despatch lines, line objects), prepaid payment details (only `paid_amount`), per-unit tax amounts, and
 the UBL extension points. Send UBL for those. There is no JSON view of a received (inbound) document:
 `GET /v1/documents/{id}/xml` gives its UBL.

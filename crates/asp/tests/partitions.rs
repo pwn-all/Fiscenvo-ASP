@@ -287,6 +287,33 @@ async fn the_purge_drops_months_after_the_documents_and_the_leader_keeps_partiti
     assert!(text.contains("asp_partitions_ahead_days "), "{text}");
 }
 
+/// An export or a report over a table of events, on the day when its next month is due.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_read_delays_the_months_of_its_table_only_and_nobody_waits_long_behind_them() {
+    let db = need_db!(common::db("part_long_read").await);
+    partitions::ensure(&db).await.unwrap();
+    let later = OffsetDateTime::now_utc() + Duration::days(32);
+    let mut read = db.begin().await.unwrap();
+    sqlx::query("SELECT count(*) FROM document_events").execute(&mut *read).await.unwrap();
+    let waiting = tokio::spawn({
+        let db = db.clone();
+        async move { partitions::ensure_at(&db, later).await }
+    });
+    let started = std::time::Instant::now();
+    while !waiting.is_finished() {
+        event_at(&db, Uuid::new_v4(), OffsetDateTime::now_utc()).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(4), "inserts waited behind the maintenance: {took:?}");
+    let e = waiting.await.unwrap().unwrap_err();
+    assert!(e.to_string().contains("lock timeout"), "{e}");
+    // The other tables have theirs; this one gets it at the next try once the read has ended.
+    drop(read);
+    let created = partitions::ensure_at(&db, later).await.unwrap();
+    assert!(!created.is_empty() && created.iter().all(|name| name.starts_with("document_events_p")), "{created:?}");
+}
+
 /// The scan nodes of an EXPLAIN (FORMAT JSON) plan: (node type, relation).
 fn scans(plan: &Value, out: &mut Vec<(String, String)>) {
     // A bitmap heap scan reads what its child, a bitmap index scan, found: index use.
@@ -337,21 +364,29 @@ async fn hot_queries_use_indexes_and_touch_only_their_months() {
                SELECT gen_random_uuid(), '{c}', 'document.sent', '\\x00', now() - make_interval(secs => g * 518) FROM generate_series(1, 30000) g")).await;
     exec(&db, &format!("INSERT INTO job_history (id, kind, ref_id, client_id, priority, attempts, max_attempts, reclaims, run_at, created_at, done_at)
                SELECT g, 'send', gen_random_uuid(), '{c}', 5, 1, 10, 0, now(), now(), now() - make_interval(secs => g * 518) FROM generate_series(1, 30000) g")).await;
-    exec(&db, "ANALYZE").await;
-    let filled = |rel: &str| {
-        let rel = rel.to_string();
-        (0..7).any(|m| {
-            ["document_events", "transmissions", "webhook_events", "job_history"]
-                .iter()
-                .any(|t| rel == month_name(t, at(months_ago(m))))
-        })
-    };
+    // These tables only: the other tests' schemas are in this database, and one building an index concurrently would
+    // wait for us as we do for it.
+    exec(&db, "ANALYZE documents, document_events, transmissions, webhook_events, job_history").await;
+    // The months with enough rows for an index to pay: the first and the last month hold a few days' rows on some
+    // days of the month, and reading such a small table whole is the right plan.
+    let full: Vec<String> = sqlx::query_scalar(
+        "SELECT relname::text FROM pg_class WHERE relnamespace = current_schema()::regnamespace AND relkind = 'r' AND reltuples >= 1000",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    let filled = |rel: &str| full.iter().any(|f| f == rel);
 
+    // The month before last, once for every query: another month may begin meanwhile.
+    let (start, end) = (months_ago(2), months_ago(1));
     // A document's events (pipeline::document, archive::export): the document_id index, only the months from the
     // document's creation on.
     let (doc, created): (Uuid, OffsetDateTime) = sqlx::query_as(
-        "SELECT id, created_at FROM documents WHERE created_at BETWEEN now() - interval '65 days' AND now() - interval '55 days' LIMIT 1",
+        // Of the month before last, whatever today's day of the month (a day after its start: the query's slack).
+        "SELECT id, created_at FROM documents WHERE created_at >= $1 AND created_at < $2 LIMIT 1",
     )
+    .bind(at(start) + Duration::days(1))
+    .bind(end.midnight().assume_utc())
     .fetch_one(&db)
     .await
     .unwrap();
@@ -365,16 +400,11 @@ async fn hot_queries_use_indexes_and_touch_only_their_months() {
     let filled_scans: Vec<_> = plan.iter().filter(|(_, r)| filled(r)).collect();
     assert!(!filled_scans.is_empty() && filled_scans.len() <= 3, "{plan:?}");
     assert!(filled_scans.iter().all(|(n, _)| uses_index(n)), "{plan:?}");
-    for m in 3..=6 {
-        assert!(
-            !plan.iter().any(|(_, r)| *r == month_name("document_events", at(months_ago(m)))),
-            "older months pruned: {plan:?}"
-        );
-    }
+    let its = month_name("document_events", created);
+    let older = |r: &str| r.starts_with("document_events_p") && r < its.as_str();
+    assert!(!plan.iter().any(|(_, r)| older(r)), "older months pruned: {plan:?}");
 
     // A month of transmissions (Peppol Reporting): exactly that month's partition.
-    let start = months_ago(2);
-    let end = months_ago(1);
     let plan = explain(
         &db,
         sqlx::query("EXPLAIN (FORMAT JSON) SELECT direction, other_ap FROM transmissions WHERE at >= $1 AND at < $2")
@@ -398,6 +428,22 @@ async fn hot_queries_use_indexes_and_touch_only_their_months() {
     assert!(plan.iter().filter(|(_, r)| filled(r)).count() >= 6, "{plan:?}");
     assert!(plan.iter().filter(|(_, r)| filled(r)).all(|(n, _)| uses_index(n)), "{plan:?}");
 
+    // The document that a received one repeats (pipeline::store_inbound).
+    exec(&db, "UPDATE documents SET direction = 'inbound', number = sbdh_instance_id").await;
+    exec(&db, "ANALYZE documents").await;
+    let repeats = "EXPLAIN (FORMAT JSON) SELECT id FROM documents WHERE client_id = $1 AND direction = 'inbound' AND number = $2 ORDER BY created_at LIMIT 1";
+    let plan = explain(&db, sqlx::query(repeats).bind(c).bind("7")).await;
+    assert!(plan.iter().all(|(n, _)| uses_index(n)), "{plan:?}");
+
+    // The next job that waits for somebody who answers (jobs::answers), among those that are due and those that wait for another.
+    exec(&db, "INSERT INTO jobs (kind, ref_id, max_attempts, run_at, waits_for, wake_from)
+               SELECT 'send', gen_random_uuid(), 22, now() + make_interval(mins => g - 10000), 'ap:' || g % 2, now() FROM generate_series(1, 20000) g").await;
+    exec(&db, "ANALYZE jobs").await;
+    let waits = "EXPLAIN (FORMAT JSON) SELECT id FROM jobs WHERE waits_for = $1 AND done_at IS NULL AND run_at > now() AND run_at > wake_from
+                  ORDER BY run_at LIMIT 2 FOR UPDATE SKIP LOCKED";
+    let plan = explain(&db, sqlx::query(waits).bind("ap:1")).await;
+    assert!(plan.iter().all(|(n, _)| n == "Index Scan"), "{plan:?}");
+
     // A job's history by its object.
     let plan = explain(
         &db,
@@ -405,6 +451,7 @@ async fn hot_queries_use_indexes_and_touch_only_their_months() {
             .bind(Uuid::new_v4()),
     )
     .await;
+    assert!(plan.iter().filter(|(_, r)| filled(r)).count() >= 6, "{plan:?}");
     assert!(plan.iter().filter(|(_, r)| filled(r)).all(|(n, _)| uses_index(n)), "{plan:?}");
 }
 
@@ -492,7 +539,8 @@ async fn invoice_numbers_migrate_on_top_of_0006_keeping_old_duplicates_and_refus
     let c = client(&db).await;
     for _ in 0..2 {
         let d = document(&db, c, 10, 1500).await;
-        exec(&db, &format!("UPDATE documents SET number = 'INV-1' WHERE id = '{d}'")).await;
+        // A fixed day before 0010's fixed cut-off (2026-12-16): an age in days would move past it.
+        exec(&db, &format!("UPDATE documents SET number = 'INV-1', created_at = '2026-12-01' WHERE id = '{d}'")).await;
     }
     common::migrate("part_numbers", None).await;
     // The old pair stays; a new document may reuse the number once (the old ones are outside the index), not twice.

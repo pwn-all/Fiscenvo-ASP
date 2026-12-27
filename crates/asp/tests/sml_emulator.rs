@@ -11,6 +11,7 @@ use reqwest::Method;
 use serde_json::json;
 use sml::contract::*;
 use sml::{Failure, Server};
+use std::time::Duration;
 use uuid::Uuid;
 
 const IP: &str = "192.0.2.1";
@@ -71,6 +72,10 @@ async fn smp_lifecycle_and_participant_jobs() {
     );
     server.state.lock().unwrap().next = Some(Failure::Reply(200, envelope(&wrong)));
     assert!(command(&env, "sml-smp-read", &[IP]).await.unwrap_err().contains("SOAP"));
+    command(&env, "sml-address-register", &[]).await.unwrap();
+    command(&env, "sml-address-register", &[]).await.unwrap();
+    assert_eq!(server.state.lock().unwrap().owners["0242:000001"], "old");
+    command(&env, "sml-address-delete", &[]).await.unwrap();
     let (key, id) = pending(&env).await;
     env.run_jobs().await;
     status(&env, &key, &id, "registered", "registered in the SML").await;
@@ -141,6 +146,48 @@ async fn another_smps_participant_cannot_be_claimed_or_deleted() {
     assert_eq!(target(&new).await.as_deref(), Some("https://old.example"));
 }
 
+/// From 17 November to 8 December 2026 the SML confirmed registrations and never published some of them.
+#[tokio::test]
+async fn a_registration_that_dns_does_not_show_is_found_the_next_day() {
+    use fiscenvo_asp::{leader, metrics, periodic};
+    let server = Server::start().await;
+    let env = need_db!(server.env("sml_check", "old").await);
+    let (client, _) = env.client("Seller", ALL).await;
+    // The last one is its national SMP's, in no SML.
+    let ids = [SELLER, BUYER, "0235:1000000099", "0245:2020317068"];
+    for id in ids {
+        env.registered(client, id).await;
+    }
+    let minutes = Duration::from_secs(600);
+    let counted = async || metrics::queue(&env.st.db, minutes, minutes).await.unwrap().unpublished;
+    let shows = |shown: [&str; 3]| {
+        let of = ids.iter().zip(shown).filter(|(_, url)| !url.is_empty());
+        *server.zone.lock().unwrap() = of.map(|(id, url)| (dns::bdxl(id), url.to_string())).collect();
+    };
+    // (A state of its own for each check: the resolver remembers answers.)
+    let checked = async || {
+        let st = fiscenvo_asp::AppState::with_pool((*env.st.cfg).clone(), env.st.db.clone()).unwrap();
+        fiscenvo_asp::sml::check(&st).await.unwrap();
+        counted().await
+    };
+    let ours = "https://old.example";
+    shows([ours, "", "https://other.example"]);
+    assert_eq!(checked().await, 0, "DNS is given an hour to show a new one");
+    sqlx::query("UPDATE participants SET updated_at = now() - interval '1 day'").execute(&env.st.db).await.unwrap();
+    // The leader does it once a day.
+    let task = periodic::TASKS.iter().find(|t| t.name == "sml_check").unwrap();
+    let lease = Duration::from_secs(30);
+    let token = leader::acquire(&env.st.db, periodic::LEASE, &env.st.instance, lease).await.unwrap().unwrap();
+    assert!(periodic::run_task(&env.st, task, token, fiscenvo_asp::now_secs()).await.unwrap());
+    assert_eq!(counted().await, 2, "one that DNS does not know, one at another SMP");
+    shows(["servfail"; 3]);
+    assert_eq!(checked().await, 2, "a DNS that fails changes nothing");
+    shows([ours, ours, "servfail"]);
+    assert_eq!(checked().await, 1, "nor about the one that it says nothing about");
+    shows([ours; 3]);
+    assert_eq!(checked().await, 0);
+}
+
 #[tokio::test]
 async fn mutual_tls_and_certificate_mapping_are_required() {
     let server = Server::start().await;
@@ -182,10 +229,15 @@ async fn transient_failures_leave_the_job_pending_until_an_acknowledgement() {
             "InternalErrorFault",
         ),
         (Failure::Reply(500, "proxy error".into()), "HTTP 500"),
+        // The page of a proxy in front of the SML is no answer of the SML, whatever its status.
+        (Failure::Reply(302, "<html>login</html>".into()), "HTTP 302"),
+        (Failure::Reply(403, "<html>blocked</html>".into()), "HTTP 403"),
+        (Failure::Reply(404, "<html>not found</html>".into()), "HTTP 404"),
+        (Failure::Reply(429, "slow down".into()), "HTTP 429"),
         (Failure::Reply(200, "broken XML".into()), "SOAP"),
         (Failure::Reply(200, envelope("<l:Unexpected/>")), "SOAP"),
         (Failure::Reply(200, "x".repeat(1024 * 1024 + 1)), "too large"),
-        (Failure::Slow, "unreachable"),
+        (Failure::Slow, "timed out"),
     ] {
         server.state.lock().unwrap().next = Some(failure);
         env.run_jobs().await;
@@ -202,6 +254,28 @@ async fn transient_failures_leave_the_job_pending_until_an_acknowledgement() {
     env.run_jobs().await;
     status(&env, &key, &id, "registered", "registered in the SML").await;
     assert_eq!(server.state.lock().unwrap().owners[SELLER], "old");
+}
+
+/// A weekend's maintenance is longer than the attempts last.
+#[tokio::test]
+async fn a_registration_that_failed_while_the_sml_was_down_is_queued_again_by_the_operator() {
+    let server = Server::start().await;
+    let env = need_db!(server.env("sml_weekend", "old").await);
+    register(&env).await;
+    let (key, id) = pending(&env).await;
+    sqlx::query("UPDATE jobs SET attempts = max_attempts - 1 WHERE kind = 'smp_register'")
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    server.state.lock().unwrap().next = Some(Failure::Internal);
+    env.run_jobs().await;
+    status(&env, &key, &id, "failed", "Service unavailable").await;
+    command(&env, "participant-verify", &[&id]).await.unwrap();
+    env.run_jobs().await;
+    status(&env, &key, &id, "registered", "registered in the SML").await;
+    assert_eq!(server.state.lock().unwrap().owners[SELLER], "old");
+    let again = command(&env, "participant-verify", &[&id]).await.unwrap_err();
+    assert!(again.contains("no unverified participant with this id"), "{again}");
 }
 
 async fn raw(env: &Env, action: &str, body: &str) -> (u16, String) {
@@ -324,6 +398,8 @@ async fn migration_requires_the_old_smps_key_and_switches_dns_once() {
     );
     assert!(raw(&old, "         :migrateIn", &replay).await.1.contains("BadRequestFault"));
     let fresh = fiscenvo_asp::AppState::with_pool((*old.st.cfg).clone(), old.st.db.clone()).unwrap();
+    let own = command(&old, "participant-migrate-finish", &[&from, "https://old.example/"]).await.unwrap_err();
+    assert!(own.contains("the new SMP's HTTPS URL"), "{own}");
     cli::command(&fresh, "participant-migrate-finish", &[from.clone(), "https://new.example".into()]).await.unwrap();
     status(&old, &a, &from, "deleted", "migrated out").await;
     assert_eq!(old.count("SELECT count(*) FROM jobs WHERE kind='smp_delete'").await, 0);
@@ -398,10 +474,9 @@ async fn operator_binary_uses_the_smp_identity_and_only_trusts_the_test_server_w
     .await
     .unwrap();
     std::fs::remove_dir_all(dir).unwrap();
-    assert!(
-        !denied.status.success() && String::from_utf8_lossy(&denied.stderr).contains("SML unreachable"),
-        "{denied:?}"
-    );
+    let said = String::from_utf8_lossy(&denied.stderr);
+    let why = said.lines().find(|l| l.contains("SML unreachable")).unwrap_or_default();
+    assert!(!denied.status.success() && why.contains("invalid peer certificate"), "{denied:?}");
     assert!(ok.status.success(), "{ok:?}");
     assert_eq!(server.state.lock().unwrap().smps["old"].logical, "https://old.example");
     status(&env, &api_key, &local_id, "unverified", "").await;

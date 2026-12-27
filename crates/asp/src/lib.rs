@@ -1,5 +1,6 @@
-//! Fiscenvo-ASP: a UAE e-invoicing Accredited Service Provider. Client API, Peppol access point (our own
-//! AS4 stack, crate `peppol`), SMP, FTA reporting (Tax Data Documents to corner 5), archive, webhooks.
+//! Fiscenvo-ASP: the software of an e-invoicing service provider. Client API, Peppol access point (our own AS4 stack,
+//! crate `peppol`), SMP, what the country's tax authority asks for (Tax Data Documents to corner 5, MyInvois, IRAS), archive,
+//! webhooks.
 
 pub mod ap;
 pub mod api;
@@ -9,15 +10,22 @@ pub mod blob;
 pub mod cache;
 pub mod cli;
 pub mod config;
+pub mod corner5;
+pub mod country;
 pub mod crypto;
 pub mod deadlines;
+pub mod edelivery;
 pub mod error;
 pub mod fake_peer;
+pub mod identifiers;
+pub mod iras;
 pub mod jobs;
 pub mod json_doc;
 pub mod leader;
 pub mod limits;
 pub mod metrics;
+pub mod myinvois;
+pub mod national_smp;
 pub mod net;
 pub mod partitions;
 pub mod partner;
@@ -26,10 +34,12 @@ pub mod periodic;
 pub mod pint;
 pub mod pipeline;
 pub mod revocation;
+pub mod rules;
 pub mod s3;
 pub mod sandbox;
 pub mod server;
 pub mod sml;
+pub mod spec;
 pub mod tdd;
 pub mod trace;
 pub mod transport;
@@ -58,8 +68,8 @@ pub struct AppState {
     /// This process, as leases name it: host name and a random suffix.
     pub instance: Arc<str>,
     pub db: PgPool,
-    /// Queries that may lag behind (lists, exports, Peppol Reporting, the SMP read API): the read replica when
-    /// DATABASE_READ_URL is set, else the primary.
+    /// Queries that may lag behind (lists, exports, usage, the SMP read API): the read replica when DATABASE_READ_URL is set
+    /// and the service has such queries, else the primary.
     pub read_db: PgPool,
     pub vault: crypto::Vault,
     pub blobs: blob::Blobs,
@@ -77,12 +87,17 @@ pub struct AppState {
     pub smp: Option<Arc<Credentials>>,
     pub ap_trust: Option<TrustStore>,
     pub smp_trust: Option<TrustStore>,
+    /// The official rules of the specifications other than PINT AE; empty with VALIDATOR_URL, and in the services
+    /// that check no document.
+    pub rules: Arc<rules::Rules>,
     pub cache: cache::Cache,
     pub lookup: Arc<transport::Lookup>,
     pub local_limiter: Arc<limits::LocalLimiter>,
     pub metrics: Arc<metrics::Metrics>,
     /// Wakes this process's worker after work was queued here (other replicas poll).
     pub wake: Arc<tokio::sync::Notify>,
+    /// Turns for [`AppState::compute`].
+    pub processors: Arc<tokio::sync::Semaphore>,
     /// Set on a shutdown signal: readiness fails so load balancers stop sending requests.
     pub draining: Arc<std::sync::atomic::AtomicBool>,
     /// Our SPID (scheme 0242 value): MLS sender/receiver and TDD reporter's representative.
@@ -97,7 +112,7 @@ pub fn rfc3339(t: time::OffsetDateTime) -> String {
     t.format(&time::format_description::well_known::Rfc3339).unwrap_or_default()
 }
 
-/// A pooled connection idle at least this long is checked (a ping) before it is used again.
+/// A pooled connection idle at least this long is checked before it is used again.
 pub const POOL_IDLE_CHECK: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// A connection pool sized per service. Statements are always named and cached: sqlx prepares and runs a
@@ -106,8 +121,59 @@ pub const POOL_IDLE_CHECK: std::time::Duration = std::time::Duration::from_secs(
 /// `max_prepared_statements` > 0 tracks named statements and prepares them on whichever server connection a client
 /// gets (deploy/pgbouncer/pgbouncer.ini; tests/pgbouncer.rs).
 pub async fn pool(url: &str, cfg: &config::Cluster) -> Result<PgPool, String> {
+    open(url, pool_options(cfg)).await
+}
+
+async fn open(url: &str, options: sqlx::postgres::PgPoolOptions) -> Result<PgPool, String> {
     use std::str::FromStr;
     let opts = sqlx::postgres::PgConnectOptions::from_str(url).map_err(|e| format!("database URL: {e}"))?;
+    options.connect_with(opts).await.map_err(|e| format!("database: {e}"))
+}
+
+/// A statement that waits for its answer, but no longer than `limit`. When the database's host vanishes (power, network, a
+/// failover to another host), nothing resets its connections, and no answer ever comes on them.
+pub async fn answered<T>(
+    limit: std::time::Duration,
+    statement: impl Future<Output = sqlx::Result<T>>,
+) -> sqlx::Result<T> {
+    let late = || Err(sqlx::Error::Io(std::io::ErrorKind::TimedOut.into()));
+    tokio::time::timeout(limit, statement).await.unwrap_or_else(|_| late())
+}
+
+/// How long a connection may take to say that it works.
+const PING: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Whether a connection works and, with `writes`, its server takes any: after a failover it may be one to a standby, or to the
+/// old primary that came back as one. One round trip either way, and no session state (PgBouncer).
+async fn usable(conn: &mut sqlx::PgConnection, writes: bool) -> sqlx::Result<bool> {
+    answered(PING, async {
+        if !writes {
+            return sqlx::Connection::ping(conn).await.map(|()| true);
+        }
+        let row = sqlx::raw_sql("SHOW transaction_read_only").fetch_one(conn).await?;
+        sqlx::Row::try_get::<String, _>(&row, 0).map(|read_only| read_only == "off")
+    })
+    .await
+}
+
+/// The settings of the services' own pool, without its database ([`pool`]).
+pub fn pool_options(cfg: &config::Cluster) -> sqlx::postgres::PgPoolOptions {
+    options(cfg, true)
+}
+
+/// `writes`: its connections go to a server that takes writes; the pool of a read replica cannot ask for that.
+fn options(cfg: &config::Cluster, writes: bool) -> sqlx::postgres::PgPoolOptions {
+    // The other way round: a service whose host vanished in the middle of a transaction would keep its locks until the
+    // database's kernel gives the connection up, by default after two hours. PgBouncer has settings of its own for that
+    // (deploy/pgbouncer/pgbouncer.ini).
+    let lease = cfg.job_lease.as_secs();
+    let told = (!cfg.pgbouncer).then(|| {
+        format!(
+            "SET idle_in_transaction_session_timeout = '{}s'; SET tcp_keepalives_idle = {lease};
+             SET tcp_keepalives_interval = 10; SET tcp_keepalives_count = 3",
+            2 * lease
+        )
+    });
     sqlx::postgres::PgPoolOptions::new()
         .max_connections(cfg.db_max_connections)
         .acquire_timeout(std::time::Duration::from_secs(10))
@@ -115,17 +181,21 @@ pub async fn pool(url: &str, cfg: &config::Cluster) -> Result<PgPool, String> {
         // database time once the database is not next door (measured across hosts: docs/BENCHMARK.md, "Real
         // hosts"). A connection in steady use is alive; one idle for a while is still checked first.
         .test_before_acquire(false)
-        .before_acquire(|conn, meta| {
+        .before_acquire(move |conn, meta| {
+            Box::pin(async move { Ok(meta.idle_for < POOL_IDLE_CHECK || usable(conn, writes).await?) })
+        })
+        // sqlx pings what comes back to the pool, however long that takes: a dead connection would keep its place.
+        .after_release(move |conn, _| Box::pin(usable(conn, writes)))
+        .after_connect(move |conn, _| {
+            let told = told.clone();
             Box::pin(async move {
-                if meta.idle_for >= POOL_IDLE_CHECK {
-                    sqlx::Connection::ping(conn).await?;
+                if let Some(settings) = told {
+                    // A database that does not take them works without.
+                    let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(settings)).execute(conn).await;
                 }
-                Ok(true)
+                Ok(())
             })
         })
-        .connect_with(opts)
-        .await
-        .map_err(|e| format!("database: {e}"))
 }
 
 /// The schema migrations; run them with [`migrate`], which locks (sqlx's own lock is off, see there). Migrations
@@ -198,6 +268,7 @@ async fn backfill_pasr_batched(conn: &mut sqlx::PgConnection) -> Result<(), Stri
                  SELECT id FROM documents
                   WHERE NOT sandbox
                     AND NOT (direction = 'outbound' AND state = 'rejected')
+                    AND (lower(sender) LIKE '0235:%' OR lower(receiver) LIKE '0235:%')
                     AND retain_until < created_at + interval '2562 days'
                   LIMIT 5000
              )
@@ -211,7 +282,7 @@ async fn backfill_pasr_batched(conn: &mut sqlx::PgConnection) -> Result<(), Stri
             "WITH batch AS (
                  SELECT id FROM documents
                   WHERE positive_mls_expected
-                    AND (NOT lower(receiver) LIKE '0235:%' OR report_only)
+                    AND (NOT (lower(receiver) LIKE '0235:%' OR receiver LIKE '0248:%' AND sender LIKE '0248:%') OR report_only)
                   LIMIT 5000
              )
              UPDATE documents d
@@ -268,6 +339,7 @@ async fn backfill_pasr_batched(conn: &mut sqlx::PgConnection) -> Result<(), Stri
                     AND NOT d.sandbox
                     AND NOT d.mls_required
                     AND d.mls_sent_at IS NULL
+                    AND NOT starts_with(coalesce(d.peer_ap, ''), 'edelivery:')
                     AND (d.state = 'rejected'
                          OR EXISTS (SELECT 1 FROM jobs j WHERE j.kind = 'mls' AND j.ref_id = d.id AND j.done_at IS NULL))
                   LIMIT 5000
@@ -476,7 +548,77 @@ async fn check_schema(db: &PgPool) -> Result<(), String> {
     Ok(())
 }
 
+/// Without a country's settings nothing is reported to its authority, nor resubmitted or withdrawn there: refused on a
+/// database that ever had one of its participants (the row stays when it is removed), and while a report waits.
+async fn no_open_duties(db: &PgPool, cfg: &Config) -> Result<(), String> {
+    for a in corner5::AUTHORITIES.iter().filter(|a| !cfg.reports_to(a)) {
+        let owed: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM participants p JOIN clients c ON c.id = p.client_id
+                             WHERE ($1 = ANY(p.specifications) OR $3 AND p.scheme = $2) AND NOT c.sandbox)
+                 OR EXISTS (SELECT 1 FROM jobs j JOIN documents d ON d.id = j.ref_id
+                             WHERE j.done_at IS NULL AND j.kind IN ('report', 'report_withdraw')
+                               AND starts_with(CASE d.direction WHEN 'outbound' THEN d.sender ELSE d.receiver END, $2 || ':'))",
+        )
+        .bind(a.specification)
+        .bind(a.scheme)
+        // In production nobody of the country is taken on without its reports (`api::create_participant`).
+        .bind(cfg.stage == config::Stage::Production)
+        .fetch_one(db)
+        .await
+        .map_err(|e| format!("tax reporting check: {e}"))?;
+        if owed {
+            return Err(match a.specification {
+                Some(s) => format!(
+                    "PEPPOL_SPECIFICATIONS leaves out {s}, but this database has or had participants of scheme {}, whose documents may still need the {}, or open report jobs: keep {s}",
+                    a.scheme, a.name
+                ),
+                None => format!(
+                    "{} is not set, but this database has or had participants of scheme {}, whose documents go to the {}, or open report jobs: keep it",
+                    a.setting, a.scheme, a.name
+                ),
+            });
+        }
+    }
+    for (setting, connected, job, specification, country) in [
+        ("MYINVOIS_CLIENT_ID", cfg.myinvois.is_some(), pipeline::JOB_CLEAR.0, "pint-my", "MY"),
+        ("IRAS_REPORTING", cfg.iras.is_some(), pipeline::JOB_IRAS.0, "pint-sg", "SG"),
+    ] {
+        let owed: bool = !connected
+            && sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM participants p JOIN clients c ON c.id = p.client_id
+                                 WHERE p.tax_id <> $1 AND $2 = ANY(p.specifications) AND p.country = $4 AND p.status <> 'deleted' AND NOT c.sandbox)
+                     OR EXISTS (SELECT 1 FROM jobs WHERE done_at IS NULL AND kind = $3)
+                     OR $4 = 'SG' AND EXISTS (SELECT 1 FROM documents WHERE fta_state = 'pending' AND starts_with(sender, '0195:')
+                                                 AND direction = 'outbound' AND state <> 'failed')",
+            )
+            .bind(myinvois::EXEMPT)
+            .bind(specification)
+            .bind(job)
+            .bind(country)
+            .fetch_one(db)
+            .await
+            .map_err(|e| format!("tax authority check: {e}"))?;
+        if owed {
+            return Err(format!(
+                "{setting} is not set, but this database has {specification} participants with a tax_id, or open `{job}` jobs: keep it until they are done and every such participant is `exempt` (fiscenvo-asp participant-tax-id)"
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl AppState {
+    /// CPU work on a whole document, off the async runtime, on as many threads as there are processors at most: a thread
+    /// goes on when its request has timed out, but one that gives up while it waits for its turn has cost nothing.
+    pub async fn compute<T: Send + 'static>(&self, work: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+        let turn = self.processors.clone().acquire_owned().await.map_err(|e| e.to_string())?;
+        let task = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            work()
+        });
+        task.await.map_err(|e| format!("validation task: {e}"))
+    }
+
     /// Connects for `service`. The all-in-one process and `fiscenvo-asp migrate` apply the migrations (sqlx
     /// takes a lock, so concurrent starts are safe; through PgBouncer run `migrate` against the database
     /// directly); the scaled services and the other operator commands only check the schema is current.
@@ -499,11 +641,24 @@ impl AppState {
         } else {
             check_schema(&db).await?;
         }
+        if !matches!(service, Service::Migrate | Service::Cli) {
+            no_open_duties(&db, &cfg).await?;
+        }
         let read_db = match &cfg.cluster.database_read_url {
-            Some(url) => pool(&url.0, &cfg.cluster).await?,
-            None => db.clone(),
+            Some(url) if service.reads_replica() => open(&url.0, options(&cfg.cluster, false)).await?,
+            _ => db.clone(),
         };
-        AppState::build(cfg, service, db, read_db)
+        let mut st = AppState::build(cfg, service, db, read_db)?;
+        if st.cfg.validator_url.is_none() {
+            let enabled = &st.cfg.specifications;
+            if matches!(service, Service::All | Service::Migrate) {
+                rules::fetch(&st.db, st.http.client()?, enabled).await?;
+            }
+            if service.takes_bodies() {
+                st.rules = Arc::new(rules::load(&st.db, enabled).await?);
+            }
+        }
+        Ok(st)
     }
 
     /// Compatibility for tests and tools: everything in one process on one pool.
@@ -592,6 +747,9 @@ impl AppState {
         let host = std::env::var("HOSTNAME").ok().filter(|h| !h.is_empty()).unwrap_or_else(|| "asp".into());
         let instance: Arc<str> = format!("{host}-{}", crypto::hex(&crypto::random_bytes::<4>())).into();
         Ok(AppState {
+            processors: Arc::new(tokio::sync::Semaphore::new(
+                std::thread::available_parallelism().map_or(2, std::num::NonZero::get),
+            )),
             vault: crypto::Vault::new(cfg.archive_keys.clone()),
             blobs: blob::Blobs::new(&cfg.cluster.blob_store, cfg.http_timeout),
             http: net::Peppol::new(net::client(cfg.allow_private_network, cfg.http_timeout)),
@@ -608,6 +766,7 @@ impl AppState {
             smp,
             ap_trust,
             smp_trust,
+            rules: Default::default(),
             lookup: Arc::new(lookup),
             local_limiter: Default::default(),
             metrics: Default::default(),
@@ -628,22 +787,35 @@ async fn healthz() -> &'static str {
     "ok"
 }
 
-/// Ready when not draining and the database, its read replica (when there is one) and, where used, the object
-/// store answer.
+/// `/readyz` answers within this time. Its query waits in the same queue for a connection as the requests: longer than the
+/// second that a probe waits by default, so the probes of deploy/k8s wait a little longer than this.
+pub const READY_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Ready when not draining and, in time, the database takes writes and its read replica (when the service uses one) and the
+/// object store (where used) answer.
 async fn readyz(State(st): State<AppState>) -> impl IntoResponse {
     if st.draining.load(std::sync::atomic::Ordering::Relaxed) {
         return (StatusCode::SERVICE_UNAVAILABLE, "draining");
     }
-    if sqlx::query("SELECT 1").execute(&st.db).await.is_err() {
-        return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable");
+    match tokio::time::timeout(READY_WITHIN, ready(&st)).await {
+        Ok(Ok(())) => (StatusCode::OK, "ready"),
+        Ok(Err(why)) => (StatusCode::SERVICE_UNAVAILABLE, why),
+        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "no answer in time"),
     }
-    if sqlx::query("SELECT 1").execute(&st.read_db).await.is_err() {
-        return (StatusCode::SERVICE_UNAVAILABLE, "read replica unavailable");
+}
+
+async fn ready(st: &AppState) -> Result<(), &'static str> {
+    let primary = async { usable(&mut *st.db.acquire().await?, true).await };
+    match primary.await {
+        Ok(true) => {}
+        Ok(false) => return Err("the database takes no writes"),
+        Err(_) => return Err("database unavailable"),
     }
-    if st.service != Service::Smp && st.blobs.ready().await.is_err() {
-        return (StatusCode::SERVICE_UNAVAILABLE, "object store unavailable");
+    sqlx::query("SELECT 1").execute(&st.read_db).await.map_err(|_| "read replica unavailable")?;
+    if st.service != Service::Smp {
+        st.blobs.ready().await.map_err(|_| "object store unavailable")?;
     }
-    (StatusCode::OK, "ready")
+    Ok(())
 }
 
 async fn metrics_text(State(st): State<AppState>) -> impl IntoResponse {
@@ -657,6 +829,11 @@ async fn metrics_text(State(st): State<AppState>) -> impl IntoResponse {
     if let Some(s) = &st.smp {
         certs.push(("smp", &s.cert));
     }
+    if let Some(s) = st.cfg.myinvois.as_ref().and_then(|c| c.signer.as_ref()) {
+        certs.push(("myinvois", &s.cert));
+    }
+    let partners: Vec<(String, &Cert)> = st.cfg.edelivery.iter().flat_map(|p| p.certs()).collect();
+    certs.extend(partners.iter().map(|(which, cert)| (which.as_str(), *cert)));
     metrics::render_certificates(&certs, &mut out);
     out.push_str(&format!(
         "# HELP asp_log_lines_dropped_total Log lines that could not be written (full disk, closed stderr)\n# TYPE asp_log_lines_dropped_total counter\nasp_log_lines_dropped_total {}\n",
@@ -729,7 +906,8 @@ pub struct Account(pub Arc<str>);
 ///   budget, and further concurrent answers stay within one quarter per account; one that does not fit gets
 ///   503 when it is `Repeatable` (or answers a GET or HEAD), and otherwise keeps its request slot until it has
 ///   been sent;
-/// * each request within REQUEST_TIMEOUT_SECS, body upload included (a slow sender is cut off).
+/// * each request within REQUEST_TIMEOUT_SECS, body upload included (a slow sender is cut off), else 408; so is a body that
+///   the listener has given up for arriving too slowly (`server::MinRate`).
 ///
 /// Slow request heads and bodies, and peers that stop reading answers or read them too slowly, are cut off by
 /// the listener itself (`server`).
@@ -758,6 +936,10 @@ pub fn limit<S: Clone + Send + Sync + 'static>(router: Router<S>, st: &AppState,
                 if reserved.exceeded() {
                     metrics::inc(&metrics.requests_shed);
                     return busy(StatusCode::SERVICE_UNAVAILABLE, "too much request data at once; retry shortly");
+                }
+                // The handler saw a body it could not read and says 400, which clients take for a final answer.
+                if reserved.too_slow() {
+                    return busy(StatusCode::REQUEST_TIMEOUT, "the request arrived too slowly; send it again");
                 }
                 let size = axum::body::HttpBody::size_hint(res.body()).exact();
                 if size.is_some_and(|n| n <= server::ANSWER_PIECE as u64) || res.extensions().get::<Shared>().is_some()

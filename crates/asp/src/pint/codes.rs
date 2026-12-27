@@ -14,6 +14,11 @@ fn member(value: &str, groups: &str) -> bool {
         .any(|g| g.strip_prefix(prefix).and_then(|s| s.strip_prefix(':')).is_some_and(|s| s.contains(end)))
 }
 
+/// ISO 3166-1 alone: the PINT list adds Northern Ireland and Kosovo.
+pub(crate) fn iso_country(code: &str) -> bool {
+    !matches!(code, "XI" | "1A") && country(code)
+}
+
 pub(super) fn country(code: &str) -> bool {
     member(
         code,
@@ -592,6 +597,33 @@ fn code_lists_equal_the_official_ones() {
     }
 }
 
+/// The PINT AE rules on an identifier by its scheme: one that is right, then one that is not.
+#[test]
+fn an_identifier_follows_the_rule_of_its_scheme() {
+    let fixture = include_str!("../../tests/fixtures/invoice.xml");
+    let broken = |scheme: &str, value: &str| -> Vec<String> {
+        let buyer = "schemeID=\"0235\">1007654321</cbc:EndpointID>";
+        assert!(fixture.contains(buyer));
+        let xml = fixture.replace(buyer, &format!("schemeID=\"{scheme}\">{value}</cbc:EndpointID>"));
+        let (u, doc) = crate::ubl::read(&xml).unwrap();
+        crate::pint::check(crate::pint::CURRENT, &u, &doc).into_iter().map(|v| v.rule).collect()
+    };
+    for (rule, scheme, right, wrong) in [
+        ("ibr-068", "0088", "4006381333931", "4006381333930"),
+        ("ibr-127", "0007", "5560360793", "556036079"),
+        ("ibr-069", "0192", "991825827", "991825828"),
+        ("ibr-070", "0184", "DK13585628", "1358562800"),
+        ("ibr-113", "0208", "0202239951", "0202239952"),
+        ("ibr-114", "0201", "UFABCD", "UFABC"),
+        ("ibr-115", "0210", "RSSMRA85T10A562S", "RSSMRA85T10A56"),
+        ("ibr-116", "0211", "IT00743110157", "IT00743110158"),
+        ("ibr-120", "0151", "51824753556", "51824753557"),
+    ] {
+        assert!(!broken(scheme, right).iter().any(|r| r == rule), "{rule}: {right}");
+        assert!(broken(scheme, wrong).iter().any(|r| r == rule), "{rule}: {wrong}");
+    }
+}
+
 #[test]
 fn identifier_check_digits() {
     // Norway's organisation number (mod 11): DFØ, a Peppol participant since 2012.
@@ -614,6 +646,29 @@ fn identifier_check_digits() {
     assert!(!valid_foreign_endpoint("0211", "XX00743110157"));
     assert!(!valid_foreign_endpoint("0211", "0074311015"));
     assert!(italian_vat_digits("00743110157") && !italian_vat_digits("0") && !italian_vat_digits("00743110158"));
+    // The other schemes with a form of their own; one right, then wrong by a digit, a letter or the length.
+    for (scheme, right, wrong) in [
+        ("0002", &["552100554", "55210055400013"][..], &["5521005540", "55210055A"][..]),
+        ("0007", &["5560360793"], &["556036079", "55603607AB"]),
+        ("0088", &["4006381333931"], &["4006381333930", "400638133393"]),
+        ("0106", &["39013481"], &["3901348", "3901348A"]),
+        ("0151", &["51824753556"], &["51824753557", "5182475355", "5182475355A"]),
+        ("0184", &["DK13585628"], &["13585628", "DK1358562A", "DK135856280"]),
+        ("0192", &["991825827"], &["991825828"]),
+        ("0201", &["UFABCD"], &["UFABC", "UF-BCD"]),
+        ("0208", &["0202239951"], &["0202239952", "2202239951", "020223995"]),
+        ("0210", &["RSSMRA85T10A562S"], &["RSSMRA85T10A56"]),
+        ("9914", &["ATU12345678"], &["", "ATU 12345678"]),
+        ("0242", &[], &["000001"]),
+        ("0000", &[], &["1"]),
+    ] {
+        for v in right {
+            assert!(valid_foreign_endpoint(scheme, v), "{scheme}:{v}");
+        }
+        for v in wrong {
+            assert!(!valid_foreign_endpoint(scheme, v), "{scheme}:{v}");
+        }
+    }
     // Payment means (UNCL4461 subset of the releases).
     assert!(payment("30") && payment("58") && payment("ZZZ") && payment("Z01"));
     assert!(!payment("0") && !payment("030") && !payment("69") && !payment("99") && !payment("Z09"));

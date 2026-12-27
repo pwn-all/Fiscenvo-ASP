@@ -146,6 +146,10 @@ fn every_example_validates_against_its_schema() {
     // Partner schemas accept explicit `null` for optional fields that handlers treat as omitted.
     assert!(v.check("/components/schemas/NewKey", &json!({ "scopes": null, "label": null })).is_ok());
     assert!(v.check("/components/schemas/Rotation", &json!({ "grace_seconds": null })).is_ok());
+    for schema in ["NewParticipant", "PartnerParticipant"] {
+        let claim = json!({ "identifier": SELLER, "name": "n", "country": null, "specifications": null });
+        assert_eq!(v.check(&format!("/components/schemas/{schema}"), &claim), Ok(()));
+    }
     // The JSON document example is the repository's tested one.
     let example = &spec["components"]["requestBodies"]["Document"]["content"]["application/json"]["examples"]["standard_invoice"]
         ["value"];
@@ -488,6 +492,8 @@ async fn real_answers_and_webhooks_match_the_document() {
     for part in ["xml", "tdd", "evidence"] {
         assert_eq!(a.call(&env, M::GET, &format!("/v1/documents/{id}/{part}"), Some(&ka), Body::None).await.0, 200);
     }
+    let cancel = Body::Json(json!({"reason": "Wrong buyer"}));
+    assert_eq!(a.call(&env, M::POST, &format!("/v1/documents/{id}/cancel"), Some(&ka), cancel).await.0, 409);
     let range = "from=2026-01-01&to=2026-12-31";
     let today = time::OffsetDateTime::now_utc().date();
     let around = format!("from={}&to={}", today - time::Duration::days(1), today + time::Duration::days(1));

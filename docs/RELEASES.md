@@ -91,6 +91,82 @@ manifest digest before promoting any public tag. To deploy the exact manifest yo
 
 ## Release notes
 
+### Unreleased
+
+- **Other countries:** `COUNTRY` presets the service for one of 23 countries ([COUNTRIES.md](COUNTRIES.md),
+  `fiscenvo-asp country`): Peppol BIS Billing 3.0, XRechnung, NLCIUS, and PINT for the EU, Singapore, Malaysia, Australia
+  and New Zealand, Japan, and Oman, beside PINT AE ([CONFIGURATION.md](CONFIGURATION.md#country)). Their official rules run in
+  this process; `migrate` downloads them (pinned by SHA-256), `rules-import` takes them from a file. The default is `AE`:
+  without the setting the service exchanges what it did. Migrations `0034` to `0045`; roll every service before turning it
+  on. What each country still needs is in [ROADMAP.md](ROADMAP.md).
+- **Malaysia, MyInvois:** with `MYINVOIS_CLIENT_ID` a Malaysian participant's documents are converted, signed, submitted to
+  the tax authority and sent over Peppol once it has validated them, with its reference in them
+  ([API.md](API.md#malaysia-myinvois-first)). `tax_id` of a participant, `clearance` of a document,
+  `POST /v1/documents/{id}/cancel`. Tested against an emulator written from the public SDK, not yet against MyInvois itself.
+- **Singapore, IRAS:** with `IRAS_REPORTING` the sales of a participant with a `tax_id` are submitted to IRAS after the delivery
+  ([API.md](API.md#singapore-iras-afterwards)). Tested against a stand-in written from the public API text, not yet
+  against IRAS itself.
+- **Oman and Slovakia, reports to the tax authority:** Tax Data Documents beside the exchange, with withdrawal, correction
+  under the same number and cancellation as each country has them ([API.md](API.md#oman-and-slovakia-reports-and-corrections));
+  `OM_C5_PARTICIPANT`, `SK_C5_PARTICIPANT`. Checked with the authorities' published samples, XSD and Schematron, not yet
+  with the authorities themselves.
+- **eDelivery partners outside Peppol:** `EDELIVERY_PARTNERS_PATH` lists access points of the European Commission's eDelivery
+  AS4 profile to exchange documents with, on a path of their own
+  ([CONFIGURATION.md](CONFIGURATION.md#edelivery-partners-outside-peppol)). Tested with Domibus and phase4.
+- **National SMPs:** participants of Malaysia, Oman, Singapore and Slovakia are registered at their country's SMP, not at yours. The service tells
+  Oman's over its API (`participants-republish` after a new certificate; tested against a stand-in, not yet against the
+  authority's test SMP); in the other three countries you register them there and the service waits until the network shows it.
+- **Your own address in the SML, also with the default setting:** `sml-address-register` (once) has the SML name your SMP for
+  `0242:<SPID>`. Without it nobody finds the address that status messages to you go to, corner 5's included; no release did it
+  before. Check yours with `GET /v1/lookup` of another access point, or `dig`.
+- **API and operator commands, also with the default setting:** every participant in an answer carries `specifications`
+  (`["pint-ae"]`; a client that refuses unknown fields must take it), and each line of `participant-pending` ends with
+  the country and the specifications, after the evidence. `GET /v1/lookup` takes `specification`.
+- **One message or document can take less, also with the default setting:** an unsigned AS4 message made of header lines took more
+  than a gigabyte of memory; document checks run on as many threads as there are processors, however many requests wait or have
+  given up; a number may have more than 28 digits (Java writes 34) and is calculated with 28; a code or an identifier has at
+  most 4,096 bytes, an AS4 MessageId or SBDH InstanceIdentifier 512.
+- **A lost database host needs no restart, also with the default setting:** when PostgreSQL's host vanished without closing its
+  connections (power, network, a failover to another host), workers waited for its answers for ever. They now give up and go
+  on with the new one, and PostgreSQL ends the transactions of a service whose own host vanished after two leases instead of
+  two hours ([OPERATIONS.md](OPERATIONS.md#incidents)). With PgBouncer, take over `idle_transaction_timeout` from
+  `deploy/pgbouncer/pgbouncer.ini`.
+- **What passes fails nothing, also with the default setting.** Found by a search through published outages of 2025 and 2026
+  and tests of each; the list is in [SECURITY-TESTS.md](SECURITY-TESTS.md#outages-and-failover):
+  - Documents and status messages (MLS) are tried for three days (22 attempts), longer than a receiver is down over a weekend;
+    it was 26 to 33 hours. Jobs already queued keep their old number.
+  - While the SML's DNS fails, invoices wait. On hosts whose resolver has search domains (every Kubernetes pod) they were failed as
+    "not registered". So do reports to the tax authority and the monthly Peppol reports when their receiver cannot be found; a
+    monthly report of the last year that was never sent is queued again each day, old ones after the upgrade too.
+  - A receiver whose certificate was revoked or is of a CA no longer trusted, and an SMP whose certificate has expired or was
+    revoked, are waited for like an expired access point certificate; nothing is sent meanwhile. `GET /v1/lookup` says
+    `reachable: false` with the reason in all these cases (an expired one was `502`).
+  - After an outage the backlog of a receiver goes out in a few doublings instead of all at once, and a receiver that comes back
+    weak costs nothing its attempts. Webhooks: `Retry-After` is respected, up to an hour.
+  - A connection that does not come about is given up after 10 s, so that the host's next address is tried; a message has the time
+    that its size needs at 100 KB/s on top of `HTTP_TIMEOUT_SECS`; the recorded reasons say why: refused, unknown host,
+    certificate, timeout.
+  - A failover of the database: connections to a server that takes no writes are dropped, and `/readyz` is ready only when it takes
+    them (through PgBouncer run `RECONNECT` on its console). `DATABASE_READ_URL` is used by `asp-api`, `asp-smp` and `serve` only;
+    the others start without it, and the SMP asks the primary before it answers `404`.
+  - `/readyz` answers within 5 s. Take over the readiness probes of `deploy/k8s` (`timeoutSeconds: 6`, `periodSeconds: 4`,
+    `failureThreshold: 3`).
+  - A new access point certificate is in our SMP's answers as soon as the SMP has restarted, not up to ten minutes later.
+- **New for the operator, also with the default setting:** once a day the registered participants are compared with the SML's DNS
+  (`asp_participants_unpublished`, alert `AspParticipantsUnpublished`); `asp_documents_oldest_open_seconds` and
+  `AspDocumentsWaiting` tell of a document that waits for more than a day: load the new `deploy/prometheus/alerts.yml`.
+  `document-retry` also sends a status message that was given up, `participant-verify` registers a participant again whose
+  registration `failed`. `ARCHIVE_KEYS` is rotated in two rolling restarts ([OPERATIONS.md](OPERATIONS.md#encryption-key-rotation-archive_keys)).
+  Replication for production has to be synchronous ([DEPLOYMENT.md](DEPLOYMENT.md)).
+- **API, also with the default setting:** an upload that stops or arrives too slowly gets `408` with `Retry-After` instead of
+  `400`: send it again with the same `Idempotency-Key`. A key with other than ASCII characters is refused with `400`; it was
+  ignored without a word. A document that a sender sends again in a new envelope has a `note` event with the id of the first.
+- **`failed` is not always the last word, also with the default setting:** when the attempts ran out because every receipt was
+  lost, a positive MLS that arrives later still counts: the receiver's makes `state` `delivered` (the document is then counted
+  in the Peppol reports and not sent again), corner 5's makes `fta_state` `accepted`.
+- **AS4 errors, also with the default setting:** the `category` of an ebMS error that `/as4` answers with follows its code
+  (ebMS 3.0 Core 6.7); it was always `Content`.
+
 ### 0.1.1-beta
 
 First public beta release of Fiscenvo ASP (multi-arch container image and static Linux archives), with full alignment

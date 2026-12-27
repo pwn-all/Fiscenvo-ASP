@@ -63,6 +63,41 @@ fn nested_amounts_are_read_once_not_once_per_level() {
     assert!(bytes < 16 * xml.len() as u64, "{} MiB allocated for a {} MiB document", bytes >> 20, xml.len() >> 20);
 }
 
+#[test]
+fn a_mime_part_of_nothing_but_header_lines_is_refused_before_it_is_taken_apart() {
+    // Read before any signature is looked at: 41 MiB of such lines took a gigabyte of memory.
+    let body = format!("--b\r\n{}\nx\r\n--b--\r\n", "a:\n".repeat(1 << 20));
+    let (out, bytes) = allocated_by(|| peppol::mime::parse("multipart/related; boundary=b", body.as_bytes(), 4));
+    assert!(out.unwrap_err().0.contains("header too large"));
+    assert!(bytes < 4096, "{bytes} bytes allocated");
+}
+
+#[test]
+fn a_document_for_myinvois_is_read_once_not_once_for_each_tax_of_a_line() {
+    // The official rules accept both in a second; the mapping looked through all categories for each tax (minutes of a
+    // processor at 28 000 of each), and told of every line what it misses (megabytes).
+    let build = |xml: &str| {
+        let now = time::macros::datetime!(2026-12-15 03:00 UTC);
+        fiscenvo_asp::myinvois::document::build(xml, "C2584563222", &Default::default(), now)
+    };
+    let good = common::fixture("invoice-my.xml");
+    let (i, j) =
+        (good.find("<cac:ClassifiedTaxCategory>").unwrap(), good.find("</cac:ClassifiedTaxCategory>").unwrap());
+    let category = &good[i..j + "</cac:ClassifiedTaxCategory>".len()];
+    let tax = "<cac:TaxSubtotal><cbc:TaxableAmount currencyID=\"MYR\">0.01</cbc:TaxableAmount><cbc:TaxAmount currencyID=\"MYR\">0</cbc:TaxAmount><cac:TaxCategory><cbc:ID>E</cbc:ID></cac:TaxCategory></cac:TaxSubtotal>";
+    let taxes = format!("<cac:TaxTotal>{}</cac:TaxTotal><cac:Item>", tax.repeat(2000));
+    let xml = good.replacen(category, &category.repeat(2000), 1).replacen("<cac:Item>", &taxes, 1);
+    let (out, bytes) = allocated_by(|| build(&xml));
+    assert!(out.unwrap_err().iter().any(|v| v.rule == "asp-myinvois-size"));
+    assert!(bytes < 128 * xml.len() as u64, "{} MiB allocated for {} KiB", bytes >> 20, xml.len() >> 10);
+
+    let (i, j) = (good.find("<cac:InvoiceLine>").unwrap(), good.rfind("</Invoice>").unwrap());
+    let line = &good[i..good.find("</cac:InvoiceLine>").unwrap() + "</cac:InvoiceLine>".len()];
+    let line = line.replace("listID=\"CG\"", "listID=\"HS\"");
+    let lines: String = (0..1000).map(|n| line.replacen("ID>1<", &format!("ID>{n}<"), 1)).collect();
+    assert_eq!(build(&format!("{}{lines}{}", &good[..i], &good[j..])).unwrap_err().len(), 100);
+}
+
 /// The fixture invoice with `content` as the content of its one extension.
 fn with_extension(content: &str) -> String {
     let ext = "urn:oasis:names:specification:ubl:schema:xsd:CommonExtensionComponents-2";
@@ -288,6 +323,29 @@ async fn status_within(s: &mut tokio::net::TcpStream, max: std::time::Duration) 
     let mut buf = vec![0u8; 4096];
     let n = tokio::time::timeout(max, s.read(&mut buf)).await.ok()?.ok()?;
     String::from_utf8_lossy(&buf[..n]).lines().next().map(str::to_string)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn checks_that_nobody_waits_for_any_more_take_no_more_threads_than_there_are_processors() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let env = need_db!(common::setup("rb_compute").await);
+    let (running, most, ran) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+    let counts = std::sync::Arc::new((running, most, ran));
+    let check = || {
+        let counts = counts.clone();
+        env.st.compute(move || {
+            counts.1.fetch_max(counts.0.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            counts.0.fetch_sub(1, Ordering::SeqCst);
+            counts.2.fetch_add(1, Ordering::SeqCst);
+        })
+    };
+    let processors = std::thread::available_parallelism().unwrap().get();
+    let given_up = (0..3 * processors).map(|_| tokio::time::timeout(std::time::Duration::from_millis(50), check()));
+    assert!(futures_util::future::join_all(given_up).await.iter().all(Result::is_err));
+    check().await.unwrap();
+    assert_eq!(counts.1.load(Ordering::SeqCst), processors);
+    assert!(counts.2.load(Ordering::SeqCst) <= processors + 1, "those that gave up while they waited never ran");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -607,18 +665,17 @@ async fn one_accounts_slow_readers_never_starve_another_accounts_large_answers()
     let addr: std::net::SocketAddr = api.trim_start_matches("http://").parse().unwrap();
     // Account A opens three stalled readers (using both of its keys): only the first fits in its share.
     let mut stalled = Vec::new();
-    for key in [&ka, &ka2, &ka] {
+    for (key, status) in [(&ka, "200"), (&ka2, "503"), (&ka, "503")] {
         let sock = tokio::net::TcpSocket::new_v4().unwrap();
         sock.set_recv_buffer_size(4096).unwrap();
         let mut s = sock.connect(addr).await.unwrap();
         let head = format!("GET /v1/documents/{doc_a}/xml HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {key}\r\n\r\n");
         s.write_all(head.as_bytes()).await.unwrap();
+        // The others (even on another key of the same account) are refused with 503.
+        let got = status_within(&mut s, std::time::Duration::from_secs(20)).await;
+        assert!(got.as_deref().is_some_and(|l| l.contains(status)), "account A's share, not {status}: {got:?}");
         stalled.push(s);
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
-    // Account A's second reader (even on another key of the same account) is refused with 503.
-    let second = status_within(&mut stalled[1], std::time::Duration::from_secs(2)).await;
-    assert!(second.as_deref().is_some_and(|l| l.contains("503")), "account A over its share: {second:?}");
     // Account B still gets its 7 MiB answer while A's slow reader holds its share.
     let res = env.http.get(format!("{api}/v1/documents/{doc_b}/xml")).bearer_auth(&kb).send().await.unwrap();
     assert_eq!(res.status().as_u16(), 200, "account B must not be starved by account A");

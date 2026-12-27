@@ -1,5 +1,5 @@
 # Fiscenvo-ASP: one image with every service binary; the command chooses the service (docs/DEPLOYMENT.md,
-# "One image, the command picks the service"):
+# "The services"):
 #   fiscenvo-asp serve | migrate | ...   (default: everything in one process; operator commands)
 #   asp-api | asp-ap | asp-smp | asp-worker   (the scaled services)
 # Build: docker build -t fiscenvo-asp .   (JOBS limits parallel compile jobs on a shared machine)
@@ -11,6 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends cmake clang pkg
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rustfmt.toml ./
 COPY crates crates
+COPY third_party third_party
 ARG JOBS=3
 RUN cargo build --release --locked -j "$JOBS" -p fiscenvo-asp -p asp-api -p asp-ap -p asp-smp -p asp-worker \
  && mkdir /out \
@@ -22,7 +23,7 @@ ARG VERSION=0.1.1-beta
 ARG REVISION=
 ARG CREATED=
 LABEL org.opencontainers.image.title="Fiscenvo ASP" \
-      org.opencontainers.image.description="UAE e-invoicing Accredited Service Provider: PINT AE validation, Peppol AS4 and SMP, FTA reporting" \
+      org.opencontainers.image.description="E-invoicing service provider for 23 countries: Peppol AS4 and SMP, official validation rules, reports to the tax authority" \
       org.opencontainers.image.url="https://github.com/pwn-all/Fiscenvo-ASP" \
       org.opencontainers.image.documentation="https://github.com/pwn-all/Fiscenvo-ASP/tree/main/docs" \
       org.opencontainers.image.source="https://github.com/pwn-all/Fiscenvo-ASP" \

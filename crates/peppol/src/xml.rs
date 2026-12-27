@@ -6,7 +6,7 @@
 //!
 //! Refused outright: DOCTYPE (so no external entities and no entity expansion), processing instructions after
 //! the XML declaration, any encoding but UTF-8, undeclared prefixes, duplicate attributes, characters outside
-//! the XML `Char` production, nesting deeper than [`MAX_DEPTH`] and more than [`MAX_NODES`] nodes.
+//! the XML `Char` production, nesting deeper than [`MAX_DEPTH`] and more than [`MAX_NODES`] nodes or attributes.
 
 use std::sync::Arc;
 
@@ -210,6 +210,7 @@ impl Document {
         let mut root = None;
         let mut seen_markup = false;
         let mut decls_total = 0usize;
+        let mut attrs_total = 0usize;
         loop {
             let start = reader.buffer_position() as usize + offset;
             let ev = reader.read_event().map_err(|e| capped(format!("{e} at byte {}", reader.error_position())))?;
@@ -275,6 +276,11 @@ impl Document {
                     decls_total += ns_decls.len();
                     if decls_total > MAX_NS_DECLS {
                         return err("too many namespace declarations");
+                    }
+                    // An attribute costs as much as a node.
+                    attrs_total += raw_attrs.len();
+                    if attrs_total > max_nodes {
+                        return err("too many attributes");
                     }
                     let id = nodes.len();
                     room(&nodes, max_nodes)?;
@@ -490,6 +496,12 @@ impl Document {
         let (s, e) = self.el(id).span;
         &self.source[s..e]
     }
+
+    /// The document with `xml` written in front of an element.
+    pub fn insert_before(&self, id: NodeId, xml: &str) -> String {
+        let (before, after) = self.source.split_at(self.el(id).span.0);
+        [before, xml, after].concat()
+    }
 }
 
 fn resolve_in(nodes: &[Node], id: NodeId, prefix: Option<&str>) -> Result<Option<Arc<str>>, XmlError> {
@@ -630,6 +642,10 @@ mod tests {
         assert_eq!(d.raw(e), "<e/>");
         assert_eq!(d.raw(b), "<b a:y=\"&lt;\">t&amp;u<![CDATA[<c>]]></b>");
         assert!(!d.source.contains('\r'));
+        assert_eq!(d.one_child(d.root, "urn:d", "x").unwrap_err().0, "missing x");
+        assert_eq!(d.leaf_text(d.root).unwrap_err().0, "r must hold text only");
+        let twice = Document::parse("<r xmlns=\"urn:d\"><b/><b/></r>").unwrap();
+        assert_eq!(twice.one_child(twice.root, "urn:d", "b").unwrap_err().0, "more than one b");
     }
 
     #[test]
@@ -649,6 +665,13 @@ mod tests {
             "<r>",
             "text<r/>",
             "<r xmlns:xml=\"urn:not-xml\"/>",
+            "<r/><?xml version=\"1.0\"?>",
+            "<r xmlns=\"http://www.w3.org/2000/xmlns/\"/>",
+            "<r xmlns=\"http://www.w3.org/XML/1998/namespace\"/>",
+            "<xmlns:r/>",
+            "<r>a & b</r>",
+            "<![CDATA[x]]><r/>",
+            "<r/></r>",
         ] {
             assert!(Document::parse(bad).is_err(), "{bad}");
         }
@@ -706,6 +729,10 @@ mod tests {
         // Refused by the scan before any node is built; end tags are no nodes and do not count.
         assert!(Document::parse_limited("<r><a></a><a></a></r>", 3).is_ok());
         assert!(Document::parse_limited("<r><a/><a/><a/></r>", 3).is_err());
+        // The attributes of all elements have a budget of their own, as large.
+        assert!(Document::parse_limited("<r><a b='1' c='2'/><a b='1'/></r>", 3).is_ok());
+        let err = Document::parse_limited("<r><a b='1' c='2'/><a b='1' c='2'/></r>", 3).unwrap_err();
+        assert!(err.0.contains("too many attributes"), "{err}");
     }
 
     #[test]

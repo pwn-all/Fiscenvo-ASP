@@ -1,8 +1,12 @@
 //! Every operator-specific or secret value comes from the environment (or a file whose path does).
 //! docs/CONFIGURATION.md documents each variable: meaning, format, who issues it and how to verify it.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::time::Duration;
+
+use crate::corner5::{self, Authority};
+use crate::spec::{PINT_AE, Spec};
 
 #[derive(Debug, thiserror::Error)]
 #[error("configuration: {0}")]
@@ -50,24 +54,27 @@ impl Env<'_> {
 
     /// A private key file: refused in production when every user on the host can read it.
     fn secret_file(&self, name: &str, stage: Stage) -> Result<Option<String>, ConfigError> {
-        #[cfg(unix)]
-        if let Some(path) = self.var(name) {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path)
-                .map_err(|e| ConfigError(format!("{name}: cannot read {path}: {e}")))?
-                .permissions()
-                .mode();
-            if mode & 0o004 != 0 {
-                if stage == Stage::Production {
-                    return Err(ConfigError(format!(
-                        "{name}: {path} is readable by every user on this host; restrict it (chmod 600 or 640)"
-                    )));
-                }
-                tracing::warn!(file = %path, "{name} is world-readable (allowed in the test stage only)");
-            }
-        }
-        self.file(name)
+        self.var(name).map(|path| secret_at(name, &path, stage)).transpose()
     }
+}
+
+/// [`Env::secret_file`] at a path that `name` (a setting) gives.
+pub(crate) fn secret_at(name: &str, path: &str, stage: Stage) -> Result<String, ConfigError> {
+    let unreadable = |e: std::io::Error| ConfigError(format!("{name}: cannot read {path}: {e}"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path).map_err(unreadable)?.permissions().mode();
+        if mode & 0o004 != 0 {
+            if stage == Stage::Production {
+                return Err(ConfigError(format!(
+                    "{name}: {path} is readable by every user on this host; restrict it (chmod 600 or 640)"
+                )));
+            }
+            tracing::warn!(file = %path, "{name} is world-readable (allowed in the test stage only)");
+        }
+    }
+    std::fs::read_to_string(path).map_err(unreadable)
 }
 
 fn b64_key(name: &str, v: &str) -> Result<Vec<u8>, ConfigError> {
@@ -142,6 +149,11 @@ impl Service {
     /// Reaches the object store: everything but the SMP.
     pub fn stores(self) -> bool {
         self != Service::Smp
+    }
+
+    /// Has queries that DATABASE_READ_URL may answer: lists, exports, usage and the SMP's answers.
+    pub fn reads_replica(self) -> bool {
+        matches!(self, Service::All | Service::Api | Service::Smp)
     }
 
     /// Takes request bodies on a public listener (the client API, the AS4 endpoint): MAX_BODY_BYTES_IN_FLIGHT
@@ -375,9 +387,13 @@ pub struct Config {
     pub sml_api_url: Option<String>,
     pub sml_test_ca_pem: Option<String>,
     pub sml_smp_id: Option<String>,
+    /// The SMP of the Oman Tax Authority, which publishes the participants of `pint-om`.
+    pub om_smp_api_url: Option<String>,
 
-    /// The FTA's corner-5 Peppol participant (scheme 0242, the SPIS of the FTA's service provider).
-    pub fta_c5_participant: Option<String>,
+    /// The corner 5 of each country's tax authority ([`corner5::Authority::setting`]): its Peppol participant, scheme
+    /// 0242.
+    pub c5: BTreeMap<&'static str, String>,
+    /// `FTA_REPORTING`: documents are reported to the tax authorities at all.
     pub fta_reporting: bool,
     /// Enqueue automatic Withdraw TDD (`TDT-006=W`, `report_withdraw`) when C3 rejects an outbound document
     /// after TDD submission (default `true`). Set `false` while rolling from a pre-PASR (`0026`) release
@@ -389,6 +405,15 @@ pub struct Config {
     pub peppol_reporting_receiver: String,
     pub mls_type: String,
     pub validator_url: Option<String>,
+    /// The specifications exchanged (`PEPPOL_SPECIFICATIONS`).
+    pub specifications: Vec<&'static Spec>,
+    /// The operator's country (`COUNTRY`): the preset of other settings, and the sender's country of our MLS and Peppol
+    /// Reporting.
+    pub country: String,
+    /// IRAS, Singapore's tax authority (`IRAS_REPORTING`), for the participants with a `tax_id`.
+    pub iras: Option<crate::iras::Connection>,
+    /// MyInvois of Malaysia's tax authority (`MYINVOIS_CLIENT_ID`), for the participants with a `tax_id`.
+    pub myinvois: Option<crate::myinvois::Connection>,
     /// Outbound calls may reach private and loopback addresses (test stage only: ALLOW_PRIVATE_NETWORK=true).
     pub allow_private_network: bool,
     pub http_timeout: Duration,
@@ -399,6 +424,8 @@ pub struct Config {
     pub purge_expired: bool,
     /// Accepted PINT AE versions (`pint::VERSIONS`; default all: the current and the previous one).
     pub pint_versions: Vec<&'static str>,
+    /// Access points outside Peppol (`EDELIVERY_PARTNERS_PATH`); empty: none, and no path for them.
+    pub edelivery: Vec<std::sync::Arc<crate::edelivery::Partner>>,
     pub cluster: Cluster,
 }
 
@@ -413,8 +440,11 @@ impl std::fmt::Debug for Config {
             .field("archive_keys", &self.archive_keys.iter().map(|(id, _)| id).collect::<Vec<_>>())
             .field("ap_public_url", &self.ap_public_url)
             .field("directory", &self.directory)
-            .field("fta_c5_participant", &self.fta_c5_participant)
+            .field("c5", &self.c5)
             .field("fta_reporting", &self.fta_reporting)
+            .field("specifications", &self.specifications.iter().map(|s| s.name).collect::<Vec<_>>())
+            .field("iras", &self.iras.as_ref().map(|c| &c.api))
+            .field("myinvois", &self.myinvois.as_ref().map(|c| &c.api))
             .field("enable_tdd_withdraw", &self.enable_tdd_withdraw)
             .field("cluster", &self.cluster)
             .finish_non_exhaustive()
@@ -517,26 +547,62 @@ impl Config {
             })
             .transpose()?
             .unwrap_or_default();
-        let fta_reporting = env.switch("FTA_REPORTING", true)?;
-        if !fta_reporting && stage == Stage::Production {
-            return Err(ConfigError("FTA_REPORTING=off is a test-stage setting; not allowed in production".into()));
+        let country = var("COUNTRY").unwrap_or_else(|| "AE".into());
+        if !crate::pint::codes::iso_country(&country) {
+            return Err(ConfigError("COUNTRY is an ISO 3166-1 alpha-2 code, in upper case".into()));
         }
-        let fta_c5_participant = var("FTA_C5_PARTICIPANT");
-        if fta_reporting && stage == Stage::Production && fta_c5_participant.is_none() {
-            return Err(ConfigError("FTA_C5_PARTICIPANT is required in production".into()));
+        let preset = crate::country::of(&country);
+        let specifications = match (var("PEPPOL_SPECIFICATIONS"), preset) {
+            (Some(names), _) => crate::spec::parse_list(names.split(',').map(str::trim)),
+            (None, Some(c)) => crate::spec::parse_list(c.specifications.iter().copied()),
+            (None, None) => {
+                Err(format!("COUNTRY={country} has no preset (`fiscenvo-asp country` lists them): required"))
+            }
         }
-        if fta_c5_participant.as_deref().is_some_and(|p| p.strip_prefix("0242:").is_none_or(str::is_empty)) {
-            return Err(ConfigError("FTA_C5_PARTICIPANT must be 0242:<SPID>".into()));
+        .map_err(|e| ConfigError(format!("PEPPOL_SPECIFICATIONS: {e}")))?;
+        let uae = specifications.contains(&&PINT_AE);
+        let mut c5 = BTreeMap::new();
+        for a in &corner5::AUTHORITIES {
+            let Some(p) = var(a.setting) else { continue };
+            if p.strip_prefix("0242:").is_none_or(str::is_empty) {
+                return Err(ConfigError(format!("{} must be 0242:<SPID>", a.setting)));
+            }
+            c5.insert(a.country, p);
         }
-        let mls_type = var("MLS_TYPE").unwrap_or_else(|| "ALWAYS_SEND".into());
+        let authorities: Vec<_> = active(&specifications, &country, &c5).collect();
+        let validator_url = var("VALIDATOR_URL");
+        let fta_reporting = env.switch("FTA_REPORTING", !authorities.is_empty())?;
+        if stage == Stage::Production && !authorities.is_empty() {
+            if !fta_reporting {
+                return Err(ConfigError("FTA_REPORTING=off is a test-stage setting; not allowed in production".into()));
+            }
+            if let Some(a) = authorities.iter().find(|a| !c5.contains_key(a.country)) {
+                return Err(ConfigError(format!("{} is required in production", a.setting)));
+            }
+        }
+        let myinvois = myinvois(&env, stage, service)?;
+        if myinvois.is_some() && !specifications.iter().any(|s| s.name == "pint-my") {
+            return Err(ConfigError("MYINVOIS_CLIENT_ID needs pint-my in PEPPOL_SPECIFICATIONS".into()));
+        }
+        let iras = iras(&env, stage, service)?;
+        let om_smp_api_url =
+            om_smp_api_url(&env, stage)?.filter(|_| specifications.iter().any(|s| s.name == "pint-om"));
+        if iras.is_some() && !specifications.iter().any(|s| s.name == "pint-sg") {
+            return Err(ConfigError("IRAS_REPORTING needs pint-sg in PEPPOL_SPECIFICATIONS".into()));
+        }
+        let mls_type = var("MLS_TYPE").unwrap_or_else(|| preset.map_or("ALWAYS_SEND", |c| c.mls_type).into());
         if !matches!(mls_type.as_str(), "ALWAYS_SEND" | "FAILURE_ONLY") {
             return Err(ConfigError("MLS_TYPE must be ALWAYS_SEND or FAILURE_ONLY".into()));
         }
-        if stage == Stage::Production && fta_reporting && mls_type != "ALWAYS_SEND" {
-            return Err(ConfigError(
-                "MLS_TYPE=FAILURE_ONLY is a test-stage setting; production UAE DCTCE requires MLS_TYPE=ALWAYS_SEND"
-                    .into(),
-            ));
+        // The UAE and Oman ask for every answer; Slovakia only for those to its reports, which always do.
+        if stage == Stage::Production
+            && mls_type != "ALWAYS_SEND"
+            && let Some(a) = authorities.iter().find(|a| a.country != "SK")
+        {
+            return Err(ConfigError(format!(
+                "MLS_TYPE=FAILURE_ONLY is a test-stage setting; production in {} requires MLS_TYPE=ALWAYS_SEND",
+                a.country
+            )));
         }
         let cfg = Config {
             stage,
@@ -591,17 +657,22 @@ impl Config {
                 )
             }),
             sml_smp_id: var("SML_SMP_ID"),
-            fta_c5_participant,
+            om_smp_api_url,
+            c5,
             fta_reporting,
             enable_tdd_withdraw: env.switch("ENABLE_TDD_WITHDRAW", true)?,
             report_only_endpoints: match (source)("REPORT_ONLY_ENDPOINTS") {
                 Some(raw) if raw.trim().is_empty() || raw.trim().eq_ignore_ascii_case("none") => Vec::new(),
                 Some(raw) => raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
-                None => vec!["0235:9900000097".into(), "0235:9900000098".into(), "0235:9900000099".into()],
+                None => authorities.iter().flat_map(|a| a.report_only).map(|p| p.to_string()).collect(),
             },
             peppol_reporting_receiver: var("PEPPOL_REPORTING_RECEIVER").unwrap_or_else(|| "9925:be0848934496".into()),
             mls_type,
-            validator_url: var("VALIDATOR_URL"),
+            validator_url,
+            specifications,
+            country,
+            iras,
+            myinvois,
             allow_private_network: flag("ALLOW_PRIVATE_NETWORK")?,
             http_timeout: secs(&env, "HTTP_TIMEOUT_SECS", 60)?,
             max_concurrent_requests: env.parsed("MAX_CONCURRENT_REQUESTS", 64)?,
@@ -610,6 +681,12 @@ impl Config {
             pint_versions: match var("PINT_AE_VERSIONS") {
                 Some(v) => crate::pint::parse_versions(&v).map_err(ConfigError)?,
                 None => crate::pint::VERSIONS.to_vec(),
+            },
+            // The SMP exchanges nothing.
+            edelivery: match var("EDELIVERY_PARTNERS_PATH").filter(|_| service != Service::Smp) {
+                Some(path) => crate::edelivery::load(&path, stage, service)
+                    .map_err(|e| ConfigError(format!("EDELIVERY_PARTNERS_PATH: {e}")))?,
+                None => Vec::new(),
             },
             cluster: cluster(&env, stage, service, flag("PEPPOL_REVOCATION_SOFT_FAIL")?)?,
         };
@@ -626,9 +703,9 @@ impl Config {
             crate::sml::check_base(url, cfg.allow_private_network).map_err(ConfigError)?;
         }
         // Retention is date arithmetic and PostgreSQL integers: a value past the year 9999 or i32 is a mistake.
-        if !(7..=100).contains(&cfg.retention_years) {
+        if !(if uae { 7 } else { 1 }..=100).contains(&cfg.retention_years) {
             return Err(ConfigError(
-                "RETENTION_YEARS must be at least 7 (UAE PASR transaction log and archive retention) and at most 100"
+                "RETENTION_YEARS must be at least 1, with pint-ae 7 (UAE PASR transaction log and archive retention), and at most 100"
                     .into(),
             ));
         }
@@ -672,8 +749,10 @@ impl Config {
             if !cfg.revocation_check {
                 return Err(ConfigError("revocation checking cannot be turned off in production".into()));
             }
-            // Without them a verified participant is recorded as registered but never reaches the SML.
+            // Without them no participant reaches the SML; those of a country with an SMP of its own need them not.
             if service.runs_jobs()
+                && (cfg.specifications.iter().any(|s| s.is_uae())
+                    || !preset.is_some_and(|c| c.schemes.iter().any(|s| crate::national_smp::publishes(s))))
                 && (cfg.sml_smp_id.is_none() || cfg.smp_cert_pem.is_none() || cfg.smp_key_pem.is_none())
             {
                 return Err(ConfigError(
@@ -683,6 +762,36 @@ impl Config {
         }
         Ok(cfg)
     }
+}
+
+impl Config {
+    /// The authority this service reports a participant's documents to (unless `fta_reporting` is off).
+    pub fn authority(&self, participant: &str) -> Option<&'static Authority> {
+        corner5::of(participant).filter(|a| self.reports_to(a))
+    }
+
+    /// Whether it has anybody's documents to report.
+    pub fn reports(&self) -> bool {
+        corner5::AUTHORITIES.iter().any(|a| self.reports_to(a))
+    }
+
+    /// Whether it has this authority's documents to report.
+    pub fn reports_to(&self, a: &Authority) -> bool {
+        active(&self.specifications, &self.country, &self.c5).any(|b| b == a)
+    }
+}
+
+/// The authorities this service has something to report to: those with a specification of their own when it is
+/// exchanged, Slovakia (which has none) when it is the operator's country or its corner 5 is set.
+fn active<'a>(
+    specifications: &'a [&'static Spec],
+    country: &'a str,
+    c5: &'a BTreeMap<&'static str, String>,
+) -> impl Iterator<Item = &'static Authority> + 'a {
+    corner5::AUTHORITIES.iter().filter(move |a| match a.specification {
+        Some(name) => specifications.iter().any(|s| s.name == name),
+        None => country == a.country || c5.contains_key(a.country),
+    })
 }
 
 /// The most of anything a semaphore counts (connections, requests, bytes, jobs).
@@ -699,7 +808,7 @@ fn secs(env: &Env<'_>, name: &str, default: u64) -> Result<Duration, ConfigError
 
 /// A URL we publish or send to: http(s) with a host, without credentials, query or fragment (they would be
 /// published or logged); https in production when `https` says so.
-fn checked_url(name: &str, url: &str, https: bool) -> Result<(), ConfigError> {
+pub(crate) fn checked_url(name: &str, url: &str, https: bool) -> Result<(), ConfigError> {
     let u = reqwest::Url::parse(url).map_err(|_| ConfigError(format!("{name} is not a URL")))?;
     if !matches!(u.scheme(), "http" | "https")
         || u.host_str().is_none()
@@ -716,6 +825,79 @@ fn checked_url(name: &str, url: &str, https: bool) -> Result<(), ConfigError> {
         return Err(ConfigError(format!("{name} must be https in production")));
     }
     Ok(())
+}
+
+fn myinvois(env: &Env<'_>, stage: Stage, service: Service) -> Result<Option<crate::myinvois::Connection>, ConfigError> {
+    let Some(client_id) = env.var("MYINVOIS_CLIENT_ID") else {
+        let others = ["MYINVOIS_CLIENT_SECRET", "MYINVOIS_CERT_PATH", "MYINVOIS_KEY_PATH", "MYINVOIS_API_URL"];
+        return match others.into_iter().find(|n| env.var(n).is_some()) {
+            Some(name) => Err(ConfigError(format!("{name} needs MYINVOIS_CLIENT_ID"))),
+            None => Ok(None),
+        };
+    };
+    let (mut api, portal) = match stage {
+        Stage::Test => ("https://preprod-api.myinvois.hasil.gov.my".into(), "https://preprod.myinvois.hasil.gov.my"),
+        Stage::Production => ("https://api.myinvois.hasil.gov.my".into(), "https://myinvois.hasil.gov.my"),
+    };
+    if let Some(url) = env.var("MYINVOIS_API_URL") {
+        if stage == Stage::Production {
+            return Err(ConfigError("MYINVOIS_API_URL is a test-stage setting".into()));
+        }
+        checked_url("MYINVOIS_API_URL", &url, false)?;
+        api = url.trim_end_matches('/').to_string();
+    }
+    let mut connection = crate::myinvois::Connection {
+        api,
+        portal: portal.into(),
+        client_id,
+        client_secret: String::new(),
+        signer: None,
+    };
+    if service.runs_jobs() {
+        let needed = |name: &str| ConfigError(format!("{name} is required with MYINVOIS_CLIENT_ID"));
+        connection.client_secret = env.required("MYINVOIS_CLIENT_SECRET")?;
+        let cert = env.file("MYINVOIS_CERT_PATH")?.ok_or_else(|| needed("MYINVOIS_CERT_PATH"))?;
+        let key = env.secret_file("MYINVOIS_KEY_PATH", stage)?.ok_or_else(|| needed("MYINVOIS_KEY_PATH"))?;
+        let signer = peppol::cert::Credentials::from_pem(&cert, &key)
+            .map_err(|e| ConfigError(format!("MYINVOIS_CERT_PATH, MYINVOIS_KEY_PATH: {e}")))?;
+        connection.signer = Some(signer.into());
+    }
+    Ok(Some(connection))
+}
+
+/// Published by the OTA itself; against its test SMP only when asked for (as with the SML and `SML_SMP_ID`).
+fn om_smp_api_url(env: &Env<'_>, stage: Stage) -> Result<Option<String>, ConfigError> {
+    match (env.var("OM_SMP_API_URL"), stage) {
+        (Some(_), Stage::Production) => Err(ConfigError("OM_SMP_API_URL is a test-stage setting".into())),
+        (None, Stage::Production) => Ok(Some("https://smp-ext-api.taxoman.gov.om/v1/secure/smp/wrapper".into())),
+        (None, Stage::Test) => Ok(None),
+        (Some(url), Stage::Test) => {
+            checked_url("OM_SMP_API_URL", &url, false)?;
+            Ok(Some(url.trim_end_matches('/').to_string()))
+        }
+    }
+}
+
+fn iras(env: &Env<'_>, stage: Stage, service: Service) -> Result<Option<crate::iras::Connection>, ConfigError> {
+    if !env.switch("IRAS_REPORTING", false)? {
+        return match ["IRAS_API_KEY", "IRAS_API_URL"].into_iter().find(|n| env.var(n).is_some()) {
+            Some(name) => Err(ConfigError(format!("{name} needs IRAS_REPORTING=on"))),
+            None => Ok(None),
+        };
+    }
+    let mut api = match stage {
+        Stage::Test => "https://public.api.gov.sg/iras/sbx/gst/einvoicing".into(),
+        Stage::Production => "https://public.api.gov.sg/iras/gst/einvoicing".into(),
+    };
+    if let Some(url) = env.var("IRAS_API_URL") {
+        if stage == Stage::Production {
+            return Err(ConfigError("IRAS_API_URL is a test-stage setting".into()));
+        }
+        checked_url("IRAS_API_URL", &url, false)?;
+        api = url.trim_end_matches('/').to_string();
+    }
+    let key = if service.runs_jobs() { env.required("IRAS_API_KEY")? } else { String::new() };
+    Ok(Some(crate::iras::Connection { api, key }))
 }
 
 fn public_url(name: &str, url: &str, stage: Stage) -> Result<(), ConfigError> {
@@ -1179,7 +1361,7 @@ mod tests {
             ("MLS_TYPE", Some("SOMETIMES"), "MLS_TYPE"),
             ("MLS_TYPE", Some("FAILURE_ONLY"), "MLS_TYPE=FAILURE_ONLY is a test-stage setting"),
             ("FTA_C5_CONFIRMATION", Some("receipt"), "FTA_C5_CONFIRMATION=receipt is a test-stage setting"),
-            ("RETENTION_YEARS", Some("6"), "at least 7"),
+            ("RETENTION_YEARS", Some("6"), "with pint-ae 7"),
             ("RETENTION_YEARS", Some("five"), "RETENTION_YEARS has an invalid value"),
             ("FTA_REPORTING_DEADLINE_MINUTES", Some("0"), "above 0"),
             ("FTA_REPORTING_DEADLINE_MINUTES", Some("527041"), "at most 527040"),
@@ -1229,6 +1411,9 @@ mod tests {
             ("REQUEST_TIMEOUT_SECS", Some("31622401"), "REQUEST_TIMEOUT_SECS is at most"),
             ("TRANSMISSION_DEADLINE_BUSINESS_DAYS", Some("4000000000"), "at most 366"),
             ("FTA_REPORTING_DEADLINE_HOURS", Some("8785"), "at most 8784"),
+            ("FTA_REPORTING_DEADLINE_HOURS", Some("0"), "FTA_REPORTING_DEADLINE_HOURS must be above 0"),
+            ("TRANSMISSION_DEADLINE_BUSINESS_DAYS", Some("0"), "TRANSMISSION_DEADLINE_BUSINESS_DAYS must be above 0"),
+            ("FTA_C5_CONFIRMATION", Some("x"), "FTA_C5_CONFIRMATION is mls or receipt"),
             // Published or logged URLs: no credentials, no query; https where peers reach us in production.
             ("AP_PUBLIC_URL", Some("https://user:pw@ap.example.ae/as4"), "without credentials"),
             ("AP_PUBLIC_URL", Some("not a url"), "AP_PUBLIC_URL is not a URL"),
@@ -1241,6 +1426,9 @@ mod tests {
                 "OTEL_EXPORTER_OTLP_ENDPOINT",
             ),
             ("PEPPOL_DIRECTORY", Some("statc:/tmp/d.json"), "PEPPOL_DIRECTORY is sml"),
+            ("PEPPOL_SPECIFICATIONS", Some("pint-ae,bis"), "\"bis\" is not a specification"),
+            ("COUNTRY", Some("Norway"), "ISO 3166-1"),
+            ("COUNTRY", Some("PL"), "COUNTRY=PL has no preset"),
         ];
         for (name, value, mentions) in cases {
             let mut m = base();
@@ -1249,6 +1437,165 @@ mod tests {
                 None => m.remove(name),
             };
             refused(&m, mentions);
+        }
+    }
+
+    #[test]
+    fn the_connection_to_myinvois_is_complete_or_absent() {
+        let mut m = base();
+        assert!(load(&m).unwrap().myinvois.is_none());
+        m.insert("COUNTRY", "MY".into());
+        m.insert("MYINVOIS_CLIENT_SECRET", "s".into());
+        refused(&m, "MYINVOIS_CLIENT_SECRET needs MYINVOIS_CLIENT_ID");
+        m.insert("MYINVOIS_CLIENT_ID", "erp".into());
+        refused(&m, "MYINVOIS_CERT_PATH is required");
+        let certificate = m["PEPPOL_AP_CERT_PATH"].clone();
+        m.insert("MYINVOIS_CERT_PATH", certificate.clone());
+        refused(&m, "MYINVOIS_KEY_PATH is required");
+        m.insert("MYINVOIS_KEY_PATH", certificate);
+        refused(&m, "MYINVOIS_CERT_PATH, MYINVOIS_KEY_PATH: ");
+        let key = m["PEPPOL_AP_KEY_PATH"].clone();
+        m.insert("MYINVOIS_KEY_PATH", key);
+        let c = load(&m).unwrap();
+        assert!(format!("{c:?}").contains("https://api.myinvois.hasil.gov.my"), "{c:?}");
+        let c = c.myinvois.unwrap();
+        assert_eq!((c.portal.as_str(), c.client_secret.as_str()), ("https://myinvois.hasil.gov.my", "s"));
+        // The API learns that there is a connection, and none of its secrets.
+        let api = Config::from_lookup_for(&|n| m.get(n).cloned(), Service::Api).unwrap().myinvois.unwrap();
+        assert!(api.client_secret.is_empty() && api.signer.is_none());
+        m.insert("MYINVOIS_API_URL", "https://stand-in.example/".into());
+        refused(&m, "MYINVOIS_API_URL is a test-stage setting");
+        m.insert("PEPPOL_STAGE", "test".into());
+        assert_eq!(load(&m).unwrap().myinvois.unwrap().api, "https://stand-in.example");
+        m.remove("MYINVOIS_API_URL");
+        assert_eq!(load(&m).unwrap().myinvois.unwrap().api, "https://preprod-api.myinvois.hasil.gov.my");
+        m.insert("PEPPOL_SPECIFICATIONS", "pint-sg".into());
+        refused(&m, "MYINVOIS_CLIENT_ID needs pint-my");
+    }
+
+    #[test]
+    fn a_country_with_an_smp_of_its_own_needs_none_of_ours() {
+        let mut m = base();
+        for name in ["SML_SMP_ID", "SMP_CERT_PATH", "SMP_KEY_PATH", "SMP_PUBLIC_URL", "SMP_ADDR"] {
+            m.remove(name);
+        }
+        refused(&m, "SML_SMP_ID, SMP_CERT_PATH and SMP_KEY_PATH are required");
+        m.remove("FTA_C5_PARTICIPANT");
+        m.insert("COUNTRY", "OM".into());
+        m.insert("OM_C5_PARTICIPANT", "0242:001090-TaxAuthority.OMN".into());
+        let c = load(&m).unwrap();
+        assert!(c.om_smp_api_url.unwrap().starts_with("https://smp-ext-api.taxoman.gov.om/"));
+        // Emirati participants beside the Omani ones do need it.
+        m.insert("PEPPOL_SPECIFICATIONS", "pint-om,pint-ae".into());
+        m.insert("FTA_C5_PARTICIPANT", "0242:000773".into());
+        refused(&m, "SML_SMP_ID, SMP_CERT_PATH and SMP_KEY_PATH are required");
+        m.remove("PEPPOL_SPECIFICATIONS");
+        m.remove("FTA_C5_PARTICIPANT");
+        m.insert("OM_SMP_API_URL", "https://stand-in.example/".into());
+        refused(&m, "OM_SMP_API_URL is a test-stage setting");
+        m.insert("PEPPOL_STAGE", "test".into());
+        assert_eq!(load(&m).unwrap().om_smp_api_url.as_deref(), Some("https://stand-in.example"));
+        m.remove("OM_SMP_API_URL");
+        assert_eq!(load(&m).unwrap().om_smp_api_url, None);
+    }
+
+    #[test]
+    fn iras_is_reached_with_its_key_and_only_when_asked_for() {
+        let mut m = base();
+        m.remove("FTA_C5_PARTICIPANT");
+        m.insert("COUNTRY", "SG".into());
+        assert!(load(&m).unwrap().iras.is_none());
+        m.insert("IRAS_API_KEY", "k".into());
+        refused(&m, "IRAS_API_KEY needs IRAS_REPORTING=on");
+        m.insert("IRAS_REPORTING", "on".into());
+        let c = load(&m).unwrap().iras.unwrap();
+        assert_eq!((c.api.as_str(), c.key.as_str()), ("https://public.api.gov.sg/iras/gst/einvoicing", "k"));
+        m.remove("IRAS_API_KEY");
+        refused(&m, "IRAS_API_KEY is required");
+        // The API service knows that there is a connection, and not its key.
+        let api = Config::from_lookup_for(&|n| m.get(n).cloned(), Service::Api).unwrap().iras.unwrap();
+        assert!(api.key.is_empty());
+        m.insert("IRAS_API_KEY", "k".into());
+        m.insert("IRAS_API_URL", "https://stand-in.example/".into());
+        refused(&m, "IRAS_API_URL is a test-stage setting");
+        m.insert("PEPPOL_STAGE", "test".into());
+        assert_eq!(load(&m).unwrap().iras.unwrap().api, "https://stand-in.example");
+        m.remove("IRAS_API_URL");
+        assert_eq!(load(&m).unwrap().iras.unwrap().api, "https://public.api.gov.sg/iras/sbx/gst/einvoicing");
+        m.insert("PEPPOL_SPECIFICATIONS", "pint-my".into());
+        refused(&m, "IRAS_REPORTING needs pint-sg");
+    }
+
+    #[test]
+    fn the_fta_is_left_out_only_without_pint_ae() {
+        let mut m = base();
+        m.remove("FTA_C5_PARTICIPANT");
+        m.insert("PEPPOL_SPECIFICATIONS", "bis-billing-3,pint-sg".into());
+        m.insert("COUNTRY", "PL".into());
+        let c = load(&m).unwrap();
+        assert!(!c.fta_reporting && c.country == "PL" && c.specifications.len() == 2, "a country without a preset");
+        m.insert("PEPPOL_SPECIFICATIONS", "bis-billing-3,pint-ae".into());
+        refused(&m, "FTA_C5_PARTICIPANT is required");
+        m.insert("FTA_REPORTING", "off".into());
+        refused(&m, "FTA_REPORTING=off is a test-stage setting");
+    }
+
+    #[test]
+    fn a_country_presets_the_other_settings() {
+        let mut m = base();
+        let names = |c: &Config| c.specifications.iter().map(|s| s.name).collect::<Vec<_>>();
+        let c = load(&m).unwrap();
+        assert_eq!(
+            (c.country.as_str(), names(&c), c.mls_type.as_str(), c.fta_reporting),
+            ("AE", vec!["pint-ae"], "ALWAYS_SEND", true)
+        );
+        m.remove("FTA_C5_PARTICIPANT");
+        m.insert("COUNTRY", "BE".into());
+        m.insert("RETENTION_YEARS", "5".into());
+        let c = load(&m).unwrap();
+        assert_eq!((names(&c), c.mls_type.as_str(), c.fta_reporting), (vec!["bis-billing-3"], "FAILURE_ONLY", false));
+        m.insert("MLS_TYPE", "ALWAYS_SEND".into());
+        m.insert("PEPPOL_SPECIFICATIONS", "nlcius".into());
+        let c = load(&m).unwrap();
+        assert_eq!((names(&c), c.mls_type.as_str()), (vec!["nlcius"], "ALWAYS_SEND"), "each can be set by hand");
+        // Every preset is a configuration that starts, once a tax administration that takes reports is named.
+        for country in &crate::country::COUNTRIES {
+            let mut m = base();
+            m.remove("FTA_C5_PARTICIPANT");
+            m.insert("COUNTRY", country.code.into());
+            let authority = corner5::AUTHORITIES.iter().find(|a| a.country == country.code);
+            if let Some(a) = authority {
+                refused(&m, &format!("{} is required in production", a.setting));
+                m.insert(a.setting, "0242:000773".into());
+                m.insert("FTA_REPORTING", "off".into());
+                refused(&m, "not allowed in production");
+                m.remove("FTA_REPORTING");
+            }
+            let c = load(&m).unwrap();
+            assert_eq!(names(&c), country.specifications, "{}", country.code);
+            assert_eq!((c.fta_reporting, c.reports()), (authority.is_some(), authority.is_some()), "{}", country.code);
+            for a in &corner5::AUTHORITIES {
+                assert_eq!(c.reports_to(a), Some(a) == authority, "{} {}", country.code, a.country);
+                let someone = format!("{}:1", a.scheme);
+                assert_eq!(c.authority(&someone), Some(a).filter(|a| Some(*a) == authority));
+            }
+        }
+        // An operator elsewhere with Slovak participants names their corner 5, and may ask for refusals only: Oman may
+        // not.
+        for (setting, specification, mls) in
+            [("SK_C5_PARTICIPANT", "bis-billing-3", Ok(())), ("OM_C5_PARTICIPANT", "pint-om", Err(()))]
+        {
+            let mut m = base();
+            m.remove("FTA_C5_PARTICIPANT");
+            m.insert("COUNTRY", "BE".into());
+            m.insert("PEPPOL_SPECIFICATIONS", specification.into());
+            m.insert(setting, "000773".into());
+            refused(&m, &format!("{setting} must be 0242:"));
+            m.insert(setting, "0242:000773".into());
+            match mls {
+                Ok(()) => assert!(load(&m).unwrap().reports()),
+                Err(()) => refused(&m, "production in OM requires MLS_TYPE=ALWAYS_SEND"),
+            }
         }
     }
 

@@ -188,9 +188,7 @@ async fn a_sandbox_invoice_goes_the_whole_way_and_nothing_leaves() {
     // The partner heard about the key it issued; usage counts both documents, as test documents.
     let created = hooks_of(&env, "key.created", &partner_secret);
     assert!(created.iter().any(|(ok, v)| *ok && v["data"]["client_id"] == client.as_str()), "{created:?}");
-    let today = time::OffsetDateTime::now_utc().date();
-    let (from, to) = (today, today.next_day().unwrap());
-    let (_, u) = env.get(&pkey, &format!("/v1/partner/usage?from={from}&to={to}")).await;
+    let (_, u) = env.get(&pkey, &format!("/v1/partner/usage?{}", common::around_now())).await;
     let counted = |t: &str| (u[t]["outbound"].as_i64(), u[t]["inbound"].as_i64());
     assert_eq!((counted("sandbox_total"), counted("total")), ((Some(1), Some(1)), (Some(0), Some(0))), "{u}");
 
@@ -312,6 +310,7 @@ async fn nothing_of_the_sandbox_reaches_the_network_even_when_routed_to_the_real
     let ep = transport::Endpoint {
         url: format!("{url}/as4"),
         cert: peppol::cert::Cert::from_pem(&self_signed("POP000999").0).unwrap(),
+        partner: None,
     };
     let (s, r) = (Id::participant(SELLER), Id::participant(BUYER));
     let doctype = Id::new("peppol-doctype-wildcard", "x");
@@ -338,9 +337,12 @@ async fn nothing_of_the_sandbox_reaches_the_network_even_when_routed_to_the_real
     // The SML client inside the scope; outside it, the guard of the SML job and commands for a sandbox participant.
     let sml = net::sandboxed(fiscenvo_asp::sml::manage(&env.st, true, &Id::participant(BUYER))).await;
     assert!(sml.unwrap_err().1.contains(REFUSED));
-    let guarded = fiscenvo_asp::sandbox::sml_guard(&env.st, participant).await;
+    let guarded = fiscenvo_asp::sandbox::sml_guard(&env.st, &env.st.db, participant, true).await;
     assert!(guarded.unwrap_err().1.contains(REFUSED));
-    assert!(fiscenvo_asp::sandbox::sml_guard(&env.st, Uuid::new_v4()).await.is_err(), "no such participant");
+    assert!(
+        fiscenvo_asp::sandbox::sml_guard(&env.st, &env.st.db, Uuid::new_v4(), true).await.is_err(),
+        "no such participant"
+    );
     // The Peppol HTTP client.
     assert!(net::sandboxed(async { env.st.http.client().map(|_| ()) }).await.unwrap_err().contains("sandbox"));
     assert!(env.st.http.client().is_ok());
@@ -450,6 +452,23 @@ async fn a_retry_of_what_was_stored_is_answered_even_at_the_quota() {
     let (code, again) = env.submit(&key, &sub, Some("out-1")).await;
     assert_eq!((code, &again["id"]), (200, &d["id"]), "{again}");
     assert_eq!(simulate_inbound_keyed(&env, &key, &inbound_from(3, BUYER), "in-2").await.0, 429);
+    let (code, v) = simulate_inbound_keyed(&env, &key, &inbound_from(3, BUYER), "in-1").await;
+    assert_eq!(code, 409, "the key of another document: {v}");
+    assert_eq!(simulate_inbound_keyed(&env, &key, &xml, &"k".repeat(201)).await.0, 400);
+    let (code, v) = env.pcall(&key, M::POST, "/v1/sandbox/inbound", json!({})).await;
+    assert_eq!((code, v.to_string().contains("as application/xml")), (415, true), "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_simulated_inbound_document_without_addresses_is_refused() {
+    let env = need_db!(setup("sb_no_address").await);
+    let (_, pkey) = env.partner("Desert ERP", false).await;
+    let (_, key) = env.sandbox_client(&pkey, "Falcon Trading (test)").await;
+    let xml: String = inbound_from(1, BUYER).lines().filter(|l| !l.contains("cbc:EndpointID")).collect();
+    let (code, v) = simulate_inbound(&env, &key, &xml).await;
+    assert_eq!((code, v["error"].as_str()), (422, Some("invalid_document")), "{v}");
+    assert!(v.to_string().contains("no sender or receiver endpoint"), "{v}");
+    assert_eq!(env.count("SELECT count(*) FROM documents").await, 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

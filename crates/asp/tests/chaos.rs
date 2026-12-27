@@ -14,10 +14,10 @@ mod common;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use common::fault::{Fault, http};
+use common::fault::{Fault, Proxy, Weather, http};
 use common::*;
 use fiscenvo_asp::{AppState, jobs};
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 /// Short network timeouts so hung dependencies cost seconds, not minutes.
@@ -177,6 +177,26 @@ async fn a_receiving_access_point_that_is_down_hung_slow_failing_or_cut_off_gets
     assert_eq!(metric(&f.ops, "asp_jobs_dead").await, 0.0);
 }
 
+/// A thin line: the message needs more than HTTP_TIMEOUT_SECS, and its bytes keep moving.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_invoice_gets_the_time_that_its_size_needs() {
+    let (env, f) = need_db!(
+        setup_faulty("ch_large", |c| {
+            c.http_timeout = Duration::from_secs(1);
+            c.fta_reporting = false;
+        })
+        .await
+    );
+    let ((_, a), _) = env.seller_and_buyer().await;
+    // 2 MB that do not compress, 32 KB at most each 50 ms: 2.4 s at least.
+    f.peer.set(Fault::Latency(Duration::from_millis(50)));
+    let (code, v) = env.submit(&a, &large_invoice(1, 2_100_000), None).await;
+    assert_eq!(code, 202, "{v}");
+    round(&env.st).await;
+    let (attempts, _, err, done) = job(&env.st.db, "send", v["id"].as_str().unwrap()).await;
+    assert!(done && attempts == 1 && err.is_empty(), "sent at the first attempt: {err}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slow_receiving_access_point_within_the_timeout_just_takes_longer() {
     let (env, f) = need_db!(setup_faulty("ch_peer_slow", quick).await);
@@ -190,6 +210,73 @@ async fn a_slow_receiving_access_point_within_the_timeout_just_takes_longer() {
     settle(&env, &f.direct, 3).await;
     exactly_once(&env, &f.direct, 3).await;
     assert_eq!(env.st.metrics.jobs_retried.load(Ordering::Relaxed), 0);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Every line at once
+
+/// A bad day on the internet: delays, lost packets and broken connections at random between the clients and us, us and the
+/// buyer's access point, corner 5 (both ways) and the client's webhook. The clients repeat what got no answer, as docs/API.md
+/// says; whatever arrived twice or answered nobody counts once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn on_bad_lines_everywhere_each_invoice_is_accepted_sent_reported_and_told_once() {
+    const N: u32 = 32;
+    let (env, f) = need_db!(setup_faulty("ch_weather", |c| c.http_timeout = Duration::from_secs(8)).await);
+    let ((_, a), _) = env.seller_and_buyer().await;
+    let (code, w) = env.call(&a, reqwest::Method::PUT, "/v1/webhook", Some(json!({ "url": env.hook_url }))).await;
+    assert_eq!(code, 200, "{w}");
+    let client = Proxy::to(&env.api).await;
+    // CHAOS_SEED: another day.
+    let day: u64 = std::env::var("CHAOS_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+    for (n, line) in [&client, &f.peer, &f.c5, &f.hooks].into_iter().enumerate() {
+        let seed = day.wrapping_mul(1000) + n as u64;
+        line.set(Fault::Weather(Weather { seed, delay: Duration::from_millis(40), loss: 8, breaks: 35 }));
+    }
+    let api = client.front(&env.api);
+    let submit = async |i: u32| {
+        let http = reqwest::Client::builder().timeout(Duration::from_secs(8)).build().unwrap();
+        let (xml, idem) = (invoice(i), Uuid::new_v4().to_string());
+        for tries in 1..=30 {
+            let request = http.post(format!("{api}/v1/documents")).bearer_auth(&a).header("Idempotency-Key", &idem);
+            let answer = match request.header("Content-Type", "application/xml").body(xml.clone()).send().await {
+                Ok(r) => (r.status().as_u16(), r.json::<Value>().await),
+                Err(_) => continue,
+            };
+            match answer {
+                (200 | 202, Ok(v)) => return (v["id"].as_str().unwrap().to_string(), tries),
+                (200 | 202 | 503, _) => {}
+                (code, v) => panic!("invoice {i}: {code} {v:?}"),
+            }
+        }
+        panic!("invoice {i} got no answer 30 times");
+    };
+    let mut answers = vec![];
+    for from in (1..=N).step_by(8) {
+        answers.extend(futures_util::future::join_all((from..from + 8).map(&submit)).await);
+    }
+    let ids: std::collections::BTreeSet<&String> = answers.iter().map(|(id, _)| id).collect();
+    assert_eq!(ids.len(), N as usize, "an id each");
+    assert!(answers.iter().any(|(_, tries)| *tries > 1), "the line was bad");
+    settle(&env, &f.direct, N.into()).await;
+    exactly_once(&env, &f.direct, N.into()).await;
+    assert!(env.st.metrics.jobs_retried.load(Ordering::Relaxed) > 0, "to the access points too");
+    env.until("every event told", async || {
+        count(&f.direct, "SELECT count(*) FROM jobs WHERE kind = 'webhook' AND done_at IS NULL").await == 0
+    })
+    .await;
+    // An event whose answer got lost comes again, under the same id: each one arrived.
+    let told: std::collections::BTreeSet<String> = (env.hooks.lock().unwrap().iter())
+        .map(|(_, body)| serde_json::from_slice::<Value>(body).unwrap()["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(told.len() as i64, count(&f.direct, "SELECT count(*) FROM webhook_events").await);
+    eprintln!(
+        "day {day}: {} submissions for {N} invoices, {} jobs repeated, {} messages twice at corner 5, {} webhooks for {} events",
+        answers.iter().map(|(_, tries)| tries).sum::<usize>(),
+        env.st.metrics.jobs_retried.load(Ordering::Relaxed),
+        env.c5.duplicates.load(Ordering::Relaxed),
+        env.hooks.lock().unwrap().len(),
+        told.len()
+    );
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -415,7 +502,9 @@ async fn a_worker_cut_off_from_the_database_is_replaced_and_its_late_results_are
     submit_n(&env, &a, 1, n as u32).await;
     // Worker A reaches the database through a link that is about to drop every packet; worker B (env.st) does not.
     let link = common::fault::Proxy::start(vec![db_addr()]).await;
-    let a_st = AppState::with_pool((*env.st.cfg).clone(), pool_through("ch_partition", &link).await).unwrap();
+    let a_st =
+        AppState::with_pool((*env.st.cfg).clone(), pool_through("ch_partition", &link, &env.st.cfg.cluster).await)
+            .unwrap();
     // A claims everything and waits on a slow corner 5 ...
     env.c5.delay_ms.store(2500, Ordering::Relaxed);
     let a_worker = tokio::spawn({
@@ -445,6 +534,98 @@ async fn a_worker_cut_off_from_the_database_is_replaced_and_its_late_results_are
     assert!(a_st.metrics.leases_lost.load(Ordering::Relaxed) + a_st.metrics.jobs_retried.load(Ordering::Relaxed) > 0);
     settle(&env, &env.st.db, n).await;
     exactly_once(&env, &env.st.db, n).await;
+}
+
+/// The database's host freezes, is switched off, and a standby takes over its address: no reset tells the services that nobody
+/// will answer the statements they wait for. They go on with new connections, without a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_database_host_that_vanishes_leaves_no_service_waiting_for_it() {
+    let (env, f) = need_db!(
+        setup_faulty("ch_db_host", |c| {
+            quick(c);
+            c.cluster.job_lease = Duration::from_secs(3);
+            c.cluster.leader_lease = Duration::from_secs(3);
+            c.request_timeout = Duration::from_secs(5);
+        })
+        .await
+    );
+    let ((_, a), _) = env.seller_and_buyer().await;
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let service = tokio::spawn({
+        let (st, stopped) = (env.st.clone(), stopped.clone());
+        async move { tokio::join!(jobs::worker(st.clone(), stopped.clone()), fiscenvo_asp::periodic::leader(st, stopped)) }
+    });
+    let mut n = 0;
+    for busy in [true, false] {
+        for i in 0..6 {
+            submit_until_accepted(&env, &a, &invoice(n + i + 1), &Uuid::new_v4().to_string()).await;
+        }
+        n += 6;
+        if !busy {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        f.db.set(Fault::Hang);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        f.db.strand();
+        f.db.set(Fault::None);
+        for i in 0..2 {
+            submit_until_accepted(&env, &a, &invoice(n + i + 1), &Uuid::new_v4().to_string()).await;
+        }
+        n += 2;
+        let until = std::time::Instant::now() + Duration::from_secs(60);
+        while count(&f.direct, "SELECT count(*) FROM jobs WHERE kind IN ('send', 'report') AND done_at IS NULL").await
+            > 0
+        {
+            assert!(std::time::Instant::now() < until, "the worker still waits for the host that vanished");
+            // (What failed in the meantime is due: the test does not wait for the backoff.)
+            sqlx::query("UPDATE jobs SET run_at = now() WHERE done_at IS NULL AND kind <> 'mls'")
+                .execute(&f.direct)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let leads = "SELECT count(*) FROM leader_leases WHERE name = 'periodic' AND expires_at > now()";
+        while count(&f.direct, leads).await == 0 {
+            assert!(std::time::Instant::now() < until, "no leader any more");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    let _ = stop.send(true);
+    tokio::time::timeout(Duration::from_secs(20), service).await.expect("it stops").unwrap();
+    exactly_once(&env, &f.direct, n.into()).await;
+}
+
+/// The worker's host loses its power in the middle of a transaction. Its locks on the job and the document would stay as long
+/// as the database believes in the connection (two hours, by the kernel's default).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_that_vanishes_in_the_middle_of_a_transaction_locks_nobody_out() {
+    let env = need_db!(
+        setup_with("ch_worker_host", |c| {
+            quick(c);
+            c.cluster.job_lease = Duration::from_secs(3);
+        })
+        .await
+    );
+    if pgbouncer().is_some() {
+        return eprintln!("PgBouncer ends such transactions itself (idle_transaction_timeout)");
+    }
+    let ((_, a), _) = env.seller_and_buyer().await;
+    let ids = submit_n(&env, &a, 1, 1).await;
+    let link = Proxy::start(vec![db_addr()]).await;
+    let lost =
+        AppState::with_pool((*env.st.cfg).clone(), pool_through("ch_worker_host", &link, &env.st.cfg.cluster).await)
+            .unwrap();
+    link.set(Fault::StallAt(b"INSERT INTO document_events".to_vec()));
+    let worker = tokio::spawn(async move { round(&lost).await });
+    link.stalled().await;
+    link.set(Fault::Hang);
+    worker.abort();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    // The client can still ask about it, and another worker does the work.
+    let asked = tokio::time::timeout(Duration::from_secs(5), env.doc(&a, &ids[0])).await.expect("an answer");
+    assert_eq!(asked["state"], "validated");
+    settle(&env, &env.st.db, 1).await;
+    exactly_once(&env, &env.st.db, 1).await;
 }
 
 // ---------------------------------------------------------------------------------------------------------------

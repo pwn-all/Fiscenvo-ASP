@@ -188,6 +188,9 @@ async fn mls_to_rejects_uncorrelated_spid_and_falls_back_on_unregistered_sub_spi
     let (rl, rurl) = bind().await;
     serve(rl, rogue_peer.clone().router());
     let rogue_url = format!("{rurl}/as4");
+    let now = fiscenvo_asp::now_secs() as i64;
+    let ca = peppol::testpki::TestCa::new("Test Peppol AP CA");
+    let (expired, _) = ca.issue_with("POP000773", 32, None, Some((now - 2 * 86_400, now - 86_400)));
 
     let env = need_db!(
         setup_with("pasr_mls_to", |cfg| {
@@ -195,6 +198,7 @@ async fn mls_to_rejects_uncorrelated_spid_and_falls_back_on_unregistered_sub_spi
             let fiscenvo_asp::config::Directory::Static { path } = &cfg.directory else { unreachable!() };
             let mut dir: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
             dir["0242:000222"] = json!({ "url": rogue_url, "cert_pem": rogue_cert });
+            dir["0242:000773-MLS.old"] = json!({ "url": "http://127.0.0.1:9/as4", "cert_pem": expired });
             let p = format!("{path}.mls-to.json");
             std::fs::write(&p, dir.to_string()).unwrap();
             cfg.directory = fiscenvo_asp::config::Directory::Static { path: p };
@@ -266,6 +270,40 @@ async fn mls_to_rejects_uncorrelated_spid_and_falls_back_on_unregistered_sub_spi
     let (h, payload) = sbdh::parse(&mls_sbd).unwrap();
     assert_eq!(h.receiver.value, "0242:000773");
     assert!(payload.contains("<cbc:EndpointID schemeID=\"0242\">000773</cbc:EndpointID>"), "{payload}");
+
+    // The certificate there has expired: an MLS is due within minutes, not when its operator renews it.
+    let mut h_old = invoice_header(SELLER, BUYER, &Uuid::new_v4().to_string());
+    h_old.mls_to = Some(Id::participant("0242:000773-MLS.old"));
+    let (_, body) = env.as4_send(&env.c5.creds, &h_old, &invoice(4), &new_message_id()).await;
+    assert!(body.contains("eb:Receipt"), "{body}");
+    let old: Uuid = sqlx::query_scalar("SELECT id FROM documents WHERE sbdh_instance_id = $1")
+        .bind(&h_old.instance_id)
+        .fetch_one(&env.st.db)
+        .await
+        .unwrap();
+    env.call(&kb, M::POST, &format!("/v1/documents/{old}/acknowledge"), None).await;
+    let sent = format!(
+        "SELECT count(*) FROM documents WHERE id = '{old}' AND mls_sent_at IS NOT NULL AND mls_target = '0242:000773'"
+    );
+    env.until("MLS falls back to 0242:000773", async || env.count(&sent).await == 1).await;
+
+    // 3. Neither the sub-SPIS nor the C2's own SPID is registered: a gap that may close, so it is tried again.
+    let nowhere = peppol::testpki::self_signed_credentials("POP000444");
+    let mut h_gap = invoice_header(SELLER, BUYER, &Uuid::new_v4().to_string());
+    h_gap.mls_to = Some(Id::participant("0242:000444-MLS.svc01"));
+    let (_, body) = env.as4_send(&nowhere, &h_gap, &invoice(3), &new_message_id()).await;
+    assert!(body.contains("eb:Receipt"), "{body}");
+    let gap: Uuid = sqlx::query_scalar("SELECT id FROM documents WHERE sbdh_instance_id = $1")
+        .bind(&h_gap.instance_id)
+        .fetch_one(&env.st.db)
+        .await
+        .unwrap();
+    env.call(&kb, M::POST, &format!("/v1/documents/{gap}/acknowledge"), None).await;
+    let waiting = format!(
+        "SELECT count(*) FROM jobs WHERE kind = 'mls' AND ref_id = '{gap}' AND done_at IS NULL AND attempts > 0
+            AND last_error LIKE 'default MLS destination 0242:000444 unavailable in SMP%'"
+    );
+    env.until("the confirmation waits for the SMP", async || env.count(&waiting).await == 1).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -778,6 +816,35 @@ async fn early_withdraw_ap_reconciles_receipt_and_ambiguous_dispatch_never_skips
     })
     .await;
     assert_eq!(env.doc(&ka, &id3).await["fta_state"], "withdrawn");
+
+    // --- Part D: corner 5 never says what became of W: past the deadline the operator confirms and W goes again ---
+    let (_, d4) = env.submit(&ka, &invoice(4), None).await;
+    let id4 = d4["id"].as_str().unwrap().to_string();
+    env.until("d4 accepted", async || env.doc(&ka, &id4).await["fta_state"] == "accepted").await;
+    let sbdh4: String = sqlx::query_scalar("SELECT sbdh_instance_id FROM documents WHERE id = $1::uuid")
+        .bind(&id4)
+        .fetch_one(&env.st.db)
+        .await
+        .unwrap();
+    *env.c5.verdict.lock().unwrap() = None;
+    let (mh4, mx4) = mls_message("000333", &sbdh4, Code::Rejected);
+    assert_eq!(env.as4_send(&c3_creds, &mh4, &mx4, &new_message_id()).await.0, 200);
+    let unanswered = format!(
+        "SELECT count(*) FROM documents WHERE id = '{id4}' AND tdd_withdraw_receipt IS NOT NULL AND fta_state = 'reported'"
+    );
+    env.until("W sent, no answer", async || env.count(&unanswered).await == 1).await;
+    sqlx::query("UPDATE documents SET tdd_withdraw_sent_at = now() - interval '15 minutes' WHERE id = $1::uuid")
+        .bind(&id4)
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    let e = fiscenvo_asp::cli::command(&env.st, "document-retry", std::slice::from_ref(&id4)).await.unwrap_err();
+    assert!(e.contains("--confirm-c5-missing"), "{e}");
+    *env.c5.verdict.lock().unwrap() = Some(Code::Accepted);
+    fiscenvo_asp::cli::command(&env.st, "document-retry", &["--confirm-c5-missing".into(), id4.clone()]).await.unwrap();
+    env.until("W sent again and accepted", async || env.doc(&ka, &id4).await["fta_state"] == "withdrawn").await;
+    let events = env.doc(&ka, &id4).await["events"].to_string();
+    assert!(events.contains("Operator confirmed missing C5 MLS past deadline (--confirm-c5-missing)"), "{events}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -942,6 +1009,15 @@ async fn sla_clocks_exclude_cross_border_and_failure_only_and_track_exhausted_in
         .unwrap();
     let q = fiscenvo_asp::metrics::queue(&env.st.db, fta, mls).await.unwrap();
     assert_eq!(q.mls_overdue, 1, "exhausted inbound MLS obligation must remain visible in asp_mls_overdue");
+    // The operator sends it after all, once.
+    let id = Uuid::parse_str(&in_id).unwrap();
+    assert_eq!(fiscenvo_asp::pipeline::retry(&env.st, id).await.unwrap(), ["mls"]);
+    assert!(fiscenvo_asp::pipeline::retry(&env.st, id).await.unwrap().is_empty(), "queued already");
+    fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+    let sent = env.c5.received.lock().unwrap().iter().filter(|s| s.contains("ApplicationResponse")).count();
+    let q = fiscenvo_asp::metrics::queue(&env.st.db, fta, mls).await.unwrap();
+    assert_eq!((sent, q.mls_overdue), (1, 0));
+    assert!(fiscenvo_asp::pipeline::retry(&env.st, id).await.unwrap().is_empty(), "sent");
 
     // 4. Retention safety floor: purge_expired refuses to purge a non-sandbox non-rejected doc < 7 years old.
     let mut cfg2 = (*env.st.cfg).clone();
@@ -1535,6 +1611,16 @@ async fn pasr_backfill_withdraw_give_up_duplicate_digests_and_withdraw_gate() {
         .await
         .unwrap();
     assert!(w_rej_repaired, "migrate must repair tdd_withdraw_mls_rejected when W attempt has mls_code='RE'");
+
+    // The UAE's seven years are its documents': another country's keeps the date that RETENTION_YEARS gave it.
+    for (id, party) in [(doc_a, "0235:1001234567"), (doc_b, "0192:991825827")] {
+        let short = "UPDATE documents SET retain_until = created_at + interval '400 days', sender = $2, receiver = $2 WHERE id = $1";
+        sqlx::query(short).bind(id).bind(party).execute(&env.st.db).await.unwrap();
+    }
+    common::migrate("pasr_backfill_guards", None).await;
+    let kept = "SELECT (extract(epoch FROM retain_until - created_at) / 86400)::int8 FROM documents WHERE id = $1";
+    let kept = async |id: Uuid| -> i64 { sqlx::query_scalar(kept).bind(id).fetch_one(&env.st.db).await.unwrap() };
+    assert_eq!((kept(doc_a).await, kept(doc_b).await), (2562, 400));
 
     // 4. jobs::give_up for report_withdraw preserves 'accepted' and 'reported' without corrupting fta_state.
     *env.c5.verdict.lock().unwrap() = Some(Code::Accepted);

@@ -24,7 +24,10 @@ spec:
         paths: [{ path: /, pathType: Prefix, backend: { service: { name: asp-api, port: { name: api } } } }]
     - host: ap.example.ae
       http:
-        paths: [{ path: /as4, pathType: Exact, backend: { service: { name: asp-ap, port: { name: as4 } } } }]
+        paths:
+          - { path: /as4, pathType: Exact, backend: { service: { name: asp-ap, port: { name: as4 } } } }
+          # Partners outside Peppol (EDELIVERY_PARTNERS_PATH): 404 without them.
+          - { path: /edelivery/as4, pathType: Exact, backend: { service: { name: asp-ap, port: { name: as4 } } } }
     - host: smp.example.ae
       http:
         paths: [{ path: /, pathType: Prefix, backend: { service: { name: asp-smp, port: { name: smp } } } }]

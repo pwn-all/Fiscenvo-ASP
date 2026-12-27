@@ -6,7 +6,8 @@ right retry decision, or acceptance when the variant is legitimate. Each row cit
 source it comes from and names its test.
 
 Tests: `crates/asp/tests/real_world.rs` (`rwNN_…`), `crates/asp/tests/official_real_world.rs` (the PINT AE
-mistakes against the official artefacts, `make official`), and the outage suites (`chaos.rs`, `discovery.rs`,
+mistakes against the official artefacts,
+`cargo test -p fiscenvo-asp --test official_real_world -- --ignored`), and the outage suites (`chaos.rs`, `discovery.rs`,
 `revocation.rs`, `user_cases_faults.rs`, `chaos_nodes.rs`, `chaos_docker.rs`) for failures of the network and of
 our own infrastructure (docs/SECURITY-TESTS.md, "Outages"). The fuzz corpus is seeded from this catalogue
 (`fuzz/examples/seeds.rs`).
@@ -46,7 +47,7 @@ Sources used below:
 | RW-08 | `charset` parameter, `text/xml`, mixed-case media type; UBL labelled `application/json`, octet-stream, form posts | XML variants accepted; our JSON document is `application/json` ([JSON-INVOICES.md](JSON-INVOICES.md)), so UBL labelled JSON gets `415` naming `application/xml`, as do the others | `rw08_to_rw10_…`, `client_api_extras::validate_answers_what_a_submission_would_and_stores_nothing` |
 | RW-09 | empty body, a proxy's HTML error page, a PDF | `400`/`422`, never `5xx` | `rw08_to_rw10_…` |
 | RW-10 | document above `MAX_DOCUMENT_BYTES` (an embedded scan) | `413 payload_too_large` **readable by the client**: a body up to four times the limit is read and dropped before the answer, so HTTP/1.1 clients get the 413, not a broken pipe they would retry for ever | `rw08_to_rw10_…` |
-| RW-11 | receiver id under another scheme (GLN `0088`), the 15-digit TRN instead of the 10-digit TIN [ICD], spaces or dashes | `422` endpoint rule (stricter than the official rules on the TRN on purpose, `official_real_world`) | `rw11_to_rw15_…` |
+| RW-11 | the receiver's TIN under another scheme (GLN `0088`), the 15-digit TRN instead of the 10-digit TIN [ICD], spaces or dashes | `422` endpoint rule (stricter than the official rules on the TRN on purpose, `official_real_world`) | `rw11_to_rw15_…` |
 | RW-12 | amounts like `1,050.00`, `1050,00`, `AED 1050.00` [XML Schema] | `422`, rule `asp-amount`, for every amount element (`PayableAmount` included), not only the totals | `rw11_to_rw15_…`, `ubl::tests::amounts_in_spreadsheet_formats_are_refused` |
 | RW-13 | totals that do not add up after line-by-line rounding | `422`, `ibr-co-15` | `rw11_to_rw15_…` |
 | RW-14 | `DocumentCurrencyCode` USD with amounts in AED (a template left unchanged) | `422`, `ibr-126` (amounts in another currency) | `rw11_to_rw15_…` |
@@ -86,7 +87,7 @@ service's own checks catch every one of them; the test fails if one is caught on
 | RW-23 | a certificate from another CA (pilot PKI in production, self-signed) | EBMS:0101 | `rw22_to_rw26_…` |
 | RW-24 | a receiver we do not serve (stale SMP entry at the sender) | EBMS:0004 `PEPPOL:NOT_SERVICED` [P-AS4] | `rw22_to_rw26_…` |
 | RW-25 | SBDH receiver and invoice buyer differ (sender's mapping error) | receipt, then rejected as a business document (MLS RE), never stored for the wrong client | `rw22_to_rw26_…` |
-| RW-26 | a retry after a lost receipt (same MessageId, signed and encrypted again) | the same receipt, one stored copy | `rw22_to_rw26_…` |
+| RW-26 | a retry after a lost receipt (same MessageId, signed and encrypted again) | a receipt each time, each a message of its own; one stored copy | `rw22_to_rw26_…` |
 
 ## What receiving access points answer us (the retry decision)
 
@@ -96,7 +97,7 @@ service's own checks catch every one of them; the test fails if one is caught on
 | RW-30 | signed EBMS:0004 without `PEPPOL:NOT_SERVICED` (the receiver's backend failed), 0005, 0006, 0201, 0202, 0301; EBMS:0102 (usually our cached copy of its certificate after it rotated keys) | retried with backoff | `rw30_…` |
 | RW-31 | signed **EBMS:4001 DuplicateDetected** for our repeat [phase4-402] | after an attempt without an answer (the receipt was lost) or with an unsigned error: `sent`, the signed notice kept as evidence; after an attempt the receiver refused with a signed error: final, with the reason. The refusal is recorded by message when it arrives: it holds after the database failed before the attempt was recorded, after the operator's `document-retry` once the job history is gone, and for each monthly report apart | `rw30_…`, `rw31_…` |
 | RW-32 | unsigned errors, HTTP 5xx pages, HTML with 200, half answers, resets, hangs | retried with backoff, never final, never evidence | `chaos::a_receiving_access_point_that_is_down_…`, `owasp_api_top10::api10_…` |
-| RW-33 | the receiver's certificate expired (its SMP still publishes it) | retried until it renews (2–3 days of attempts), not failed at once | `chaos::a_receivers_expired_certificate_…` |
+| RW-33 | the receiver's certificate expired, was revoked, or is of a CA no longer trusted (its SMP still publishes it) | retried until it is replaced (3 days of attempts), not failed at once | `chaos::a_receivers_expired_certificate_…`, `discovery::a_receiver_whose_certificate_is_no_longer_trusted_…`, `revocation::a_receiver_whose_certificate_was_revoked_…` |
 | RW-34 | the receiver renewed or rotated its certificate before our cached SMP answer expired: EBMS:0102, or answers signed with its new key | retried; the cached SMP answer is dropped on EBMS:0102 and marked due for refresh on unreadable or unsigned answers (preserving stale-if-error during an SMP outage) | `rw34_…`, `discovery::a_receiver_whose_cached_certificate_expired_…` |
 
 ## SMP and SML answers
@@ -104,9 +105,9 @@ service's own checks catch every one of them; the test fails if one is caught on
 | Id | Real-world case | Expected behaviour | Test |
 | -- | --------------- | ------------------ | ---- |
 | RW-40 | the SMP's `Certificate` with PEM armour or line breaks (SMPs storing what operators uploaded) | read | `rw40_…` |
-| RW-41 | participant not in the SML (NXDOMAIN), unknown to its SMP (404), document type not registered | final, told apart ("not registered", "unknown to its SMP", "cannot receive") | `discovery::unknown_unserved_and_unreachable_receivers_are_told_apart` |
-| RW-42 | SML DNS failing (SERVFAIL) or silent | retried | `discovery::a_failing_or_silent_sml_dns_…` |
+| RW-41 | participant not in the SML (NXDOMAIN), unknown to its SMP (404), document type not registered | final for a document, told apart ("not registered", "unknown to its SMP", "cannot receive"); reports to a tax authority or to OpenPeppol, which exist, are retried | `discovery::unknown_unserved_and_unreachable_receivers_are_told_apart` |
+| RW-42 | SML DNS failing (SERVFAIL) or silent, also with a resolver that has search domains (every Kubernetes pod) | retried | `discovery::a_failing_or_silent_sml_dns_…` |
 | RW-43 | SMP down, hung, 500, half an answer, an HTML maintenance page with 200 | retried; a cached signed answer keeps traffic flowing meanwhile | `discovery::an_smp_that_is_down_…`, `discovery::while_the_receivers_smp_is_down_…` |
-| RW-44 | SMP answer signed outside the Peppol SMP CA | final | `discovery::an_smp_answer_signed_outside_…` |
+| RW-44 | SMP answer signed outside the Peppol SMP CA; by a certificate of that CA that has expired or was revoked | final; retried until it is renewed | `discovery::an_smp_answer_signed_outside_…`, `discovery::an_smp_whose_certificate_ran_out_…` |
 | RW-45 | PINT AE registered under `peppol-doctype-wildcard` with and without the `*` (both in production registrations of UAE access points) | found either way; a starred pattern matches whole `@` parts only (`…@ae-1*` does not match `…@ae-10`) | `peppol::smp::tests::urls_and_wildcards`, `discovery_live` (opt-in) |
 | RW-46 | the AE Tax Data Document registered under `peppol-doctype-wildcard` instead of the code list's `busdox-docid-qns` (one UAE access point) | not the identifier we look up for corner 5 | `peppol::smp::tests::urls_and_wildcards` |

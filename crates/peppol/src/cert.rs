@@ -81,6 +81,12 @@ impl Cert {
         self.parsed.tbs_certificate().issuer().to_string()
     }
 
+    /// The issuer as .NET and Windows write it: the most specific name first, `, ` between the names.
+    pub fn issuer_spaced(&self) -> String {
+        let names: Vec<String> = self.parsed.tbs_certificate().issuer().iter_rdn().map(|n| n.to_string()).collect();
+        names.into_iter().rev().collect::<Vec<_>>().join(", ")
+    }
+
     /// The subject's common name: a Peppol AP's or SMP's seat id (e.g. `PAE000123`).
     pub fn common_name(&self) -> Option<String> {
         const CN: der::asn1::ObjectIdentifier = der::asn1::ObjectIdentifier::new_unwrap("2.5.4.3");
@@ -101,6 +107,17 @@ impl Cert {
     /// The serial number in decimal, as XML-DSig `X509SerialNumber` writes it.
     pub fn serial_decimal(&self) -> String {
         decimal(self.parsed.tbs_certificate().serial_number().as_bytes())
+    }
+
+    /// The subject key identifier, or without that extension what RFC 5280 §4.2.1.2 makes it from (as WSS4J does).
+    pub fn subject_key_id(&self) -> Vec<u8> {
+        use sha1::Digest;
+        use x509_cert::ext::pkix::SubjectKeyIdentifier;
+        let tbs = self.parsed.tbs_certificate();
+        match tbs.get_extension::<SubjectKeyIdentifier>() {
+            Ok(Some((_, id))) => id.0.as_bytes().to_vec(),
+            _ => sha1::Sha1::digest(tbs.subject_public_key_info().subject_public_key.raw_bytes()).to_vec(),
+        }
     }
 
     pub fn public_key(&self) -> Result<PublicKey, CertError> {

@@ -1,4 +1,5 @@
-//! Fiscenvo-ASP the Peppol AS4 access point (POST /as4): one service of a scaled deployment (docs/DEPLOYMENT.md). Configuration from the
+//! Fiscenvo-ASP: the AS4 access point (POST /as4 for Peppol, POST /edelivery/as4 for eDelivery partners): one service of a
+//! scaled deployment (docs/DEPLOYMENT.md). Configuration from the
 //! environment (docs/CONFIGURATION.md); SIGTERM drains it.
 
 #[tokio::main]

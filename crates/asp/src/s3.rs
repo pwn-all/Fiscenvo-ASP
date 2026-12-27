@@ -131,7 +131,7 @@ impl Bucket {
         for (k, v) in headers.iter().filter(|(k, _)| *k != "host") {
             req = req.header(*k, *v);
         }
-        req.body(body).send().await.map_err(|e| S3Error::Unavailable(e.without_url().to_string()))
+        req.body(body).send().await.map_err(|e| S3Error::Unavailable(crate::net::why(e)))
     }
 
     fn status(res: &reqwest::Response, what: &str) -> Result<(), S3Error> {

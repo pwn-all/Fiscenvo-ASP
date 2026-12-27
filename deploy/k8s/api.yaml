@@ -1,4 +1,4 @@
-# asp-api: the client API (/v1): stateless; any replica serves any request (sessions, idempotency, rate limits and quotas are in PostgreSQL).
+# asp-api: the client API (/v1): stateless; any replica serves any request (idempotency, rate limits and quotas are in PostgreSQL; there are no sessions).
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -80,8 +80,10 @@ spec:
             failureThreshold: 3
           readinessProbe:
             httpGet: { path: /readyz, port: ops }
-            periodSeconds: 5
-            failureThreshold: 2
+            periodSeconds: 4
+            # /readyz answers within 5 s (READY_WITHIN), also while its query waits in the queue of a busy database.
+            timeoutSeconds: 6
+            failureThreshold: 3
           volumeMounts:
             - { name: ap-cert, mountPath: /run/secrets/asp/ap, readOnly: true }
             - { name: trust, mountPath: /run/secrets/asp/trust, readOnly: true }

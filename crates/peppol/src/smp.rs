@@ -276,16 +276,8 @@ pub fn service_group_xml(smp_base: &str, participant: &Id, doctypes: &[Id]) -> S
     )
 }
 
-/// A SignedServiceMetadata for one participant and document type, signed with the SMP's key
-/// (enveloped, C14N 1.0, RSA-SHA256), pointing at our AS4 endpoint for each process.
-pub fn signed_metadata_xml(
-    smp: &Credentials,
-    participant: &Id,
-    doctype: &Id,
-    processes: &[Id],
-    ap_url: &str,
-    ap_cert: &Cert,
-) -> String {
+/// A ServiceMetadata for one participant and document type, pointing at our AS4 endpoint for each process.
+pub fn service_metadata_xml(participant: &Id, doctype: &Id, processes: &[Id], ap_url: &str, ap_cert: &Cert) -> String {
     let procs: String = processes
         .iter()
         .map(|p| {
@@ -299,12 +291,27 @@ pub fn signed_metadata_xml(
             )
         })
         .collect();
-    let unsigned = format!(
-        "<smp:SignedServiceMetadata xmlns:smp=\"{SMP_NS}\" xmlns:id=\"{IDS_NS}\" xmlns:wsa=\"{WSA_NS}\"><smp:ServiceMetadata><smp:ServiceInformation><id:ParticipantIdentifier scheme=\"{}\">{}</id:ParticipantIdentifier><id:DocumentIdentifier scheme=\"{}\">{}</id:DocumentIdentifier><smp:ProcessList>{procs}</smp:ProcessList></smp:ServiceInformation></smp:ServiceMetadata></smp:SignedServiceMetadata>",
+    format!(
+        "<smp:ServiceMetadata xmlns:smp=\"{SMP_NS}\" xmlns:id=\"{IDS_NS}\" xmlns:wsa=\"{WSA_NS}\"><smp:ServiceInformation><id:ParticipantIdentifier scheme=\"{}\">{}</id:ParticipantIdentifier><id:DocumentIdentifier scheme=\"{}\">{}</id:DocumentIdentifier><smp:ProcessList>{procs}</smp:ProcessList></smp:ServiceInformation></smp:ServiceMetadata>",
         esc_attr(&participant.scheme),
         esc(&participant.value),
         esc_attr(&doctype.scheme),
         esc(&doctype.value)
+    )
+}
+
+/// The same signed with the SMP's key (enveloped, C14N 1.0, RSA-SHA256): a SignedServiceMetadata.
+pub fn signed_metadata_xml(
+    smp: &Credentials,
+    participant: &Id,
+    doctype: &Id,
+    processes: &[Id],
+    ap_url: &str,
+    ap_cert: &Cert,
+) -> String {
+    let unsigned = format!(
+        "<smp:SignedServiceMetadata xmlns:smp=\"{SMP_NS}\">{}</smp:SignedServiceMetadata>",
+        service_metadata_xml(participant, doctype, processes, ap_url, ap_cert)
     );
     let doc = Document::parse(&unsigned).expect("our own metadata parses");
     let digest = dsig::sha256(c14n::canonicalize(&doc, doc.root, Mode::Inclusive, None).as_bytes());
@@ -350,6 +357,54 @@ mod tests {
         assert_eq!(instant("2026-01-01\u{e9}"), None);
         assert!(!active(Some("2026-01-0\u{e9}x".into()), None, time::OffsetDateTime::now_utc()));
         assert!(instant("2026-01-01").is_some() && instant("2026-01-01+04:00").is_some());
+    }
+
+    /// A correctly signed answer to another question, of another time, or of another kind is no answer.
+    #[test]
+    fn signed_metadata_answers_only_what_was_asked() {
+        let (smp, ap) = (
+            crate::testpki::self_signed_credentials("PSM000001"),
+            crate::testpki::self_signed_credentials("POP000001"),
+        );
+        let (p, d) = (Id::participant("0235:1000000001"), Id::new("busdox-docid-qns", "urn:x::X##c::2.1"));
+        let process = Id::new("cenbii-procid-ubl", "urn:p");
+        let ask = |xml: &str, p: &Id, d: &Id, process: &Id, now: &str| {
+            read_signed_metadata(xml, p, d, process, &|_| Ok(()), now).map(|e| e.url).map_err(|e| e.0)
+        };
+        let xml = signed_metadata_xml(&smp, &p, &d, std::slice::from_ref(&process), "https://ap.test/as4", &ap.cert);
+        let now = "2026-12-16T10:00:00Z";
+        assert_eq!(ask(&xml, &p, &d, &process, now).unwrap(), "https://ap.test/as4");
+        let other = Id::new("x", "y");
+        for (answer, why) in [
+            (ask(&xml, &other, &d, &process, now), "another participant"),
+            (ask(&xml, &p, &other, &process, now), "another document type"),
+            (ask(&xml, &p, &d, &other, now), "no active AS4 endpoint"),
+            (ask(&xml, &p, &d, &process, "today"), "bad current time"),
+            (ask("<x/>", &p, &d, &process, now), "not a SignedServiceMetadata"),
+            (ask(&xml.replace("https://ap.test/as4", "https://evil.test/"), &p, &d, &process, now), "digest mismatch"),
+            (
+                ask(&format!("<s:SignedServiceMetadata xmlns:s=\"{SMP_NS}\"/>"), &p, &d, &process, now),
+                "must hold ServiceMetadata and one Signature",
+            ),
+            (
+                read_signed_metadata(&xml, &p, &d, &process, &|_| Err("stranger".into()), now)
+                    .map(|e| e.url)
+                    .map_err(|e| e.0),
+                "stranger",
+            ),
+        ] {
+            let e = answer.expect_err(why);
+            assert!(e.contains(why), "{why}: {e}");
+        }
+        assert_eq!(service_group_doctypes("<x/>").unwrap_err().0, "not a ServiceGroup");
+        // Dates without a zone are UTC; an endpoint is active from the first moment up to, not at, the last.
+        let (at, day) = (instant("2026-12-16T10:00:00").unwrap(), |s: &str| Some(s.to_string()));
+        assert_eq!(Some(at), instant(now));
+        assert!(
+            active(day(now), day("2026-12-17"), at)
+                && !active(None, day(now), at)
+                && !active(day("2026-12-17"), None, at)
+        );
     }
 
     #[test]

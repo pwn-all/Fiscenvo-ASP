@@ -2,6 +2,7 @@
 //! development), trusting certificates (Peppol PKI chain + CRL, cached), and sending one AS4 message.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use peppol::as4::{self, Response, UserMessage};
 use peppol::cert::Cert;
@@ -10,22 +11,36 @@ use peppol::smp;
 use serde::Deserialize;
 
 use crate::config::Directory;
+use crate::edelivery::Partner;
 use crate::{AppState, net};
 
 #[derive(Debug, Clone)]
 pub struct Endpoint {
     pub url: String,
     pub cert: Cert,
+    /// An access point outside Peppol (`edelivery::endpoint`).
+    pub partner: Option<Arc<Partner>>,
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum SendError {
     /// Worth retrying later (network, 5xx, DNS).
     #[error("{0}")]
     Transient(String),
+    /// The same, because `who` does not answer, or answers with an error of their own: an access point, an SMP, the SML's
+    /// DNS (as [`crate::jobs::answers`] knows them).
+    #[error("{why}")]
+    Silent { who: String, why: String },
     /// Retrying will not help (receiver not on Peppol, refused by the receiving AP).
     #[error("{0}")]
     Permanent(String),
+    /// The receiver is not on Peppol at all: as final as [`SendError::Permanent`].
+    #[error("{0}")]
+    Unregistered(String),
+    /// A certificate on the receiver's side is no good now: it has run out or was revoked, or its CA is no longer
+    /// trusted. Its operator's to mend: nothing is sent, and it is asked again later.
+    #[error("{0}")]
+    Lapsed(String),
     /// The receiving access point already has PEER_SEND_MAX_CONCURRENT messages from us in flight: later.
     #[error("the receiving access point is busy with our other messages")]
     Busy,
@@ -34,6 +49,13 @@ pub enum SendError {
     /// knows); the signed answer is the evidence.
     #[error("the receiving access point already has this message (EBMS:4001 DuplicateDetected)")]
     Duplicate(Box<Delivered>),
+}
+
+impl SendError {
+    /// Nothing is known: a cached answer may still serve, and the next attempt may get one.
+    pub fn is_passing(&self) -> bool {
+        matches!(self, SendError::Transient(_) | SendError::Silent { .. })
+    }
 }
 
 #[derive(Deserialize)]
@@ -67,7 +89,7 @@ impl Lookup {
                     };
                     out.insert(
                         participant.to_lowercase(),
-                        Endpoint { url: e.url, cert: Cert::from_pem(&pem).map_err(|e| e.to_string())? },
+                        Endpoint { url: e.url, cert: Cert::from_pem(&pem).map_err(|e| e.to_string())?, partner: None },
                     );
                 }
                 Ok(Lookup::Static(out))
@@ -106,20 +128,36 @@ pub use crate::revocation::{TrustError, trust};
 /// SMP answers are small; anything bigger is refused.
 const MAX_SMP_ANSWER: usize = 1024 * 1024;
 
-async fn get_text(st: &AppState, url: &str) -> Result<(u16, String), SendError> {
+/// What an SMP says at `url`; None when it does not know it (404).
+async fn get_text(st: &AppState, url: &str) -> Result<Option<String>, SendError> {
     let target =
         net::check_target(url, st.cfg.allow_private_network).map_err(|e| SendError::Permanent(format!("SMP: {e}")))?;
+    let silent = |why: String| SendError::Silent { who: smp_at(url), why };
     let http = st.http.client().map_err(SendError::Permanent)?;
-    let res = http.get(target).send().await.map_err(|e| SendError::Transient(format!("SMP: {}", e.without_url())))?;
-    let code = res.status().as_u16();
+    let res = http.get(target).send().await.map_err(|e| silent(format!("SMP: {}", net::why(e))))?;
     // Classify non-200 answers (in particular authoritative 404s) from the response headers before consuming
     // the body: an oversized or interrupted error page must never downgrade a 404 into a transient failure
     // that falls back to stale cached SMP metadata.
-    if code != 200 {
-        return Ok((code, String::new()));
-    }
-    let body = net::capped(res, MAX_SMP_ANSWER).await.map_err(|e| SendError::Transient(format!("SMP: {e}")))?;
-    Ok((code, String::from_utf8_lossy(&body).into_owned()))
+    let said = match res.status().as_u16() {
+        200 => {
+            let body = net::capped(res, MAX_SMP_ANSWER).await.map_err(|e| silent(format!("SMP: {e}")))?;
+            Some(String::from_utf8_lossy(&body).into_owned())
+        }
+        404 => None,
+        code => return Err(silent(format!("SMP answered HTTP {code}"))),
+    };
+    Ok(said)
+}
+
+/// The SML's DNS and the SMP at `url`, as [`crate::jobs::answers`] knows them.
+const SML: &str = "sml";
+fn smp_at(url: &str) -> String {
+    format!("smp:{}", reqwest::Url::parse(url).map(|u| u.authority().to_string()).unwrap_or_default())
+}
+
+/// Whether `who` is one of these, which are asked before the access point.
+pub(crate) fn is_lookup(who: &str) -> bool {
+    who == SML || who.starts_with("smp:")
 }
 
 /// The SMP the SML's DNS points `participant` at (BDXL U-NAPTR `Meta:SMP`); None when it is not registered or
@@ -130,12 +168,15 @@ pub async fn smp_of(st: &AppState, participant: &Id) -> Result<Option<String>, S
         return Err(SendError::Permanent(crate::sandbox::REFUSED.into()));
     }
     let Lookup::Sml { zone, resolver } = st.lookup.as_ref() else { return Ok(None) };
-    let name = smp::bdxl_name(participant, zone);
+    // The final dot: a resolver with search domains (every pod's) would else go on to `<name>.svc.cluster.local` when
+    // the SML's DNS fails, and its "no such name" would say that nobody is registered.
+    let name = format!("{}.", smp::bdxl_name(participant, zone));
     let answer = match resolver.lookup(name.as_str(), RecordType::NAPTR).await {
         Ok(a) => a,
         Err(e) if e.is_no_records_found() => return Ok(None),
-        Err(e) => return Err(SendError::Transient(format!("SML lookup: {e}"))),
+        Err(e) => return Err(SendError::Silent { who: SML.into(), why: format!("SML lookup: {e}") }),
     };
+    crate::jobs::answers(st, SML).await;
     for r in answer.answers() {
         if let RData::NAPTR(n) = &r.data
             && String::from_utf8_lossy(&n.services).eq_ignore_ascii_case("Meta:SMP")
@@ -159,7 +200,7 @@ pub async fn lookup(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) ->
     match st.lookup.as_ref() {
         Lookup::Static(table) => {
             let ep = table.get(&receiver.value.to_lowercase()).or_else(|| table.get("*")).cloned();
-            ep.ok_or_else(|| SendError::Permanent(format!("{} is not in the static directory", receiver.value)))
+            ep.ok_or_else(|| SendError::Unregistered(format!("{} is not in the static directory", receiver.value)))
         }
         Lookup::Sml { .. } => {
             let signed = signed_metadata(st, receiver, doctype, process).await?;
@@ -169,7 +210,7 @@ pub async fn lookup(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) ->
             let (st2, rt) = (st.clone(), tokio::runtime::Handle::current());
             let (receiver2, doctype2, process2) = (receiver.clone(), doctype.clone(), process.clone());
             let checked = tokio::task::spawn_blocking(move || {
-                let unavailable = std::cell::Cell::new(false);
+                let kind = std::cell::Cell::new(SendError::Permanent as fn(String) -> SendError);
                 let r = smp::read_signed_metadata(
                     &signed,
                     &receiver2,
@@ -177,21 +218,23 @@ pub async fn lookup(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) ->
                     &process2,
                     &|c| {
                         rt.block_on(trust(&st2, st2.smp_trust.as_ref(), c)).map_err(|e| {
-                            unavailable.set(matches!(e, TrustError::Unavailable(_)));
+                            // What the CA issued has run out or was revoked; the certificate of a stranger stays one.
+                            let issued = st2.smp_trust.as_ref().is_some_and(|s| s.issuer_of(c).is_some());
+                            kind.set(match e {
+                                TrustError::Unavailable(_) => SendError::Transient,
+                                TrustError::Untrusted(_) if issued => SendError::Lapsed,
+                                TrustError::Untrusted(_) => SendError::Permanent,
+                            });
                             format!("SMP signature: {e}")
                         })
                     },
                     &today(),
                 );
-                (r, unavailable.get())
+                r.map_err(|e| kind.get()(e.0))
             })
             .await
             .map_err(|e| SendError::Transient(format!("SMP verification task: {e}")))?;
-            let ep = match checked {
-                (Ok(ep), _) => ep,
-                (Err(e), true) => return Err(SendError::Transient(e.0)),
-                (Err(e), false) => return Err(SendError::Permanent(e.0)),
-            };
+            let ep = checked?;
             if st.cfg.stage == crate::config::Stage::Production && !ep.url.starts_with("https://") {
                 return Err(SendError::Permanent(format!(
                     "the receiver's SMP publishes a non-https endpoint {}",
@@ -200,7 +243,7 @@ pub async fn lookup(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) ->
             }
             net::check_target(&ep.url, st.cfg.allow_private_network)
                 .map_err(|e| SendError::Permanent(format!("the receiver's SMP publishes an unusable endpoint: {e}")))?;
-            Ok(Endpoint { url: ep.url, cert: ep.cert })
+            Ok(Endpoint { url: ep.url, cert: ep.cert, partner: None })
         }
     }
 }
@@ -219,18 +262,13 @@ pub async fn registrations(st: &AppState, receiver: &Id) -> Result<(String, Vec<
     }
     let e = st
         .cache
-        .get_or_fetch_if(
-            &st.db,
-            &group_key(receiver),
-            |err| matches!(err, SendError::Transient(_)),
-            || async {
-                let now = crate::now_secs();
-                let (smp, types) = registrations_live(st, receiver).await?;
-                let types: Vec<String> = types.iter().map(Id::uri).collect();
-                let value = serde_json::to_vec(&(smp, types)).map_err(|e| SendError::Transient(e.to_string()))?;
-                Ok::<_, SendError>(crate::cache::Entry::new(value, now + ttl, now + 2 * ttl))
-            },
-        )
+        .get_or_fetch_if(&st.db, &group_key(receiver), SendError::is_passing, || async {
+            let now = crate::now_secs();
+            let (smp, types) = registrations_live(st, receiver).await?;
+            let types: Vec<String> = types.iter().map(Id::uri).collect();
+            let value = serde_json::to_vec(&(smp, types)).map_err(|e| SendError::Transient(e.to_string()))?;
+            Ok::<_, SendError>(crate::cache::Entry::new(value, now + ttl, now + 2 * ttl))
+        })
         .await?;
     let (smp, types): (String, Vec<String>) = serde_json::from_slice(&e.value)
         .map_err(|_| SendError::Transient("unreadable cached SMP service group".into()))?;
@@ -248,17 +286,27 @@ fn metadata_key(receiver: &Id, doctype: &Id, process: &Id) -> String {
 async fn registrations_live(st: &AppState, receiver: &Id) -> Result<(String, Vec<Id>), SendError> {
     let smp_url = smp_of(st, receiver)
         .await?
-        .ok_or_else(|| SendError::Permanent(format!("{} is not registered in the Peppol SML", receiver.value)))?;
-    let (code, group) = get_text(st, &smp::service_group_url(&smp_url, receiver)).await?;
-    if code == 404 {
-        return Err(SendError::Permanent(format!("{} is unknown to its SMP", receiver.value)));
-    }
-    if code != 200 {
-        return Err(SendError::Transient(format!("SMP answered HTTP {code}")));
-    }
-    let registered = smp::service_group_doctypes(&group)
-        .map_err(|e| SendError::Transient(format!("unusable SMP answer: {}", e.0)))?;
+        .ok_or_else(|| SendError::Unregistered(format!("{} is not registered in the Peppol SML", receiver.value)))?;
+    let registered = service_group(st, &smp_url, receiver)
+        .await?
+        .ok_or_else(|| SendError::Permanent(format!("{} is unknown to its SMP", receiver.value)))?;
     Ok((smp_url, registered))
+}
+
+/// The document types an SMP lists for `receiver`; None when it does not know it.
+async fn service_group(st: &AppState, smp_url: &str, receiver: &Id) -> Result<Option<Vec<Id>>, SendError> {
+    let url = smp::service_group_url(smp_url, receiver);
+    let group = get_text(st, &url).await?.map(|group| smp::service_group_doctypes(&group)).transpose();
+    let types =
+        group.map_err(|e| SendError::Silent { who: smp_at(&url), why: format!("unusable SMP answer: {}", e.0) })?;
+    crate::jobs::answers(st, &smp_at(&url)).await;
+    Ok(types)
+}
+
+/// The document types the network lists for `receiver` now, past the cache; none when it is not registered.
+pub(crate) async fn registered_now(st: &AppState, receiver: &Id) -> Result<Vec<Id>, SendError> {
+    let Some(smp_url) = smp_of(st, receiver).await? else { return Ok(vec![]) };
+    Ok(service_group(st, &smp_url, receiver).await?.unwrap_or_default())
 }
 
 /// The receiver's signed SMP metadata for this document type and process: from the caches (shared by every
@@ -270,12 +318,13 @@ async fn signed_metadata(st: &AppState, receiver: &Id, doctype: &Id, process: &I
         let (smp_url, registered) = registrations(st, receiver).await?;
         let chosen = smp::best_match(doctype, &registered)
             .ok_or_else(|| SendError::Permanent(format!("{} cannot receive {}", receiver.value, doctype.value)))?;
-        let (code, signed) = get_text(st, &smp::service_metadata_url(&smp_url, receiver, &chosen)).await?;
-        if code == 404 {
-            return Err(SendError::Permanent(format!("{} cannot receive {}", receiver.value, doctype.value)));
-        }
-        if code != 200 {
-            return Err(SendError::Transient(format!("SMP metadata answered HTTP {code}")));
+        let url = smp::service_metadata_url(&smp_url, receiver, &chosen);
+        let signed = get_text(st, &url).await?;
+        let signed = signed
+            .ok_or_else(|| SendError::Permanent(format!("{} cannot receive {}", receiver.value, doctype.value)))?;
+        // (Not a maintenance page; whether it is what it says is seen with every use.)
+        if signed.contains("SignedServiceMetadata") {
+            crate::jobs::answers(st, &smp_at(&url)).await;
         }
         Ok(signed)
     };
@@ -284,15 +333,10 @@ async fn signed_metadata(st: &AppState, receiver: &Id, doctype: &Id, process: &I
     }
     let e = st
         .cache
-        .get_or_fetch_if(
-            &st.db,
-            &metadata_key(receiver, doctype, process),
-            |err| matches!(err, SendError::Transient(_)),
-            || async {
-                let now = crate::now_secs();
-                fetch().await.map(|x| crate::cache::Entry::new(x.into_bytes(), now + ttl, now + 2 * ttl))
-            },
-        )
+        .get_or_fetch_if(&st.db, &metadata_key(receiver, doctype, process), SendError::is_passing, || async {
+            let now = crate::now_secs();
+            fetch().await.map(|x| crate::cache::Entry::new(x.into_bytes(), now + ttl, now + 2 * ttl))
+        })
         .await?;
     String::from_utf8(e.value.to_vec()).map_err(|_| SendError::Transient("unreadable cached SMP answer".into()))
 }
@@ -329,19 +373,19 @@ pub(crate) fn digests_json(ref_digests: &[(String, String)]) -> Option<serde_jso
     if ref_digests.is_empty() { None } else { serde_json::to_value(ref_digests).ok() }
 }
 
-/// The receiver's access point, its certificate trusted. Before a final refusal, and when the certificate it names
-/// has expired, the cached SMP answers are dropped and the SMP asked again once: a receiver that replaced its
-/// certificate (revoked, expired, or rotated early) or changed its registrations publishes the new one at once,
-/// and a cached answer must neither fail its invoices for good nor hold them until the cache expires.
+/// The receiver's access point, its certificate trusted. Before a final refusal, and when a certificate has lapsed, the
+/// cached SMP answers are dropped and the SMP asked again once: a receiver that replaced its certificate (revoked,
+/// expired, or rotated early) or changed its registrations publishes the new one at once, and a cached answer must
+/// neither fail its invoices for good nor hold them until the cache expires.
 pub async fn resolve(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) -> Result<Endpoint, SendError> {
     match resolve_once(st, receiver, doctype, process).await {
-        Err((_, true))
+        Err(SendError::Permanent(_) | SendError::Unregistered(_) | SendError::Lapsed(_))
             if matches!(st.lookup.as_ref(), Lookup::Sml { .. }) && !st.cfg.cluster.smp_lookup_cache.is_zero() =>
         {
             forget_smp(st, receiver, doctype, process).await;
-            resolve_once(st, receiver, doctype, process).await.map_err(|(e, _)| e)
+            resolve_once(st, receiver, doctype, process).await
         }
-        r => r.map_err(|(e, _)| e),
+        r => r,
     }
 }
 
@@ -351,6 +395,17 @@ async fn forget_smp(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) {
     st.cache.forget(&st.db, &group_key(receiver)).await;
 }
 
+/// [`lookup`] with what the SMP says now.
+pub(crate) async fn lookup_fresh(
+    st: &AppState,
+    receiver: &Id,
+    doctype: &Id,
+    process: &Id,
+) -> Result<Endpoint, SendError> {
+    forget_smp(st, receiver, doctype, process).await;
+    lookup(st, receiver, doctype, process).await
+}
+
 /// Marks the cached SMP answers due for a refresh without deleting them: the next lookup asks the SMP again, and
 /// still serves the cached answer via stale-if-error if the SMP is down too.
 async fn stale_smp(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) {
@@ -358,39 +413,21 @@ async fn stale_smp(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) {
     st.cache.stale(&st.db, &group_key(receiver)).await;
 }
 
-/// The endpoint, or why not and whether a newer SMP answer could change that.
-async fn resolve_once(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) -> Result<Endpoint, (SendError, bool)> {
-    let ep = lookup(st, receiver, doctype, process).await.map_err(|e| {
-        let stale = matches!(e, SendError::Permanent(_));
-        (e, stale)
-    })?;
-    // An expired (or not yet valid) certificate is its operator's slip, mended by renewing it and updating the
-    // SMP: retried for days, not a final refusal of the invoice.
+async fn resolve_once(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) -> Result<Endpoint, SendError> {
+    let ep = lookup(st, receiver, doctype, process).await?;
+    // A certificate that is expired, not yet valid, revoked or of a CA no longer trusted (on 1 April 2026 all those of
+    // the old Peppol CA) is mended by renewing it and updating the SMP: retried for days, not a final refusal of the
+    // invoice.
     if let Some(m) = outside_validity(&ep.cert) {
-        return Err((
-            SendError::Transient(format!("receiver AP certificate {m}; retrying until its operator renews it")),
-            true,
-        ));
+        return Err(SendError::Lapsed(format!("receiver AP certificate {m}; retrying until its operator renews it")));
     }
     trust(st, st.ap_trust.as_ref(), &ep.cert).await.map_err(|e| match e {
-        TrustError::Untrusted(m) => (SendError::Permanent(format!("receiver AP certificate: {m}")), true),
-        TrustError::Unavailable(m) => (SendError::Transient(format!("receiver AP certificate: {m}")), false),
+        TrustError::Untrusted(m) => {
+            SendError::Lapsed(format!("receiver AP certificate: {m}; retrying until its operator replaces it"))
+        }
+        TrustError::Unavailable(m) => SendError::Transient(format!("receiver AP certificate: {m}")),
     })?;
     Ok(ep)
-}
-
-/// Sends an SBD to `receiver` over AS4 and checks the signed receipt.
-pub async fn send(
-    st: &AppState,
-    key: (uuid::Uuid, &str),
-    sender: &Id,
-    receiver: &Id,
-    doctype: &Id,
-    process: &Id,
-    sbd: Vec<u8>,
-) -> Result<Delivered, SendError> {
-    let ep = resolve(st, receiver, doctype, process).await?;
-    post(st, key, &ep, sender, receiver, doctype, process, sbd).await
 }
 
 fn acceptance_ctx(key: (uuid::Uuid, &str)) -> String {
@@ -542,7 +579,7 @@ pub(crate) async fn record_acceptance(
 }
 
 /// Why `cert` cannot be used now (expired, not yet valid), if so.
-fn outside_validity(cert: &Cert) -> Option<String> {
+pub(crate) fn outside_validity(cert: &Cert) -> Option<String> {
     let (from, to) = cert.validity();
     let now = crate::now_secs();
     let when = |t: u64| {
@@ -555,6 +592,13 @@ fn outside_validity(cert: &Cert) -> Option<String> {
     } else {
         None
     }
+}
+
+/// How long a message of so many bytes may take: HTTP_TIMEOUT_SECS, and what 100 KB/s need for its size (a line across
+/// the world that loses 1 % of its packets). A hung receiver of a big one holds its slot that much longer.
+/// With the default settings 20 MiB fit into the time that `jobs::run_one` gives a job.
+fn allowed(st: &AppState, bytes: usize) -> std::time::Duration {
+    st.cfg.http_timeout + std::time::Duration::from_micros(10 * bytes as u64)
 }
 
 /// Largest answer read from a receiving access point (a signal message is a few kilobytes).
@@ -604,19 +648,27 @@ where
     crate::sandbox::guard(st, key.0).await.map_err(PostError::Send)?;
     let target = net::check_target(&ep.url, st.cfg.allow_private_network)
         .map_err(|e| PostError::Send(SendError::Permanent(format!("AS4 endpoint: {e}"))))?;
+    let (service, action) = match &ep.partner {
+        Some(p) => p.collaboration(doctype, process),
+        None => (process.clone(), doctype.uri()),
+    };
     let meta = UserMessage {
         message_id: format!("{}@{}", uuid::Uuid::new_v5(&key.0, key.1.as_bytes()), st.cfg.message_domain),
         timestamp: as4::now(),
         conversation_id: uuid::Uuid::new_v4().to_string(),
         from_party: String::new(),
         to_party: String::new(),
-        service: process.value.clone(),
-        service_type: process.scheme.clone(),
-        action: doctype.uri(),
+        service: service.value,
+        service_type: service.scheme,
+        action,
         original_sender: sender.clone(),
         final_recipient: receiver.clone(),
     };
-    let creds = st.ap_creds().map_err(|e| PostError::Send(SendError::Transient(e)))?;
+    let creds = match &ep.partner {
+        Some(p) => p.creds(st),
+        None => st.ap_creds(),
+    }
+    .map_err(|e| PostError::Send(SendError::Transient(e)))?;
     // Signing with an expired certificate only earns refusals (a signed one would fail the document for good):
     // wait for the operator to rotate it (asp_certificate_expiry_seconds alerts before this happens).
     if let Some(m) = outside_validity(&creds.cert) {
@@ -625,13 +677,16 @@ where
             "our access point certificate {m}; renew it (docs/OPERATIONS.md)"
         ))));
     }
-    let peer = ep.cert.common_name().unwrap_or_default();
+    let peer = match &ep.partner {
+        Some(p) => p.peer(),
+        None => ep.cert.common_name().unwrap_or_default(),
+    };
     // Cluster-wide: at most PEER_SEND_MAX_CONCURRENT messages to one access point at once.
     let _slot = crate::limits::acquire(
         st,
         &format!("send:{peer}"),
         st.cfg.cluster.peer_send_max_concurrent,
-        st.cfg.http_timeout + std::time::Duration::from_secs(30),
+        allowed(st, sbd.len()) + std::time::Duration::from_secs(30),
     )
     .await
     .map_err(|e| PostError::Send(SendError::Transient(format!("quota: {e}"))))?
@@ -640,10 +695,14 @@ where
     let cert = ep.cert.clone();
     let domain = st.cfg.message_domain.clone();
     let built = std::time::Instant::now();
-    let sent = tokio::task::spawn_blocking(move || as4::build_user_message(&creds, &cert, &meta, &sbd, &domain))
-        .await
-        .map_err(|e| PostError::Send(SendError::Transient(e.to_string())))?
-        .map_err(|e| PostError::Send(SendError::Permanent(e)))?;
+    let partner = ep.partner.clone();
+    let sent = tokio::task::spawn_blocking(move || {
+        let pmode = partner.as_ref().map_or(&as4::PEPPOL, |p| &p.pmode);
+        as4::build_user_message_in(pmode, &creds, &cert, &meta, &sbd, &domain)
+    })
+    .await
+    .map_err(|e| PostError::Send(SendError::Transient(e.to_string())))?
+    .map_err(|e| PostError::Send(SendError::Permanent(e)))?;
     st.metrics.as4_build_latency.observe(built.elapsed().as_secs_f64());
     let ref_digests = encode_digests(&sent.digests);
     let http = st.http.client().map_err(|e| PostError::Send(SendError::Permanent(e)))?;
@@ -655,15 +714,18 @@ where
         req = req.header("traceparent", tp);
     }
     // Every failed attempt counts (asp_as4_send_failed_total), the unreachable and half-answering peers too.
+    let who = format!("ap:{peer}");
+    let silent = |why: String| SendError::Silent { who: who.clone(), why };
     let failed = |m: String| {
         crate::metrics::inc(&st.metrics.as4_send_failed);
-        PostError::Send(SendError::Transient(m))
+        PostError::Send(silent(m))
     };
     let res = req
+        .timeout(allowed(st, sent.body.len()))
         .body(sent.body.clone())
         .send()
         .await
-        .map_err(|e| failed(format!("AS4 POST {}: {}", ep.url, e.without_url())))?;
+        .map_err(|e| failed(format!("AS4 POST {}: {}", ep.url, net::why(e))))?;
     let status = res.status();
     let ct = res.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let body = net::capped(res, MAX_AS4_ANSWER)
@@ -700,9 +762,11 @@ where
             }
             crate::metrics::inc(&st.metrics.as4_sent);
             st.metrics.send_latency.observe(started.elapsed().as_secs_f64());
+            crate::jobs::answers(st, &who).await;
             Ok(delivered)
         }
         Ok(Response::Error { code, signed: true, .. }) if code == "EBMS:4001" => {
+            crate::jobs::answers(st, &who).await;
             Err(PostError::Send(SendError::Duplicate(Box::new(Delivered {
                 message_id: meta_id,
                 receipt: String::from_utf8_lossy(&body).into_owned(),
@@ -726,9 +790,9 @@ where
             // Only a signed refusal of this very message is final, and only when sending again cannot help and
             // we have not already recorded a verified signed Receipt for this transmission.
             Err(PostError::Send(if !signed {
-                SendError::Transient(format!("{m} (unsigned)"))
+                silent(format!("{m} (unsigned)"))
             } else if as4::EbmsError::retriable(&code, &detail) {
-                SendError::Transient(m)
+                silent(m)
             } else {
                 match is_accepted(st, key).await {
                     Ok(true) => SendError::Transient(format!(
@@ -742,9 +806,6 @@ where
                 }
             }))
         }
-        Err(e) => {
-            crate::metrics::inc(&st.metrics.as4_send_failed);
-            Err(PostError::Send(SendError::Transient(format!("unusable AS4 answer (HTTP {status}): {e}"))))
-        }
+        Err(e) => Err(failed(format!("unusable AS4 answer (HTTP {status}): {e}"))),
     }
 }

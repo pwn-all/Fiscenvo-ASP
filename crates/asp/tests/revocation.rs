@@ -16,7 +16,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use common::*;
 use fiscenvo_asp::config::{Config, RevocationMethod};
-use fiscenvo_asp::transport::{TrustError, trust};
+use fiscenvo_asp::transport::{self, SendError, TrustError, trust};
 use fiscenvo_asp::{AppState, revocation};
 use peppol::cert::{Cert, Credentials};
 use peppol::testpki::{OcspOptions, TestCa, TestStatus};
@@ -163,6 +163,19 @@ async fn unusable_ocsp_answers_are_never_trusted_or_cached_and_the_crl_takes_ove
     let calls = r.ocsp_calls.load(Ordering::SeqCst);
     check(&env.st, &cert(&r, 14, Some(&format!("{ocsp}?case=13")), Some(&crl))).await.unwrap();
     assert_eq!(r.ocsp_calls.load(Ordering::SeqCst), calls);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_receiver_whose_certificate_was_revoked_is_waited_for() {
+    let (r, ocsp, _) = responder().await;
+    *r.ocsp.lock().unwrap() = Ocsp::Revoked;
+    let mut env = need_db!(setup_with("rev_receiver", with_ca(&r.ca, BOTH())).await);
+    let endpoint = transport::Endpoint { url: env.as4.clone(), cert: cert(&r, 15, Some(&ocsp), None), partner: None };
+    env.st.lookup = Arc::new(transport::Lookup::Static([(BUYER.to_string(), endpoint)].into()));
+    let h = invoice_header(SELLER, BUYER, "x");
+    let e = transport::resolve(&env.st, &h.receiver, &h.document_type, &h.process).await.unwrap_err();
+    assert!(matches!(&e, SendError::Lapsed(why) if why.contains("revoked")), "{e:?}");
+    assert!(matches!(e.into(), fiscenvo_asp::jobs::Outcome::Retry(_)), "retried until its operator replaces it");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
