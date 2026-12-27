@@ -579,3 +579,23 @@ async fn states(w: &World) -> Vec<(String, String)> {
         .await
         .unwrap()
 }
+
+/// Each country has a corner 5 of its own: that Slovakia's answers says nothing about Oman's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_authority_that_answers_makes_no_other_authoritys_reports_due() {
+    let w = need_db!(world("c5_wake").await);
+    let waiting = [
+        w.accepted(&omani().document(Kind::Invoice, 1).unwrap()).await,
+        w.accepted(&SLOVAK.document(Kind::Invoice, 1).unwrap()).await,
+    ];
+    let wait = "UPDATE jobs SET attempts = 3, lease = gen_random_uuid(), run_at = now() + interval '1 hour' WHERE kind = 'report'";
+    sqlx::query(wait).execute(&w.env.st.db).await.unwrap();
+    let next = w.accepted(&SLOVAK.document(Kind::Invoice, 2).unwrap()).await;
+    fiscenvo_asp::jobs::run_due(&w.env.st).await.unwrap();
+    let mut due = vec![];
+    for id in waiting.iter().chain([&next]) {
+        let sql = "SELECT done_at IS NOT NULL OR run_at <= now() FROM jobs WHERE kind = 'report' AND ref_id = $1::uuid";
+        due.push(sqlx::query_scalar::<_, bool>(sql).bind(id).fetch_one(&w.env.st.db).await.unwrap());
+    }
+    assert_eq!(due, [false, true, true]);
+}

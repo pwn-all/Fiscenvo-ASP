@@ -10,6 +10,7 @@
 //! as a dead letter with its last error).
 
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,11 @@ pub enum Outcome {
     Fail(String),
     /// Not this worker's turn (a concurrency quota is full): run again after this long, no attempt counted.
     Defer(Duration),
+    /// The other side answered properly: not yet. Run again after this long; a row of failures before it is over (the
+    /// attempts start again), or what waits for weeks would fail of passing errors.
+    NotYet(Duration),
+    /// A failed attempt whose receiver says when to come back: not sooner, whatever else gets through to it.
+    RetryAfter(String, Duration),
     /// Another worker holds the job now (this worker's lease expired): record nothing.
     LeaseLost,
 }
@@ -125,9 +131,14 @@ pub(crate) fn db<E: std::fmt::Display + 'static>(e: E) -> Outcome {
 }
 
 pub fn backoff(attempt: i32) -> Duration {
-    let base = 30u64.saturating_mul(1u64 << attempt.clamp(0, 20) as u32).min(6 * 3600);
+    let base = shortest(attempt);
     let jitter = u64::from(crate::crypto::random_bytes::<2>()[0]) * base / 1024;
     Duration::from_secs(base + jitter)
+}
+
+/// [`backoff`] without its jitter.
+fn shortest(attempt: i32) -> u64 {
+    30u64.saturating_mul(1u64 << attempt.clamp(0, 20) as u32).min(6 * 3600)
 }
 
 /// A claimed job: `lease` is the fencing token of this claim.
@@ -189,10 +200,14 @@ pub const KNOWN_JOB_KINDS: &[&str] = &[
 ];
 
 /// Those of them this worker takes: with no tax authority to report to (a rollout that is turning one on) the reports
-/// wait for a worker that knows it.
+/// wait for a worker that knows it, and so do MyInvois's clearances and IRAS's submissions.
 fn job_kinds(st: &AppState) -> Vec<&'static str> {
     let reports = st.cfg.reports();
-    let taken = |k: &&str| (reports || !k.starts_with("report")) && (st.cfg.iras.is_some() || *k != "iras");
+    let taken = |k: &&str| match *k {
+        "clear" => st.cfg.myinvois.is_some(),
+        "iras" => st.cfg.iras.is_some(),
+        k => reports || !k.starts_with("report"),
+    };
     KNOWN_JOB_KINDS.iter().copied().filter(taken).collect()
 }
 
@@ -307,6 +322,19 @@ async fn abandoned(st: &AppState) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
+/// Between the claims: ends what [`abandoned`] finds, and asks whether any job waits for a receiver to come back, so that
+/// a success looks for them ([`recovered`]) only then.
+async fn housekeeping(st: &AppState) -> Result<(), sqlx::Error> {
+    abandoned(st).await?;
+    let waiting: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM jobs WHERE done_at IS NULL AND lease IS NOT NULL AND run_at > now())",
+    )
+    .fetch_one(&st.db)
+    .await?;
+    st.metrics.jobs_waiting.store(waiting, Ordering::Relaxed);
+    Ok(())
+}
+
 /// Aborts a spawned task when dropped (a job whose runner is cancelled must not keep running unseen).
 struct AbortOnDrop(tokio::task::AbortHandle);
 
@@ -380,12 +408,12 @@ pub async fn worker(st: AppState, mut stop: tokio::sync::watch::Receiver<bool>) 
     let slots = Arc::new(tokio::sync::Semaphore::new(c.worker_concurrency));
     let held: Arc<Mutex<HashMap<i64, Uuid>>> = Default::default();
     let mut running = tokio::task::JoinSet::new();
-    let mut housekeeping = Instant::now() - Duration::from_secs(3600);
+    let mut kept = Instant::now() - Duration::from_secs(3600);
     while !*stop.borrow() {
         while running.try_join_next().is_some() {}
-        if housekeeping.elapsed() > Duration::from_secs(10) {
-            housekeeping = Instant::now();
-            if let Err(e) = answered(c.job_lease, abandoned(&st)).await {
+        if kept.elapsed() > Duration::from_secs(10) {
+            kept = Instant::now();
+            if let Err(e) = answered(c.job_lease, housekeeping(&st)).await {
                 tracing::error!(error = %e, "job queue");
             }
         }
@@ -439,7 +467,7 @@ pub async fn worker(st: AppState, mut stop: tokio::sync::watch::Receiver<bool>) 
 
 /// Claims and runs one batch to the end (tests and tools); returns how many jobs ran.
 pub async fn run_due(st: &AppState) -> Result<usize, sqlx::Error> {
-    abandoned(st).await?;
+    housekeeping(st).await?;
     let jobs = claim(st, st.cfg.cluster.worker_batch).await?;
     let n = jobs.len();
     let mut set = tokio::task::JoinSet::new();
@@ -455,6 +483,12 @@ pub async fn run_due(st: &AppState) -> Result<usize, sqlx::Error> {
 /// effects were recorded is done already (see [`fence_done`]), whatever this worker heard back.
 async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::Error> {
     let (id, kind) = (job.id, job.kind.as_str());
+    let (outcome, asked) = match outcome {
+        Outcome::RetryAfter(msg, after) => (Outcome::Retry(msg), Some(after)),
+        outcome => (outcome, None),
+    };
+    // A wait that was asked for, by us or by the other side, gives the lease up; a job backing off after a failure keeps
+    // its last one: that is what `recovered` wakes.
     match outcome {
         Outcome::LeaseLost => {
             crate::metrics::inc(&st.metrics.leases_lost);
@@ -469,16 +503,20 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
             .execute(&st.db)
             .await?;
             crate::metrics::inc(&st.metrics.jobs_done);
-            if job.attempts > 1 {
+            // The simulated network of a sandbox says nothing about the real one; its webhooks are real.
+            if (job.attempts > 1 || st.metrics.jobs_waiting.load(Ordering::Relaxed))
+                && (!job.sandbox || kind == "webhook")
+            {
                 recovered(st, job).await?;
             }
         }
-        Outcome::Defer(after) => {
+        Outcome::Defer(after) | Outcome::NotYet(after) => {
             crate::metrics::inc(&st.metrics.jobs_deferred);
-            sqlx::query("UPDATE jobs SET run_at = now() + make_interval(secs => $3), locked_until = NULL, attempts = greatest(attempts - 1, 0) WHERE id = $1 AND lease = $2 AND done_at IS NULL")
+            sqlx::query("UPDATE jobs SET run_at = now() + make_interval(secs => $3), locked_until = NULL, lease = NULL, attempts = $4 WHERE id = $1 AND lease = $2 AND done_at IS NULL")
                 .bind(id)
                 .bind(job.lease)
                 .bind(after.as_secs_f64())
+                .bind(if matches!(outcome, Outcome::NotYet(_)) { 0 } else { (job.attempts - 1).max(0) })
                 .execute(&st.db)
                 .await?;
         }
@@ -486,16 +524,18 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
             crate::metrics::inc(&st.metrics.jobs_failed);
             crate::metrics::inc(&st.metrics.jobs_retried);
             tracing::warn!(job = id, kind, attempts = job.attempts, error = %msg, "job will be retried");
-            let delay = backoff(job.attempts - 1).as_secs_f64();
-            sqlx::query("UPDATE jobs SET run_at = now() + make_interval(secs => $3), locked_until = NULL, last_error = $4 WHERE id = $1 AND lease = $2 AND done_at IS NULL")
+            let delay = backoff(job.attempts - 1).max(asked.unwrap_or_default()).as_secs_f64();
+            sqlx::query("UPDATE jobs SET run_at = now() + make_interval(secs => $3), locked_until = NULL, last_error = $4, lease = CASE WHEN $5 THEN lease END WHERE id = $1 AND lease = $2 AND done_at IS NULL")
                 .bind(id)
                 .bind(job.lease)
                 .bind(delay)
                 .bind(&msg)
+                .bind(asked.is_none())
                 .execute(&st.db)
                 .await?;
+            st.metrics.jobs_waiting.store(true, Ordering::Relaxed);
         }
-        Outcome::Retry(msg) | Outcome::Fail(msg) => {
+        Outcome::Retry(msg) | Outcome::RetryAfter(msg, _) | Outcome::Fail(msg) => {
             crate::metrics::inc(&st.metrics.jobs_failed);
             let mut tx = st.db.begin().await?;
             let held: Option<(i64,)> =
@@ -549,32 +589,68 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
     Ok(())
 }
 
-/// A retry succeeded: the receiver it waited for answers again (the receiving access point, corner 5, a tax authority's
-/// service, the client's webhook endpoint). Its other jobs backing off after the same outage are due now, so the backlog
-/// drains at once instead of over the next hours of backoff. (The concurrency quota per receiving access
-/// point still paces them.)
+/// So often the success of another job makes a waiting one due. Each time is on top of its own attempts, which stay for the
+/// backoff: a document whose own trouble is not the receiver's must not lose days of attempts to its neighbours' successes.
+const WOKEN_AT_MOST: i32 = 3;
+
+/// A job succeeded: its receiver answers (the access point, corner 5, a tax authority's service, the webhook endpoint). The
+/// next two jobs that back off from the same one are due now, and each of them that gets through brings two more: a backlog
+/// drains within moments, while a receiver that comes back weak is not knocked over by all of it at once.
 async fn recovered(st: &AppState, job: &Job) -> Result<(), sqlx::Error> {
+    let budgets = [
+        pipeline::JOB_SEND,
+        pipeline::JOB_CLEAR,
+        pipeline::JOB_REPORT,
+        pipeline::JOB_REPORT_WITHDRAW,
+        pipeline::JOB_IRAS,
+        pipeline::JOB_MLS,
+        pipeline::JOB_WEBHOOK,
+    ];
+    let Some((_, budget)) = budgets.into_iter().find(|(kind, _)| *kind == job.kind) else { return Ok(()) };
     let woken = sqlx::query(
-        "UPDATE jobs j SET run_at = now()
-         WHERE j.kind = $1 AND j.done_at IS NULL AND j.attempts > 0 AND j.run_at > now() AND j.id <> $2
-           AND CASE $1
-                 WHEN 'send' THEN EXISTS (SELECT 1 FROM documents d JOIN documents me ON me.id = $3
-                                          WHERE d.id = j.ref_id AND d.peer_ap = me.peer_ap)
-                 WHEN 'webhook' THEN j.client_id = (SELECT client_id FROM jobs WHERE id = $2)
-                 -- MyInvois lets us in for one taxpayer at a time.
-                 WHEN 'clear' THEN EXISTS (SELECT 1 FROM clearances c JOIN clearances me ON me.document_id = $3
-                                           WHERE c.document_id = j.ref_id AND c.tax_id = me.tax_id)
-                 ELSE $1 IN ('report', 'report_withdraw', 'iras')
-               END",
+        "WITH me AS (
+             SELECT (SELECT client_id FROM jobs WHERE id = $2) AS client_id,
+                    (SELECT partner_id FROM webhook_events WHERE id = $3) AS partner_id,
+                    (SELECT tax_id FROM clearances WHERE document_id = $3) AS tax_id,
+                    (SELECT peer_ap FROM documents WHERE id = $3) AS peer_ap,
+                    (SELECT split_part(CASE direction WHEN 'outbound' THEN sender ELSE receiver END, ':', 1)
+                       FROM documents WHERE id = $3) AS reporter
+         ),
+         picked AS (
+             SELECT j.id FROM jobs j, me
+              WHERE j.kind = $1 AND j.priority = $4 AND j.done_at IS NULL AND j.lease IS NOT NULL AND j.run_at > now()
+                AND j.max_attempts < $5
+                AND CASE $1
+                      -- Those without an access point waited for the network's directory, which has answered.
+                      WHEN 'send' THEN EXISTS (SELECT 1 FROM documents d WHERE d.id = j.ref_id
+                                                  AND (d.peer_ap = me.peer_ap OR d.peer_ap IS NULL))
+                      WHEN 'mls' THEN EXISTS (SELECT 1 FROM documents d WHERE d.id = j.ref_id AND d.peer_ap = me.peer_ap)
+                      -- A partner's events are about its clients, and go to the partner.
+                      WHEN 'webhook' THEN (j.client_id = me.client_id OR me.partner_id IS NOT NULL)
+                                          AND EXISTS (SELECT 1 FROM webhook_events e WHERE e.id = j.ref_id
+                                                         AND e.partner_id IS NOT DISTINCT FROM me.partner_id)
+                      -- MyInvois lets us in for one taxpayer at a time.
+                      WHEN 'clear' THEN EXISTS (SELECT 1 FROM clearances c WHERE c.document_id = j.ref_id AND c.tax_id = me.tax_id)
+                      WHEN 'iras' THEN true
+                      -- Each country has its own corner 5.
+                      ELSE EXISTS (SELECT 1 FROM documents d WHERE d.id = j.ref_id
+                                      AND split_part(CASE d.direction WHEN 'outbound' THEN d.sender ELSE d.receiver END, ':', 1)
+                                          = me.reporter)
+                    END
+              ORDER BY j.run_at LIMIT 2 FOR UPDATE OF j SKIP LOCKED
+         )
+         UPDATE jobs SET run_at = now(), max_attempts = max_attempts + 1 FROM picked WHERE jobs.id = picked.id",
     )
     .bind(&job.kind)
     .bind(job.id)
     .bind(job.ref_id)
+    .bind(pipeline::priority(&job.kind))
+    .bind(budget + WOKEN_AT_MOST)
     .execute(&st.db)
     .await?
     .rows_affected();
     if woken > 0 {
-        tracing::info!(kind = job.kind, woken, "a receiver is back; its waiting jobs are due now");
+        tracing::debug!(kind = job.kind, woken, "a receiver answers; jobs that waited for it are due now");
         st.wake.notify_one();
     }
     Ok(())
@@ -836,10 +912,7 @@ async fn run(st: &AppState, job: &Job) -> Outcome {
         "report_withdraw" => report_withdraw(st, job).await,
         "iras" => report_to_iras(st, job).await,
         "mls" => send_mls(st, job).await,
-        "webhook" => match crate::webhooks::deliver(st, ref_id).await {
-            Ok(()) => Outcome::Done,
-            Err(e) => Outcome::Retry(e),
-        },
+        "webhook" => crate::webhooks::run(st, ref_id).await,
         "smp_register" | "smp_delete" => smp(st, job, job.kind == "smp_register").await,
         "peppol_report" => crate::peppol_reporting::send(st, job).await,
         other => Outcome::Fail(format!("unknown job kind {other}")),
@@ -1422,8 +1495,9 @@ fn of_partner(st: &AppState, d: &Doc) -> (bool, bool) {
 /// The authority's corner 5 as a Peppol participant and its SPID value.
 fn c5(st: &AppState, a: &Authority) -> Result<(String, String), Outcome> {
     let p = st.cfg.c5.get(a.country).ok_or_else(|| {
-        // Only the test stage starts without the UAE's: nobody will know it later.
-        if a.country == "AE" {
+        // Only the test stage starts without the UAE's: nobody will know it later. In production this is a worker for
+        // another country alone, while the settings are rolled out.
+        if a.country == "AE" && st.cfg.stage == crate::config::Stage::Test {
             return Outcome::Fail(format!("{} is not configured", a.setting));
         }
         // Not a failure of the report: during a rollout another worker knows the authority already.
@@ -2599,7 +2673,7 @@ async fn smp(st: &AppState, job: &Job, create: bool) -> Outcome {
                       WHERE id = $1 AND status = $3 AND status_detail IS DISTINCT FROM $2",
                 );
                 return match told.bind(participant).bind(&why).bind(from).execute(&st.db).await {
-                    Ok(_) => Outcome::Defer(Duration::from_secs(600)),
+                    Ok(_) => Outcome::NotYet(Duration::from_secs(600)),
                     Err(e) => db(e),
                 };
             }
@@ -2651,5 +2725,14 @@ mod tests {
         assert!((30..=38).contains(&a), "{a}");
         assert!(super::backoff(3).as_secs() >= 240);
         assert!(super::backoff(30).as_secs() <= 6 * 3600 + 6 * 3600 / 4);
+    }
+
+    /// A receiver may be down over a weekend: an outage from Friday to Monday has lasted 70 hours.
+    #[test]
+    fn a_document_and_its_status_message_are_tried_for_three_days() {
+        for (kind, attempts) in [crate::pipeline::JOB_SEND, crate::pipeline::JOB_MLS] {
+            let waits: u64 = (0..attempts - 1).map(super::shortest).sum();
+            assert!(waits >= 72 * 3600, "{kind}: {} h", waits / 3600);
+        }
     }
 }

@@ -389,7 +389,10 @@ runs the in-process faults, `scripts/chaos.sh` the ones with real PostgreSQL and
 nothing accepted is lost or sent twice; clients get `503` with `Retry-After` and retry with their
 Idempotency-Key; peers get HTTP 503 and retry; jobs back off (30 s doubling to 6 h) and are taken over from dead
 workers when their leases expire; and when a receiver (an access point, corner 5, a client's webhook endpoint)
-answers again after an outage, everything waiting for it is due at once instead of on its backoff schedule.
+answers again after an outage, what waits for it does not stay on its backoff schedule: each success makes the next two
+due, so a backlog drains within moments, and a receiver that comes back weak is not knocked over again. Being woken so costs a
+job none of its attempts, and happens to it three times at most; a webhook endpoint that answers `429` or `503` with
+`Retry-After` is left alone that long (an hour at most).
 
 * **PostgreSQL down, restarting or failing over:** the API answers `503 unavailable` (also for writes that reach
   a standby after a failover), `/readyz` fails, the AS4 endpoint answers 503; workers retry. Nothing to do
@@ -403,9 +406,9 @@ answers again after an outage, everything waiting for it is due at once instead 
   leases without a word (the services set `idle_in_transaction_session_timeout` and TCP keepalives for their sessions;
   through PgBouncer `idle_transaction_timeout` does it), and another worker takes the work over.
 * **A receiving access point down for hours:** its documents stay `submitted`/`accepted` with the reason in the
-  document's events and `jobs.last_error`; they are sent within seconds of its first successful answer. Its
-  expired certificate is retried for about two days (14 attempts) before the document fails. Once it answers
-  again, `fiscenvo-asp document-retry <document-id>` sends a failed document again (below).
+  document's events and `jobs.last_error`; they are sent soon after its first successful answer, to an old document or a
+  new one. They are retried for three days (22 attempts), longer than a weekend, before they fail; an expired certificate of
+  the receiver too. Once it answers again, `fiscenvo-asp document-retry <document-id>` sends a failed document again (below).
 * **Our access point certificate expired:** nothing is sent (jobs wait with "our access point certificate …
   expired"); renew it (above); the waiting jobs go out on their next attempt. The `asp_certificate_expiry_seconds`
   alert should have fired 30 days before.

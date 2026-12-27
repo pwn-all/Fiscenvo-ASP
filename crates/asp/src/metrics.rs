@@ -2,7 +2,7 @@
 //! (Prometheus sums the replicas); the queue gauges come from the database, so every worker reports the same
 //! cluster-wide numbers (use `max` across replicas, not `sum`) — they drive autoscaling of the workers.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use sqlx::PgPool;
 
@@ -62,6 +62,8 @@ pub struct Metrics {
     pub jobs_done: AtomicU64,
     pub jobs_retried: AtomicU64,
     pub jobs_deferred: AtomicU64,
+    /// Not exported: some job waits for a receiver to come back, as far as this process knows (`jobs::recovered`).
+    pub jobs_waiting: AtomicBool,
     pub lease_expiries: AtomicU64,
     pub leases_lost: AtomicU64,
     pub leases_released: AtomicU64,
@@ -228,7 +230,11 @@ impl Metrics {
             ("asp_jobs_failed_total", "Job attempts that failed", &self.jobs_failed),
             ("asp_jobs_done_total", "Jobs finished successfully", &self.jobs_done),
             ("asp_jobs_retried_total", "Job attempts that failed and will be retried", &self.jobs_retried),
-            ("asp_jobs_deferred_total", "Jobs put back because a concurrency quota was full", &self.jobs_deferred),
+            (
+                "asp_jobs_deferred_total",
+                "Jobs put back without a failure: a full concurrency quota, or an answer that says not yet",
+                &self.jobs_deferred,
+            ),
             (
                 "asp_job_lease_expiries_total",
                 "Jobs taken over after their worker's lease expired",
