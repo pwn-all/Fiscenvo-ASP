@@ -10,6 +10,7 @@ cd "$(dirname "$0")/.."
 T="asp-make-test-$$"; NET="$T-net"; PG="$T-pg"; S3="$T-minio"; PGB="$T-pgbouncer"; TMP="$(mktemp -d)"
 cleanup() { docker rm -f -v "$PG" "$S3" "$PGB" >/dev/null 2>&1 || true; docker network rm "$NET" >/dev/null 2>&1 || true; rm -rf "$TMP"; }
 trap cleanup EXIT
+export TMPDIR="$TMP" # what the tests leave behind goes with it
 PW=$(openssl rand -hex 16); S3PW=$(openssl rand -hex 16)
 docker network create "$NET" >/dev/null
 PG_IMAGE=$(scripts/pull.sh public.ecr.aws/docker/library/postgres:18-alpine)
