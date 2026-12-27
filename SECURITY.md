@@ -6,7 +6,8 @@ threat and the test that covers it are in [docs/SECURITY-TESTS.md](docs/SECURITY
 
 ## Supported versions
 
-Security fixes are made on the `main` branch.
+Only the newest release gets security fixes: a fix comes out as a new release, and nothing is repaired in older versions.
+Whoever runs one has to upgrade.
 
 ## Reporting a vulnerability
 
@@ -16,7 +17,7 @@ Security fixes are made on the `main` branch.
 
 Please include:
 
-- the affected commit and deployment details (profile, `PEPPOL_STAGE`, reverse proxy or TLS terminator);
+- the affected version or commit and deployment details (profile, `PEPPOL_STAGE`, reverse proxy or TLS terminator);
 - steps to reproduce or a proof of concept (an AS4 message, an API request, a document);
 - the impact as you understand it (a forged receipt or status, data of another client, a document sent or reported
   wrongly, code execution, …).

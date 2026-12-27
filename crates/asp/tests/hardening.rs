@@ -3,6 +3,7 @@
 //! every container of ours in docker-compose.yml runs read-only, without capabilities and without privilege
 //! escalation; every Kubernetes workload is non-root, read-only, drops all capabilities, uses the runtime's
 //! seccomp profile and mounts no service account token. `scripts/check-image.sh` checks the built image itself.
+//! And the workflows: what has to come before a release is public, and what goes into it.
 
 fn read(path: &str) -> String {
     std::fs::read_to_string(format!("{}/../../{path}", env!("CARGO_MANIFEST_DIR"))).unwrap()
@@ -237,6 +238,140 @@ fn compose_external_images_and_ci_rust_toolchains_are_pinned() {
         "sign and verify immutable digest before promoting tags"
     );
     assert!(rel.contains("obj_fmt=sha256") && rel.contains("obj_fmt=sha1"), "handles both SHA-256 and SHA-1 repos");
+}
+
+/// What the release workflow says before its jobs, and the jobs by name.
+fn release_workflow() -> (String, Vec<(String, String)>) {
+    let text = read(".github/workflows/release.yml");
+    let (head, jobs) = text.split_once("\njobs:\n").unwrap();
+    (head.to_string(), blocks(jobs, 2))
+}
+
+/// Release 2.0.0 was out seven minutes before the ci run of its tag had ended.
+#[test]
+fn no_job_of_a_release_publishes_before_ci_has_passed_for_its_commit() {
+    let (head, jobs) = release_workflow();
+    assert!(!head.contains(": write"), "a job that may publish says so itself");
+    let gate = &jobs.iter().find(|(name, _)| name == "identity").unwrap().1;
+    let step = gate.split("\n      - ").find(|s| s.contains("run: scripts/ci-passed.sh \"$GITHUB_SHA\"")).unwrap();
+    assert!(step.contains("\n        if: github.event_name == 'push'\n") && !gate.contains("continue-on-error"));
+    assert!(gate.contains("actions: read"), "may read the runs of ci");
+    let mut publishing = vec![];
+    for (name, body) in jobs.iter().filter(|(_, body)| body.contains(": write")) {
+        let needs = body.lines().find_map(|l| l.strip_prefix("    needs: ")).unwrap_or_default();
+        let waits = needs.trim_matches(['[', ']']).split(", ").any(|n| n == "identity");
+        assert!(waits, "{name} does not wait for the gate");
+        // `if: always()` and the like run a job whatever became of those that it needs, unless it asks.
+        if ["always()", "failure()", "cancelled()"].iter().any(|f| body.contains(f)) {
+            assert!(body.contains("needs.identity.result == 'success' &&"), "{name} runs behind a closed gate");
+        }
+        publishing.push(name.as_str());
+    }
+    assert_eq!(publishing, ["image", "image-publish", "release"]);
+}
+
+/// Started by hand (workflow_dispatch) the release workflow is a trial.
+#[test]
+fn a_trial_of_a_release_signs_and_publishes_nothing() {
+    const TAG_ONLY: &str = "if: github.event_name == 'push'";
+    let public = ["docker login", "push=true", "cosign sign", "actions/attest@", "imagetools create", "gh release"];
+    let mut found = 0;
+    for (name, body) in release_workflow().1 {
+        let (job, steps) = body.split_once("    steps:\n").unwrap();
+        for step in steps.split("\n      - ").filter(|s| public.iter().any(|p| s.contains(p))) {
+            assert!(job.contains(TAG_ONLY) || step.contains(TAG_ONLY), "{name}: {step}");
+            found += 1;
+        }
+    }
+    assert!(found >= 9, "found the steps ({found})");
+}
+
+/// Whether scripts/ci-passed.sh lets a release go on, what it says and what it asked, when `gh` gives these answers one
+/// after the other (the last one again and again; "!" is an error) and nobody sleeps.
+fn ci_passed(answers: &str) -> (bool, String, Vec<String>) {
+    let dir = std::env::temp_dir().join(format!("asp-gate-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stub = r#"
+        sleep() { :; }
+        gh() {
+          echo "${*//$'\n'/ }" >> "$ASKED"
+          IFS='|' read -ra answers <<< "$ANSWERS|"
+          n=$(wc -l < "$ASKED")
+          [ "$n" -le ${#answers[@]} ] || n=${#answers[@]}
+          [ "${answers[n - 1]}" != '!' ] && printf %s "${answers[n - 1]}"
+        }"#;
+    std::fs::write(dir.join("stub"), stub).unwrap();
+    let out = std::process::Command::new("bash")
+        .args([concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/ci-passed.sh"), "0123abcd"])
+        .envs([("BASH_ENV", dir.join("stub")), ("ASKED", dir.join("asked"))])
+        .envs([("ANSWERS", answers), ("GITHUB_REPOSITORY", "owner/name")])
+        .output()
+        .unwrap();
+    let asked = std::fs::read_to_string(dir.join("asked")).unwrap().lines().map(String::from).collect();
+    std::fs::remove_dir_all(dir).unwrap();
+    (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), asked)
+}
+
+#[test]
+fn only_a_ci_run_that_passed_lets_a_release_go_on() {
+    let (passed, _, asked) = ci_passed("success https://run/1");
+    assert!(passed && asked.len() == 1);
+    for part in ["run list -R owner/name ", " -w ci.yml ", " -e push ", " -c 0123abcd "] {
+        assert!(asked[0].contains(part), "asks for this commit's runs of ci: {}", asked[0]);
+    }
+    let (passed, said, asked) = ci_passed("|open https://run/1|!|open https://run/1|success https://run/1");
+    assert!(passed && asked.len() == 5, "waits for a run to show up and to end, whatever GitHub's trouble: {said}");
+    for conclusion in ["failure", "cancelled", "timed_out", "skipped"] {
+        let (passed, said, asked) = ci_passed(&format!("open https://run/1|{conclusion} https://run/1"));
+        assert!(!passed && asked.len() == 2, "{conclusion}: {said}");
+        assert!(said.contains(&format!("'{conclusion}'")) && said.contains("https://run/1"), "{said}");
+    }
+    let (passed, said, asked) = ci_passed("");
+    assert!(!passed && said.contains("There is no run") && asked.len() < 20, "{said}");
+    for never in ["open https://run/1", "!"] {
+        let (passed, said, _) = ci_passed(never);
+        assert!(!passed && said.contains("within an hour"), "{never}: {said}");
+    }
+}
+
+#[test]
+fn a_release_is_signed_attested_and_verified_before_it_is_public() {
+    let (_, jobs) = release_workflow();
+    let image =
+        ["cosign sign ", "uses: actions/attest@", "cosign verify ", "gh attestation verify ", "-t \"$IMAGE:$VERSION\""];
+    let files = ["sign-blob ", "verify-blob ", "uses: actions/attest@", "gh attestation verify ", "gh release create "];
+    for (job, steps) in [("image-publish", image), ("release", files)] {
+        let body = &jobs.iter().find(|(name, _)| name == job).unwrap().1;
+        let at = steps.map(|s| body.find(s).unwrap_or_else(|| panic!("{job}: no {s}")));
+        assert!(at.is_sorted(), "{job}: {steps:?} in this order, not {at:?}");
+    }
+}
+
+/// The licences of the crates ask that their notices go into every copy.
+#[test]
+fn every_archive_and_image_has_the_licences_and_its_programs_name_their_crates() {
+    let (release, dockerfile) = (read(".github/workflows/release.yml"), read("Dockerfile"));
+    assert!(release.contains("cp LICENSE THIRD-PARTY-LICENSES "), "the archives");
+    assert!(dockerfile.contains("COPY LICENSE THIRD-PARTY-LICENSES /usr/share/doc/fiscenvo-asp/"), "the image");
+    for text in [&release, &dockerfile] {
+        assert!(text.contains("cargo auditable build --release --locked"), "the programs name their crates");
+    }
+    assert_eq!(release.matches("scripts/sbom.sh ").count(), 2, "a list of what is in the archives and in the image");
+    assert!(read(".github/workflows/ci.yml").contains("scripts/licenses.sh --check"), "CI notices an outdated file");
+    let texts = read("THIRD-PARTY-LICENSES");
+    for file in ["third_party/einvoice-xdm/LICENSES/MIT.txt", "third_party/toolchain.txt"] {
+        assert!(texts.contains(&read(file)), "{file}");
+    }
+}
+
+#[test]
+fn ci_tests_the_oldest_postgresql_that_is_promised_the_upgrade_and_what_is_released() {
+    assert!(read("docs/INSTALL.md").contains("PostgreSQL 16+") && read("docker-compose.yml").contains("/postgres:18-"));
+    let ci = read(".github/workflows/ci.yml");
+    assert!(ci.contains("postgres: [18, 16]") && ci.contains("TEST_POSTGRES: ${{ matrix.postgres }}"));
+    assert!(read("scripts/test.sh").contains("postgres:${TEST_POSTGRES:-18}-alpine"));
+    assert!(ci.contains("run: scripts/upgrade-test.sh"), "from the last release and back");
+    assert!(ci.contains("gh release view") && ci.contains("cargo audit --file"), "advisories for the newest release");
 }
 
 #[test]

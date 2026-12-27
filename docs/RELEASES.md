@@ -1,8 +1,9 @@
 # Releases
 
 Releases are built and signed by [`.github/workflows/release.yml`](../.github/workflows/release.yml) in
-`pwn-all/Fiscenvo-ASP` when a tag `v<version>` is pushed. Both `amd64`/`x86_64` and `arm64`/`aarch64`
-artefacts are built natively on GitHub's Linux runners (no QEMU).
+`pwn-all/Fiscenvo-ASP` when a tag `v<version>` is pushed, after [`ci.yml`](../.github/workflows/ci.yml) has passed for the
+tag's commit: the workflow waits for it, and publishes nothing when it failed or never ran. Both `amd64`/`x86_64` and
+`arm64`/`aarch64` artefacts are built natively on GitHub's Linux runners (no QEMU).
 
 ## What is published
 
@@ -10,7 +11,7 @@ artefacts are built natively on GitHub's Linux runners (no QEMU).
 
 Multi-arch OCI image (`linux/amd64` and `linux/arm64`) on the GitHub Container Registry, built from
 [`Dockerfile`](../Dockerfile) (`gcr.io/distroless/cc-debian13:nonroot`, no shell, non-root user, all five
-service binaries in `/usr/local/bin/`):
+service binaries in `/usr/local/bin/`, `LICENSE` and `THIRD-PARTY-LICENSES` in `/usr/share/doc/fiscenvo-asp/`):
 
 | Tag | Updated for |
 | --- | ----------- |
@@ -24,17 +25,29 @@ Linux distributions), attached to each GitHub Release:
 
 | File | Content |
 | ---- | ------- |
-| `fiscenvo-asp-<version>-linux-x86_64.tar.gz` | `x86_64` static binaries (`fiscenvo-asp`, `asp-api`, `asp-ap`, `asp-smp`, `asp-worker`), `deploy/systemd/*.service`, `.env.example`, `INSTALL.txt`, `README.md`, `LICENSE` |
+| `fiscenvo-asp-<version>-linux-x86_64.tar.gz` | `x86_64` static binaries (`fiscenvo-asp`, `asp-api`, `asp-ap`, `asp-smp`, `asp-worker`), `deploy/systemd/*.service`, `.env.example`, `INSTALL.txt`, `README.md`, `LICENSE`, `THIRD-PARTY-LICENSES` |
 | `fiscenvo-asp-<version>-linux-aarch64.tar.gz` | Same contents for 64-bit ARM (`aarch64`) |
-| `SHA256SUMS` | SHA-256 checksums of the release archives |
+| `fiscenvo-asp-<version>-linux-<arch>.cdx.json` | What is in the archive's binaries: every crate with its version and licence (CycloneDX 1.6) |
+| `fiscenvo-asp-<version>-image-<arch>.cdx.json` | The same for the container image (`amd64`, `arm64`), with the Debian packages of its base |
+| `SHA256SUMS` | SHA-256 checksums of the files above |
 | `SHA256SUMS.sigstore.json` | Keyless Sigstore signature bundle for `SHA256SUMS` |
+
+### What is inside
+
+[`THIRD-PARTY-LICENSES`](../THIRD-PARTY-LICENSES) has the licence of every crate and library that is compiled into the
+binaries. The `.cdx.json` files (a software bill of materials, SBOM) are for programs: `grype sbom:FILE`, for example, looks
+for known vulnerabilities in what they list. A scanner that is pointed at the image or at a binary finds the crates too,
+because each binary names them ([`cargo auditable`](https://github.com/rust-secure-code/cargo-auditable)). It also shows some
+forty that are not in it: cargo counts parts of dependencies that are turned off and never compiled, SQLite and `ring` among
+them. The files above list only what is there. Releases up to 2.0.0 have none of this, nor the build provenance below.
 
 ## Verifying a release
 
 Verification uses [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) v3 or later and
 `sha256sum`. Signatures are keyless: GitHub issues a short-lived OIDC token to the release workflow, Sigstore
 issues a certificate bound to `pwn-all/Fiscenvo-ASP` and the release tag, and the signature is recorded in the
-public Rekor transparency log. The workflow verifies both signatures with the same commands before publishing.
+public Rekor transparency log. The workflow verifies both signatures, and the build provenance, with the same commands
+before publishing.
 
 ### Linux archives
 
@@ -69,6 +82,23 @@ platform manifest are signed (`cosign sign --recursive`), and the workflow signs
 manifest digest before promoting any public tag. To deploy the exact manifest you verified, pin the
 `critical.image.docker-manifest-digest` value as `ghcr.io/pwn-all/fiscenvo-asp@sha256:<digest>`.
 
+### Build provenance
+
+A signed statement of GitHub ([artifact attestation](https://docs.github.com/en/actions/concepts/security/artifact-attestations),
+SLSA provenance) says from which commit and in which run of the workflow each file and the image was built. To check it you need
+GitHub's [`gh`](https://cli.github.com), signed in to any account:
+
+```sh
+V=...   # a release after v2.0.0
+ID="https://github.com/pwn-all/Fiscenvo-ASP/.github/workflows/release.yml@refs/tags/$V"
+
+gh attestation verify "fiscenvo-asp-${V#v}-linux-x86_64.tar.gz" --repo pwn-all/Fiscenvo-ASP --cert-identity "$ID"
+gh attestation verify "oci://ghcr.io/pwn-all/fiscenvo-asp:${V#v}" --repo pwn-all/Fiscenvo-ASP --cert-identity "$ID"
+```
+
+Each command must exit 0. With `--format json --jq '.[0].verificationResult.signature.certificate'` it prints the commit
+(`sourceRepositoryDigest`) and the run (`runInvocationURI`).
+
 ## Version policy
 
 - Versions follow semantic versioning (`MAJOR.MINOR.PATCH`, with pre-release suffixes such as `0.1.1-beta` or
@@ -76,7 +106,8 @@ manifest digest before promoting any public tag. To deploy the exact manifest yo
 - `[workspace.package].version` in [`Cargo.toml`](../Cargo.toml) is the single source of truth; every crate
   inherits it via `version.workspace = true`, and every binary prints it on `--version`.
 - Release tags are `v<version>` (for example `v2.0.0`). The release workflow refuses to publish if the tag
-  does not match `Cargo.toml` or if this file has no matching section under **Release notes**.
+  does not match `Cargo.toml`, if this file has no matching section under **Release notes**, or if `ci.yml` has not passed
+  for the tag's commit within an hour.
 - Pre-releases (versions containing `-`) are marked as GitHub Pre-releases and publish only the versioned image
   tag (`:<version>`), never `:latest`.
 - Stable releases (no `-`) publish as full GitHub Releases; `:latest` and GitHub's "Latest" release marker advance

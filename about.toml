@@ -1,0 +1,48 @@
+# What scripts/licenses.sh (cargo-about) writes into THIRD-PARTY-LICENSES: the crates of the released programs. Where a
+# crate offers several licences, it is used under the first of this list (deny.toml says which are allowed at all).
+accepted = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "CDLA-Permissive-2.0"]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-unknown-linux-musl",
+]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+private = { ignore = true }
+
+# Files that cargo-about does not recognise: several texts in one, or an unusual form. Each is printed whole and once,
+# `license` only says among which others. A new checksum means new terms: read them.
+[aws-lc-rs.clarify]
+license = "ISC"
+files = [{ path = "LICENSE", checksum = "b50b376e7d24a0598488b730c3034ffcd0b58dd36c0913a24b9903a3cfd04bf7" }]
+
+[aws-lc-sys.clarify]
+license = "ISC"
+files = [{ path = "LICENSE", checksum = "728536b4160e051f86d7c9c388f704866b3d512cd7df97ac3516c65279523c4e" }]
+
+[moka.clarify] # used under the Apache licence, which asks for the NOTICE too (section 4d)
+license = "Apache-2.0"
+files = [
+    { path = "LICENSE-APACHE", checksum = "021f4a01e58372b826203064fac216e15d51e07f7739b8ca33d4b746ec8abb3b" },
+    { path = "NOTICE", checksum = "f6d3f84b39d597c19748c6b50a04abe1634edb3c0b15392daa217ec44119f652" },
+]
+
+[ryu.clarify]
+license = "Apache-2.0"
+files = [{ path = "LICENSE-APACHE", checksum = "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a" }]
+
+[sha1_smol.clarify]
+license = "BSD-3-Clause"
+files = [
+    { path = "LICENSE", checksum = "282a21b0710441c364025461a447362daf18f5798a7b72ae2f801a2aa536da51" },
+    { path = "AUTHORS", checksum = "613ce6df827bdbab4f498700a141548396b6ff26488f263654159ada4b04f78e" }, # whom it names
+]
+
+[sync_wrapper.clarify]
+license = "Apache-2.0"
+files = [{ path = "LICENSE", checksum = "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594" }]
+
+[whoami.clarify]
+license = "MIT"
+files = [{ path = "LICENSE_MIT", checksum = "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1" }]

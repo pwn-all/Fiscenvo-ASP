@@ -1,0 +1,19 @@
+Fiscenvo ASP is under the GNU Affero General Public License, version 3 or later (LICENSE).
+
+Its programs also contain the crates below, or code that their macros write, each under a licence of its own: first the
+list with the terms that each crate states, then the texts, each after the names of the crates that it belongs to. The
+libraries of the Rust toolchain are at the end.
+
+{{#each crates}}
+{{{package.name}}} {{{package.version}}} ({{{package.license}}})
+{{/each}}
+{{#each licenses}}
+
+================================================================================
+{{#each used_by}}
+{{{crate.name}}} {{{crate.version}}}{{#unless ../source_path}}: NO LICENCE FILE FOUND{{/unless}}
+{{/each}}
+--------------------------------------------------------------------------------
+
+{{{text}}}
+{{/each}}

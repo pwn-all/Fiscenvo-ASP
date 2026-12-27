@@ -11,7 +11,8 @@ NAME="fiscenvo-asp-$VERSION-linux-x86_64"
 DIR=.cache/releases
 if [ ! -x "$DIR/$NAME/fiscenvo-asp" ]; then
   mkdir -p "$DIR"
-  curl -fsSL -o "$DIR/$NAME.part" "https://github.com/pwn-all/Fiscenvo-ASP/releases/download/v$VERSION/$NAME.tar.gz"
+  curl -fsSL --retry 3 --retry-all-errors -o "$DIR/$NAME.part" \
+    "https://github.com/pwn-all/Fiscenvo-ASP/releases/download/v$VERSION/$NAME.tar.gz"
   echo "$SHA256  $DIR/$NAME.part" | sha256sum -c --quiet
   tar -xzf "$DIR/$NAME.part" -C "$DIR" && rm "$DIR/$NAME.part"
 fi

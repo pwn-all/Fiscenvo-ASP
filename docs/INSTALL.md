@@ -18,8 +18,8 @@ docker run --rm ghcr.io/pwn-all/fiscenvo-asp:2.0.0 --version
 ## Without containers (Linux binaries and systemd)
 
 The Linux archives contain static PIE binaries (`x86_64` and `aarch64`, built against musl with no glibc
-requirement). You need PostgreSQL 16+, an S3-compatible store (or `BLOB_STORE=db`), and a TLS terminator in front
-of the public listeners ([OPERATIONS.md](OPERATIONS.md#components)).
+requirement). You need PostgreSQL 16+ (every change is tested on 16 and 18), an S3-compatible store (or `BLOB_STORE=db`),
+and a TLS terminator in front of the public listeners ([OPERATIONS.md](OPERATIONS.md#components)).
 
 ### 1. Download and verify
 

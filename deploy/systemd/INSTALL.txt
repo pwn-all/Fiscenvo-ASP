@@ -9,6 +9,7 @@ Contents:
   deploy/systemd/      Systemd unit files
   .env.example         Environment variable reference
   README.md, LICENSE   Overview and AGPL-3.0-or-later licence
+  THIRD-PARTY-LICENSES Licences of what is compiled into the programs
 
 Quick install (single host, all-in-one):
 

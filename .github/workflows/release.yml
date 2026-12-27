@@ -1,6 +1,8 @@
 # Release workflow: static Linux archives (x86_64 and aarch64), multi-arch container image on GHCR
-# (linux/amd64 and linux/arm64), keyless Sigstore signing (cosign), and GitHub Release (docs/RELEASES.md).
-# - Push tag v<version from Cargo.toml> (e.g. v2.0.0): builds natively on amd64 and arm64, signs and publishes.
+# (linux/amd64 and linux/arm64), lists of what is in them (SBOM), keyless Sigstore signing (cosign), GitHub's signed build
+# provenance, and GitHub Release (docs/RELEASES.md).
+# - Push tag v<version from Cargo.toml> (e.g. v2.0.0): waits until the ci workflow has passed for the tag's commit, then
+#   builds natively on amd64 and arm64, signs and publishes.
 # - Run manually (workflow_dispatch): builds and verifies everything, uploads unsigned workflow artifacts, publishes nothing.
 name: release
 
@@ -23,9 +25,10 @@ env:
 
 jobs:
   identity:
-    name: Version and release notes
+    name: Version, release notes, and ci has passed
     runs-on: ubuntu-24.04
     permissions:
+      actions: read
       contents: read
     outputs:
       version: ${{ steps.id.outputs.version }}
@@ -117,6 +120,12 @@ jobs:
             echo "is_latest=$is_latest"
             echo "built=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           } >> "$GITHUB_OUTPUT"
+      # Every other job needs this one: nothing of a tag is built, signed or published before.
+      - name: Wait until the ci workflow has passed for this commit
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/ci-passed.sh "$GITHUB_SHA"
 
   linux:
     name: Linux binaries (${{ matrix.arch }})
@@ -164,13 +173,14 @@ jobs:
             "$builder" \
             sh -eu -c '
               apk add --no-cache build-base cmake clang linux-headers pkgconfig
+              cargo install --locked cargo-auditable@0.7.8
               cp -a /src/Cargo.toml /src/Cargo.lock /src/rustfmt.toml /src/crates /src/third_party .
               arch=$(uname -m)
               target="${arch}-unknown-linux-musl"
               CARGO_INCREMENTAL=0 \
                 CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static" \
                 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static" \
-                cargo build --release --locked --target "$target" \
+                cargo auditable build --release --locked --target "$target" \
                   -p fiscenvo-asp -p asp-api -p asp-ap -p asp-smp -p asp-worker
               for b in fiscenvo-asp asp-api asp-ap asp-smp asp-worker; do
                 strip -o "/out/$b" "target/$target/release/$b"
@@ -195,16 +205,17 @@ jobs:
           name="fiscenvo-asp-$LABEL-linux-$ARCH"
           mkdir -p "dist/$name/deploy/systemd"
           cp out/fiscenvo-asp out/asp-api out/asp-ap out/asp-smp out/asp-worker "dist/$name/"
-          cp LICENSE README.md .env.example "dist/$name/"
+          cp LICENSE THIRD-PARTY-LICENSES README.md .env.example "dist/$name/"
           cp deploy/systemd/INSTALL.txt "dist/$name/INSTALL.txt"
           cp deploy/systemd/*.service "dist/$name/deploy/systemd/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           rm -rf "dist/$name"
+          scripts/sbom.sh out "$VERSION" > "dist/$name.cdx.json"
           ls -lh dist/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: linux-${{ matrix.arch }}
-          path: dist/*.tar.gz
+          name: assets-linux-${{ matrix.arch }}
+          path: dist/*
           retention-days: 1
 
   image:
@@ -248,6 +259,7 @@ jobs:
           BUILT: ${{ needs.identity.outputs.built }}
         run: |
           docker buildx create --use --name release --driver-opt "image=$BUILDKIT_IMAGE"
+          # BuildKit's own provenance is unsigned and adds manifests to the index: image-publish has GitHub sign one instead.
           scripts/build-image.sh --platform "$PLATFORM" --provenance=false --load \
             --build-arg "VERSION=$VERSION" \
             --build-arg "REVISION=$GITHUB_SHA" \
@@ -257,6 +269,17 @@ jobs:
           got=$(docker run --rm fiscenvo-asp:release --version)
           echo "$got"
           test "$got" = "fiscenvo-asp $VERSION"
+      - name: List what is in the image (SBOM)
+        env:
+          ARCH: ${{ matrix.arch }}
+          VERSION: ${{ needs.identity.outputs.version }}
+          LABEL: ${{ needs.identity.outputs.label }}
+        run: scripts/sbom.sh fiscenvo-asp:release "$VERSION" > "fiscenvo-asp-$LABEL-image-$ARCH.cdx.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: assets-image-${{ matrix.arch }}
+          path: fiscenvo-asp-*.cdx.json
+          retention-days: 1
       - name: Log in to GHCR
         if: github.event_name == 'push' && github.repository == 'pwn-all/Fiscenvo-ASP'
         env:
@@ -292,6 +315,7 @@ jobs:
     runs-on: ubuntu-24.04
     needs: [identity, linux, image]
     permissions:
+      attestations: write
       contents: read
       packages: write
       id-token: write
@@ -345,11 +369,20 @@ jobs:
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Sign immutable manifest and platform images
         run: cosign sign --yes --recursive "${IMAGE}@${DIGEST}"
-      - name: Verify immutable image signature before promoting tags
+      - name: Attest which workflow and commit built the image
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ env.DIGEST }}
+      - name: Verify immutable image signature and provenance before promoting tags
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           cosign verify "${IMAGE}@${DIGEST}" \
             --certificate-identity "https://github.com/$GITHUB_WORKFLOW_REF" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+          gh attestation verify "oci://${IMAGE}@${DIGEST}" --repo "$GITHUB_REPOSITORY" \
+            --cert-identity "https://github.com/$GITHUB_WORKFLOW_REF"
       - name: Promote public image tags
         env:
           TOKEN: ${{ github.token }}
@@ -391,6 +424,7 @@ jobs:
       needs.image.result == 'success' &&
       (needs.image-publish.result == 'success' || needs.image-publish.result == 'skipped')
     permissions:
+      attestations: write
       contents: write
       id-token: write
     steps:
@@ -417,10 +451,10 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
-          pattern: linux-*
+          pattern: assets-*
           merge-multiple: true
       - name: Generate SHA256SUMS
-        run: (cd dist && sha256sum -- fiscenvo-asp-*.tar.gz > SHA256SUMS && cat SHA256SUMS)
+        run: (cd dist && sha256sum -- fiscenvo-asp-* > SHA256SUMS && cat SHA256SUMS)
       - if: github.event_name != 'push'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -438,6 +472,19 @@ jobs:
           cosign verify-blob dist/SHA256SUMS --bundle dist/SHA256SUMS.sigstore.json \
             --certificate-identity "https://github.com/$GITHUB_WORKFLOW_REF" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com
+      - name: Attest which workflow and commit built the files
+        if: github.event_name == 'push'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+      - name: Verify the provenance as a user would
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for f in dist/fiscenvo-asp-*; do
+            gh attestation verify "$f" --repo "$GITHUB_REPOSITORY" --cert-identity "https://github.com/$GITHUB_WORKFLOW_REF"
+          done
       - name: Extract release notes and publish GitHub Release
         if: github.event_name == 'push'
         env:
