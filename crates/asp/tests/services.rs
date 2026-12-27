@@ -19,9 +19,8 @@ use fiscenvo_asp::config::{Secret, Service};
 use fiscenvo_asp::{AppState, run_until};
 use serde_json::Value;
 
-async fn free_addr() -> std::net::SocketAddr {
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    l.local_addr().unwrap()
+fn free_addr() -> std::net::SocketAddr {
+    ([127, 0, 0, 1], free_port()).into()
 }
 
 async fn status(url: &str) -> Option<(u16, String)> {
@@ -32,7 +31,7 @@ async fn status(url: &str) -> Option<(u16, String)> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn each_service_runs_its_own_listeners_and_drains_on_a_signal() {
     let env = need_db!(setup("svc_run").await);
-    let (api, ops, ap) = (free_addr().await, free_addr().await, free_addr().await);
+    let (api, ops, ap) = (free_addr(), free_addr(), free_addr());
     let mut cfg = (*env.st.cfg).clone();
     (cfg.api_addr, cfg.ops_addr, cfg.ap_addr) = (api, ops, ap);
     cfg.cluster.shutdown_delay = Duration::from_secs(2);
@@ -65,7 +64,7 @@ async fn each_service_runs_its_own_listeners_and_drains_on_a_signal() {
 
     // A worker: only the ops listener; it reports the queue, takes the leader lease and hands it back.
     let mut wcfg = cfg.clone();
-    wcfg.ops_addr = free_addr().await;
+    wcfg.ops_addr = free_addr();
     wcfg.cluster.shutdown_delay = Duration::from_secs(30);
     let wops = wcfg.ops_addr;
     let st = AppState::build(wcfg, Service::Worker, env.st.db.clone(), env.st.db.clone()).unwrap();
