@@ -216,14 +216,15 @@ impl Client<'_> {
         Ok(a)
     }
 
-    /// The document as MyInvois lists it, submitted since `first`. It is told by what MyInvois itself tells a duplicate by:
-    /// its type, number and time of issue. The search takes no number with special characters: numbers are compared here.
+    /// The document as MyInvois lists it, submitted since `first`, and whether it lists another system's of the same type,
+    /// number and time of issue: by these MyInvois tells a duplicate. The search takes no number with special characters:
+    /// numbers are compared here.
     async fn find(
         &self,
         document: &str,
         first: OffsetDateTime,
         wanted: impl Fn(&Value) -> bool,
-    ) -> Result<Option<Value>, Trouble> {
+    ) -> Result<(Option<Value>, bool), Trouble> {
         let ours: Value = serde_json::from_str(document).map_err(|e| Trouble::Fail(e.to_string()))?;
         let field = |name: &str| ours["Invoice"][0][name][0]["_"].as_str().unwrap_or_default();
         let (number, issued) = (field("ID"), format!("{}T{}", field("IssueDate"), field("IssueTime")));
@@ -250,6 +251,7 @@ impl Client<'_> {
         };
         // At most 31 days are searched; a minute for clocks that differ.
         let from = first.max(now - time::Duration::days(30)) - time::Duration::minutes(1);
+        let mut others = false;
         for page in 1..=20 {
             if page > 1 {
                 // One search in five seconds is allowed.
@@ -271,17 +273,19 @@ impl Client<'_> {
             let unread = || Trouble::Retry("MyInvois answered a search without its result".into());
             let found = a.body["result"].as_array().ok_or_else(unread)?;
             let pages = a.body["metadata"]["totalPages"].as_u64().ok_or_else(unread)?;
-            let same = |d: &&Value| {
-                d["internalId"].as_str() == Some(number)
+            for d in found {
+                if d["internalId"].as_str() == Some(number)
                     && instant(&d["dateTimeIssued"]) == Some(issued)
-                    && ours(d)
                     && wanted(d)
-            };
-            if let Some(d) = found.iter().find(same) {
-                return Ok(Some(d.clone()));
+                {
+                    if ours(d) {
+                        return Ok((Some(d.clone()), others));
+                    }
+                    others = true;
+                }
             }
             if page >= pages {
-                return Ok(None);
+                return Ok((None, others));
             }
         }
         Err(Trouble::Retry("too many documents of one time to find this one at MyInvois".into()))
@@ -379,7 +383,7 @@ async fn submit(client: &Client<'_>, job: &Job, row: &Row) -> Result<Outcome, Tr
     }
     // An earlier attempt may have reached MyInvois although its answer never came.
     if let Some(at) = row.attempted_at
-        && let Some(found) = client.find(&document, at, |d| d["status"] != "Invalid").await?
+        && let (Some(found), _) = client.find(&document, at, |d| d["status"] != "Invalid").await?
     {
         return submitted(client, job, &found["submissionUid"], &found["uuid"]).await;
     }
@@ -414,7 +418,8 @@ async fn submit(client: &Client<'_>, job: &Job, row: &Row) -> Result<Outcome, Tr
         // The same bytes within ten minutes: the earlier attempt arrived, and the search does not show it yet.
         422 => Err(Trouble::Wait(a.retry_after.unwrap_or(Duration::from_secs(60)))),
         200..=299 => {
-            match (a.body["acceptedDocuments"].get(0), a.body["rejectedDocuments"].get(0).filter(|d| d.is_object())) {
+            let refused = a.body["rejectedDocuments"].get(0).filter(|d| d["error"].is_object());
+            match (a.body["acceptedDocuments"].get(0), refused) {
                 (Some(accepted), _) => submitted(client, job, &a.body["submissionUID"], &accepted["uuid"]).await,
                 (None, Some(rejected)) => reject(st, job, errors(rejected)).await,
                 // It may have been taken: looked for before the next attempt.
@@ -483,9 +488,11 @@ async fn poll(client: &Client<'_>, job: &Job, row: &Row) -> Result<Outcome, Trou
                 let document = document.map_err(|e| Trouble::Fail(e.to_string()))?;
                 let other = |d: &Value| d["uuid"].as_str() != Some(uuid) && d["status"] != "Invalid";
                 return match client.find(&document, at, other).await? {
-                    Some(first) => submitted(client, job, &first["submissionUid"], &first["uuid"]).await,
+                    (Some(first), _) => submitted(client, job, &first["submissionUid"], &first["uuid"]).await,
+                    // Another system's document has the number: ours is the repeat.
+                    (None, true) => reject(client.st, job, found).await,
                     // The search is behind; rejected, the number would be free while the first one counts.
-                    None => Err(Trouble::Retry(
+                    (None, false) => Err(Trouble::Retry(
                         "MyInvois calls it a repeat (DV302) of a document that its search does not show".into(),
                     )),
                 };

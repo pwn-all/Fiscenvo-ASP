@@ -259,7 +259,7 @@ impl Mapping {
     }
 
     /// The tax of a line, `stated` or rounded so that the lines of a category and rate add up to what the tax of their sum
-    /// is: MyInvois wants the document's tax to be the sum of its lines'.
+    /// is: MyInvois wants the document's tax to be the sum of its lines'. Those that state theirs come first.
     fn line_tax(&self, code: &str, percent: Option<Decimal>, net: Option<Decimal>, stated: Option<Decimal>) -> Decimal {
         let rate = percent.unwrap_or_default();
         let tax = net.unwrap_or_default().checked_mul(rate).unwrap_or_default() / Decimal::ONE_HUNDRED;
@@ -269,8 +269,13 @@ impl Mapping {
             sums.len() - 1
         });
         let (_, _, exact, given) = &mut sums[at];
-        *exact += tax;
-        let tax = stated.unwrap_or_else(|| cents(*exact) - *given);
+        // A stated tax that is not this one rounded (its base may be left out) says nothing about the other lines.
+        *exact += stated.filter(|s| (s - tax).abs() > Decimal::new(1, 2)).unwrap_or(tax);
+        let tax = stated.unwrap_or_else(|| match cents(*exact) - *given {
+            // Only stated cents were rounded up more than this line has.
+            rest if rest.is_sign_negative() != tax.is_sign_negative() => Decimal::ZERO,
+            rest => rest,
+        });
         *given += tax;
         tax
     }
@@ -302,11 +307,19 @@ impl Mapping {
         let totals: Vec<_> = (totals.into_iter())
             .filter(|t| t.get("TaxAmount").is_none_or(|a| a.attr("currencyID") == self.currency))
             .collect();
+        let by_unit = || {
+            let what = format!("the tourism tax of line {id} by unit (its TaxTotal/TaxSubtotal with PerUnitAmount)");
+            self.bad("missing", format!("MyInvois needs {what}"));
+        };
         let mut taxes: Vec<(Decimal, Vec<Field>)> = (totals.iter().flat_map(|t| t.all("TaxSubtotal")))
             .map(|s| {
                 let code = s.text("TaxCategory/ID").unwrap_or_default();
                 let tax = s.number("TaxAmount").unwrap_or_default();
                 self.line_tax(&code, s.number("TaxCategory/Percent"), s.number("TaxableAmount"), Some(tax));
+                let rates = [s.number("TaxCategory/Percent"), s.number("PerUnitAmount")];
+                if code == "TTX" && rates.iter().flatten().all(|r| r.is_zero()) {
+                    by_unit();
+                }
                 let reason = s.text("TaxCategory/TaxExemptionReason").or_else(|| exempted(&code));
                 let unit_code = quantity.map(|q| q.attr("unitCode")).unwrap_or_default();
                 let unit = match (s.get("BaseUnitMeasure"), s.number("PerUnitAmount").filter(|p| !p.is_zero())) {
@@ -342,9 +355,7 @@ impl Mapping {
                     format!("the tax of line {id} by category (its TaxTotal/TaxSubtotal), as it has more than one");
                 self.bad("missing", format!("MyInvois needs {what}"));
             } else if code == "TTX" && percent.is_none_or(|p| p.is_zero()) {
-                let what =
-                    format!("the tourism tax of line {id} by unit (its TaxTotal/TaxSubtotal with PerUnitAmount)");
-                self.bad("missing", format!("MyInvois needs {what}"));
+                by_unit();
             }
             let tax = self.line_tax(&code, percent, net, stated);
             taxes.push((
@@ -575,8 +586,12 @@ pub fn build(xml: &str, tax_id: &str, hints: &Hints, now: OffsetDateTime) -> Res
         (!amounts.is_empty()).then(|| amounts.iter().sum())
     });
     let payment = d.get("PaymentMeans");
-    let lines: Vec<Vec<Field>> =
-        d.all("InvoiceLine").into_iter().chain(d.all("CreditNoteLine")).map(|l| m.line(l, &exemption)).collect();
+    let lines: Vec<At<'_>> = d.all("InvoiceLine").into_iter().chain(d.all("CreditNoteLine")).collect();
+    let mut order: Vec<usize> = (0..lines.len()).collect();
+    order.sort_by_key(|n| lines[*n].get("TaxTotal").is_none());
+    let mut lines: Vec<(usize, Vec<Field>)> = order.iter().map(|n| (*n, m.line(lines[*n], &exemption))).collect();
+    lines.sort_by_key(|l| l.0);
+    let lines: Vec<Vec<Field>> = lines.into_iter().map(|l| l.1).collect();
     let day = d.text("IssueDate").unwrap_or_default();
     // Today in Malaysia is still to come in UTC (`issued`); a later day MyInvois refuses, and we do not move it to today.
     if parsed(&day).is_some_and(|day| day > now.to_offset(MALAYSIA).date()) {
@@ -889,4 +904,39 @@ fn alpha3(code: &str) -> Option<&'static str> {
         code => code,
     };
     CODES.split(' ').find(|c| c.starts_with(code) && code.len() == 2).map(|c| &c[2..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_and_times_are_told_as_myinvois_lists_them() {
+        let types = ["SA", "SE", "TTX", "HVG", "LVG", "O", "E", "S"].map(tax_type);
+        assert_eq!(types, ["01", "02", "03", "04", "05", "06", "E", ""].map(|t| (!t.is_empty()).then_some(t)));
+        for (code, name, mode) in [
+            ("10", "", "01"),
+            ("20", "", "02"),
+            ("30", "", "03"),
+            ("58", "", "03"),
+            ("54", "", "04"),
+            ("55", "", "05"),
+            ("ZZZ", "e-Wallet", "06"),
+            ("ZZZ", "Digital Bank", "07"),
+            ("ZZZ", "barter", "08"),
+        ] {
+            assert_eq!(payment_mode(code, name), mode, "{code} {name}");
+        }
+        let now = time::macros::datetime!(2026-12-15 08:09:10 UTC);
+        for (day, clock, expected) in [
+            ("2026-12-15", Some("07:30:00"), ("2026-12-14", "23:30:00Z")),
+            ("2026-12-15", Some("07:30:00Z"), ("2026-12-15", "07:30:00Z")),
+            ("2026-12-15", Some("07:30:00-02:30"), ("2026-12-15", "10:00:00Z")),
+            ("2026-12-15", None, ("2026-12-15", "00:00:00Z")),
+            ("2026-12-16", None, ("2026-12-15", "08:09:10Z")),
+        ] {
+            let (date, time) = issued(day, clock, now);
+            assert_eq!((&*date, &*time), expected, "{day} {clock:?}");
+        }
+    }
 }

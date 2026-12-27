@@ -533,8 +533,8 @@ async fn on_mls(
                         };
                         pipeline::transition_in(&mut tx, st, id, state, None, Some(&detail)).await.map_err(db)?;
                         if m.code != mls::Code::Rejected && cur_state == "failed" {
-                            // The attempts ran out on a lost receipt. It is sent for again: the receipt, Peppol's statistics and
-                            // the submission to IRAS are still owed.
+                            // The attempts ran out on a lost receipt. It is not sent again, as its receiver may have moved to an
+                            // access point that would take it for a new one; what was to follow the receipt follows now.
                             let owed: bool = sqlx::query_scalar(
                                 "SELECT state = 'delivered' AND receipt IS NULL
                                         AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'send' AND ref_id = $1 AND done_at IS NULL)
@@ -545,7 +545,7 @@ async fn on_mls(
                             .await
                             .map_err(db)?;
                             if owed {
-                                pipeline::enqueue_in(&mut tx, pipeline::JOB_SEND, id, 0).await.map_err(db)?;
+                                crate::jobs::settle_in(&mut tx, st, id).await.map_err(db)?;
                             }
                         }
                         if m.code == mls::Code::Rejected {
@@ -728,6 +728,12 @@ async fn on_mls(
                                 mls::Code::Rejected => Some("rejected"),
                             };
                             pipeline::transition_in(&mut tx, st, id, None, fta, Some(&detail)).await.map_err(db)?;
+                            // It has the report, also when a repeat was refused before this answer (`jobs::still_owed`).
+                            sqlx::query("UPDATE documents SET tdd_dispatched_at = coalesce(tdd_dispatched_at, now()) WHERE id = $1")
+                                .bind(id)
+                                .execute(&mut *tx)
+                                .await
+                                .map_err(db)?;
                             if m.code == mls::Code::Rejected {
                                 sqlx::query(
                                     "UPDATE documents SET fta_mls_rejected = true WHERE id = $1 AND fta_state = 'rejected'",

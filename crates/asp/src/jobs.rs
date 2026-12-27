@@ -716,6 +716,18 @@ async fn give_up(
             if accepted_in(conn, ref_id, "document").await? {
                 return Ok(false);
             }
+            let confirmed: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM documents WHERE id = $1 AND state = 'delivered' AND receipt IS NULL)",
+            )
+            .bind(ref_id)
+            .fetch_one(&mut *conn)
+            .await?;
+            if confirmed {
+                let note = format!("the receiver has confirmed it; no receipt could be had any more: {msg}");
+                transition_in(conn, st, ref_id, None, None, Some(&note)).await?;
+                settle_in(conn, st, ref_id).await?;
+                return Ok(false);
+            }
             transition_in(conn, st, ref_id, Some("failed"), None, Some(msg)).await?;
             Ok(false)
         }
@@ -869,11 +881,9 @@ struct Doc {
     errors: Value,
 }
 
-impl Doc {
-    /// A Singaporean sale whose data IRAS does not have yet: nothing else of that country is ever `pending`.
-    fn owed_to_iras(&self) -> bool {
-        self.fta_state == "pending" && self.sender.starts_with("0195:")
-    }
+/// A Singaporean sale whose data IRAS does not have yet: nothing else of that country is ever `pending`.
+fn owed_to_iras(fta_state: &str, sender: &str) -> bool {
+    fta_state == "pending" && sender.starts_with("0195:")
 }
 
 #[derive(sqlx::FromRow)]
@@ -1061,7 +1071,7 @@ fn document_header(st: &AppState, d: &Doc, doctype: &Id, process: &Id, country: 
     let mut h =
         header(&d.sender, &d.receiver, doctype, process, &d.sbdh_instance_id, ns, "2.1", root, country, mls_type);
     // Written twice, and the same both times: IRAS gets what the receiver got.
-    if d.owed_to_iras() {
+    if owed_to_iras(&d.fta_state, &d.sender) {
         h.created = parts(d.created_at).0;
     }
     h
@@ -1118,12 +1128,18 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
             let ep = match ep {
                 Ok(ep) => ep,
                 Err(SendError::Unregistered(why))
-                    if d.fta_state != "not_required" && corner5::of(&d.sender).is_some_and(|a| a.country == "SK") =>
+                    if d.state != "delivered"
+                        && d.fta_state != "not_required"
+                        && corner5::of(&d.sender).is_some_and(|a| a.country == "SK") =>
                 {
                     return reported_only(st, job, &why).await;
                 }
                 Err(e) => return e.into(),
             };
+            if d.state == "delivered" && partner.is_none() && ep.cert.common_name() != d.peer_ap {
+                // Only the receipt is missing, and another access point would take the document for a new one.
+                return Outcome::Fail("the receiver has moved to another access point".into());
+            }
             let bare = ep.partner.as_ref().is_some_and(|p| p.bare);
             let sbd = if bare { d.payload.clone() } else { sbdh::wrap(&h, &d.payload) }.into_bytes();
             // Recorded after preflight and quota admission, right before HTTP POST: the receiver's MLS may
@@ -1155,7 +1171,7 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
                 Err(transport::PostError::Send(e)) => Err(e),
                 Err(transport::PostError::LeaseLost) => return Outcome::LeaseLost,
                 // Being cancelled at the tax authority: looked at again once that is over.
-                Err(transport::PostError::Aborted) => return Outcome::Defer(Duration::from_secs(5)),
+                Err(transport::PostError::Aborted) => return Outcome::Defer(Duration::from_secs(60)),
             };
             match duplicate(st, (id, "document"), sent).await {
                 Ok(delivered) => delivered,
@@ -1190,17 +1206,6 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
         .await?;
         if let Some((cur_state, refused)) = cur {
             updated = 1;
-            if !crate::edelivery::is_peer(&delivered.peer) {
-                crate::peppol_reporting::record_tx_in(
-                    &mut tx,
-                    &delivered.peer,
-                    &doctype,
-                    &process,
-                    Some(&country),
-                    Some((&d.sender, &country)),
-                )
-                .await?;
-            }
             let detail = if delivered.duplicate {
                 format!(
                     "access point {} already had it (signed EBMS:4001 notice; the first receipt was lost)",
@@ -1221,12 +1226,7 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
             } else {
                 pipeline::transition_in(&mut tx, st, id, Some("sent"), None, Some(&detail)).await?;
             }
-            if d.owed_to_iras() && st.cfg.iras.is_some() {
-                pipeline::enqueue_in(&mut tx, pipeline::JOB_IRAS, id, 0).await?;
-            } else if d.owed_to_iras() {
-                let note = "not submitted to IRAS: IRAS_REPORTING is off";
-                pipeline::transition_in(&mut tx, st, id, None, Some("failed"), Some(note)).await?;
-            }
+            settle_in(&mut tx, st, id).await?;
         }
         committing = true;
         tx.commit().await
@@ -1248,7 +1248,36 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
     }
 }
 
-/// Singapore: IRAS gets the envelope that the receiver's access point has signed for (`iras`).
+/// What is owed once the receiver's access point has a document: Peppol's statistics and, for a Singaporean sale, its
+/// submission to IRAS. Once per document: with the receipt, or after the attempts to get one ran out, with a positive MLS.
+pub(crate) async fn settle_in(conn: &mut Conn, st: &AppState, id: Uuid) -> Result<(), sqlx::Error> {
+    let (sender, doctype, process, fta_state, peer, country): (String, String, String, String, String, String) =
+        sqlx::query_as(
+            "SELECT sender, doctype, process, fta_state, coalesce(peer_ap, ''),
+                    coalesce(sender_country, (SELECT country FROM participants WHERE lower(value) = lower(d.sender)
+                                                 AND status NOT IN ('deleted', 'unverified', 'sandbox')), 'AE')
+               FROM documents d WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await?;
+    if let (Some(doctype), Some(process)) = (Id::parse(&doctype), Id::parse(&process))
+        && !crate::edelivery::is_peer(&peer)
+    {
+        let end_user = Some((&*sender, &*country));
+        crate::peppol_reporting::record_tx_in(conn, &peer, &doctype, &process, Some(&country), end_user).await?;
+    }
+    if !owed_to_iras(&fta_state, &sender) {
+        return Ok(());
+    }
+    if st.cfg.iras.is_some() {
+        return pipeline::enqueue_in(conn, pipeline::JOB_IRAS, id, 0).await;
+    }
+    let note = "not submitted to IRAS: IRAS_REPORTING is off";
+    transition_in(conn, st, id, None, Some("failed"), Some(note)).await
+}
+
+/// Singapore: IRAS gets the envelope that the receiver's access point has signed for or confirmed by its MLS (`iras`).
 async fn report_to_iras(st: &AppState, job: &Job) -> Outcome {
     let id = job.ref_id;
     if let Err(e) = crate::sandbox::guard(st, id).await {
@@ -1258,7 +1287,7 @@ async fn report_to_iras(st: &AppState, job: &Job) -> Outcome {
         Ok(d) => d,
         Err(o) => return o,
     };
-    if !d.owed_to_iras() || !d.has_receipt {
+    if !owed_to_iras(&d.fta_state, &d.sender) || !(d.has_receipt || d.state == "delivered") {
         return Outcome::Done;
     }
     let (Some(to), Some(doctype), Some(process)) = (&st.cfg.iras, Id::parse(&d.doctype), Id::parse(&d.process)) else {

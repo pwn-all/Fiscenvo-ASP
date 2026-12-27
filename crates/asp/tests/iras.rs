@@ -30,7 +30,7 @@ struct Authority {
     /// What the next submissions run into.
     script: VecDeque<&'static str>,
     /// What it says of the documents it has, instead of an acknowledgement.
-    aborted: bool,
+    status: Option<Value>,
     calls: Vec<&'static str>,
 }
 
@@ -81,8 +81,10 @@ async fn status(State(a): State<Iras>, Query(q): Query<HashMap<String, String>>)
     let mut a = a.lock().unwrap();
     a.calls.push("status");
     let key = (q["senderId"].clone(), q["transmissionId"].clone());
+    if let Some(status) = &a.status {
+        return answer(200, json!({ "success": true, "documents": [status] }));
+    }
     match a.kept.iter().position(|(k, _)| *k == key) {
-        Some(_) if a.aborted => answer(200, json!({ "success": true, "documents": [{ "status": "Aborted" }] })),
         Some(n) => answer(
             200,
             json!({ "success": true, "documents": [{ "status": "Processing", "acknowledgementId": format!("250108-s{:03}", n + 1) }] }),
@@ -203,13 +205,24 @@ async fn iras_gets_the_envelope_the_receiver_signed_for() {
     let d = w.reaches(&id, "sent", "rejected").await;
     assert!(d["events"].to_string().contains("IRASC5-008"), "{d}");
 
-    // Its answer was lost, and then it gave the document up: nothing that a repeat could change.
-    w.next(&["lose"]);
-    w.iras.lock().unwrap().aborted = true;
-    let id = w.accepted(&sale(6)).await;
-    let d = w.reaches(&id, "sent", "rejected").await;
-    assert!(d["events"].to_string().contains("ask IRAS's support"), "{d}");
-    w.iras.lock().unwrap().aborted = false;
+    // Its answer was lost, and then it gave the document up or refused it: nothing that a repeat could change.
+    for (n, status, fta, says) in [
+        (6, json!({ "status": "Aborted" }), "rejected", "ask IRAS's support before it is submitted again"),
+        (
+            11,
+            json!({ "status": "Aborted", "acknowledgementId": "A-1" }),
+            "accepted",
+            "A-1; IRAS then aborted its processing",
+        ),
+        (12, json!({ "status": "Rejected", "errorCode": "E7", "errorDetail": "no UEN" }), "rejected", "[E7] no UEN"),
+    ] {
+        w.next(&["lose"]);
+        w.iras.lock().unwrap().status = Some(status);
+        let id = w.accepted(&sale(n)).await;
+        let d = w.reaches(&id, "sent", fta).await;
+        assert!(d["events"].to_string().contains(says), "{d}");
+    }
+    w.iras.lock().unwrap().status = None;
 
     // Attempts that ran out are the operator's to repeat.
     w.next(&["503"; 40]);
@@ -218,27 +231,47 @@ async fn iras_gets_the_envelope_the_receiver_signed_for() {
     fiscenvo_asp::cli::command(&w.env.st, "document-retry", std::slice::from_ref(&id)).await.unwrap();
     w.reaches(&id, "sent", "accepted").await;
 
-    // Every receipt of the buyer's access point was lost, and then its status message comes: IRAS still gets the sale.
-    w.next(&["503"]);
-    let id = w.accepted(&sale(9)).await;
-    w.reaches(&id, "sent", "pending").await;
-    let kept = w.kept();
-    for lost in [
-        "DELETE FROM jobs WHERE ref_id = $1::uuid",
-        "DELETE FROM peer_acceptances WHERE ref_id = $1::uuid",
-        "UPDATE documents SET state = 'failed', receipt = NULL, sent_at = NULL WHERE id = $1::uuid",
-    ] {
-        sqlx::query(lost).bind(&id).execute(&w.env.st.db).await.unwrap();
+    // Every receipt of the buyer's access point was lost, and its status message comes after the last attempt or before
+    // it: IRAS still gets the sale, Peppol's statistics count it, and the buyer's next access point does not get it.
+    let sent = "SELECT count(*) FROM transmissions WHERE direction = 'tx'";
+    for (n, open) in [(9, false), (10, true)] {
+        w.next(&["503"]);
+        let id = w.accepted(&sale(n)).await;
+        w.reaches(&id, "sent", "pending").await;
+        let (kept, counted) = (w.kept(), w.env.count(sent).await);
+        for lost in [
+            "DELETE FROM jobs WHERE kind = 'iras' AND ref_id = $1::uuid",
+            "DELETE FROM peer_acceptances WHERE ref_id = $1::uuid",
+            "UPDATE documents SET state = 'failed', receipt = NULL, sent_at = NULL WHERE id = $1::uuid",
+        ] {
+            sqlx::query(lost).bind(&id).execute(&w.env.st.db).await.unwrap();
+        }
+        if open {
+            sqlx::query("UPDATE jobs SET done_at = NULL WHERE kind = 'send' AND ref_id = $1::uuid")
+                .bind(&id)
+                .execute(&w.env.st.db)
+                .await
+                .unwrap();
+        }
+        let sbdh: String = sqlx::query_scalar("SELECT sbdh_instance_id FROM documents WHERE id = $1::uuid")
+            .bind(&id)
+            .fetch_one(&w.env.st.db)
+            .await
+            .unwrap();
+        let (h, xml) = mls_message("000333", &sbdh, Code::Accepted);
+        assert_eq!(w.env.as4_send(&w.c3.creds, &h, &xml, &new_message_id()).await.0, 200);
+        // It was sent there; the directory names another one now.
+        sqlx::query("UPDATE documents SET peer_ap = 'POP000334' WHERE id = $1::uuid")
+            .bind(&id)
+            .execute(&w.env.st.db)
+            .await
+            .unwrap();
+        let received = w.c3.received.lock().unwrap().len();
+        let d = w.reaches(&id, "delivered", "accepted").await;
+        assert_eq!((w.kept(), w.env.count(sent).await), (kept + 1, counted + 1));
+        assert_eq!(w.c3.received.lock().unwrap().len(), received);
+        assert_eq!(d["events"].to_string().contains("moved to another access point"), open, "{d}");
     }
-    let sbdh: String = sqlx::query_scalar("SELECT sbdh_instance_id FROM documents WHERE id = $1::uuid")
-        .bind(&id)
-        .fetch_one(&w.env.st.db)
-        .await
-        .unwrap();
-    let (h, xml) = mls_message("000333", &sbdh, Code::Accepted);
-    assert_eq!(w.env.as4_send(&w.c3.creds, &h, &xml, &new_message_id()).await.0, 200);
-    w.reaches(&id, "delivered", "accepted").await;
-    assert_eq!(w.kept(), kept + 1);
 
     // Sent by a worker without the connection: said, and repeated once there is one.
     let mut off = w.env.st.clone();

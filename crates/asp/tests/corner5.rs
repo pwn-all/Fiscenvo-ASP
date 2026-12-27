@@ -415,28 +415,39 @@ async fn a_slovak_report_is_never_abandoned() {
     assert_eq!(w.story("SK", &uuid), "SR");
 
     // It has answered the correction's report; the receipt was lost, and the repeat is refused: the report is there.
-    let xml = SLOVAK.document(Kind::Invoice, 9).unwrap();
-    let first = w.accepted(&xml).await;
-    w.reaches(&first, "sent", "accepted").await;
-    let uuid = w.reports("SK").pop().unwrap().2;
-    w.refuse(&first).await;
-    let second = w.accepted(&xml).await;
-    w.reaches(&second, "sent", "accepted").await;
-    w.sql("UPDATE documents SET tdd_receipt = NULL, tdd_sent_at = NULL WHERE id = $1", &second).await;
-    w.sql("DELETE FROM peer_acceptances WHERE ref_id = $1 AND transmission = 'tdd'", &second).await;
-    w.sql("UPDATE jobs SET done_at = NULL, attempts = 0 WHERE ref_id = $1 AND kind = 'report'", &second).await;
-    refuses(true);
-    w.env
-        .until("refused", async || {
-            w.env.count("SELECT count(*) FROM jobs WHERE kind = 'report' AND done_at IS NULL").await == 0
-        })
-        .await;
-    refuses(false);
-    assert_eq!(w.env.doc(&w.key, &second).await["fta_state"], "accepted");
-    w.refuse(&second).await;
-    let third = w.accepted(&xml).await;
-    w.reaches(&third, "sent", "accepted").await;
-    assert_eq!(w.story("SK", &uuid), "SRR");
+    for (n, answers_first) in [(9, true), (10, false)] {
+        let xml = SLOVAK.document(Kind::Invoice, n).unwrap();
+        let first = w.accepted(&xml).await;
+        w.reaches(&first, "sent", "accepted").await;
+        let uuid = w.reports("SK").pop().unwrap().2;
+        w.refuse(&first).await;
+        w.verdict(answers_first.then_some(Code::Accepted));
+        let second = w.accepted(&xml).await;
+        w.reaches(&second, "sent", if answers_first { "accepted" } else { "reported" }).await;
+        w.sql("UPDATE documents SET tdd_receipt = NULL, tdd_sent_at = NULL WHERE id = $1", &second).await;
+        w.sql("UPDATE tdd_attempts SET receipt = NULL, sent_at = NULL WHERE document_id = $1", &second).await;
+        w.sql("DELETE FROM peer_acceptances WHERE ref_id = $1 AND transmission LIKE 'tdd%'", &second).await;
+        w.sql("UPDATE jobs SET done_at = NULL, attempts = 0 WHERE ref_id = $1 AND kind = 'report'", &second).await;
+        refuses(true);
+        w.env
+            .until("refused", async || {
+                w.env.count("SELECT count(*) FROM jobs WHERE kind = 'report' AND done_at IS NULL").await == 0
+            })
+            .await;
+        refuses(false);
+        let unsure =
+            "SELECT count(*) FROM documents WHERE tdd_uuid IS NOT NULL AND tdd_receipt IS NULL AND state = 'sent'";
+        assert_eq!(w.env.count(unsure).await, 1, "no receipt came");
+        if !answers_first {
+            w.answered(&second, "0242:000773").await;
+            w.verdict(Some(Code::Accepted));
+        }
+        assert_eq!(w.env.doc(&w.key, &second).await["fta_state"], "accepted");
+        w.refuse(&second).await;
+        let third = w.accepted(&xml).await;
+        w.reaches(&third, "sent", "accepted").await;
+        assert_eq!(w.story("SK", &uuid), "SRR");
+    }
 
     // An Omani stand-in for a buyer is nobody in Slovakia.
     let nobody = SLOVAK.document(Kind::Invoice, 7).unwrap();

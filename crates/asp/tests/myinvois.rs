@@ -52,6 +52,8 @@ struct Authority {
     script: VecDeque<&'static str>,
     /// The search does not show a document yet.
     unlisted: bool,
+    /// The search shows other systems' documents of the number only.
+    others_only: bool,
     /// The search answers without its result.
     silent: bool,
     /// The details of a document cannot be had.
@@ -195,7 +197,10 @@ async fn search(State(a): State<Irbm>, Query(q): Query<Vec<(String, String)>>) -
             false => vec![summary(d)],
         })
         .collect();
-    answer(200, json!({ "result": found, "metadata": { "totalPages": 2, "totalCount": 101 } }))
+    answer(
+        200,
+        json!({ "result": found, "metadata": { "totalPages": if a.others_only { 1 } else { 2 }, "totalCount": 101 } }),
+    )
 }
 
 async fn details(State(a): State<Irbm>, Path(uuid): Path<String>) -> Response {
@@ -472,6 +477,30 @@ fn the_free_forms_of_pint_my_are_read_as_its_rules_say() {
         let v = with(&changes).unwrap();
         assert_eq!(v.pointer(&path), Some(&value), "{path}: {v}");
     }
+    // Papers of customs and the exporter's certificate, told by their type.
+    let paper = |kind: &str, id: &str| {
+        format!(
+            "<cac:AdditionalDocumentReference><cbc:ID>{id}</cbc:ID><cbc:DocumentTypeCode>{kind}</cbc:DocumentTypeCode></cac:AdditionalDocumentReference>"
+        )
+    };
+    let papers: String =
+        [("914", "K1-7"), ("FreeTradeAgreement", "ASEAN"), ("K2", "K2-8"), ("CertEx", "EX-9"), ("130", "other")]
+            .map(|(kind, id)| paper(kind, id))
+            .concat();
+    let v = with(&[("<cac:AccountingSupplierParty>", &format!("{papers}<cac:AccountingSupplierParty>"))]).unwrap();
+    let told: Vec<_> = (v["AdditionalDocumentReference"].as_array().unwrap().iter())
+        .map(|r| ["ID", "DocumentType", "DocumentDescription"].map(|f| r[f][0]["_"].as_str().unwrap_or_default()))
+        .collect();
+    let expected = [["K1-7", "CustomsImportForm", ""], ["FTA", "FreeTradeAgreement", "ASEAN"], ["K2-8", "K2", ""]];
+    assert_eq!(told, expected);
+    let exporter = &v["AccountingSupplierParty"][0]["AdditionalAccountID"][0];
+    assert_eq!(*exporter, json!({ "_": "EX-9", "schemeAgencyName": "CertEX" }));
+    // In dollars, with the rate that MyInvois wants.
+    let rate = "<cac:TaxExchangeRate><cbc:SourceCurrencyCode>USD</cbc:SourceCurrencyCode><cbc:TargetCurrencyCode>MYR</cbc:TargetCurrencyCode><cbc:CalculationRate>4.436</cbc:CalculationRate></cac:TaxExchangeRate>";
+    let dollars = good.replace("MYR", "USD").replacen("<cac:TaxTotal>", &format!("{rate}<cac:TaxTotal>"), 1);
+    let v = mapped(&dollars, &Hints::default()).unwrap();
+    assert_eq!(v["TaxExchangeRate"][0]["CalculationRate"][0]["_"], json!(4.436));
+    assert_eq!(v["LegalMonetaryTotal"][0]["PayableAmount"][0], json!({ "_": 159, "currencyID": "USD" }));
     // Half a sen of tax on each of two lines is one sen, as it is on their sum.
     let small = [
         (">90.00</cbc:LineExtensionAmount>", ">0.05</cbc:LineExtensionAmount>"),
@@ -485,6 +514,18 @@ fn the_free_forms_of_pint_my_are_read_as_its_rules_say() {
     let v = with(&[(small[0].0, one), small[1], small[2]]).unwrap();
     let taxes = [0, 1].map(|n| v["InvoiceLine"][n]["TaxTotal"][0]["TaxAmount"][0]["_"].clone());
     assert_eq!(taxes, [json!(0.01), json!(0)], "the first one stated");
+    let two = one.replace(">0.05<", ">0.10<").replace("0.01", "0.02");
+    for (stated, expected) in [
+        // The second one stated.
+        ([small[0], (small[1].0, one), small[2]], [json!(0), json!(0.01)]),
+        // More than its rate gives says nothing about the other line, and no line has less than nothing.
+        ([(small[0].0, &two), small[1], small[2]], [json!(0.02), json!(0)]),
+        ([(small[0].0, &one.replace("0.01", "9")), small[1], small[2]], [json!(9), json!(0.01)]),
+    ] {
+        let v = with(&stated).unwrap();
+        let taxes = [0, 1].map(|n| v["InvoiceLine"][n]["TaxTotal"][0]["TaxAmount"][0]["_"].clone());
+        assert_eq!(taxes, expected);
+    }
     let tourism = [
         (
             "<cac:ClassifiedTaxCategory><cbc:ID>SA</cbc:ID><cbc:Percent>10</cbc:Percent>",
@@ -493,6 +534,16 @@ fn the_free_forms_of_pint_my_are_read_as_its_rules_say() {
         (LINE_1, &*tax("")),
     ];
     assert!(with(&tourism).unwrap_err().iter().any(|e| e.contains("the tourism tax of line 1 by unit")));
+    let night = |unit: &str| {
+        let subtotal = format!(
+            "<cac:TaxSubtotal><cbc:TaxAmount currencyID=\"MYR\">9.01</cbc:TaxAmount>{unit}<cac:TaxCategory><cbc:ID>TTX</cbc:ID><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:TaxCategory></cac:TaxSubtotal>"
+        );
+        with(&[tourism[0], (LINE_1, &tax(&subtotal))])
+    };
+    assert!(night("").unwrap_err().iter().any(|e| e.contains("the tourism tax of line 1 by unit")));
+    let unit = "<cbc:BaseUnitMeasure unitCode=\"DAY\">1</cbc:BaseUnitMeasure><cbc:PerUnitAmount currencyID=\"MYR\">9.01</cbc:PerUnitAmount>";
+    let found = night(unit).err().unwrap_or_default();
+    assert!(!found.iter().any(|e| e.contains("tourism")), "{found:?}");
     let two = format!(
         "</cac:ClassifiedTaxCategory><cac:ClassifiedTaxCategory>{EXEMPT}</cac:TaxScheme></cac:ClassifiedTaxCategory>"
     );
@@ -751,6 +802,15 @@ async fn a_lost_answer_makes_no_second_document() {
     assert_eq!(cleared(&id).await, "UUID4");
     let same: Vec<String> = irbm.lock().unwrap().documents[3..].iter().map(|d| d.document.clone()).collect();
     assert_eq!(same[0], same[1], "the bytes of an attempt never change");
+    calls();
+    // Another system's document has the number and the time, for another buyer: ours is the repeat, and refused.
+    {
+        let mut a = irbm.lock().unwrap();
+        (a.script, a.others_only) = (["401", "DV302"].into(), true);
+    }
+    let id = submit(4).await;
+    env.until("refused", async || env.doc(&key, &id).await["state"] == "rejected").await;
+    assert!(env.doc(&key, &id).await.to_string().contains("DV302"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

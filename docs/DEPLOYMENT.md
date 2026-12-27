@@ -89,8 +89,8 @@ An older release takes every participant for a UAE one: its SMP would publish PI
 country, and its worker would not know the country of a sender that was removed. So before you go back to an older
 release, on this one:
 
-1. let no new foreign document in: have the clients whose sales go to MyInvois or IRAS stop, wait until no `clear` or `iras` job is open
-   and tell their participants `exempt` (no service starts without the connection before that); then set
+1. let no new foreign document in: have the clients whose sales go to MyInvois or IRAS stop, wait until no `clear`, `send`
+   or `iras` job is open (a sale goes to IRAS once it is sent) and tell their participants `exempt` (no service starts without the connection before that); then set
    `PEPPOL_SPECIFICATIONS=pint-ae` on `asp-api` alone and wait until its old
    processes are gone (with the all-in-one process, have the clients stop instead), and verify or migrate in no participant
    of another country. A service that ran without `pint-ae` first adds it (below): the older release needs those settings
