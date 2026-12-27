@@ -10,6 +10,7 @@ use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use axum::routing::post;
+use common::fault::{self, Fault, Proxy};
 use common::*;
 use fiscenvo_asp::config::{Service, Stage};
 use fiscenvo_asp::{AppState, edelivery, jobs};
@@ -213,6 +214,49 @@ async fn a_document_for_a_partners_participant_goes_there_and_to_the_tax_authori
     let (code, d) = env.submit(&key, &invoice_to(2, "0235:9900000098"), None).await;
     assert_eq!(code, 202, "{d}");
     assert_eq!(env.doc(&key, d["id"].as_str().unwrap()).await["fta_state"], "pending");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partner_that_is_down_gets_each_document_once_and_the_tax_authority_does_not_wait_for_it() {
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
+    let line = Proxy::start(vec![]).await;
+    let behind_the_line = |e: &mut Value| {
+        let url = e["url"].as_str().unwrap().to_string();
+        line.upstreams.lock().unwrap().push(fault::addr_of(&url));
+        e["url"] = json!(line.front(&url));
+    };
+    let (mut env, blue) = need_db!(setup_blue("edel_troubles", behind_the_line).await);
+    let cfg = fiscenvo_asp::config::Config { http_timeout: LIMIT, ..(*env.st.cfg).clone() };
+    env.st = AppState::with_pool(cfg, env.st.db.clone()).unwrap();
+    let ((_, key), _) = env.seller_and_buyer().await;
+    let mut ids = vec![];
+    for (n, (what, trouble)) in fault::troubles(LIMIT).into_iter().enumerate() {
+        line.set(trouble);
+        let (code, d) = env.submit(&key, &invoice(n as u32 + 1), None).await;
+        assert_eq!(code, 202, "{d}");
+        ids.push(d["id"].as_str().unwrap().to_string());
+        // More attempts than a job has, in a few seconds.
+        sqlx::query("UPDATE jobs SET attempts = 0 WHERE done_at IS NULL").execute(&env.st.db).await.unwrap();
+        env.until("reported", async || env.doc(&key, ids.last().unwrap()).await["fta_state"] == "accepted").await;
+        env.run_jobs().await;
+        for id in &ids {
+            let d = env.doc(&key, id).await;
+            assert_eq!(d["state"], "validated", "blue {what}: {d}");
+        }
+    }
+    line.set(Fault::None);
+    env.until("all of them sent", async || {
+        env.count("SELECT count(*) FROM documents WHERE state = 'sent' AND receipt IS NOT NULL").await
+            == ids.len() as i64
+    })
+    .await;
+    // One whose receipt was lost came again as the same message, which an access point drops.
+    let got = blue.got.lock().unwrap();
+    let messages: std::collections::BTreeSet<_> = got.iter().map(|(m, _)| &m.message_id).collect();
+    let documents: std::collections::BTreeSet<_> =
+        got.iter().map(|(_, sbd)| sbdh::parse(sbd).unwrap().0.instance_id).collect();
+    assert_eq!((messages.len(), documents.len()), (ids.len(), ids.len()));
+    assert!(got.len() > ids.len(), "half an answer");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

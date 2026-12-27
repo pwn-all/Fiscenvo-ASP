@@ -6,11 +6,13 @@ mod common;
 mod dns;
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use common::fault::{self, Fault, Proxy};
 use common::samples::SLOVAK;
 use common::*;
 use dns::*;
@@ -32,6 +34,8 @@ struct Ota {
     connected: bool,
     /// Refuses the document types whose identifier contains this.
     refuses: Option<&'static str>,
+    /// The participants it has.
+    there: std::collections::BTreeSet<String>,
     calls: Vec<(String, Vec<String>, String)>,
 }
 
@@ -51,10 +55,19 @@ async fn ota(State(ota): State<Arc<Mutex<Ota>>>, req: Request) -> Response {
     }
     let segments: Vec<String> = path.split('/').skip(1).map(|s| smp::decode(s).unwrap()).collect();
     if method == "PUT" && ota.refuses.is_some_and(|r| segments[2].contains(r)) {
-        return (StatusCode::UNPROCESSABLE_ENTITY, axum::Json(json!({ "message": "Unknown type" }))).into_response();
+        let refused = json!({ "status": 422, "code": "INVALID_PEPPOL_IDENTIFIERS", "message": "Unknown type" });
+        return (StatusCode::UNPROCESSABLE_ENTITY, axum::Json(refused)).into_response();
+    }
+    let participant = segments[0].clone();
+    if of_group && !ota.there.remove(&participant) {
+        let none = json!({ "status": 404, "code": "NOT_FOUND", "message": "Service group not found" });
+        return (StatusCode::NOT_FOUND, axum::Json(none)).into_response();
+    }
+    if method == "PUT" {
+        ota.there.insert(participant.clone());
     }
     ota.calls.push((method, segments, body));
-    axum::Json(json!({ "message": "done" })).into_response()
+    axum::Json(json!({ "message": "done", "participantId": participant })).into_response()
 }
 
 async fn participant(env: &Env, key: &str, value: &str, body: Value) -> (String, uuid::Uuid) {
@@ -138,7 +151,7 @@ async fn omani_participants_are_published_by_the_tax_authority() {
     );
 
     // The invoice is taken and the credit note not: senders must not find the half of it.
-    *there.lock().unwrap() = Ota { connected: true, refuses: Some("CreditNote"), calls: vec![] };
+    *there.lock().unwrap() = Ota { connected: true, refuses: Some("CreditNote"), ..Ota::default() };
     let second = "0248:OM1234567891";
     let (_, id) = participant(&env, &key, second, json!({ "identifier": second, "name": "n" })).await;
     env.until("failed", async || row(&env, id).await.0 == "failed").await;
@@ -147,6 +160,66 @@ async fn omani_participants_are_published_by_the_tax_authority() {
     calls.retain(|c| !c.1[0].contains("::0242:"));
     let told: Vec<_> = calls.iter().map(|c| (c.0.as_str(), c.1.len(), c.1[2].contains("xsd:Invoice"))).collect();
     assert_eq!(told, [("PUT", 3, true), ("DELETE", 3, true)], "{calls:?}");
+}
+
+/// Whatever stands between us and the OTA, only its own word registers or removes a participant, or refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_trouble_on_the_line_to_the_otas_smp_registers_removes_or_fails_a_participant() {
+    const LIMIT: Duration = Duration::from_secs(1);
+    let there = Arc::new(Mutex::new(Ota { connected: true, ..Ota::default() }));
+    let (l, api) = bind().await;
+    serve(l, Router::new().fallback(ota).with_state(there.clone()));
+    let line = Proxy::to(&api).await;
+    let env = need_db!(
+        setup_with("smp_om_troubles", |c| {
+            c.country = "OM".into();
+            c.specifications = fiscenvo_asp::spec::parse_list(["pint-om"].into_iter()).unwrap();
+            c.c5.insert("OM", "0242:000773".into());
+            c.validator_url = Some("http://127.0.0.1:9".into());
+            c.om_smp_api_url = Some(line.url());
+            c.http_timeout = LIMIT;
+        })
+        .await
+    );
+    // `PartialSuccessResponseType` of the API.
+    let partly = json!({ "message": "Partly done", "participantId": "p", "results": { "smlUpdateStatus": "FAILED" },
+        "failures": [{ "component": "SML", "reason": "Connection timeout" }] });
+    let mut troubles = fault::troubles(LIMIT).to_vec();
+    troubles.push(("could not tell the SML", fault::http("200 OK", "application/json", &partly.to_string())));
+    let last_error = "SELECT coalesce(max(last_error), '') FROM jobs WHERE done_at IS NULL";
+    let under_each = async |id: uuid::Uuid, status: &str| {
+        for (what, trouble) in &troubles {
+            // Two times each are more attempts than a job has.
+            sqlx::query("UPDATE jobs SET attempts = 0").execute(&env.st.db).await.unwrap();
+            line.set(trouble.clone());
+            for _ in 0..2 {
+                env.run_jobs().await;
+            }
+            let (now, detail) = row(&env, id).await;
+            assert_eq!(now, status, "the OTA {what}: {detail}");
+        }
+        let why: String = sqlx::query_scalar(last_error).fetch_one(&env.st.db).await.unwrap();
+        assert!(why.contains("SML: Connection timeout"), "{why}");
+        line.set(Fault::None);
+    };
+    let (_, key) = env.client("Muscat", ALL).await;
+    let (path, id) = participant(&env, &key, OMANI, json!({ "identifier": OMANI, "name": "n" })).await;
+    under_each(id, "pending").await;
+    there.lock().unwrap().calls.clear();
+    env.until("registered", async || row(&env, id).await.0 == "registered").await;
+    let told = std::mem::take(&mut there.lock().unwrap().calls);
+    let types: std::collections::BTreeSet<_> =
+        told.iter().filter(|c| c.1[0].ends_with(OMANI)).map(|c| c.1[2].clone()).collect();
+    assert_eq!((types.len(), told.len()), (4, 5), "each of its types once, and our own address");
+
+    there.lock().unwrap().connected = false;
+    assert_eq!(env.pcall(&key, M::DELETE, &format!("/v1/participants/{path}"), Value::Null).await.0, 202);
+    // It is gone after the first request that got through, and no page that says 404 counts as the OTA saying so.
+    under_each(id, "deleting").await;
+    let removals = |calls: &[(String, Vec<String>, String)]| calls.iter().filter(|c| c.0 == "DELETE").count();
+    assert_eq!(removals(&there.lock().unwrap().calls), 1, "done once, and its answer was lost");
+    env.until("deleted", async || row(&env, id).await.0 == "deleted").await;
+    assert_eq!(removals(&there.lock().unwrap().calls), 1);
 }
 
 /// Who the national SMP names for a document type, unless [`Named::other`] has another for it; None: nobody.

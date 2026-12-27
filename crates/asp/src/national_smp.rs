@@ -201,22 +201,33 @@ async fn call(st: &AppState, method: reqwest::Method, url: String, body: Option<
     }
     let res = req.send().await.map_err(|e| Trouble::Retry(format!("the OTA's SMP: {}", net::why(e))))?;
     let status = res.status().as_u16();
-    if matches!(status, 200 | 204) || status == 404 && removes {
-        return Ok(());
-    }
     let answer = net::capped(res, 1 << 20).await.map_err(|e| Trouble::Retry(format!("the OTA's SMP: {e}")))?;
     let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap_or_default();
+    // Only what the API documents (1.3, §1.5.2 and §2.2) is the OTA's word; anything else, whatever its status, comes from
+    // something in front of it. A success names the participant, an error has a code. `PartialSuccessResponseType` lists
+    // what was not done (the SML, the directory): a repeat does it all again.
+    let failures = answer["failures"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let error = answer["code"].is_string();
+    if status == 200 && answer["participantId"].is_string() && failures.is_empty() || status == 404 && error && removes
+    {
+        return Ok(());
+    }
     let mut why = format!("the OTA's SMP answered {status}");
+    if !error && failures.is_empty() {
+        why += " in a form that its API does not have";
+    }
     let issues = answer["errors"].as_array().into_iter().flatten().flat_map(|e| [&e["field"], &e["issue"]]);
-    for part in [&answer["message"], &answer["details"]].into_iter().chain(issues).filter_map(|v| v.as_str()) {
+    let failures = failures.iter().flat_map(|f| [&f["component"], &f["reason"]]);
+    let said = [&answer["message"], &answer["details"]].into_iter().chain(issues).chain(failures);
+    for part in said.filter_map(|v| v.as_str()) {
         why += ": ";
         why.extend(part.chars().take(300));
     }
     Err(match status {
         // In production the taxpayer connects its account to the provider in the Fawtara portal first, and disconnects
         // it before the removal.
-        400 if why.contains("onnection status") => Trouble::Wait(why),
-        400 | 404 | 422 => Trouble::Fail(why),
+        400 if error && why.contains("onnection status") => Trouble::Wait(why),
+        400 | 422 if error => Trouble::Fail(why),
         _ => Trouble::Retry(why),
     })
 }

@@ -606,6 +606,34 @@ impl Env {
     }
 }
 
+/// Three workers of their own on the test database `schema`, until `done`. Only the long waits of a backoff are cut short:
+/// what a receiver asks for (a few seconds) is waited for. (In a second there are then more attempts than a job has.)
+pub async fn three_workers<F: AsyncFn() -> bool>(env: &Env, schema: &str, done: F) {
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let mut workers = tokio::task::JoinSet::new();
+    for _ in 0..3 {
+        let st = AppState::with_pool((*env.st.cfg).clone(), pool(schema).await).unwrap();
+        workers.spawn(jobs::worker(st, stopped.clone()));
+    }
+    let mut finished = false;
+    for _ in 0..600 {
+        finished = done().await;
+        if finished {
+            break;
+        }
+        sqlx::query("UPDATE jobs SET run_at = now(), attempts = 1 WHERE done_at IS NULL AND run_at > now() + interval '20 seconds' AND kind <> 'mls'")
+            .execute(&env.st.db)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    stop.send(true).unwrap();
+    while let Some(ended) = workers.join_next().await {
+        ended.unwrap();
+    }
+    assert!(finished, "the three workers did not finish in time");
+}
+
 /// Every partner scope.
 pub const PARTNER_ALL: &[&str] = &["clients:read", "clients:write", "keys:write", "webhooks:write"];
 

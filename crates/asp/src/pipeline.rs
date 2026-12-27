@@ -1350,6 +1350,8 @@ struct Refused {
     owes_report: bool,
     /// An access point signed for it, and that is not recorded with it yet.
     unrecorded: bool,
+    /// A tax authority validated it: it counts there until it is cancelled, which comes first.
+    cleared: bool,
 }
 
 /// A new document under the number of one that the receiver's access point refused is its correction and takes its
@@ -1362,7 +1364,6 @@ async fn replace_refused_in(
     new: &Correction<'_>,
 ) -> Result<ApiResult<Option<Uuid>>, sqlx::Error> {
     let Correction { id: by, sandbox, reported, not_for_iras, sender, kind, number, uuid } = *new;
-    // One a tax authority validated has to be cancelled there first.
     let refused: Option<Refused> = sqlx::query_as(
         "SELECT id, fta_state, report_stands, doc_uuid, tdd_uuid,
                 tdd_uuid IS NOT NULL AND tdd_dispatched_at IS NULL AND tdd_receipt IS NULL AS owes_report,
@@ -1370,11 +1371,11 @@ async fn replace_refused_in(
                          WHERE p.ref_id = d.id
                            AND (p.transmission = 'document' AND d.receipt IS NULL
                                 OR p.transmission = CASE d.tdd_attempt WHEN 0 THEN 'tdd' ELSE 'tdd-r-' || d.tdd_attempt END
-                                   AND d.tdd_receipt IS NULL)) AS unrecorded
+                                   AND d.tdd_receipt IS NULL)) AS unrecorded,
+                EXISTS (SELECT 1 FROM clearances c WHERE c.document_id = d.id AND c.state = 'valid') AS cleared
            FROM documents d
           WHERE client_id = $1 AND direction = 'outbound' AND lower(sender) = lower($2) AND kind = $3 AND number = $4
             AND state = 'failed' AND (mls_rejected OR report_stands) AND sandbox = $5
-            AND NOT EXISTS (SELECT 1 FROM clearances c WHERE c.document_id = d.id AND c.state = 'valid')
             FOR UPDATE",
     )
     .bind(client)
@@ -1384,11 +1385,19 @@ async fn replace_refused_in(
     .bind(sandbox)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some(Refused { id: old, fta_state: fta, report_stands: stands, doc_uuid, tdd_uuid, owes_report, unrecorded }) =
-        refused
-    else {
+    let Some(refused) = refused else {
         return Ok(Ok(None));
     };
+    let Refused {
+        id: old,
+        fta_state: fta,
+        report_stands: stands,
+        doc_uuid,
+        tdd_uuid,
+        owes_report,
+        unrecorded,
+        cleared,
+    } = refused;
     // IRAS takes the last document of a UUID for the right one: nothing is withdrawn there, and one that waits is not
     // sent at all. One on its way there now could arrive last, also one whose worker has stopped answering.
     let iras = corner5::of(sender).is_none();
@@ -1408,6 +1417,10 @@ async fn replace_refused_in(
     let settled = iras || matches!(fta.as_str(), "withdrawn" | "not_required");
     let why = if sandbox {
         None
+    } else if cleared {
+        Some(format!(
+            "which the tax authority has validated and which counts there: cancel it (POST /v1/documents/{old}/cancel) and submit this one again once its clearance is cancelled"
+        ))
     } else if !settled && (!stands || report_unanswered(conn, st, old).await?) {
         // Another report now could be overtaken by it.
         Some(format!(

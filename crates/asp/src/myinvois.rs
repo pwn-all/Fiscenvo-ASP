@@ -91,9 +91,13 @@ struct Answer {
 }
 
 impl Answer {
-    /// Any other answer than those the caller knows: what MyInvois said, for the operator. Not repeated: MyInvois refuses
-    /// the request as it is.
+    /// Any other answer than those the caller knows. With the SDK's error object MyInvois refuses the request as it is,
+    /// and what it said is for the operator. Without one a gateway or a firewall answered in its place: asked again.
     fn refused(&self, what: &str) -> Trouble {
+        let error = &self.body["error"];
+        if !["errorCode", "code"].iter().any(|k| error[*k].is_string()) {
+            return Trouble::Retry(format!("{what}: {} without an answer of MyInvois's own", self.status));
+        }
         let said = errors(&self.body).into_iter().map(|v| format!("[{}] {}", v.rule, v.message)).collect::<Vec<_>>();
         Trouble::Fail(format!("MyInvois refused {what} ({}): {}", self.status, said.join("; ")))
     }
@@ -216,10 +220,12 @@ impl Client<'_> {
         Ok(a)
     }
 
-    /// The document as MyInvois lists it, submitted since `first`, and whether it lists another system's that ours repeats.
-    /// The search takes no number with special characters: numbers are compared here.
+    /// The document `id` as MyInvois lists it, submitted since `first`, and whether it lists another system's that ours
+    /// repeats. The search takes no number with special characters: numbers are compared here. Whatever else it is
+    /// answered, the document may be there: never a failure.
     async fn find(
         &self,
+        id: Uuid,
         document: &str,
         first: OffsetDateTime,
         wanted: impl Fn(&Value) -> bool,
@@ -271,7 +277,7 @@ impl Client<'_> {
             );
             let a = self.call(Method::GET, &path, None).await?;
             if a.status != 200 {
-                return Err(a.refused("the search for a document"));
+                return Err(Trouble::Retry(a.refused("the search for a document").to_string()));
             }
             // Without a list it says neither that the document is there nor that it is not.
             let unread = || Trouble::Retry("MyInvois answered a search without its result".into());
@@ -279,6 +285,17 @@ impl Client<'_> {
             let pages = a.body["metadata"]["totalPages"].as_u64().ok_or_else(unread)?;
             for d in found {
                 if same(d) && wanted(d) {
+                    // The one that this corrects, cancelled there, is neither.
+                    let corrected: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM clearances WHERE authority_id = $1 AND document_id <> $2)",
+                    )
+                    .bind(d["uuid"].as_str())
+                    .bind(id)
+                    .fetch_one(&self.st.db)
+                    .await?;
+                    if corrected {
+                        continue;
+                    }
                     if ours(d) {
                         return Ok((Some(d.clone()), others));
                     }
@@ -384,7 +401,7 @@ async fn submit(client: &Client<'_>, job: &Job, row: &Row) -> Result<Outcome, Tr
     }
     // An earlier attempt may have reached MyInvois although its answer never came.
     if let Some(at) = row.attempted_at
-        && let (Some(found), _) = client.find(&document, at, |d| d["status"] != "Invalid").await?
+        && let (Some(found), _) = client.find(id, &document, at, |d| d["status"] != "Invalid").await?
     {
         return submitted(client, job, &found["submissionUid"], &found["uuid"]).await;
     }
@@ -476,28 +493,30 @@ async fn poll(client: &Client<'_>, job: &Job, row: &Row) -> Result<Outcome, Trou
             let details = client.call(Method::GET, &format!("documents/{uuid}/details"), None).await?;
             let steps = details.body["validationResults"]["validationSteps"].as_array().cloned().unwrap_or_default();
             let mut found: Vec<Violation> = steps.iter().filter(|s| s["error"].is_object()).flat_map(errors).collect();
-            if details.status != 200 || found.is_empty() {
-                if row.attempts > 1 {
+            let said = details.status == 200 && details.body["status"].is_string();
+            if !said || found.is_empty() {
+                if !said || row.attempts > 1 {
                     // It may be a repeat (below), and rejected, the number of the first one would be free.
                     return Err(Trouble::Retry("MyInvois does not say why the document is invalid".into()));
                 }
                 found = errors(&details.body);
             }
-            // Refused as a repeat of a document that an attempt with a lost answer did bring in: that one counts.
-            let repeat = row.attempts > 1 && found.iter().any(|v| v.rule.ends_with("DV302"));
+            // Refused as a repeat of a document that an attempt with a lost answer did bring in: that one counts. Also at
+            // our first attempt: a database that failed over or was restored may have lost the record of the one before.
+            let repeat = found.iter().any(|v| v.rule.ends_with("DV302"));
             if let Some(at) = row.attempted_at.filter(|_| repeat) {
                 let document = client.st.vault.open_string(&context(job.ref_id), &row.document);
                 let document = document.map_err(|e| Trouble::Fail(e.to_string()))?;
                 let other = |d: &Value| d["uuid"].as_str() != Some(uuid) && d["status"] != "Invalid";
                 // It compares with what came in the two hours before.
-                return match client.find(&document, at - time::Duration::hours(2), other).await? {
+                return match client.find(job.ref_id, &document, at - time::Duration::hours(2), other).await? {
                     (Some(first), _) => submitted(client, job, &first["submissionUid"], &first["uuid"]).await,
-                    // Another system's document has the number: ours is the repeat.
-                    (None, true) => reject(client.st, job, found).await,
                     // The search is behind; rejected, the number would be free while the first one counts.
-                    (None, false) => Err(Trouble::Retry(
+                    (None, false) if row.attempts > 1 => Err(Trouble::Retry(
                         "MyInvois calls it a repeat (DV302) of a document that its search does not show".into(),
                     )),
+                    // Another document has the number: ours is the repeat.
+                    _ => reject(client.st, job, found).await,
                 };
             }
             reject(client.st, job, found).await
@@ -606,28 +625,32 @@ async fn cancel(client: &Client<'_>, job: &Job, row: &Row, reason: &[u8]) -> Res
     let reason = st.vault.open_string(&context(id), reason).map_err(|e| Trouble::Fail(e.to_string()))?;
     let body = json!({ "status": "cancelled", "reason": reason });
     let a = client.call(Method::PUT, &format!("documents/state/{uuid}/state"), Some(body)).await?;
-    let mut done = a.status == 200;
-    if !done {
+    let cancelled = |status: &Value| status.as_str().is_some_and(|s| s.eq_ignore_ascii_case("cancelled"));
+    let mut refused = None;
+    if a.status != 200 || !cancelled(&a.body["status"]) {
         // Refused as already cancelled when it is our own earlier request that was carried out.
         let details = client.call(Method::GET, &format!("documents/{uuid}/details"), None).await?;
         if details.status != 200 {
             return Err(Trouble::Retry(details.refused("to say whether the document is cancelled").to_string()));
         }
-        let status = details.body["status"].as_str();
-        done =
-            status.ok_or_else(|| Trouble::Retry("MyInvois gave a document without its status".into()))? == "Cancelled";
+        if !details.body["status"].is_string() {
+            return Err(Trouble::Retry("MyInvois gave a document without its status".into()));
+        }
+        if !cancelled(&details.body["status"]) {
+            match a.refused("the cancellation") {
+                Trouble::Fail(why) => refused = Some(why),
+                unsaid => return Err(unsaid),
+            }
+        }
     }
     let mut tx = st.db.begin().await?;
     fence_done(&mut tx, job).await?;
-    let sql = match done {
-        true => "UPDATE clearances SET state = 'cancelled' WHERE document_id = $1",
-        false => "UPDATE clearances SET cancel_reason = NULL WHERE document_id = $1",
+    let sql = match refused {
+        None => "UPDATE clearances SET state = 'cancelled' WHERE document_id = $1",
+        Some(_) => "UPDATE clearances SET cancel_reason = NULL WHERE document_id = $1",
     };
     sqlx::query(sql).bind(id).execute(&mut *tx).await?;
-    let note = match done {
-        true => format!("cancelled at MyInvois: {reason}"),
-        false => a.refused("the cancellation").to_string(),
-    };
+    let note = refused.unwrap_or_else(|| format!("cancelled at MyInvois: {reason}"));
     transition_in(&mut tx, st, id, None, None, Some(&note)).await?;
     tx.commit().await?;
     st.wake.notify_one();
@@ -639,8 +662,8 @@ async fn cancel(client: &Client<'_>, job: &Job, row: &Row, reason: &[u8]) -> Res
 pub async fn request_cancel(st: &AppState, client: Uuid, id: Uuid, reason: &str) -> crate::error::ApiResult<()> {
     use crate::error::ApiError;
     let mut tx = st.db.begin().await?;
-    let state: Option<(Option<String>,)> = sqlx::query_as(
-        "SELECT c.state FROM documents d LEFT JOIN clearances c ON c.document_id = d.id
+    let state: Option<(Option<String>, bool)> = sqlx::query_as(
+        "SELECT c.state, d.mls_rejected FROM documents d LEFT JOIN clearances c ON c.document_id = d.id
           WHERE d.id = $1 AND d.client_id = $2 FOR UPDATE OF d",
     )
     .bind(id)
@@ -648,7 +671,13 @@ pub async fn request_cancel(st: &AppState, client: Uuid, id: Uuid, reason: &str)
     .fetch_optional(&mut *tx)
     .await?;
     match state.ok_or_else(ApiError::not_found)? {
-        (Some(s),) if s == "valid" => {}
+        (Some(s), _) if s == "valid" => {}
+        // `pipeline::cancel_refused` has done it and its answer was lost, or the refusal alone was enough.
+        (None, true) => {
+            return Err(ApiError::conflict(
+                "it is cancelled already: the receiver refused it, and any report of it is being taken back (its fta_state)",
+            ));
+        }
         _ => return Err(ApiError::conflict("only a document that a tax authority validated here can be cancelled")),
     }
     // Again only once the attempts of the last request ran out (`give_up`).

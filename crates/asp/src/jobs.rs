@@ -31,6 +31,8 @@ use crate::{AppState, answered};
 pub enum Outcome {
     Done,
     Retry(String),
+    /// A failed attempt whose receiver says when to come back (`Retry-After`): not sooner.
+    RetryAfter(String, Duration),
     Fail(String),
     /// Not this worker's turn (a concurrency quota is full): run again after this long, no attempt counted.
     Defer(Duration),
@@ -464,6 +466,7 @@ pub async fn run_due(st: &AppState) -> Result<usize, sqlx::Error> {
 /// effects were recorded is done already (see [`fence_done`]), whatever this worker heard back.
 async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::Error> {
     let (id, kind) = (job.id, job.kind.as_str());
+    let least = if let Outcome::RetryAfter(_, after) = &outcome { *after } else { Duration::ZERO };
     match outcome {
         Outcome::LeaseLost => {
             crate::metrics::inc(&st.metrics.leases_lost);
@@ -491,11 +494,11 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
                 .execute(&st.db)
                 .await?;
         }
-        Outcome::Retry(msg) if job.attempts < job.max => {
+        Outcome::Retry(msg) | Outcome::RetryAfter(msg, _) if job.attempts < job.max => {
             crate::metrics::inc(&st.metrics.jobs_failed);
             crate::metrics::inc(&st.metrics.jobs_retried);
             tracing::warn!(job = id, kind, attempts = job.attempts, error = %msg, "job will be retried");
-            let delay = backoff(job.attempts - 1).as_secs_f64();
+            let delay = backoff(job.attempts - 1).max(least).as_secs_f64();
             sqlx::query("UPDATE jobs SET run_at = now() + make_interval(secs => $3), locked_until = NULL, last_error = $4 WHERE id = $1 AND lease = $2 AND done_at IS NULL")
                 .bind(id)
                 .bind(job.lease)
@@ -504,7 +507,7 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
                 .execute(&st.db)
                 .await?;
         }
-        Outcome::Retry(msg) | Outcome::Fail(msg) => {
+        Outcome::Retry(msg) | Outcome::RetryAfter(msg, _) | Outcome::Fail(msg) => {
             crate::metrics::inc(&st.metrics.jobs_failed);
             let mut tx = st.db.begin().await?;
             let held: Option<(i64,)> =
@@ -1343,7 +1346,8 @@ async fn report_to_iras(st: &AppState, job: &Job) -> Outcome {
     let (fta, detail) = match crate::iras::submit(st, to, &d.sender, &d.sbdh_instance_id, envelope).await {
         Ok(Verdict::Accepted(acknowledgement)) => ("accepted", format!("acknowledged by IRAS: {acknowledgement}")),
         Ok(Verdict::Rejected(why)) => ("rejected", format!("refused by IRAS: {why}")),
-        Err(e) => return Outcome::Retry(e),
+        Err((why, Some(after))) => return Outcome::RetryAfter(why, after),
+        Err((why, None)) => return Outcome::Retry(why),
     };
     let recorded = async {
         let mut tx = st.db.begin().await?;
@@ -1357,8 +1361,25 @@ async fn report_to_iras(st: &AppState, job: &Job) -> Outcome {
     }
 }
 
-/// Slovakia (SA 1.2.2 §5.5): an invoice whose buyer is not on Peppol is reported all the same, and nothing is sent.
+/// Slovakia (SA 1.2.2 §5.5): an invoice whose buyer is not on Peppol is reported all the same (by its `report` job, which
+/// waits for nothing here), and nothing is sent. For good, so not at one word of a DNS that has a bad moment: the lookup
+/// has to say so [`LOOKS`] times in a row, and the job's last error counts them.
 async fn reported_only(st: &AppState, job: &Job, why: &str) -> Outcome {
+    let look = |n: u32| format!("{why} (look {n} of {LOOKS})");
+    let last: Option<String> =
+        match sqlx::query_scalar("SELECT last_error FROM jobs WHERE id = $1").bind(job.id).fetch_one(&st.db).await {
+            Ok(last) => last,
+            Err(e) => return db(e),
+        };
+    let looks = (1..LOOKS).find(|n| last.as_deref() == Some(&look(*n))).unwrap_or(0) + 1;
+    if looks < LOOKS {
+        // Or the next look is this process's memory of the last answer.
+        if let transport::Lookup::Sml { resolver, .. } = st.lookup.as_ref() {
+            resolver.clear_cache();
+        }
+        // Not sooner because another document got through: that says nothing about this buyer.
+        return Outcome::RetryAfter(look(looks), backoff(0));
+    }
     let done = async {
         let mut tx = st.db.begin().await?;
         fence_done(&mut tx, job).await?;
@@ -1372,6 +1393,9 @@ async fn reported_only(st: &AppState, job: &Job, why: &str) -> Outcome {
         Err(e) => db(e),
     }
 }
+
+/// With the job's backoff they take about two minutes.
+const LOOKS: u32 = 3;
 
 /// Records the access point a document goes to, only while this claim holds the job: a worker that lost its lease
 /// (stalled, partitioned) must not overwrite what the current holder recorded, or the MLS from the access point that has

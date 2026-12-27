@@ -34,6 +34,10 @@ struct Authority {
     /// What it says of the documents it has, instead of an acknowledgement.
     status: Option<Value>,
     calls: Vec<&'static str>,
+    /// It takes so many submissions a second, and loses every fifth answer.
+    limit: Option<usize>,
+    second: (i64, usize),
+    turned_away: usize,
 }
 
 type Iras = Arc<Mutex<Authority>>;
@@ -52,12 +56,25 @@ fn refusal(code: &str, description: &str) -> Response {
 
 async fn submit(State(a): State<Iras>, headers: HeaderMap, body: String) -> Response {
     let mut a = a.lock().unwrap();
+    if let Some(limit) = a.limit {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        a.second = if a.second.0 == now { (now, a.second.1 + 1) } else { (now, 1) };
+        if a.second.1 > limit {
+            a.turned_away += 1;
+            return (StatusCode::TOO_MANY_REQUESTS, [("Retry-After", "1")]).into_response();
+        }
+    }
     a.calls.push("submit");
     assert!(headers["keyid"] == "key" && headers["content-type"] == "application/xml;charset=utf-8");
-    let does = a.script.pop_front().unwrap_or("accept");
+    let lost = a.limit.is_some() && a.calls.len().is_multiple_of(5);
+    let does = a.script.pop_front().unwrap_or(if lost { "lose" } else { "accept" });
     match does {
         "401" => return answer(401, json!({ "message": "Unauthorised" })),
         "503" => return answer(503, json!({})),
+        "wait" | "wait long" => {
+            let after = if does == "wait" { "900" } else { "86400" };
+            return (StatusCode::TOO_MANY_REQUESTS, [("Retry-After", after)]).into_response();
+        }
         "refuse" => return refusal("IRASC5-008", "[IRASC5-008]-An Invoice MUST have a UUID value (BT-SG-003)."),
         _ => {}
     }
@@ -328,6 +345,69 @@ async fn no_trouble_on_the_line_to_iras_loses_or_doubles_a_sale() {
         w.reaches(id, "sent", "accepted").await;
     }
     assert_eq!((w.kept(), w.c3.received.lock().unwrap().len()), (ids.len(), ids.len()));
+}
+
+/// Three workers, and an IRAS that takes a few requests a second and loses some answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_workers_at_once_and_a_busy_iras_make_one_record_of_each_sale() {
+    const N: u32 = 40;
+    let w = need_db!(world("iras_three").await);
+    w.iras.lock().unwrap().limit = Some(5);
+    for n in 1..=N {
+        w.accepted(&sale(n)).await;
+    }
+    three_workers(&w.env, "iras_three", async || {
+        w.env.count("SELECT count(*) FROM documents WHERE state = 'sent' AND fta_state = 'accepted'").await
+            == i64::from(N)
+    })
+    .await;
+    assert_eq!((w.kept(), w.c3.received.lock().unwrap().len()), (N as usize, N as usize));
+    let a = w.iras.lock().unwrap();
+    assert!(a.turned_away > 0 && a.calls.contains(&"status"), "{} {:?}", a.turned_away, a.calls);
+}
+
+/// The worker dies between IRAS's answer and its record of it, and another one takes over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_lost_after_the_answer_of_iras_reports_nothing_twice() {
+    const SCHEMA: &str = "iras_lost_worker";
+    let w = need_db!(world(SCHEMA).await);
+    let id = w.accepted(&sale(1)).await;
+    w.reaches(&id, "sent", "pending").await;
+    let db = Proxy::start(vec![db_addr()]).await;
+    db.set(Fault::StallAt(b"SET state = $2, fta_state = $3".to_vec()));
+    let first =
+        AppState::with_pool((*w.env.st.cfg).clone(), pool_through(SCHEMA, &db, &w.env.st.cfg.cluster).await).unwrap();
+    let lost = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&first).await });
+    db.stalled().await;
+    db.set(Fault::Down);
+    lost.abort();
+    assert_eq!((w.kept(), w.env.doc(&w.key, &id).await["fta_state"].as_str()), (1, Some("pending")));
+    sqlx::query("UPDATE jobs SET locked_until = now() - interval '1 minute' WHERE locked_until IS NOT NULL")
+        .execute(&w.env.st.db)
+        .await
+        .unwrap();
+    let d = w.reaches(&id, "sent", "accepted").await;
+    assert_eq!(d["events"].to_string().matches("acknowledged by IRAS").count(), 1, "{d}");
+    assert_eq!((w.kept(), w.iras.lock().unwrap().calls.clone()), (1, vec!["submit", "submit", "status"]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn iras_is_asked_again_when_it_says_so_and_after_an_hour_at_the_latest() {
+    let w = need_db!(world("iras_wait").await);
+    w.next(&["wait", "wait long"]);
+    let id = w.accepted(&sale(1)).await;
+    for (asked, seconds) in [(1, 900), (2, 3600)] {
+        w.env.until("asked", async || w.iras.lock().unwrap().calls.len() == asked).await;
+        let (attempts, after): (i32, f64) = sqlx::query_as(
+            "SELECT attempts, extract(epoch FROM run_at - now())::float8 FROM jobs WHERE kind = 'iras' AND done_at IS NULL",
+        )
+        .fetch_one(&w.env.st.db)
+        .await
+        .unwrap();
+        assert_eq!(attempts, asked as i32, "it counts as an attempt");
+        assert!(after > f64::from(seconds) - 60.0 && after <= f64::from(seconds), "{after}");
+    }
+    w.reaches(&id, "sent", "accepted").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
