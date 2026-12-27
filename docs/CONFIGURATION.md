@@ -93,7 +93,7 @@ Paths are paths inside the container. "Test" and "production" refer to `PEPPOL_S
 | Variable | Meaning | Format and default | Test vs production | How to verify |
 | -------- | ------- | ------------------ | ------------------ | ------------- |
 | `SMP_PUBLIC_URL` | Base URL of our SMP, the target of our participants' NAPTR records | `https://smp.example.ae`; no credentials, query or fragment | https on 443 (plain http is refused in production). | `curl` a ServiceGroup (see `SMP_ADDR`). |
-| `SMP_CERT_PATH`, `SMP_KEY_PATH` | Peppol SMP certificate and key (PEM, PKCS#8). Both are read by `asp-smp` (signs its answers), `asp-worker`, `serve` and the operator commands (SML client) only; `asp-smp` refuses to start without `SMP_PUBLIC_URL`, the certificate and the key | as for the AP | Test vs production SMP CA. | Our SignedServiceMetadata verifies in any Peppol AP (and in our own `GET /v1/lookup`). |
+| `SMP_CERT_PATH`, `SMP_KEY_PATH` | Peppol SMP certificate and key (PEM, PKCS#8). Both are read by `asp-smp` (signs its answers), `asp-worker`, `serve` and the operator commands (SML client) only; `asp-smp` refuses to start without `SMP_PUBLIC_URL`, the certificate and the key. The SML has to hear of a new certificate before it goes in ([the steps](OPERATIONS.md#the-smp-certificate)) | as for the AP | Test vs production SMP CA. | Our SignedServiceMetadata verifies in any Peppol AP (and in our own `GET /v1/lookup`). |
 | `SML_API_URL` | SML management endpoint | default `https://api.sml.test.tech.peppol.org/edelivery-sml` / `https://api.sml.prod.tech.peppol.org/edelivery-sml` | – | A participant registered by the client (`POST /v1/participants`) and verified by the operator (`fiscenvo-asp participant-verify`) ends `registered` with detail "registered in the SML". |
 | `SML_TEST_CA_PATH` | Extra TLS trust anchor for the SML server only | One PEM certificate, unset by default | Local emulator only, refused in production. Leave unset for the live SMK and SML. | Use `sml-smp-read` against the emulator. |
 | `SML_SMP_ID` | Our SMP's ID in the SML | chosen when the SMP is registered in the SML; unset = participants are only recorded locally (test stage only) | Production: required, with `SMP_CERT_PATH` and `SMP_KEY_PATH`, for `asp-worker` and `serve`, except with a `COUNTRY` that has an SMP of its own (MY, OM, SG, SK) and without `pint-ae`. | `dig NAPTR` for a new participant returns our `SMP_PUBLIC_URL`. |
@@ -101,9 +101,10 @@ Paths are paths inside the container. "Test" and "production" refer to `PEPPOL_S
 
 The SML client uses SOAP 1.1 and the SMP certificate for mutual TLS. The base URL has no credentials, query
 or fragment. Use HTTPS. Plain HTTP is permitted only with `ALLOW_PRIVATE_NETWORK=true` in development.
-The client appends `/manageservicemetadata` for SMP registration and `/manageparticipantidentifier` for
-participant jobs and migration. Configure the same identity and public URL on the CLI and worker. If
-`SML_SMP_ID` is set, missing credentials fail the job. See [SML management](OPERATIONS.md#sml-management).
+The client appends `/manageservicemetadata` for SMP registration, `/manageparticipantidentifier` for
+participant jobs and migration, and `/bdmslservice` to announce the next SMP certificate. Configure the same identity and
+public URL on the CLI and worker. If `SML_SMP_ID` is set, missing credentials fail the job. See
+[SML management](OPERATIONS.md#sml-management).
 
 The client validates the SOAP envelope and the namespace of the fault detail. A participant Delete returning
 `NotFoundFault` is complete. On Create, `BadRequestFault` counts as a duplicate for this SMP only when the
@@ -115,6 +116,9 @@ with the v1.2.0 [participant WSDL](https://docs.peppol.eu/edelivery/sml/peppol-s
 [SML types](https://docs.peppol.eu/edelivery/sml/peppol-sml-types-v1.xsd) and
 [identifier types](https://docs.peppol.eu/edelivery/sml/peppol-identifiers-v1.xsd), accessed 2026-12-16.
 Every participant SOAPAction includes nine spaces before the colon. The SMP actions have none.
+A certificate is announced with `PrepareChangeCertificate` of the SML's software, the European Commission's
+[DomiSML](https://docs.edelivery.tech.ec.europa.eu/domisml/latest/#sml_uc12), as OpenPeppol
+[asks for](https://openpeppol.atlassian.net/wiki/spaces/OPMA/pages/693796875/Peppol+PKI+2025+-+Dedicated+Migration+Guideline).
 
 ### Reports to the tax authority (corner 5)
 

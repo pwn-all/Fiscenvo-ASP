@@ -12,6 +12,7 @@ use serde_json::json;
 use sml::contract::*;
 use sml::{Failure, Server};
 use std::time::Duration;
+use time::{Date, OffsetDateTime};
 use uuid::Uuid;
 
 const IP: &str = "192.0.2.1";
@@ -278,6 +279,122 @@ async fn a_registration_that_failed_while_the_sml_was_down_is_queued_again_by_th
     assert!(again.contains("no unverified participant with this id"), "{again}");
 }
 
+/// `env`'s service with another SMP certificate and key: as after its files were replaced and it was started again.
+fn restarted_with(env: &Env, (cert, key): &(String, String)) -> fiscenvo_asp::AppState {
+    let mut cfg = env.st.cfg.as_ref().clone();
+    (cfg.smp_cert_pem, cfg.smp_key_pem) = (Some(cert.clone()), Some(key.clone()));
+    fiscenvo_asp::AppState::with_pool(cfg, env.st.db.clone()).unwrap()
+}
+
+/// `n` days from today, by the SML's clock.
+fn day(n: i64) -> Date {
+    (OffsetDateTime::now_utc().to_offset(time::macros::offset!(+2)) + time::Duration::days(n)).date()
+}
+
+async fn announce(st: &fiscenvo_asp::AppState, pem: &str, day: Option<&str>) -> Result<(), String> {
+    let file = std::env::temp_dir().join(format!("smp-{}.pem", Uuid::new_v4()));
+    std::fs::write(&file, pem).unwrap();
+    let args: Vec<String> = [Some(file.to_str().unwrap()), day].into_iter().flatten().map(str::to_string).collect();
+    let done = cli::command(st, "sml-smp-certificate", &args).await;
+    std::fs::remove_file(&file).unwrap();
+    done
+}
+
+/// The SML knows an SMP by its certificate, and changes it in the night to the day that the one before has named.
+#[tokio::test]
+async fn a_new_smp_certificate_goes_on_only_when_the_one_before_has_announced_it() {
+    let server = Server::start().await;
+    let mut env = need_db!(server.env("sml_certificate", "old").await);
+    register(&env).await;
+    let new = server.smp_ca.issue("old", 11);
+    let renewed = restarted_with(&env, &new);
+    let reads = async |st: &fiscenvo_asp::AppState| cli::command(st, "sml-smp-read", &[IP.into()]).await;
+    let refused = |r: Result<(), String>| r.is_err_and(|e| e.contains("UnauthorizedFault"));
+    let night = |to: Date| server.state.lock().unwrap().night(to);
+    let (later, from) = (day(30), day(10));
+
+    // Its files replaced without a word to the SML: refused, and no night changes that.
+    night(later);
+    assert!(refused(reads(&renewed).await));
+
+    // A repeat moves the day.
+    for day in [later, from] {
+        announce(&env.st, &new.0, Some(&day.to_string())).await.unwrap();
+    }
+    night(from.previous_day().unwrap());
+    assert!(refused(reads(&renewed).await), "not before that day");
+    fiscenvo_asp::sml::manage(&env.st, true, &Id::participant(BUYER)).await.unwrap();
+    night(from);
+    reads(&renewed).await.unwrap();
+    assert!(refused(reads(&env.st).await), "the old one is gone");
+
+    // What a worker has tried since then without a restart is found and repeated as docs/OPERATIONS.md says.
+    let (key, id) = pending(&env).await;
+    env.run_jobs().await;
+    status(&env, &key, &id, "failed", "UnauthorizedFault").await;
+    env.st = renewed;
+    let found = "SELECT count(*) FROM participants WHERE status IN ('failed', 'delete_failed') AND status_detail LIKE '%UnauthorizedFault%'";
+    assert_eq!(env.count(found).await, 1);
+    command(&env, "participant-verify", &[&id]).await.unwrap();
+    env.run_jobs().await;
+    status(&env, &key, &id, "registered", "registered in the SML").await;
+    let owners = server.state.lock().unwrap().owners.clone();
+    assert_eq!([&owners[SELLER], &owners[BUYER]], ["old", "old"]);
+}
+
+#[tokio::test]
+async fn a_certificate_that_would_not_go_on_is_not_announced() {
+    let server = Server::start().await;
+    let env = need_db!(server.env("sml_certificate_bad", "old").await);
+    let now = fiscenvo_asp::now_secs() as i64;
+    let valid = |serial: u64, from: i64, to: i64| {
+        server.smp_ca.issue_with("old", serial, None, Some((now + from * 86_400, now + to * 86_400)))
+    };
+    // The service with `present` as the certificate that the SML knows.
+    let registered = |present: &(String, String)| {
+        let der = peppol::cert::Cert::from_pem(&present.0).unwrap().der;
+        server.state.lock().unwrap().certificates.insert(der, "old".into());
+        restarted_with(&env, present)
+    };
+    let announced = || server.state.lock().unwrap().announced.values().map(|(_, day)| *day).collect::<Vec<_>>();
+    let present = valid(20, -300, 20);
+    let st = registered(&present);
+    let new = valid(21, -1, 700).0;
+    let access_points = peppol::testpki::TestCa::new("Test AP CA").issue("old", 22).0;
+    for (pem, day, why) in [
+        ("junk", Some(day(10)), "the new certificate"),
+        (&present.0, Some(day(10)), "this is the certificate of SMP_CERT_PATH"),
+        (&server.smp_ca.issue("new", 23).0, Some(day(10)), "the new certificate is for"),
+        (&access_points, Some(day(10)), "PEPPOL_SMP_TRUST_ROOTS_PATH"),
+        (&valid(24, -300, -1).0, None, "not valid any more"),
+        (&valid(25, -1, 5).0, Some(day(10)), "not valid any more"),
+        (&valid(26, 12, 700).0, Some(day(10)), "will not do"),
+        (&new, Some(day(-1)), "will not do"),
+        (&new, Some(day(0)), "will not do"),
+        // Nobody could sign in from the 20th day to the 25th.
+        (&new, Some(day(25)), "will not do"),
+    ] {
+        let e = announce(&st, pem, day.map(|d| d.to_string()).as_deref()).await.unwrap_err();
+        assert!(e.contains(why), "{why}: {e}");
+    }
+    assert!(announce(&st, &new, Some("15.01.2027")).await.unwrap_err().contains("is not a date"));
+    let expired = registered(&valid(27, -300, -1));
+    assert!(announce(&expired, &new, None).await.unwrap_err().contains("ask OpenPeppol's service desk"));
+    assert!(announced().is_empty(), "the SML heard of none of them");
+
+    // Without a day it is the first that the SML takes: never today, nor the first day of the certificate.
+    for (pem, from) in [(&new, 0), (&valid(28, 12, 700).0, 12)] {
+        let before = day(from + 1);
+        announce(&st, pem, None).await.unwrap();
+        assert!([before, day(from + 1)].contains(&announced()[0]), "{:?}", announced());
+    }
+    // Too late for a day on which the present one is still valid: the next day is better than none.
+    let soon = fiscenvo_asp::now_secs() as i64 + 600;
+    let ending = server.smp_ca.issue_with("old", 29, None, Some((now - 86_400, soon)));
+    announce(&registered(&ending), &new, None).await.unwrap();
+    assert_eq!(announced().len(), 2);
+}
+
 async fn raw(env: &Env, action: &str, body: &str) -> (u16, String) {
     let resp = env
         .st
@@ -466,10 +583,13 @@ async fn operator_binary_uses_the_smp_identity_and_only_trusts_the_test_server_w
         .env("SMP_KEY_PATH", write("smp.key", cfg.smp_key_pem.as_ref().unwrap()))
         .args(["sml-smp-register", IP]);
     let ca = write("server.pem", &server.ca);
-    let (denied, ok) = tokio::task::spawn_blocking(move || {
+    let next = write("next.pem", &server.smp_ca.issue("old", 11).0);
+    let (denied, ok, announced) = tokio::task::spawn_blocking(move || {
         let denied = cli.output().unwrap();
         let ok = cli.env("SML_TEST_CA_PATH", ca).output().unwrap();
-        (denied, ok)
+        let mut announce = std::process::Command::new(cli.get_program());
+        announce.env_clear().envs(cli.get_envs().filter_map(|(name, value)| Some((name, value?))));
+        (denied, ok, announce.arg("sml-smp-certificate").arg(next).output().unwrap())
     })
     .await
     .unwrap();
@@ -479,6 +599,12 @@ async fn operator_binary_uses_the_smp_identity_and_only_trusts_the_test_server_w
     assert!(!denied.status.success() && why.contains("invalid peer certificate"), "{denied:?}");
     assert!(ok.status.success(), "{ok:?}");
     assert_eq!(server.state.lock().unwrap().smps["old"].logical, "https://old.example");
+    let said = String::from_utf8_lossy(&announced.stdout);
+    assert!(
+        announced.status.success() && said.contains("Announced for ") && said.contains("sml-smp-read"),
+        "{announced:?}"
+    );
+    assert_eq!(server.state.lock().unwrap().announced.len(), 1);
     status(&env, &api_key, &local_id, "unverified", "").await;
 }
 

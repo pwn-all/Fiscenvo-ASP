@@ -244,6 +244,7 @@ trusted HTTPS certificate.
 4. For a permanent removal, the client calls `DELETE /v1/participants/{id}`. Wait for `deleted`.
    Inspect `delete_failed` before retrying. Only run `fiscenvo-asp sml-smp-delete` when retiring an empty SMP;
    `fiscenvo-asp sml-address-delete` takes our own address (`0242:<SPID>`) out of it first.
+5. A new SMP certificate has to be announced to the SML before you use it: [Certificate rotation](#the-smp-certificate).
 
 The CLI reports errors immediately. The worker retries transport failures, invalid success responses,
 any other answer without a recognized SOAP fault (a proxy's page), `InternalErrorFault`, and a `BadRequestFault`
@@ -296,7 +297,7 @@ Peppol AP and SMP certificates are valid for a limited time and must be renewed 
    encrypt to the old certificate for the lifetime of their SMP cache; keep the window short (rolling restart at
    a quiet hour). shortcut: the service holds one AP key at a time; accepting the old key for a grace period
    would need a key list in `Credentials`, add it if senders' caches cause failures.
-3. SMP certificate: replace `SMP_CERT_PATH`/`SMP_KEY_PATH`; it also authenticates us to the SML.
+3. SMP certificate: it also authenticates us to the SML, which has to hear of the new one first ([below](#the-smp-certificate)).
 4. CA rollovers (a new Peppol CA generation): put old and new issuing CAs in the trust files during the overlap.
 5. Check: `openssl x509 -noout -dates` on the new files; `GET /v1/lookup` for one of our participants shows the
    new certificate's CN; send a test document.
@@ -305,6 +306,61 @@ Peppol AP and SMP certificates are valid for a limited time and must be renewed 
 7. The other certificates that `asp_certificate_expiry_seconds` watches: for MyInvois replace `MYINVOIS_CERT_PATH` and
    `MYINVOIS_KEY_PATH` together and restart `asp-worker`; for an eDelivery partner replace the files that
    `EDELIVERY_PARTNERS_PATH` names, on the day agreed on with it, and restart `asp-api`, `asp-ap` and `asp-worker`.
+
+### The SMP certificate
+
+The SML knows your SMP by this certificate, and hears of the next one only from the present one, while that is valid. If it has
+not heard of it, it refuses every registration and removal once you change the files. (Without an SMP of your own, `SML_SMP_ID`,
+nothing of this concerns you.)
+
+1. **Announce it**, at least some days before the present one expires, on the operator host, where `SMP_CERT_PATH` and
+   `SMP_KEY_PATH` still name the present files. Choose the day of the change: one on which somebody is at work, before the
+   present certificate expires.
+
+   ```sh
+   fiscenvo-asp sml-smp-certificate smp-new.pem 2027-02-10
+   ```
+
+   `Announced for 2027-02-10` is the answer. After any other, mend what it says and run it again: a repeat does no harm, and with
+   another day it moves the change. A certificate that would not go on (another seat ID or CA, not valid on that day) is refused
+   before the SML hears of it.
+2. **Until that day leave the files alone**, on Kubernetes the Secret too (a pod started meanwhile would read it): the SML takes
+   the present certificate only.
+3. **On that day** the SML changes at about one or two o'clock at night, Brussels time. See that it has, with the new files:
+
+   ```sh
+   SMP_CERT_PATH=smp-new.pem SMP_KEY_PATH=smp-new.key fiscenvo-asp sml-smp-read "$SMP_IP"
+   ```
+
+   prints the URL and the address of your SMP. `UnauthorizedFault` means that it has not changed yet: leave everything as it is
+   and try again later; if it still has not by noon, ask OpenPeppol's service desk.
+4. **Put the new files in the place of the present ones** for `asp-worker`, `asp-smp` and the operator host, and restart
+   `asp-worker`, then `asp-smp`.
+5. **Repeat what the SML has refused** between its change and that restart:
+
+   ```sql
+   SELECT id, value, status FROM participants
+    WHERE status IN ('failed', 'delete_failed') AND status_detail LIKE '%UnauthorizedFault%';
+   ```
+
+   `fiscenvo-asp participant-verify <id>` for each that is `failed`; for one that is `delete_failed` the client repeats its
+   `DELETE`.
+6. Check: `asp_certificate_expiry_seconds{certificate="smp"}` has gone up on every `asp-smp` and `asp-worker`, and
+   `GET /v1/lookup` still finds one of your participants.
+
+Were the files changed without an announcement? While the old certificate is valid, put the old files back and begin with step 1.
+Once it has expired, only OpenPeppol can help: ask its service desk to put the new certificate in for your `SML_SMP_ID`, then go
+on with step 3.
+
+### On Kubernetes
+
+The SMP's Secret in step 4, then the restart:
+
+```sh
+kubectl -n fiscenvo-asp create secret tls asp-peppol-smp --cert=smp-new.pem --key=smp-new.key --dry-run=client -o yaml \
+  | kubectl -n fiscenvo-asp replace -f -
+kubectl -n fiscenvo-asp rollout restart deployment/asp-worker deployment/asp-smp
+```
 
 ## Encryption key rotation (`ARCHIVE_KEYS`)
 

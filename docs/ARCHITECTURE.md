@@ -776,7 +776,8 @@ Those of Peppol and the UAE; the other countries' are in [ROADMAP.md](ROADMAP.md
    outbound MLS), and excluded from EUSR because MLS is an SP-to-SP exchange with no end-user participation. TDDs are
    counted in TSR and (with the reporting taxable person as end user) in EUSR.
 6. **SML client.** Tested against a loopback emulator of the official SML 1.3.0 management WSDLs and
-   schemas (v1.2.0), including mutual TLS, SMP records, participant jobs, migration and BDXL DNS.
+   schemas (v1.2.0), including mutual TLS, SMP records, participant jobs, migration and BDXL DNS, and of the change of the SMP's
+   certificate as the SML's own software (DomiSML 4.3 to 5.1) does it.
    With a Peppol test SMP certificate, verify the live SMK server certificate chain, certificate-to-SMP
    mapping, Read input, fault responses and DNS propagation delays. Production SML onboarding and checks
    with the production SMP certificate remain separate. See [SML management](OPERATIONS.md#sml-management).

@@ -1,9 +1,11 @@
-//! Independent request decoder for the two OpenPeppol WSDLs and peppol-sml-types-v1.xsd (v1.2.0).
+//! Independent request decoder for the two OpenPeppol WSDLs and peppol-sml-types-v1.xsd (v1.2.0), and for
+//! PrepareChangeCertificate of BDMSLService-1.0.wsdl and .xsd (the European Commission's DomiSML, releases 4.3.2 to 5.1).
 use peppol::xml::{Document, Kind, NodeId, esc};
 
 pub const SOAP: &str = "http://schemas.xmlsoap.org/soap/envelope/";
 pub const LOC: &str = "http://busdox.org/serviceMetadata/locator/1.0/";
 pub const IDS: &str = "http://busdox.org/transport/identifiers/1.0/";
+const BDMSL: &str = "ec:services:wsdl:BDMSL:data:1.0";
 const ID: &str = "ServiceMetadataPublisherID";
 const PID: &str = "ParticipantIdentifier";
 
@@ -23,6 +25,8 @@ pub enum Operation {
     List(usize),
     Prepare(String, String),
     Migrate(String, String),
+    /// The next certificate (PEM) and the day of the change.
+    Announce(String, Option<String>),
 }
 
 pub fn envelope(inner: &str) -> String {
@@ -78,11 +82,26 @@ fn valid_key(key: &str) -> bool {
         && key.chars().filter(|&c| "@#$%()[]{}*^-!~|+=".contains(c)).count() >= 2
 }
 
-pub fn decode(path: &str, action: &str, body: &str) -> Option<(String, Operation)> {
+/// The SMP that the request names (None: an announcement is for the caller's own) and what it asks for.
+pub fn decode(path: &str, action: &str, body: &str) -> Option<(Option<String>, Operation)> {
     let d = Document::parse_limited(body, 10000).ok()?;
     let [b] = elements(&d, d.root)?[..] else { return None };
     let [op] = elements(&d, b)?[..] else { return None };
-    if !d.is(d.root, SOAP, "Envelope") || !d.is(b, SOAP, "Body") || d.el(op).ns.as_deref() != Some(LOC) {
+    if !d.is(d.root, SOAP, "Envelope") || !d.is(b, SOAP, "Body") {
+        return None;
+    }
+    if d.is(op, BDMSL, "PrepareChangeCertificate") {
+        let known = action == "\"ec:services:wsdl:BDMSL:1.0:prepareChangeCertificateIn\"";
+        let text = |n: NodeId, name: &str| d.is(n, BDMSL, name).then(|| d.leaf_text(n).ok()).flatten();
+        let (certificate, day) = match elements(&d, op)?[..] {
+            [c] => (c, None),
+            [c, day] => (c, Some(text(day, "migrationDate")?)),
+            _ => return None,
+        };
+        let op = Operation::Announce(text(certificate, "newCertificatePublicKey")?, day);
+        return (path == "/edelivery-sml/bdmslservice" && known).then_some((None, op));
+    }
+    if d.el(op).ns.as_deref() != Some(LOC) {
         return None;
     }
     let name = d.el(op).local.as_str();
@@ -112,7 +131,7 @@ pub fn decode(path: &str, action: &str, body: &str) -> Option<(String, Operation
         return None;
     }
     if name == ID {
-        return Some((field(&d, op, ID)?, Operation::Delete));
+        return Some((Some(field(&d, op, ID)?), Operation::Delete));
     }
     let fields = elements(&d, op)?;
     let (id, operation) = match (name, fields.as_slice()) {
@@ -154,5 +173,5 @@ pub fn decode(path: &str, action: &str, body: &str) -> Option<(String, Operation
         }
         _ => return None,
     };
-    Some((field(&d, id, ID)?, operation))
+    Some((Some(field(&d, id, ID)?), operation))
 }

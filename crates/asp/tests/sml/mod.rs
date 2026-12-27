@@ -1,4 +1,5 @@
-//! Loopback SML. The SMP test CA authenticates clients, then the leaf certificate selects the SMP.
+//! Loopback SML. The SMP test CA authenticates clients, then the leaf certificate selects the SMP: the one it was registered
+//! with, or that this one announced and a night has put in its place since.
 pub mod contract;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -12,9 +13,12 @@ use fiscenvo_asp::config::Directory;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use peppol::cert::Cert;
+use peppol::pki::TrustStore;
 use peppol::testpki::TestCa;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, pem::PemObject};
 use rustls::server::WebPkiClientVerifier;
+use time::{Date, OffsetDateTime};
 use tokio_rustls::TlsAcceptor;
 
 use crate::{common, dns};
@@ -25,6 +29,10 @@ pub struct Registry {
     pub smps: HashMap<String, Endpoint>,
     pub owners: BTreeMap<String, String>,
     pub keys: HashMap<String, String>,
+    /// The SMP of each certificate (DER).
+    pub certificates: HashMap<Vec<u8>, String>,
+    /// By the certificate that announced it: the next one, and the day from which it holds.
+    pub announced: HashMap<Vec<u8>, (Vec<u8>, Date)>,
     pub next: Option<Failure>,
 }
 
@@ -67,12 +75,38 @@ impl Registry {
         }
     }
 
+    /// What `ManageCertificateServiceImpl.prepareChangeCertificate` of DomiSML 5.0.1 asks for.
+    fn announce(&mut self, caller: &[u8], pem: &str, day: Option<&str>, ca: &TrustStore) -> Result<String, Fault> {
+        let new = Cert::from_pem(pem).map_err(|_| Fault::Bad)?;
+        ca.issuer_of(&new).ok_or(Fault::Denied)?;
+        let format = time::macros::format_description!("[year]-[month]-[day]");
+        let day = day.and_then(|d| Date::parse(d, format).ok()).ok_or(Fault::Bad)?;
+        let begins = day.midnight().assume_offset(time::macros::offset!(+2));
+        let (from, to) = new.validity();
+        let held = (from as i64) < begins.unix_timestamp() && begins.unix_timestamp() < to as i64;
+        if new.der == caller || !held || begins < OffsetDateTime::now_utc() {
+            return Err(Fault::Bad);
+        }
+        self.announced.insert(caller.to_vec(), (new.der, day));
+        Ok(String::new())
+    }
+
+    /// The SML's job in the night to `day`: what was announced for that day or an earlier one takes the place of the
+    /// certificate that announced it.
+    pub fn night(&mut self, day: Date) {
+        for (old, (new, _)) in self.announced.extract_if(|_, (_, from)| *from <= day) {
+            let id = self.certificates.remove(&old).unwrap();
+            self.certificates.insert(new, id);
+        }
+    }
+
     fn apply(&mut self, id: String, op: Operation) -> Result<String, Fault> {
         use Operation::*;
         if !matches!(op, Create(_)) && !self.smps.contains_key(&id) {
             return Err(Fault::Unknown);
         }
         match op {
+            Announce(..) => unreachable!("`announce`"),
             Create(ep) => {
                 if self.smps.contains_key(&id) {
                     return Err(Fault::Duplicate);
@@ -157,7 +191,8 @@ fn reply(code: u16, xml: String) -> Response<Body> {
 
 async fn handle(
     req: Request<hyper::body::Incoming>,
-    caller: Option<&str>,
+    leaf: &[u8],
+    ca: &TrustStore,
     state: &Mutex<Registry>,
     zone: &dns::Zone,
 ) -> Response<Body> {
@@ -174,10 +209,11 @@ async fn handle(
         }
         decode(parts.uri.path(), headers.get("soapaction")?.to_str().ok()?, std::str::from_utf8(bytes).ok()?)
     };
-    let Some((id, op)) = parse(&bytes) else { return reply(500, Fault::Bad.xml()) };
-    if caller != Some(&id) {
+    let Some((named, op)) = parse(&bytes) else { return reply(500, Fault::Bad.xml()) };
+    let caller = state.lock().unwrap().certificates.get(leaf).cloned();
+    let Some(id) = caller.filter(|id| named.is_none_or(|n| n == *id)) else {
         return reply(500, Fault::Denied.xml());
-    }
+    };
     let failure = state.lock().unwrap().next.take();
     match failure {
         Some(Failure::Internal) => return reply(500, Fault::Internal.xml()),
@@ -189,7 +225,11 @@ async fn handle(
         None => {}
     }
     let mut state = state.lock().unwrap();
-    match state.apply(id, op) {
+    let done = match op {
+        Operation::Announce(pem, day) => state.announce(leaf, &pem, day.as_deref(), ca),
+        op => state.apply(id, op),
+    };
+    match done {
         Ok(xml) => {
             state.publish(zone);
             reply(200, envelope(&xml))
@@ -202,6 +242,7 @@ pub struct Server {
     pub state: Arc<Mutex<Registry>>,
     pub url: String,
     pub ca: String,
+    pub smp_ca: TestCa,
     /// What the SML's DNS says: rewritten at each change of the registry.
     pub zone: dns::Zone,
     dns: SocketAddr,
@@ -216,11 +257,11 @@ impl Server {
         roots.add(CertificateDer::from_pem_slice(smp_ca.pem.as_bytes()).unwrap()).unwrap();
         let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone()).build().unwrap();
         let mut credentials = HashMap::new();
-        let mut identities = HashMap::new();
+        let mut certificates = HashMap::new();
         for (i, id) in ["old", "new", "unknown"].into_iter().enumerate() {
             let pair = smp_ca.issue(id, i as u64 + 1);
             if id != "unknown" {
-                identities.insert(CertificateDer::from_pem_slice(pair.0.as_bytes()).unwrap(), id);
+                certificates.insert(Cert::from_pem(&pair.0).unwrap().der, id.to_string());
             }
             credentials.insert(id, pair);
         }
@@ -240,26 +281,24 @@ impl Server {
         let url = format!("https://{}/edelivery-sml", listener.local_addr().unwrap());
         let zone = dns::Zone::default();
         let dns = dns::dns(zone.clone()).await;
-        let state = Arc::new(Mutex::new(Registry::default()));
+        let state = Arc::new(Mutex::new(Registry { certificates, ..Default::default() }));
         let registry = state.clone();
-        let identities = Arc::new(identities);
+        let issuer = Arc::new(TrustStore::from_pem(&smp_ca.pem).unwrap());
         let published = zone.clone();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                let (accept, registry, zone, identities) =
-                    (accept.clone(), registry.clone(), zone.clone(), identities.clone());
+                let (accept, registry, zone, issuer) = (accept.clone(), registry.clone(), zone.clone(), issuer.clone());
                 tokio::spawn(async move {
                     let Ok(tls) = accept.accept(stream).await else { return };
-                    let leaf = &tls.get_ref().1.peer_certificates().unwrap()[0];
-                    let id = identities.get(leaf).copied();
+                    let leaf = tls.get_ref().1.peer_certificates().unwrap()[0].to_vec();
                     let service = service_fn(|req| async {
-                        Ok::<_, std::convert::Infallible>(handle(req, id, &registry, &zone).await)
+                        Ok::<_, std::convert::Infallible>(handle(req, &leaf, &issuer, &registry, &zone).await)
                     });
                     let _ = http1::Builder::new().serve_connection(TokioIo::new(tls), service).await;
                 });
             }
         });
-        Self { state, url, ca, zone: published, dns, credentials }
+        Self { state, url, ca, smp_ca, zone: published, dns, credentials }
     }
 
     pub async fn env(&self, schema: &str, id: &str) -> Option<common::Env> {
@@ -271,6 +310,7 @@ impl Server {
             c.sml_smp_id = Some(id.into());
             c.sml_api_url = Some(self.url.clone());
             c.sml_test_ca_pem = Some(self.ca.clone());
+            c.smp_trust_roots_pem = Some(self.smp_ca.pem.clone());
             c.dns_servers = vec![self.dns];
             c.directory = Directory::Sml { zone: dns::ZONE.into() };
             c.http_timeout = Duration::from_secs(2);

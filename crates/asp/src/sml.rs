@@ -1,11 +1,13 @@
-//! Peppol SML 1.3.0 management over mutual TLS. Both BusDox bindings use SOAP 1.1 document/literal.
+//! Peppol SML 1.3.0 management over mutual TLS. All bindings use SOAP 1.1 document/literal.
 //! Without an SMP ID, participant jobs record development registrations locally.
 
 use std::net::IpAddr;
 use std::time::Duration;
 
+use peppol::cert::Cert;
 use peppol::sbdh::Id;
 use peppol::xml::{Document, Kind, NodeId, esc, esc_attr};
+use time::{Date, OffsetDateTime};
 
 use crate::transport::{self, Lookup, SendError};
 use crate::{AppState, net};
@@ -64,6 +66,8 @@ impl Error {
 enum Service {
     Participants,
     Publishers,
+    /// BDMSLService: what the SML's software (the European Commission's DomiSML) has beside the two of BusDox.
+    Certificates,
 }
 
 struct Client<'a> {
@@ -91,6 +95,7 @@ impl<'a> Client<'a> {
             Service::Publishers => {
                 ("manageservicemetadata", "http://busdox.org/serviceMetadata/ManageServiceMetadataService/1.0/:")
             }
+            Service::Certificates => ("bdmslservice", "ec:services:wsdl:BDMSL:1.0:"),
         };
         let res = self
             .http
@@ -351,6 +356,61 @@ pub async fn smp(st: &AppState, op: Smp) -> Result<Option<Endpoint>, (bool, Stri
         Smp::Delete => ("deleteIn", publisher(client.id)),
     };
     client.call(Service::Publishers, action, payload).await.map_err(Error::outcome)
+}
+
+/// Announces the certificate that our SMP signs in with from `day` on, or from the first possible day on, and returns that
+/// day. The SML knows an SMP by its certificate: a new one that it did not hear of from the one before, while that was
+/// valid, can only be put in by its administrators (DomiSML's interface description, UC12 and UC17).
+/// shortcut: DomiSML 5.1 has ManageChangeCertificate beside this operation, which OpenPeppol still names: change over when
+/// its SML drops it.
+pub async fn announce(st: &AppState, pem: &str, day: Option<Date>) -> Result<Date, String> {
+    let client = Client::new(st)?;
+    let present = &st.smp.as_ref().ok_or("SMP_CERT_PATH and SMP_KEY_PATH are required")?.cert;
+    if let Some(why) = transport::outside_validity(present) {
+        return Err(format!(
+            "{why}: the SML hears of a new certificate from a valid one only; ask OpenPeppol's service desk to put it in"
+        ));
+    }
+    let chain = Cert::chain_from_pem(pem).map_err(|e| format!("the new {e}"))?;
+    let new = chain.first().ok_or("there is no certificate in the file")?;
+    if new == present {
+        return Err("this is the certificate of SMP_CERT_PATH: name the file of the new one".into());
+    }
+    if new.common_name() != present.common_name() {
+        return Err(format!("the new certificate is for {}, the present one for {}", new.subject(), present.subject()));
+    }
+    new.public_key().map_err(|e| format!("the new {e}"))?;
+    // The day has to be after today by the SML's clock (CEST, says OpenPeppol's "Dedicated Migration Guideline"), and the
+    // certificate valid before it begins. We always name it: the SML refuses a request without (`checkMigrationDate` of
+    // DomiSML 4.3 to 5.1), although its description promises to take the certificate's first day then.
+    const CEST: u64 = 2 * 3600;
+    let date = |secs: u64| OffsetDateTime::from_unix_timestamp((secs + CEST) as i64).map(OffsetDateTime::date);
+    let ((from, to), ends) = (new.validity(), present.validity().1);
+    let first =
+        date(from.max(crate::now_secs())).ok().and_then(Date::next_day).ok_or("the new certificate never holds")?;
+    // From the end of the present one to a later day nobody could sign in. (On its last day that cannot be helped.)
+    let last = date(ends).map_err(|e| e.to_string())?.max(first);
+    let day = day.unwrap_or(first);
+    if !(first..=last).contains(&day) {
+        return Err(format!(
+            "{day} will not do: name a day from {first} (after today and the new certificate's first day) to {last} (while the present one is valid)"
+        ));
+    }
+    let begins = day.midnight().assume_utc().unix_timestamp() as u64 - CEST;
+    if begins >= to {
+        return Err(format!("the new certificate is not valid any more on {day}"));
+    }
+    if let Some(trust) = &st.smp_trust {
+        trust.verify(new, begins, None).map_err(|e| {
+            format!("the new certificate is not an SMP's of this network (PEPPOL_SMP_TRUST_ROOTS_PATH): {e}")
+        })?;
+    }
+    let payload = format!(
+        "<PrepareChangeCertificate xmlns=\"ec:services:wsdl:BDMSL:data:1.0\"><newCertificatePublicKey>{}</newCertificatePublicKey><migrationDate>{day}</migrationDate></PrepareChangeCertificate>",
+        esc(&new.pem().map_err(|e| e.to_string())?)
+    );
+    let answer = client.call(Service::Certificates, "prepareChangeCertificateIn", payload).await;
+    answer.map(|_| day).map_err(|e| e.outcome().1)
 }
 
 /// Peppol SML 1.3.0, section 2, migration key requirements.

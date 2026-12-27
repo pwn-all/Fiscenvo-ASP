@@ -17,6 +17,7 @@ pub const USAGE: &str = "usage: (and the partner and account commands below)
   fiscenvo-asp sml-smp-read <physical-ip>
   fiscenvo-asp sml-smp-update <physical-ip>
   fiscenvo-asp sml-smp-delete
+  fiscenvo-asp sml-smp-certificate <new-certificate.pem> [YYYY-MM-DD]   (announces the next SMP certificate and the day of the change, while the present one is valid: docs/OPERATIONS.md, \"Certificate rotation\")
   fiscenvo-asp sml-address-register      our own address (0242:<SPID>), for the status messages sent to us
   fiscenvo-asp sml-address-delete
   fiscenvo-asp participant-migrate-out <participant-id> [key-file]   (prints a generated key if omitted)
@@ -70,6 +71,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
                 | "sml-smp-read"
                 | "sml-smp-update"
                 | "sml-smp-delete"
+                | "sml-smp-certificate"
                 | "sml-address-register"
                 | "sml-address-delete"
                 | "participant-migrate-out"
@@ -161,6 +163,20 @@ pub async fn command(st: &AppState, cmd: &str, args: &[String]) -> Result<(), St
         }
         ("sml-smp-delete", []) => {
             sml::smp(st, sml::Smp::Delete).await.map_err(|(_, msg)| msg)?;
+            Ok(())
+        }
+        ("sml-smp-certificate", [path, day @ ..]) if day.len() < 2 => {
+            let pem = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+            let format = time::macros::format_description!("[year]-[month]-[day]");
+            let date = |d: &String| time::Date::parse(d, format).map_err(|_| format!("{d} is not a date (YYYY-MM-DD)"));
+            let day = sml::announce(st, &pem, day.first().map(date).transpose()?).await?;
+            println!(
+                "Announced for {day}. Until then leave SMP_CERT_PATH and SMP_KEY_PATH as they are.
+The SML changes in the first hours of that day (Brussels time) and refuses the present certificate from then on.
+Then put the new files there, restart asp-smp and asp-worker, and run
+  fiscenvo-asp sml-smp-read <physical-ip>
+which the SML answers only for the certificate that it holds (docs/OPERATIONS.md, \"Certificate rotation\")."
+            );
             Ok(())
         }
         // Status messages to us are looked up like anybody's documents: our SMP serves our own address, and the SML has
