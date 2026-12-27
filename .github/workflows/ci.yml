@@ -216,3 +216,26 @@ jobs:
           cargo test -p fiscenvo-asp --locked --test official --test official_real_world --test json_documents --test official_rules -- --ignored
       - run: make pint-diff
         if: github.event_name == 'schedule'
+  client:
+    runs-on: ubuntu-24.04
+    steps:
+      # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843); detect SHA-256 vs SHA-1 from GITHUB_SHA.
+      - name: Check out
+        env: { TOKEN: "${{ github.token }}" }
+        run: |
+          AUTH=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          echo "::add-mask::$AUTH"
+          if printf '%s' "$GITHUB_SHA" | grep -Eq '^[0-9a-f]{64}$'; then
+            obj_fmt=sha256
+          elif printf '%s' "$GITHUB_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            obj_fmt=sha1
+          else
+            echo "::error::unexpected GITHUB_SHA format"
+            exit 1
+          fi
+          git init -q --object-format="$obj_fmt" .
+          git -c http.extraheader="AUTHORIZATION: basic $AUTH" \
+            fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - run: scripts/check-client.sh

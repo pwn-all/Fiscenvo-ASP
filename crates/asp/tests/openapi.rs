@@ -1,11 +1,12 @@
-//! The OpenAPI document (docs/openapi.yaml) against the code: the served JSON is the YAML; every example validates
-//! against its schema; the error codes are the code's; every operation documents the answers every operation can
-//! get; and real answers of a test server (every operation at least once) and real webhook deliveries match the
-//! documented status, media type, headers and schema. That every route has an operation (and the reverse) and
-//! that each operation needs the key kind and scope it names: owasp_api_top10.rs, API9 and API5.
+//! The OpenAPI document (docs/openapi.yaml) against the code: the served JSON is the YAML in one file; every example
+//! validates against its schema; the error codes are the code's; every operation documents the answers every
+//! operation can get; and real answers of a test server (every operation at least once) and real webhook deliveries
+//! match the documented status, media type, headers and schema. That every route has an operation (and the reverse)
+//! and that each operation needs the key kind and scope it names: owasp_api_top10.rs, API9 and API5. That generated
+//! clients work: scripts/check-client.sh.
 //!
-//! After editing docs/openapi.yaml: `UPDATE_OPENAPI=1 cargo test -p fiscenvo-asp --test openapi` rewrites the
-//! served copy, crates/asp/src/openapi.json.
+//! After editing docs/openapi.yaml or the JSON document's schema: `UPDATE_OPENAPI=1 cargo test -p fiscenvo-asp
+//! --test openapi` rewrites the served copy, crates/asp/src/openapi.json.
 //!
 //! Needs PostgreSQL for the real answers (`DATABASE_URL_TEST`, as tests/e2e.rs); the rest runs without.
 
@@ -19,7 +20,6 @@ use reqwest::Method as M;
 use serde_json::{Value, json};
 
 const BASE: &str = "http://openapi.test/openapi.json";
-const SCHEMA_FILE: &str = "http://openapi.test/json-document.schema.json";
 
 fn dir() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -34,11 +34,44 @@ fn esc(s: &str) -> String {
     s.replace('~', "~0").replace('/', "~1")
 }
 
+/// The document with the JSON document's schema in it: the schema and its `$defs` as the components `JsonDocument`,
+/// `JsonDocumentLine`, …. Some client generators read no second file, and openapi-generator mixes up the descriptions
+/// of the fields that it finds there.
+fn in_one_file(mut doc: Value) -> Value {
+    fn component(def: &str) -> String {
+        def.split('_').fold("JsonDocument".to_string(), |name, word| name + &word[..1].to_uppercase() + &word[1..])
+    }
+    fn point(v: &mut Value) {
+        match v {
+            Value::Object(m) => {
+                if let Some(Value::String(r)) = m.get_mut("$ref") {
+                    if r == "json-document.schema.json" {
+                        *r = "#/components/schemas/JsonDocument".into();
+                    } else if let Some((_, def)) = r.split_once("#/$defs/") {
+                        *r = format!("#/components/schemas/{}", component(def));
+                    }
+                }
+                m.values_mut().for_each(point);
+            }
+            Value::Array(a) => a.iter_mut().for_each(point),
+            _ => {}
+        }
+    }
+    let mut schema: serde_json::Map<String, Value> = serde_json::from_str(fiscenvo_asp::json_doc::SCHEMA).unwrap();
+    let defs = schema["$defs"].take();
+    schema.retain(|k, _| !k.starts_with('$'));
+    let components = doc["components"]["schemas"].as_object_mut().unwrap();
+    components.insert("JsonDocument".into(), schema.into());
+    components.extend(defs.as_object().unwrap().iter().map(|(def, s)| (component(def), s.clone())));
+    point(&mut doc);
+    doc
+}
+
 #[test]
 fn the_served_json_is_docs_openapi_yaml() {
     let file = dir().join("src/openapi.json");
-    let yaml: Value =
-        serde_norway::from_str(&std::fs::read_to_string(dir().join("../../docs/openapi.yaml")).unwrap()).unwrap();
+    let yaml = std::fs::read_to_string(dir().join("../../docs/openapi.yaml")).unwrap();
+    let yaml = in_one_file(serde_norway::from_str(&yaml).unwrap());
     let update = std::env::var_os("UPDATE_OPENAPI").is_some();
     if update {
         std::fs::write(&file, serde_json::to_string_pretty(&yaml).unwrap() + "\n").unwrap();
@@ -52,8 +85,7 @@ fn the_served_json_is_docs_openapi_yaml() {
     assert_eq!(yaml["openapi"], "3.1.0");
 }
 
-/// JSON Schema validation against the document's schemas (and the JSON document's schema it refers to), with
-/// formats and base64 content checked.
+/// JSON Schema validation against the document's schemas, with formats and base64 content checked.
 struct Validator {
     compiler: boon::Compiler,
     schemas: boon::Schemas,
@@ -66,7 +98,6 @@ impl Validator {
         compiler.enable_format_assertions();
         compiler.enable_content_assertions();
         compiler.add_resource(BASE, closed(spec())).unwrap();
-        compiler.add_resource(SCHEMA_FILE, serde_json::from_str(fiscenvo_asp::json_doc::SCHEMA).unwrap()).unwrap();
         Validator { compiler, schemas: boon::Schemas::new() }
     }
 
@@ -190,7 +221,7 @@ fn codes_in_code() -> BTreeSet<String> {
 #[test]
 fn the_error_codes_are_the_codes_of_the_code() {
     let spec = spec();
-    let documented: BTreeSet<String> = spec["components"]["schemas"]["Error"]["properties"]["error"]["enum"]
+    let documented: BTreeSet<String> = spec["components"]["schemas"]["ErrorResponse"]["properties"]["error"]["enum"]
         .as_array()
         .unwrap()
         .iter()
@@ -291,6 +322,21 @@ fn every_operation_documents_the_answers_any_request_can_get() {
     };
     assert_eq!(names("ClientScope"), fiscenvo_asp::auth::SCOPES);
     assert_eq!(names("PartnerScope"), fiscenvo_asp::partner::PARTNER_SCOPES);
+}
+
+/// Client generators write a file per tag: of a tag that calls and events share, only the events would be left.
+#[test]
+fn the_events_have_tags_of_their_own() {
+    let spec = spec();
+    let tags = |section: &str| -> BTreeSet<&str> {
+        let items = spec[section].as_object().unwrap().values().flat_map(|item| item.as_object().unwrap().values());
+        items.flat_map(|op| op["tags"].as_array().into_iter().flatten()).map(|t| t.as_str().unwrap()).collect()
+    };
+    let (calls, events) = (tags("paths"), tags("webhooks"));
+    assert!(calls.is_disjoint(&events), "both of calls and of events: {:?}", &calls & &events);
+    let described: BTreeSet<&str> =
+        spec["tags"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(described, &calls | &events, "every tag is described, and used");
 }
 
 /// A request body.

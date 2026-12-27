@@ -93,8 +93,8 @@ info:
     ## Pages
 
     Lists are pages with a cursor. Documents and webhook deliveries are newest first: pass `next_before` and
-    `next_before_id` of one page as `before` and `before_id` for the next. A partner's clients are oldest first:
-    pass `next_after` as `after`. A page with fewer items than `limit` is the last one.
+    `next_before_id` of one page, unchanged, as `before` and `before_id` for the next. A partner's clients are oldest
+    first: pass `next_after` as `after`. A page with fewer items than `limit` is the last one.
 
     ## Not part of this API
 
@@ -131,6 +131,11 @@ tags:
     description: The partner key and its webhook.
   - name: Partner clients
     description: A partner's client companies, their keys and participants.
+  # Not the calls' tags: client generators write a file per tag, and that of the events would replace the other.
+  - name: Webhook events
+    description: What the service posts to a company's webhook URL. Not calls of this API.
+  - name: Partner webhook events
+    description: What the service posts to a partner's webhook URL. Not calls of this API.
 paths:
   /healthz:
     get:
@@ -164,8 +169,8 @@ paths:
       summary: This document
       description: >-
         This OpenAPI document as JSON, without a key. It is the repository's `docs/openapi.yaml`, built into the
-        service. It sits under `/v1` because it describes `/v1`: a client whose base URL is `https://<host>/v1`
-        finds it at `<base URL>/openapi.json`. Cacheable for an hour.
+        service in one file, with the JSON document's schema in it. It sits under `/v1` because it describes `/v1`: a
+        client whose base URL is `https://<host>/v1` finds it at `<base URL>/openapi.json`. Cacheable for an hour.
       security: []
       parameters:
         - $ref: '#/components/parameters/traceparent'
@@ -202,9 +207,8 @@ paths:
       operationId: getJsonDocumentSchemaFile
       summary: The JSON document's schema (public)
       description: >-
-        The JSON Schema of the JSON document (`docs/json-document.schema.json`), without a key. This document refers
-        to it by this relative name, so the reference resolves both in the repository and on the service. The same
-        schema as `GET /v1/schemas/document`. Cacheable for an hour.
+        The JSON Schema of the JSON document (`docs/json-document.schema.json`), without a key. The same schema as
+        `GET /v1/schemas/document`. Cacheable for an hour.
       security: []
       parameters:
         - $ref: '#/components/parameters/traceparent'
@@ -406,7 +410,7 @@ paths:
               schema:
                 oneOf:
                   - $ref: '#/components/schemas/Document'
-                  - $ref: '#/components/schemas/Error'
+                  - $ref: '#/components/schemas/ErrorResponse'
               examples:
                 rejected:
                   summary: Refused by PINT AE (stored as rejected)
@@ -1283,7 +1287,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                $ref: '#/components/schemas/ErrorResponse'
               example:
                 error: lookup_failed
                 message: the Peppol directory, the receiver's SMP or a revocation service did not answer; retry later
@@ -1567,7 +1571,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                $ref: '#/components/schemas/ErrorResponse'
         '429':
           $ref: '#/components/responses/RateLimited'
         '500':
@@ -2286,7 +2290,7 @@ paths:
 webhooks:
   document.updated:
     post:
-      tags: [Webhooks]
+      tags: [Webhook events]
       operationId: onDocumentUpdated
       security: []
       summary: A document changed state
@@ -2318,7 +2322,7 @@ webhooks:
           $ref: '#/components/responses/WebhookReceived'
   document.received:
     post:
-      tags: [Webhooks]
+      tags: [Webhook events]
       operationId: onDocumentReceived
       security: []
       summary: A document arrived for one of the company's participants
@@ -2347,7 +2351,7 @@ webhooks:
           $ref: '#/components/responses/WebhookReceived'
   webhook.test:
     post:
-      tags: [Webhooks]
+      tags: [Webhook events]
       operationId: onWebhookTest
       security: []
       summary: A test delivery
@@ -2374,7 +2378,7 @@ webhooks:
           $ref: '#/components/responses/WebhookReceived'
   key.created:
     post:
-      tags: [Partner]
+      tags: [Partner webhook events]
       operationId: onKeyCreated
       security: []
       summary: A client key was issued (partner webhook)
@@ -2405,7 +2409,7 @@ webhooks:
           $ref: '#/components/responses/WebhookReceived'
   key.revoked:
     post:
-      tags: [Partner]
+      tags: [Partner webhook events]
       operationId: onKeyRevoked
       security: []
       summary: A client key was revoked (partner webhook)
@@ -2434,7 +2438,7 @@ webhooks:
           $ref: '#/components/responses/WebhookReceived'
   client.suspended:
     post:
-      tags: [Partner]
+      tags: [Partner webhook events]
       operationId: onClientSuspended
       security: []
       summary: A client was suspended (partner webhook)
@@ -2451,7 +2455,7 @@ webhooks:
           $ref: '#/components/responses/WebhookReceived'
   client.reactivated:
     post:
-      tags: [Partner]
+      tags: [Partner webhook events]
       operationId: onClientReactivated
       security: []
       summary: A client was reactivated (partner webhook)
@@ -2468,7 +2472,7 @@ webhooks:
           $ref: '#/components/responses/WebhookReceived'
   participant.verified:
     post:
-      tags: [Partner]
+      tags: [Partner webhook events]
       operationId: onParticipantVerified
       security: []
       summary: The operator verified a participant (partner webhook)
@@ -2484,7 +2488,7 @@ webhooks:
           $ref: '#/components/responses/WebhookReceived'
   participant.registered:
     post:
-      tags: [Partner]
+      tags: [Partner webhook events]
       operationId: onParticipantRegistered
       security: []
       summary: A participant is registered in the SMP and the SML, or at the national SMP (partner webhook)
@@ -2500,7 +2504,7 @@ webhooks:
           $ref: '#/components/responses/WebhookReceived'
   participant.failed:
     post:
-      tags: [Partner]
+      tags: [Partner webhook events]
       operationId: onParticipantFailed
       security: []
       summary: A participant's registration failed; the operator can repeat it (partner webhook)
@@ -2516,7 +2520,7 @@ webhooks:
           $ref: '#/components/responses/WebhookReceived'
   participant.rejected:
     post:
-      tags: [Partner]
+      tags: [Partner webhook events]
       operationId: onParticipantRejected
       security: []
       summary: The operator refused a participant (partner webhook)
@@ -2545,7 +2549,7 @@ webhooks:
           $ref: '#/components/responses/WebhookReceived'
   quota.reached:
     post:
-      tags: [Partner]
+      tags: [Partner webhook events]
       operationId: onQuotaReached
       security: []
       summary: A sandbox client used its daily quota (partner webhook)
@@ -2577,22 +2581,21 @@ components:
     clientKey:
       type: http
       scheme: bearer
-      bearerFormat: fasp_<key id>_<secret>
       description: >-
-        A production client key, for one company. Created by the operator (`fiscenvo-asp key-create`) or by the
-        company's partner.
+        A production client key, `fasp_<key id>_<secret>`, for one company. Created by the operator
+        (`fiscenvo-asp key-create`) or by the company's partner.
     sandboxKey:
       type: http
       scheme: bearer
-      bearerFormat: fasp_test_<key id>_<secret>
       description: >-
-        A sandbox client key, for one sandbox company: the client API on a simulated network. Created by the
-        operator or by the company's partner.
+        A sandbox client key, `fasp_test_<key id>_<secret>`, for one sandbox company: the client API on a simulated
+        network. Created by the operator or by the company's partner.
     partnerKey:
       type: http
       scheme: bearer
-      bearerFormat: fasp_partner_<key id>_<secret>
-      description: A partner key, for `/v1/partner/*` only. Created by the operator (`fiscenvo-asp partner-key-create`).
+      description: >-
+        A partner key, `fasp_partner_<key id>_<secret>`, for `/v1/partner/*` only. Created by the operator
+        (`fiscenvo-asp partner-key-create`).
   headers:
     X-Request-Id:
       description: The request's trace id. Quote it when you report a problem.
@@ -2661,10 +2664,10 @@ components:
     before:
       name: before
       in: query
-      description: '`next_before` of the previous page (RFC 3339): items strictly older.'
+      description: '`next_before` of the previous page, unchanged (RFC 3339): items strictly older.'
+      # No `format: date-time`, here and in `next_before`: a client whose dates have milliseconds would skip documents.
       schema:
         type: string
-        format: date-time
     before_id:
       name: before_id
       in: query
@@ -2875,7 +2878,7 @@ components:
       content:
         application/json:
           schema:
-            $ref: '#/components/schemas/Error'
+            $ref: '#/components/schemas/ErrorResponse'
           example:
             error: bad_request
             message: before must be an RFC 3339 time
@@ -2891,7 +2894,7 @@ components:
       content:
         application/json:
           schema:
-            $ref: '#/components/schemas/Error'
+            $ref: '#/components/schemas/ErrorResponse'
           example:
             error: unauthorized
             message: a valid API key is required
@@ -2905,7 +2908,7 @@ components:
       content:
         application/json:
           schema:
-            $ref: '#/components/schemas/Error'
+            $ref: '#/components/schemas/ErrorResponse'
           example:
             error: forbidden
             message: this API key lacks the documents:write scope
@@ -2921,7 +2924,7 @@ components:
       content:
         application/json:
           schema:
-            $ref: '#/components/schemas/Error'
+            $ref: '#/components/schemas/ErrorResponse'
           example:
             error: not_found
             message: not found
@@ -2935,7 +2938,7 @@ components:
       content:
         application/json:
           schema:
-            $ref: '#/components/schemas/Error'
+            $ref: '#/components/schemas/ErrorResponse'
           example:
             error: conflict
             message: this Idempotency-Key was already used for a different document
@@ -2952,7 +2955,7 @@ components:
       content:
         application/json:
           schema:
-            $ref: '#/components/schemas/Error'
+            $ref: '#/components/schemas/ErrorResponse'
           example:
             error: payload_too_large
             message: the body is 30000000 bytes; at most 20971520 are accepted
@@ -2966,7 +2969,7 @@ components:
       content:
         application/json:
           schema:
-            $ref: '#/components/schemas/Error'
+            $ref: '#/components/schemas/ErrorResponse'
           example:
             error: unsupported_media_type
             message: send the UBL document as application/xml, or the JSON document as application/json
@@ -2982,7 +2985,7 @@ components:
       content:
         application/json:
           schema:
-            $ref: '#/components/schemas/Error'
+            $ref: '#/components/schemas/ErrorResponse'
           example:
             error: bad_request
             message: 'Failed to deserialize the JSON body into the target type: missing field `name` at line 1 column 2'
@@ -2999,7 +3002,7 @@ components:
       content:
         application/json:
           schema:
-            $ref: '#/components/schemas/Error'
+            $ref: '#/components/schemas/ErrorResponse'
           example:
             error: rate_limited
             message: too many requests; retry in a minute
@@ -3029,7 +3032,7 @@ components:
       content:
         application/json:
           schema:
-            $ref: '#/components/schemas/Error'
+            $ref: '#/components/schemas/ErrorResponse'
           example:
             error: internal
             message: internal error
@@ -3049,7 +3052,7 @@ components:
       content:
         application/json:
           schema:
-            $ref: '#/components/schemas/Error'
+            $ref: '#/components/schemas/ErrorResponse'
           example:
             error: unavailable
             message: the service is temporarily unavailable; nothing was changed, retry later
@@ -3196,7 +3199,7 @@ components:
     WebhookReceived:
       description: Received. Any other answer, or none within 15 seconds, is retried.
   schemas:
-    Error:
+    ErrorResponse:
       type: object
       required: [error, message]
       properties:
@@ -3408,7 +3411,6 @@ components:
             $ref: '#/components/schemas/Document'
         next_before:
           type: [string, 'null']
-          format: date-time
           description: The `created_at` of the last item; `null` on an empty page.
         next_before_id:
           type: [string, 'null']
@@ -3603,8 +3605,7 @@ components:
             type: string
         sandbox:
           type: boolean
-          const: true
-          description: Sandbox keys only; the answer is simulated.
+          description: Sandbox keys only, always `true`; the answer is simulated.
     WebhookUrl:
       type: object
       required: [url]
@@ -3691,7 +3692,6 @@ components:
             $ref: '#/components/schemas/Delivery'
         next_before:
           type: [string, 'null']
-          format: date-time
         next_before_id:
           type: [string, 'null']
           format: uuid
@@ -4203,6 +4203,7 @@ components:
           type: string
           format: uuid
         type:
+          type: string
           const: document.updated
         created_at:
           type: string
@@ -4235,6 +4236,7 @@ components:
           type: string
           format: uuid
         type:
+          type: string
           const: document.received
         created_at:
           type: string
@@ -4259,6 +4261,7 @@ components:
           type: string
           format: uuid
         type:
+          type: string
           const: webhook.test
         created_at:
           type: string
@@ -4277,6 +4280,7 @@ components:
           type: string
           format: uuid
         type:
+          type: string
           const: key.created
         created_at:
           type: string
@@ -4302,6 +4306,7 @@ components:
           type: string
           format: uuid
         type:
+          type: string
           const: key.revoked
         created_at:
           type: string
@@ -4383,6 +4388,7 @@ components:
           type: string
           format: uuid
         type:
+          type: string
           const: participant.rejected
         created_at:
           type: string
@@ -4409,6 +4415,7 @@ components:
           type: string
           format: uuid
         type:
+          type: string
           const: quota.reached
         created_at:
           type: string

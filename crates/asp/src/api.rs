@@ -288,7 +288,7 @@ async fn validate(
     Ok(res)
 }
 
-/// This API's OpenAPI document: docs/openapi.yaml as JSON (kept identical by tests/openapi.rs).
+/// This API's OpenAPI document: docs/openapi.yaml as JSON, in one file (written and compared by tests/openapi.rs).
 pub const OPENAPI: &str = include_str!("openapi.json");
 
 /// A public document: no key, cacheable (it holds no client data).
@@ -303,7 +303,7 @@ async fn openapi() -> Response {
     public_doc("application/json", OPENAPI)
 }
 
-/// The JSON Schema at the relative URL the OpenAPI document names it by, so the reference resolves here too.
+/// The JSON Schema without a key, at the relative URL by which docs/openapi.yaml names it.
 async fn json_document_schema_file() -> Response {
     public_doc("application/schema+json", json_doc::SCHEMA)
 }

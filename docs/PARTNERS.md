@@ -7,7 +7,7 @@ operator has vetted the partner and verified each company.
 
 The client API ([API.md](API.md)) is what each company's software uses to send and receive documents. The partner
 API manages the companies; it never reads or sends a company's documents. The reference for every call, answer and
-webhook of both is [openapi.yaml](openapi.yaml).
+webhook of both is [openapi.yaml](openapi.yaml); a [generated client](API.md#a-generated-client) has the calls of both.
 
 All examples work against `make quickstart`, which creates a demo partner and a sandbox company and writes their
 keys to `secrets/quickstart.env`:

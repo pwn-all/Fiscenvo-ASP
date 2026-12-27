@@ -1025,7 +1025,7 @@ fn routes_in_code() -> std::collections::BTreeSet<(String, String)> {
     out
 }
 
-/// The operations of docs/openapi.yaml, from the served copy (tests/openapi.rs keeps the two identical):
+/// The operations of docs/openapi.yaml, from the served copy (tests/openapi.rs compares the two):
 /// (METHOD, path template, operation).
 fn spec_operations() -> Vec<(String, String, Value)> {
     let spec: Value = serde_json::from_str(fiscenvo_asp::api::OPENAPI).unwrap();
