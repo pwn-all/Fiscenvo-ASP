@@ -4,6 +4,7 @@
 mod common;
 
 use std::sync::atomic::Ordering::Relaxed;
+use std::time::Duration;
 
 use common::samples::{SAMPLES, SLOVAK, Sample};
 use common::*;
@@ -38,12 +39,17 @@ fn document(country: &str, n: u32) -> String {
 
 /// A seller in each of the three countries, their buyers at another access point, and every authority's corner 5.
 async fn world(schema: &str) -> Option<World> {
+    world_with(schema, |_| {}).await
+}
+
+async fn world_with(schema: &str, change: impl FnOnce(&mut fiscenvo_asp::config::Config)) -> Option<World> {
     let (cert, key) = self_signed("POP000333");
     let c3 = FakePeer::new(Credentials::from_pem(&cert, &key).unwrap(), None);
     let (l, url) = bind().await;
     serve(l, c3.clone().router());
     let international = international().await;
     let env = setup_with(schema, |c| {
+        change(c);
         international(c);
         c.specifications = fiscenvo_asp::spec::parse_list(["pint-ae", "pint-om", "bis-billing-3"].into_iter()).unwrap();
         c.c5 = ["AE", "OM", "SK"].map(|country| (country, "0242:000773".to_string())).into();
@@ -589,7 +595,7 @@ async fn the_report_of_a_document_that_arrived_after_all_is_not_lost_with_its_jo
         w.sql("UPDATE jobs SET run_at = now() + CASE kind WHEN 'report' THEN '0' ELSE '1 hour' END::interval WHERE ref_id = $1 AND done_at IS NULL", &id).await;
         let st = w.env.st.clone();
         let worker = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&st).await.unwrap() });
-        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
         w.down(false);
         if n == 1 {
             w.receiver_says(&id, Code::Accepted).await;
@@ -618,7 +624,7 @@ async fn a_document_retried_before_its_late_receipt_is_recorded_gets_its_new_rep
     let st = w.env.st.clone();
     let cut_off = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&st).await.unwrap() });
     while w.arrived(&id).await == 0 {
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     // Its worker is taken for dead in its last attempt: another one gives the document up and sends the withdrawal.
     let dead = "UPDATE jobs SET attempts = max_attempts, locked_until = now() - interval '1 second' WHERE ref_id = $1 AND kind = 'send'";
@@ -687,4 +693,183 @@ async fn a_self_billing_buyer_is_told_what_goes_for_the_seller() {
         let message = v["message"].as_str().unwrap();
         assert!(message.contains(says) && !message.contains("997770000097") && !message.contains("9900000098"), "{v}");
     }
+}
+
+/// Outages, lost and late answers, the operator's and the issuers' commands, all at random and at once. In the end every
+/// document that has reached its receiver has a report that counts at corner 5, and no other has (in Slovakia it stands).
+/// `STORM_SEED` repeats one storm, as far as three workers let it be repeated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whatever_happens_the_reports_match_what_has_arrived() {
+    let schema = "und_storm";
+    let w = need_db!(
+        world_with(schema, |c| {
+            c.http_timeout = Duration::from_millis(900);
+            c.cluster.mls_deadline = Duration::from_secs(1);
+            c.cluster.worker_poll = Duration::from_millis(100);
+        })
+        .await
+    );
+    let seed = std::env::var("STORM_SEED").ok().and_then(|s| s.parse().ok());
+    let seed = seed.unwrap_or_else(|| u64::from(std::process::id()));
+    println!("STORM_SEED={seed}");
+    let mut state = seed;
+    // splitmix64
+    let mut roll = move |sides: u64| {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let z = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (z ^ (z >> 31)) % sides
+    };
+    // Documents are given up soon, reports never.
+    let few = "CREATE FUNCTION few() RETURNS trigger LANGUAGE plpgsql AS $$
+                   BEGIN NEW.max_attempts := CASE NEW.kind WHEN 'send' THEN 3 ELSE 100000 END; RETURN NEW; END $$;
+               CREATE TRIGGER few BEFORE INSERT ON jobs FOR EACH ROW
+                   WHEN (NEW.kind IN ('send', 'report', 'report_withdraw')) EXECUTE FUNCTION few()";
+    sqlx::raw_sql(few).execute(&w.env.st.db).await.unwrap();
+    /// A document: what its receiver has said, and how often it had arrived when it was cancelled.
+    struct Sent {
+        id: String,
+        country: &'static str,
+        said: Option<Code>,
+        cancelled: Option<usize>,
+    }
+    let mut sent = vec![];
+    for (country, number) in [("AE", 6), ("OM", 5), ("SK", 2)] {
+        for n in 1..=number {
+            sent.push(Sent { id: w.accepted(&document(country, n)).await, country, said: None, cancelled: None });
+        }
+    }
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let mut workers = tokio::task::JoinSet::new();
+    for _ in 0..3 {
+        let st = fiscenvo_asp::AppState::with_pool((*w.env.st.cfg).clone(), pool(schema).await).unwrap();
+        workers.spawn(fiscenvo_asp::jobs::worker(st, stopped.clone()));
+    }
+    // No waiting for hours: whatever nobody holds is due.
+    let hurry = "UPDATE jobs SET run_at = now() WHERE done_at IS NULL AND run_at > now() + interval '300 ms'
+                    AND locked_until IS NULL AND kind <> 'mls'";
+    // Corner 5's answers to the reports that it has got and not answered (of one document).
+    let answers = async |only: Option<&str>, code: Code| {
+        let open = "SELECT document_id::text, instance_id FROM tdd_attempts WHERE mls_code IS NULL AND dispatched_at IS NOT NULL";
+        let open: Vec<(String, String)> = sqlx::query_as(open).fetch_all(&w.env.st.db).await.unwrap();
+        let got = w.env.c5.received.lock().unwrap().clone();
+        for (id, instance) in open {
+            if only.is_none_or(|o| o == id) && got.iter().any(|sbd| sbd.contains(&instance)) {
+                let (h, mls) = mls_message("000773", &instance, code);
+                w.env.as4_send(&w.env.c5.creds, &h, &mls, &new_message_id()).await;
+            }
+        }
+    };
+    let begun = std::time::Instant::now();
+    let mut weather = begun;
+    let mut of = 0;
+    while begun.elapsed() < Duration::from_secs(12) {
+        if weather.elapsed() > Duration::from_millis(200) {
+            weather = std::time::Instant::now();
+            // The receiver is there now and then: with a receipt, with one that comes too late, or with a refusal.
+            w.down(roll(10) > 0);
+            w.c3.delay_ms.store(if roll(3) == 0 { 1300 } else { 0 }, Relaxed);
+            w.c3.refuse.store(roll(8) == 0, Relaxed);
+            w.env.c5.down.store(roll(8) == 0, Relaxed);
+            w.c5_busy(roll(3) == 0).await;
+            w.verdict(match roll(8) {
+                0 => Some(Code::Rejected),
+                1..=4 => None,
+                _ => Some(Code::Accepted),
+            });
+            sqlx::query(hurry).execute(&w.env.st.db).await.unwrap();
+        }
+        // Mostly the same one again: what matters is what comes shortly after what.
+        if roll(4) == 0 {
+            of = roll(sent.len() as u64) as usize;
+        }
+        let id = sent[of].id.clone();
+        match roll(12) {
+            0..=2 if sent[of].said.is_none() && w.arrived(&id).await > 0 => {
+                let code = if roll(5) == 0 { Code::Rejected } else { Code::Accepted };
+                w.receiver_says(&id, code).await;
+                sent[of].said = Some(code);
+            }
+            3..=7 => {
+                let id = Uuid::parse_str(&id).unwrap();
+                fiscenvo_asp::pipeline::retry_with(&w.env.st, id, roll(3) == 0).await.unwrap();
+            }
+            8 if roll(4) == 0 => {
+                if w.cancel(&id).await.0 == 202 {
+                    sent[of].cancelled = Some(w.arrived(&id).await);
+                }
+            }
+            9 | 10 => answers(Some(&id), if roll(4) == 0 { Code::Rejected } else { Code::Accepted }).await,
+            _ => {}
+        }
+        tokio::time::sleep(Duration::from_millis(roll(20))).await;
+    }
+    // Fair weather. The operator goes through what corner 5 has refused.
+    w.down(false);
+    w.c3.refuse.store(false, Relaxed);
+    w.c3.delay_ms.store(0, Relaxed);
+    w.env.c5.down.store(false, Relaxed);
+    w.c5_busy(false).await;
+    w.verdict(Some(Code::Accepted));
+    let open = "SELECT count(*) FROM jobs WHERE done_at IS NULL AND kind NOT IN ('mls', 'webhook')";
+    let refused = "SELECT id FROM documents WHERE fta_state = 'rejected'";
+    let mut quiet = 0;
+    for round in 0..200 {
+        sqlx::query(hurry).execute(&w.env.st.db).await.unwrap();
+        answers(None, Code::Accepted).await;
+        if round % 5 == 4 {
+            for id in sqlx::query_scalar(refused).fetch_all(&w.env.st.db).await.unwrap() {
+                fiscenvo_asp::pipeline::retry_with(&w.env.st, id, false).await.unwrap();
+            }
+        }
+        quiet = if w.env.count(open).await == 0 { quiet + 1 } else { 0 };
+        if quiet > 12 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    stop.send(true).unwrap();
+    while workers.join_next().await.is_some() {}
+    let mut wrong = vec![];
+    for Sent { id, country, said, cancelled } in &sent {
+        let d = w.env.doc(&w.key, id).await;
+        let (state, fta) = (d["state"].as_str().unwrap(), d["fta_state"].as_str().unwrap());
+        // The reports that corner 5 accepted, in the order in which it got them.
+        let accepted = "SELECT instance_id FROM tdd_attempts WHERE document_id = $1::uuid AND mls_code IN ('AP', 'AB')";
+        let accepted: Vec<String> = sqlx::query_scalar(accepted).bind(id).fetch_all(&w.env.st.db).await.unwrap();
+        let this = w.marks(id).await;
+        let got = w.env.c5.received.lock().unwrap().clone();
+        let got = got.iter().filter(|sbd| this.iter().all(|m| sbd.contains(m)));
+        let story: Vec<(char, bool)> = w
+            .reported(id)
+            .await
+            .0
+            .chars()
+            .zip(got)
+            .map(|(letter, sbd)| (letter, accepted.iter().any(|i| sbd.contains(i))))
+            .collect();
+        let counts =
+            story.iter().rev().find(|(_, accepted)| *accepted).is_some_and(|(letter, _)| "SR".contains(*letter));
+        let stands = *country == "SK" && cancelled.is_none();
+        let right = match state {
+            "sent" | "delivered" => counts && fta == "accepted" && cancelled.is_none(),
+            "failed" if stands => counts == (fta == "accepted"),
+            "failed" => {
+                !counts
+                    && ["withdrawn", "not_required"].contains(&fta)
+                    && (cancelled.is_some() || *said != Some(Code::Accepted))
+            }
+            _ => false,
+        };
+        let arrived = w.arrived(id).await;
+        if !right || cancelled.is_some_and(|before| arrived > before) {
+            wrong.push(format!("{country} said={said:?} cancelled={cancelled:?} corner 5: {story:?}\n{d:#}"));
+        }
+    }
+    assert!(
+        wrong.is_empty() && w.env.count(open).await == 0,
+        "STORM_SEED={seed}: {} wrong\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
 }
