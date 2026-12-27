@@ -262,7 +262,7 @@ impl Partner {
     }
 }
 
-/// `originalSender` or `finalRecipient` as a participant: the profile recommends the `type` of an ebCore party (1.16, 4.1.2)
+/// `originalSender` or `finalRecipient`, or an SBDH's `Identifier`, as a participant: the profile recommends the `type` of an ebCore party (1.16, 4.1.2)
 /// or leaves it out, and some then write `scheme::value`.
 pub fn participant(id: &Id) -> Id {
     if let Some(scheme) = id.scheme.strip_prefix("urn:oasis:names:tc:ebcore:partyid-type:iso6523:") {
@@ -278,10 +278,11 @@ pub fn unwrap(m: &as4::UserMessage, payload: &str) -> Result<(Header, String), S
         Ok((u, _)) => u,
         Err(why) => {
             // Not UBL: an SBDH, or nothing we take.
-            return sbdh::parse(payload).map_err(|e| {
+            let (h, document) = sbdh::parse(payload).map_err(|e| {
                 let why = why.first().map(|v| v.message.as_str()).unwrap_or_default();
                 format!("neither an SBDH ({}) nor a UBL invoice or credit note ({why})", e.0)
-            });
+            })?;
+            return Ok((Header { sender: participant(&h.sender), receiver: participant(&h.receiver), ..h }, document));
         }
     };
     let (sender, receiver) = (participant(&m.original_sender), participant(&m.final_recipient));

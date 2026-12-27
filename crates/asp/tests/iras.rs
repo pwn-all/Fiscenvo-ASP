@@ -218,6 +218,28 @@ async fn iras_gets_the_envelope_the_receiver_signed_for() {
     fiscenvo_asp::cli::command(&w.env.st, "document-retry", std::slice::from_ref(&id)).await.unwrap();
     w.reaches(&id, "sent", "accepted").await;
 
+    // Every receipt of the buyer's access point was lost, and then its status message comes: IRAS still gets the sale.
+    w.next(&["503"]);
+    let id = w.accepted(&sale(9)).await;
+    w.reaches(&id, "sent", "pending").await;
+    let kept = w.kept();
+    for lost in [
+        "DELETE FROM jobs WHERE ref_id = $1::uuid",
+        "DELETE FROM peer_acceptances WHERE ref_id = $1::uuid",
+        "UPDATE documents SET state = 'failed', receipt = NULL, sent_at = NULL WHERE id = $1::uuid",
+    ] {
+        sqlx::query(lost).bind(&id).execute(&w.env.st.db).await.unwrap();
+    }
+    let sbdh: String = sqlx::query_scalar("SELECT sbdh_instance_id FROM documents WHERE id = $1::uuid")
+        .bind(&id)
+        .fetch_one(&w.env.st.db)
+        .await
+        .unwrap();
+    let (h, xml) = mls_message("000333", &sbdh, Code::Accepted);
+    assert_eq!(w.env.as4_send(&w.c3.creds, &h, &xml, &new_message_id()).await.0, 200);
+    w.reaches(&id, "delivered", "accepted").await;
+    assert_eq!(w.kept(), kept + 1);
+
     // Sent by a worker without the connection: said, and repeated once there is one.
     let mut off = w.env.st.clone();
     off.cfg = Arc::new(Config { iras: None, ..(*off.cfg).clone() });
@@ -290,7 +312,23 @@ async fn iras_gets_nothing_that_was_not_delivered_and_the_correction_of_what_was
     let outside = sale(8).replace("SGUEN53012345D", &OUTSIDE[5..]);
     let (code, v) = submit_as(&w, "", &outside).await;
     assert!(code == 403 && v.to_string().contains("submit it with iras=false"), "{code} {v}");
-    assert_eq!(submit_as(&w, "?iras=false", &outside).await.0, 202);
+    let (code, v) = submit_as(&w, "?iras=false", &outside).await;
+    assert_eq!(code, 202, "{v}");
+    // Also as the correction of a sale that IRAS has: there it is corrected from the accounting system.
+    sqlx::query("UPDATE jobs SET done_at = now() WHERE ref_id = $1::uuid")
+        .bind(v["id"].as_str())
+        .execute(&w.env.st.db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE documents SET state = 'failed', mls_rejected = true, fta_state = 'accepted' WHERE id = $1::uuid",
+    )
+    .bind(v["id"].as_str())
+    .execute(&w.env.st.db)
+    .await
+    .unwrap();
+    let (code, v) = submit_as(&w, "?iras=false", &outside).await;
+    assert_eq!(code, 202, "{v}");
 
     // Its data goes nowhere once it is not activated any more.
     w.next(&["503"]);

@@ -966,6 +966,8 @@ pub fn receive_in(
     // Who is talking: nothing below runs for a sender without a trusted key that signed this envelope.
     let (sender_cert, sig) = authenticate(&env, partner.map(|p| &p.cert), trust).map_err(&fail)?;
     check_signed_elements(&env, &sig).map_err(&fail)?;
+    // A partner's pinned key has signed the header: its operator may read what does not match the agreement.
+    let fail = refuse(message_id.clone(), partner.is_some());
     let (meta, parts) = user_message(doc, env.messaging, pmode).map_err(&fail)?;
     let (from, to, whose) = match partner {
         Some(p) => (Some(p.party.value.clone()), Some(p.own.value.clone()), "the partner's"),
@@ -994,8 +996,13 @@ pub fn receive_in(
     } else {
         HashMap::new()
     };
-    let xml = parts.iter().find(|(_, props)| {
-        partner.is_some() && !props.contains_key("CompressionType") && props.get("MimeType").is_some_and(|t| is_xml(t))
+    // The property is a recommendation; what was encrypted has its type there too.
+    let media_type =
+        |cid: &str, props: &HashMap<String, String>| props.get("MimeType").or(mime_types.get(cid)).cloned();
+    let xml = parts.iter().find(|(cid, props)| {
+        partner.is_some()
+            && !props.contains_key("CompressionType")
+            && media_type(cid, props).is_some_and(|t| is_xml(&t))
     });
     let signed_references =
         check_signed_attachments(&env, &sig, &attachments, xml.map(|(cid, _)| cid.as_str())).map_err(&fail)?;

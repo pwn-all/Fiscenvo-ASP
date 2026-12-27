@@ -1362,15 +1362,16 @@ fn c5(st: &AppState, a: &Authority) -> Result<(String, String), Outcome> {
     Ok((p.clone(), spid))
 }
 
-/// Corner 5 refused a report for good, so it does not have it: one that replaces an earlier document's is still owed
-/// (`Refused::owes_report`).
+/// Corner 5 refused a report for good, so it does not have it, unless it has answered it: one that replaces an earlier
+/// document's is still owed (`Refused::owes_report`).
 async fn still_owed(st: &AppState, job: &Job, transmission: &str) -> Result<(), Outcome> {
     let undone = async {
         let mut tx = st.db.begin().await?;
         fence(&mut tx, job).await?;
         sqlx::query(
             "WITH owed AS (UPDATE documents SET tdd_dispatched_at = NULL
-                            WHERE id = $1 AND tdd_uuid IS NOT NULL AND tdd_receipt IS NULL RETURNING id)
+                            WHERE id = $1 AND tdd_uuid IS NOT NULL AND tdd_receipt IS NULL
+                              AND fta_state NOT IN ('accepted', 'rejected') RETURNING id)
              UPDATE tdd_attempts a SET dispatched_at = NULL FROM owed
               WHERE a.document_id = owed.id AND a.transmission_key = $2 AND a.receipt IS NULL",
         )

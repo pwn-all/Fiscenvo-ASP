@@ -229,6 +229,10 @@ fn what_was_not_agreed_on_is_refused() {
     refused(with(a_about_b(), |_, q| q.own.scheme = String::new()), "From PartyId type must be");
     refused(with(a_about_b(), |_, q| q.party.value = "ap-x".into()), "To/PartyId is not this access point");
     refused(with(a_about_b(), |_, q| q.encrypt = false), "must be encrypted");
+    // The partner has signed what does not match: its operator is told, a stranger is not.
+    let other = with(a_about_b(), |p, _| p.agreement = Some(("A2".into(), "T1".into())));
+    assert!(receive(&b, &send(&other, &aps().a)).unwrap_err().authenticated);
+    assert!(!receive(&b, &send(&other, &aps().c)).unwrap_err().authenticated);
     // Another key than the partner's, whatever the message says; and a partner whose certificate expired.
     assert!(why(receive(&b, &send(&a_about_b(), &aps().c))).contains("another certificate than the partner's"));
     let sent = send(&a_about_b(), &aps().a);

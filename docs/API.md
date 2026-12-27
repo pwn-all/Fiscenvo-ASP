@@ -109,7 +109,8 @@ Two things PINT MY cannot say are query parameters: `myinvois_type` (`04` for a 
 note; `13`, `14` for self-billed ones) and `counterparty_id_type` (`NRIC`, `PASSPORT` or `ARMY` where the other party's
 registration number is no `BRN`). The delivery details and Incoterms, optional at MyInvois, are not submitted.
 
-`POST /v1/documents/{id}/cancel` with a `reason` has a validated document cancelled (MyInvois allows it for 72 hours). A
+`POST /v1/documents/{id}/cancel` with a `reason` has a validated document cancelled (MyInvois allows it for 72 hours). When the
+event says that MyInvois has not answered, request it again: a document that was not sent yet waits until it is known. A
 buyer's request to reject one comes from MyInvois to the seller by e-mail and in its portal, not through this API.
 
 ### Singapore: IRAS afterwards

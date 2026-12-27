@@ -106,8 +106,8 @@ fn group(name: &str, fields: Vec<Field>) -> Field {
 
 struct Mapping {
     currency: String,
-    /// The tax of the lines that state none, before rounding, by category and rate (`Mapping::inferred`).
-    inferred: RefCell<Vec<(String, Decimal, Decimal)>>,
+    /// The tax of the lines so far by category and rate: before rounding, and as given (`Mapping::line_tax`).
+    taxed: RefCell<Vec<(String, Decimal, Decimal, Decimal)>>,
     errors: RefCell<Vec<Violation>>,
 }
 
@@ -258,19 +258,21 @@ impl Mapping {
         )
     }
 
-    /// The tax of a line that states none, rounded so that the lines of a category and rate add up to what the tax of their
-    /// sum is: MyInvois wants the document's tax to be the sum of its lines'.
-    fn inferred(&self, code: &str, percent: Option<Decimal>, net: Option<Decimal>) -> Decimal {
+    /// The tax of a line, `stated` or rounded so that the lines of a category and rate add up to what the tax of their sum
+    /// is: MyInvois wants the document's tax to be the sum of its lines'.
+    fn line_tax(&self, code: &str, percent: Option<Decimal>, net: Option<Decimal>, stated: Option<Decimal>) -> Decimal {
         let rate = percent.unwrap_or_default();
         let tax = net.unwrap_or_default().checked_mul(rate).unwrap_or_default() / Decimal::ONE_HUNDRED;
-        let mut sums = self.inferred.borrow_mut();
+        let mut sums = self.taxed.borrow_mut();
         let at = sums.iter().position(|s| s.0 == code && s.1 == rate).unwrap_or_else(|| {
-            sums.push((code.into(), rate, Decimal::ZERO));
+            sums.push((code.into(), rate, Decimal::ZERO, Decimal::ZERO));
             sums.len() - 1
         });
-        let before = cents(sums[at].2);
-        sums[at].2 += tax;
-        cents(sums[at].2) - before
+        let (_, _, exact, given) = &mut sums[at];
+        *exact += tax;
+        let tax = stated.unwrap_or_else(|| cents(*exact) - *given);
+        *given += tax;
+        tax
     }
 
     fn line(&self, l: At<'_>, exemption: &Option<String>) -> Vec<Field> {
@@ -287,19 +289,24 @@ impl Mapping {
             .get("ItemPriceExtension/Amount")
             .filter(|a| a.attr("currencyID") == self.currency)
             .and_then(|a| crate::ubl::decimal(&a.value()?))
-            .or_else(|| Some(cents(given?.checked_mul(units)?.checked_div(base)?)));
+            .or_else(|| Some(cents(given?.checked_mul(units)?.checked_div(base)?)))
+            .or_else(|| price?.checked_mul(units).map(cents));
         let categories = l.all("Item/ClassifiedTaxCategory");
         // The line's own reason of an exemption, before the document's.
         let exempted = |code: &str| {
             let own = categories.iter().find(|c| c.text("ID").as_deref() == Some(code));
             own.and_then(|c| c.text("TaxExemptionReason")).or_else(|| exemption.clone())
         };
-        let mut taxes: Vec<(Decimal, Vec<Field>)> = l
-            .all("TaxTotal/TaxSubtotal")
-            .into_iter()
+        // One in the accounting currency may stand beside it, or alone.
+        let totals = l.all("TaxTotal");
+        let totals: Vec<_> = (totals.into_iter())
+            .filter(|t| t.get("TaxAmount").is_none_or(|a| a.attr("currencyID") == self.currency))
+            .collect();
+        let mut taxes: Vec<(Decimal, Vec<Field>)> = (totals.iter().flat_map(|t| t.all("TaxSubtotal")))
             .map(|s| {
                 let code = s.text("TaxCategory/ID").unwrap_or_default();
                 let tax = s.number("TaxAmount").unwrap_or_default();
+                self.line_tax(&code, s.number("TaxCategory/Percent"), s.number("TaxableAmount"), Some(tax));
                 let reason = s.text("TaxCategory/TaxExemptionReason").or_else(|| exempted(&code));
                 let unit_code = quantity.map(|q| q.attr("unitCode")).unwrap_or_default();
                 let unit = match (s.get("BaseUnitMeasure"), s.number("PerUnitAmount").filter(|p| !p.is_zero())) {
@@ -329,15 +336,17 @@ impl Mapping {
             // The breakdown of a line is optional in PINT MY: from its category and rate, and its tax where it states one.
             let code = l.text("Item/ClassifiedTaxCategory/ID").unwrap_or_default();
             let percent = l.number("Item/ClassifiedTaxCategory/Percent");
-            let stated = l.number("TaxTotal/TaxAmount");
+            let stated = totals.iter().find_map(|t| t.number("TaxAmount"));
             if categories.len() > 1 {
                 let what =
                     format!("the tax of line {id} by category (its TaxTotal/TaxSubtotal), as it has more than one");
                 self.bad("missing", format!("MyInvois needs {what}"));
-            } else if code == "TTX" && stated.is_none() && percent.is_none_or(|p| p.is_zero()) {
-                self.bad("missing", format!("MyInvois needs the tourism tax of line {id} (its TaxTotal)"));
+            } else if code == "TTX" && percent.is_none_or(|p| p.is_zero()) {
+                let what =
+                    format!("the tourism tax of line {id} by unit (its TaxTotal/TaxSubtotal with PerUnitAmount)");
+                self.bad("missing", format!("MyInvois needs {what}"));
             }
-            let tax = stated.unwrap_or_else(|| self.inferred(&code, percent, net));
+            let tax = self.line_tax(&code, percent, net, stated);
             taxes.push((
                 tax,
                 vec![
@@ -415,7 +424,7 @@ pub fn build(xml: &str, tax_id: &str, hints: &Hints, now: OffsetDateTime) -> Res
     let d = At(&source, source.root);
     let m = Mapping {
         currency: d.text("DocumentCurrencyCode").unwrap_or_default(),
-        inferred: Default::default(),
+        taxed: Default::default(),
         errors: Default::default(),
     };
 

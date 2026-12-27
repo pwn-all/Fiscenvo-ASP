@@ -289,8 +289,9 @@ pub async fn retry(st: &AppState, id: Uuid) -> Result<Vec<&'static str>, RetryEr
 pub async fn retry_with(st: &AppState, id: Uuid, confirm_c5_missing: bool) -> Result<RetryOutcome, RetryError> {
     let mut tx = st.db.begin().await?;
     let mls_deadline_secs = st.cfg.cluster.mls_deadline.as_secs_f64();
-    // Jobs before their document, as the workers lock them.
-    sqlx::query("SELECT 1 FROM jobs WHERE ref_id = $1 AND done_at IS NULL FOR UPDATE")
+    // Jobs before their document, as the workers lock them; not IRAS's, which `replace_refused_in` closes with the document
+    // locked, and nothing below touches while they are open.
+    sqlx::query("SELECT 1 FROM jobs WHERE ref_id = $1 AND kind <> 'iras' AND done_at IS NULL FOR UPDATE")
         .bind(id)
         .execute(&mut *tx)
         .await?;
@@ -1048,6 +1049,16 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
         && st.cfg.report_only_endpoints.iter().any(|e| e.eq_ignore_ascii_case(&receiver));
     // Decided here and stored (`peer_ap`), as the MLS depends on it. What the issuer's country asks for does not.
     let partner = crate::edelivery::of_receiver(st, &receiver).filter(|_| !report_only && !sandbox);
+    if let Some(a) = corner5::of(&sender).filter(|a| a.specification.is_some())
+        && partner.is_some()
+        && st.cfg.stage == crate::config::Stage::Production
+    {
+        // UAE SA 1.0.5 (5.2, 13.4) and Oman SA 1.0.5: a sale outside Peppol names a substitute endpoint and is only reported.
+        return Err(ApiError::forbidden(format!(
+            "{receiver} is reached outside Peppol: for the {} submit the document with the endpoint that it names for such buyers (REPORT_ONLY_ENDPOINTS), and give it to the buyer yourself",
+            a.name
+        )));
+    }
     if iras && partner.is_some() {
         // e-Tax Guide, type 2 (supplies outside InvoiceNow): another package, built from the accounts (IMDA, TX1 and TX2).
         return Err(ApiError::forbidden(format!(
@@ -1095,7 +1106,7 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
             id,
             sandbox,
             reported,
-            not_for_iras: hints.iras == Some(false),
+            not_for_iras: hints.iras == Some(false) && partner.is_none(),
             sender: &sender,
             kind: kind.unwrap_or("unknown"),
             number: &u.number,

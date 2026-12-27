@@ -149,7 +149,9 @@ fn summary(d: &mut Submitted) -> Value {
     }
     let document: Value = serde_json::from_str(&d.document).unwrap();
     let total = &document["Invoice"][0]["LegalMonetaryTotal"][0]["PayableAmount"][0]["_"];
-    json!({ "typeVersionName": "1.1", "totalPayableAmount": total, "uuid": d.uuid, "submissionUid": d.submission, "longId": if status == "Valid" { "LONG" } else { "" }, "internalId": d.number, "dateTimeIssued": d.issued,
+    let buyer =
+        &document["Invoice"][0]["AccountingCustomerParty"][0]["Party"][0]["PartyIdentification"][0]["ID"][0]["_"];
+    json!({ "typeVersionName": "1.1", "totalPayableAmount": total, "supplierTIN": TIN, "buyerTIN": buyer, "uuid": d.uuid, "submissionUid": d.submission, "longId": if status == "Valid" { "LONG" } else { "" }, "internalId": d.number, "dateTimeIssued": d.issued,
         "status": status, "dateTimeValidated": "2026-12-15T08:09:10Z" })
 }
 
@@ -173,18 +175,22 @@ async fn search(State(a): State<Irbm>, Query(q): Query<Vec<(String, String)>>) -
     if a.silent {
         return answer(200, json!({}));
     }
-    // What was asked for is on the second page, after two of the same number: of another time, and of another system.
+    // What was asked for is on the second page, after three of the same number: of another time, and of another system.
     let first = get("pageNo") == "1";
     let found: Vec<Value> = (a.documents.iter_mut())
         .filter(|d| from <= d.at && d.at <= to && d.document.contains(&format!("[{{\"_\":\"{}\"", get("documentType"))))
         .filter(|d| (issued_from..issued_to).contains(&at(&d.issued)))
         .flat_map(|d| match first {
             true => {
-                let other = |issued: &str, total: f64| {
+                let other = |issued: &str, total: f64, buyer: &str| {
                     json!({ "internalId": d.number, "dateTimeIssued": issued, "status": "Valid", "uuid": "OTHER", "submissionUid": "OTHER",
-                        "typeVersionName": "1.1", "totalPayableAmount": total })
+                        "typeVersionName": "1.1", "totalPayableAmount": total, "supplierTIN": TIN, "buyerTIN": buyer })
                 };
-                vec![other("2026-12-15T00:00:01Z", 159.0), other(&d.issued, 1.0)]
+                vec![
+                    other("2026-12-15T00:00:01Z", 159.0, "C1234567890"),
+                    other(&d.issued, 1.0, "C1234567890"),
+                    other(&d.issued, 159.0, "C1"),
+                ]
             }
             false => vec![summary(d)],
         })
@@ -359,6 +365,7 @@ fn the_free_forms_of_pint_my_are_read_as_its_rules_say() {
     };
     const LINE_1: &str = "<cbc:LineExtensionAmount currencyID=\"MYR\">90.00</cbc:LineExtensionAmount>";
     const EXEMPT: &str = "<cbc:ID>E</cbc:ID><cbc:Percent>0</cbc:Percent><cac:TaxScheme>";
+    const HUGE: &str = "1000000000000000";
     let after_line_1 = |xml: &str| format!("{LINE_1}{xml}");
     let tax = |subtotal: &str| {
         after_line_1(&format!(
@@ -428,6 +435,22 @@ fn the_free_forms_of_pint_my_are_read_as_its_rules_say() {
             json!(100),
         ),
         (vec![(LINE_1, tax(""))], "/InvoiceLine/0/TaxTotal/0/TaxAmount/0/_".into(), json!(9.01)),
+        // Stated in the accounting currency only.
+        (
+            vec![(LINE_1, tax("").replace("MYR\">9.01", "USD\">45"))],
+            "/InvoiceLine/0/TaxTotal/0/TaxAmount/0".into(),
+            json!({ "_": 9, "currencyID": "MYR" }),
+        ),
+        // The product overflows and the amount does not.
+        (
+            vec![
+                (">20<", format!(">{HUGE}<")),
+                (">50.00<", format!(">{HUGE}<")),
+                (">10</cbc:BaseQuantity>", format!(">{HUGE}</cbc:BaseQuantity>")),
+            ],
+            "/InvoiceLine/0/ItemPriceExtension/0/Amount/0/_".into(),
+            json!(1_000_000_000_000_000_u64),
+        ),
         (
             vec![(LINE_1, per_unit("0.45"))],
             "/InvoiceLine/0/TaxTotal/0/TaxSubtotal/0/BaseUnitMeasure/0".into(),
@@ -458,6 +481,18 @@ fn the_free_forms_of_pint_my_are_read_as_its_rules_say() {
     let v = with(&small).unwrap();
     let taxes = [0, 1].map(|n| v["InvoiceLine"][n]["TaxTotal"][0]["TaxAmount"][0]["_"].clone());
     assert_eq!(taxes, [json!(0.01), json!(0)]);
+    let one = ">0.05</cbc:LineExtensionAmount><cac:TaxTotal><cbc:TaxAmount currencyID=\"MYR\">0.01</cbc:TaxAmount></cac:TaxTotal>";
+    let v = with(&[(small[0].0, one), small[1], small[2]]).unwrap();
+    let taxes = [0, 1].map(|n| v["InvoiceLine"][n]["TaxTotal"][0]["TaxAmount"][0]["_"].clone());
+    assert_eq!(taxes, [json!(0.01), json!(0)], "the first one stated");
+    let tourism = [
+        (
+            "<cac:ClassifiedTaxCategory><cbc:ID>SA</cbc:ID><cbc:Percent>10</cbc:Percent>",
+            "<cac:ClassifiedTaxCategory><cbc:ID>TTX</cbc:ID>",
+        ),
+        (LINE_1, &*tax("")),
+    ];
+    assert!(with(&tourism).unwrap_err().iter().any(|e| e.contains("the tourism tax of line 1 by unit")));
     let two = format!(
         "</cac:ClassifiedTaxCategory><cac:ClassifiedTaxCategory>{EXEMPT}</cac:TaxScheme></cac:ClassifiedTaxCategory>"
     );
@@ -700,15 +735,18 @@ async fn a_lost_answer_makes_no_second_document() {
     // Taken a second time, and refused as a duplicate of the first: that one counts.
     {
         let mut a = irbm.lock().unwrap();
-        (a.script, a.unlisted) = (["lose", "DV302"].into(), true);
+        (a.script, a.unlisted, a.no_details) = (["lose", "DV302"].into(), true, true);
     }
     let id = submit(3).await;
     env.until("taken twice", async || irbm.lock().unwrap().documents.len() == 5).await;
-    // Until the search shows it, the document is not called invalid: the first one may count.
-    for _ in 0..3 {
-        env.run_jobs().await;
+    // Until it says why, and the search shows the first one, the document is not called invalid: that one may count.
+    for no_details in [true, false] {
+        irbm.lock().unwrap().no_details = no_details;
+        for _ in 0..3 {
+            env.run_jobs().await;
+        }
+        assert_eq!(env.doc(&key, &id).await["clearance"]["state"], "submitted");
     }
-    assert_eq!(env.doc(&key, &id).await["clearance"]["state"], "submitted");
     irbm.lock().unwrap().unlisted = false;
     assert_eq!(cleared(&id).await, "UUID4");
     let same: Vec<String> = irbm.lock().unwrap().documents[3..].iter().map(|d| d.document.clone()).collect();
@@ -769,6 +807,34 @@ async fn a_validated_document_can_be_cancelled() {
     env.until("not sent", async || env.doc(&key, id).await["state"] == "failed").await;
     let d = env.doc(&key, id).await;
     assert!(d["events"].to_string().contains("cancelled at the tax authority before it was sent"), "{d}");
+    // Nobody can say whether it is cancelled until the attempts run out: it waits, and the client asks again.
+    let (_, v) = env.submit(&key, &malaysian(5).replace(&MY_BUYER[5..], &MY_AWAY[5..]), None).await;
+    let id = v["id"].as_str().unwrap();
+    env.until("valid", async || env.doc(&key, id).await["clearance"]["state"] == "valid").await;
+    {
+        let mut a = irbm.lock().unwrap();
+        (a.keep, a.no_details) = (true, true);
+    }
+    assert_eq!(cancel(id, "Wrong \"buyer\"").await.0, 202);
+    sqlx::query("UPDATE jobs SET attempts = max_attempts - 1 WHERE kind = 'clear' AND done_at IS NULL")
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    env.until("given up", async || {
+        env.doc(&key, id).await["events"].to_string().contains("request the cancellation again")
+    })
+    .await;
+    for _ in 0..3 {
+        env.run_jobs().await;
+    }
+    let waiting = "SELECT count(*) FROM jobs WHERE kind = 'send' AND done_at IS NULL";
+    assert_eq!((env.doc(&key, id).await["state"].as_str(), env.count(waiting).await), (Some("validated"), 1));
+    {
+        let mut a = irbm.lock().unwrap();
+        (a.keep, a.no_details) = (false, false);
+    }
+    assert_eq!(cancel(id, "Wrong \"buyer\"").await.0, 202);
+    env.until("not sent", async || env.doc(&key, id).await["state"] == "failed").await;
     // Sent already: it is cancelled at MyInvois, when that lets it.
     let (_, v) = env.submit(&key, &malaysian(2), None).await;
     let id = v["id"].as_str().unwrap();

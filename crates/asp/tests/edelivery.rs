@@ -319,6 +319,35 @@ async fn a_partners_documents_are_received_once_without_mls_and_reporting() {
     let (_, body) = blue.send(&env, &m).await;
     assert!(body.contains("eb:Error") && !body.contains("PEPPOL:"), "{body}");
     assert_eq!(env.count("SELECT count(*) FROM documents WHERE peer_ap = 'edelivery:blue'").await, 3);
+    // ebCore's identifiers in the SBDH too.
+    let ebcore = |id: &str| Id::new("urn:oasis:names:tc:ebcore:partyid-type:iso6523:0235", &id[5..]);
+    let named =
+        sbdh::Header { sender: ebcore(SELLER), receiver: ebcore(BUYER), ..invoice_header(SELLER, BUYER, "i-5") };
+    blue.receipted(&env, &blue.message("m-11@blue", BUYER, service, &action, &sbd(&named, &invoice(5)))).await;
+    assert_eq!(env.count(&format!("{states}'validated' AND sender = '{SELLER}'")).await, 3);
+    // Another agreement than ours: its operator reads why.
+    let mut other = blue.clone();
+    other.pmode = Arc::new(Pmode { agreement: Some(("A2".into(), "T1".into())), ..(*blue.pmode).clone() });
+    blue.refused(&env, &other.message("m-12@blue", BUYER, service, &action, &one), "AgreementRef must be A1").await;
+    // The seller has left the partner: a document that is here already gets its receipt again, and no new one is taken.
+    let files = Files::new();
+    let der = blue.creds.cert.base64();
+    let lines: Vec<&str> = der.as_bytes().chunks(64).map(|l| std::str::from_utf8(l).unwrap()).collect();
+    let pem = format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", lines.join("\n"));
+    let mut left = entry("https://blue.example/msh", &files.write("blue.pem", &pem));
+    left["participants"] = json!([BUYER]);
+    let cfg = fiscenvo_asp::config::Config { edelivery: files.load(&json!([left])).unwrap(), ..(*env.st.cfg).clone() };
+    let mut st = env.st.clone();
+    st.cfg = Arc::new(cfg);
+    let (l, url) = bind().await;
+    serve(l, fiscenvo_asp::ap::as4_router(st));
+    for (sent, answer) in
+        [(&first, "eb:Receipt"), (&blue.message("m-13@blue", BUYER, service, &action, &invoice(6)), "agreed on")]
+    {
+        let req = env.http.post(format!("{url}/edelivery/as4")).header("Content-Type", &sent.content_type);
+        let body = req.body(sent.body.clone()).send().await.unwrap().text().await.unwrap();
+        assert!(body.contains(answer), "{answer}: {body}");
+    }
     // Nor does a later migration think that one is owed.
     migrate("edel_in", None).await;
     assert_eq!(peppol_duties(&env).await, 0);
@@ -363,6 +392,23 @@ async fn each_path_takes_its_own_messages_only() {
     let plain = need_db!(setup("edel_none").await);
     let res = plain.http.post(plain.as4.replace("/as4", "/edelivery/as4")).body("x").send().await.unwrap();
     assert_eq!(res.status(), 404);
+}
+
+/// The UAE and Oman take a sale outside Peppol only as a report that names a substitute buyer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn production_sends_no_uae_sale_to_a_partner() {
+    let files = Files::new();
+    let e = entry("https://blue.example/msh", &files.write("blue.pem", &self_signed("blue-ap").0));
+    let env = need_db!(
+        setup_with("edel_production", |cfg| {
+            cfg.edelivery = files.load(&json!([e])).unwrap();
+            cfg.stage = Stage::Production;
+        })
+        .await
+    );
+    let ((_, key), _) = env.seller_and_buyer().await;
+    let (code, v) = env.submit(&key, &invoice(1), None).await;
+    assert!(code == 403 && v.to_string().contains("REPORT_ONLY_ENDPOINTS"), "{code} {v}");
 }
 
 /// Sandbox accounts stay in their simulated network, whoever the receiver is.

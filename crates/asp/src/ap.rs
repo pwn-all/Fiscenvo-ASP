@@ -237,11 +237,6 @@ async fn handle(
             "originalSender/finalRecipient differ from the SBDH sender/receiver",
         )));
     }
-    if partner.is_some_and(|p| !p.serves(&c1.value)) {
-        return Err(Answer::Refuse(EbmsError::value_inconsistent(
-            "originalSender is not one of the participants agreed on with this partner",
-        )));
-    }
     let (service, action) = match partner {
         Some(p) => p.collaboration(&h.document_type, &h.process),
         None => (h.process.clone(), h.document_type.uri()),
@@ -266,6 +261,12 @@ async fn handle(
     let outcome = match pipeline::seen_before(st, &msg).await.map_err(db)? {
         Some(seen) => seen,
         None => {
+            // After the duplicate check: what we have already gets its receipt, whoever may send now.
+            if partner.is_some_and(|p| !p.serves(&c1.value)) {
+                return Err(Answer::Refuse(EbmsError::value_inconsistent(
+                    "originalSender is not one of the participants agreed on with this partner",
+                )));
+            }
             // Cluster-wide: at most PEER_MAX_CONCURRENT messages from one access point being stored at once (the
             // sender retries a 503); counted only for authenticated senders, so nobody uses up another's share.
             let Some(_slot) = peer_slot(st, &peer).await? else {
@@ -414,6 +415,7 @@ async fn on_mls(
                     String,
                     String,
                     String,
+                    String,
                     bool,
                     bool,
                     String,
@@ -423,7 +425,7 @@ async fn on_mls(
                     Option<String>,
                     Option<String>,
                 )> = sqlx::query_as(
-                    "SELECT direction, CASE direction WHEN 'outbound' THEN sender ELSE receiver END, sender, fta_state, mls_rejected, tdd_withdraw_mls_rejected,
+                    "SELECT direction, CASE direction WHEN 'outbound' THEN sender ELSE receiver END, sender, state, fta_state, mls_rejected, tdd_withdraw_mls_rejected,
                             sbdh_instance_id, peer_ap,
                             tdd_instance_id, tdd_peer_ap,
                             tdd_withdraw_instance_id, tdd_withdraw_peer_ap
@@ -437,6 +439,7 @@ async fn on_mls(
                     direction,
                     reporter,
                     sender,
+                    cur_state,
                     cur_fta,
                     cur_mls_rejected,
                     cur_withdraw_mls_rejected,
@@ -529,6 +532,22 @@ async fn on_mls(
                             mls::Code::Rejected => Some("failed"),
                         };
                         pipeline::transition_in(&mut tx, st, id, state, None, Some(&detail)).await.map_err(db)?;
+                        if m.code != mls::Code::Rejected && cur_state == "failed" {
+                            // The attempts ran out on a lost receipt. It is sent for again: the receipt, Peppol's statistics and
+                            // the submission to IRAS are still owed.
+                            let owed: bool = sqlx::query_scalar(
+                                "SELECT state = 'delivered' AND receipt IS NULL
+                                        AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'send' AND ref_id = $1 AND done_at IS NULL)
+                                   FROM documents WHERE id = $1",
+                            )
+                            .bind(id)
+                            .fetch_one(&mut *tx)
+                            .await
+                            .map_err(db)?;
+                            if owed {
+                                pipeline::enqueue_in(&mut tx, pipeline::JOB_SEND, id, 0).await.map_err(db)?;
+                            }
+                        }
                         if m.code == mls::Code::Rejected {
                             // Slovakia: the report stands until the document is corrected or cancelled.
                             let stands = corner5::of(&sender).is_some_and(|a| !a.withdraws_refused)

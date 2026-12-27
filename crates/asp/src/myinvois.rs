@@ -231,8 +231,14 @@ impl Client<'_> {
         // currency the search gives the amount: compared where there is only one.
         let payable = ours["Invoice"][0]["LegalMonetaryTotal"][0]["PayableAmount"][0]["_"].as_f64();
         let payable = payable.filter(|_| field("DocumentCurrencyCode") == "MYR");
+        let tin = |role: &str| {
+            let id = &ours["Invoice"][0][role][0]["Party"][0]["PartyIdentification"][0]["ID"][0]["_"];
+            id.as_str().unwrap_or_default().to_string()
+        };
+        let parties = [("supplierTIN", tin("AccountingSupplierParty")), ("buyerTIN", tin("AccountingCustomerParty"))];
         let ours = |d: &Value| {
             d["typeVersionName"].as_str().is_none_or(|v| v == "1.1")
+                && parties.iter().all(|(name, tin)| d[name].as_str().is_none_or(|v| v.eq_ignore_ascii_case(tin)))
                 && (d["totalPayableAmount"].as_f64().zip(payable)).is_none_or(|(a, b)| (a - b).abs() < 0.005)
         };
         let issued = instant(&json!(issued)).ok_or_else(|| Trouble::Fail("a document without its time".into()))?;
@@ -264,6 +270,7 @@ impl Client<'_> {
             // Without a list it says neither that the document is there nor that it is not.
             let unread = || Trouble::Retry("MyInvois answered a search without its result".into());
             let found = a.body["result"].as_array().ok_or_else(unread)?;
+            let pages = a.body["metadata"]["totalPages"].as_u64().ok_or_else(unread)?;
             let same = |d: &&Value| {
                 d["internalId"].as_str() == Some(number)
                     && instant(&d["dateTimeIssued"]) == Some(issued)
@@ -273,7 +280,7 @@ impl Client<'_> {
             if let Some(d) = found.iter().find(same) {
                 return Ok(Some(d.clone()));
             }
-            if page >= a.body["metadata"]["totalPages"].as_u64().unwrap_or(1) {
+            if page >= pages {
                 return Ok(None);
             }
         }
@@ -406,12 +413,14 @@ async fn submit(client: &Client<'_>, job: &Job, row: &Row) -> Result<Outcome, Tr
     match a.status {
         // The same bytes within ten minutes: the earlier attempt arrived, and the search does not show it yet.
         422 => Err(Trouble::Wait(a.retry_after.unwrap_or(Duration::from_secs(60)))),
-        200..=299 => match (a.body["acceptedDocuments"].get(0), a.body["rejectedDocuments"].get(0)) {
-            (Some(accepted), _) => submitted(client, job, &a.body["submissionUID"], &accepted["uuid"]).await,
-            (None, Some(rejected)) => reject(st, job, errors(rejected)).await,
-            // It may have been taken: looked for before the next attempt.
-            (None, None) => Err(Trouble::Retry("MyInvois answered a submission without its result".into())),
-        },
+        200..=299 => {
+            match (a.body["acceptedDocuments"].get(0), a.body["rejectedDocuments"].get(0).filter(|d| d.is_object())) {
+                (Some(accepted), _) => submitted(client, job, &a.body["submissionUID"], &accepted["uuid"]).await,
+                (None, Some(rejected)) => reject(st, job, errors(rejected)).await,
+                // It may have been taken: looked for before the next attempt.
+                (None, None) => Err(Trouble::Retry("MyInvois answered a submission without its result".into())),
+            }
+        }
         _ => Err(a.refused("the submission")),
     }
 }
@@ -461,6 +470,10 @@ async fn poll(client: &Client<'_>, job: &Job, row: &Row) -> Result<Outcome, Trou
             let steps = details.body["validationResults"]["validationSteps"].as_array().cloned().unwrap_or_default();
             let mut found: Vec<Violation> = steps.iter().filter(|s| s["error"].is_object()).flat_map(errors).collect();
             if details.status != 200 || found.is_empty() {
+                if row.attempts > 1 {
+                    // It may be a repeat (below), and rejected, the number of the first one would be free.
+                    return Err(Trouble::Retry("MyInvois does not say why the document is invalid".into()));
+                }
                 found = errors(&details.body);
             }
             // Refused as a repeat of a document that an attempt with a lost answer did bring in: that one counts.
@@ -590,7 +603,9 @@ async fn cancel(client: &Client<'_>, job: &Job, row: &Row, reason: &[u8]) -> Res
         if details.status != 200 {
             return Err(Trouble::Retry(details.refused("to say whether the document is cancelled").to_string()));
         }
-        done = details.body["status"] == "Cancelled";
+        let status = details.body["status"].as_str();
+        done =
+            status.ok_or_else(|| Trouble::Retry("MyInvois gave a document without its status".into()))? == "Cancelled";
     }
     let mut tx = st.db.begin().await?;
     fence_done(&mut tx, job).await?;
@@ -614,8 +629,8 @@ async fn cancel(client: &Client<'_>, job: &Job, row: &Row, reason: &[u8]) -> Res
 pub async fn request_cancel(st: &AppState, client: Uuid, id: Uuid, reason: &str) -> crate::error::ApiResult<()> {
     use crate::error::ApiError;
     let mut tx = st.db.begin().await?;
-    let state: Option<(Option<String>, bool)> = sqlx::query_as(
-        "SELECT c.state, c.cancel_reason IS NOT NULL FROM documents d LEFT JOIN clearances c ON c.document_id = d.id
+    let state: Option<(Option<String>,)> = sqlx::query_as(
+        "SELECT c.state FROM documents d LEFT JOIN clearances c ON c.document_id = d.id
           WHERE d.id = $1 AND d.client_id = $2 FOR UPDATE OF d",
     )
     .bind(id)
@@ -623,13 +638,13 @@ pub async fn request_cancel(st: &AppState, client: Uuid, id: Uuid, reason: &str)
     .fetch_optional(&mut *tx)
     .await?;
     match state.ok_or_else(ApiError::not_found)? {
-        (Some(s), false) if s == "valid" => {}
-        (Some(s), true) if s == "valid" => return Err(ApiError::conflict("the cancellation was already requested")),
+        (Some(s),) if s == "valid" => {}
         _ => return Err(ApiError::conflict("only a document that a tax authority validated here can be cancelled")),
     }
-    // Asked again here: another request may have come between.
+    // Again only once the attempts of the last request ran out (`give_up`).
     let asked = sqlx::query(
-        "UPDATE clearances SET cancel_reason = $2 WHERE document_id = $1 AND state = 'valid' AND cancel_reason IS NULL",
+        "UPDATE clearances SET cancel_reason = $2 WHERE document_id = $1 AND state = 'valid'
+            AND (cancel_reason IS NULL OR NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'clear' AND ref_id = $1 AND done_at IS NULL))",
     )
     .bind(id)
     .bind(st.vault.seal(&context(id), reason.as_bytes()))
@@ -644,15 +659,16 @@ pub async fn request_cancel(st: &AppState, client: Uuid, id: Uuid, reason: &str)
     Ok(())
 }
 
-/// The job's attempts ran out: a cancellation can be asked for again; a document that was not validated has failed.
+/// The job's attempts ran out: a cancellation can be asked for again, and until MyInvois has said whether it is cancelled a
+/// document that was not sent yet waits (`jobs::record_dispatch`); one that was not validated has failed.
 pub async fn give_up(conn: &mut Conn, st: &AppState, id: Uuid, msg: &str) -> Result<(), sqlx::Error> {
-    let cancelling =
-        sqlx::query("UPDATE clearances SET cancel_reason = NULL WHERE document_id = $1 AND state = 'valid'")
+    let cancelling: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM clearances WHERE document_id = $1 AND state = 'valid')")
             .bind(id)
-            .execute(&mut *conn)
+            .fetch_one(&mut *conn)
             .await?;
-    if cancelling.rows_affected() == 1 {
-        let note = format!("MyInvois could not be asked to cancel it: {msg}");
+    if cancelling {
+        let note = format!("MyInvois has not said whether it is cancelled ({msg}): request the cancellation again");
         transition_in(conn, st, id, None, None, Some(&note)).await
     } else {
         transition_in(conn, st, id, Some("failed"), None, Some(msg)).await
