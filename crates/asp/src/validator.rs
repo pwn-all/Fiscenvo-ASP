@@ -62,7 +62,7 @@ async fn ask(
         .body(xml.to_string())
         .send()
         .await
-        .map_err(|e| e.without_url().to_string())?;
+        .map_err(crate::net::why)?;
     let other = kind == "customization";
     // A 202 of a service that is not done yet is no verdict.
     if !res.status().is_success() || other && res.status() != reqwest::StatusCode::OK {

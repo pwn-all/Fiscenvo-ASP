@@ -125,10 +125,12 @@ pub struct Queue {
     pub fta_overdue: i64,
     /// Documents awaiting or missing an MLS response past MLS_DEADLINE_MINUTES.
     pub mls_overdue: i64,
+    /// Registered participants that the SML's DNS did not show at our SMP (`sml::check`).
+    pub unpublished: i64,
 }
 
 pub async fn queue(db: &PgPool, fta_deadline: std::time::Duration, mls_deadline: std::time::Duration) -> Option<Queue> {
-    let r: Result<(i64, i64, i64, f64, i64, f64, i64, i64), _> = sqlx::query_as(
+    let r: Result<(i64, i64, i64, f64, i64, f64, i64, i64, i64), _> = sqlx::query_as(
         "SELECT count(*),
                 count(*) FILTER (WHERE run_at <= now() AND attempts < max_attempts AND (locked_until IS NULL OR locked_until < now())),
                 count(*) FILTER (WHERE locked_until >= now()),
@@ -170,15 +172,36 @@ pub async fn queue(db: &PgPool, fta_deadline: std::time::Duration, mls_deadline:
                     SELECT id FROM documents
                      WHERE direction = 'inbound' AND mls_required AND mls_sent_at IS NULL
                        AND NOT sandbox AND created_at < now() - make_interval(secs => $2)
-                 ) mls_overdue)
+                 ) mls_overdue),
+                coalesce((SELECT convert_from(value, 'UTF8')::bigint FROM shared_cache WHERE key = $3 AND expires_at > now()), 0)
          FROM jobs WHERE done_at IS NULL",
     )
     .bind(fta_deadline.as_secs_f64())
     .bind(mls_deadline.as_secs_f64())
+    .bind(crate::sml::UNPUBLISHED)
     .fetch_one(db)
     .await;
-    r.ok().map(|(open, ready, running, oldest_ready_secs, dead_7d, partitions_ahead_days, fta_overdue, mls_overdue)| {
-        Queue { open, ready, running, oldest_ready_secs, dead_7d, partitions_ahead_days, fta_overdue, mls_overdue }
+    let (
+        open,
+        ready,
+        running,
+        oldest_ready_secs,
+        dead_7d,
+        partitions_ahead_days,
+        fta_overdue,
+        mls_overdue,
+        unpublished,
+    ) = r.ok()?;
+    Some(Queue {
+        open,
+        ready,
+        running,
+        oldest_ready_secs,
+        dead_7d,
+        partitions_ahead_days,
+        fta_overdue,
+        mls_overdue,
+        unpublished,
     })
 }
 
@@ -288,6 +311,11 @@ impl Metrics {
                     "asp_mls_overdue",
                     "Documents awaiting or missing an MLS response past MLS_DEADLINE_MINUTES",
                     q.mls_overdue as f64,
+                ),
+                (
+                    "asp_participants_unpublished",
+                    "Registered participants for which the SML's DNS did not name our SMP at the last daily check",
+                    q.unpublished as f64,
                 ),
             ] {
                 out += &format!("# HELP {name} {help}\n# TYPE {name} gauge\n{name} {v}\n");

@@ -11,6 +11,7 @@ use reqwest::Method;
 use serde_json::json;
 use sml::contract::*;
 use sml::{Failure, Server};
+use std::time::Duration;
 use uuid::Uuid;
 
 const IP: &str = "192.0.2.1";
@@ -145,6 +146,46 @@ async fn another_smps_participant_cannot_be_claimed_or_deleted() {
     assert_eq!(target(&new).await.as_deref(), Some("https://old.example"));
 }
 
+/// From 17 November to 8 December 2026 the SML confirmed registrations and never published some of them.
+#[tokio::test]
+async fn a_registration_that_dns_does_not_show_is_found_the_next_day() {
+    use fiscenvo_asp::{leader, metrics, periodic};
+    let server = Server::start().await;
+    let env = need_db!(server.env("sml_check", "old").await);
+    let (client, _) = env.client("Seller", ALL).await;
+    // The last one is its national SMP's, in no SML.
+    let ids = [SELLER, BUYER, "0235:1000000099", "0245:2020317068"];
+    for id in ids {
+        env.registered(client, id).await;
+    }
+    let minutes = Duration::from_secs(600);
+    let counted = async || metrics::queue(&env.st.db, minutes, minutes).await.unwrap().unpublished;
+    let shows = |shown: [&str; 3]| {
+        let of = ids.iter().zip(shown).filter(|(_, url)| !url.is_empty());
+        *server.zone.lock().unwrap() = of.map(|(id, url)| (dns::bdxl(id), url.to_string())).collect();
+    };
+    // (A state of its own for each check: the resolver remembers answers.)
+    let checked = async || {
+        let st = fiscenvo_asp::AppState::with_pool((*env.st.cfg).clone(), env.st.db.clone()).unwrap();
+        fiscenvo_asp::sml::check(&st).await.unwrap();
+        counted().await
+    };
+    let ours = "https://old.example";
+    shows([ours, "", "https://other.example"]);
+    assert_eq!(checked().await, 0, "DNS is given an hour to show a new one");
+    sqlx::query("UPDATE participants SET updated_at = now() - interval '1 day'").execute(&env.st.db).await.unwrap();
+    // The leader does it once a day.
+    let task = periodic::TASKS.iter().find(|t| t.name == "sml_check").unwrap();
+    let lease = Duration::from_secs(30);
+    let token = leader::acquire(&env.st.db, periodic::LEASE, &env.st.instance, lease).await.unwrap().unwrap();
+    assert!(periodic::run_task(&env.st, task, token, fiscenvo_asp::now_secs()).await.unwrap());
+    assert_eq!(counted().await, 2, "one that DNS does not know, one at another SMP");
+    shows(["servfail"; 3]);
+    assert_eq!(checked().await, 2, "a DNS that fails changes nothing");
+    shows([ours, ours, "servfail"]);
+    assert_eq!(checked().await, 0, "and is no finding");
+}
+
 #[tokio::test]
 async fn mutual_tls_and_certificate_mapping_are_required() {
     let server = Server::start().await;
@@ -186,10 +227,15 @@ async fn transient_failures_leave_the_job_pending_until_an_acknowledgement() {
             "InternalErrorFault",
         ),
         (Failure::Reply(500, "proxy error".into()), "HTTP 500"),
+        // The page of a proxy in front of the SML is no answer of the SML, whatever its status.
+        (Failure::Reply(302, "<html>login</html>".into()), "HTTP 302"),
+        (Failure::Reply(403, "<html>blocked</html>".into()), "HTTP 403"),
+        (Failure::Reply(404, "<html>not found</html>".into()), "HTTP 404"),
+        (Failure::Reply(429, "slow down".into()), "HTTP 429"),
         (Failure::Reply(200, "broken XML".into()), "SOAP"),
         (Failure::Reply(200, envelope("<l:Unexpected/>")), "SOAP"),
         (Failure::Reply(200, "x".repeat(1024 * 1024 + 1)), "too large"),
-        (Failure::Slow, "unreachable"),
+        (Failure::Slow, "timed out"),
     ] {
         server.state.lock().unwrap().next = Some(failure);
         env.run_jobs().await;
@@ -404,10 +450,9 @@ async fn operator_binary_uses_the_smp_identity_and_only_trusts_the_test_server_w
     .await
     .unwrap();
     std::fs::remove_dir_all(dir).unwrap();
-    assert!(
-        !denied.status.success() && String::from_utf8_lossy(&denied.stderr).contains("SML unreachable"),
-        "{denied:?}"
-    );
+    let said = String::from_utf8_lossy(&denied.stderr);
+    let why = said.lines().find(|l| l.contains("SML unreachable")).unwrap_or_default();
+    assert!(!denied.status.success() && why.contains("invalid peer certificate"), "{denied:?}");
     assert!(ok.status.success(), "{ok:?}");
     assert_eq!(server.state.lock().unwrap().smps["old"].logical, "https://old.example");
     status(&env, &api_key, &local_id, "unverified", "").await;

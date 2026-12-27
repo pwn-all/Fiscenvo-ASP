@@ -53,7 +53,7 @@ info:
     | `rate_limited` | 429 | Over the key's per-minute limit, or too many requests in progress. |
     | `quota_exceeded` | 429 | A sandbox company stored its daily number of documents. |
     | `internal` | 500 | An unexpected failure. Quote `X-Request-Id`. |
-    | `lookup_failed` | 502 | The Peppol SML, a receiver's SMP or a revocation service did not answer. |
+    | `lookup_failed` | 502 | The Peppol SML, a receiver's SMP or a revocation service did not answer, or the receiver's certificate or its SMP's has expired, was revoked or is no longer trusted. |
     | `unavailable`, `storage_unavailable`, `validation_unavailable` | 503 | A dependency is down: the database, the document store or the validation service. Nothing was stored. |
 
     The listener's own refusals are plain text, not JSON: `503` when the service has too many requests or too
@@ -1240,7 +1240,9 @@ paths:
           $ref: '#/components/responses/Internal'
         '502':
           description: >-
-            `lookup_failed`: the Peppol SML, the receiver's SMP or a revocation service did not answer. Retry later.
+            `lookup_failed`: the Peppol SML, the receiver's SMP or a revocation service did not answer, or the
+            certificate of the receiver's access point or SMP has expired, was revoked or is no longer trusted (documents
+            wait for a new one). Retry later.
           headers:
             X-Request-Id:
               $ref: '#/components/headers/X-Request-Id'

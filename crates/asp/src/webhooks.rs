@@ -158,7 +158,7 @@ pub async fn deliver(st: &AppState, id: Uuid) -> Result<(), String> {
             match res {
                 Ok(r) if r.status().is_success() => Ok(()),
                 Ok(r) => Err(format!("HTTP {}", r.status())),
-                Err(e) => Err(format!("unreachable: {}", e.without_url())),
+                Err(e) => Err(format!("unreachable: {}", crate::net::why(e))),
             }
         }
     };

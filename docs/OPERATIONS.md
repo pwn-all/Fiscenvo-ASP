@@ -235,7 +235,8 @@ trusted HTTPS certificate.
    Inspect `delete_failed` before retrying. Only run `fiscenvo-asp sml-smp-delete` when retiring an empty SMP.
 
 The CLI reports errors immediately. The worker retries transport failures, invalid success responses,
-server errors without a recognized SOAP fault and `InternalErrorFault`. For an ownership conflict,
+any other answer without a recognized SOAP fault (a proxy's page), `InternalErrorFault`, and a `BadRequestFault`
+for a participant that DNS does not show (yet): the answer to an earlier registration may have been lost. For an ownership conflict,
 arrange migration with the current provider. Repeat onboarding separately for production with the
 production certificates, stage, SMP ID and addresses. Clear any test overrides first.
 
@@ -349,8 +350,8 @@ the region per client in the contract.
   OCSP, by CRL, soft-failed; latency histograms (`asp_validate_seconds`, `asp_as4_build_seconds`,
   `asp_as4_send_seconds`, `asp_as4_receive_seconds`, `asp_job_seconds{kind}`). Workers add the cluster-wide queue:
   `asp_jobs_due`, `asp_jobs_ready`, `asp_jobs_running`, `asp_jobs_oldest_ready_seconds`, `asp_jobs_dead`,
-  `asp_partitions_ahead_days`, `asp_fta_reports_overdue`, `asp_mls_overdue` (take the max across workers, not the
-  sum). Every listener
+  `asp_partitions_ahead_days`, `asp_fta_reports_overdue`, `asp_mls_overdue`, `asp_participants_unpublished` (take the
+  max across workers, not the sum). Every listener
   counts `asp_connections_refused_total` and `asp_slow_clients_cut_total`; `asp_documents_late_total` counts
   submissions after the 14-Business-Day transmission deadline. Sandbox documents count in none of the document
   counters (`asp_documents_*`): they are no tax records.
@@ -367,7 +368,8 @@ the region per client in the contract.
   `asp_fta_reports_overdue > 0` (pending TDD submissions or withdrawals not delivered to corner 5 within `FTA_REPORTING_DEADLINE_MINUTES`, default 15 min per
   UAE PASR Annexure Items 2–4); `asp_mls_overdue > 0` (documents awaiting or missing an MLS past
   `MLS_DEADLINE_MINUTES`, default 10 min per UAE PASR Annexure Item 1);
-  `asp_partitions_ahead_days < 31` (the leader has not created partitions ahead); `asp_slow_clients_cut_total` or
+  `asp_partitions_ahead_days < 31` (the leader has not created partitions ahead);
+  `asp_participants_unpublished > 0` (below, "Registered, and not in the SML's DNS"); `asp_slow_clients_cut_total` or
   `asp_connections_refused_total` rising fast (a slow-client or connection flood);
   certificates expiring within 30 days.
 * JSON submissions (docs/JSON-INVOICES.md) need nothing to configure. They cost CPU in the API: reading the JSON
@@ -402,7 +404,8 @@ answers again after an outage, everything waiting for it is due at once instead 
   through PgBouncer `idle_transaction_timeout` does it), and another worker takes the work over.
 * **A receiving access point down for hours:** its documents stay `submitted`/`accepted` with the reason in the
   document's events and `jobs.last_error`; they are sent within seconds of its first successful answer. Its
-  expired certificate is retried for about two days (14 attempts) before the document fails. Once it answers
+  certificate that has expired, was revoked or is of a CA no longer trusted, and the expired or revoked certificate of its
+  SMP, are waited for about two days (14 attempts) before the document fails; nothing is sent meanwhile. Once it answers
   again, `fiscenvo-asp document-retry <document-id>` sends a failed document again (below).
 * **Our access point certificate expired:** nothing is sent (jobs wait with "our access point certificate …
   expired"); renew it (above); the waiting jobs go out on their next attempt. The `asp_certificate_expiry_seconds`
@@ -413,7 +416,14 @@ answers again after an outage, everything waiting for it is due at once instead 
   document counts as sent (the signed notice is the evidence, see its events); when the receiver had refused the
   earlier attempt, the document fails with the reason: ask the receiver's operator, it does not have it.
 
-* **FTA corner 5 unreachable:** reports are retried with backoff for days. Per the MoF guidelines (V2.1 §15.4),
+* **Registered, and not in the SML's DNS** (`asp_participants_unpublished`): once a day the leader looks up every participant
+  registered in the SML and compares the SMP that DNS names with `SMP_PUBLIC_URL`. The workers' log names each one
+  ("registered here, and the SML's DNS does not name our SMP for it") and what DNS shows. Nobody can send to such a
+  participant. `no SMP`: ask OpenPeppol's service desk (from 17 November to 8 December 2026 the SML confirmed
+  registrations that it never published). Another SMP: it moved to another provider; finish the migration (above) or
+  ask the client. The number is that of the last check, so it goes down the day after the repair.
+* **FTA corner 5 unreachable** or not to be found (its SMP or the SML does not know it): reports are retried with backoff for
+  days. Per the MoF guidelines (V2.1 §15.4),
   notify affected clients and the FTA (e-invoicingsupport@tax.gov.ae) of the disruption, and make sure delayed
   documents are reported once service is restored (check `fta_state = pending` and the jobs table).
 * **Our AP down:** senders retry; after restore, check `jobs` for `send` jobs that ran out of attempts

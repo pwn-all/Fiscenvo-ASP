@@ -1,6 +1,6 @@
 //! The singleton periodic tasks, run by whichever worker holds the leader lease (`leader`): queuing the monthly
-//! Peppol Reporting, the retention purge, the sandbox cleanup, refreshing cached revocation answers before they expire, and
-//! housekeeping of the shared tables. Each task runs at most once per period: the run is recorded in the
+//! Peppol Reporting, the retention purge, the sandbox cleanup, refreshing cached revocation answers before they expire, comparing
+//! our registrations with the SML's DNS, and housekeeping of the shared tables. Each task runs at most once per period: the run is recorded in the
 //! transaction that checks the lease (fencing), so a worker that lost the lease (paused, partitioned) cannot run
 //! a period again when it wakes up, and a new leader does not repeat a period the old one finished.
 
@@ -19,13 +19,15 @@ pub struct Task {
     pub every: u64,
 }
 
-pub const TASKS: [Task; 6] = [
+pub const TASKS: [Task; 7] = [
     Task { name: "peppol_reporting", every: 86_400 },
     Task { name: "retention_purge", every: 6 * 3600 },
     Task { name: "revocation_refresh", every: 300 },
     Task { name: "housekeeping", every: 3600 },
     Task { name: "partitions", every: 3600 },
     Task { name: "sandbox_cleanup", every: 3600 },
+    // The last: it may take minutes.
+    Task { name: "sml_check", every: 86_400 },
 ];
 
 pub fn period(task: &Task, now: u64) -> String {
@@ -84,6 +86,7 @@ async fn run_task_in(st: &AppState, task: &Task, token: i64, now: u64, recorded:
                 tracing::info!(n, "revocation answers refreshed")
             }
         }),
+        "sml_check" => crate::sml::check(st).await,
         "partitions" => {
             async {
                 let created = crate::partitions::ensure(&st.db).await?;

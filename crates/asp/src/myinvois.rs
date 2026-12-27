@@ -52,7 +52,7 @@ pub fn valid_tax_id(v: &str) -> bool {
 }
 
 /// Why a call has no answer to act on.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 enum Trouble {
     #[error("{0}")]
     Retry(String),
@@ -143,7 +143,7 @@ fn instant(v: &Value) -> Option<OffsetDateTime> {
 }
 
 async fn receive(sent: Result<reqwest::Response, reqwest::Error>) -> Result<Answer, Trouble> {
-    let res = sent.map_err(|e| Trouble::Retry(format!("MyInvois: {}", e.without_url())))?;
+    let res = sent.map_err(|e| Trouble::Retry(format!("MyInvois: {}", crate::net::why(e))))?;
     let status = res.status().as_u16();
     let after = res.headers().get("Retry-After").and_then(|v| v.to_str().ok()?.trim().parse().ok());
     let retry_after = after.map(|s: u64| Duration::from_secs(s.clamp(1, 900)));

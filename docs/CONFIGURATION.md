@@ -57,7 +57,7 @@ Paths are paths inside the container. "Test" and "production" refer to `PEPPOL_S
 | `BODY_MIN_RATE` | Every listener: bytes per second a request body must keep arriving at (and at least half its own pace so far once a large body has burst in, capped at `32 × BODY_MIN_RATE`), never more than `HEADER_READ_TIMEOUT_SECS` behind (slow POST; a fast start buys neither silence nor a trickle after it), and the rate a peer must take our answers at, counting only the time spent waiting on it, never more than `HEADER_READ_TIMEOUT_SECS` ahead and each answer afresh (slow read; a fast start buys no trickle after it); `0` = no minimum | default `8192` | Keep above 0. | The request fails and its slot is freed; `asp_slow_clients_cut_total`. |
 | `MAX_CONNECTIONS` | Every listener: open connections at most; more are closed at once | default `4096` | – | `asp_connections_refused_total` |
 | `MAX_CONNECTIONS_PER_IP` | Every listener: open connections from one peer address; more are closed at once. Behind a TLS terminator or load balancer every connection comes from its addresses: raise it to cover them and limit per client there (`deploy/k8s`: 4096 here, `limit-connections` on the ingress) | default `256` | – | `asp_connections_refused_total` |
-| `HTTP_TIMEOUT_SECS` | Outbound HTTP timeout (AS4, SMP, CRL, SML, validator) | default `60` | – | – |
+| `HTTP_TIMEOUT_SECS` | Outbound HTTP timeout (AS4, SMP, CRL, SML, validator); at most 10 s of it for the connection. An AS4 message gets on top of it the time that its size needs at 100 KB/s | default `60` | – | – |
 | `RUST_LOG` | Log filter | default `info,sqlx=warn`; logs are JSON and never contain document contents or secrets | – | – |
 
 ### Peppol access point
