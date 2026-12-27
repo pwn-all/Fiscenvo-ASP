@@ -459,6 +459,11 @@ async fn tdd_resubmit_sends_type_r_with_fresh_instance_id_after_c5_rejection() {
     assert_eq!(rh.type_version, "1.0");
     assert_eq!(rh.mls_type.as_deref(), Some("ALWAYS_SEND"));
     assert!(rpayload.contains("<pxs:DocumentTypeCode>R</pxs:DocumentTypeCode>"), "{rpayload}");
+
+    // Corner 5 says once more that it refuses the first one: that is history.
+    let (h, mls) = mls_message("000773", &first_tdd_id, Code::Rejected);
+    assert_eq!(env.as4_send(&env.c5.creds, &h, &mls, &new_message_id()).await.0, 200);
+    assert_eq!(env.doc(&ka, &id).await["fta_state"], "accepted");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -863,7 +868,8 @@ async fn overdue_missing_c5_mls_recovery_and_rejected_inbound_tds_resubmits_as_r
     assert!(fiscenvo_asp::cli::command(&env.st, "document-retry", std::slice::from_ref(&id)).await.is_err());
 
     // Backdate tdd_sent_at past MLS_DEADLINE_MINUTES -> plain document-retry refuses with --confirm-c5-missing hint,
-    // and --confirm-c5-missing queues R with an audited operator confirmation note while preserving S in tdd_attempts!
+    // and --confirm-c5-missing sends the same report again (SA 1.0.5 §3.2.2: S, not R) with an audited operator
+    // confirmation note, while the first one stays in tdd_attempts.
     sqlx::query("UPDATE documents SET tdd_sent_at = now() - interval '15 minutes' WHERE id = $1")
         .bind(uuid)
         .execute(&env.st.db)
@@ -877,8 +883,7 @@ async fn overdue_missing_c5_mls_recovery_and_rejected_inbound_tds_resubmits_as_r
     fiscenvo_asp::cli::command(&env.st, "document-retry", &[id.clone(), "--confirm-c5-missing".into()])
         .await
         .expect("overdue reported document must be retryable with --confirm-c5-missing");
-    env.until("overdue TDD resubmitted as R and accepted", async || env.doc(&ka, &id).await["fta_state"] == "accepted")
-        .await;
+    env.until("overdue TDD sent again and accepted", async || env.doc(&ka, &id).await["fta_state"] == "accepted").await;
     let events = env.doc(&ka, &id).await["events"].as_array().cloned().unwrap_or_default();
     assert!(
         events
@@ -889,8 +894,11 @@ async fn overdue_missing_c5_mls_recovery_and_rejected_inbound_tds_resubmits_as_r
     let (ec, ev) = env.get(&ka, &format!("/v1/documents/{id}/evidence?part=all")).await;
     assert_eq!(ec, 200);
     let attempts = ev["tdd_attempts"].as_array().unwrap();
-    assert_eq!(attempts.len(), 2, "both S and R must be preserved: {attempts:?}");
-    assert_eq!((attempts[0]["kind"].as_str(), attempts[1]["kind"].as_str()), (Some("S"), Some("R")));
+    assert_eq!(attempts.len(), 2, "both must be preserved: {attempts:?}");
+    assert_eq!((attempts[0]["kind"].as_str(), attempts[1]["kind"].as_str()), (Some("S"), Some("S")));
+    let submitted =
+        "<pxs:DocumentTypeCode>S</pxs:DocumentTypeCode><pxs:DocumentScope>D</pxs:DocumentScope><pxs:ReporterRole>01<";
+    assert_eq!(env.c5.received.lock().unwrap().iter().filter(|s| s.contains(submitted)).count(), 2, "on the wire too");
 
     // 2. Rejected inbound TDS (F) resubmission must send R, not F again.
     *env.c5.verdict.lock().unwrap() = Some(Code::Rejected);
@@ -932,6 +940,54 @@ async fn overdue_missing_c5_mls_recovery_and_rejected_inbound_tds_resubmits_as_r
         r_sbd.contains("<pxs:DocumentTypeCode>R</pxs:DocumentTypeCode>"),
         "resubmitting a rejected inbound F TDS must emit TDT-006=R on the wire: {r_sbd}"
     );
+}
+
+/// SA 1.0.5 §7.2.2 and table 16.3 rows 11 and 12: what corner 5 does not answer goes again as what it was, a report about a
+/// document that failed validation too (`F`); and its late answer to the first one is an answer to both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unanswered_report_goes_again_as_it_was_and_either_answer_counts() {
+    let env = need_db!(setup("pasr_again").await);
+    let ((_, ka), (_, kb)) = env.seller_and_buyer().await;
+    *env.c5.verdict.lock().unwrap() = None;
+    let (_, d) = env.submit(&ka, &invoice(1), None).await;
+    let out = d["id"].as_str().unwrap().to_string();
+    let bad = invoice(99).replace(
+        "<cbc:TaxAmount currencyID=\"AED\">50.00</cbc:TaxAmount>",
+        "<cbc:TaxAmount currencyID=\"AED\">99.00</cbc:TaxAmount>",
+    );
+    let h = invoice_header(SELLER, BUYER, &Uuid::new_v4().to_string());
+    assert_eq!(env.as4_send(&env.c5.creds, &h, &bad, &new_message_id()).await.0, 200);
+    let failed: String = sqlx::query_scalar("SELECT id::text FROM documents WHERE sbdh_instance_id = $1")
+        .bind(&h.instance_id)
+        .fetch_one(&env.st.db)
+        .await
+        .unwrap();
+    for (key, id, kind) in [(&ka, &out, "S"), (&kb, &failed, "F")] {
+        env.until("reported", async || env.doc(key, id).await["fta_state"] == "reported").await;
+        let first: String = sqlx::query_scalar("SELECT tdd_instance_id FROM documents WHERE id = $1::uuid")
+            .bind(id)
+            .fetch_one(&env.st.db)
+            .await
+            .unwrap();
+        let retry = ["--confirm-c5-missing".to_string(), id.clone()];
+        for sent in 2..=3 {
+            sqlx::query("UPDATE documents SET tdd_sent_at = now() - interval '15 minutes' WHERE id = $1::uuid")
+                .bind(id)
+                .execute(&env.st.db)
+                .await
+                .unwrap();
+            fiscenvo_asp::cli::command(&env.st, "document-retry", &retry).await.unwrap();
+            let again = format!(
+                "SELECT count(*) FROM tdd_attempts WHERE document_id = '{id}' AND kind = '{kind}' AND receipt IS NOT NULL"
+            );
+            env.until("sent again", async || env.count(&again).await == sent).await;
+        }
+        assert_eq!(env.doc(key, id).await["fta_state"], "reported");
+        let (h, mls) = mls_message("000773", &first, Code::Accepted);
+        assert_eq!(env.as4_send(&env.c5.creds, &h, &mls, &new_message_id()).await.0, 200);
+        assert_eq!(env.doc(key, id).await["fta_state"], "accepted", "{kind}");
+        assert_eq!(env.count(&format!("SELECT count(*) FROM tdd_attempts WHERE document_id = '{id}'")).await, 3);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

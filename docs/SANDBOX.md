@@ -96,7 +96,7 @@ Send the invoice to one of these buyers (`cbc:EndpointID` of the buyer, scheme `
 
 | Buyer endpoint | What happens | Final |
 | -------------- | ------------ | ----- |
-| `0235:1999999901` | the receiver is not on Peppol: sending fails for good | `state` `failed`, `status` `failed` |
+| `0235:1999999901` | the receiver is not on Peppol: refused at once, and nothing is stored | `422` `receiver_not_on_peppol` |
 | `0235:1999999902` | the receiver's access point rejects it (MLS `RE`) | `sent`, then `failed` |
 | `0235:1999999903` | the FTA refuses the Tax Data Document (MLS `RE` from corner 5) | `delivered`, `fta_state` `rejected`, `status` `failed` |
 
@@ -106,7 +106,7 @@ for BUYER in 1999999901 1999999902 1999999903; do
   sed -e "s/6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d/$U/" -e "s/INV-2026-0001/SB-${U:0:8}/" \
       -e "s/>1007654321</>$BUYER</" crates/asp/tests/fixtures/invoice.xml > /tmp/sb-$BUYER.xml
   curl -sS $ASP_API/v1/documents -H "Authorization: Bearer $KEY" -H 'Content-Type: application/xml' \
-    -H "Idempotency-Key: $U" --data-binary @/tmp/sb-$BUYER.xml | field '["id"]'
+    -H "Idempotency-Key: $U" --data-binary @/tmp/sb-$BUYER.xml; echo
 done
 ```
 

@@ -66,8 +66,9 @@ for troubleshooting; it is no tax record.
 Three fields follow it:
 
 * `state`, the Peppol side: `received`, `validated` (or `rejected`), `sent` (the receiving access point signed a
-  receipt; `GET /v1/documents/{id}/evidence`), `delivered` (its MLS said accepted) or `failed`
-  (`delivered` after all when that MLS arrives later: only the receipts were lost).
+  receipt; `GET /v1/documents/{id}/evidence`), `delivered` (its MLS said accepted) or `failed`: refused by the receiver's
+  access point, or not delivered in three days (`delivered` after all when that MLS arrives later: only the receipts were
+  lost). What becomes of the report then is [below](#a-document-that-does-not-arrive).
 * `fta_state`, the report to the tax authority: `pending`, `reported` (the Tax Data Document reached its corner 5;
   `GET /v1/documents/{id}/tdd`), `accepted`, `rejected`, `withdrawn` (corner 5 has confirmed that the report is taken
   back), `not_required` or `failed`.
@@ -77,12 +78,32 @@ Three fields follow it:
 
 `GET /v1/documents/{id}` adds every event with its time and detail. The stored tax record is the UBL
 (`GET /v1/documents/{id}/xml`); for a JSON submission that is the UBL written from it, and the JSON is not kept.
-`POST /v1/validate` runs the same checks and stores nothing.
+`POST /v1/validate` runs the same checks and stores nothing. It does not ask whether the buyer can be reached
+(`receiver_not_on_peppol` below).
 
 The same UUID (BTAE-07) cannot be submitted twice, nor the same invoice or credit note number of the same seller
 under another UUID: an ERP that exports an invoice again after a timeout must not create a second tax invoice. Outside
 the UAE there is one exception: a document that the receiver's access point refused with an MLS `RE` (`state` `failed`)
 is corrected under the same number, and the new one takes its place (what some countries ask for beside is below).
+
+### A document that does not arrive
+
+In the UAE, Oman and Slovakia the report to the tax authority goes out beside the document, so it must not be left standing for a
+sale that the buyer never got:
+
+* **The buyer is not on Peppol.** In the UAE and Oman you hear it at once: `422 receiver_not_on_peppol`. Nothing is stored or
+  reported, and no number is taken. Submit the document with the endpoint that the authority has for such a buyer (the message
+  names it): then the sale is only reported, and you give the buyer the document yourself. `GET /v1/lookup` asks beforehand. In
+  Slovakia the buyer's own identifier stays, and the document is only reported ([below](#oman-and-slovakia-reports-and-corrections)).
+* **The buyer's access point does not answer.** The document is tried for three days (`state` `validated`, `fta_state` as the
+  authority has answered), then it is `failed` and its report is withdrawn (`fta_state` `withdrawn`, or `not_required` when the
+  authority has none; in Slovakia it stands until you decide). The operator can send it again: with a new report, under the same
+  number.
+* **You do not want to wait, or not have it sent any more:** `POST /v1/documents/{id}/cancel` with a `reason`, also when it is
+  `failed` already. Nobody can send it again then, and its report is withdrawn: do that before you invoice the same sale anew. In the
+  UAE that also goes for a document whose receiver signed for it and has not said what became of it by `MLS_DEADLINE_MINUTES`
+  (10). The receiver may have a cancelled document all the same: tell them. An event says so when their access point confirms it
+  later. The number of a document cancelled in the UAE stays taken.
 
 ### Why JSON uses the same calls
 
@@ -153,11 +174,12 @@ an access point alone and is not submitted here.
 | Buyer not on Peppol | the substitute identifiers of the authority (`REPORT_ONLY_ENDPOINTS`) as the buyer's endpoint | his own identifier: the report goes out at once; when the network has said three times in a row, 20 minutes apart, that he is not there, the document is only reported, and an event says that he has to get it another way |
 | The receiver's access point refuses it (`state` `failed`) | the report is withdrawn, as soon as the authority has answered it or `MLS_DEADLINE_MINUTES` are over; one never sent is not (`not_required`) | the report stands until the document is corrected or cancelled |
 | Correction | submit it again under the same number once `fta_state` is `withdrawn` or `not_required` (`409` before) | submit it again under the same number: its report replaces the refused one's (`409` until the authority has that one and has answered it, or the same time is over) |
-| Giving it up | nothing to do | `POST /v1/documents/{id}/cancel`: the report is withdrawn in the same way (`409` when you ask again) |
+| Its receiver cannot be reached for three days (`state` `failed`) | the report is withdrawn in the same way | the report stands until the document is sent again (the operator can), corrected or cancelled |
+| Giving it up | `POST /v1/documents/{id}/cancel`, also once it is `failed`: the operator cannot send it again then | `POST /v1/documents/{id}/cancel`: the report is withdrawn in the same way (`409` when you ask again) |
 
 A corrected document takes the place of the refused one, which becomes `rejected` with an event that names it. A Slovak
-correction that would not be reported (another buyer abroad, say) gets `409` until you have cancelled the refused document. What no
-receiver refused is corrected by a credit note; between Slovak companies an error that changes neither amounts nor VAT is
+correction that would not be reported (another buyer abroad, say) gets `409` until you have cancelled the refused document. What
+reached its receiver is corrected by a credit note; between Slovak companies an error that changes neither amounts nor VAT is
 corrected by an invoice of type 384 with a number of its own and a reference to the first.
 
 An Omani document without `cbc:UUID` gets the one its country computes from seller, type, number, date and totals (UUIDv5). Write

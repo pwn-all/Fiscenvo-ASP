@@ -731,8 +731,8 @@ async fn cancel(client: &Client<'_>, job: &Job, row: &Row, reason: &[u8]) -> Res
 pub async fn request_cancel(st: &AppState, client: Uuid, id: Uuid, reason: &str) -> crate::error::ApiResult<()> {
     use crate::error::ApiError;
     let mut tx = st.db.begin().await?;
-    let state: Option<(Option<String>, bool)> = sqlx::query_as(
-        "SELECT c.state, d.mls_rejected AND starts_with(d.sender, '0245:')
+    let state: Option<(Option<String>, bool, String)> = sqlx::query_as(
+        "SELECT c.state, d.mls_rejected AND NOT d.undelivered, d.sender
            FROM documents d LEFT JOIN clearances c ON c.document_id = d.id
           WHERE d.id = $1 AND d.client_id = $2 FOR UPDATE OF d",
     )
@@ -741,14 +741,18 @@ pub async fn request_cancel(st: &AppState, client: Uuid, id: Uuid, reason: &str)
     .fetch_optional(&mut *tx)
     .await?;
     match state.ok_or_else(ApiError::not_found)? {
-        (Some(s), _) if s == "valid" => {}
-        // Slovakia: `pipeline::cancel_refused` has done it and its answer was lost, or the refusal alone was enough.
-        (None, true) => {
+        (Some(s), ..) if s == "valid" => {}
+        // `pipeline::cancel` has done it and its answer was lost, or the receiver's refusal was enough.
+        (None, true, sender) if crate::corner5::of(&sender).is_some() => {
             return Err(ApiError::conflict(
-                "it is cancelled already: the receiver refused it, and any report of it is being taken back (its fta_state)",
+                "nothing is left to cancel: it did not reach its receiver, and any report of it is taken back (its fta_state)",
             ));
         }
-        _ => return Err(ApiError::conflict("only a document that a tax authority validated here can be cancelled")),
+        _ => {
+            return Err(ApiError::conflict(
+                "only a document that a tax authority validated here, or one with a report that has not reached its receiver, can be cancelled",
+            ));
+        }
     }
     // Again only once the attempts of the last request ran out (`give_up`).
     let asked = sqlx::query(

@@ -232,8 +232,15 @@ async fn services_start_only_on_a_current_schema_and_production_refuses_developm
     sqlx::query("UPDATE _sqlx_migrations SET success = true WHERE version = 18").execute(&migrated).await.unwrap();
     AppState::connect(cfg.clone(), Service::Api).await.unwrap();
     // A migration that waits for another process's lock says so and gives up in time.
+    // (Taken as `migrate` takes it: a statement that waits for it is waited for by the indexes that another test builds.)
     let mut other = migrated.acquire().await.unwrap();
-    sqlx::query("SELECT pg_advisory_lock(x'6173705f6d696772'::bigint)").execute(&mut *other).await.unwrap();
+    while !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock(x'6173705f6d696772'::bigint)")
+        .fetch_one(&mut *other)
+        .await
+        .unwrap()
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let e = fiscenvo_asp::migrate_with(&migrated, None, std::time::Duration::from_millis(500)).await.unwrap_err();
     assert!(e.contains("migration lock"), "{e}");
     other.close().await.unwrap();

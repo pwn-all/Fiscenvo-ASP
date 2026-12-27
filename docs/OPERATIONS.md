@@ -482,10 +482,15 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   each with an event and a webhook in one transaction. For an overdue `fta_state = 'reported'` document awaiting a
   missing C5 MLS past `MLS_DEADLINE_MINUTES` (UAE DCTCE SA §§3.2.2/4.2.2/5.2.2/7.2.2), reconcile status with corner 5
   first and then pass `--confirm-c5-missing` (`fiscenvo-asp document-retry <document-id> --confirm-c5-missing`), which
-  records an audited operator confirmation note before minting a fresh attempt. Not for an Omani report: the architecture forbids
+  records an audited operator confirmation note and sends the same report again as what it was (`TDT-006=S`, or `F` for a
+  received document that failed validation). Not for an Omani report: the architecture forbids
   to send it again without an answer (SA 1.0.5 §5.6, §6.6), the authority has to repeat its answer. When C3 rejects an outbound document
-  via MLS `RE` after its TDD was already submitted or dispatched, a Withdraw TDD (`TDT-006=W`; in Oman `D`) is queued automatically
-  (`fta_state = withdrawn` once C5 confirms). A Slovak report stands until the client corrects or cancels the document
+  via MLS `RE`, or it cannot be delivered for good (its receiver has not answered for three days, or refuses the message),
+  after its TDD was already submitted or dispatched, a Withdraw TDD (`TDT-006=W`; in Oman `D`) is queued automatically
+  (`fta_state = withdrawn` once C5 confirms); none when C5 has refused the TDD, and so has nothing to withdraw (`not_required`). One
+  that was only not delivered can be sent again with `document-retry` once that is over, with a new report; the command says so
+  when it is too early, and not after its issuer has cancelled it. A Slovak report stands until the client corrects or cancels the
+  document, or you send it again
   ([API.md](API.md#oman-and-slovakia-reports-and-corrections)); a cancelled correction whose own report failed for good needs
   `document-retry`, which sends that report and then its withdrawal. A receiver's earlier signed refusal of the same message stays recorded
   (`peer_refusals`, kept with the document): if it then answers EBMS:4001, the document fails again with that reason.

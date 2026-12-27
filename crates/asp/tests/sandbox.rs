@@ -203,12 +203,16 @@ async fn test_triggers_force_a_delivery_failure_a_rejection_and_an_fta_refusal()
     let (env, hits, _) = need_db!(trapped("sb_triggers").await);
     let (_, pkey) = env.partner("Desert ERP", false).await;
     let (_, key) = env.sandbox_client(&pkey, "Falcon Trading (test)").await;
-    let unreachable = submit_ok(&env, &key, &invoice_to(1, UNREACHABLE)).await;
+    // Told at once, as in production: nothing is stored, and the number stays free.
+    let (code, v) = env.submit(&key, &invoice_to(1, UNREACHABLE), None).await;
+    assert_eq!((code, v["error"].as_str()), (422, Some("receiver_not_on_peppol")), "{v}");
+    assert!(v["message"].as_str().unwrap().contains("not registered in the Peppol SML"), "{v}");
+    assert_eq!(env.count("SELECT count(*) FROM documents").await, 0);
     let rejects = submit_ok(&env, &key, &invoice_to(2, RECEIVER_REJECTS)).await;
     let fta = submit_ok(&env, &key, &invoice_to(3, FTA_REJECTS)).await;
     env.until("all final", async || {
-        let (a, b, c) = (env.doc(&key, &unreachable).await, env.doc(&key, &rejects).await, env.doc(&key, &fta).await);
-        a["state"] == "failed" && b["state"] == "failed" && c["fta_state"] == "rejected" && c["state"] == "delivered"
+        let (b, c) = (env.doc(&key, &rejects).await, env.doc(&key, &fta).await);
+        b["state"] == "failed" && c["fta_state"] == "rejected" && c["state"] == "delivered"
     })
     .await;
     let detail = |d: &Value, event: &str| -> String {
@@ -220,9 +224,6 @@ async fn test_triggers_force_a_delivery_failure_a_rejection_and_an_fta_refusal()
             .filter_map(|e| e["detail"].as_str())
             .collect()
     };
-    let a = env.doc(&key, &unreachable).await;
-    assert!(detail(&a, "failed").contains("not registered in the Peppol SML"), "{a}");
-    assert_eq!(a["status"], "failed");
     let b = env.doc(&key, &rejects).await;
     let ev: Vec<String> = events(&env, &key, &rejects).await.into_iter().filter(|e| !e.starts_with("fta_")).collect();
     assert_eq!(ev, ["received", "validated", "sent", "failed"].map(String::from));

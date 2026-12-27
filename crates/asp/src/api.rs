@@ -636,7 +636,8 @@ struct Cancellation {
     reason: String,
 }
 
-/// Has the tax authority cancel a document it validated, or takes back the report of one that the receiver refused.
+/// Has the tax authority cancel a document it validated, or gives up one that did not reach its receiver and takes back its
+/// report.
 async fn cancel(
     State(st): State<AppState>,
     c: Caller,
@@ -648,7 +649,7 @@ async fn cancel(
     if !(1..=300).contains(&reason.chars().count()) || reason.chars().any(char::is_control) {
         return Err(ApiError::bad_request("reason is required: 1 to 300 characters, no control characters"));
     }
-    if !pipeline::cancel_refused(&st, c.client_id, id, reason).await? {
+    if !pipeline::cancel(&st, c.client_id, id, reason).await? {
         crate::myinvois::request_cancel(&st, c.client_id, id, reason).await?;
     }
     Ok((StatusCode::ACCEPTED, Json(pipeline::view(&st, c.client_id, id, false).await?)).into_response())
