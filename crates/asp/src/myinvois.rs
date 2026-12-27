@@ -216,9 +216,8 @@ impl Client<'_> {
         Ok(a)
     }
 
-    /// The document as MyInvois lists it, submitted since `first`, and whether it lists another system's of the same type,
-    /// number and time of issue: by these MyInvois tells a duplicate. The search takes no number with special characters:
-    /// numbers are compared here.
+    /// The document as MyInvois lists it, submitted since `first`, and whether it lists another system's that ours repeats.
+    /// The search takes no number with special characters: numbers are compared here.
     async fn find(
         &self,
         document: &str,
@@ -236,13 +235,18 @@ impl Client<'_> {
             let id = &ours["Invoice"][0][role][0]["Party"][0]["PartyIdentification"][0]["ID"][0]["_"];
             id.as_str().unwrap_or_default().to_string()
         };
+        let issued = instant(&json!(issued)).ok_or_else(|| Trouble::Fail("a document without its time".into()))?;
+        // By these and the version MyInvois tells a duplicate.
+        let same = |d: &Value| {
+            d["internalId"].as_str() == Some(number)
+                && instant(&d["dateTimeIssued"]) == Some(issued)
+                && d["typeVersionName"].as_str().is_none_or(|v| v == "1.1")
+        };
         let parties = [("supplierTIN", tin("AccountingSupplierParty")), ("buyerTIN", tin("AccountingCustomerParty"))];
         let ours = |d: &Value| {
-            d["typeVersionName"].as_str().is_none_or(|v| v == "1.1")
-                && parties.iter().all(|(name, tin)| d[name].as_str().is_none_or(|v| v.eq_ignore_ascii_case(tin)))
+            parties.iter().all(|(name, tin)| d[name].as_str().is_none_or(|v| v.eq_ignore_ascii_case(tin)))
                 && (d["totalPayableAmount"].as_f64().zip(payable)).is_none_or(|(a, b)| (a - b).abs() < 0.005)
         };
-        let issued = instant(&json!(issued)).ok_or_else(|| Trouble::Fail("a document without its time".into()))?;
         let now = OffsetDateTime::now_utc();
         let stamp = |t: OffsetDateTime| {
             t.to_offset(time::UtcOffset::UTC)
@@ -274,10 +278,7 @@ impl Client<'_> {
             let found = a.body["result"].as_array().ok_or_else(unread)?;
             let pages = a.body["metadata"]["totalPages"].as_u64().ok_or_else(unread)?;
             for d in found {
-                if d["internalId"].as_str() == Some(number)
-                    && instant(&d["dateTimeIssued"]) == Some(issued)
-                    && wanted(d)
-                {
+                if same(d) && wanted(d) {
                     if ours(d) {
                         return Ok((Some(d.clone()), others));
                     }
@@ -418,7 +419,8 @@ async fn submit(client: &Client<'_>, job: &Job, row: &Row) -> Result<Outcome, Tr
         // The same bytes within ten minutes: the earlier attempt arrived, and the search does not show it yet.
         422 => Err(Trouble::Wait(a.retry_after.unwrap_or(Duration::from_secs(60)))),
         200..=299 => {
-            let refused = a.body["rejectedDocuments"].get(0).filter(|d| d["error"].is_object());
+            let refused =
+                a.body["rejectedDocuments"].get(0).filter(|d| d["error"].as_object().is_some_and(|e| !e.is_empty()));
             match (a.body["acceptedDocuments"].get(0), refused) {
                 (Some(accepted), _) => submitted(client, job, &a.body["submissionUID"], &accepted["uuid"]).await,
                 (None, Some(rejected)) => reject(st, job, errors(rejected)).await,
@@ -487,7 +489,8 @@ async fn poll(client: &Client<'_>, job: &Job, row: &Row) -> Result<Outcome, Trou
                 let document = client.st.vault.open_string(&context(job.ref_id), &row.document);
                 let document = document.map_err(|e| Trouble::Fail(e.to_string()))?;
                 let other = |d: &Value| d["uuid"].as_str() != Some(uuid) && d["status"] != "Invalid";
-                return match client.find(&document, at, other).await? {
+                // It compares with what came in the two hours before.
+                return match client.find(&document, at - time::Duration::hours(2), other).await? {
                     (Some(first), _) => submitted(client, job, &first["submissionUid"], &first["uuid"]).await,
                     // Another system's document has the number: ours is the repeat.
                     (None, true) => reject(client.st, job, found).await,

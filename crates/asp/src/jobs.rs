@@ -716,16 +716,16 @@ async fn give_up(
             if accepted_in(conn, ref_id, "document").await? {
                 return Ok(false);
             }
-            let confirmed: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM documents WHERE id = $1 AND state = 'delivered' AND receipt IS NULL)",
+            let confirmed: Option<bool> = sqlx::query_scalar(
+                "SELECT state = 'delivered' AND receipt IS NULL FROM documents WHERE id = $1 FOR UPDATE",
             )
             .bind(ref_id)
-            .fetch_one(&mut *conn)
+            .fetch_optional(&mut *conn)
             .await?;
-            if confirmed {
+            if confirmed == Some(true) {
                 let note = format!("the receiver has confirmed it; no receipt could be had any more: {msg}");
                 transition_in(conn, st, ref_id, None, None, Some(&note)).await?;
-                settle_in(conn, st, ref_id).await?;
+                settle_in(conn, st, ref_id, None).await?;
                 return Ok(false);
             }
             transition_in(conn, st, ref_id, Some("failed"), None, Some(msg)).await?;
@@ -1192,7 +1192,7 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
         fence_done(&mut tx, job).await?;
         let cur: Option<(String, bool)> = sqlx::query_as(
             "UPDATE documents SET as4_message_id = $2, receipt = $3, peer_ap = $4,
-                    sent_at = coalesce(sent_at, $5, now()), sent_ref_digests = coalesce(sent_ref_digests, $6)
+                    sent_ref_digests = coalesce(sent_ref_digests, $5)
               WHERE id = $1 AND receipt IS NULL
               RETURNING state, mls_rejected OR report_stands",
         )
@@ -1200,7 +1200,6 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
         .bind(&delivered.message_id)
         .bind(&sealed)
         .bind(&delivered.peer)
-        .bind(delivered.accepted_at)
         .bind(&ref_digests)
         .fetch_optional(&mut *tx)
         .await?;
@@ -1226,7 +1225,7 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
             } else {
                 pipeline::transition_in(&mut tx, st, id, Some("sent"), None, Some(&detail)).await?;
             }
-            settle_in(&mut tx, st, id).await?;
+            settle_in(&mut tx, st, id, delivered.accepted_at).await?;
         }
         committing = true;
         tx.commit().await
@@ -1249,18 +1248,25 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
 }
 
 /// What is owed once the receiver's access point has a document: Peppol's statistics and, for a Singaporean sale, its
-/// submission to IRAS. Once per document: with the receipt, or after the attempts to get one ran out, with a positive MLS.
-pub(crate) async fn settle_in(conn: &mut Conn, st: &AppState, id: Uuid) -> Result<(), sqlx::Error> {
-    let (sender, doctype, process, fta_state, peer, country): (String, String, String, String, String, String) =
-        sqlx::query_as(
-            "SELECT sender, doctype, process, fta_state, coalesce(peer_ap, ''),
-                    coalesce(sender_country, (SELECT country FROM participants WHERE lower(value) = lower(d.sender)
-                                                 AND status NOT IN ('deleted', 'unverified', 'sandbox')), 'AE')
-               FROM documents d WHERE id = $1",
-        )
-        .bind(id)
-        .fetch_one(&mut *conn)
-        .await?;
+/// submission to IRAS. Once per document (`sent_at`): with the receipt, or after the attempts to get one ran out, with a
+/// positive MLS.
+pub(crate) async fn settle_in(
+    conn: &mut Conn,
+    st: &AppState,
+    id: Uuid,
+    at: Option<time::OffsetDateTime>,
+) -> Result<(), sqlx::Error> {
+    let row: Option<(String, String, String, String, String, String)> = sqlx::query_as(
+        "UPDATE documents d SET sent_at = coalesce($2, now()) WHERE id = $1 AND sent_at IS NULL
+         RETURNING sender, doctype, process, fta_state, coalesce(peer_ap, ''),
+                   coalesce(sender_country, (SELECT country FROM participants WHERE lower(value) = lower(d.sender)
+                                                AND status NOT IN ('deleted', 'unverified', 'sandbox')), 'AE')",
+    )
+    .bind(id)
+    .bind(at)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((sender, doctype, process, fta_state, peer, country)) = row else { return Ok(()) };
     if let (Some(doctype), Some(process)) = (Id::parse(&doctype), Id::parse(&process))
         && !crate::edelivery::is_peer(&peer)
     {
@@ -1355,11 +1361,16 @@ async fn reported_only(st: &AppState, job: &Job, why: &str) -> Outcome {
 async fn record_dispatch(st: &AppState, job: &Job, peer: &str) -> Result<bool, sqlx::Error> {
     let mut tx = st.db.begin().await?;
     fence(&mut tx, job).await?;
-    sqlx::query("UPDATE documents SET peer_ap = $2 WHERE id = $1")
-        .bind(job.ref_id)
-        .bind(peer)
-        .execute(&mut *tx)
-        .await?;
+    // Confirmed by another one since this job looked for the receiver: `send` looks again.
+    let recorded =
+        sqlx::query("UPDATE documents SET peer_ap = $2 WHERE id = $1 AND (state <> 'delivered' OR peer_ap = $2)")
+            .bind(job.ref_id)
+            .bind(peer)
+            .execute(&mut *tx)
+            .await?;
+    if recorded.rows_affected() == 0 {
+        return Ok(false);
+    }
     let cancelled: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM clearances WHERE document_id = $1 AND (state = 'cancelled' OR cancel_reason IS NOT NULL))",
     )

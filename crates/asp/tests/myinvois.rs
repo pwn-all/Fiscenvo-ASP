@@ -52,8 +52,8 @@ struct Authority {
     script: VecDeque<&'static str>,
     /// The search does not show a document yet.
     unlisted: bool,
-    /// The search shows other systems' documents of the number only.
-    others_only: bool,
+    /// The search shows other systems' documents of the number only, of this version.
+    others_only: Option<&'static str>,
     /// The search answers without its result.
     silent: bool,
     /// The details of a document cannot be had.
@@ -179,6 +179,7 @@ async fn search(State(a): State<Irbm>, Query(q): Query<Vec<(String, String)>>) -
     }
     // What was asked for is on the second page, after three of the same number: of another time, and of another system.
     let first = get("pageNo") == "1";
+    let (version, pages) = a.others_only.map_or(("1.1", 2), |version| (version, 1));
     let found: Vec<Value> = (a.documents.iter_mut())
         .filter(|d| from <= d.at && d.at <= to && d.document.contains(&format!("[{{\"_\":\"{}\"", get("documentType"))))
         .filter(|d| (issued_from..issued_to).contains(&at(&d.issued)))
@@ -186,7 +187,7 @@ async fn search(State(a): State<Irbm>, Query(q): Query<Vec<(String, String)>>) -
             true => {
                 let other = |issued: &str, total: f64, buyer: &str| {
                     json!({ "internalId": d.number, "dateTimeIssued": issued, "status": "Valid", "uuid": "OTHER", "submissionUid": "OTHER",
-                        "typeVersionName": "1.1", "totalPayableAmount": total, "supplierTIN": TIN, "buyerTIN": buyer })
+                        "typeVersionName": version, "totalPayableAmount": total, "supplierTIN": TIN, "buyerTIN": buyer })
                 };
                 vec![
                     other("2026-12-15T00:00:01Z", 159.0, "C1234567890"),
@@ -197,10 +198,7 @@ async fn search(State(a): State<Irbm>, Query(q): Query<Vec<(String, String)>>) -
             false => vec![summary(d)],
         })
         .collect();
-    answer(
-        200,
-        json!({ "result": found, "metadata": { "totalPages": if a.others_only { 1 } else { 2 }, "totalCount": 101 } }),
-    )
+    answer(200, json!({ "result": found, "metadata": { "totalPages": pages, "totalCount": 101 } }))
 }
 
 async fn details(State(a): State<Irbm>, Path(uuid): Path<String>) -> Response {
@@ -514,13 +512,21 @@ fn the_free_forms_of_pint_my_are_read_as_its_rules_say() {
     let v = with(&[(small[0].0, one), small[1], small[2]]).unwrap();
     let taxes = [0, 1].map(|n| v["InvoiceLine"][n]["TaxTotal"][0]["TaxAmount"][0]["_"].clone());
     assert_eq!(taxes, [json!(0.01), json!(0)], "the first one stated");
-    let two = one.replace(">0.05<", ">0.10<").replace("0.01", "0.02");
     for (stated, expected) in [
         // The second one stated.
         ([small[0], (small[1].0, one), small[2]], [json!(0), json!(0.01)]),
-        // More than its rate gives says nothing about the other line, and no line has less than nothing.
-        ([(small[0].0, &two), small[1], small[2]], [json!(0.02), json!(0)]),
+        // More than its rate gives says nothing about the other line.
         ([(small[0].0, &one.replace("0.01", "9")), small[1], small[2]], [json!(9), json!(0.01)]),
+        // A tax in dollars is none in ringgit; a free line gets no cent of the others.
+        ([(small[0].0, &one.replace("MYR\">0.01", "USD\">1")), (small[1].0, one), small[2]], [json!(0), json!(0.01)]),
+        (
+            [
+                (small[0].0, &one.replace(">0.05<", ">1.05<").replace("0.01", "0.10")),
+                (small[1].0, &small[1].1.replace("0.05", "0.00")),
+                small[2],
+            ],
+            [json!(0.1), json!(0)],
+        ),
     ] {
         let v = with(&stated).unwrap();
         let taxes = [0, 1].map(|n| v["InvoiceLine"][n]["TaxTotal"][0]["TaxAmount"][0]["_"].clone());
@@ -806,9 +812,15 @@ async fn a_lost_answer_makes_no_second_document() {
     // Another system's document has the number and the time, for another buyer: ours is the repeat, and refused.
     {
         let mut a = irbm.lock().unwrap();
-        (a.script, a.others_only) = (["401", "DV302"].into(), true);
+        (a.script, a.others_only) = (["401", "DV302"].into(), Some("1.0"));
     }
     let id = submit(4).await;
+    env.until("submitted", async || env.doc(&key, &id).await["clearance"]["state"] == "submitted").await;
+    for _ in 0..3 {
+        env.run_jobs().await;
+    }
+    assert_eq!(env.doc(&key, &id).await["clearance"]["state"], "submitted", "no repeat of another version");
+    irbm.lock().unwrap().others_only = Some("1.1");
     env.until("refused", async || env.doc(&key, &id).await["state"] == "rejected").await;
     assert!(env.doc(&key, &id).await.to_string().contains("DV302"));
 }

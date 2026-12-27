@@ -545,7 +545,7 @@ async fn on_mls(
                             .await
                             .map_err(db)?;
                             if owed {
-                                crate::jobs::settle_in(&mut tx, st, id).await.map_err(db)?;
+                                crate::jobs::settle_in(&mut tx, st, id, None).await.map_err(db)?;
                             }
                         }
                         if m.code == mls::Code::Rejected {

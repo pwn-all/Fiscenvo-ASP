@@ -271,6 +271,19 @@ async fn iras_gets_the_envelope_the_receiver_signed_for() {
         assert_eq!((w.kept(), w.env.count(sent).await), (kept + 1, counted + 1));
         assert_eq!(w.c3.received.lock().unwrap().len(), received);
         assert_eq!(d["events"].to_string().contains("moved to another access point"), open, "{d}");
+        // A receipt that comes after all counts nothing twice.
+        for again in [
+            "UPDATE documents SET peer_ap = 'POP000333' WHERE id = $1::uuid",
+            "UPDATE jobs SET done_at = NULL, attempts = 0 WHERE kind = 'send' AND ref_id = $1::uuid",
+        ] {
+            sqlx::query(again).bind(&id).execute(&w.env.st.db).await.unwrap();
+        }
+        w.env
+            .until("receipt", async || {
+                w.env.count("SELECT count(*) FROM documents WHERE state = 'delivered' AND receipt IS NULL").await == 0
+            })
+            .await;
+        assert_eq!((w.kept(), w.env.count(sent).await), (kept + 1, counted + 1));
     }
 
     // Sent by a worker without the connection: said, and repeated once there is one.

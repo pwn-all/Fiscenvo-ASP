@@ -270,14 +270,21 @@ impl Mapping {
         });
         let (_, _, exact, given) = &mut sums[at];
         // A stated tax that is not this one rounded (its base may be left out) says nothing about the other lines.
-        *exact += stated.filter(|s| (s - tax).abs() > Decimal::new(1, 2)).unwrap_or(tax);
+        *exact += stated.filter(|s| (s - tax).abs() > Decimal::new(5, 3)).unwrap_or(tax);
         let tax = stated.unwrap_or_else(|| match cents(*exact) - *given {
-            // Only stated cents were rounded up more than this line has.
-            rest if rest.is_sign_negative() != tax.is_sign_negative() => Decimal::ZERO,
+            // A free line has none, and stated cents may be rounded up more than this line has.
+            rest if tax.is_zero() || rest.is_sign_negative() != tax.is_sign_negative() => Decimal::ZERO,
             rest => rest,
         });
         *given += tax;
         tax
+    }
+
+    /// The taxes a line states. One in the accounting currency may stand beside it, or alone.
+    fn stated<'a>(&self, l: At<'a>) -> Vec<At<'a>> {
+        let mut totals = l.all("TaxTotal");
+        totals.retain(|t| t.get("TaxAmount").is_none_or(|a| a.attr("currencyID") == self.currency));
+        totals
     }
 
     fn line(&self, l: At<'_>, exemption: &Option<String>) -> Vec<Field> {
@@ -302,11 +309,7 @@ impl Mapping {
             let own = categories.iter().find(|c| c.text("ID").as_deref() == Some(code));
             own.and_then(|c| c.text("TaxExemptionReason")).or_else(|| exemption.clone())
         };
-        // One in the accounting currency may stand beside it, or alone.
-        let totals = l.all("TaxTotal");
-        let totals: Vec<_> = (totals.into_iter())
-            .filter(|t| t.get("TaxAmount").is_none_or(|a| a.attr("currencyID") == self.currency))
-            .collect();
+        let totals = self.stated(l);
         let by_unit = || {
             let what = format!("the tourism tax of line {id} by unit (its TaxTotal/TaxSubtotal with PerUnitAmount)");
             self.bad("missing", format!("MyInvois needs {what}"));
@@ -588,7 +591,7 @@ pub fn build(xml: &str, tax_id: &str, hints: &Hints, now: OffsetDateTime) -> Res
     let payment = d.get("PaymentMeans");
     let lines: Vec<At<'_>> = d.all("InvoiceLine").into_iter().chain(d.all("CreditNoteLine")).collect();
     let mut order: Vec<usize> = (0..lines.len()).collect();
-    order.sort_by_key(|n| lines[*n].get("TaxTotal").is_none());
+    order.sort_by_key(|n| m.stated(lines[*n]).is_empty());
     let mut lines: Vec<(usize, Vec<Field>)> = order.iter().map(|n| (*n, m.line(lines[*n], &exemption))).collect();
     lines.sort_by_key(|l| l.0);
     let lines: Vec<Vec<Field>> = lines.into_iter().map(|l| l.1).collect();
