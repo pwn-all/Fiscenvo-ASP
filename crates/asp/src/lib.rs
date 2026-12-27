@@ -888,7 +888,8 @@ pub struct Account(pub Arc<str>);
 ///   budget, and further concurrent answers stay within one quarter per account; one that does not fit gets
 ///   503 when it is `Repeatable` (or answers a GET or HEAD), and otherwise keeps its request slot until it has
 ///   been sent;
-/// * each request within REQUEST_TIMEOUT_SECS, body upload included (a slow sender is cut off).
+/// * each request within REQUEST_TIMEOUT_SECS, body upload included (a slow sender is cut off), else 408; so is a body that
+///   the listener has given up for arriving too slowly (`server::MinRate`).
 ///
 /// Slow request heads and bodies, and peers that stop reading answers or read them too slowly, are cut off by
 /// the listener itself (`server`).
@@ -917,6 +918,10 @@ pub fn limit<S: Clone + Send + Sync + 'static>(router: Router<S>, st: &AppState,
                 if reserved.exceeded() {
                     metrics::inc(&metrics.requests_shed);
                     return busy(StatusCode::SERVICE_UNAVAILABLE, "too much request data at once; retry shortly");
+                }
+                // The handler saw a body it could not read and says 400, which clients take for a final answer.
+                if reserved.too_slow() {
+                    return busy(StatusCode::REQUEST_TIMEOUT, "the request arrived too slowly; send it again");
                 }
                 let size = axum::body::HttpBody::size_hint(res.body()).exact();
                 if size.is_some_and(|n| n <= server::ANSWER_PIECE as u64) || res.extensions().get::<Shared>().is_some()

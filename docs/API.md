@@ -156,8 +156,8 @@ copied from: leave it out. The samples of PINT OM 1.0.1 have such ones; those of
 
 ## Retrying safely
 
-Send an `Idempotency-Key` with every submission (Fiscenvo sends the document's UUID). A `503`, a `502` or `504`
-from a load balancer, a timeout or a broken connection are temporary: repeat the request with the same key and
+Send an `Idempotency-Key` with every submission (ASCII, at most 200 bytes; Fiscenvo sends the document's UUID). A `503`, a
+`408`, a `502` or `504` from a load balancer, a timeout or a broken connection are temporary: repeat the request with the same key and
 body, back off, and honour `Retry-After`. A repeat that reaches a stored submission gets `200` with that document,
 never a second one (`422` with its view when it was refused, as the first answer said); concurrent repeats get
 the same document. The same key with another body is `409`: a corrected document needs a key of its own, also where it keeps its

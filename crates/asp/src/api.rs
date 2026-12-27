@@ -187,6 +187,19 @@ async fn json_errors(st: &AppState, body: Bytes, violations: Vec<ubl::Violation>
     tokio::task::spawn_blocking(move || json_doc::errors(&body, &violations, version)).await.unwrap_or(fallback)
 }
 
+/// The Idempotency-Key of a request. One that cannot be used is refused: a client whose key was ignored would learn it only
+/// from the answer to a repeat, when it is too late.
+pub(crate) fn idempotency_key(headers: &HeaderMap) -> ApiResult<Option<&str>> {
+    let Some(key) = headers.get("Idempotency-Key") else { return Ok(None) };
+    let key = key.to_str().map(str::trim).map_err(|_| {
+        ApiError::bad_request("Idempotency-Key may have ASCII characters only, for example the document's UUID")
+    })?;
+    if key.len() > 200 {
+        return Err(ApiError::bad_request("Idempotency-Key is too long"));
+    }
+    Ok(Some(key).filter(|k| !k.is_empty()))
+}
+
 async fn submit(
     State(st): State<AppState>,
     c: Caller,
@@ -196,10 +209,7 @@ async fn submit(
 ) -> ApiResult<Response> {
     c.require("documents:write")?;
     let json = is_json(&headers, &body)?;
-    let key = headers.get("Idempotency-Key").and_then(|v| v.to_str().ok()).map(str::trim).filter(|k| !k.is_empty());
-    if key.is_some_and(|k| k.len() > 200) {
-        return Err(ApiError::bad_request("Idempotency-Key is too long"));
-    }
+    let key = idempotency_key(&headers)?;
     let (created, view) = if json {
         let prepared = match prepare_json(&st, &body).await? {
             Ok(p) => p,

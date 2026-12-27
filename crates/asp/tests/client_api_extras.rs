@@ -316,3 +316,23 @@ async fn webhook_test_call_and_delivery_history() {
         assert_eq!(env.get(&ka, &format!("/v1/webhook/deliveries?{bad}")).await.0, 400, "{bad}");
     }
 }
+
+/// An invoice number in Arabic, say. Ignored without a word, the client would learn it from the 409 to its repeat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idempotency_key_that_cannot_be_used_is_refused_and_says_why() {
+    let env = need_db!(setup("cax_idem").await);
+    let ((_, key), _) = env.seller_and_buyer().await;
+    let (_, partner) = env.partner("Desert ERP", false).await;
+    let (_, sandbox) = env.sandbox_client(&partner, "Falcon (test)").await;
+    for (key, path) in [(&key, "/v1/documents"), (&sandbox, "/v1/sandbox/inbound")] {
+        for (idem, why) in [("فاتورة-1", "ASCII"), (&*"k".repeat(201), "too long")] {
+            let req = env.http.post(format!("{}{path}", env.api)).bearer_auth(key);
+            let req = req.header("Content-Type", "application/xml").header("Idempotency-Key", idem.as_bytes());
+            let res = req.body(invoice(1)).send().await.unwrap();
+            assert_eq!(res.status(), 400, "{path} {idem}");
+            let v: Value = res.json().await.unwrap();
+            assert!(v["error"] == "bad_request" && v["message"].as_str().unwrap().contains(why), "{v}");
+        }
+    }
+    assert_eq!(env.count("SELECT count(*) FROM documents").await, 0);
+}

@@ -235,10 +235,7 @@ async fn simulate_inbound(
     let xml = crate::api::xml_body(&headers, &body)?;
     // With an Idempotency-Key the simulated sender's ids are the key's: a retry (after a timeout, or a 503 whose
     // COMMIT had gone through) is the same message again and stores nothing twice, as an access point's resend.
-    let key = headers.get("Idempotency-Key").and_then(|v| v.to_str().ok()).map(str::trim).filter(|k| !k.is_empty());
-    if key.is_some_and(|k| k.len() > 200) {
-        return Err(ApiError::bad_request("Idempotency-Key is too long"));
-    }
+    let key = crate::api::idempotency_key(&headers)?;
     let keyed = |what: &str| key.map(|k| Uuid::new_v5(&c.client_id, format!("{what}:{k}").as_bytes()));
     let message_id = format!("{}@sandbox", keyed("message").unwrap_or_else(Uuid::new_v4));
     let digest = Sha256::digest(xml.as_bytes());
