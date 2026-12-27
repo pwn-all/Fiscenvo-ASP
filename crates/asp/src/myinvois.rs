@@ -547,7 +547,7 @@ async fn poll(client: &Client<'_>, job: &Job, row: &Row) -> Result<Outcome, Trou
         _ => {
             let waited =
                 row.attempted_at.map(|at| (OffsetDateTime::now_utc() - at).as_seconds_f64()).unwrap_or_default();
-            Ok(Outcome::Defer(Duration::from_secs_f64((waited / 10.0).clamp(FIRST_LOOK.as_secs_f64(), 600.0))))
+            Ok(Outcome::NotYet(Duration::from_secs_f64((waited / 10.0).clamp(FIRST_LOOK.as_secs_f64(), 600.0))))
         }
     }
 }

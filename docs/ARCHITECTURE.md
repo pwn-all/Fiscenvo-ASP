@@ -503,8 +503,9 @@ running job's lease is renewed every third of `JOB_LEASE_SECS`; when the renewal
 worker took the job after it expired), the job is cancelled. A result is recorded only `WHERE lease = <ours>`, and
 a job's effects (a receipt, a transmission record, a state change) are recorded in a transaction that first locks
 its job row and checks the lease (`jobs::fence`). Failures retry with exponential backoff (30 s doubling to 6 h,
-jitter) until the kind's attempt budget is spent; a job whose worker dies during its last attempt is failed when
-its lease expires; a poison job therefore stops at its budget, its document gets its final `failed` state, and the
+jitter) until the kind's attempt budget is spent (22 attempts for a document and its MLS: three days). An answer that says
+"not yet" (a national SMP, MyInvois) is no failure and ends a row of them. A job whose worker dies during its last
+attempt is failed when its lease expires; a poison job therefore stops at its budget, its document gets its final `failed` state, and the
 job stays as a dead letter with its last error (`asp_jobs_dead`). Priorities: MLS (10-minute UAE PASR SLA) before sending,
 before reporting, before webhooks and registrations, before monthly statistics. A worker that is stopped claims
 nothing more, lets running jobs finish within `SHUTDOWN_DRAIN_SECS`, then hands the others back (the attempt not
@@ -675,7 +676,7 @@ The service assumes every dependency fails, and each failure has one tested beha
 | PostgreSQL unreachable, restarting, failing over, full | client API `503 unavailable` with `Retry-After` (`error::db_unavailable`), AS4 `503`, readiness fails; jobs retry; transactions make every write all or nothing |
 | A worker or node dies, or loses the database (partition) | its leases expire and other workers take the jobs over; its late results are fenced; the leader lease moves |
 | Object store down, slow, failing, full, or answering with other bytes | submissions and inbound `503` (nothing half-stored); jobs retry, also when the store says `NoSuchKey` (a copy may lag behind the database) |
-| A receiver (access point, corner 5, webhook endpoint, SMP, DNS, OCSP/CRL) down, hung, slow, failing, half-answering | bounded by timeouts, retried with backoff (30 s doubling to 6 h, per-kind budgets), never a final refusal; a retry that succeeds makes every job waiting for the same receiver due (`jobs::recovered`), so a backlog drains at once |
+| A receiver (access point, corner 5, webhook endpoint, SMP, DNS, OCSP/CRL) down, hung, slow, failing, half-answering | bounded by timeouts, retried with backoff (30 s doubling to 6 h, per-kind budgets), never a final refusal; a success makes the next two jobs that wait for the same receiver due, at the cost of none of their attempts and three times at most each (`jobs::recovered`), so a backlog drains in a few doublings and does not knock a weak receiver over |
 | Certificates expiring (ours, a receiver's) | retried with the reason, an expiry gauge for alerts |
 | Clock skew between replicas | leases, leadership, rate limits and quotas use the database's clock; AS4 does not check timestamps |
 | Logs cannot be written | lines dropped and counted; the service goes on |

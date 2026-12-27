@@ -989,6 +989,15 @@ async fn sla_clocks_exclude_cross_border_and_failure_only_and_track_exhausted_in
         .unwrap();
     let q = fiscenvo_asp::metrics::queue(&env.st.db, fta, mls).await.unwrap();
     assert_eq!(q.mls_overdue, 1, "exhausted inbound MLS obligation must remain visible in asp_mls_overdue");
+    // The operator sends it after all, once.
+    let id = Uuid::parse_str(&in_id).unwrap();
+    assert_eq!(fiscenvo_asp::pipeline::retry(&env.st, id).await.unwrap(), ["mls"]);
+    assert!(fiscenvo_asp::pipeline::retry(&env.st, id).await.unwrap().is_empty(), "queued already");
+    fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+    let sent = env.c5.received.lock().unwrap().iter().filter(|s| s.contains("ApplicationResponse")).count();
+    let q = fiscenvo_asp::metrics::queue(&env.st.db, fta, mls).await.unwrap();
+    assert_eq!((sent, q.mls_overdue), (1, 0));
+    assert!(fiscenvo_asp::pipeline::retry(&env.st, id).await.unwrap().is_empty(), "sent");
 
     // 4. Retention safety floor: purge_expired refuses to purge a non-sandbox non-rejected doc < 7 years old.
     let mut cfg2 = (*env.st.cfg).clone();

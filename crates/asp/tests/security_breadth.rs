@@ -176,6 +176,14 @@ async fn t1499_a_backlog_shows_in_the_queue_gauges_and_drains() {
     assert!(q.oldest_ready_secs > 500.0, "the alert on asp_jobs_oldest_ready_seconds > 300 fires");
     let text = env.st.metrics.render("worker", Some(q));
     assert!(text.contains("asp_jobs_ready ") && text.contains("asp_jobs_oldest_ready_seconds "));
+    // Work that only waits, for a partner that is no longer configured or an authority that says "not yet", is not ready; its
+    // age shows all the same.
+    sqlx::query("UPDATE jobs SET run_at = now() + interval '1 hour', created_at = now() - interval '2 days'")
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    let q = fiscenvo_asp::metrics::queue(&env.st.db, Duration::ZERO, Duration::ZERO).await.unwrap();
+    assert_eq!((q.ready, q.oldest_ready_secs, q.oldest_document_secs > 86400.0), (0, 0.0, true));
     env.until("drained", async || {
         env.count("SELECT count(*) FROM jobs WHERE kind IN ('send', 'report') AND done_at IS NULL").await == 0
     })
@@ -187,7 +195,7 @@ async fn t1499_a_backlog_shows_in_the_queue_gauges_and_drains() {
     )
     .await
     .unwrap();
-    assert_eq!((q.dead_7d, q.oldest_ready_secs < 60.0), (0, true));
+    assert_eq!((q.dead_7d, q.oldest_ready_secs < 60.0, q.oldest_document_secs), (0, true, 0.0));
 }
 
 // ---------------------------------------------------------------------------------------------------------------

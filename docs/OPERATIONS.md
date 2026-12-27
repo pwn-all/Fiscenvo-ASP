@@ -356,7 +356,8 @@ the region per client in the contract.
   OCSP, by CRL, soft-failed; latency histograms (`asp_validate_seconds`, `asp_as4_build_seconds`,
   `asp_as4_send_seconds`, `asp_as4_receive_seconds`, `asp_job_seconds{kind}`). Workers add the cluster-wide queue:
   `asp_jobs_due`, `asp_jobs_ready`, `asp_jobs_running`, `asp_jobs_oldest_ready_seconds`, `asp_jobs_dead`,
-  `asp_partitions_ahead_days`, `asp_fta_reports_overdue`, `asp_mls_overdue`, `asp_participants_unpublished` (take the
+  `asp_documents_oldest_open_seconds` (the oldest document or report still to be sent, cleared or reported, also while it only
+  waits), `asp_partitions_ahead_days`, `asp_fta_reports_overdue`, `asp_mls_overdue`, `asp_participants_unpublished` (take the
   max across workers, not the sum). Every listener
   counts `asp_connections_refused_total` and `asp_slow_clients_cut_total`; `asp_documents_late_total` counts
   submissions after the 14-Business-Day transmission deadline. Sandbox documents count in none of the document
@@ -368,7 +369,8 @@ the region per client in the contract.
 * Ready-made rules: `deploy/prometheus/alerts.yml` (every metric they read is exported; a test checks it).
   `AspNotReady` matches scrape jobs named `asp-*` or, for pods found by their annotations, the pod label
   `app_kubernetes_io_name` (keep the usual `labelmap` of `__meta_kubernetes_pod_label_(.+)`).
-* Alert on: `asp_jobs_dead > 0`; `asp_jobs_oldest_ready_seconds > 300` (workers too few or stuck); `sum(asp_leader)
+* Alert on: `asp_jobs_dead > 0`; `asp_jobs_oldest_ready_seconds > 300` (workers too few or stuck);
+  `asp_documents_oldest_open_seconds > 86400` (Incidents, "A document waits for more than a day"); `sum(asp_leader)
   != 1` for 5 minutes; `asp_job_lease_expiries_total` rising (workers dying); `asp_as4_send_failed_total` rising;
   `asp_revocation_soft_failed_total > 0` in production (should be impossible); `fta_state = failed` documents;
   `asp_fta_reports_overdue > 0` (pending TDD submissions or withdrawals not delivered to corner 5 within `FTA_REPORTING_DEADLINE_MINUTES`, default 15 min per
@@ -395,7 +397,10 @@ runs the in-process faults, `scripts/chaos.sh` the ones with real PostgreSQL and
 nothing accepted is lost or sent twice; clients get `503` with `Retry-After` and retry with their
 Idempotency-Key; peers get HTTP 503 and retry; jobs back off (30 s doubling to 6 h) and are taken over from dead
 workers when their leases expire; and when a receiver (an access point, corner 5, a client's webhook endpoint)
-answers again after an outage, everything waiting for it is due at once instead of on its backoff schedule.
+answers again after an outage, what waits for it does not stay on its backoff schedule: each success makes the next two
+due, so a backlog drains within moments, and a receiver that comes back weak is not knocked over again. Being woken so costs a
+job none of its attempts, and happens to it three times at most; a webhook endpoint that answers `429` or `503` with
+`Retry-After` is left alone that long (an hour at most).
 
 * **PostgreSQL down, restarting or failing over:** the API answers `503 unavailable` (also for writes that reach
   a standby after a failover), `/readyz` fails, the AS4 endpoint answers 503; workers retry. Nothing to do
@@ -411,10 +416,11 @@ answers again after an outage, everything waiting for it is due at once instead 
   leases without a word (the services set `idle_in_transaction_session_timeout` and TCP keepalives for their sessions;
   through PgBouncer `idle_transaction_timeout` does it), and another worker takes the work over.
 * **A receiving access point down for hours:** its documents stay `submitted`/`accepted` with the reason in the
-  document's events and `jobs.last_error`; they are sent within seconds of its first successful answer. Its
-  certificate that has expired, was revoked or is of a CA no longer trusted, and the expired or revoked certificate of its
-  SMP, are waited for about two days (14 attempts) before the document fails; nothing is sent meanwhile. Once it answers
-  again, `fiscenvo-asp document-retry <document-id>` sends a failed document again (below).
+  document's events and `jobs.last_error`; they are sent soon after its first successful answer, to an old document or a
+  new one. They are retried for three days (22 attempts), longer than a weekend, before they fail; so are those to a receiver
+  whose certificate has expired, was revoked or is of a CA no longer trusted, or whose SMP's certificate has expired or was
+  revoked: nothing is sent meanwhile. Once it answers again, `fiscenvo-asp document-retry <document-id>` sends a failed document
+  again (below).
 * **Our access point certificate expired:** nothing is sent (jobs wait with "our access point certificate …
   expired"); renew it (above); the waiting jobs go out on their next attempt. The `asp_certificate_expiry_seconds`
   alert should have fired 30 days before.
@@ -430,6 +436,11 @@ answers again after an outage, everything waiting for it is due at once instead 
   participant. `no SMP`: ask OpenPeppol's service desk (from 17 November to 8 December 2026 the SML confirmed
   registrations that it never published). Another SMP: it moved to another provider; finish the migration (above) or
   ask the client. The number is that of the last check, so it goes down the day after the repair.
+* **A document waits for more than a day** (`asp_documents_oldest_open_seconds`): `SELECT kind, ref_id, attempts, run_at,
+  last_error FROM jobs WHERE done_at IS NULL AND created_at < now() - interval '1 day' AND kind IN ('send', 'clear',
+  'report', 'iras')`. With attempts, its receiver is down. Without, something waits without end: MyInvois still says
+  "Submitted" (ask IRBM), the document's eDelivery partner is not in `EDELIVERY_PARTNERS_PATH` any more or its certificate has
+  expired (the document has an event that says so), or no worker has the connection or the corner 5 it needs.
 * **FTA corner 5 unreachable** or not to be found (its SMP or the SML does not know it): reports are retried with backoff for
   days. Per the MoF guidelines (V2.1 §15.4),
   notify affected clients and the FTA (e-invoicingsupport@tax.gov.ae) of the disruption, and make sure delayed
@@ -453,6 +464,7 @@ answers again after an outage, everything waiting for it is due at once instead 
   ([API.md](API.md#oman-and-slovakia-reports-and-corrections)); a cancelled correction whose own report failed for good needs
   `document-retry`, which sends that report and then its withdrawal. A receiver's earlier signed refusal of the same message stays recorded
   (`peer_refusals`, kept with the document): if it then answers EBMS:4001, the document fails again with that reason.
+  A received document whose status message (MLS) was given up (`asp_mls_overdue`) gets it sent by the same command.
   A document already delivered, one rejected by its receiver's MLS after delivery (sending is not retried), or one
   whose job is still running is left alone (the command says so). Inserting a job by hand does not leave `failed`.
 * **A worker or node lost:** nothing to do; its jobs are taken over when their leases expire and the leader lease

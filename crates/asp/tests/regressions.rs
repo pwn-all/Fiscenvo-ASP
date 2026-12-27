@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex};
 use axum::Router;
 use axum::routing::{get, post};
 use common::*;
+use fiscenvo_asp::config::{Config, Stage};
+use fiscenvo_asp::{AppState, jobs};
 use peppol::mls::Code;
 use peppol::testpki::{TestCa, self_signed, self_signed_credentials};
 use serde_json::json;
@@ -93,6 +95,21 @@ async fn a_report_that_no_corner_5_is_set_for_fails_at_once() {
     .await;
     let d = env.doc(&ka, id).await;
     assert!(d["events"].to_string().contains("FTA_C5_PARTICIPANT is not configured"), "{d}");
+    assert_eq!(env.count("SELECT attempts::int8 FROM jobs WHERE kind = 'report'").await, 1);
+    // In production such a worker serves another country alone, while the settings are rolled out: it leaves the report to
+    // the others, as those of the other countries.
+    let (code, d) = env.submit(&ka, &invoice(2), None).await;
+    assert_eq!(code, 202, "{d}");
+    let cfg = Config { stage: Stage::Production, ..(*env.st.cfg).clone() };
+    jobs::run_due(&AppState::with_pool(cfg, env.st.db.clone()).unwrap()).await.unwrap();
+    let left: bool = sqlx::query_scalar(
+        "SELECT done_at IS NULL AND attempts = 0 AND run_at > now() FROM jobs WHERE kind = 'report' AND ref_id = $1::uuid",
+    )
+    .bind(d["id"].as_str().unwrap())
+    .fetch_one(&env.st.db)
+    .await
+    .unwrap();
+    assert!(left);
 }
 
 // ---- AS4 duplicates and atomic storage -----------------------------------------------------------------------

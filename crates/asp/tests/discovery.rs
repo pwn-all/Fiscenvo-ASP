@@ -374,9 +374,16 @@ async fn an_smp_that_is_down_hung_failing_or_cut_off_delays_sending_and_never_fa
         assert!(err.contains("SMP"), "{what}: {err}");
         ids.push(id);
     }
+    // It is back: the first that is found brings the others, which never got as far as an access point, hours before their
+    // own next attempts.
     smp.set(Fault::None);
+    let (.., found) = one_send(env, &ka, 20).await;
+    assert!(found);
+    for _ in 0..5 {
+        fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+    }
     for id in &ids {
-        env.until("sent after the SMP is back", async || env.doc(&ka, id).await["state"] == "sent").await;
+        assert_eq!(env.doc(&ka, id).await["state"], "sent");
     }
 }
 

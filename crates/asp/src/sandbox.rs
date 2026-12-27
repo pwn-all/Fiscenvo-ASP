@@ -340,10 +340,7 @@ pub async fn run(st: &AppState, job: &Job) -> Outcome {
         "report" => report(st, job).await,
         "sim_fta" => fta_answers(st, job).await,
         "mls" => mls(st, job).await,
-        "webhook" => match crate::webhooks::deliver(st, job.ref_id).await {
-            Ok(()) => Outcome::Done,
-            Err(e) => Outcome::Retry(e),
-        },
+        "webhook" => crate::webhooks::run(st, job.ref_id).await,
         "smp_register" | "smp_delete" => {
             Outcome::Fail("sandbox participants are never published to the SMP or the SML".into())
         }

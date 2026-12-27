@@ -265,8 +265,8 @@ traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-…-01
 ```
 
 Answer `2xx` within 15 seconds; anything else is retried with backoff (30 seconds doubling to 6 hours, up to 15
-attempts: about a day and a half). When your endpoint answers again after an outage, the waiting deliveries follow
-at once. Deliveries may arrive out of order and, rarely, twice: use `X-ASP-Delivery` (the body's `id`) to drop
+attempts: about a day and a half); a `Retry-After` (seconds or a date) with `429` or `503` is respected, up to an hour. When
+your endpoint answers again after an outage, the waiting deliveries follow, a few at first and more with each success. Deliveries may arrive out of order and, rarely, twice: use `X-ASP-Delivery` (the body's `id`) to drop
 repeats, and `GET /v1/documents/{id}` for the current state.
 
 ## Archive and usage

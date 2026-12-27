@@ -715,6 +715,10 @@ async fn an_invoice_is_sent_once_myinvois_has_validated_it() {
     env.run_jobs().await;
     assert_eq!(clearance().await["state"], "submitted");
     assert_eq!(env.count("SELECT count(*) FROM jobs WHERE kind = 'send'").await, 0);
+    // "Submitted", it says at the first look, after a row of failures: they are over.
+    sqlx::query("UPDATE jobs SET attempts = max_attempts - 1 WHERE kind = 'clear'").execute(&env.st.db).await.unwrap();
+    env.run_jobs().await;
+    assert_eq!(env.count("SELECT attempts::int8 FROM jobs WHERE kind = 'clear' AND done_at IS NULL").await, 0);
     let (code, v) =
         env.call(&key, M::POST, &format!("/v1/documents/{id}/cancel"), Some(json!({ "reason": "r" }))).await;
     assert_eq!(code, 409, "{v}");
@@ -1071,6 +1075,14 @@ async fn a_busy_or_misconfigured_myinvois_is_waited_for_or_told() {
     irbm.lock().unwrap().script = ["429", "401", "Valid", "400"].into();
     let (_, v) = env.submit(&key, &malaysian(1), None).await;
     let id = v["id"].as_str().unwrap();
+    // A worker without the connection (the settings are being rolled out) leaves it to those that have it.
+    let cfg = fiscenvo_asp::config::Config { myinvois: None, ..(*env.st.cfg).clone() };
+    let without = fiscenvo_asp::AppState::with_pool(cfg, env.st.db.clone()).unwrap();
+    fiscenvo_asp::jobs::run_due(&without).await.unwrap();
+    assert_eq!(
+        env.count("SELECT count(*) FROM jobs WHERE kind = 'clear' AND attempts = 0 AND last_error IS NULL").await,
+        1
+    );
     env.until("valid", async || env.doc(&key, id).await["clearance"]["state"] == "valid").await;
     assert_eq!(irbm.lock().unwrap().logins, 2, "a new token after the 401");
     let attempts: i32 =
@@ -1116,8 +1128,7 @@ async fn a_busy_or_misconfigured_myinvois_is_waited_for_or_told() {
             .await
             .unwrap()
     };
-    let wait =
-        "UPDATE jobs SET attempts = 1, run_at = now() + interval '1 hour' WHERE kind = 'clear' AND done_at IS NULL";
+    let wait = "UPDATE jobs SET attempts = 1, lease = gen_random_uuid(), run_at = now() + interval '1 hour' WHERE kind = 'clear' AND done_at IS NULL";
     sqlx::query(wait).execute(&env.st.db).await.unwrap();
     while env.doc(&key, &own[0]).await["clearance"]["state"] != "valid" {
         sqlx::query("UPDATE jobs SET run_at = now() WHERE kind = 'clear' AND ref_id = $1::uuid")

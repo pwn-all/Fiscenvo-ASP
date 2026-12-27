@@ -382,6 +382,45 @@ async fn what_arrives_while_a_national_smp_publishes_or_removes_a_participant_is
     }
 }
 
+/// It takes a person at the national SMP, so weeks; the network fails now and then in that time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn passing_errors_do_not_add_up_while_a_participant_waits_for_its_national_smp() {
+    let smp = national(SLOVAK.spec()).await;
+    let line = common::fault::Proxy::to(&smp.url).await;
+    let env = need_db!(
+        setup_with("smp_weeks", |c| {
+            c.country = "SK".into();
+            c.specifications = fiscenvo_asp::spec::parse_list(["bis-billing-3"].into_iter()).unwrap();
+            c.c5.insert("SK", "0242:000773".into());
+            c.validator_url = Some("http://127.0.0.1:9".into());
+            smp.network(c);
+        })
+        .await
+    );
+    let ours = Some((env.as4.clone(), env.st.ap_cert.clone()));
+    let (_, key) = env.client("Bratislava", ALL).await;
+    let value = SLOVAK.seller.endpoint;
+    for who in [value, "0242:000001"] {
+        smp.zone.lock().unwrap().insert(bdxl(who), line.url());
+    }
+    smp.named.set(Some(another()), &[("ApplicationResponse", ours.clone())]);
+    let (_, id) = participant(&env, &key, value, json!({ "identifier": value, "name": "n" })).await;
+    let failures = async || {
+        env.count("SELECT coalesce(max(attempts), -1)::int8 FROM jobs WHERE kind = 'smp_register' AND done_at IS NULL")
+            .await
+    };
+    for _ in 0..13 {
+        line.set(common::fault::Fault::Down);
+        env.run_jobs().await;
+        assert_eq!(failures().await, 1);
+        line.set(common::fault::Fault::None);
+        env.run_jobs().await;
+        assert_eq!((row(&env, id).await.0.as_str(), failures().await), ("pending", 0));
+    }
+    smp.named.set(ours, &[]);
+    env.until("registered", async || row(&env, id).await.0 == "registered").await;
+}
+
 /// The answer to a removal was lost, and the taxpayer has another provider since.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_repeated_removal_leaves_the_next_providers_registration_alone() {

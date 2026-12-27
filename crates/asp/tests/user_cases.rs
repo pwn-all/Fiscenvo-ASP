@@ -388,7 +388,8 @@ async fn a_send_that_keeps_failing_is_retried_and_then_failed() {
             .fetch_one(&env.st.db)
             .await
             .unwrap();
-    assert_eq!((attempts, max, done), (14, 14, true));
+    let budget = fiscenvo_asp::pipeline::JOB_SEND.1;
+    assert_eq!((attempts, max, done), (budget, budget, true));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -353,6 +353,24 @@ async fn the_partner_webhook_is_its_own_and_signed_with_its_own_secret() {
         d["items"].as_array().unwrap().iter().all(|e| e["type"] != "key.created" && e["type"] != "client.suspended"),
         "{d}"
     );
+    // One of its events gets through: the next one that waits for the same endpoint is due, about whichever client; the
+    // clients' own endpoints have not answered.
+    let other = create(&env, &pkey, "Desert Foods", false).await;
+    env.until("all delivered", async || env.count("SELECT count(*) FROM jobs WHERE done_at IS NULL").await == 0).await;
+    issue(&env, &pkey, &other, ALL).await;
+    let mut conn = env.st.db.acquire().await.unwrap();
+    let own =
+        fiscenvo_asp::webhooks::emit_in(&mut conn, &env.st, client.parse().unwrap(), "document.updated", json!({}));
+    own.await.unwrap();
+    drop(conn);
+    let wait = "UPDATE jobs SET attempts = 3, lease = gen_random_uuid(), run_at = now() + interval '1 hour' WHERE done_at IS NULL";
+    sqlx::query(wait).execute(&env.st.db).await.unwrap();
+    issue(&env, &pkey, &client, &["documents:read"]).await;
+    for _ in 0..2 {
+        fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+    }
+    let left = "SELECT count(*) FROM webhook_events WHERE delivered_at IS NULL AND partner_id IS";
+    assert_eq!((env.count(&format!("{left} NOT NULL")).await, env.count(&format!("{left} NULL")).await), (0, 1));
     // Without a webhook, nothing is queued for the partner.
     assert_eq!(env.call(&pkey, M::DELETE, "/v1/partner/webhook", None).await.0, 204);
     let before = env.count("SELECT count(*) FROM webhook_events WHERE partner_id IS NOT NULL").await;
