@@ -187,7 +187,8 @@ async fn exchanged_under(env: &Env, n: u32, weather: impl Future<Output = ()>) -
 #[ignore = "needs scripts/chaos.sh (Docker)"]
 async fn three_hundred_and_fifty_milliseconds_there_and_back_cost_time_and_no_repeats() {
     let (env, line) = need_db!(far_away("dk_far", Duration::from_secs(20)).await);
-    line.weather("delay 175ms 10ms");
+    // The same for every packet: data that overtakes the end of the handshake is answered with a reset, a failure indeed.
+    line.weather("delay 175ms");
     let w = exchanged_under(&env, 24, async {}).await;
     assert_eq!(w.metrics.jobs_retried.load(Ordering::Relaxed), 0, "nothing takes the distance for a failure");
 }
