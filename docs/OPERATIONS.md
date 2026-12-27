@@ -343,7 +343,9 @@ the region per client in the contract.
 
 ## Monitoring
 
-* `/readyz` (database, object store; `503 draining` during shutdown) for load balancers and Kubernetes; `/metrics`
+* `/readyz` (the database takes writes, the read replica where it is used, the object store; `503 draining` during
+  shutdown) for load balancers and Kubernetes. It answers within 5 s, and while the database is busy not much sooner: give
+  probes a longer timeout than that (`deploy/k8s` has 6 s). `/metrics`
   for Prometheus on every service (`asp_service_info{service=…}`): submitted, rejected, received, AS4 sent and
   failed, inbound refused, TDDs reported, MLS sent, webhooks delivered and failed; jobs done, failed, retried,
   deferred; lease expiries (`asp_job_lease_expiries_total`: a worker died), leases lost and handed back; rate-limit
@@ -393,7 +395,9 @@ answers again after an outage, everything waiting for it is due at once instead 
 
 * **PostgreSQL down, restarting or failing over:** the API answers `503 unavailable` (also for writes that reach
   a standby after a failover), `/readyz` fails, the AS4 endpoint answers 503; workers retry. Nothing to do
-  after it is back. Through PgBouncer the same: its own errors are SQLSTATE `08P01` (the first requests wait up
+  after it is back: a connection whose server takes no writes (a standby, the old primary that came back as one) is
+  dropped when it returns to the pool, and `/readyz` says `the database takes no writes` until the name leads to the new
+  primary. PgBouncer keeps its own connections to the old server: run `RECONNECT` on its console. Else through PgBouncer the same: its own errors are SQLSTATE `08P01` (the first requests wait up
   to `query_wait_timeout`, 30 s, then `server_login_retry` answers at once), which the services treat as an
   outage (checked against PgBouncer 1.26.1 with PostgreSQL stopped).
 * **PostgreSQL's host vanished** (power, network, a failover to another host) without closing its connections: no answer

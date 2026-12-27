@@ -67,8 +67,8 @@ pub struct AppState {
     /// This process, as leases name it: host name and a random suffix.
     pub instance: Arc<str>,
     pub db: PgPool,
-    /// Queries that may lag behind (lists, exports, Peppol Reporting, the SMP read API): the read replica when
-    /// DATABASE_READ_URL is set, else the primary.
+    /// Queries that may lag behind (lists, exports, usage, the SMP read API): the read replica when DATABASE_READ_URL is set
+    /// and the service has such queries, else the primary.
     pub read_db: PgPool,
     pub vault: crypto::Vault,
     pub blobs: blob::Blobs,
@@ -109,7 +109,7 @@ pub fn rfc3339(t: time::OffsetDateTime) -> String {
     t.format(&time::format_description::well_known::Rfc3339).unwrap_or_default()
 }
 
-/// A pooled connection idle at least this long is checked (a ping) before it is used again.
+/// A pooled connection idle at least this long is checked before it is used again.
 pub const POOL_IDLE_CHECK: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// A connection pool sized per service. Statements are always named and cached: sqlx prepares and runs a
@@ -118,9 +118,13 @@ pub const POOL_IDLE_CHECK: std::time::Duration = std::time::Duration::from_secs(
 /// `max_prepared_statements` > 0 tracks named statements and prepares them on whichever server connection a client
 /// gets (deploy/pgbouncer/pgbouncer.ini; tests/pgbouncer.rs).
 pub async fn pool(url: &str, cfg: &config::Cluster) -> Result<PgPool, String> {
+    open(url, pool_options(cfg)).await
+}
+
+async fn open(url: &str, options: sqlx::postgres::PgPoolOptions) -> Result<PgPool, String> {
     use std::str::FromStr;
     let opts = sqlx::postgres::PgConnectOptions::from_str(url).map_err(|e| format!("database URL: {e}"))?;
-    pool_options(cfg).connect_with(opts).await.map_err(|e| format!("database: {e}"))
+    options.connect_with(opts).await.map_err(|e| format!("database: {e}"))
 }
 
 /// A statement that waits for its answer, but no longer than `limit`. When the database's host vanishes (power, network, a
@@ -136,8 +140,26 @@ pub async fn answered<T>(
 /// How long a connection may take to say that it works.
 const PING: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// The pool's settings without its database ([`pool`]).
+/// Whether a connection works and, with `writes`, its server takes any: after a failover it may be one to a standby, or to the
+/// old primary that came back as one. One round trip either way, and no session state (PgBouncer).
+async fn usable(conn: &mut sqlx::PgConnection, writes: bool) -> sqlx::Result<bool> {
+    answered(PING, async {
+        if !writes {
+            return sqlx::Connection::ping(conn).await.map(|()| true);
+        }
+        let row = sqlx::raw_sql("SHOW transaction_read_only").fetch_one(conn).await?;
+        sqlx::Row::try_get::<String, _>(&row, 0).map(|read_only| read_only == "off")
+    })
+    .await
+}
+
+/// The settings of the services' own pool, without its database ([`pool`]).
 pub fn pool_options(cfg: &config::Cluster) -> sqlx::postgres::PgPoolOptions {
+    options(cfg, true)
+}
+
+/// `writes`: its connections go to a server that takes writes; the pool of a read replica cannot ask for that.
+fn options(cfg: &config::Cluster, writes: bool) -> sqlx::postgres::PgPoolOptions {
     // The other way round: a service whose host vanished in the middle of a transaction would keep its locks until the
     // database's kernel gives the connection up, by default after two hours. PgBouncer has settings of its own for that
     // (deploy/pgbouncer/pgbouncer.ini).
@@ -156,18 +178,11 @@ pub fn pool_options(cfg: &config::Cluster) -> sqlx::postgres::PgPoolOptions {
         // database time once the database is not next door (measured across hosts: docs/BENCHMARK.md, "Real
         // hosts"). A connection in steady use is alive; one idle for a while is still checked first.
         .test_before_acquire(false)
-        .before_acquire(|conn, meta| {
-            Box::pin(async move {
-                if meta.idle_for >= POOL_IDLE_CHECK {
-                    answered(PING, sqlx::Connection::ping(conn)).await?;
-                }
-                Ok(true)
-            })
+        .before_acquire(move |conn, meta| {
+            Box::pin(async move { Ok(meta.idle_for < POOL_IDLE_CHECK || usable(conn, writes).await?) })
         })
         // sqlx pings what comes back to the pool, however long that takes: a dead connection would keep its place.
-        .after_release(|conn, _| {
-            Box::pin(async move { answered(PING, sqlx::Connection::ping(conn)).await.map(|()| true) })
-        })
+        .after_release(move |conn, _| Box::pin(usable(conn, writes)))
         .after_connect(move |conn, _| {
             let told = told.clone();
             Box::pin(async move {
@@ -615,8 +630,8 @@ impl AppState {
             no_open_duties(&db, &cfg).await?;
         }
         let read_db = match &cfg.cluster.database_read_url {
-            Some(url) => pool(&url.0, &cfg.cluster).await?,
-            None => db.clone(),
+            Some(url) if service.reads_replica() => open(&url.0, options(&cfg.cluster, false)).await?,
+            _ => db.clone(),
         };
         let mut st = AppState::build(cfg, service, db, read_db)?;
         if st.cfg.validator_url.is_none() {
@@ -754,22 +769,35 @@ async fn healthz() -> &'static str {
     "ok"
 }
 
-/// Ready when not draining and the database, its read replica (when there is one) and, where used, the object
-/// store answer.
+/// `/readyz` answers within this time. Its query waits in the same queue for a connection as the requests: longer than the
+/// second that a probe waits by default, so the probes of deploy/k8s wait a little longer than this.
+pub const READY_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Ready when not draining and, in time, the database takes writes and its read replica (when the service uses one) and the
+/// object store (where used) answer.
 async fn readyz(State(st): State<AppState>) -> impl IntoResponse {
     if st.draining.load(std::sync::atomic::Ordering::Relaxed) {
         return (StatusCode::SERVICE_UNAVAILABLE, "draining");
     }
-    if sqlx::query("SELECT 1").execute(&st.db).await.is_err() {
-        return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable");
+    match tokio::time::timeout(READY_WITHIN, ready(&st)).await {
+        Ok(Ok(())) => (StatusCode::OK, "ready"),
+        Ok(Err(why)) => (StatusCode::SERVICE_UNAVAILABLE, why),
+        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "no answer in time"),
     }
-    if sqlx::query("SELECT 1").execute(&st.read_db).await.is_err() {
-        return (StatusCode::SERVICE_UNAVAILABLE, "read replica unavailable");
+}
+
+async fn ready(st: &AppState) -> Result<(), &'static str> {
+    let primary = async { usable(&mut *st.db.acquire().await?, true).await };
+    match primary.await {
+        Ok(true) => {}
+        Ok(false) => return Err("the database takes no writes"),
+        Err(_) => return Err("database unavailable"),
     }
-    if st.service != Service::Smp && st.blobs.ready().await.is_err() {
-        return (StatusCode::SERVICE_UNAVAILABLE, "object store unavailable");
+    sqlx::query("SELECT 1").execute(&st.read_db).await.map_err(|_| "read replica unavailable")?;
+    if st.service != Service::Smp {
+        st.blobs.ready().await.map_err(|_| "object store unavailable")?;
     }
-    (StatusCode::OK, "ready")
+    Ok(())
 }
 
 async fn metrics_text(State(st): State<AppState>) -> impl IntoResponse {

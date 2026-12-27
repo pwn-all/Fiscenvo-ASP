@@ -357,6 +357,125 @@ async fn a_pool_in_use_does_not_ping_before_each_query_and_checks_connections_le
     assert!(![pa, pb].contains(&qa) && ![pa, pb].contains(&qb), "new connections: {pa} {pb} -> {qa} {qb}");
 }
 
+/// A primary that comes back as a standby, or a name that leads to one for a moment. A database of its own that refuses writes
+/// to every new session does the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_a_failover_no_connection_stays_with_a_server_that_takes_no_writes() {
+    let Ok(url) = std::env::var(DIRECT_ENV).or_else(|_| std::env::var(DB_ENV)) else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let admin = sqlx::PgPool::connect(&url).await.unwrap();
+    let mut own = url::Url::parse(&url).unwrap();
+    let name = format!("{}_failover", own.path().trim_start_matches('/'));
+    own.set_path(&name);
+    let run = async |sql: String| sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&admin).await.unwrap();
+    run(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)")).await;
+    run(format!("CREATE DATABASE {name}")).await;
+    let cluster = fiscenvo_asp::config::Cluster { db_max_connections: 4, ..Default::default() };
+    let pool = fiscenvo_asp::pool(own.as_str(), &cluster).await.unwrap();
+    sqlx::query("CREATE TABLE t (n int)").execute(&pool).await.unwrap();
+    let (cert, key) = peppol::testpki::self_signed("POP000001");
+    let mut cfg = config(&cert, &key, "http://127.0.0.1:1/as4", "");
+    cfg.directory = fiscenvo_asp::config::Directory::Sml { zone: "test.local".into() };
+    let st = AppState::with_pool(cfg, pool.clone()).unwrap();
+    let (l, ops) = bind().await;
+    serve(l, fiscenvo_asp::ops_router(st));
+    let ready = format!("{ops}/readyz");
+    let write = async || sqlx::query("INSERT INTO t VALUES (1)").execute(&pool).await;
+    write().await.unwrap();
+    assert_eq!(status(&ready).await, Some((200, "ready".into())));
+
+    run(format!("ALTER DATABASE {name} SET default_transaction_read_only = on")).await;
+    run(format!("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{name}'")).await;
+    tokio::time::sleep(fiscenvo_asp::POOL_IDLE_CHECK).await;
+    // Every connection of the pool is one to that server now, in use while the name moves to the new primary.
+    let mut held = vec![];
+    for _ in 0..3 {
+        held.push(pool.acquire().await.unwrap());
+    }
+    let refused = write().await.unwrap_err();
+    assert!(fiscenvo_asp::error::db_unavailable(&refused) && refused.to_string().contains("read-only"), "{refused}");
+    assert_eq!(status(&ready).await, Some((503, "the database takes no writes".into())));
+    run(format!("ALTER DATABASE {name} RESET default_transaction_read_only")).await;
+    drop(held);
+    // They are looked at when they come back to the pool.
+    let mut in_a_row = 0;
+    for _ in 0..200 {
+        in_a_row = if write().await.is_ok() { in_a_row + 1 } else { 0 };
+        if in_a_row == 40 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(in_a_row, 40, "writes still meet the old server");
+    assert_eq!(status(&ready).await, Some((200, "ready".into())));
+    pool.close().await;
+    run(format!("DROP DATABASE {name} WITH (FORCE)")).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_services_that_read_from_the_replica_depend_on_it_and_it_need_not_take_writes() {
+    let env = need_db!(setup("svc_replica").await);
+    let mut cfg = (*env.st.cfg).clone();
+    cfg.database_url = url_for("svc_replica").unwrap().0;
+    cfg.cluster.database_read_url = Some(Secret("postgres://nobody@127.0.0.1:1/none".into()));
+    for service in [Service::Ap, Service::Worker, Service::Cli] {
+        let st = AppState::connect(cfg.clone(), service).await.unwrap_or_else(|e| panic!("{service:?}: {e}"));
+        let (l, ops) = bind().await;
+        serve(l, fiscenvo_asp::ops_router(st));
+        assert_eq!(status(&format!("{ops}/readyz")).await, Some((200, "ready".into())), "{service:?}");
+    }
+    if pgbouncer().is_some() {
+        return eprintln!("through PgBouncer a session has no options of its own, skipping");
+    }
+    let standby = format!("{}%20-c%20default_transaction_read_only%3Don", cfg.database_url);
+    cfg.cluster.database_read_url = Some(Secret(standby));
+    let st = AppState::connect(cfg, Service::Api).await.unwrap();
+    let session =
+        async || sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(&st.read_db).await.unwrap();
+    let first = session().await;
+    tokio::time::sleep(fiscenvo_asp::POOL_IDLE_CHECK + Duration::from_millis(200)).await;
+    assert_eq!(session().await, first, "its connections are kept");
+    let (l, ops) = bind().await;
+    serve(l, fiscenvo_asp::ops_router(st));
+    assert_eq!(status(&format!("{ops}/readyz")).await, Some((200, "ready".into())));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn readiness_waits_for_a_busy_database_and_answers_in_time_whatever_it_does() {
+    let env = need_db!(setup("svc_busy").await);
+    let cluster =
+        fiscenvo_asp::config::Cluster { db_max_connections: 1, pgbouncer: pgbouncer().is_some(), ..Default::default() };
+    let pool = fiscenvo_asp::pool(&url_for("svc_busy").unwrap().0, &cluster).await.unwrap();
+    let (l, ops) = bind().await;
+    serve(l, fiscenvo_asp::ops_router(AppState::with_pool((*env.st.cfg).clone(), pool.clone()).unwrap()));
+    let ask = || {
+        let url = format!("{ops}/readyz");
+        tokio::spawn(async move { reqwest::get(url).await.unwrap().status().as_u16() })
+    };
+    // Longer than the second that a probe waits by default.
+    let busy = pool.acquire().await.unwrap();
+    let asked = ask();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!asked.is_finished());
+    drop(busy);
+    assert_eq!(asked.await.unwrap(), 200);
+    let _busy = pool.acquire().await.unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(ask().await.unwrap(), 503);
+    let took = started.elapsed();
+    assert!(took < fiscenvo_asp::READY_WITHIN + Duration::from_secs(3), "{took:?}");
+    // The probes wait for that answer.
+    for service in ["api", "ap", "smp", "worker"] {
+        let file = format!("{}/../../deploy/k8s/{service}.yaml", env!("CARGO_MANIFEST_DIR"));
+        let text = std::fs::read_to_string(file).unwrap();
+        let probe = text.split_once("readinessProbe:").unwrap().1.split_once("volumeMounts:").unwrap().0;
+        let waits = probe.split_once("timeoutSeconds: ").unwrap().1.lines().next().unwrap();
+        assert!(waits.parse::<u64>().unwrap() > fiscenvo_asp::READY_WITHIN.as_secs(), "{service}: {waits}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn upgrading_from_0019_carries_over_suspensions_and_peer_refusals() {
     let db = need_db!(empty_db("svc_upgrade_0019").await);

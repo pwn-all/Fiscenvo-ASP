@@ -173,7 +173,7 @@ ASP_PROD_ENV_FILE=/etc/fiscenvo-asp/asp.env ASP_SECRETS_DIR=/etc/fiscenvo-asp/se
   seccomp `RuntimeDefault`, no service account token, startup/liveness (`/healthz`) and readiness (`/readyz`)
   probes on the ops port, requests and limits, spread over zones and nodes, `maxUnavailable: 0` rolling updates,
   `terminationGracePeriodSeconds: 90` (> 15 s delay + 60 s drain; the delay outlasts the readiness probe's
-  10 s to notice); each mounts only the certificates and keys its service uses (the AP private key is in `asp-ap`
+  12 s to notice); each mounts only the certificates and keys its service uses (the AP private key is in `asp-ap`
   and `asp-worker` pods only) and gets only its own secrets (the SMP no archive keys, pepper or object store);
   Secret files are mounted `root:65532` mode `0440` (`fsGroup` and `defaultMode`): production refuses a key
   every user can read, and Kubernetes' default (`0644`) is that. No `replicas` in the Deployments: the
@@ -280,7 +280,14 @@ to PostgreSQL itself (`fiscenvo-asp migrate` with the direct URL, or `DATABASE_D
 
 ## Database
 
-* One PostgreSQL primary (managed, UAE region), optionally a streaming replica for `DATABASE_READ_URL`.
+* One PostgreSQL primary (managed, UAE region), optionally a streaming replica for `DATABASE_READ_URL` (only `asp-api` and
+  `asp-smp` read from it; they are not ready without it).
+* **Replication for production has to be synchronous.** PostgreSQL's standbys are asynchronous by default: a failover then loses
+  the last transactions that the primary had confirmed. A client holds a `202` for an invoice that no longer exists, another
+  access point our signed receipt for one that its buyer never sees, and neither sends it again. Set
+  `synchronous_standby_names`, with two standbys for instance `ANY 1 (a, b)`, so that the loss of one does not stop the writes,
+  and leave `synchronous_commit` at `on`. Managed services call it Multi-AZ (Amazon RDS), zone-redundant high availability (Azure)
+  or regional availability (Cloud SQL); their additional read replicas are asynchronous, and none to fail over to.
 * PgBouncer in transaction mode in front of the services is supported and tested ("PgBouncer" above); `migrate`
   goes to the database directly.
 * Sizing: the sum of `DATABASE_MAX_CONNECTIONS` over all replicas (default 10 each) must fit PostgreSQL's (or
