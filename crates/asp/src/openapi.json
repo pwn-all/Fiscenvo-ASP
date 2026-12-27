@@ -103,11 +103,10 @@
         }
       },
       "before": {
-        "description": "`next_before` of the previous page (RFC 3339): items strictly older.",
+        "description": "`next_before` of the previous page, unchanged (RFC 3339): items strictly older.",
         "in": "query",
         "name": "before",
         "schema": {
-          "format": "date-time",
           "type": "string"
         }
       },
@@ -284,7 +283,7 @@
               }
             },
             "schema": {
-              "$ref": "json-document.schema.json"
+              "$ref": "#/components/schemas/JsonDocument"
             }
           },
           "application/xml": {
@@ -366,7 +365,7 @@
               "message": "before must be an RFC 3339 time"
             },
             "schema": {
-              "$ref": "#/components/schemas/Error"
+              "$ref": "#/components/schemas/ErrorResponse"
             }
           }
         },
@@ -413,7 +412,7 @@
               "message": "this Idempotency-Key was already used for a different document"
             },
             "schema": {
-              "$ref": "#/components/schemas/Error"
+              "$ref": "#/components/schemas/ErrorResponse"
             }
           }
         },
@@ -435,7 +434,7 @@
               "message": "this API key lacks the documents:write scope"
             },
             "schema": {
-              "$ref": "#/components/schemas/Error"
+              "$ref": "#/components/schemas/ErrorResponse"
             }
           }
         },
@@ -475,7 +474,7 @@
               "message": "internal error"
             },
             "schema": {
-              "$ref": "#/components/schemas/Error"
+              "$ref": "#/components/schemas/ErrorResponse"
             }
           }
         },
@@ -508,7 +507,7 @@
               "message": "not found"
             },
             "schema": {
-              "$ref": "#/components/schemas/Error"
+              "$ref": "#/components/schemas/ErrorResponse"
             }
           }
         },
@@ -594,7 +593,7 @@
               "message": "the body is 30000000 bytes; at most 20971520 are accepted"
             },
             "schema": {
-              "$ref": "#/components/schemas/Error"
+              "$ref": "#/components/schemas/ErrorResponse"
             }
           }
         },
@@ -616,7 +615,7 @@
               "message": "too many requests; retry in a minute"
             },
             "schema": {
-              "$ref": "#/components/schemas/Error"
+              "$ref": "#/components/schemas/ErrorResponse"
             }
           }
         },
@@ -660,7 +659,7 @@
               "message": "a valid API key is required"
             },
             "schema": {
-              "$ref": "#/components/schemas/Error"
+              "$ref": "#/components/schemas/ErrorResponse"
             }
           }
         },
@@ -682,7 +681,7 @@
               "message": "the service is temporarily unavailable; nothing was changed, retry later"
             },
             "schema": {
-              "$ref": "#/components/schemas/Error"
+              "$ref": "#/components/schemas/ErrorResponse"
             }
           },
           "text/plain": {
@@ -713,7 +712,7 @@
               "message": "Failed to deserialize the JSON body into the target type: missing field `name` at line 1 column 2"
             },
             "schema": {
-              "$ref": "#/components/schemas/Error"
+              "$ref": "#/components/schemas/ErrorResponse"
             }
           }
         },
@@ -735,7 +734,7 @@
               "message": "send the UBL document as application/xml, or the JSON document as application/json"
             },
             "schema": {
-              "$ref": "#/components/schemas/Error"
+              "$ref": "#/components/schemas/ErrorResponse"
             }
           }
         },
@@ -1201,7 +1200,6 @@
             "type": "array"
           },
           "next_before": {
-            "format": "date-time",
             "type": [
               "string",
               "null"
@@ -1579,7 +1577,6 @@
           },
           "next_before": {
             "description": "The `created_at` of the last item; `null` on an empty page.",
-            "format": "date-time",
             "type": [
               "string",
               "null"
@@ -1633,7 +1630,8 @@
             "type": "string"
           },
           "type": {
-            "const": "document.received"
+            "const": "document.received",
+            "type": "string"
           }
         },
         "required": [
@@ -1699,7 +1697,8 @@
             "type": "string"
           },
           "type": {
-            "const": "document.updated"
+            "const": "document.updated",
+            "type": "string"
           }
         },
         "required": [
@@ -1710,7 +1709,7 @@
         ],
         "type": "object"
       },
-      "Error": {
+      "ErrorResponse": {
         "properties": {
           "error": {
             "description": "A stable code; see \"Errors\" above.",
@@ -1800,6 +1799,981 @@
         ],
         "type": "object"
       },
+      "JsonDocument": {
+        "additionalProperties": false,
+        "description": "POST /v1/documents and POST /v1/validate with Content-Type: application/json. Unknown fields, duplicate keys and blank strings are refused. Amounts are decimal strings or JSON numbers in plain notation; they are never read through a float. See docs/JSON-INVOICES.md.",
+        "properties": {
+          "accounting_cost": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-019 buyer accounting reference."
+          },
+          "allowances": {
+            "description": "IBG-20 document level allowances.",
+            "items": {
+              "$ref": "#/components/schemas/JsonDocumentAdjustment"
+            },
+            "type": "array"
+          },
+          "attachments": {
+            "description": "IBG-24 supporting documents.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "content": {
+                  "contentEncoding": "base64",
+                  "description": "IBT-125 the file, base64.",
+                  "type": "string"
+                },
+                "description": {
+                  "$ref": "#/components/schemas/JsonDocumentText",
+                  "description": "IBT-123."
+                },
+                "filename": {
+                  "$ref": "#/components/schemas/JsonDocumentText",
+                  "description": "IBT-125-2, with content."
+                },
+                "id": {
+                  "$ref": "#/components/schemas/JsonDocumentText",
+                  "description": "IBT-122."
+                },
+                "mime_code": {
+                  "$ref": "#/components/schemas/JsonDocumentText",
+                  "description": "IBT-125-1, with content: application/pdf, image/png, image/jpeg, text/csv, application/xml, .xlsx or .ods types."
+                },
+                "uri": {
+                  "$ref": "#/components/schemas/JsonDocumentText",
+                  "description": "IBT-124; either uri or content."
+                }
+              },
+              "required": [
+                "id"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "beneficiary_id": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "BTAE-01 beneficiary ID (free trade zone)."
+          },
+          "billing_period": {
+            "additionalProperties": false,
+            "description": "IBG-14.",
+            "properties": {
+              "end_date": {
+                "$ref": "#/components/schemas/JsonDocumentDate",
+                "description": "IBT-074."
+              },
+              "frequency": {
+                "$ref": "#/components/schemas/JsonDocumentText",
+                "description": "IBT-008 frequency of billing: DLY, WKY, Q15, MTH, Q45, Q60, QTR, YRL, HYR or OTH."
+              },
+              "start_date": {
+                "$ref": "#/components/schemas/JsonDocumentDate",
+                "description": "IBT-073."
+              }
+            },
+            "type": "object"
+          },
+          "buyer": {
+            "$ref": "#/components/schemas/JsonDocumentParty",
+            "description": "IBG-07."
+          },
+          "buyer_reference": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-010."
+          },
+          "charges": {
+            "description": "IBG-21 document level charges.",
+            "items": {
+              "$ref": "#/components/schemas/JsonDocumentAdjustment"
+            },
+            "type": "array"
+          },
+          "contract_reference": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-012."
+          },
+          "contract_value": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "BTAE-05 contract value (text); needs contract_reference."
+          },
+          "credit_note_reasons": {
+            "description": "BTAE-03 credit note reason codes (one in PINT AE 1.0.5), credit notes only.",
+            "items": {
+              "$ref": "#/components/schemas/JsonDocumentText"
+            },
+            "type": "array"
+          },
+          "currency": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-005 ISO 4217 code, such as AED or USD."
+          },
+          "customs_reference": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "BTAE-21 customs reference number (exports)."
+          },
+          "delivery": {
+            "additionalProperties": false,
+            "description": "IBG-13.",
+            "properties": {
+              "address": {
+                "$ref": "#/components/schemas/JsonDocumentAddress",
+                "description": "IBG-15 deliver-to address."
+              },
+              "date": {
+                "$ref": "#/components/schemas/JsonDocumentDate",
+                "description": "IBT-072 actual delivery date."
+              },
+              "incoterms": {
+                "$ref": "#/components/schemas/JsonDocumentText",
+                "description": "BTAE-22."
+              },
+              "location": {
+                "$ref": "#/components/schemas/JsonDocumentIdentifier",
+                "description": "IBT-071."
+              },
+              "party_id": {
+                "$ref": "#/components/schemas/JsonDocumentText",
+                "description": "BTAE-23 deliver-to party TRN or TIN."
+              },
+              "party_name": {
+                "$ref": "#/components/schemas/JsonDocumentText",
+                "description": "IBT-070."
+              }
+            },
+            "type": "object"
+          },
+          "despatch_advice_reference": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-016."
+          },
+          "due_date": {
+            "$ref": "#/components/schemas/JsonDocumentDate",
+            "description": "IBT-009, invoices only."
+          },
+          "exchange_rate": {
+            "$ref": "#/components/schemas/JsonDocumentNumber",
+            "description": "BTAE-04 AED per unit of the currency; required when the currency is not AED (at most 6 decimals)."
+          },
+          "invoiced_object": {
+            "$ref": "#/components/schemas/JsonDocumentIdentifier",
+            "description": "IBT-018 (scheme from UNCL 1153)."
+          },
+          "issue_date": {
+            "$ref": "#/components/schemas/JsonDocumentDate",
+            "description": "IBT-002."
+          },
+          "issue_time": {
+            "$ref": "#/components/schemas/JsonDocumentTime",
+            "description": "IBT-168."
+          },
+          "kind": {
+            "description": "Tax invoice (380) or tax credit note (381); with self_billing 389/261, with out_of_scope 480/81.",
+            "enum": [
+              "invoice",
+              "credit_note"
+            ]
+          },
+          "lines": {
+            "description": "IBG-25.",
+            "items": {
+              "$ref": "#/components/schemas/JsonDocumentLine"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "note": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-022."
+          },
+          "number": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-001 invoice or credit note number."
+          },
+          "order_reference": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-013 purchase order."
+          },
+          "out_of_scope": {
+            "default": false,
+            "description": "Commercial document out of scope of VAT (480 / 81).",
+            "type": "boolean"
+          },
+          "paid_amount": {
+            "$ref": "#/components/schemas/JsonDocumentMoney",
+            "description": "IBT-113 amount already paid."
+          },
+          "payee": {
+            "additionalProperties": false,
+            "description": "IBG-10 payee other than the seller (factoring).",
+            "properties": {
+              "identifier": {
+                "$ref": "#/components/schemas/JsonDocumentIdentifier",
+                "description": "IBT-060."
+              },
+              "legal_registration_id": {
+                "$ref": "#/components/schemas/JsonDocumentText",
+                "description": "IBT-061."
+              },
+              "name": {
+                "$ref": "#/components/schemas/JsonDocumentText",
+                "description": "IBT-059."
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          },
+          "payment_means": {
+            "description": "IBG-16.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "account": {
+                  "additionalProperties": false,
+                  "description": "IBG-17 credit transfer account.",
+                  "properties": {
+                    "branch": {
+                      "$ref": "#/components/schemas/JsonDocumentText",
+                      "description": "IBT-086 BIC."
+                    },
+                    "id": {
+                      "$ref": "#/components/schemas/JsonDocumentText",
+                      "description": "IBT-084 IBAN or account number."
+                    },
+                    "name": {
+                      "$ref": "#/components/schemas/JsonDocumentText",
+                      "description": "IBT-085."
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ],
+                  "type": "object"
+                },
+                "card": {
+                  "additionalProperties": false,
+                  "description": "IBG-18 payment card (masked).",
+                  "properties": {
+                    "holder": {
+                      "$ref": "#/components/schemas/JsonDocumentText",
+                      "description": "IBT-088."
+                    },
+                    "network": {
+                      "$ref": "#/components/schemas/JsonDocumentText",
+                      "description": "Card network, such as VISA."
+                    },
+                    "number": {
+                      "$ref": "#/components/schemas/JsonDocumentText",
+                      "description": "IBT-087 last digits only."
+                    }
+                  },
+                  "required": [
+                    "number",
+                    "network"
+                  ],
+                  "type": "object"
+                },
+                "code": {
+                  "$ref": "#/components/schemas/JsonDocumentText",
+                  "description": "IBT-081 UNCL 4461 code, such as 30 (credit transfer)."
+                },
+                "mandate": {
+                  "additionalProperties": false,
+                  "description": "IBG-19 direct debit mandate.",
+                  "properties": {
+                    "id": {
+                      "$ref": "#/components/schemas/JsonDocumentText",
+                      "description": "IBT-089."
+                    },
+                    "payer_account": {
+                      "$ref": "#/components/schemas/JsonDocumentText",
+                      "description": "IBT-091."
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ],
+                  "type": "object"
+                },
+                "name": {
+                  "$ref": "#/components/schemas/JsonDocumentText",
+                  "description": "IBT-082."
+                },
+                "payment_id": {
+                  "$ref": "#/components/schemas/JsonDocumentText",
+                  "description": "IBT-083 remittance information."
+                }
+              },
+              "required": [
+                "code"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "payment_terms": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-020."
+          },
+          "preceding_invoices": {
+            "description": "IBG-03 the invoices a credit note corrects.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "issue_date": {
+                  "$ref": "#/components/schemas/JsonDocumentDate",
+                  "description": "IBT-026."
+                },
+                "number": {
+                  "$ref": "#/components/schemas/JsonDocumentText",
+                  "description": "IBT-025."
+                }
+              },
+              "required": [
+                "number"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "principal_id": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "BTAE-14 principal ID, a TRN (disclosed agent billing)."
+          },
+          "project_reference": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-011."
+          },
+          "receipt_advice_reference": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-015."
+          },
+          "rounding_amount": {
+            "$ref": "#/components/schemas/JsonDocumentMoney",
+            "description": "IBT-114 added to the amount due."
+          },
+          "sales_order_reference": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-014; needs order_reference."
+          },
+          "self_billing": {
+            "default": false,
+            "description": "Self-billed document (PINT AE Self-Billing): the buyer issues it.",
+            "type": "boolean"
+          },
+          "seller": {
+            "$ref": "#/components/schemas/JsonDocumentParty",
+            "description": "IBG-04."
+          },
+          "tax_point_date": {
+            "$ref": "#/components/schemas/JsonDocumentDate",
+            "description": "IBT-007 date of supply, when it differs from the issue date (invoices only)."
+          },
+          "tax_representative": {
+            "additionalProperties": false,
+            "description": "IBG-11 seller tax representative.",
+            "properties": {
+              "address": {
+                "$ref": "#/components/schemas/JsonDocumentAddress",
+                "description": "IBG-12."
+              },
+              "name": {
+                "$ref": "#/components/schemas/JsonDocumentText",
+                "description": "IBT-062."
+              },
+              "trn": {
+                "$ref": "#/components/schemas/JsonDocumentText",
+                "description": "IBT-063."
+              }
+            },
+            "required": [
+              "name",
+              "trn",
+              "address"
+            ],
+            "type": "object"
+          },
+          "tender_reference": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-017."
+          },
+          "totals": {
+            "$ref": "#/components/schemas/JsonDocumentTotals",
+            "description": "Optional: every total given must equal ours (422 with the expected value otherwise)."
+          },
+          "transaction_type": {
+            "description": "BTAE-02 special transaction types that apply (none: a standard document).",
+            "items": {
+              "enum": [
+                "free_trade_zone",
+                "deemed_supply",
+                "margin_scheme",
+                "summary_invoice",
+                "continuous_supply",
+                "disclosed_agent_billing",
+                "ecommerce",
+                "exports"
+              ]
+            },
+            "type": "array"
+          },
+          "uuid": {
+            "description": "BTAE-07. Optional: derived from the issuer endpoint, kind and number when left out.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "number",
+          "issue_date",
+          "currency",
+          "seller",
+          "buyer",
+          "lines"
+        ],
+        "title": "Fiscenvo-ASP JSON document (PINT AE invoice or credit note)",
+        "type": "object"
+      },
+      "JsonDocumentAddress": {
+        "additionalProperties": false,
+        "properties": {
+          "additional_street": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-036."
+          },
+          "city": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-037. Required for the seller and buyer."
+          },
+          "country": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-040, ISO 3166-1 alpha-2 (AE)."
+          },
+          "line": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-162, one more address line."
+          },
+          "postal_code": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-038."
+          },
+          "street": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-035 (and the same term of the other addresses). PINT AE requires it for the seller and buyer."
+          },
+          "subdivision": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-039; for an AE address the emirate: AUH, DXB, SHJ, UAQ, FUJ, AJM or RAK. Required for the seller and buyer."
+          }
+        },
+        "required": [
+          "country"
+        ],
+        "type": "object"
+      },
+      "JsonDocumentAdjustment": {
+        "additionalProperties": false,
+        "properties": {
+          "amount": {
+            "$ref": "#/components/schemas/JsonDocumentMoney",
+            "description": "The amount; or leave it out and give base_amount and percent."
+          },
+          "base_amount": {
+            "$ref": "#/components/schemas/JsonDocumentMoney",
+            "description": "IBT-093/100/137/142 base for percent."
+          },
+          "percent": {
+            "$ref": "#/components/schemas/JsonDocumentNumber",
+            "description": "IBT-094/101/138/143 percentage of base_amount."
+          },
+          "reason": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "Reason text (this or reason_code is required)."
+          },
+          "reason_code": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "Reason code: UNCL 5189 for allowances (95 discount, …), UNCL 7161 for charges (FC freight, …)."
+          },
+          "vat": {
+            "$ref": "#/components/schemas/JsonDocumentVat",
+            "description": "The VAT category of a document level allowance or charge."
+          }
+        },
+        "required": [
+          "vat"
+        ],
+        "type": "object"
+      },
+      "JsonDocumentDate": {
+        "description": "YYYY-MM-DD.",
+        "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+        "type": "string"
+      },
+      "JsonDocumentIdentifier": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "The identifier."
+          },
+          "scheme": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "Its scheme: an ISO 6523 ICD (0088 GLN, 0160 GTIN, …) or the code list the field names."
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "JsonDocumentItem": {
+        "additionalProperties": false,
+        "properties": {
+          "batch_number": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "BTAE-24."
+          },
+          "buyers_id": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-156."
+          },
+          "classifications": {
+            "description": "IBT-158.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "code": {
+                  "$ref": "#/components/schemas/JsonDocumentText",
+                  "description": "The classification code."
+                },
+                "list_id": {
+                  "$ref": "#/components/schemas/JsonDocumentText",
+                  "description": "UNCL 7143 list: HS (customs tariff) is what PINT AE asks for goods."
+                },
+                "list_version": {
+                  "$ref": "#/components/schemas/JsonDocumentText",
+                  "description": "The list version."
+                }
+              },
+              "required": [
+                "code",
+                "list_id"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "description": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-154 (PINT AE requires it)."
+          },
+          "name": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-153."
+          },
+          "nature_code": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "BTAE-09 type of goods or services under reverse charge."
+          },
+          "origin_country": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-159."
+          },
+          "properties": {
+            "description": "IBG-32.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "$ref": "#/components/schemas/JsonDocumentText",
+                  "description": "IBT-160."
+                },
+                "value": {
+                  "$ref": "#/components/schemas/JsonDocumentText",
+                  "description": "IBT-161."
+                }
+              },
+              "required": [
+                "name",
+                "value"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "sellers_id": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-155."
+          },
+          "service_accounting_code": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "BTAE-17."
+          },
+          "standard_id": {
+            "$ref": "#/components/schemas/JsonDocumentIdentifier",
+            "description": "IBT-157 (scheme 0160 for a GTIN)."
+          },
+          "type": {
+            "description": "BTAE-13 goods, services or both.",
+            "enum": [
+              "G",
+              "S",
+              "B"
+            ]
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "JsonDocumentLine": {
+        "additionalProperties": false,
+        "properties": {
+          "accounting_cost": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-133."
+          },
+          "allowances": {
+            "description": "IBG-27.",
+            "items": {
+              "$ref": "#/components/schemas/JsonDocumentLineAdjustment"
+            },
+            "type": "array"
+          },
+          "base_quantity": {
+            "$ref": "#/components/schemas/JsonDocumentNumber",
+            "description": "IBT-149, default 1."
+          },
+          "charges": {
+            "description": "IBG-28.",
+            "items": {
+              "$ref": "#/components/schemas/JsonDocumentLineAdjustment"
+            },
+            "type": "array"
+          },
+          "gross_price": {
+            "$ref": "#/components/schemas/JsonDocumentNumber",
+            "description": "IBT-148, default the price."
+          },
+          "id": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-126; the position (1, 2, …) when left out."
+          },
+          "item": {
+            "$ref": "#/components/schemas/JsonDocumentItem",
+            "description": "IBG-31 the item."
+          },
+          "net_amount": {
+            "$ref": "#/components/schemas/JsonDocumentMoney",
+            "description": "IBT-131 optional check: must equal ours."
+          },
+          "note": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-127."
+          },
+          "order_line_reference": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-132."
+          },
+          "period": {
+            "additionalProperties": false,
+            "description": "IBG-26 line period: start_date, end_date or both.",
+            "properties": {
+              "end_date": {
+                "$ref": "#/components/schemas/JsonDocumentDate",
+                "description": "IBT-135."
+              },
+              "start_date": {
+                "$ref": "#/components/schemas/JsonDocumentDate",
+                "description": "IBT-134."
+              }
+            },
+            "type": "object"
+          },
+          "price": {
+            "$ref": "#/components/schemas/JsonDocumentNumber",
+            "description": "IBT-146 net price."
+          },
+          "quantity": {
+            "$ref": "#/components/schemas/JsonDocumentNumber",
+            "description": "IBT-129."
+          },
+          "unit_code": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-130 UN/ECE Rec 20/21 code, such as C62, H87, HUR."
+          },
+          "vat": {
+            "$ref": "#/components/schemas/JsonDocumentVat",
+            "description": "IBG-30."
+          }
+        },
+        "required": [
+          "quantity",
+          "unit_code",
+          "price",
+          "item",
+          "vat"
+        ],
+        "type": "object"
+      },
+      "JsonDocumentLineAdjustment": {
+        "additionalProperties": false,
+        "properties": {
+          "amount": {
+            "$ref": "#/components/schemas/JsonDocumentMoney",
+            "description": "The amount; or leave it out and give base_amount and percent."
+          },
+          "base_amount": {
+            "$ref": "#/components/schemas/JsonDocumentMoney",
+            "description": "IBT-093/100/137/142 base for percent."
+          },
+          "percent": {
+            "$ref": "#/components/schemas/JsonDocumentNumber",
+            "description": "IBT-094/101/138/143 percentage of base_amount."
+          },
+          "reason": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "Reason text (this or reason_code is required)."
+          },
+          "reason_code": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "Reason code: UNCL 5189 for allowances (95 discount, …), UNCL 7161 for charges (FC freight, …)."
+          }
+        },
+        "type": "object"
+      },
+      "JsonDocumentMoney": {
+        "description": "Decimal, at most 2 decimal places (trailing zeros aside), plain notation.",
+        "pattern": "^-?[0-9]+(\\.[0-9]+)?$",
+        "type": [
+          "string",
+          "number"
+        ]
+      },
+      "JsonDocumentNumber": {
+        "description": "Decimal, at most 10 decimal places, plain notation.",
+        "pattern": "^-?[0-9]+(\\.[0-9]+)?$",
+        "type": [
+          "string",
+          "number"
+        ]
+      },
+      "JsonDocumentParty": {
+        "additionalProperties": false,
+        "properties": {
+          "address": {
+            "$ref": "#/components/schemas/JsonDocumentAddress",
+            "description": "IBG-05 / IBG-08."
+          },
+          "contact": {
+            "additionalProperties": false,
+            "description": "IBG-06 / IBG-09; at least one of its fields.",
+            "properties": {
+              "email": {
+                "$ref": "#/components/schemas/JsonDocumentText",
+                "description": "IBT-043."
+              },
+              "name": {
+                "$ref": "#/components/schemas/JsonDocumentText",
+                "description": "IBT-041 contact name."
+              },
+              "telephone": {
+                "$ref": "#/components/schemas/JsonDocumentText",
+                "description": "IBT-042."
+              }
+            },
+            "type": "object"
+          },
+          "endpoint": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-034 / IBT-049 scheme:identifier, such as 0235:1001234567."
+          },
+          "identifiers": {
+            "description": "IBT-029 / IBT-046.",
+            "items": {
+              "$ref": "#/components/schemas/JsonDocumentIdentifier"
+            },
+            "type": "array"
+          },
+          "legal_form": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-033."
+          },
+          "legal_registration": {
+            "additionalProperties": false,
+            "description": "IBT-030 / IBT-047 commercial registration (BTAE-15/16 type, BTAE-11/12 authority).",
+            "properties": {
+              "authority": {
+                "$ref": "#/components/schemas/JsonDocumentText",
+                "description": "BTAE-12 / BTAE-11 issuing authority (TL); BTAE-18 / BTAE-19 passport country (PAS)."
+              },
+              "id": {
+                "$ref": "#/components/schemas/JsonDocumentText",
+                "description": "IBT-030 / IBT-047."
+              },
+              "type": {
+                "$ref": "#/components/schemas/JsonDocumentText",
+                "description": "BTAE-15 / BTAE-16: TL, EID, PAS or CD."
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "type": "object"
+          },
+          "name": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-027 / IBT-044 legal name."
+          },
+          "tin": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-032 tax identification number (10 digits)."
+          },
+          "trade_name": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-028 / IBT-045."
+          },
+          "trn": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "IBT-031 / IBT-048 VAT registration number (15 digits)."
+          }
+        },
+        "required": [
+          "name",
+          "endpoint",
+          "address"
+        ],
+        "type": "object"
+      },
+      "JsonDocumentText": {
+        "description": "Trimmed; no control characters other than tab and line breaks.",
+        "maxLength": 4000,
+        "minLength": 1,
+        "pattern": "\\S",
+        "type": "string"
+      },
+      "JsonDocumentTime": {
+        "description": "HH:MM:SS with an optional zone.",
+        "pattern": "^[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})?$",
+        "type": "string"
+      },
+      "JsonDocumentTotals": {
+        "additionalProperties": false,
+        "properties": {
+          "allowance_total": {
+            "$ref": "#/components/schemas/JsonDocumentMoney",
+            "description": "IBT-107."
+          },
+          "amount_due": {
+            "$ref": "#/components/schemas/JsonDocumentMoney",
+            "description": "IBT-115."
+          },
+          "charge_total": {
+            "$ref": "#/components/schemas/JsonDocumentMoney",
+            "description": "IBT-108."
+          },
+          "line_total": {
+            "$ref": "#/components/schemas/JsonDocumentMoney",
+            "description": "IBT-106."
+          },
+          "total_with_vat": {
+            "$ref": "#/components/schemas/JsonDocumentMoney",
+            "description": "IBT-112."
+          },
+          "total_with_vat_aed": {
+            "$ref": "#/components/schemas/JsonDocumentMoney",
+            "description": "BTAE-20 (another currency only)."
+          },
+          "total_without_vat": {
+            "$ref": "#/components/schemas/JsonDocumentMoney",
+            "description": "IBT-109."
+          },
+          "vat_breakdown": {
+            "description": "IBG-23: when given, the same groups as ours.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "category": {
+                  "description": "The category.",
+                  "enum": [
+                    "S",
+                    "Z",
+                    "E",
+                    "O",
+                    "AE",
+                    "N"
+                  ]
+                },
+                "rate": {
+                  "$ref": "#/components/schemas/JsonDocumentNumber",
+                  "description": "The rate (S, Z, AE, N)."
+                },
+                "tax_amount": {
+                  "$ref": "#/components/schemas/JsonDocumentMoney",
+                  "description": "IBT-117."
+                },
+                "taxable_amount": {
+                  "$ref": "#/components/schemas/JsonDocumentMoney",
+                  "description": "IBT-116."
+                }
+              },
+              "required": [
+                "category",
+                "taxable_amount",
+                "tax_amount"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "vat_total": {
+            "$ref": "#/components/schemas/JsonDocumentMoney",
+            "description": "IBT-110."
+          },
+          "vat_total_aed": {
+            "$ref": "#/components/schemas/JsonDocumentMoney",
+            "description": "IBT-111 (another currency only)."
+          }
+        },
+        "type": "object"
+      },
+      "JsonDocumentVat": {
+        "additionalProperties": false,
+        "properties": {
+          "category": {
+            "description": "S standard, Z zero rated, E exempt, O outside the scope, AE reverse charge, N standard rate additional VAT (profit margin scheme).",
+            "enum": [
+              "S",
+              "Z",
+              "E",
+              "O",
+              "AE",
+              "N"
+            ]
+          },
+          "exemption_reason": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "Text of the exemption reason."
+          },
+          "exemption_reason_code": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "Required for E (PINT AE ibr-167-ae, ibr-168-ae, ibr-169-ae)."
+          },
+          "rate": {
+            "$ref": "#/components/schemas/JsonDocumentNumber",
+            "description": "Percent. S: 5. Z: 0 (filled in when left out). AE and N: the rate. E and O on a line: none."
+          }
+        },
+        "required": [
+          "category"
+        ],
+        "type": "object"
+      },
       "KeyCreatedEvent": {
         "properties": {
           "created_at": {
@@ -1834,7 +2808,8 @@
             "type": "string"
           },
           "type": {
-            "const": "key.created"
+            "const": "key.created",
+            "type": "string"
           }
         },
         "required": [
@@ -1942,7 +2917,8 @@
             "type": "string"
           },
           "type": {
-            "const": "key.revoked"
+            "const": "key.revoked",
+            "type": "string"
           }
         },
         "required": [
@@ -2025,8 +3001,7 @@
             "type": "string"
           },
           "sandbox": {
-            "const": true,
-            "description": "Sandbox keys only; the answer is simulated.",
+            "description": "Sandbox keys only, always `true`; the answer is simulated.",
             "type": "boolean"
           },
           "smp": {
@@ -2329,7 +3304,8 @@
             "type": "string"
           },
           "type": {
-            "const": "participant.rejected"
+            "const": "participant.rejected",
+            "type": "string"
           }
         },
         "required": [
@@ -2594,7 +3570,8 @@
             "type": "string"
           },
           "type": {
-            "const": "quota.reached"
+            "const": "quota.reached",
+            "type": "string"
           }
         },
         "required": [
@@ -2925,7 +3902,7 @@
             "description": "JSON documents only. Our totals; `null` when the document could not be read.",
             "oneOf": [
               {
-                "$ref": "json-document.schema.json#/$defs/totals"
+                "$ref": "#/components/schemas/JsonDocumentTotals"
               },
               {
                 "type": "null"
@@ -3026,7 +4003,8 @@
             "type": "string"
           },
           "type": {
-            "const": "webhook.test"
+            "const": "webhook.test",
+            "type": "string"
           }
         },
         "required": [
@@ -3053,27 +4031,24 @@
     },
     "securitySchemes": {
       "clientKey": {
-        "bearerFormat": "fasp_<key id>_<secret>",
-        "description": "A production client key, for one company. Created by the operator (`fiscenvo-asp key-create`) or by the company's partner.",
+        "description": "A production client key, `fasp_<key id>_<secret>`, for one company. Created by the operator (`fiscenvo-asp key-create`) or by the company's partner.",
         "scheme": "bearer",
         "type": "http"
       },
       "partnerKey": {
-        "bearerFormat": "fasp_partner_<key id>_<secret>",
-        "description": "A partner key, for `/v1/partner/*` only. Created by the operator (`fiscenvo-asp partner-key-create`).",
+        "description": "A partner key, `fasp_partner_<key id>_<secret>`, for `/v1/partner/*` only. Created by the operator (`fiscenvo-asp partner-key-create`).",
         "scheme": "bearer",
         "type": "http"
       },
       "sandboxKey": {
-        "bearerFormat": "fasp_test_<key id>_<secret>",
-        "description": "A sandbox client key, for one sandbox company: the client API on a simulated network. Created by the operator or by the company's partner.",
+        "description": "A sandbox client key, `fasp_test_<key id>_<secret>`, for one sandbox company: the client API on a simulated network. Created by the operator or by the company's partner.",
         "scheme": "bearer",
         "type": "http"
       }
     }
   },
   "info": {
-    "description": "The HTTP API of Fiscenvo-ASP, the software of an e-invoicing service provider. Client software submits invoices and\ncredit notes: UBL 2.1 of any `Specification` that the service exchanges, or a JSON document from which it writes a\nPINT AE one. The service validates them, sends them over Peppol, gives the tax authority what the country asks for\n(in the UAE a report of each document to the FTA), and receives documents for the client's Peppol participants.\nPartners (ERP and accounting vendors) manage their client companies under `/v1/partner`. A sandbox company runs the\nsame calls on a simulated network.\n\nThis document is the reference for every operation, answer and webhook. The guides are in the repository's\n`docs/` directory: `API.md` (overview and a first call), `CONNECTING.md`, `JSON-INVOICES.md`, `PARTNERS.md`\nand `SANDBOX.md`. The service serves this document at `GET /v1/openapi.json`.\n\n## Authentication\n\nEvery call except the three public ones (`/healthz`, `/v1/openapi.json`, `/v1/json-document.schema.json`)\nneeds `Authorization: Bearer <key>`. There are three kinds of key, told apart by their prefix. Each works only\nwhere it belongs; a key of another kind, a wrong or revoked key, or a key of a suspended company all get the\nsame `401`.\n\n| Key | Prefix | Works on |\n| --- | ------ | -------- |\n| Production client key | `fasp_` | the client API, for one production company |\n| Sandbox client key | `fasp_test_` | the client API, for one sandbox company |\n| Partner key | `fasp_partner_` | `/v1/partner/*` only |\n\nA key is `<prefix><key id>_<secret>`: a 12-character hex key id and a 64-character hex secret. Keys are shown\nonce and kept only as a keyed hash.\n\nClient key scopes: `documents:write`, `documents:read`, `participants:write`, `participants:read`,\n`webhooks:write`, `archive:read`. Partner key scopes: `clients:read`, `clients:write`, `keys:write`,\n`webhooks:write`. Each operation lists the scope it needs; a key without it gets `403`.\n\n## Errors\n\nErrors are JSON: `{\"error\": \"<code>\", \"message\": \"<text>\"}`. A JSON document refused before any UBL exists\nadds `errors`, one entry per problem. Malformed bodies and query strings get the same format. In a request\nbody, an optional field set to `null` is the same as leaving it out.\n\n| `error` | Status | Meaning |\n| ------- | ------ | ------- |\n| `bad_request` | 400, 422 | A malformed value, query string or body. `422` when a JSON body is well-formed but not the expected object (a missing or unknown field, a wrong type). |\n| `unauthorized` | 401 | No key, or a key that does not work here. Always the same answer. |\n| `forbidden` | 403 | The key lacks the scope, or the account may not do this. |\n| `not_found` | 404 | No such resource in this account (another account's resources too). |\n| `conflict` | 409 | The request conflicts with what is stored. |\n| `payload_too_large` | 413 | The body is over its limit. Not worth retrying. |\n| `unsupported_media_type` | 415 | Another `Content-Type` than the call takes. |\n| `invalid_document` | 422 | A JSON document that cannot become UBL, or a simulated inbound document that cannot be read. Nothing was stored. |\n| `rate_limited` | 429 | Over the key's per-minute limit, or too many requests in progress. |\n| `quota_exceeded` | 429 | A sandbox company stored its daily number of documents. |\n| `internal` | 500 | An unexpected failure. Quote `X-Request-Id`. |\n| `lookup_failed` | 502 | The Peppol SML, a receiver's SMP or a revocation service did not answer. |\n| `unavailable`, `storage_unavailable`, `validation_unavailable` | 503 | A dependency is down (the database, the document store, the validation service), or the official rules gave no verdict. Repeat the request with the same key and body: when the database failed at the last moment it may have been stored. |\n\nThe listener's own refusals are plain text, not JSON: `503` when the service has too many requests or too\nmuch request data at once, and `408` when a request takes longer than `REQUEST_TIMEOUT_SECS` or its body stops\narriving on the way. Every `503` and `408` carries `Retry-After`. An unknown path or method gets `404` or `405` without a body.\n\n## Limits\n\n* Requests per key per minute, across every replica: `RATE_LIMIT_PER_MINUTE` for production client keys\n  (default 600), `SANDBOX_RATE_LIMIT_PER_MINUTE` for sandbox keys (default 120),\n  `PARTNER_RATE_LIMIT_PER_MINUTE` for partner keys (default 300). Over it: `429 rate_limited`, without\n  `Retry-After`; wait and retry.\n* Requests of one company (or one partner) in progress at once: `CLIENT_MAX_CONCURRENT` (default 32); more get\n  `429 rate_limited`.\n* A sandbox company stores at most `SANDBOX_DAILY_DOCUMENTS` documents in any 24 hours (default 1000; `429\n  quota_exceeded`).\n* Bodies: documents up to `MAX_DOCUMENT_BYTES` (default 20 MiB), every other body up to 64 KiB; a larger one\n  gets `413`.\n\n## Request ids and tracing\n\nEvery answer carries `X-Request-Id` (the trace id) and a W3C `traceparent`. Send your own `traceparent` to\njoin our trace. Quote the request id when you report a problem.\n\n## Idempotency\n\n`POST /v1/documents` and `POST /v1/sandbox/inbound` take an `Idempotency-Key` header. A repeat with the same\nkey and body returns the document the first request stored (`200`; `422` with it when it is rejected by then); the\nsame key with another body or other query parameters is `409`. (The simulated inbound call answers `200` to every\nrepeat.)\nRepeat a request after a timeout, a broken connection, a `408`, a `503` or a `502`/`504` from a load balancer with\nthe same key and body. Other `4xx` answers are final, but for `429` and the `409` of a correction that comes too early\n(its message says what it waits for).\n\n## Pages\n\nLists are pages with a cursor. Documents and webhook deliveries are newest first: pass `next_before` and\n`next_before_id` of one page as `before` and `before_id` for the next. A partner's clients are oldest first:\npass `next_after` as `after`. A page with fewer items than `limit` is the last one.\n\n## Not part of this API\n\nThe Peppol protocol endpoints are for other access points and the Peppol network, not for client software:\nthe access point's AS4 endpoints (`POST /as4`, and `POST /edelivery/as4` for partners outside Peppol, on a listener of\ntheir own) and the SMP (`GET /{participant}` and\n`GET /{participant}/services/{document type}`, on its own listener). Health, readiness and metrics\n(`/healthz`, `/readyz`, `/metrics`) are on an internal listener. See `docs/ARCHITECTURE.md`,\n`docs/CONFIGURATION.md` and `docs/OPERATIONS.md` in the repository.\n",
+    "description": "The HTTP API of Fiscenvo-ASP, the software of an e-invoicing service provider. Client software submits invoices and\ncredit notes: UBL 2.1 of any `Specification` that the service exchanges, or a JSON document from which it writes a\nPINT AE one. The service validates them, sends them over Peppol, gives the tax authority what the country asks for\n(in the UAE a report of each document to the FTA), and receives documents for the client's Peppol participants.\nPartners (ERP and accounting vendors) manage their client companies under `/v1/partner`. A sandbox company runs the\nsame calls on a simulated network.\n\nThis document is the reference for every operation, answer and webhook. The guides are in the repository's\n`docs/` directory: `API.md` (overview and a first call), `CONNECTING.md`, `JSON-INVOICES.md`, `PARTNERS.md`\nand `SANDBOX.md`. The service serves this document at `GET /v1/openapi.json`.\n\n## Authentication\n\nEvery call except the three public ones (`/healthz`, `/v1/openapi.json`, `/v1/json-document.schema.json`)\nneeds `Authorization: Bearer <key>`. There are three kinds of key, told apart by their prefix. Each works only\nwhere it belongs; a key of another kind, a wrong or revoked key, or a key of a suspended company all get the\nsame `401`.\n\n| Key | Prefix | Works on |\n| --- | ------ | -------- |\n| Production client key | `fasp_` | the client API, for one production company |\n| Sandbox client key | `fasp_test_` | the client API, for one sandbox company |\n| Partner key | `fasp_partner_` | `/v1/partner/*` only |\n\nA key is `<prefix><key id>_<secret>`: a 12-character hex key id and a 64-character hex secret. Keys are shown\nonce and kept only as a keyed hash.\n\nClient key scopes: `documents:write`, `documents:read`, `participants:write`, `participants:read`,\n`webhooks:write`, `archive:read`. Partner key scopes: `clients:read`, `clients:write`, `keys:write`,\n`webhooks:write`. Each operation lists the scope it needs; a key without it gets `403`.\n\n## Errors\n\nErrors are JSON: `{\"error\": \"<code>\", \"message\": \"<text>\"}`. A JSON document refused before any UBL exists\nadds `errors`, one entry per problem. Malformed bodies and query strings get the same format. In a request\nbody, an optional field set to `null` is the same as leaving it out.\n\n| `error` | Status | Meaning |\n| ------- | ------ | ------- |\n| `bad_request` | 400, 422 | A malformed value, query string or body. `422` when a JSON body is well-formed but not the expected object (a missing or unknown field, a wrong type). |\n| `unauthorized` | 401 | No key, or a key that does not work here. Always the same answer. |\n| `forbidden` | 403 | The key lacks the scope, or the account may not do this. |\n| `not_found` | 404 | No such resource in this account (another account's resources too). |\n| `conflict` | 409 | The request conflicts with what is stored. |\n| `payload_too_large` | 413 | The body is over its limit. Not worth retrying. |\n| `unsupported_media_type` | 415 | Another `Content-Type` than the call takes. |\n| `invalid_document` | 422 | A JSON document that cannot become UBL, or a simulated inbound document that cannot be read. Nothing was stored. |\n| `rate_limited` | 429 | Over the key's per-minute limit, or too many requests in progress. |\n| `quota_exceeded` | 429 | A sandbox company stored its daily number of documents. |\n| `internal` | 500 | An unexpected failure. Quote `X-Request-Id`. |\n| `lookup_failed` | 502 | The Peppol SML, a receiver's SMP or a revocation service did not answer. |\n| `unavailable`, `storage_unavailable`, `validation_unavailable` | 503 | A dependency is down (the database, the document store, the validation service), or the official rules gave no verdict. Repeat the request with the same key and body: when the database failed at the last moment it may have been stored. |\n\nThe listener's own refusals are plain text, not JSON: `503` when the service has too many requests or too\nmuch request data at once, and `408` when a request takes longer than `REQUEST_TIMEOUT_SECS` or its body stops\narriving on the way. Every `503` and `408` carries `Retry-After`. An unknown path or method gets `404` or `405` without a body.\n\n## Limits\n\n* Requests per key per minute, across every replica: `RATE_LIMIT_PER_MINUTE` for production client keys\n  (default 600), `SANDBOX_RATE_LIMIT_PER_MINUTE` for sandbox keys (default 120),\n  `PARTNER_RATE_LIMIT_PER_MINUTE` for partner keys (default 300). Over it: `429 rate_limited`, without\n  `Retry-After`; wait and retry.\n* Requests of one company (or one partner) in progress at once: `CLIENT_MAX_CONCURRENT` (default 32); more get\n  `429 rate_limited`.\n* A sandbox company stores at most `SANDBOX_DAILY_DOCUMENTS` documents in any 24 hours (default 1000; `429\n  quota_exceeded`).\n* Bodies: documents up to `MAX_DOCUMENT_BYTES` (default 20 MiB), every other body up to 64 KiB; a larger one\n  gets `413`.\n\n## Request ids and tracing\n\nEvery answer carries `X-Request-Id` (the trace id) and a W3C `traceparent`. Send your own `traceparent` to\njoin our trace. Quote the request id when you report a problem.\n\n## Idempotency\n\n`POST /v1/documents` and `POST /v1/sandbox/inbound` take an `Idempotency-Key` header. A repeat with the same\nkey and body returns the document the first request stored (`200`; `422` with it when it is rejected by then); the\nsame key with another body or other query parameters is `409`. (The simulated inbound call answers `200` to every\nrepeat.)\nRepeat a request after a timeout, a broken connection, a `408`, a `503` or a `502`/`504` from a load balancer with\nthe same key and body. Other `4xx` answers are final, but for `429` and the `409` of a correction that comes too early\n(its message says what it waits for).\n\n## Pages\n\nLists are pages with a cursor. Documents and webhook deliveries are newest first: pass `next_before` and\n`next_before_id` of one page, unchanged, as `before` and `before_id` for the next. A partner's clients are oldest\nfirst: pass `next_after` as `after`. A page with fewer items than `limit` is the last one.\n\n## Not part of this API\n\nThe Peppol protocol endpoints are for other access points and the Peppol network, not for client software:\nthe access point's AS4 endpoints (`POST /as4`, and `POST /edelivery/as4` for partners outside Peppol, on a listener of\ntheir own) and the SMP (`GET /{participant}` and\n`GET /{participant}/services/{document type}`, on its own listener). Health, readiness and metrics\n(`/healthz`, `/readyz`, `/metrics`) are on an internal listener. See `docs/ARCHITECTURE.md`,\n`docs/CONFIGURATION.md` and `docs/OPERATIONS.md` in the repository.\n",
     "license": {
       "identifier": "AGPL-3.0-or-later",
       "name": "AGPL-3.0-or-later"
@@ -3545,7 +4520,7 @@
                       "$ref": "#/components/schemas/Document"
                     },
                     {
-                      "$ref": "#/components/schemas/Error"
+                      "$ref": "#/components/schemas/ErrorResponse"
                     }
                   ]
                 }
@@ -4131,7 +5106,7 @@
     },
     "/v1/json-document.schema.json": {
       "get": {
-        "description": "The JSON Schema of the JSON document (`docs/json-document.schema.json`), without a key. This document refers to it by this relative name, so the reference resolves both in the repository and on the service. The same schema as `GET /v1/schemas/document`. Cacheable for an hour.",
+        "description": "The JSON Schema of the JSON document (`docs/json-document.schema.json`), without a key. The same schema as `GET /v1/schemas/document`. Cacheable for an hour.",
         "operationId": "getJsonDocumentSchemaFile",
         "parameters": [
           {
@@ -4303,7 +5278,7 @@
                   "message": "the Peppol directory, the receiver's SMP or a revocation service did not answer; retry later"
                 },
                 "schema": {
-                  "$ref": "#/components/schemas/Error"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             },
@@ -4413,7 +5388,7 @@
     },
     "/v1/openapi.json": {
       "get": {
-        "description": "This OpenAPI document as JSON, without a key. It is the repository's `docs/openapi.yaml`, built into the service. It sits under `/v1` because it describes `/v1`: a client whose base URL is `https://<host>/v1` finds it at `<base URL>/openapi.json`. Cacheable for an hour.",
+        "description": "This OpenAPI document as JSON, without a key. It is the repository's `docs/openapi.yaml`, built into the service in one file, with the JSON document's schema in it. It sits under `/v1` because it describes `/v1`: a client whose base URL is `https://<host>/v1` finds it at `<base URL>/openapi.json`. Cacheable for an hour.",
         "operationId": "getOpenApi",
         "parameters": [
           {
@@ -5972,7 +6947,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Error"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             },
@@ -6585,6 +7560,14 @@
     {
       "description": "A partner's client companies, their keys and participants.",
       "name": "Partner clients"
+    },
+    {
+      "description": "What the service posts to a company's webhook URL. Not calls of this API.",
+      "name": "Webhook events"
+    },
+    {
+      "description": "What the service posts to a partner's webhook URL. Not calls of this API.",
+      "name": "Partner webhook events"
     }
   ],
   "webhooks": {
@@ -6617,7 +7600,7 @@
         "security": [],
         "summary": "A client was reactivated (partner webhook)",
         "tags": [
-          "Partner"
+          "Partner webhook events"
         ]
       }
     },
@@ -6650,7 +7633,7 @@
         "security": [],
         "summary": "A client was suspended (partner webhook)",
         "tags": [
-          "Partner"
+          "Partner webhook events"
         ]
       }
     },
@@ -6700,7 +7683,7 @@
         "security": [],
         "summary": "A document arrived for one of the company's participants",
         "tags": [
-          "Webhooks"
+          "Webhook events"
         ]
       }
     },
@@ -6753,7 +7736,7 @@
         "security": [],
         "summary": "A document changed state",
         "tags": [
-          "Webhooks"
+          "Webhook events"
         ]
       }
     },
@@ -6805,7 +7788,7 @@
         "security": [],
         "summary": "A client key was issued (partner webhook)",
         "tags": [
-          "Partner"
+          "Partner webhook events"
         ]
       }
     },
@@ -6855,7 +7838,7 @@
         "security": [],
         "summary": "A client key was revoked (partner webhook)",
         "tags": [
-          "Partner"
+          "Partner webhook events"
         ]
       }
     },
@@ -6887,7 +7870,7 @@
         "security": [],
         "summary": "A participant's registration failed; the operator can repeat it (partner webhook)",
         "tags": [
-          "Partner"
+          "Partner webhook events"
         ]
       }
     },
@@ -6919,7 +7902,7 @@
         "security": [],
         "summary": "A participant is registered in the SMP and the SML, or at the national SMP (partner webhook)",
         "tags": [
-          "Partner"
+          "Partner webhook events"
         ]
       }
     },
@@ -6969,7 +7952,7 @@
         "security": [],
         "summary": "The operator refused a participant (partner webhook)",
         "tags": [
-          "Partner"
+          "Partner webhook events"
         ]
       }
     },
@@ -7001,7 +7984,7 @@
         "security": [],
         "summary": "The operator verified a participant (partner webhook)",
         "tags": [
-          "Partner"
+          "Partner webhook events"
         ]
       }
     },
@@ -7051,7 +8034,7 @@
         "security": [],
         "summary": "A sandbox client used its daily quota (partner webhook)",
         "tags": [
-          "Partner"
+          "Partner webhook events"
         ]
       }
     },
@@ -7099,7 +8082,7 @@
         "security": [],
         "summary": "A test delivery",
         "tags": [
-          "Webhooks"
+          "Webhook events"
         ]
       }
     }
