@@ -584,7 +584,8 @@ row (an interrupted purge finishes on its next run); `fiscenvo-asp migrate` crea
   `crates/asp/tests/pgbouncer.rs` holds the interleaving case (with unnamed statements, 1 933 of 3 600 of its
   queries fail).
 * **Read replica**: `DATABASE_READ_URL` serves document lists, archive exports and the SMP read API; everything a
-  client must read back at once after writing (a submission's answer, a document by id) uses the primary, and so
+  client must read back at once after writing (a submission's answer, a document by id, the list of what is not
+  acknowledged) uses the primary, the SMP asks it before it says that a participant is not here, and so
   does the monthly Peppol Reporting (a lagging replica would miss the month's last transmissions; the month is
   counted, grouped by the database, two hours into the next month by the database's clock).
 * **Hot queries are indexed**: the claim (`jobs (priority, client_id, run_at) WHERE done_at IS NULL`), job lookups
@@ -668,7 +669,7 @@ The service assumes every dependency fails, and each failure has one tested beha
 | ------- | --------- |
 | PostgreSQL unreachable, restarting, failing over, full | client API `503 unavailable` with `Retry-After` (`error::db_unavailable`), AS4 `503`, readiness fails; jobs retry; transactions make every write all or nothing |
 | A worker or node dies, or loses the database (partition) | its leases expire and other workers take the jobs over; its late results are fenced; the leader lease moves |
-| Object store down, slow, failing, full, or answering with other bytes | submissions and inbound `503` (nothing half-stored); jobs retry; only `NoSuchKey` means a lost object |
+| Object store down, slow, failing, full, or answering with other bytes | submissions and inbound `503` (nothing half-stored); jobs retry, also when the store says `NoSuchKey` (a copy may lag behind the database) |
 | A receiver (access point, corner 5, webhook endpoint, SMP, DNS, OCSP/CRL) down, hung, slow, failing, half-answering | bounded by timeouts, retried with backoff (30 s doubling to 6 h, per-kind budgets), never a final refusal; a retry that succeeds makes every job waiting for the same receiver due (`jobs::recovered`), so a backlog drains at once |
 | Certificates expiring (ours, a receiver's) | retried with the reason, an expiry gauge for alerts |
 | Clock skew between replicas | leases, leadership, rate limits and quotas use the database's clock; AS4 does not check timestamps |

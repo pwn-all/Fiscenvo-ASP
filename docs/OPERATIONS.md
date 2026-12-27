@@ -291,6 +291,8 @@ Peppol AP and SMP certificates are valid for a limited time and must be renewed 
 ## Encryption key rotation (`ARCHIVE_KEYS`)
 
 Prepend a new key (`k2:<new>,k1:<old>`) and restart: new data is sealed with `k2`, old data still opens with `k1`.
+In a rolling restart, workers that do not have `k2` yet put off what is sealed with it ("sealed with a key that
+ARCHIVE_KEYS does not have here"), and the others do it.
 Keep every key as long as data sealed with it is retained (7+ years per UAE PASR Annexure Item 5). Re-sealing old rows with the new key is not
 automated yet. `API_KEY_PEPPER` cannot rotate without reissuing every API key.
 
@@ -443,7 +445,9 @@ answers again after an outage, everything waiting for it is due at once instead 
 * **OCSP responder or CRL point down:** OCSP falls back to the CRL; with neither, deliveries and inbound messages
   are retried (hard-fail), never accepted unchecked. Cached answers keep working until their `nextUpdate`.
 * **Object store down:** submissions answer `503 storage_unavailable`, inbound senders get 503 and retry,
-  `/readyz` fails; nothing is half-stored.
+  `/readyz` fails; nothing is half-stored. An object that the store does not have (it failed over to a copy that lags
+  behind, or was restored to an earlier time) is waited for like the store itself; when the attempts run out, the document
+  is `failed` with "object … is missing" in its events: bring the object back and run `document-retry`.
 * **Key compromise (AP or SMP):** revoke at the Peppol PKI, get a new certificate, rotate as above.
 * **API key leak:** `fiscenvo-asp key-revoke <key-id>`; issue a new one.
 

@@ -176,7 +176,8 @@ The sender of a document of another specification than PINT AE gets neither unle
 A company sends and receives as a Peppol participant: `0235:` and the first 10 digits of its TRN. Claim it with
 `POST /v1/participants`; the operator checks that the company owns the TIN, then the participant is registered in
 our SMP and the Peppol SML (in Malaysia, Oman, Singapore and Slovakia at the national SMP; `status_detail` says what a `pending`
-one waits for). Only a `registered` participant sends and receives. `GET /v1/lookup` tells whether a
+one waits for). Only a `registered` participant sends and receives; one that a national SMP publishes receives as long as the
+network finds it here, also while it is `pending` or `deleting`. `GET /v1/lookup` tells whether a
 receiver can get a document of the operator's first specification over Peppol (PINT AE by default), and at which access
 point; name another one the operator exchanges with `specification`.
 

@@ -531,6 +531,30 @@ async fn the_same_inbound_message_on_two_ap_replicas_is_stored_once() {
     assert_eq!(cl.apis[0].get(&b, "/v1/documents?direction=inbound").await.1["items"].as_array().unwrap().len(), 1);
 }
 
+/// ARCHIVE_KEYS gets a new first key, and the replicas restart one after the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_without_the_new_archive_key_leaves_the_documents_to_the_others() {
+    let old = ("t1".to_string(), [9u8; 32]);
+    let keys = vec![("t2".to_string(), [8u8; 32]), old.clone()];
+    let env = need_db!(setup_with("cl_keys", |c| c.archive_keys = keys).await);
+    let mut cfg = (*env.st.cfg).clone();
+    cfg.archive_keys = vec![old];
+    let not_restarted = AppState::with_pool(cfg, env.st.db.clone()).unwrap();
+    let ((_, key), _) = env.seller_and_buyer().await;
+    let id = env.submit(&key, &invoice(1), None).await.1["id"].as_str().unwrap().to_string();
+    jobs::run_due(&not_restarted).await.unwrap();
+    let doc = env.doc(&key, &id).await;
+    assert_eq!((doc["state"].as_str(), doc["fta_state"].as_str()), (Some("validated"), Some("pending")), "{doc}");
+    let waiting =
+        "SELECT count(*) FROM jobs WHERE done_at IS NULL AND attempts = 1 AND last_error LIKE '%ARCHIVE_KEYS%'";
+    assert_eq!(env.count(waiting).await, 2, "its delivery and its report");
+    env.until("sent and reported", async || {
+        let doc = env.doc(&key, &id).await;
+        doc["state"] == "sent" && doc["fta_state"] == "accepted"
+    })
+    .await;
+}
+
 /// Measurement, not a check (docs/BENCHMARK.md): cluster-wide rate-limit decisions and concurrency slots per
 /// second against PostgreSQL from 32 concurrent tasks, and job claims with 5 000 jobs of one client queued.
 /// `cargo test -p fiscenvo-asp --release --test cluster -- --ignored --nocapture limits_and_claims_throughput`.

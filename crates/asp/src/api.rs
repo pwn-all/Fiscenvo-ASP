@@ -377,7 +377,9 @@ async fn list(State(st): State<AppState>, c: Caller, Params(q): Params<ListQuery
         (day(q.issued_from.as_deref(), "issued_from")?, day(q.issued_to.as_deref(), "issued_to")?);
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     // One query for the whole page (from the read replica when there is one: a document submitted a moment ago
-    // may show up a moment later).
+    // may show up a moment later). What is not acknowledged yet comes from the primary: a client that acknowledges and asks
+    // again would get a document twice from a replica that is behind, and book it twice.
+    let db = if q.acknowledged == Some(false) { &st.db } else { &st.read_db };
     let rows: Vec<pipeline::ViewRow> = sqlx::query_as(concat!(
         "SELECT ",
         crate::view_columns!(),
@@ -402,7 +404,7 @@ async fn list(State(st): State<AppState>, c: Caller, Params(q): Params<ListQuery
     .bind(&q.number)
     .bind(issued_from)
     .bind(issued_to)
-    .fetch_all(&st.read_db)
+    .fetch_all(db)
     .await?;
     let items = rows.into_iter().map(|r| pipeline::view_json(&st, r)).collect::<ApiResult<Vec<_>>>()?;
     let next = items.last().and_then(|v| v["created_at"].as_str()).map(str::to_string);

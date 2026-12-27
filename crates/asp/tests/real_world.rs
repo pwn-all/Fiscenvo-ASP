@@ -360,9 +360,13 @@ async fn rw22_to_rw26_what_other_access_points_get_wrong_gets_the_right_ebms_err
     let h = invoice_header("0235:1008880001", BUYER, &Uuid::new_v4().to_string());
     let id = new_message_id();
     let xml = invoice(5).replace(SELLER, "0235:1008880001");
+    let mut receipts = std::collections::HashSet::new();
     for _ in 0..3 {
         let (_, answer) = env.as4_send(&good, &h, &xml, &id).await;
-        assert!(answer.contains("Receipt"), "RW-26: {answer}");
+        assert!(answer.contains("Receipt") && answer.contains(&format!("RefToMessageId>{id}<")), "RW-26: {answer}");
+        let own = answer.split_once("MessageId>").unwrap().1.split_once('<').unwrap().0.to_string();
+        // Domibus before 5.0.5 (EDELIVERY-10998) goes on repeating when a receipt has an id it has seen before.
+        assert!(own != id && receipts.insert(own), "RW-26: each receipt is a message of its own: {answer}");
     }
     assert_eq!(
         env.count(&format!("SELECT count(*) FROM documents WHERE sbdh_instance_id = '{}'", h.instance_id)).await,
@@ -1776,6 +1780,47 @@ async fn rw35_late_acceptance_while_abandoned_closes_job_reopens_reconciliation(
     assert_eq!(v2["state"], "sent", "give_up() must re-open the job so it reconciles to sent: {v2}");
     let ev2 = env.http.get(format!("{}/v1/documents/{id2}/evidence", env.api)).bearer_auth(&a).send().await.unwrap();
     assert_eq!(ev2.status().as_u16(), 200, "/evidence must return 200 after give_up() re-open reconciliation");
+}
+
+/// A store that failed over to a copy a little behind the database, or that was restored so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_document_whose_object_is_not_there_yet_waits_for_it_and_fails_with_the_reason_when_it_never_comes() {
+    let (url, s3) = start_mock_s3().await;
+    let s3_cfg = mock_s3_config(url, "asp-late");
+    let env = need_db!(
+        setup_with("rw_s3_late", move |c| {
+            c.fta_reporting = false;
+            c.cluster.blob_store = fiscenvo_asp::config::BlobStore::S3(s3_cfg);
+        })
+        .await
+    );
+    let ((_, key), _) = env.seller_and_buyer().await;
+    let mut ids = vec![];
+    for n in [38, 39] {
+        let (code, d) = env.submit(&key, &invoice(n), None).await;
+        assert_eq!(code, 202, "{d}");
+        ids.push(d["id"].as_str().unwrap().to_string());
+    }
+    let away = std::mem::take(&mut *s3.objects.lock().unwrap());
+    fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+    for id in &ids {
+        assert_eq!(env.doc(&key, id).await["state"], "validated");
+        let (code, v) = env.get(&key, &format!("/v1/documents/{id}/xml")).await;
+        assert_eq!((code, v["error"].as_str()), (503, Some("storage_unavailable")), "{v}");
+    }
+    assert_eq!(
+        env.count("SELECT count(*) FROM jobs WHERE kind = 'send' AND done_at IS NULL AND attempts = 1").await,
+        2
+    );
+    // One comes back.
+    let back = away.into_iter().filter(|(path, _)| path.contains(&ids[0]));
+    s3.objects.lock().unwrap().extend(back);
+    env.until("sent and given up", async || {
+        env.doc(&key, &ids[0]).await["state"] == "sent" && env.doc(&key, &ids[1]).await["state"] == "failed"
+    })
+    .await;
+    let lost = env.doc(&key, &ids[1]).await;
+    assert!(lost["events"].to_string().contains("is missing"), "{lost}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

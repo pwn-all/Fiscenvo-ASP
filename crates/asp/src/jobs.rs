@@ -1015,8 +1015,8 @@ async fn load(st: &AppState, id: Uuid) -> Result<Doc, Outcome> {
     })
 }
 
-/// A document's payload, TDD or receipt from wherever it is kept: an unreachable store is retried, unreadable
-/// data is final.
+/// A document's payload, TDD or receipt from wherever it is kept: a store without an answer or without the object and a key
+/// this worker does not have yet are retried, damaged data is final.
 async fn blob(st: &AppState, id: Uuid, field: &str, column: &[u8]) -> Result<String, Outcome> {
     st.blobs.get_string(&st.vault, &format!("doc:{id}:{field}"), column).await.map_err(|e| match e {
         crate::blob::BlobError::Unavailable(m) => Outcome::Retry(m),

@@ -1695,11 +1695,16 @@ pub async fn receive(st: &AppState, h: &Header, payload: &str, m: &As4Message<'_
     else {
         return Ok(Received::NotServiced);
     };
+    // A national SMP names us before our record says so, and as long as a removal waits there. The operator has verified both
+    // kinds, and a refusal is final for the sender.
     let owner: Option<(Uuid, String)> = sqlx::query_as(
-        "SELECT client_id, country FROM participants WHERE lower(value) = lower($1) AND status = 'registered' AND $2 = ANY(specifications)",
+        "SELECT client_id, country FROM participants
+          WHERE lower(value) = lower($1) AND (status = 'registered' OR $3 AND status IN ('pending', 'deleting'))
+            AND $2 = ANY(specifications)",
     )
     .bind(&h.receiver.value)
     .bind(spec.name)
+    .bind(crate::national_smp::has(&h.receiver.value))
     .fetch_optional(&st.db)
     .await?;
     let Some((client, c4_country)) = owner else {

@@ -14,6 +14,7 @@ use peppol::cert::{Cert, Credentials};
 use peppol::mls;
 use peppol::sbdh::{self, Id};
 use peppol::smp;
+use sha2::{Digest, Sha256};
 
 use crate::AppState;
 use crate::corner5;
@@ -767,7 +768,8 @@ fn xml(body: String) -> Response {
 }
 
 /// Our participants (business) and our own SPID participant (MLS receiver). A database error is no answer:
-/// senders take a 404 as "not registered here" for good, so it becomes a 503 they retry.
+/// senders take a 404 as "not registered here" for good, so it becomes a 503 they retry. For the same reason the primary is
+/// asked before that is said: a read replica may be behind.
 async fn served(st: &AppState, raw: &str) -> Result<Option<(Id, Vec<(Id, Id)>)>, Response> {
     let Some(id) = smp::decode(raw).as_deref().and_then(Id::parse) else { return Ok(None) };
     // No participant of ours has a control character (the database would refuse a NUL as an error).
@@ -779,16 +781,22 @@ async fn served(st: &AppState, raw: &str) -> Result<Option<(Id, Vec<(Id, Id)>)>,
     if id.value.eq_ignore_ascii_case(&ours) {
         return Ok(Some((Id::participant(&ours), vec![(mls::document_type(), mls::process())])));
     }
-    let row: Option<(String, Vec<String>)> = sqlx::query_as(
-        "SELECT value, specifications FROM participants WHERE lower(value) = lower($1) AND status = 'registered'",
-    )
-    .bind(&id.value)
-    .fetch_optional(&st.read_db)
-    .await
-    .map_err(|e| {
-        tracing::warn!(error = %e, "SMP lookup");
-        unavailable("database")
-    })?;
+    let mut row: Option<(String, Vec<String>)> = None;
+    for db in [&st.read_db, &st.db] {
+        row = sqlx::query_as(
+            "SELECT value, specifications FROM participants WHERE lower(value) = lower($1) AND status = 'registered'",
+        )
+        .bind(&id.value)
+        .fetch_optional(db)
+        .await
+        .map_err(|e| {
+            tracing::warn!(error = %e, "SMP lookup");
+            unavailable("database")
+        })?;
+        if row.is_some() {
+            break;
+        }
+    }
     Ok(row.map(|(value, names)| (Id::participant(&value), crate::national_smp::types(&st.cfg, &names))))
 }
 
@@ -825,9 +833,12 @@ async fn service_metadata(
     };
     // Signed answers are cached for ten minutes, shared by every SMP replica: each costs an RSA signature and
     // anyone may ask. shortcut: a removed participant's answer may be served until it expires; DNS (the SML)
-    // takes longer anyway.
-    let key = format!("smpserve:{}|{}", id.value.to_lowercase(), d.uri());
+    // takes longer anyway. The key names what the answer is made from: a replica with a new certificate or address must not
+    // publish the old one, whose key is gone.
     let ap_url = st.cfg.ap_public_url.clone();
+    let made_from = [&ap_url, &st.ap_cert.base64(), &smp_creds.cert.base64()].map(String::as_str).join("|");
+    let made_from = crate::crypto::hex(&Sha256::digest(made_from));
+    let key = format!("smpserve:{}|{}|{made_from}", id.value.to_lowercase(), d.uri());
     let ap_cert = st.ap_cert.clone();
     let signed = st
         .cache
