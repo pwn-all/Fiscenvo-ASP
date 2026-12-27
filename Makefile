@@ -1,5 +1,5 @@
 # Fiscenvo-ASP shortcuts (Docker required; see README.md).
-.PHONY: quickstart dev cluster test test-pgbouncer bench micro-bench interop official pint-diff keda-kind bench-hosts prod down lint
+.PHONY: quickstart dev cluster test test-pgbouncer bench micro-bench interop interop-phoss interop-edelivery official pint-diff keda-kind bench-hosts prod down lint
 
 quickstart:            ## dev PKI + secrets, build, start the dev stack, a sample invoice end to end, a demo partner and sandbox company
 	scripts/quickstart.sh
@@ -36,6 +36,17 @@ interop:               ## AS4 interop with Oxalis-NG in Docker, both directions
 	cargo test -p peppol --test interop_oxalis -- --ignored; status=$$?; \
 	  cargo test -p fiscenvo-asp --test interop_oxalis_inbound -- --ignored; status=$$((status + $$?)); \
 	  tests/interop/oxalis-env.sh down; exit $$status
+
+interop-phoss:         ## Peppol AS4 interop with phoss AP (phase4) in Docker, both directions
+	tests/interop/phoss-env.sh up
+	cargo test -p fiscenvo-asp --test interop_phoss -- --ignored; status=$$?; tests/interop/phoss-env.sh down; exit $$status
+
+interop-edelivery:     ## eDelivery AS4 interop with Domibus (each key reference; signed only) and phase4 in Docker, both directions
+	status=0; for v in IssuerSerial,true SKIKeyIdentifier,true DirectReference,true IssuerSerial,false; do \
+	  KEY_REFERENCE=$${v%,*} ENCRYPTION=$${v#*,} tests/interop/domibus-env.sh up && \
+	  cargo test -p fiscenvo-asp --test interop_domibus -- --ignored || status=1; done; \
+	  tests/interop/phase4-env.sh up && cargo test -p fiscenvo-asp --test interop_phase4 -- --ignored || status=1; \
+	  tests/interop/domibus-env.sh down; tests/interop/phase4-env.sh down; exit $$status
 
 pint-diff:            ## compare the generated PINT corpus with both pinned releases
 	cargo test -p fiscenvo-asp -j 3 --test pint_differential -- --ignored --test-threads=3 --nocapture
