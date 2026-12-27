@@ -86,7 +86,14 @@ async fn settled(env: &Env, n: i64, secs: u64) {
         {
             break;
         }
-        assert!(std::time::Instant::now() < until, "not settled: {r:?}");
+        if std::time::Instant::now() > until {
+            let open: Vec<(String, i32, Option<String>)> =
+                sqlx::query_as("SELECT kind, attempts, last_error FROM jobs WHERE done_at IS NULL")
+                    .fetch_all(&env.st.db)
+                    .await
+                    .unwrap();
+            panic!("not settled: {r:?}, {open:?}");
+        }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     assert_eq!(env.count("SELECT count(*) FROM documents WHERE direction = 'outbound'").await, n);
@@ -193,13 +200,14 @@ async fn three_hundred_and_fifty_milliseconds_there_and_back_cost_time_and_no_re
     assert_eq!(w.metrics.jobs_retried.load(Ordering::Relaxed), 0, "nothing takes the distance for a failure");
 }
 
-/// 2 Mbit/s: an invoice of 4 MB is 15 s on its way, three times as long as the receiver may take to answer a small one.
+/// 4 Mbit/s, shared by an invoice of 4 MB and its two reports: each is some 20 s on its way, four times as long as a small one
+/// may take (and faster than the 100 KB/s that `transport::allowed` counts on).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs scripts/chaos.sh (Docker)"]
 async fn a_large_invoice_crosses_a_thin_line_at_the_first_attempt() {
     let (env, line) = need_db!(far_away("dk_thin", Duration::from_secs(5)).await);
     let ((_, a), _) = env.seller_and_buyer().await;
-    line.weather("rate 2mbit delay 40ms");
+    line.weather("rate 4mbit delay 40ms");
     let sent = std::time::Instant::now();
     let (code, v) = env.submit(&a, &large_invoice(1, 4_000_000), None).await;
     assert_eq!(code, 202, "{v}");

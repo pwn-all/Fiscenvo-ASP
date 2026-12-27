@@ -68,6 +68,8 @@ impl FakePeer {
             .route("/received", get(list))
             .route("/stats", get(stats))
             .route("/fault", post(set_fault))
+            // A report holds its document, however large.
+            .layer(axum::extract::DefaultBodyLimit::disable())
             .with_state(self)
     }
 }
