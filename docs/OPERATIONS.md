@@ -435,6 +435,7 @@ answers again after an outage, everything waiting for it is due at once instead 
   ([API.md](API.md#oman-and-slovakia-reports-and-corrections)); a cancelled correction whose own report failed for good needs
   `document-retry`, which sends that report and then its withdrawal. A receiver's earlier signed refusal of the same message stays recorded
   (`peer_refusals`, kept with the document): if it then answers EBMS:4001, the document fails again with that reason.
+  A received document whose status message (MLS) was given up (`asp_mls_overdue`) gets it sent by the same command.
   A document already delivered, one rejected by its receiver's MLS after delivery (sending is not retried), or one
   whose job is still running is left alone (the command says so). Inserting a job by hand does not leave `failed`.
 * **A worker or node lost:** nothing to do; its jobs are taken over when their leases expire and the leader lease

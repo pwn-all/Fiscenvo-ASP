@@ -222,7 +222,8 @@ pub async fn record_event_in(
 /// corner-5 MLS rejection (`fta_state = 'rejected'`) increments `tdd_attempt`, clears the rejected TDD and queues
 /// a fresh Resubmit TDD (`TDT-006 = "R"`); an accepted transmission whose receipt evidence is still pending
 /// reconciliation has its open job woken (or queued if none is open) immediately without resetting a business
-/// rejection. The receiver's earlier refusals of the same message stay recorded (`peer_refusals`, by message: a
+/// rejection; a received document whose status message (MLS) was given up gets a new job for it. The receiver's
+/// earlier refusals of the same message stay recorded (`peer_refusals`, by message: a
 /// duplicate notice then still means "refused", not "delivered"). Returns the job kinds queued or woken (none:
 /// nothing to retry).
 /// Outcome of [`retry_with`].
@@ -264,6 +265,7 @@ struct RetryRow {
     withdraw_resubmit: bool,
     overdue_needs_confirm: bool,
     uncleared: bool,
+    mls_failed: bool,
     tdd_attempt: i32,
     tdd_withdraw_attempt: i32,
     pint_ae: bool,
@@ -353,6 +355,8 @@ pub async fn retry_with(st: &AppState, id: Uuid, confirm_c5_missing: bool) -> Re
                      AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'report_withdraw' AND ref_id = d.id AND done_at IS NULL))
                 )) AS overdue_needs_confirm,
                 EXISTS (SELECT 1 FROM clearances c WHERE c.document_id = d.id AND c.state IN ('queued', 'submitted')) AS uncleared,
+                (direction = 'inbound' AND mls_required AND mls_sent_at IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'mls' AND ref_id = d.id AND done_at IS NULL)) AS mls_failed,
                 tdd_attempt, tdd_withdraw_attempt, doctype LIKE '%@ae-1%' AS pint_ae, starts_with(sender, '0195:') AS iras,
                 CASE direction WHEN 'outbound' THEN sender ELSE receiver END AS reporter,
                 payload,
@@ -385,6 +389,7 @@ pub async fn retry_with(st: &AppState, id: Uuid, confirm_c5_missing: bool) -> Re
         withdraw_resubmit,
         overdue_needs_confirm,
         uncleared,
+        mls_failed,
         tdd_attempt,
         tdd_withdraw_attempt,
         pint_ae,
@@ -469,6 +474,12 @@ pub async fn retry_with(st: &AppState, id: Uuid, confirm_c5_missing: bool) -> Re
         let event_label = if need_reset { label } else { "note" };
         event_in(&mut tx, st, id, event_label, &now, Some(detail)).await?;
         queued.push(job.0);
+    }
+    if mls_failed {
+        enqueue_in(&mut tx, JOB_MLS, id, 0).await?;
+        let now = Current { client_id, state: &state, fta_state: &fta, report_only };
+        event_in(&mut tx, st, id, "note", &now, Some("status message (MLS) queued again by the operator")).await?;
+        queued.push(JOB_MLS.0);
     }
     if report_resubmit && !report_failed && !report_reconcile {
         // Pre-validate that the stored payload can build a complete Resubmit TDD (TDT-006=R) BEFORE
