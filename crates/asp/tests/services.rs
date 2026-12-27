@@ -483,6 +483,31 @@ async fn readiness_waits_for_a_busy_database_and_answers_in_time_whatever_it_doe
     }
 }
 
+/// Release 2.0.0 gave a status message three days and a report eight. Those that wait during the upgrade get more too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upgrading_from_2_0_0_gives_what_still_waits_the_time_until_it_arrives() {
+    use fiscenvo_asp::pipeline::{JOB_CLEAR, JOB_IRAS, JOB_MLS, JOB_REPORT, JOB_REPORT_WITHDRAW, JOB_SEND};
+    let db = need_db!(empty_db("svc_upgrade_2_0_0").await);
+    migrate("svc_upgrade_2_0_0", Some(45)).await;
+    sqlx::query(
+        "INSERT INTO jobs (kind, ref_id, max_attempts, done_at)
+         SELECT kind, gen_random_uuid(), attempts, done
+           FROM (VALUES ('send', 22), ('mls', 22), ('clear', 40), ('iras', 40), ('report', 40), ('report_withdraw', 40))
+                k (kind, attempts), (VALUES (now()), (NULL)) d (done)",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    migrate("svc_upgrade_2_0_0", None).await;
+    let budgets = async |open: bool| -> Vec<(String, i32)> {
+        let sql = "SELECT kind, max_attempts FROM jobs WHERE (done_at IS NULL) = $1 ORDER BY kind";
+        sqlx::query_as(sql).bind(open).fetch_all(&db).await.unwrap()
+    };
+    let now = [JOB_CLEAR, JOB_IRAS, JOB_MLS, JOB_REPORT, JOB_REPORT_WITHDRAW, JOB_SEND];
+    assert_eq!(budgets(true).await, now.map(|(kind, attempts)| (kind.to_string(), attempts)));
+    assert!(budgets(false).await.iter().all(|(_, attempts)| *attempts <= 40), "what is over stays as it was");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn upgrading_from_0019_carries_over_suspensions_and_peer_refusals() {
     let db = need_db!(empty_db("svc_upgrade_0019").await);

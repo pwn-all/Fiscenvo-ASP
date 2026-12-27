@@ -95,7 +95,8 @@ async fn a_report_that_no_corner_5_is_set_for_fails_at_once() {
     .await;
     let d = env.doc(&ka, id).await;
     assert!(d["events"].to_string().contains("FTA_C5_PARTICIPANT is not configured"), "{d}");
-    assert_eq!(env.count("SELECT attempts::int8 FROM jobs WHERE kind = 'report'").await, 1);
+    let attempts = format!("SELECT attempts::int8 FROM jobs WHERE kind = 'report' AND ref_id = '{id}'");
+    assert_eq!(env.count(&attempts).await, 1);
     // In production such a worker serves another country alone, while the settings are rolled out: it leaves the report to
     // the others, as those of the other countries.
     let (code, d) = env.submit(&ka, &invoice(2), None).await;

@@ -592,6 +592,8 @@ async fn a_database_host_that_vanishes_leaves_no_service_waiting_for_it() {
     }
     let _ = stop.send(true);
     tokio::time::timeout(Duration::from_secs(20), service).await.expect("it stops").unwrap();
+    // (Corner 5 repeats a confirmation that met the host that vanished, some seconds later.)
+    settle(&env, &f.direct, n.into()).await;
     exactly_once(&env, &f.direct, n.into()).await;
 }
 

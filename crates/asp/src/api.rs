@@ -619,11 +619,12 @@ async fn acknowledge(State(st): State<AppState>, c: Caller, Path(id): Path<Strin
     .execute(&st.db)
     .await?;
     // Send the pending MLS now rather than at its grace deadline (only if not yet dispatched).
-    sqlx::query(
+    sqlx::query(concat!(
         "UPDATE jobs SET run_at = now()
-          WHERE kind = 'mls' AND ref_id = $1 AND done_at IS NULL AND attempts = 0
-            AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = $1 AND d.mls_outcome IS NOT NULL)",
-    )
+          WHERE kind = 'mls' AND ref_id = $1 AND attempts = 0
+            AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = $1 AND d.mls_outcome IS NOT NULL) AND ",
+        crate::jobs::open_job!()
+    ))
     .bind(id)
     .execute(&st.db)
     .await?;
@@ -1177,13 +1178,14 @@ async fn deliveries(
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     #[allow(clippy::type_complexity)]
     let rows: Vec<(Uuid, String, Vec<u8>, time::OffsetDateTime, Option<time::OffsetDateTime>, i32, Option<String>, Option<time::OffsetDateTime>)> =
-        sqlx::query_as(
+        sqlx::query_as(concat!(
             "SELECT e.id, e.event, e.payload, e.created_at, e.delivered_at, e.attempts, e.last_error,
-                    (SELECT min(j.run_at) FROM jobs j WHERE j.ref_id = e.id AND j.kind = 'webhook' AND j.done_at IS NULL)
+                    (SELECT min(run_at) FROM jobs
+                      WHERE ref_id = e.id AND kind = 'webhook' AND ", crate::jobs::open_job!(), ")
                FROM webhook_events e
               WHERE e.client_id = $1 AND e.partner_id IS NULL AND ($2::timestamptz IS NULL OR ($3::uuid IS NULL AND e.created_at < $2) OR (e.created_at, e.id) < ($2, $3))
               ORDER BY e.created_at DESC, e.id DESC LIMIT $4",
-        )
+        ))
         .bind(c.client_id)
         .bind(before)
         .bind(before_id)

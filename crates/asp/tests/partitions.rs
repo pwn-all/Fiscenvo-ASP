@@ -6,8 +6,8 @@
 
 mod common;
 
-use fiscenvo_asp::partitions;
-use serde_json::Value;
+use fiscenvo_asp::{jobs, partitions, webhooks};
+use serde_json::{Value, json};
 use sqlx::PgPool;
 use time::{Date, Duration, OffsetDateTime};
 use uuid::Uuid;
@@ -530,6 +530,110 @@ async fn acceptance_job_lookup_uses_jobs_transmission_lookup_index() {
         }),
         "acceptance lookup must use jobs_transmission_lookup index: {nodes:?}"
     );
+}
+
+/// The queue was empty when PostgreSQL took its statistics, and each session keeps the plans that it made in the quiet
+/// hours after. Then a backlog arrives: no statement about a few jobs may read them all. The indexes of the open jobs
+/// look equally good until then, and which one is taken depends on what the finished jobs were (`kind` and `priority`:
+/// SQL, of the g-th).
+async fn backlog_after_a_quiet_time(schema: &str, kind: &str, priority: &str) {
+    let env = need_db!(common::setup(schema).await);
+    let (_, (client, key)) = env.seller_and_buyer().await;
+    // Everything about jobs in one session, which can be asked what it has read (so past PgBouncer).
+    let (service, direct) = common::url_for(schema).unwrap();
+    let db = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&direct.unwrap_or(service)).await.unwrap();
+    exec(&db, "ALTER TABLE jobs SET (autovacuum_enabled = false)").await;
+    let finished = format!(
+        "INSERT INTO jobs (kind, ref_id, client_id, priority, attempts, max_attempts, done_at)
+         SELECT {kind}, gen_random_uuid(), md5((g % 10)::text)::uuid, {priority}, 1, 15, now()
+           FROM generate_series(1, 50000) g"
+    );
+    exec(&db, &finished).await;
+    exec(&db, "ANALYZE jobs").await;
+
+    // A worker, the API and the access point.
+    let mut cfg = (*env.st.cfg).clone();
+    cfg.cluster.job_lease = std::time::Duration::from_millis(300);
+    let st = fiscenvo_asp::AppState::with_pool(cfg, db.clone()).unwrap();
+    let ((api_l, api), (ap_l, ap)) = (common::bind().await, common::bind().await);
+    common::serve(api_l, fiscenvo_asp::api_app(st.clone()));
+    common::serve(ap_l, fiscenvo_asp::ap::as4_router(st.clone()));
+    let env = common::Env { st: st.clone(), api, as4: format!("{ap}/as4"), ..env };
+
+    // The client's endpoint takes longer than a third of a lease, so that each delivery renews its own.
+    let (hook_l, hook) = common::bind().await;
+    let slow = async || tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    common::serve(hook_l, axum::Router::new().route("/hook", axum::routing::post(slow)));
+    let hook = json!({ "url": format!("{hook}/hook") });
+    assert_eq!(env.call(&key, reqwest::Method::PUT, "/v1/webhook", Some(hook)).await.0, 200);
+    let peer = peppol::testpki::self_signed_credentials("POP000555");
+    let receive = async |xml: &str| -> Uuid {
+        let h = common::invoice_header(common::SELLER, common::BUYER, &Uuid::new_v4().to_string());
+        let (code, answer) = env.as4_send(&peer, &h, xml, &common::new_message_id()).await;
+        assert!(code == 200 && answer.contains("Receipt"), "{answer}");
+        let id = "SELECT id FROM documents WHERE sbdh_instance_id = $1";
+        sqlx::query_scalar(id).bind(&h.instance_id).fetch_one(&db).await.unwrap()
+    };
+    let acknowledged = format!("/v1/documents/{}/acknowledge", receive(&common::invoice(1)).await);
+
+    let read = async || -> i64 {
+        // (What the session has counted shows after this statement.)
+        sqlx::query("SELECT pg_stat_force_next_flush()").execute(&db).await.unwrap();
+        let blocks = "SELECT heap_blks_hit + heap_blks_read + idx_blks_hit + idx_blks_read FROM pg_statio_user_tables
+                       WHERE relid = 'jobs'::regclass";
+        sqlx::query_scalar(blocks).fetch_one(&db).await.unwrap()
+    };
+    // (PostgreSQL keeps a plan from the sixth time on.)
+    for backlog in [false, false, false, false, false, false, true] {
+        for _ in 0..2 {
+            let mut conn = db.acquire().await.unwrap();
+            webhooks::emit_in(&mut conn, &st, client, "document.updated", json!({})).await.unwrap();
+        }
+        if backlog {
+            // Half of it is due, of ten clients, and the other half waits for the endpoint to answer.
+            let backlog = format!(
+                "INSERT INTO jobs (kind, ref_id, client_id, priority, max_attempts, run_at, waits_for, wake_from)
+                 SELECT 'webhook', gen_random_uuid(), md5((g % 10)::text)::uuid, 5, 15,
+                        now() + (g % 2) * interval '1 hour', 'client:{client}:webhook', now()
+                   FROM generate_series(1, 20000) g"
+            );
+            exec(&db, &backlog).await;
+        }
+        let mut before = read().await;
+        let mut few = async |what: &str| {
+            let now = read().await;
+            assert!(!backlog || now - before < 1000, "{what}: {} blocks", now - before);
+            before = now;
+        };
+        let claimed = jobs::claim(&st, 16).await.unwrap();
+        few("claiming 16 jobs").await;
+        for job in claimed {
+            jobs::run_one(&st, job).await;
+        }
+        few("renewing, finishing and waking").await;
+        env.get(&key, "/v1/webhook/deliveries").await;
+        few("listing the deliveries").await;
+        env.call(&key, reqwest::Method::POST, &acknowledged, None).await;
+        few("acknowledging a document").await;
+        // The status message about a refused document waits until its receipt is out.
+        let refused =
+            receive(&common::invoice(2).replace(">1050.00</cbc:PayableAmount>", ">1.00</cbc:PayableAmount>")).await;
+        let released = "SELECT run_at <= now() FROM jobs WHERE kind = 'mls' AND ref_id = $1";
+        while !sqlx::query_scalar::<_, bool>(released).bind(refused).fetch_one(&db).await.unwrap() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        few("releasing a status message").await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backlog_after_a_quiet_time_and_one_kind_of_job_is_not_read_through_for_each() {
+    backlog_after_a_quiet_time("part_quiet_kind", "'webhook'", "g % 4").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backlog_after_a_quiet_time_and_one_priority_is_not_read_through_for_each() {
+    backlog_after_a_quiet_time("part_quiet_priority", "(ARRAY['mls', 'send', 'webhook'])[1 + g % 3]", "3").await;
 }
 
 #[tokio::test]

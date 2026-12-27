@@ -571,6 +571,23 @@ async fn rw30_signed_ebms_errors_from_a_receiver_are_final_only_when_resending_c
     let _ = Duration::ZERO;
 }
 
+/// A status message is tried for a year, but not against its receiver's word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rw30_a_status_message_that_its_receiver_refuses_for_good_is_given_up_at_once() {
+    let (env, r) = need_db!(refuser_env("rw_mls_refused", &["0242:000222"], |_| {}).await);
+    env.seller_and_buyer().await;
+    *r.answer.lock().unwrap() = EbmsError::new("EBMS:0004", "Other", "PEPPOL:NOT_SERVICED");
+    let h = invoice_header(SELLER, BUYER, &Uuid::new_v4().to_string());
+    let (_, answer) = env.as4_send(&r.creds, &h, &invoice(1), &new_message_id()).await;
+    assert!(answer.contains("Receipt"), "{answer}");
+    sqlx::query("UPDATE jobs SET run_at = now()").execute(&env.st.db).await.unwrap();
+    fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+    let given_up =
+        "SELECT attempts FROM jobs WHERE kind = 'mls' AND done_at IS NOT NULL AND last_error LIKE '%NOT_SERVICED%'";
+    let attempts: Option<i32> = sqlx::query_scalar(given_up).fetch_optional(&env.st.db).await.unwrap();
+    assert_eq!(attempts, Some(1));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rw31_a_refusal_still_counts_after_the_operators_retry_once_the_job_history_is_gone() {
     let (env, r) = need_db!(refuser_env("rw_refused_retry", &[], |_| {}).await);
@@ -632,21 +649,26 @@ async fn rw31_a_monthly_report_the_receiver_refused_is_not_taken_as_sent_on_its_
     assert!(err.contains("502"), "RW-31: the TSR counted as delivered, the EUSR is next: {err}");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn rw31_a_refusal_is_remembered_when_the_database_fails_before_the_attempt_is_recorded() {
+/// The receiver refuses a worker's message, and the database goes away at the worker's statement `at`; `meanwhile` it
+/// is down. After it is back, the message is sent again and answered as a duplicate: the receiver lacks it.
+async fn refused_while_the_database_goes_away(
+    schema: &str,
+    at: &str,
+    meanwhile: impl AsyncFnOnce(&Faults, tokio::task::JoinHandle<()>),
+) {
     let (receiver_pem, receiver_key) = peppol::testpki::self_signed("POP000222");
     let r = Refuser {
         creds: Arc::new(Credentials::from_pem(&receiver_pem, &receiver_key).unwrap()),
-        answer: Arc::new(Mutex::new(EbmsError::other("x"))),
-        script: Default::default(),
+        answer: Arc::new(Mutex::new(duplicate_notice())),
+        script: Arc::new(Mutex::new([Reply::Signed(EbmsError::other("backend failure"))].into())),
     };
     let (l, url) = bind().await;
-    serve(l, Router::new().route("/as4", post(refuse)).with_state(r.clone()));
+    serve(l, Router::new().route("/as4", post(refuse)).with_state(r));
     let dir = std::env::temp_dir().join(format!("asp-rw-dir-{}.json", Uuid::new_v4()));
     let entry = serde_json::json!({ "url": format!("{url}/as4"), "cert_pem": receiver_pem });
     std::fs::write(&dir, serde_json::json!({ BUYER: entry }).to_string()).unwrap();
     let (env, f) = need_db!(
-        setup_faulty("rw_refused_db", |c| {
+        setup_faulty(schema, |c| {
             c.fta_reporting = false;
             c.directory = fiscenvo_asp::config::Directory::Static { path: dir.to_string_lossy().into() };
         })
@@ -655,28 +677,53 @@ async fn rw31_a_refusal_is_remembered_when_the_database_fails_before_the_attempt
     let ((_, a), _) = env.seller_and_buyer().await;
     let (_, d) = env.submit(&a, &invoice(1), None).await;
     let id = d["id"].as_str().unwrap().to_string();
-    // The receiver refuses; the database goes away as the worker records the failed attempt.
-    *r.script.lock().unwrap() = [Reply::Signed(EbmsError::other("backend failure"))].into();
     let worker = fiscenvo_asp::AppState::with_pool(
         (*env.st.cfg).clone(),
-        pool_through("rw_refused_db", &f.db, &env.st.cfg.cluster).await,
+        pool_through(schema, &f.db, &env.st.cfg.cluster).await,
     )
     .unwrap();
-    f.db.set(common::fault::Fault::StallAt(b"UPDATE jobs SET run_at".to_vec()));
-    let run = tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&worker).await });
+    f.db.set(common::fault::Fault::StallAt(at.into()));
+    let run = tokio::spawn(async move { drop(fiscenvo_asp::jobs::run_due(&worker).await) });
     f.db.stalled().await;
     f.db.set(common::fault::Fault::Down);
-    let _ = tokio::time::timeout(Duration::from_secs(10), run).await.expect("the worker gives up on the database");
+    meanwhile(&f, run).await;
     f.db.set(common::fault::Fault::None);
-    // Taken over: the repeat is answered as a duplicate, which after the refusal means the receiver lacks it.
+    for _ in 0..100 {
+        if env.count("SELECT count(*) FROM peer_refusals").await == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Taken over.
     sqlx::query("UPDATE jobs SET locked_until = now() - interval '1 second' WHERE done_at IS NULL")
         .execute(&f.direct)
         .await
         .unwrap();
-    *r.script.lock().unwrap() = [Reply::Signed(duplicate_notice())].into();
     attempts(&env, 1).await;
     let v = env.doc(&a, &id).await;
     assert_eq!(v["state"], "failed", "RW-31: {v}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rw31_a_refusal_is_remembered_when_the_database_fails_before_the_attempt_is_recorded() {
+    refused_while_the_database_goes_away("rw_refused_db", "UPDATE jobs SET run_at", async |_, run| {
+        tokio::time::timeout(Duration::from_secs(10), run).await.expect("the worker gives up on the database").unwrap();
+    })
+    .await;
+}
+
+/// The refusal itself is what the database does not take, and it stays away for longer than the attempt lasts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rw31_a_refusal_that_the_database_does_not_take_is_recorded_once_it_is_back() {
+    refused_while_the_database_goes_away("rw_refused_late", "INSERT INTO peer_refusals", async |f, run| {
+        let connections = || f.db.accepted.load(std::sync::atomic::Ordering::Relaxed);
+        let before = connections();
+        while connections() < before + 5 && !run.is_finished() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        run.abort();
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

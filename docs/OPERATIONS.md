@@ -140,7 +140,7 @@ once; one that waits logs "waiting for another process's migrations" every 10 s 
 still starts on the newer schema (a rolling upgrade, a rollback; once there were participants of other countries only as
 [DEPLOYMENT.md](DEPLOYMENT.md#specifications-and-tax-authorities-on-off-and-back) says). Migrations 0010, 0012, 0015, 0016, 0018, 0026, 0028, 0029, 0031, 0033, 0040 to 0042 and 0044 build indexes (on `documents`, `clients`, `participants`, `jobs`) with
 `CREATE INDEX CONCURRENTLY`: writes go on, and the build waits for transactions older than itself (a long report
-query delays it). After applying schema migrations, `fiscenvo-asp migrate` runs idempotent bounded 5 000-row per-transaction online backfills for the PASR columns without holding any `ALTER TABLE` lock. 0011 and 0017 then swap indexes and check a foreign key with `lock_timeout` set (a lock they wait
+query delays it). After applying schema migrations, `fiscenvo-asp migrate` runs idempotent bounded 5 000-row per-transaction online backfills for the PASR columns, and for the attempts of the status messages and reports that release 2.0.0 queued, without holding any `ALTER TABLE` lock. 0011 and 0017 then swap indexes and check a foreign key with `lock_timeout` set (a lock they wait
 for longer than 5 s fails them; run `migrate` again). 0017 locks several tables in one transaction, so on a live
 database it can also meet a worker locking them the other way round: PostgreSQL then cancels one of the two
 (`deadlock detected`); the migration rolls back whole, run `migrate` again. Migrations from 0019 on lock one
@@ -373,8 +373,8 @@ the region per client in the contract.
   OCSP, by CRL, soft-failed; latency histograms (`asp_validate_seconds`, `asp_as4_build_seconds`,
   `asp_as4_send_seconds`, `asp_as4_receive_seconds`, `asp_job_seconds{kind}`). Workers add the cluster-wide queue:
   `asp_jobs_due`, `asp_jobs_ready`, `asp_jobs_running`, `asp_jobs_oldest_ready_seconds`, `asp_jobs_dead`,
-  `asp_documents_oldest_open_seconds` (the oldest document or report still to be sent, cleared or reported, also while it only
-  waits), `asp_partitions_ahead_days`, `asp_fta_reports_overdue`, `asp_mls_overdue`, `asp_participants_unpublished` (take the
+  `asp_documents_oldest_open_seconds` (the oldest document, report or status message still to be sent, cleared or reported, also
+  while it only waits), `asp_partitions_ahead_days`, `asp_fta_reports_overdue`, `asp_mls_overdue`, `asp_participants_unpublished` (take the
   max across workers, not the sum). Every listener
   counts `asp_connections_refused_total` and `asp_slow_clients_cut_total`; `asp_documents_late_total` counts
   UAE submissions after the 14-Business-Day transmission deadline. Sandbox documents count in none of the document
@@ -387,7 +387,7 @@ the region per client in the contract.
   `AspNotReady` matches scrape jobs named `asp-*` or, for pods found by their annotations, the pod label
   `app_kubernetes_io_name` (keep the usual `labelmap` of `__meta_kubernetes_pod_label_(.+)`).
 * Alert on: `asp_jobs_dead > 0`; `asp_jobs_oldest_ready_seconds > 300` (workers too few or stuck);
-  `asp_documents_oldest_open_seconds > 86400` (Incidents, "A document waits for more than a day"); `sum(asp_leader)
+  `asp_documents_oldest_open_seconds > 86400` (Incidents, "A document, its report or its status message waits for more than a day"); `sum(asp_leader)
   != 1` for 5 minutes; `asp_job_lease_expiries_total` rising (workers dying); `asp_as4_send_failed_total` rising;
   `asp_revocation_soft_failed_total > 0` in production (should be impossible); `fta_state = failed` documents;
   `asp_fta_reports_overdue > 0` (pending TDD submissions or withdrawals not delivered to corner 5, or Singaporean sales not taken by IRAS after their delivery, within `FTA_REPORTING_DEADLINE_MINUTES`, default 15 min per
@@ -413,7 +413,7 @@ What the service does by itself during each outage is tested (docs/SECURITY-TEST
 runs the in-process faults, `scripts/chaos.sh` the ones with real PostgreSQL and MinIO containers and with lines that really lose
 packets). In short:
 nothing accepted is lost or sent twice; clients get `503` with `Retry-After` and retry with their
-Idempotency-Key; peers get HTTP 503 and retry; jobs back off (30 s doubling to 6 h) and are taken over from dead
+Idempotency-Key; peers get HTTP 503 and retry; jobs back off (30 s, a status message 3 minutes, doubling to 6 h) and are taken over from dead
 workers when their leases expire; and when a receiver (an access point, corner 5, an SMP, the SML's DNS, MyInvois, IRAS, a client's webhook endpoint)
 answers again after an outage, what waits for it does not stay on its backoff schedule: each success makes the next few
 due, so a backlog drains within moments, and a receiver that comes back weak is not knocked over again. Being woken so costs a
@@ -458,17 +458,40 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   last twelve months is queued again each day, to `PEPPOL_REPORTING_RECEIVER` as it is set by then. Not one that OpenPeppol
   refused (`last_error` of its job in `jobs`, later `job_history`): once that is settled, `INSERT INTO jobs (kind, ref_id,
   max_attempts) SELECT 'peppol_report', id, 30 FROM peppol_reports WHERE period = '2026-12'` sends it.
-* **A document waits for more than a day** (`asp_documents_oldest_open_seconds`): `SELECT kind, ref_id, attempts, run_at,
-  last_error FROM jobs WHERE done_at IS NULL AND created_at < now() - interval '1 day' AND kind IN ('send', 'clear',
-  'report', 'iras')`. With attempts, its receiver is down. Without, something waits without end: MyInvois still says
+* **A document, its report or its status message waits for more than a day** (`asp_documents_oldest_open_seconds`): `SELECT kind,
+  ref_id, attempts, first_attempt_at, run_at, last_error FROM jobs WHERE done_at IS NULL AND created_at < now() - interval '1 day'
+  AND kind IN ('send', 'clear', 'report', 'report_withdraw', 'iras', 'mls')`. With attempts, its receiver is down (a status
+  message: below; a report: "A tax authority's corner 5 unreachable"). Without, something waits without end: MyInvois still says
   "Submitted" (ask IRBM), the document's eDelivery partner is not in `EDELIVERY_PARTNERS_PATH` any more or its certificate has
   expired (the document has an event that says so), or no worker has the connection or the corner 5 it needs.
+* **Our status message (MLS) does not reach the access point that sent us the document** (`asp_mls_overdue`): it is tried until
+  it arrives, again after 3 minutes, then at longer intervals up to 6 hours, and at once when that access point answers
+  something else. When it has not arrived 24 hours after the first attempt, tell that access point's operator (Service Provider
+  Operational Guideline on MLS 1.0.0, 5.5). What both of you need is in the workers' log, at each attempt ("not delivered yet",
+  later "not delivered for more than a day"), and here:
+
+  ```sql
+  SELECT d.id, d.peer_ap, d.sbdh_instance_id, d.mls_instance_id, j.first_attempt_at, j.attempts + j.woken AS attempts, j.run_at, j.last_error
+    FROM jobs j JOIN documents d ON d.id = j.ref_id WHERE j.kind = 'mls' AND j.done_at IS NULL AND j.last_error IS NOT NULL;
+  ```
+
+  `peer_ap` is the access point; the six digits are its SPID. Whom to call: `GET /v1/lookup?participant=0242:<SPID>` names its
+  `smp`, and the entry of that participant there has a `TechnicalContactUrl`; without one, the list of service providers on
+  peppol.org. Once they say that it works again, `UPDATE jobs SET run_at = now() WHERE kind = 'mls' AND ref_id = '<document id>'
+  AND done_at IS NULL` sends it at once. When they say that the access point is gone for good, or do not want the message any
+  more, end it, and the alert with it:
+
+  ```sql
+  WITH ended AS (DELETE FROM jobs WHERE kind = 'mls' AND ref_id = '<document id>' AND done_at IS NULL RETURNING ref_id)
+  UPDATE documents SET mls_required = false FROM ended WHERE id = ref_id;
+  ```
 * **Malaysian documents wait although MyInvois answers:** it allows 12 logins, 12 searches and 100 submissions a minute for your
   client id, whichever taxpayer they are for. A document whose submission had no answer is searched for before it is submitted
   again, and so is one that MyInvois calls a repeat (DV302): after an outage in the middle of the submissions, or when a taxpayer
   exports hundreds of invoices again that another system has just submitted, they take up to an hour.
 * **A tax authority's corner 5 unreachable** (the FTA's, Oman's, Slovakia's) or not to be found (its SMP or the SML does not know
-  it): reports are retried with backoff for days. In the UAE, per the MoF guidelines (V2.1 §15.4), notify affected clients and the FTA (e-invoicingsupport@tax.gov.ae) of the disruption, and make sure delayed
+  it), or IRAS: reports, their withdrawals and the submissions to IRAS are tried until they arrive, at intervals up to 6 hours, and
+  at once when it answers another one. The log has a record of each attempt with both SBDH ids, as for a status message. In the UAE, per the MoF guidelines (V2.1 §15.4), notify affected clients and the FTA (e-invoicingsupport@tax.gov.ae) of the disruption, and make sure delayed
   documents are reported once service is restored (check `fta_state = pending` and the jobs table).
 * **Our AP down:** senders retry; after restore, check `jobs` for `send` jobs that ran out of attempts
   (`last_error`, `done_at`).
@@ -494,7 +517,8 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   ([API.md](API.md#oman-and-slovakia-reports-and-corrections)); a cancelled correction whose own report failed for good needs
   `document-retry`, which sends that report and then its withdrawal. A receiver's earlier signed refusal of the same message stays recorded
   (`peer_refusals`, kept with the document): if it then answers EBMS:4001, the document fails again with that reason.
-  A received document whose status message (MLS) was given up (`asp_mls_overdue`) gets it sent by the same command.
+  A received document whose status message (MLS) the sender's access point refused for good (`asp_mls_overdue`) gets it sent
+  again by the same command.
   A document already delivered, one rejected by its receiver's MLS after delivery (sending is not retried), or one
   whose job is still running is left alone (the command says so). Inserting a job by hand does not leave `failed`.
 * **A worker or node lost:** nothing to do; its jobs are taken over when their leases expire and the leader lease

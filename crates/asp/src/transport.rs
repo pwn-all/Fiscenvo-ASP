@@ -485,6 +485,25 @@ async fn record_refusal(st: &AppState, key: (uuid::Uuid, &str)) -> Result<(), sq
     .map(|_| ())
 }
 
+/// [`record_refusal`], until the database has taken it: were the message sent again before, the receiver's duplicate
+/// notice would count as delivery. In a task of its own, as an outage may outlast the job's attempt.
+async fn keep_refusal(st: &AppState, key: (uuid::Uuid, &str)) {
+    use std::time::Duration;
+    let (st, id, transmission) = (st.clone(), key.0, key.1.to_string());
+    let kept = tokio::spawn(async move {
+        // (A database host that has vanished never answers.)
+        let record = async || crate::answered(Duration::from_secs(10), record_refusal(&st, (id, &transmission))).await;
+        if let Err(e) = record().await {
+            tracing::error!(error = %e, ref_id = %id, transmission, "a receiver's refusal is not recorded yet");
+            // Often: another worker may take the job over as soon as the database is back.
+            while record().await.is_err() {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    });
+    let _ = kept.await;
+}
+
 /// Durably records that a verified signed Receipt (or signed EBMS:4001 without prior refusal) proved the
 /// receiver accepted `key`, along with the sealed receipt, reference digests, and transmission metadata
 /// (monotonic: inserts into `peer_acceptances` and removes any earlier `peer_refusals` row so neither new nor
@@ -781,11 +800,8 @@ where
             let m = format!("receiving AP refused the message: {code} {detail}");
             // A signed refusal: the receiver registered this MessageId without keeping the message, so a later
             // EBMS:4001 about it means "refused" (`jobs::duplicate`). Recorded now, whatever becomes of the job.
-            // shortcut: a database that fails this one statement leaves the refusal unrecorded (logged); a later
-            // EBMS:4001 then counts as delivery. Retry the insert if that ever shows in the logs.
-            if signed && let Err(e) = record_refusal(st, key).await {
-                tracing::error!(error = %e, ref_id = %key.0, transmission = key.1, "a receiver's refusal was not recorded");
-                return Err(PostError::Send(SendError::Transient("database unavailable".into())));
+            if signed {
+                keep_refusal(st, key).await;
             }
             // Only a signed refusal of this very message is final, and only when sending again cannot help and
             // we have not already recorded a verified signed Receipt for this transmission.

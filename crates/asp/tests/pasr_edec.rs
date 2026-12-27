@@ -1563,8 +1563,27 @@ async fn pasr_backfill_withdraw_give_up_duplicate_digests_and_withdraw_gate() {
     .await
     .unwrap();
 
+    // (e) Rejected inbound doc of a later month, whose sender's access point is gone for good: the operator has ended
+    // its MLS as docs/OPERATIONS.md says.
+    let doc_e = mk_hist_inbound("rejected").await;
+    for sql in [
+        "INSERT INTO jobs (kind, ref_id, max_attempts, last_error) VALUES ('mls', $1, 1500, 'gone')",
+        "UPDATE documents SET mls_required = true, created_at = now() + interval '31 days' WHERE id = $1",
+        "WITH ended AS (DELETE FROM jobs WHERE kind = 'mls' AND ref_id = $1 AND done_at IS NULL RETURNING ref_id)
+         UPDATE documents SET mls_required = false FROM ended WHERE id = ref_id",
+    ] {
+        assert_eq!(sqlx::query(sql).bind(doc_e).execute(&env.st.db).await.unwrap().rows_affected(), 1, "{sql}");
+    }
+
     common::migrate("pasr_backfill_guards", None).await;
 
+    let ended: (bool, Option<time::OffsetDateTime>) =
+        sqlx::query_as("SELECT mls_required, mls_sent_at FROM documents WHERE id = $1")
+            .bind(doc_e)
+            .fetch_one(&env.st.db)
+            .await
+            .unwrap();
+    assert_eq!(ended, (false, None), "doc_e: ended stays ended, and is not taken for sent");
     let (a_req, a_sent, a_out): (bool, Option<time::OffsetDateTime>, Option<String>) =
         sqlx::query_as("SELECT mls_required, mls_sent_at, mls_outcome FROM documents WHERE id = $1")
             .bind(doc_a)

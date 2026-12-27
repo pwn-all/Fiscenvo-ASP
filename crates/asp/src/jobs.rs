@@ -5,9 +5,10 @@
 //! only by the holder of the current lease, in the transaction that checks it and ends the job, so a document is
 //! recorded as sent and reported exactly once whatever the number of workers, crashes and lost answers. Claims are fair: every
 //! (priority, client) lane gets a share of each claim, so one client's flood does not starve the others.
-//! Failures are retried with exponential backoff (30 s doubling to 6 h, with jitter) until the kind's attempt
-//! budget is spent (a poison message stops there: its document gets its final failed state and the job stays
-//! as a dead letter with its last error).
+//! Failures are retried with exponential backoff (30 s, an MLS 3 minutes, doubling to 6 h, with jitter) until the
+//! kind's attempt budget is spent (a poison message stops there: its document gets its final failed state and the job
+//! stays as a dead letter with its last error); status messages and reports to a tax authority are tried until they
+//! arrive.
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -156,15 +157,17 @@ pub(crate) fn db<E: std::fmt::Display + 'static>(e: E) -> Outcome {
     Outcome::Retry("database unavailable".into())
 }
 
-pub fn backoff(attempt: i32) -> Duration {
-    let base = shortest(attempt);
+fn backoff(kind: &str, attempt: i32) -> Duration {
+    let base = shortest(kind, attempt);
     let jitter = u64::from(crate::crypto::random_bytes::<2>()[0]) * base / 1024;
     Duration::from_secs(base + jitter)
 }
 
-/// [`backoff`] without its jitter.
-fn shortest(attempt: i32) -> u64 {
-    30u64.saturating_mul(1u64 << attempt.clamp(0, 20) as u32).min(6 * 3600)
+/// [`backoff`] without its jitter. For an MLS "an initial delay of no less than 3 minutes" (Service Provider
+/// Operational Guideline on MLS 1.0.0, 8).
+fn shortest(kind: &str, attempt: i32) -> u64 {
+    let first = if kind == "mls" { 180 } else { 30 };
+    (first << attempt.clamp(0, 20)).min(6 * 3600)
 }
 
 /// A claimed job: `lease` is the fencing token of this claim.
@@ -184,15 +187,36 @@ pub struct Job {
     pub sandbox: bool,
 }
 
+/// An open job, for a statement that looks it up by its id or its object: in words from which PostgreSQL cannot prove
+/// that an index of the open jobs would do. With the statistics of an empty queue, or a plan kept from one, it takes
+/// such an index for the shortest way, and reads every open job.
+macro_rules! open_job {
+    () => {
+        "coalesce(done_at, 'infinity') = 'infinity'"
+    };
+}
+pub(crate) use open_job;
+
+/// The job `$1` as long as the claim `$2` holds it (one that is done keeps its last lease).
+macro_rules! held {
+    () => {
+        concat!("id = $1 AND lease = $2 AND ", open_job!())
+    };
+}
+
+/// Begins the transaction of a statement that takes jobs in the order of an index. Where it may not sort, PostgreSQL
+/// has to use that index, whatever its statistics or a plan kept from an empty queue say. (Before PostgreSQL 18 a sort
+/// that cannot be avoided then counts as so expensive that it would compile the plan first, for half a second.)
+const IN_INDEX_ORDER: &str = "BEGIN; SET LOCAL enable_sort = off; SET LOCAL jit = off";
+
 /// Checks, in the transaction that records a job's effects, that this claim still holds the job (and keeps
 /// the row locked until commit). `RowNotFound` when another worker took it over: the caller records nothing.
 pub async fn fence(conn: &mut Conn, job: &Job) -> Result<(), sqlx::Error> {
-    let held: Option<(i64,)> =
-        sqlx::query_as("SELECT id FROM jobs WHERE id = $1 AND lease = $2 AND done_at IS NULL FOR UPDATE")
-            .bind(job.id)
-            .bind(job.lease)
-            .fetch_optional(conn)
-            .await?;
+    let held: Option<(i64,)> = sqlx::query_as(concat!("SELECT id FROM jobs WHERE ", held!(), " FOR UPDATE"))
+        .bind(job.id)
+        .bind(job.lease)
+        .fetch_optional(conn)
+        .await?;
     held.map(|_| ()).ok_or(sqlx::Error::RowNotFound)
 }
 
@@ -200,13 +224,12 @@ pub async fn fence(conn: &mut Conn, job: &Job) -> Result<(), sqlx::Error> {
 /// completion commit together, so a worker that dies after committing (or a COMMIT whose answer is lost) leaves
 /// no job to run again, to give up on, or to hand back.
 pub async fn fence_done(conn: &mut Conn, job: &Job) -> Result<(), sqlx::Error> {
-    let done = sqlx::query(
-        "UPDATE jobs SET done_at = now(), locked_until = NULL, last_error = NULL WHERE id = $1 AND lease = $2 AND done_at IS NULL",
-    )
-    .bind(job.id)
-    .bind(job.lease)
-    .execute(conn)
-    .await?;
+    let done =
+        sqlx::query(concat!("UPDATE jobs SET done_at = now(), locked_until = NULL, last_error = NULL WHERE ", held!()))
+            .bind(job.id)
+            .bind(job.lease)
+            .execute(conn)
+            .await?;
     if done.rows_affected() == 1 { Ok(()) } else { Err(sqlx::Error::RowNotFound) }
 }
 
@@ -243,6 +266,7 @@ fn job_kinds(st: &AppState) -> Vec<&'static str> {
 /// at most its share of `n`; locked rows are skipped, so concurrent workers never claim the same job. A job
 /// whose lease expired (its worker died) is due again and counted in `reclaims`.
 pub async fn claim(st: &AppState, n: i64) -> Result<Vec<Job>, sqlx::Error> {
+    let mut tx = st.db.begin_with(IN_INDEX_ORDER).await?;
     let rows: Vec<(i64, String, Uuid, i32, i32, Uuid, Option<String>, Option<String>, bool, bool)> = sqlx::query_as(
         "WITH RECURSIVE lanes(priority, client_id) AS (
              (SELECT priority, client_id FROM jobs WHERE done_at IS NULL AND kind = ANY($3) ORDER BY priority, client_id LIMIT 1)
@@ -270,7 +294,8 @@ pub async fn claim(st: &AppState, n: i64) -> Result<Vec<Job>, sqlx::Error> {
              LIMIT $1
          )
          UPDATE jobs SET lease = gen_random_uuid(), locked_until = now() + make_interval(secs => $2),
-                attempts = attempts + 1, reclaims = reclaims + picked.expired::int
+                attempts = attempts + 1, reclaims = reclaims + picked.expired::int,
+                first_attempt_at = coalesce(first_attempt_at, now())
          FROM picked WHERE jobs.id = picked.id
          RETURNING jobs.id, jobs.kind, jobs.ref_id, jobs.attempts, jobs.max_attempts, jobs.lease, jobs.traceparent, jobs.waits_for, picked.expired,
                    coalesce((SELECT c.sandbox FROM clients c WHERE c.id = jobs.client_id), false)",
@@ -278,8 +303,9 @@ pub async fn claim(st: &AppState, n: i64) -> Result<Vec<Job>, sqlx::Error> {
     .bind(n)
     .bind(st.cfg.cluster.job_lease.as_secs_f64())
     .bind(job_kinds(st))
-    .fetch_all(&st.db)
+    .fetch_all(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(rows
         .into_iter()
         .map(|(id, kind, ref_id, attempts, max, lease, traceparent, waits_for, expired, sandbox)| {
@@ -404,11 +430,14 @@ pub async fn run_one(st: &AppState, job: Job) {
                 break Outcome::Retry(format!("not finished after {} s", limit.as_secs()));
             }
             _ = tokio::time::sleep(lease / 3) => {
-                let renewal = sqlx::query("UPDATE jobs SET locked_until = now() + make_interval(secs => $3) WHERE id = $1 AND lease = $2 AND done_at IS NULL")
-                    .bind(job.id)
-                    .bind(job.lease)
-                    .bind(lease.as_secs_f64())
-                    .execute(&st.db);
+                let renewal = sqlx::query(concat!(
+                    "UPDATE jobs SET locked_until = now() + make_interval(secs => $3) WHERE ",
+                    held!()
+                ))
+                .bind(job.id)
+                .bind(job.lease)
+                .bind(lease.as_secs_f64())
+                .execute(&st.db);
                 match answered(lease / 3, renewal).await {
                     Ok(r) if r.rows_affected() == 1 => {}
                     Ok(_) => {
@@ -480,10 +509,13 @@ pub async fn worker(st: AppState, mut stop: tokio::sync::watch::Receiver<bool>) 
         while running.join_next().await.is_some() {}
         let left: Vec<(i64, Uuid)> = held.lock().expect("lease set").drain().collect();
         for (id, lease) in left {
-            let r = sqlx::query("UPDATE jobs SET locked_until = NULL, attempts = greatest(attempts - 1, 0) WHERE id = $1 AND lease = $2 AND done_at IS NULL")
-                .bind(id)
-                .bind(lease)
-                .execute(&st.db);
+            let r = sqlx::query(concat!(
+                "UPDATE jobs SET locked_until = NULL, attempts = greatest(attempts - 1, 0) WHERE ",
+                held!()
+            ))
+            .bind(id)
+            .bind(lease)
+            .execute(&st.db);
             if answered(Duration::from_secs(5), r).await.is_ok() {
                 crate::metrics::inc(&st.metrics.leases_released);
                 tracing::info!(job = id, "job handed back at shutdown");
@@ -526,9 +558,10 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
             tracing::warn!(job = id, kind, "lease lost to another worker; nothing recorded");
         }
         Outcome::Done => {
-            sqlx::query(
-                "UPDATE jobs SET done_at = now(), locked_until = NULL, last_error = NULL WHERE id = $1 AND lease = $2 AND done_at IS NULL",
-            )
+            sqlx::query(concat!(
+                "UPDATE jobs SET done_at = now(), locked_until = NULL, last_error = NULL WHERE ",
+                held!()
+            ))
             .bind(id)
             .bind(job.lease)
             .execute(&st.db)
@@ -537,45 +570,56 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
         }
         Outcome::Defer(after) | Outcome::NotYet(after) => {
             crate::metrics::inc(&st.metrics.jobs_deferred);
-            sqlx::query("UPDATE jobs SET run_at = now() + make_interval(secs => $3), locked_until = NULL, wake_from = 'infinity', attempts = $4 WHERE id = $1 AND lease = $2 AND done_at IS NULL")
-                .bind(id)
-                .bind(job.lease)
-                .bind(after.as_secs_f64())
-                .bind(if matches!(outcome, Outcome::NotYet(_)) { 0 } else { (job.attempts - 1).max(0) })
-                .execute(&st.db)
-                .await?;
+            sqlx::query(concat!(
+                "UPDATE jobs SET run_at = now() + make_interval(secs => $3), locked_until = NULL,
+                        wake_from = 'infinity', attempts = $4
+                  WHERE ",
+                held!()
+            ))
+            .bind(id)
+            .bind(job.lease)
+            .bind(after.as_secs_f64())
+            .bind(if matches!(outcome, Outcome::NotYet(_)) { 0 } else { (job.attempts - 1).max(0) })
+            .execute(&st.db)
+            .await?;
         }
         Outcome::Retry(msg) | Outcome::Unanswered { why: msg, .. } if job.attempts < job.max => {
             crate::metrics::inc(&st.metrics.jobs_failed);
             crate::metrics::inc(&st.metrics.jobs_retried);
             tracing::warn!(job = id, kind, attempts = job.attempts, error = %msg, "job will be retried");
             let waits = who.is_some();
-            sqlx::query(
+            let tried: Option<(time::OffsetDateTime, i32)> = sqlx::query_as(concat!(
                 "UPDATE jobs SET run_at = now() + make_interval(secs => $3), locked_until = NULL, last_error = $4, waits_for = $5,
                         wake_from = now() + make_interval(secs => greatest($6, 30 * power(2, least(woken, 10))))
-                  WHERE id = $1 AND lease = $2 AND done_at IS NULL",
-            )
+                  WHERE ",
+                held!(),
+                " RETURNING first_attempt_at, attempts + woken"
+            ))
             .bind(id)
             .bind(job.lease)
-            .bind(backoff(job.attempts - 1).max(asked).as_secs_f64())
+            .bind(backoff(kind, job.attempts - 1).max(asked).as_secs_f64())
             .bind(&msg)
             .bind(who)
             .bind(asked.as_secs_f64())
-            .execute(&st.db)
+            .fetch_optional(&st.db)
             .await?;
             if waits {
                 st.metrics.nobody_waits.store(false, Ordering::Relaxed);
+            }
+            if let Some((first, attempts)) = tried
+                && matches!(kind, "mls" | "report" | "report_withdraw" | "iras")
+            {
+                not_arrived(st, job, first, attempts, &msg).await;
             }
         }
         Outcome::Retry(msg) | Outcome::Unanswered { why: msg, .. } | Outcome::Fail(msg) => {
             crate::metrics::inc(&st.metrics.jobs_failed);
             let mut tx = st.db.begin().await?;
-            let held: Option<(i64,)> =
-                sqlx::query_as("SELECT id FROM jobs WHERE id = $1 AND lease = $2 AND done_at IS NULL FOR UPDATE")
-                    .bind(id)
-                    .bind(job.lease)
-                    .fetch_optional(&mut *tx)
-                    .await?;
+            let held: Option<(i64,)> = sqlx::query_as(concat!("SELECT id FROM jobs WHERE ", held!(), " FOR UPDATE"))
+                .bind(id)
+                .bind(job.lease)
+                .fetch_optional(&mut *tx)
+                .await?;
             if held.is_some() {
                 if needs_acceptance_reconciliation(&mut tx, kind, job.ref_id).await? {
                     crate::metrics::inc(&st.metrics.jobs_retried);
@@ -586,15 +630,16 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
                         error = %msg,
                         "job reached final attempt after durable peer acceptance; rescheduling for evidence reconciliation"
                     );
-                    let delay = backoff(job.attempts - 1).as_secs_f64();
-                    sqlx::query(
+                    let delay = backoff(kind, job.attempts - 1).as_secs_f64();
+                    sqlx::query(concat!(
                         "UPDATE jobs
                             SET run_at = now() + make_interval(secs => $3),
                                 locked_until = NULL,
                                 attempts = greatest(max_attempts - 1, 0),
                                 last_error = $4
-                          WHERE id = $1 AND lease = $2 AND done_at IS NULL",
-                    )
+                          WHERE ",
+                        held!()
+                    ))
                     .bind(id)
                     .bind(job.lease)
                     .bind(delay)
@@ -603,9 +648,10 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
                     .await?;
                 } else {
                     tracing::warn!(job = id, kind, attempts = job.attempts, error = %msg, "job failed for good");
-                    sqlx::query(
-                        "UPDATE jobs SET done_at = now(), locked_until = NULL, last_error = $3 WHERE id = $1 AND lease = $2 AND done_at IS NULL",
-                    )
+                    sqlx::query(concat!(
+                        "UPDATE jobs SET done_at = now(), locked_until = NULL, last_error = $3 WHERE ",
+                        held!()
+                    ))
                     .bind(id)
                     .bind(job.lease)
                     .bind(&msg)
@@ -624,6 +670,43 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
     Ok(())
 }
 
+/// The log's record of a failed attempt to deliver a status message or a report, with what the Service Provider
+/// Operational Guideline on MLS 1.0.0 (5.5, 8) asks for. After a day the operator has to talk to the other side's.
+async fn not_arrived(st: &AppState, job: &Job, first: time::OffsetDateTime, attempts: i32, why: &str) {
+    // (An MLS has no id yet as long as its receiver was not found.)
+    let ids: Result<(String, Option<String>, Option<String>), sqlx::Error> = sqlx::query_as(
+        "SELECT sbdh_instance_id,
+                CASE $2 WHEN 'mls' THEN mls_instance_id WHEN 'report' THEN tdd_instance_id
+                        WHEN 'report_withdraw' THEN tdd_withdraw_instance_id END,
+                CASE $2 WHEN 'mls' THEN peer_ap END
+           FROM documents WHERE id = $1",
+    )
+    .bind(job.ref_id)
+    .bind(&job.kind)
+    .fetch_one(&st.db)
+    .await;
+    // The attempt itself is in the log already.
+    let Ok((document_instance, message_instance, access_point)) = ids else { return };
+    let now = time::OffsetDateTime::now_utc();
+    tracing::warn!(
+        kind = job.kind,
+        document = %job.ref_id,
+        document_instance,
+        message_instance,
+        access_point,
+        first_attempt = crate::rfc3339(first),
+        last_attempt = crate::rfc3339(now),
+        attempts,
+        error = why,
+        "{}",
+        if now - first < time::Duration::DAY {
+            "not delivered yet"
+        } else {
+            "not delivered for more than a day: whom to call is in docs/OPERATIONS.md, Incidents"
+        }
+    );
+}
+
 /// `who` answers: the next two jobs that wait for them are due, and each that gets through brings two more, so a backlog drains
 /// within moments and a receiver that comes back weak is not knocked over by all of it at once. It is an extra attempt, which
 /// costs a job none of its own; after a failure the next one is not before 30 s, a minute, two and so on have passed
@@ -632,19 +715,25 @@ pub(crate) async fn answers(st: &AppState, who: &str) {
     if st.metrics.nobody_waits.load(Ordering::Relaxed) {
         return;
     }
-    let woken = sqlx::query(
-        "WITH picked AS (
-             SELECT id FROM jobs WHERE waits_for = $1 AND done_at IS NULL AND run_at > now() AND run_at > wake_from
-              ORDER BY run_at LIMIT 2 FOR UPDATE SKIP LOCKED
-         )
-         UPDATE jobs SET run_at = greatest(now(), wake_from), wake_from = 'infinity', woken = woken + 1, attempts = greatest(attempts - 1, 0)
-           FROM picked WHERE jobs.id = picked.id",
-    )
-    .bind(who)
-    .execute(&st.db)
-    .await;
-    match woken {
-        Ok(r) if r.rows_affected() > 0 => st.wake.notify_one(),
+    let woken = async {
+        let mut tx = st.db.begin_with(IN_INDEX_ORDER).await?;
+        let woken = sqlx::query(
+            "WITH picked AS (
+                 SELECT id FROM jobs WHERE waits_for = $1 AND done_at IS NULL AND run_at > now() AND run_at > wake_from
+                  ORDER BY run_at LIMIT 2 FOR UPDATE SKIP LOCKED
+             )
+             UPDATE jobs SET run_at = greatest(now(), wake_from), wake_from = 'infinity', woken = woken + 1,
+                    attempts = greatest(attempts - 1, 0)
+               FROM picked WHERE jobs.id = picked.id",
+        )
+        .bind(who)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok::<_, sqlx::Error>(woken.rows_affected())
+    };
+    match woken.await {
+        Ok(n) if n > 0 => st.wake.notify_one(),
         Ok(_) => {}
         // They have their own time.
         Err(e) => tracing::warn!(error = %e, who, "waking the jobs that wait"),
@@ -1447,10 +1536,11 @@ async fn reported_only(st: &AppState, job: &Job, why: &str) -> Outcome {
     let looks = (1..LOOKS).find(|n| last.as_deref() == Some(&look(*n))).unwrap_or(0) + 1;
     if looks < LOOKS {
         // Nothing has failed: the job looks again. (All of it at once: whoever takes over from this worker waits too.)
-        let counted = sqlx::query(
+        let counted = sqlx::query(concat!(
             "UPDATE jobs SET last_error = $3, run_at = now() + make_interval(secs => $4), wake_from = 'infinity', attempts = attempts - 1
-              WHERE id = $1 AND lease = $2 AND done_at IS NULL",
-        )
+              WHERE ",
+            held!()
+        ))
         .bind(job.id)
         .bind(job.lease)
         .bind(look(looks))
@@ -2701,10 +2791,14 @@ async fn smp(st: &AppState, job: &Job, create: bool) -> Outcome {
 mod tests {
     #[test]
     fn backoff_grows_and_caps() {
-        let a = super::backoff(0).as_secs();
+        let a = super::backoff("send", 0).as_secs();
         assert!((30..=38).contains(&a), "{a}");
-        assert!(super::backoff(3).as_secs() >= 240);
-        assert!(super::backoff(30).as_secs() <= 6 * 3600 + 6 * 3600 / 4);
+        assert!(super::backoff("send", 3).as_secs() >= 240);
+        for kind in ["send", "mls"] {
+            assert!(super::backoff(kind, 30).as_secs() <= 6 * 3600 + 6 * 3600 / 4);
+        }
+        let mls = [0, 1, 2, 6, 7].map(|n| super::shortest("mls", n));
+        assert_eq!(mls, [180, 360, 720, 11_520, 21_600], "3 minutes at least, doubling");
     }
 
     #[test]
@@ -2716,12 +2810,15 @@ mod tests {
         }
     }
 
-    /// A receiver may be down over a weekend: an outage from Friday to Monday has lasted 70 hours.
+    /// A receiver may be down over a weekend: an outage from Friday to Monday has lasted 70 hours. What has to arrive
+    /// is tried for a year.
     #[test]
-    fn a_document_and_its_status_message_are_tried_for_three_days() {
-        for (kind, attempts) in [crate::pipeline::JOB_SEND, crate::pipeline::JOB_MLS] {
-            let waits: u64 = (0..attempts - 1).map(super::shortest).sum();
-            assert!(waits >= 72 * 3600, "{kind}: {} h", waits / 3600);
+    fn a_document_is_tried_for_three_days_and_its_status_message_and_reports_until_they_arrive() {
+        use crate::pipeline::{JOB_IRAS, JOB_MLS, JOB_REPORT, JOB_REPORT_WITHDRAW, JOB_SEND};
+        let days = |(kind, attempts)| (0..attempts - 1).map(|n| super::shortest(kind, n)).sum::<u64>() / 86_400;
+        assert_eq!(days(JOB_SEND), 3);
+        for job in [JOB_MLS, JOB_REPORT, JOB_REPORT_WITHDRAW, JOB_IRAS] {
+            assert!(days(job) >= 365, "{}: {} days", job.0, days(job));
         }
     }
 }
