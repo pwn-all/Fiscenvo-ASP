@@ -14,7 +14,7 @@ service binaries in `/usr/local/bin/`):
 
 | Tag | Updated for |
 | --- | ----------- |
-| `ghcr.io/pwn-all/fiscenvo-asp:<version>` (e.g. `0.1.1-beta`) | Every release and pre-release |
+| `ghcr.io/pwn-all/fiscenvo-asp:<version>` (e.g. `2.0.0`) | Every release and pre-release |
 | `ghcr.io/pwn-all/fiscenvo-asp:latest` | Highest stable release only (never pre-releases or older patch lines) |
 
 ### Linux archives
@@ -41,7 +41,7 @@ public Rekor transparency log. The workflow verifies both signatures with the sa
 Download the archive, `SHA256SUMS` and `SHA256SUMS.sigstore.json` into an empty directory, then:
 
 ```sh
-V=v0.1.1-beta
+V=v2.0.0
 
 # 1. Verify that SHA256SUMS was signed by the release workflow for this tag.
 cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
@@ -57,7 +57,7 @@ Both commands must succeed (`Verified OK` and `OK` for the archive).
 ### Container image
 
 ```sh
-V=v0.1.1-beta
+V=v2.0.0
 
 cosign verify "ghcr.io/pwn-all/fiscenvo-asp:${V#v}" \
   --certificate-identity "https://github.com/pwn-all/Fiscenvo-ASP/.github/workflows/release.yml@refs/tags/$V" \
@@ -75,7 +75,7 @@ manifest digest before promoting any public tag. To deploy the exact manifest yo
   `0.1.0-rc.1`).
 - `[workspace.package].version` in [`Cargo.toml`](../Cargo.toml) is the single source of truth; every crate
   inherits it via `version.workspace = true`, and every binary prints it on `--version`.
-- Release tags are `v<version>` (for example `v0.1.1-beta`). The release workflow refuses to publish if the tag
+- Release tags are `v<version>` (for example `v2.0.0`). The release workflow refuses to publish if the tag
   does not match `Cargo.toml` or if this file has no matching section under **Release notes**.
 - Pre-releases (versions containing `-`) are marked as GitHub Pre-releases and publish only the versioned image
   tag (`:<version>`), never `:latest`.
@@ -86,12 +86,25 @@ manifest digest before promoting any public tag. To deploy the exact manifest yo
   than migration 0021 before running `migrate` so legacy workers do not record refusals into `jobs.peer_refused`
   after migration 0022 backfills single-transmission refusals into `peer_refusals` (and drain pre-0020 API
   replicas before issuing new operator suspensions or reactivations).
-- While on `0.x`, operational defaults and endpoints may still evolve before `1.0.0`; any `/v1` API change is
-  recorded in [`openapi.yaml`](openapi.yaml) and the release notes below.
+- Any `/v1` API change is recorded in [`openapi.yaml`](openapi.yaml) and the release notes below.
 
 ## Release notes
 
-### Unreleased
+### 2.0.0
+
+Fiscenvo ASP serves 23 countries, not the UAE alone. With the default, `COUNTRY=AE`, it exchanges and reports what it did.
+
+Upgrading from 0.1.1-beta:
+
+1. Take over the readiness probes of `deploy/k8s`, `deploy/prometheus/alerts.yml` and, with PgBouncer,
+   `idle_transaction_timeout` of `deploy/pgbouncer/pgbouncer.ini`.
+2. Run `migrate` (migrations `0034` to `0045`), then roll the services ([DEPLOYMENT.md](DEPLOYMENT.md#upgrades)). Set `COUNTRY` or
+   other specifications only after that ([CONFIGURATION.md](CONFIGURATION.md#country)).
+3. Run `sml-address-register` once, when your SMP is in the SML: without it nobody finds the address that status messages to
+   you go to.
+4. Tell the clients: participants carry `specifications`, and an upload that breaks off gets `408` instead of `400`.
+
+What is new:
 
 - **Other countries:** `COUNTRY` presets the service for one of 23 countries ([COUNTRIES.md](COUNTRIES.md),
   `fiscenvo-asp country`): Peppol BIS Billing 3.0, XRechnung, NLCIUS, and PINT for the EU, Singapore, Malaysia, Australia

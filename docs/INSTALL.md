@@ -11,8 +11,8 @@ static Linux binary archive with systemd.
   [DEPLOYMENT.md](DEPLOYMENT.md) for the `cluster` and `prod` Compose profiles and the Kubernetes base.
 
 ```sh
-docker pull ghcr.io/pwn-all/fiscenvo-asp:0.1.1-beta
-docker run --rm ghcr.io/pwn-all/fiscenvo-asp:0.1.1-beta --version
+docker pull ghcr.io/pwn-all/fiscenvo-asp:2.0.0
+docker run --rm ghcr.io/pwn-all/fiscenvo-asp:2.0.0 --version
 ```
 
 ## Without containers (Linux binaries and systemd)
@@ -28,7 +28,7 @@ from the [GitHub release](https://github.com/pwn-all/Fiscenvo-ASP/releases), the
 the checksum ([RELEASES.md](RELEASES.md#verifying-a-release)):
 
 ```sh
-V=v0.1.1-beta
+V=v2.0.0
 ARCH=x86_64   # or aarch64
 BASE="https://github.com/pwn-all/Fiscenvo-ASP/releases/download/$V"
 

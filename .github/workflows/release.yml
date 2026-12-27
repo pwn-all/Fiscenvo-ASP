@@ -1,6 +1,6 @@
 # Release workflow: static Linux archives (x86_64 and aarch64), multi-arch container image on GHCR
 # (linux/amd64 and linux/arm64), keyless Sigstore signing (cosign), and GitHub Release (docs/RELEASES.md).
-# - Push tag v<version from Cargo.toml> (e.g. v0.1.1-beta): builds natively on amd64 and arm64, signs and publishes.
+# - Push tag v<version from Cargo.toml> (e.g. v2.0.0): builds natively on amd64 and arm64, signs and publishes.
 # - Run manually (workflow_dispatch): builds and verifies everything, uploads unsigned workflow artifacts, publishes nothing.
 name: release
 
@@ -451,7 +451,15 @@ jobs:
             $0 == "### " v { found=1; next }
             found && /^##+ / { exit }
             found { print }
-          ' docs/RELEASES.md > release-notes.md
+          ' docs/RELEASES.md > section.md
+          # The release page keeps every line break and does not know where a relative link leads: one line for each paragraph
+          # and list item, and whole links.
+          awk '
+            NR > 1 && ($0 == "" || prev == "" || /^ *([-*]|[0-9]+\.) /) { printf "\n" }
+            NR > 1 && !($0 == "" || prev == "" || /^ *([-*]|[0-9]+\.) /) { sub(/^ +/, " "); if (!/^ /) printf " " }
+            { printf "%s", $0; prev = $0 }
+            END { print "" }
+          ' section.md | sed -E "s#\]\(([A-Za-z0-9._-]+\.md)#](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/docs/\1#g" > release-notes.md
           test -s release-notes.md
           release_flags=()
           if [ "$PRERELEASE" = "true" ]; then
