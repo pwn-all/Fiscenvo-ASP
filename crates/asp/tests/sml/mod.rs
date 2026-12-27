@@ -75,16 +75,20 @@ impl Registry {
         }
     }
 
-    /// What `ManageCertificateServiceImpl.prepareChangeCertificate` of DomiSML 5.0.1 asks for.
+    /// What `ManageCertificateServiceImpl.prepareChangeCertificate` of DomiSML 5.0.1 asks for: a certificate that is valid
+    /// now (`X509CertificateBusinessImpl.validateCertificateCRLs`) and on the day, which is to come.
     fn announce(&mut self, caller: &[u8], pem: &str, day: Option<&str>, ca: &TrustStore) -> Result<String, Fault> {
         let new = Cert::from_pem(pem).map_err(|_| Fault::Bad)?;
         ca.issuer_of(&new).ok_or(Fault::Denied)?;
         let format = time::macros::format_description!("[year]-[month]-[day]");
         let day = day.and_then(|d| Date::parse(d, format).ok()).ok_or(Fault::Bad)?;
         let begins = day.midnight().assume_offset(time::macros::offset!(+2));
-        let (from, to) = new.validity();
-        let held = (from as i64) < begins.unix_timestamp() && begins.unix_timestamp() < to as i64;
-        if new.der == caller || !held || begins < OffsetDateTime::now_utc() {
+        let valid = |at: OffsetDateTime| {
+            let (from, to) = new.validity();
+            (from as i64..to as i64).contains(&at.unix_timestamp())
+        };
+        let now = OffsetDateTime::now_utc();
+        if new.der == caller || !valid(now) || !valid(begins) || begins < now {
             return Err(Fault::Bad);
         }
         self.announced.insert(caller.to_vec(), (new.der, day));

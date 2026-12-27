@@ -366,9 +366,10 @@ async fn a_certificate_that_would_not_go_on_is_not_announced() {
         (&present.0, Some(day(10)), "this is the certificate of SMP_CERT_PATH"),
         (&server.smp_ca.issue("new", 23).0, Some(day(10)), "the new certificate is for"),
         (&access_points, Some(day(10)), "PEPPOL_SMP_TRUST_ROOTS_PATH"),
-        (&valid(24, -300, -1).0, None, "not valid any more"),
+        (&valid(24, -300, -1).0, None, "expired at"),
         (&valid(25, -1, 5).0, Some(day(10)), "not valid any more"),
-        (&valid(26, 12, 700).0, Some(day(10)), "will not do"),
+        // On that day it is, but the SML looks at it today.
+        (&valid(26, 12, 700).0, Some(day(15)), "is not valid before"),
         (&new, Some(day(-1)), "will not do"),
         (&new, Some(day(0)), "will not do"),
         // Nobody could sign in from the 20th day to the 25th.
@@ -382,12 +383,10 @@ async fn a_certificate_that_would_not_go_on_is_not_announced() {
     assert!(announce(&expired, &new, None).await.unwrap_err().contains("ask OpenPeppol's service desk"));
     assert!(announced().is_empty(), "the SML heard of none of them");
 
-    // Without a day it is the first that the SML takes: never today, nor the first day of the certificate.
-    for (pem, from) in [(&new, 0), (&valid(28, 12, 700).0, 12)] {
-        let before = day(from + 1);
-        announce(&st, pem, None).await.unwrap();
-        assert!([before, day(from + 1)].contains(&announced()[0]), "{:?}", announced());
-    }
+    // Without a day it is the first that the SML takes: tomorrow.
+    let tomorrow = day(1);
+    announce(&st, &new, None).await.unwrap();
+    assert!([tomorrow, day(1)].contains(&announced()[0]), "{:?}", announced());
     // Too late for a day on which the present one is still valid: the next day is better than none.
     let soon = fiscenvo_asp::now_secs() as i64 + 600;
     let ending = server.smp_ca.issue_with("old", 29, None, Some((now - 86_400, soon)));

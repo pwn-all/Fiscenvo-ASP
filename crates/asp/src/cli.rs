@@ -173,9 +173,10 @@ pub async fn command(st: &AppState, cmd: &str, args: &[String]) -> Result<(), St
             println!(
                 "Announced for {day}. Until then leave SMP_CERT_PATH and SMP_KEY_PATH as they are.
 The SML changes in the first hours of that day (Brussels time) and refuses the present certificate from then on.
-Then put the new files there, restart asp-smp and asp-worker, and run
-  fiscenvo-asp sml-smp-read <physical-ip>
-which the SML answers only for the certificate that it holds (docs/OPERATIONS.md, \"Certificate rotation\")."
+See that it has:
+  SMP_CERT_PATH=<new-certificate.pem> SMP_KEY_PATH=<its key> fiscenvo-asp sml-smp-read <physical-ip>
+prints your SMP. Then put the new files in the place of the present ones and restart asp-worker and asp-smp
+(docs/OPERATIONS.md, \"Certificate rotation\")."
             );
             Ok(())
         }

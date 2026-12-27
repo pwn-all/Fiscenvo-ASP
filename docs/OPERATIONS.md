@@ -324,8 +324,8 @@ nothing of this concerns you.)
    ```
 
    `Announced for 2027-02-10` is the answer. After any other, mend what it says and run it again: a repeat does no harm, and with
-   another day it moves the change. A certificate that would not go on (another seat ID or CA, not valid on that day) is refused
-   before the SML hears of it.
+   another day it moves the change. A certificate that would not go on (another seat ID or CA, not valid yet, or not any more on
+   that day) is refused before the SML hears of it.
 2. **Until that day leave the files alone**, on Kubernetes the Secret too (a pod started meanwhile would read it): the SML takes
    the present certificate only.
 3. **On that day** the SML changes at about one or two o'clock at night, Brussels time. See that it has, with the new files:

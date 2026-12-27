@@ -380,24 +380,28 @@ pub async fn announce(st: &AppState, pem: &str, day: Option<Date>) -> Result<Dat
         return Err(format!("the new certificate is for {}, the present one for {}", new.subject(), present.subject()));
     }
     new.public_key().map_err(|e| format!("the new {e}"))?;
-    // The day has to be after today by the SML's clock (CEST, says OpenPeppol's "Dedicated Migration Guideline"), and the
-    // certificate valid before it begins. We always name it: the SML refuses a request without (`checkMigrationDate` of
-    // DomiSML 4.3 to 5.1), although its description promises to take the certificate's first day then.
+    // Whatever the day: the SML takes none that is not valid yet (`validateClientX509Certificate` of DomiSML 4.3 to 5.1).
+    if let Some(why) = transport::outside_validity(new) {
+        return Err(format!("the new certificate cannot be announced now: {why}"));
+    }
+    // The day has to be after today by the SML's clock (CEST, says OpenPeppol's "Dedicated Migration Guideline"). We always
+    // name it: the SML refuses a request without (`checkMigrationDate` of DomiSML 4.3 to 5.1), although its description
+    // promises to take the certificate's first day then.
     const CEST: u64 = 2 * 3600;
-    let date = |secs: u64| OffsetDateTime::from_unix_timestamp((secs + CEST) as i64).map(OffsetDateTime::date);
-    let ((from, to), ends) = (new.validity(), present.validity().1);
-    let first =
-        date(from.max(crate::now_secs())).ok().and_then(Date::next_day).ok_or("the new certificate never holds")?;
+    let date = |secs: u64| {
+        OffsetDateTime::from_unix_timestamp((secs + CEST) as i64).map(OffsetDateTime::date).map_err(|e| e.to_string())
+    };
+    let first = date(crate::now_secs() + 86_400)?;
     // From the end of the present one to a later day nobody could sign in. (On its last day that cannot be helped.)
-    let last = date(ends).map_err(|e| e.to_string())?.max(first);
+    let last = date(present.validity().1)?.max(first);
     let day = day.unwrap_or(first);
     if !(first..=last).contains(&day) {
         return Err(format!(
-            "{day} will not do: name a day from {first} (after today and the new certificate's first day) to {last} (while the present one is valid)"
+            "{day} will not do: name a day from {first} (after today) to {last} (while the present one is valid)"
         ));
     }
     let begins = day.midnight().assume_utc().unix_timestamp() as u64 - CEST;
-    if begins >= to {
+    if begins >= new.validity().1 {
         return Err(format!("the new certificate is not valid any more on {day}"));
     }
     if let Some(trust) = &st.smp_trust {
