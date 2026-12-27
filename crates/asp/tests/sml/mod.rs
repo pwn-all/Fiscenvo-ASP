@@ -202,6 +202,8 @@ pub struct Server {
     pub state: Arc<Mutex<Registry>>,
     pub url: String,
     pub ca: String,
+    /// What the SML's DNS says: rewritten at each change of the registry.
+    pub zone: dns::Zone,
     dns: SocketAddr,
     credentials: HashMap<&'static str, (String, String)>,
 }
@@ -241,6 +243,7 @@ impl Server {
         let state = Arc::new(Mutex::new(Registry::default()));
         let registry = state.clone();
         let identities = Arc::new(identities);
+        let published = zone.clone();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let (accept, registry, zone, identities) =
@@ -256,7 +259,7 @@ impl Server {
                 });
             }
         });
-        Self { state, url, ca, dns, credentials }
+        Self { state, url, ca, zone: published, dns, credentials }
     }
 
     pub async fn env(&self, schema: &str, id: &str) -> Option<common::Env> {

@@ -115,7 +115,8 @@ below.
   redirects; never through a proxy from the environment (a proxy would resolve the target itself). A peer certificate's CRL URLs are
   fetched only after the certificate chained to a Peppol CA, and the peer only learns "not trusted", never why.
 * **Revocation without self-inflicted outages.** OCSP first, the CRL as fallback (`PEPPOL_REVOCATION_METHODS`):
-  the first method with an answer decides, and "revoked" is final whichever says it. An OCSP answer counts only
+  the first method with an answer decides, and "revoked" is final whichever says it (nothing is sent to such a
+  receiver, and its documents wait for a new certificate as they do for an expired one). An OCSP answer counts only
   when it is signed by the issuing CA or by a responder that CA authorised (its certificate issued by that CA,
   with id-kp-OCSPSigning and id-pkix-ocsp-nocheck), for exactly our certificate (CertID), fresh
   (`thisUpdate`/`nextUpdate`, skew 5 min, `OCSP_MAX_AGE_SECS`; without `nextUpdate`, five minutes after
@@ -542,7 +543,7 @@ and an MLS; a worker stalled until its lease is taken over; a database failure w
 ### Leader election
 
 The periodic singletons (queuing the monthly TSR/EUSR, the retention purge, refreshing cached revocation answers
-before they expire, housekeeping of the shared tables) run in the workers, in whichever holds the lease row
+before they expire, comparing our registrations with the SML's DNS, housekeeping of the shared tables) run in the workers, in whichever holds the lease row
 `leader_leases('periodic')`. The holder renews it every third of `LEADER_LEASE_SECS` counted from its last renewal,
 also while a task runs and across tasks (a purge or a slow revocation fetch can outlast the lease, and so can a
 run of short tasks); the renewal runs beside the task, which may hold the lease row until it commits. When a
@@ -622,7 +623,8 @@ row (an interrupted purge finishes on its next run); `fiscenvo-asp migrate` crea
 Outbound SMP lookups (the receiver's signed answer, `SMP_LOOKUP_CACHE_SECS`), OCSP answers and CRLs (until their
 `nextUpdate`) and our own signed SMP answers are cached in two levels: each replica's memory with a time to live,
 in front of a table every replica shares. A missing or expired key is fetched once at a time per replica (single
-flight), so a burst of messages to one receiver is one lookup. Correctness never depends on a cache: every value
+flight; when that fetch fails, those that waited for it get its failure), so a burst of messages to one receiver is one
+lookup. Correctness never depends on a cache: every value
 is checked when it is used (the SMP signature and signer, the OCSP signature, responder, CertID and freshness,
 the CRL's issuer and dates), so a stale, foreign or tampered entry is refused, never trusted; a value whose refresh
 fails is used until it expires (an SMP or responder outage does not stop traffic). A cached SMP answer is dropped

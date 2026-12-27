@@ -296,6 +296,9 @@ async fn an_sml_already_exists_answer_counts_only_when_dns_points_at_our_smp() {
     // (Another participant: the resolver caches the first answer.)
     zone.lock().unwrap().insert(bdxl(BUYER), "http://smp.ours.test".into());
     assert!(fiscenvo_asp::sml::manage(&env.st, true, &Id::participant(BUYER)).await.is_ok(), "ours already");
+    // Taken a moment ago, its answer lost: DNS does not show it yet.
+    let late = fiscenvo_asp::sml::manage(&env.st, true, &Id::participant("0235:1000000099")).await;
+    assert!(matches!(&late, Err((true, why)) if why.contains("Duplicate identifier")), "{late:?}");
 }
 
 /// Sends one invoice to BUYER and runs one worker round as production would; the send job's state.

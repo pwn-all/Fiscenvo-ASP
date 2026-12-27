@@ -69,6 +69,10 @@ groups:
         expr: max(asp_mls_overdue) > 0
         labels: { severity: page }
         annotations: { summary: "documents awaiting or missing an MLS response past MLS_DEADLINE_MINUTES" }
+      - alert: AspParticipantsUnpublished
+        expr: max(asp_participants_unpublished) > 0
+        labels: { severity: warn }
+        annotations: { summary: "the SML's DNS does not name our SMP for registered participants: nobody can send to them (OPERATIONS.md)" }
       - alert: AspPartitionsAhead
         expr: min(asp_partitions_ahead_days) < 31
         for: 1h
