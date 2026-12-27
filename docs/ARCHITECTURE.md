@@ -549,10 +549,18 @@ Jobs are rows (`jobs`): kind, object, priority, client lane, attempts, `run_at`,
 token of a claim, and `locked_until`). A claim is one statement: the distinct (priority, client) lanes with a due
 job are found with a loose index scan, each lane gets at most its share of the batch (so one client's flood of
 ten thousand invoices does not delay another client's one), and the rows are locked with `FOR UPDATE SKIP LOCKED`
-(concurrent workers never claim the same job); with 5 000 queued jobs the claim takes under a millisecond. Its cost
-grows with the number of lanes that have work queued at the same moment (one index probe each), not with the
-number of jobs. A
-running job's lease is renewed every third of `JOB_LEASE_SECS`; when the renewal finds the lease gone (another
+(concurrent workers never claim the same job). Its cost grows with the number of lanes that have work queued at the same
+moment (two index probes each), not with the number of jobs: with 50 000 queued jobs, a claim of 16 takes 1 to 2 ms
+in 4 lanes and 3 to 6 ms in 200.
+
+None of this depends on PostgreSQL's statistics, which say after a quiet time that no job is open, nor on the plans that a
+session keeps from then. By those every index of the open jobs is equally good, also one that has to be read to its end,
+for each lane or for each job. So the claim runs in a transaction that forbids PostgreSQL to sort (`jobs::IN_INDEX_ORDER`;
+only the lanes' index has the order that it asks for), and a statement about one job names it in a form that only the
+primary key, or the index by kind and object, can serve (`jobs::open_job`). A new statement about a job has to do
+the same; `partitions::a_backlog_after_a_quiet_time_…` counts the blocks that they read.
+
+A running job's lease is renewed every third of `JOB_LEASE_SECS`; when the renewal finds the lease gone (another
 worker took the job after it expired), the job is cancelled; so is one that runs for five leases (or five `HTTP_TIMEOUT_SECS`,
 if longer), as a failed attempt. A result is recorded only `WHERE lease = <ours>`, and
 a job's effects (a receipt, a transmission record, a state change) are recorded in a transaction that first locks
