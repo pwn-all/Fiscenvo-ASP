@@ -43,7 +43,7 @@ use std::sync::Arc;
 use einvoice_xdm::AtomicValue;
 use einvoice_xpath::{NamespaceBinding, QName, XML_NAMESPACE};
 
-use crate::limit::{DEFAULT_MAX_DEPTH, LimitExceeded};
+use crate::limit::{DEFAULT_MAX_DEPTH, LimitExceeded, reading, work};
 
 /// "No node" in the parent, previous sibling and name fields.
 const NONE: u32 = u32::MAX;
@@ -472,10 +472,12 @@ impl Document {
         let r = self.record(index);
         let start = r.text_start as usize;
         let end = start + r.text_len as usize;
-        match start.checked_sub(self.source.len()) {
+        let text = match start.checked_sub(self.source.len()) {
             None => &self.source[start..end],
             Some(start) => &self.text[start..end - self.source.len()],
-        }
+        };
+        work(reading(text));
+        text
     }
 
     pub(crate) fn string_value(&self, index: u32) -> Cow<'_, str> {
@@ -709,6 +711,7 @@ pub(crate) enum Cursor {
 
 impl Cursor {
     pub(crate) fn next(&mut self, doc: &Document) -> Option<u32> {
+        work(1);
         match self {
             Self::Done => None,
             Self::One(index) => {

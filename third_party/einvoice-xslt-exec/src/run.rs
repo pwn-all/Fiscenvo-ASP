@@ -33,7 +33,7 @@ use einvoice_xpath::{AtomicKind, ItemType, Occurrence, QName, SequenceType};
 use einvoice_xpath_eval::{
     Argument, Clock, CompiledExpr, Context, DEFAULT_MAX_DEPTH, Document, DocumentError,
     DynamicContext, ErrorCode, FunctionId, Host, Item, LimitExceeded, Node, NodeAxis, NodeKind,
-    NodeSelection, SelectionStorage, StackLimit, VariableId,
+    NodeSelection, SelectionStorage, StackLimit, VariableId, WorkLimit,
 };
 use einvoice_xslt::{NamespaceBinding, NumberLevel};
 
@@ -124,6 +124,9 @@ pub struct TransformOptions<'r> {
     /// ([`LimitExceeded::TailCalls`]) rather than run for ever. Default:
     /// [`DEFAULT_MAX_TAIL_CALLS`].
     pub max_tail_calls: u32,
+    /// The most units of work ([`WorkLimit`]) of the expressions evaluated: beyond it, the
+    /// transformation ends with a `LIMIT` error ([`LimitExceeded::Work`]). Default: no bound.
+    pub max_work: Option<u32>,
 }
 
 /// The default of [`TransformOptions::max_stack`]: 1.5 MiB, for a thread with the
@@ -166,6 +169,7 @@ impl Default for TransformOptions<'_> {
             max_nesting: DEFAULT_MAX_NESTING,
             max_stack: DEFAULT_MAX_STACK,
             max_tail_calls: DEFAULT_MAX_TAIL_CALLS,
+            max_work: None,
         }
     }
 }
@@ -181,6 +185,7 @@ impl std::fmt::Debug for TransformOptions<'_> {
             .field("max_nesting", &self.max_nesting)
             .field("max_stack", &self.max_stack)
             .field("max_tail_calls", &self.max_tail_calls)
+            .field("max_work", &self.max_work)
             .finish()
     }
 }
@@ -409,6 +414,7 @@ impl Executable {
         };
         let dc = DynamicContext::new(&runtime, clock)
             .with_stack_limit(runtime.stack)
+            .with_work_limit(options.max_work.map(WorkLimit::from_here))
             .with_regex_cache(&self.regexes);
         runtime.dc.set(Some(&dc));
         runtime.apply_rule(root, 1, &Size::Known(1), self.default_mode, None, &[], sink)?;

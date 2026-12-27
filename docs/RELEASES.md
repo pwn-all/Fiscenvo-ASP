@@ -122,6 +122,11 @@ manifest digest before promoting any public tag. To deploy the exact manifest yo
 - **API and operator commands, also with the default setting:** every participant in an answer carries `specifications`
   (`["pint-ae"]`; a client that refuses unknown fields must take it), and each line of `participant-pending` ends with
   the country and the specifications, after the evidence. `GET /v1/lookup` takes `specification`.
+- **`failed` is not always the last word, also with the default setting:** when the attempts to send ran out because every
+  receipt was lost, and the receiver's or corner 5's positive MLS arrives later, `state` becomes `delivered` and `fta_state`
+  `accepted`; the document is counted in the Peppol reports and is not sent again.
+- **AS4 errors, also with the default setting:** the `category` of an ebMS error that `/as4` answers with follows its code
+  (ebMS 3.0 Core 6.7); it was always `Content`.
 
 ### 0.1.1-beta
 

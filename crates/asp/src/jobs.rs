@@ -542,8 +542,8 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
     Ok(())
 }
 
-/// A retry succeeded: the receiver it waited for answers again (the receiving access point, corner 5, the
-/// client's webhook endpoint). Its other jobs backing off after the same outage are due now, so the backlog
+/// A retry succeeded: the receiver it waited for answers again (the receiving access point, corner 5, a tax authority's
+/// service, the client's webhook endpoint). Its other jobs backing off after the same outage are due now, so the backlog
 /// drains at once instead of over the next hours of backoff. (The concurrency quota per receiving access
 /// point still paces them.)
 async fn recovered(st: &AppState, job: &Job) -> Result<(), sqlx::Error> {
@@ -554,7 +554,10 @@ async fn recovered(st: &AppState, job: &Job) -> Result<(), sqlx::Error> {
                  WHEN 'send' THEN EXISTS (SELECT 1 FROM documents d JOIN documents me ON me.id = $3
                                           WHERE d.id = j.ref_id AND d.peer_ap = me.peer_ap)
                  WHEN 'webhook' THEN j.client_id = (SELECT client_id FROM jobs WHERE id = $2)
-                 ELSE $1 IN ('report', 'report_withdraw', 'clear', 'iras')
+                 -- MyInvois lets us in for one taxpayer at a time.
+                 WHEN 'clear' THEN EXISTS (SELECT 1 FROM clearances c JOIN clearances me ON me.document_id = $3
+                                           WHERE c.document_id = j.ref_id AND c.tax_id = me.tax_id)
+                 ELSE $1 IN ('report', 'report_withdraw', 'iras')
                END",
     )
     .bind(&job.kind)
@@ -1392,8 +1395,12 @@ fn of_partner(st: &AppState, d: &Doc) -> (bool, bool) {
 
 /// The authority's corner 5 as a Peppol participant and its SPID value.
 fn c5(st: &AppState, a: &Authority) -> Result<(String, String), Outcome> {
-    // Not a failure of the report: during a rollout another worker knows the authority already.
     let p = st.cfg.c5.get(a.country).ok_or_else(|| {
+        // Only the test stage starts without the UAE's: nobody will know it later.
+        if a.country == "AE" {
+            return Outcome::Fail(format!("{} is not configured", a.setting));
+        }
+        // Not a failure of the report: during a rollout another worker knows the authority already.
         tracing::warn!(setting = a.setting, "a report waits for a worker with this setting");
         Outcome::Defer(Duration::from_secs(60))
     })?;

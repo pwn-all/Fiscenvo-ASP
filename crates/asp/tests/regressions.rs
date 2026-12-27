@@ -77,6 +77,24 @@ async fn an_mls_from_another_access_point_changes_nothing() {
     assert_eq!(env.doc(&ka, &id).await["fta_state"], "accepted");
 }
 
+// ---- a test installation without the UAE's corner 5 ----------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_report_that_no_corner_5_is_set_for_fails_at_once() {
+    let env = need_db!(setup_with("reg_no_c5", |c| drop(c.c5.remove("AE"))).await);
+    let ((_, ka), _) = env.seller_and_buyer().await;
+    let (code, d) = env.submit(&ka, &invoice(1), None).await;
+    assert_eq!(code, 202, "{d}");
+    let id = d["id"].as_str().unwrap();
+    env.until("sent, not reported", async || {
+        let v = env.doc(&ka, id).await;
+        v["state"] == "sent" && v["fta_state"] == "failed"
+    })
+    .await;
+    let d = env.doc(&ka, id).await;
+    assert!(d["events"].to_string().contains("FTA_C5_PARTICIPANT is not configured"), "{d}");
+}
+
 // ---- AS4 duplicates and atomic storage -----------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

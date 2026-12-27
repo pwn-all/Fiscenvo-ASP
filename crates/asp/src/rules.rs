@@ -179,6 +179,11 @@ pub fn archives(enabled: &[&'static Spec]) -> BTreeMap<&'static str, &'static Ar
 /// A specification's releases, ready to run: the first day of each and its stylesheets.
 type Ready = Vec<(Date, Vec<Executable>)>;
 
+/// The most units of work (nodes read, expressions evaluated) that a stylesheet may take on a document: twice what an invoice
+/// of 20 000 lines needs. Some rules compare each element, or each digit of a number, with each other one: a number of
+/// 100 KB would keep a processor for half an hour.
+const MAX_WORK: u32 = if cfg!(test) { 1_000_000 } else { 1_000_000_000 };
+
 /// The rules a process has loaded.
 #[derive(Default)]
 pub struct Rules(BTreeMap<(&'static str, bool), Ready>);
@@ -264,7 +269,7 @@ pub fn compile(jars: &BTreeMap<&'static str, Vec<u8>>, enabled: &[&'static Spec]
                     return Err(failed("the stored archive is damaged".into()));
                 }
                 let xslt = entry(jar, &format!("external/schematron/{path}")).map_err(failed)?;
-                let sheet = einvoice_xslt::load(&xslt).map_err(|e| failed(e.to_string()))?;
+                let sheet = einvoice_xslt::load(&without_locations(&xslt)).map_err(|e| failed(e.to_string()))?;
                 sheets.push(Executable::new(&sheet).map_err(|e| failed(e.to_string()))?);
             }
             ready.push((r.from, sheets));
@@ -272,6 +277,21 @@ pub fn compile(jars: &BTreeMap<&'static str, Vec<u8>>, enabled: &[&'static Spec]
         rules.0.insert((spec.name, self_billed), ready);
     }
     Ok(rules)
+}
+
+/// The stylesheet without the location that it writes to each finding. We do not read it, and it counts the siblings before
+/// the element: a document with one mistake on thousands of lines would take a processor for many minutes.
+fn without_locations(xslt: &str) -> String {
+    let (open, close) = ("<xsl:attribute name=\"location\">", "</xsl:attribute>");
+    let mut parts = xslt.split(open);
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        match part.split_once(close) {
+            Some((_, rest)) => out.push_str(rest),
+            None => out.extend([open, part]),
+        }
+    }
+    out
 }
 
 /// One file of a ZIP archive whose sum was checked (so its form is known: no encryption, no ZIP64).
@@ -358,8 +378,9 @@ impl Rules {
         let sheets = releases.and_then(|r| r.iter().rev().find(|(from, _)| *from <= day).or(r.first()));
         let (_, sheets) = sheets.ok_or_else(|| format!("the official rules of {} are not loaded", spec.name))?;
         let mut findings = Findings::default();
+        let options = TransformOptions { max_work: Some(MAX_WORK), ..TransformOptions::default() };
         for sheet in sheets {
-            let Err(e) = sheet.transform_compact(xml, None, &TransformOptions::default(), &mut findings) else {
+            let Err(e) = sheet.transform_compact(xml, None, &options, &mut findings) else {
                 continue;
             };
             // Ours, not the document's: another build of the engine may give a verdict.
@@ -374,6 +395,10 @@ impl Rules {
                 message: format!("The official rules cannot be evaluated on this document: {e}"),
             });
             (findings.depth, findings.open) = (0, None);
+            if e.limit().is_some() {
+                // It is refused, and the next stylesheet would take as long again.
+                break;
+            }
         }
         Ok(findings.found)
     }
@@ -404,7 +429,8 @@ mod tests {
 
     const SHEET: &str = r#"<xsl:stylesheet version="2.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xmlns:svrl="http://purl.oclc.org/dsdl/svrl" xmlns:xs="http://www.w3.org/2001/XMLSchema">
         <xsl:template match="/"><svrl:schematron-output><xsl:apply-templates select="//x"/></svrl:schematron-output></xsl:template>
-        <xsl:template match="x"><svrl:failed-assert id="{@id}" flag="{@flag}"><svrl:text>is
+        <xsl:template match="x"><svrl:failed-assert id="{@id}" flag="{@flag}"><xsl:attribute name="location"><xsl:value-of
+            select="xs:decimal('never evaluated')"/></xsl:attribute><svrl:text>is
             <xsl:value-of select="xs:decimal(.)"/></svrl:text></svrl:failed-assert></xsl:template></xsl:stylesheet>"#;
 
     fn spec(name: &str) -> &'static Spec {
@@ -412,7 +438,7 @@ mod tests {
     }
 
     fn rules(sheets: &[(Date, &str)]) -> Rules {
-        let sheet = |x: &str| Executable::new(&einvoice_xslt::load(x).unwrap()).unwrap();
+        let sheet = |x: &str| Executable::new(&einvoice_xslt::load(&without_locations(x)).unwrap()).unwrap();
         let ready = sheets.iter().map(|(from, x)| (*from, vec![sheet(x), sheet(SHEET)])).collect();
         Rules(BTreeMap::from([(("pint-sg", false), ready)]))
     }
@@ -446,6 +472,25 @@ mod tests {
         assert!(r.check(spec("pint-sg"), true, NOW, "<a/>").unwrap_err().contains("not loaded"));
         assert!(r.check(spec("pint-my"), false, NOW, "<a/>").unwrap_err().contains("not loaded"));
         assert!(r.has_all(&[spec("pint-ae"), spec("pint-sg")]) && !r.has_all(&[spec("pint-my")]));
+    }
+
+    #[test]
+    fn what_the_rules_take_on_a_document_is_bounded() {
+        let elements = |n: usize| format!("<a>{}</a>", r#"<x id="F" flag="fatal">1</x>"#.repeat(n));
+        let digits = |n: usize| format!(r#"<x id="F" flag="fatal">{}</x>"#, "1".repeat(n));
+        let codes = "for $i in string-to-codepoints(.) return string-to-codepoints(.)[$i]";
+        for (costly, few, many) in [
+            ("count(//x[. = current()])", elements(100), elements(2000)),
+            ("count(//x = //x/@id)", elements(40), elements(2000)),
+            ("count(for $i in 1 to string-length(.) return substring(., $i, 1))", digits(100), digits(10_000)),
+            (&format!("count({codes})"), digits(100), digits(10_000)),
+        ] {
+            let r = rules(&[(NOW, &SHEET.replace("xs:decimal(.)", costly))]);
+            let found = |xml: &str| r.check(spec("pint-sg"), false, NOW, xml).unwrap();
+            assert!(found(&few).iter().all(|v| v.rule == "F"), "{costly}: {:?}", found(&few));
+            let refused = found(&many).pop().unwrap();
+            assert!(refused.rule == "asp-rules" && refused.message.contains("units of work"), "{costly}: {refused:?}");
+        }
     }
 
     #[test]

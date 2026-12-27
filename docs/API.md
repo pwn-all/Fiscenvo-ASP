@@ -65,7 +65,8 @@ for troubleshooting; it is no tax record.
 Three fields follow it:
 
 * `state`, the Peppol side: `received`, `validated` (or `rejected`), `sent` (the receiving access point signed a
-  receipt; `GET /v1/documents/{id}/evidence`), `delivered` (its MLS said accepted) or `failed`.
+  receipt; `GET /v1/documents/{id}/evidence`), `delivered` (its MLS said accepted) or `failed`
+  (`delivered` after all when that MLS arrives later: only the receipts were lost).
 * `fta_state`, the report: `pending`, `reported` (the Tax Data Document reached the FTA's corner 5;
   `GET /v1/documents/{id}/tdd`), `accepted`, `rejected`, `withdrawn` (Withdraw TDD confirmed after C3 rejection),
   `not_required` or `failed`.

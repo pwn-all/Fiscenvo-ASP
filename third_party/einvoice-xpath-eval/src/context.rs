@@ -14,7 +14,7 @@ use crate::compile::ValueType;
 use crate::error::{ErrorCode, Result, err};
 use crate::eval::Argument;
 use crate::item::Item;
-use crate::limit::StackLimit;
+use crate::limit::{StackLimit, WorkLimit, work};
 use crate::tree::Node;
 
 /// The identity of a variable declared by the host, given back to it at evaluation.
@@ -409,6 +409,7 @@ pub struct DynamicContext<'h> {
     pub(crate) regex_cache: RefCell<HashMap<(String, String), Arc<XPathRegex>>>,
     pub(crate) shared_regexes: Option<&'h RegexCache>,
     pub(crate) stack_limit: Option<StackLimit>,
+    work_limit: Option<WorkLimit>,
 }
 
 impl std::fmt::Debug for DynamicContext<'_> {
@@ -417,6 +418,7 @@ impl std::fmt::Debug for DynamicContext<'_> {
             .field("implicit_timezone", &self.implicit_timezone)
             .field("current_date_time", &self.current_date_time)
             .field("stack_limit", &self.stack_limit)
+            .field("work_limit", &self.work_limit)
             .finish_non_exhaustive()
     }
 }
@@ -432,6 +434,7 @@ impl<'h> DynamicContext<'h> {
             regex_cache: RefCell::new(HashMap::new()),
             shared_regexes: None,
             stack_limit: None,
+            work_limit: None,
         }
     }
 
@@ -448,6 +451,14 @@ impl<'h> DynamicContext<'h> {
         self
     }
 
+    /// Bounds the work of the evaluations: they end with a
+    /// [`LimitExceeded::Work`](crate::LimitExceeded::Work) error beyond `limit`.
+    #[must_use]
+    pub const fn with_work_limit(mut self, limit: Option<WorkLimit>) -> Self {
+        self.work_limit = limit;
+        self
+    }
+
     /// Keeps the regular expressions compiled at evaluation in `cache`, and takes from it
     /// those compiled before, by this context or another.
     #[must_use]
@@ -457,8 +468,13 @@ impl<'h> DynamicContext<'h> {
     }
 
     /// A [`LimitExceeded::Stack`](crate::LimitExceeded::Stack) error when the stack used
-    /// is beyond the bound set by [`DynamicContext::with_stack_limit`].
+    /// is beyond the bound set by [`DynamicContext::with_stack_limit`]; and one unit of work, or a
+    /// [`LimitExceeded::Work`](crate::LimitExceeded::Work) error.
     pub(crate) fn check_stack(&self) -> Result<()> {
+        work(1);
+        if let Some(limit) = self.work_limit {
+            limit.check().map_err(crate::error::Error::limit_exceeded)?;
+        }
         match self.stack_limit {
             Some(limit) => limit.check().map_err(crate::error::Error::limit_exceeded),
             None => Ok(()),

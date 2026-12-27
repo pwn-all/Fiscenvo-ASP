@@ -12,6 +12,7 @@
 //! with a [`StackLimit`] ([`DynamicContext::with_stack_limit`](crate::DynamicContext::with_stack_limit)):
 //! the evaluation then ends with a [`LimitExceeded::Stack`] error when it would use more.
 
+use std::cell::Cell;
 use std::fmt;
 
 /// The maximum element depth of a parsed document, unless the caller sets another one:
@@ -59,6 +60,71 @@ pub enum LimitExceeded {
         /// The maximum number of tail calls in a row.
         max: u32,
     },
+    /// The evaluations did more than `max` units of work (a [`WorkLimit`]): a rule compares
+    /// every element with every other one, or every character of a value with every other
+    /// one, and the document has too many of them.
+    Work {
+        /// The maximum, in units.
+        max: u32,
+    },
+}
+
+thread_local! {
+    /// The work this thread has done.
+    static WORK: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Counts work: a unit is one evaluation of a part of an expression, one node walked to,
+/// one item taken from a list or 16 bytes of a text read. Whatever can repeat counts here,
+/// so that a bound of the units bounds the time.
+#[inline]
+pub(crate) fn work(units: usize) {
+    WORK.set(WORK.get() + units as u64);
+}
+
+/// The units of work of reading `text`.
+#[inline]
+pub(crate) fn reading(text: &str) -> usize {
+    text.len() / 16
+}
+
+/// A bound on the work of the evaluations of this thread from where it was taken
+/// ([`WorkLimit::from_here`]). Unlike a bound on the time, it gives the same verdict on every
+/// machine, however busy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkLimit {
+    from: u64,
+    max: u32,
+}
+
+impl WorkLimit {
+    /// A bound of `max` units of work from here on.
+    #[must_use]
+    pub fn from_here(max: u32) -> Self {
+        Self {
+            from: WORK.get(),
+            max,
+        }
+    }
+
+    /// The units of work since the bound was taken.
+    #[must_use]
+    pub fn used(self) -> u64 {
+        WORK.get() - self.from
+    }
+
+    /// [`LimitExceeded::Work`] when the work is beyond the bound.
+    ///
+    /// # Errors
+    ///
+    /// The work is beyond the bound.
+    pub fn check(self) -> Result<(), LimitExceeded> {
+        if self.used() > u64::from(self.max) {
+            Err(LimitExceeded::Work { max: self.max })
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// A bound on the call stack: at most `max` bytes deeper than the position of the stack
@@ -123,7 +189,8 @@ impl LimitExceeded {
             Self::Depth { max, .. }
             | Self::Nesting { max }
             | Self::Stack { max }
-            | Self::TailCalls { max } => max,
+            | Self::TailCalls { max }
+            | Self::Work { max } => max,
         }
     }
 }
@@ -146,6 +213,10 @@ impl fmt::Display for LimitExceeded {
             Self::TailCalls { max } => write!(
                 f,
                 "templates ending with a call of another template more than {max} times in a row"
+            ),
+            Self::Work { max } => write!(
+                f,
+                "more than {max} units of work: too many elements, or too long a value, that a rule compares with each other"
             ),
         }
     }

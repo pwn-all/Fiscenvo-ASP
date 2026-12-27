@@ -22,6 +22,7 @@ use crate::error::{Error, ErrorCode, Result, err};
 use crate::functions::Builtin;
 use crate::item::Item;
 use crate::library::ordinal;
+use crate::limit::{reading, work};
 use crate::tree::{Cursor, Document, Node, NodeAxis, NodeKind};
 
 /// A lazily produced sequence.
@@ -184,6 +185,7 @@ pub(crate) fn failed<'s>(error: Error) -> Iter<'s> {
 }
 
 pub(crate) fn from_vec<'s>(items: Vec<Item>) -> Iter<'s> {
+    work(items.len());
     Box::new(items.into_iter().map(Ok))
 }
 
@@ -377,7 +379,7 @@ impl<'a> Run<'a> {
             Expr::Local(depth) => once(local(ctx, *depth)?),
             Expr::External(id) => {
                 let value = self.dc.host.variable(*id)?;
-                Box::new((0..value.len()).map(move |i| Ok(value[i].clone())))
+                Box::new((0..value.len()).map(move |i| Ok(copied(&value[i]))))
             }
             _ => return err(ErrorCode::Internal, "not a leaf"),
         })
@@ -998,6 +1000,7 @@ impl<'a> Run<'a> {
             CompareStrategy::ManyToMany => {
                 let tz = self.dc.implicit_timezone;
                 let compare = |a: &AtomicValue, b: &AtomicValue| -> Result<bool> {
+                    self.dc.check_stack()?;
                     Ok(ops::general_compare(a, op, b, tz)?)
                 };
                 let left = self.atomized(lhs, ctx)?;
@@ -1184,6 +1187,7 @@ impl<'a> Run<'a> {
         let node = context_node(ctx, Some(step.axis))?;
         let doc = Rc::clone(node.document());
         let nodes: Iter<'s> = if let Some(listed) = indexed(&doc, node.index(), step) {
+            work(listed.len());
             let listed = listed.to_vec();
             Box::new(
                 listed
@@ -1462,7 +1466,10 @@ impl Iterator for StepNodes<'_> {
     #[inline]
     fn next(&mut self) -> Option<u32> {
         match self {
-            Self::Listed(listed) => listed.next().copied(),
+            Self::Listed(listed) => {
+                work(1);
+                listed.next().copied()
+            }
             Self::Walked { cursor, doc, test } => loop {
                 let index = cursor.next(doc)?;
                 if test.matches(doc, index) {
@@ -1772,12 +1779,24 @@ fn focus_node_of(item: Option<&Item>, axis: Option<NodeAxis>) -> Result<&Node> {
     }
 }
 
+/// A copy of an item of a variable, whose text may be long.
+fn copied(item: &Item) -> Item {
+    work(1);
+    if let Item::Atomic(
+        AtomicValue::String(s) | AtomicValue::UntypedAtomic(s) | AtomicValue::AnyUri(s),
+    ) = item
+    {
+        work(reading(s));
+    }
+    item.clone()
+}
+
 fn local(ctx: &Ctx, depth: usize) -> Result<Item> {
     let mut env = ctx.env.as_ref();
     for _ in 0..depth {
         env = env.and_then(|e| e.parent.as_ref());
     }
-    env.map(|e| e.item.clone())
+    env.map(|e| copied(&e.item))
         .ok_or_else(|| Error::new(ErrorCode::Internal, "range variable out of scope"))
 }
 

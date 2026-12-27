@@ -393,3 +393,28 @@ fn compare(s: &Sample, loaded: &rules::Rules, tmp: &Path) -> Tally {
     }
     t
 }
+
+/// The rules' bound of work (`rules::MAX_WORK`) is for what no invoice has: one of thousands of lines is far from it.
+#[test]
+#[ignore = "downloads the official rules; run explicitly"]
+fn an_invoice_of_thousands_of_lines_is_read_by_every_rule() {
+    let loaded = loaded();
+    std::thread::scope(|scope| {
+        for s in &SAMPLES {
+            let loaded = &loaded;
+            scope.spawn(move || {
+                let xml = s.document(Kind::Invoice, 1).unwrap();
+                let (start, end) = (xml.find("<cac:InvoiceLine>").unwrap(), xml.find("</cac:InvoiceLine>").unwrap());
+                let (line, end) = (&xml[start..end], end + "</cac:InvoiceLine>".len());
+                let numbered = |n| format!("{}</cac:InvoiceLine>", line.replacen("ID>1<", &format!("ID>{n}<"), 1));
+                let xml = format!("{}{}{}", &xml[..start], (1..=5000).map(numbered).collect::<String>(), &xml[end..]);
+                assert!(ubl::parse(&xml).is_ok() && xml.contains("ID>5000<"));
+                for release in rules::releases(s.spec(), s.self_billed) {
+                    let found = loaded.check(s.spec(), s.self_billed, release.from, &xml).unwrap();
+                    // Its totals are those of one line.
+                    assert!(!found.is_empty() && found.iter().all(|v| v.rule != "asp-rules"), "{}: {found:?}", s.spec);
+                }
+            });
+        }
+    });
+}

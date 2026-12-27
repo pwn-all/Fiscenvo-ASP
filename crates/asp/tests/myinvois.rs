@@ -863,6 +863,31 @@ async fn a_busy_or_misconfigured_myinvois_is_waited_for_or_told() {
         .await
         .unwrap();
     assert!(e.as_deref().unwrap().contains("MyInvois login for C000 (400): invalid_client"), "{e:?}");
+    // A taxpayer whose document gets through at a second attempt wakes its own that wait, not this one's.
+    cli(&env.st, "participant-tax-id", &[&seller.to_string(), TIN]).await.unwrap();
+    let mut own = vec![];
+    for n in [4, 5] {
+        own.push(env.submit(&key, &malaysian(n), None).await.1["id"].as_str().unwrap().to_string());
+    }
+    let due = async |id: &str| -> bool {
+        sqlx::query_scalar("SELECT run_at <= now() FROM jobs WHERE kind = 'clear' AND ref_id = $1::uuid")
+            .bind(id)
+            .fetch_one(&env.st.db)
+            .await
+            .unwrap()
+    };
+    let wait =
+        "UPDATE jobs SET attempts = 1, run_at = now() + interval '1 hour' WHERE kind = 'clear' AND done_at IS NULL";
+    sqlx::query(wait).execute(&env.st.db).await.unwrap();
+    while env.doc(&key, &own[0]).await["clearance"]["state"] != "valid" {
+        sqlx::query("UPDATE jobs SET run_at = now() WHERE kind = 'clear' AND ref_id = $1::uuid")
+            .bind(&own[0])
+            .execute(&env.st.db)
+            .await
+            .unwrap();
+        fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+    }
+    assert_eq!((due(&own[1]).await, due(v["id"].as_str().unwrap()).await), (true, false));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
