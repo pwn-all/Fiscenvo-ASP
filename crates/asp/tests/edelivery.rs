@@ -39,6 +39,8 @@ impl Blue {
                 cert: peppol::cert::Cert::from_pem(own_cert).unwrap(),
                 encrypt: true,
                 compress: true,
+                payload_id: None,
+                payload_type: None,
             }),
             ..as4::PEPPOL.clone()
         };
@@ -368,6 +370,8 @@ fn the_partner_file_is_checked_at_startup() {
         (json!([set("cert_path", json!("/nowhere.pem"))]), "cannot read /nowhere.pem"),
         (json!([set("cert_path", json!(own.1))]), "certificate"),
         (json!([set("own_cert_path", json!(own.0))]), "go together"),
+        (json!([set("payload_id", json!("cid:<message>"))]), "payload_id"),
+        (json!([set("payload_type", json!("xml\r\nX: y"))]), "payload_type"),
         (json!([set("participants", json!(["blue"]))]), "not a participant identifier"),
         (json!([set("participants", json!([BUYER, BUYER]))]), "listed twice"),
         (json!([good, good]), "\"blue\" is listed twice"),

@@ -73,6 +73,10 @@ pub struct Partner {
     pub encrypt: bool,
     /// Whether we send payloads compressed; both forms are accepted.
     pub compress: bool,
+    /// The Content-ID and the `MimeType` we give the payload: some partners check both against their configuration.
+    /// None: a new id for each message, `application/xml`.
+    pub payload_id: Option<String>,
+    pub payload_type: Option<String>,
 }
 
 pub static PEPPOL: Pmode = Pmode {
@@ -313,15 +317,16 @@ pub fn build_user_message_in(
         ),
     };
     let (encrypt, compress) = pmode.partner.as_ref().map_or((true, true), |p| (p.encrypt, p.compress));
+    let mime_type = pmode.partner.as_ref().and_then(|p| p.payload_type.as_deref()).unwrap_or("application/xml");
     let receiver_key = receiver_cert.public_key().map_err(|e| e.to_string())?;
     let (payload, payload_type) = if compress {
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         gz.write_all(sbd).map_err(|e| e.to_string())?;
         (gz.finish().map_err(|e| e.to_string())?, "application/gzip")
     } else {
-        (sbd.to_vec(), "application/xml")
+        (sbd.to_vec(), mime_type)
     };
-    let cid = new_id(domain);
+    let cid = pmode.partner.as_ref().and_then(|p| p.payload_id.clone()).unwrap_or_else(|| new_id(domain));
     let u = uuid::Uuid::new_v4();
     let (body_id, messaging_id, sig_bst, enc_bst, ek_id, ed_id) = (
         format!("id-body-{u}"),
@@ -338,7 +343,7 @@ pub fn build_user_message_in(
         .map(|(value, kind)| format!("<eb:AgreementRef{}>{}</eb:AgreementRef>", typed(kind), esc(value)))
         .unwrap_or_default();
     let messaging = format!(
-        "<eb:Messaging S12:mustUnderstand=\"true\" wsu:Id=\"{messaging_id}\"><eb:UserMessage><eb:MessageInfo><eb:Timestamp>{}</eb:Timestamp><eb:MessageId>{}</eb:MessageId></eb:MessageInfo><eb:PartyInfo><eb:From><eb:PartyId{}>{}</eb:PartyId><eb:Role>{}</eb:Role></eb:From><eb:To><eb:PartyId{}>{}</eb:PartyId><eb:Role>{}</eb:Role></eb:To></eb:PartyInfo><eb:CollaborationInfo>{}<eb:Service{}>{}</eb:Service><eb:Action>{}</eb:Action><eb:ConversationId>{}</eb:ConversationId></eb:CollaborationInfo><eb:MessageProperties><eb:Property name=\"originalSender\"{}>{}</eb:Property><eb:Property name=\"finalRecipient\"{}>{}</eb:Property></eb:MessageProperties><eb:PayloadInfo><eb:PartInfo href=\"cid:{}\"><eb:PartProperties><eb:Property name=\"MimeType\">application/xml</eb:Property>{}</eb:PartProperties></eb:PartInfo></eb:PayloadInfo></eb:UserMessage></eb:Messaging>",
+        "<eb:Messaging S12:mustUnderstand=\"true\" wsu:Id=\"{messaging_id}\"><eb:UserMessage><eb:MessageInfo><eb:Timestamp>{}</eb:Timestamp><eb:MessageId>{}</eb:MessageId></eb:MessageInfo><eb:PartyInfo><eb:From><eb:PartyId{}>{}</eb:PartyId><eb:Role>{}</eb:Role></eb:From><eb:To><eb:PartyId{}>{}</eb:PartyId><eb:Role>{}</eb:Role></eb:To></eb:PartyInfo><eb:CollaborationInfo>{}<eb:Service{}>{}</eb:Service><eb:Action>{}</eb:Action><eb:ConversationId>{}</eb:ConversationId></eb:CollaborationInfo><eb:MessageProperties><eb:Property name=\"originalSender\"{}>{}</eb:Property><eb:Property name=\"finalRecipient\"{}>{}</eb:Property></eb:MessageProperties><eb:PayloadInfo><eb:PartInfo href=\"cid:{}\"><eb:PartProperties><eb:Property name=\"MimeType\">{}</eb:Property>{}</eb:PartProperties></eb:PartInfo></eb:PayloadInfo></eb:UserMessage></eb:Messaging>",
         esc(&m.timestamp),
         esc(&m.message_id),
         typed(&from.scheme),
@@ -357,6 +362,7 @@ pub fn build_user_message_in(
         typed(&m.final_recipient.scheme),
         esc(&m.final_recipient.value),
         esc_attr(&cid),
+        esc(mime_type),
         if compress { "<eb:Property name=\"CompressionType\">application/gzip</eb:Property>" } else { "" },
     );
 
@@ -1369,6 +1375,8 @@ mod tests {
                 cert: cert.clone(),
                 encrypt: false,
                 compress: false,
+                payload_id: None,
+                payload_type: None,
             }),
             ..PEPPOL.clone()
         };

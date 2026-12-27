@@ -54,6 +54,8 @@ struct Entry {
     compress: bool,
     #[serde(default)]
     bare: bool,
+    payload_id: Option<String>,
+    payload_type: Option<String>,
     participants: Vec<String>,
 }
 
@@ -125,6 +127,14 @@ fn partner(e: Entry, stage: Stage, service: Service) -> Result<Partner, String> 
             return Err(format!("{what} is empty or has white space around it"));
         }
     }
+    // Both stand in MIME headers too.
+    for (what, value) in [("payload_id", &e.payload_id), ("payload_type", &e.payload_type)] {
+        let token =
+            |v: &String| !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._+@/".contains(&b));
+        if value.as_ref().is_some_and(|v| !token(v)) {
+            return Err(format!("{what} is letters, digits and -._+@/ only (payload_id without \"cid:\")"));
+        }
+    }
     let participants: Vec<String> = e.participants.iter().map(|p| p.to_lowercase()).collect();
     for (i, p) in participants.iter().enumerate() {
         if !ubl::valid_uae_participant(p) && !ubl::valid_foreign_participant(p) {
@@ -160,6 +170,8 @@ fn partner(e: Entry, stage: Stage, service: Service) -> Result<Partner, String> 
                 cert,
                 encrypt: !e.sign_only,
                 compress: e.compress,
+                payload_id: e.payload_id,
+                payload_type: e.payload_type,
             }),
         },
         creds,

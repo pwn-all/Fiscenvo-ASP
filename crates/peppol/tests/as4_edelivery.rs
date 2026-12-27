@@ -39,6 +39,8 @@ fn pmode(own: &str, party: &str, cert: &Cert) -> Pmode {
             cert: cert.clone(),
             encrypt: true,
             compress: true,
+            payload_id: None,
+            payload_type: None,
         }),
     }
 }
@@ -176,11 +178,14 @@ fn every_key_reference_packaging_and_agreement() {
             with(p, |_, q| {
                 q.encrypt = encrypt;
                 q.compress = compress;
+                q.payload_id = Some("message".into());
+                q.payload_type = Some("text/xml".into());
             })
         };
         let sent = send(&packaging(a_about_b()), &aps().a);
         assert_eq!(soap(&sent).contains("EncryptedKey"), encrypt);
         assert_eq!(soap(&sent).contains("CompressionType"), compress);
+        assert!(soap(&sent).contains("href=\"cid:message\"") && soap(&sent).contains(">text/xml<"));
         // What the receiver would do when it sends does not matter; that it wants encryption does.
         let receiver = with(b_about_a(), |_, q| q.encrypt = encrypt);
         assert_eq!(receive(&receiver, &sent).unwrap().sbd, DOC, "{encrypt} {compress}");
@@ -260,6 +265,8 @@ fn the_peppol_endpoint_takes_none_of_it() {
                 cert: aps().b.cert.clone(),
                 encrypt: true,
                 compress: true,
+                payload_id: None,
+                payload_type: None,
             }),
             ..PEPPOL.clone()
         };
