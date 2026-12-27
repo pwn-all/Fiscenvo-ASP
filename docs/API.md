@@ -145,10 +145,10 @@ an access point alone and is not submitted here.
 | | Oman (`0248:`, PINT OM) | Slovakia (`0245:`, BIS Billing 3.0) |
 | --- | --- | --- |
 | Reported | every document issued, and every accepted one received from an Omani seller | what a seller with a VAT identifier issues to a Slovak buyer; nothing for the receiver |
-| Buyer not on Peppol | the substitute identifiers of the authority (`REPORT_ONLY_ENDPOINTS`) as the buyer's endpoint | his own identifier: the document is only reported, and an event says that he has to get it another way |
+| Buyer not on Peppol | the substitute identifiers of the authority (`REPORT_ONLY_ENDPOINTS`) as the buyer's endpoint | his own identifier: the report goes out at once; when the network has said three times in a row, over about two minutes, that he is not there, the document is only reported, and an event says that he has to get it another way |
 | The receiver's access point refuses it (`state` `failed`) | the report is withdrawn, as soon as the authority has answered it or `MLS_DEADLINE_MINUTES` are over; one never sent is not (`not_required`) | the report stands until the document is corrected or cancelled |
 | Correction | submit it again under the same number once `fta_state` is `withdrawn` or `not_required` (`409` before) | submit it again under the same number: its report replaces the refused one's (`409` until the authority has that one and has answered it, or the same time is over) |
-| Giving it up | nothing to do | `POST /v1/documents/{id}/cancel`: the report is withdrawn in the same way |
+| Giving it up | nothing to do | `POST /v1/documents/{id}/cancel`: the report is withdrawn in the same way (`409` when you ask again) |
 
 A corrected document takes the place of the refused one, which becomes `rejected` with an event that names it. A Slovak
 correction that would not be reported (another buyer abroad, say) gets `409` until you have cancelled the refused document. What no

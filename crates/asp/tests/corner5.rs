@@ -2,6 +2,10 @@
 //! tests/pasr_edec.rs; that these reports satisfy the authorities' own rules, in tests/official_rules.rs.
 mod common;
 
+#[path = "common/dns.rs"]
+mod dns;
+
+use common::fault::{Fault, Proxy, Weather};
 use common::samples::{SAMPLES, SLOVAK, Sample};
 use common::*;
 use fiscenvo_asp::fake_peer::FakePeer;
@@ -179,6 +183,9 @@ async fn a_refused_slovak_invoice_is_corrected_or_cancelled() {
     w.reaches(&second, "failed", "accepted").await;
     let (code, v) = w.cancel(&second).await;
     assert_eq!(code, 202, "{v}");
+    // The answer was lost, and the client asks again.
+    let (code, v) = w.cancel(&second).await;
+    assert!(code == 409 && v.to_string().contains("cancelled already"), "{code} {v}");
     w.reaches(&second, "failed", "withdrawn").await;
     let d = w.reports("SK");
     assert_eq!((d.len(), d[2].0.as_str(), &d[2].2), (3, "D", &s[0].2), "{d:?}");
@@ -206,8 +213,8 @@ async fn slovakia_gets_domestic_sales_of_vat_payers_and_from_the_sender_only() {
     // A buyer who is not on Peppol yet: reported, and the seller learns that nobody got it.
     let nowhere = SLOVAK.document(Kind::Invoice, 1).unwrap().replace(">2020317079<", ">2020317090<");
     let id = w.accepted(&nowhere).await;
-    let d = w.reaches(&id, "validated", "accepted").await;
-    assert!(d.to_string().contains("only reported"), "{d}");
+    w.reaches(&id, "validated", "accepted").await;
+    w.env.until("told", async || w.env.doc(&w.key, &id).await.to_string().contains("only reported")).await;
     assert_eq!((w.reports("SK").len(), w.c3.received.lock().unwrap().len()), (1, 0));
     let abroad = bis_invoice(2, SLOVAK.seller.endpoint, AT_BUYER);
     let no_vat = SLOVAK.document(Kind::Invoice, 3).unwrap().replacen(
@@ -226,6 +233,132 @@ async fn slovakia_gets_domestic_sales_of_vat_payers_and_from_the_sender_only() {
     inbound(&w, &xml, "0245:2020317057", SLOVAK.seller.endpoint).await;
     assert_eq!(states(&w).await, [("validated".to_string(), "not_required".to_string())]);
     assert_eq!(w.reports("SK").len(), 1);
+}
+
+/// Only reported is for good: the lookup has to say three times in a row that the buyer is not there, not once in an outage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_moment_without_the_buyer_in_the_dns_makes_no_slovak_invoice_only_reported() {
+    let w = need_db!(world("c5_sk_dns").await);
+    let buyer = SLOVAK.buyer.endpoint;
+    // A worker that asks the SML's DNS, and would remember for an hour that a name is not there.
+    let zone: dns::Zone = Default::default();
+    let mut servers = hickory_resolver::config::NameServerConfig::udp_and_tcp("127.0.0.1".parse().unwrap());
+    let port = dns::dns(zone.clone()).await.port();
+    servers.connections.iter_mut().for_each(|c| c.port = port);
+    let mut resolver = hickory_resolver::Resolver::builder_with_config(
+        hickory_resolver::config::ResolverConfig::from_parts(None, vec![], vec![servers]),
+        Default::default(),
+    );
+    resolver.options_mut().negative_min_ttl = Some(std::time::Duration::from_secs(3600));
+    let mut asks = w.env.st.clone();
+    asks.lookup = std::sync::Arc::new(fiscenvo_asp::transport::Lookup::Sml {
+        zone: dns::ZONE.into(),
+        resolver: resolver.build().unwrap(),
+    });
+    // The DNS's answers to the attempts one after the other: there is no such name, or a failure.
+    let attempts = async |answers: &[bool]| {
+        for no_such_name in answers {
+            zone.lock().unwrap().clear();
+            if !no_such_name {
+                zone.lock().unwrap().insert(dns::bdxl(buyer), "servfail".into());
+            }
+            sqlx::query("UPDATE jobs SET run_at = now() WHERE done_at IS NULL").execute(&w.env.st.db).await.unwrap();
+            fiscenvo_asp::jobs::run_due(&asks).await.unwrap();
+        }
+    };
+    let reported = async |n: u32| {
+        let id = w.accepted(&SLOVAK.document(Kind::Invoice, n).unwrap()).await;
+        w.sql("UPDATE jobs SET kind = 'held' WHERE ref_id = $1 AND kind = 'send'", &id).await;
+        // The report does not wait for any of this.
+        w.reaches(&id, "validated", "accepted").await;
+        w.sql("UPDATE jobs SET kind = 'send' WHERE ref_id = $1 AND kind = 'held'", &id).await;
+        id
+    };
+    let told = async |id: &str| w.env.doc(&w.key, id).await.to_string().contains("only reported");
+    let first = reported(1).await;
+    attempts(&[true, true, false, true, true]).await;
+    assert!(!told(&first).await, "never three times in a row");
+    // The buyer is found again.
+    w.reaches(&first, "sent", "accepted").await;
+    assert_eq!(w.c3.received.lock().unwrap().len(), 1);
+
+    let second = reported(2).await;
+    attempts(&[true, true]).await;
+    assert!(!told(&second).await);
+    attempts(&[true]).await;
+    assert!(told(&second).await);
+    assert_eq!((w.reports("SK").len(), w.c3.received.lock().unwrap().len()), (2, 1));
+}
+
+/// A bad day between us, the buyers' access point and corner 5, while buyers refuse documents and sellers correct them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn on_bad_lines_every_slovak_and_omani_report_arrives_once_and_in_order() {
+    const N: u32 = 8;
+    let mut w = need_db!(world("c5_weather").await);
+    let mut cfg = (*w.env.st.cfg).clone();
+    cfg.http_timeout = std::time::Duration::from_secs(5);
+    let fiscenvo_asp::config::Directory::Static { path } = &cfg.directory else { unreachable!() };
+    let mut peers: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    // CHAOS_SEED: another day.
+    let day: u64 = std::env::var("CHAOS_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+    for (n, of) in [SLOVAK.buyer.endpoint, "0242:000773-SVK"].into_iter().enumerate() {
+        let url = peers[of]["url"].as_str().unwrap().to_string();
+        let line = Proxy::to(&url).await;
+        let (seed, delay) = (day.wrapping_mul(1000) + n as u64, std::time::Duration::from_millis(20));
+        line.set(Fault::Weather(Weather { seed, delay, loss: 5, breaks: 35 }));
+        for p in peers.as_object_mut().unwrap().values_mut().filter(|p| p["url"] == url) {
+            p["url"] = json!(line.front(&url));
+        }
+    }
+    std::fs::write(path, peers.to_string()).unwrap();
+    w.env.st = fiscenvo_asp::AppState::with_pool(cfg, w.env.st.db.clone()).unwrap();
+
+    let mut sales = vec![];
+    for n in 1..=N {
+        for (country, sample) in [("SK", &SLOVAK), ("OM", omani())] {
+            let xml = sample.document(Kind::Invoice, n).unwrap();
+            sales.push((country, xml.clone(), w.accepted(&xml).await));
+        }
+    }
+    // Every second one of a country is refused, and its correction submitted until its number is free.
+    let mut corrections = std::collections::HashMap::new();
+    let refused: Vec<_> = sales.iter().enumerate().filter(|(i, _)| i % 4 < 2).map(|(_, s)| s.clone()).collect();
+    for (_, _, id) in &refused {
+        w.env.until("sent", async || w.env.doc(&w.key, id).await["state"] == "sent").await;
+        w.refuse(id).await;
+    }
+    for (_, xml, id) in &refused {
+        for tries in 0.. {
+            let (code, v) = w.env.submit(&w.key, &xml.replace("Street 1", "Street 2"), None).await;
+            if code == 202 {
+                corrections.insert(id.clone(), v["id"].as_str().unwrap().to_string());
+                break;
+            }
+            assert!(code == 409 && tries < 200, "{code} {v}");
+            w.env.run_jobs().await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+    for (_, _, id) in &sales {
+        w.reaches(corrections.get(id).unwrap_or(id), "sent", "accepted").await;
+    }
+    // The first report about a document has the UUID of the document's record here.
+    for (country, _, id) in &sales {
+        let (first, second) = match (corrections.get(id), *country) {
+            (None, _) => ("S", None),
+            (Some(_), "SK") => ("SR", None),
+            (Some(by), _) => ("SD", Some(by)),
+        };
+        assert_eq!(w.story(country, id), first, "{country} {id}");
+        if let Some(by) = second {
+            assert_eq!(w.story(country, by), "S");
+        }
+    }
+    let half = (N / 2) as usize;
+    assert_eq!((w.reports("SK").len(), w.reports("OM").len()), (N as usize + half, N as usize + 2 * half));
+    assert_eq!(w.c3.received.lock().unwrap().len(), 2 * N as usize + 2 * half, "a copy each at the buyers");
+    let repeated = w.env.st.metrics.jobs_retried.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(repeated > 0, "the lines were bad");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

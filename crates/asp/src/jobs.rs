@@ -1352,8 +1352,25 @@ async fn report_to_iras(st: &AppState, job: &Job) -> Outcome {
     }
 }
 
-/// Slovakia (SA 1.2.2 §5.5): an invoice whose buyer is not on Peppol is reported all the same, and nothing is sent.
+/// Slovakia (SA 1.2.2 §5.5): an invoice whose buyer is not on Peppol is reported all the same (by its `report` job, which
+/// waits for nothing here), and nothing is sent. For good, so not at one word of a DNS that has a bad moment: the lookup
+/// has to say so [`LOOKS`] times in a row, and the job's last error counts them.
 async fn reported_only(st: &AppState, job: &Job, why: &str) -> Outcome {
+    let look = |n: u32| format!("{why} (look {n} of {LOOKS})");
+    let last: Option<String> =
+        match sqlx::query_scalar("SELECT last_error FROM jobs WHERE id = $1").bind(job.id).fetch_one(&st.db).await {
+            Ok(last) => last,
+            Err(e) => return db(e),
+        };
+    let looks = (1..LOOKS).find(|n| last.as_deref() == Some(&look(*n))).unwrap_or(0) + 1;
+    if looks < LOOKS {
+        // Or the next look is this process's memory of the last answer.
+        if let transport::Lookup::Sml { resolver, .. } = st.lookup.as_ref() {
+            resolver.clear_cache();
+        }
+        // Not sooner because another document got through: that says nothing about this buyer.
+        return Outcome::RetryAfter(look(looks), backoff(0));
+    }
     let done = async {
         let mut tx = st.db.begin().await?;
         fence_done(&mut tx, job).await?;
@@ -1367,6 +1384,9 @@ async fn reported_only(st: &AppState, job: &Job, why: &str) -> Outcome {
         Err(e) => db(e),
     }
 }
+
+/// With the job's backoff they take about two minutes.
+const LOOKS: u32 = 3;
 
 /// Records the access point a document goes to, only while this claim holds the job: a worker that lost its lease
 /// (stalled, partitioned) must not overwrite what the current holder recorded, or the MLS from the access point that has
