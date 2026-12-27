@@ -278,16 +278,15 @@ async fn slovakia_gets_domestic_sales_of_vat_payers_and_from_the_sender_only() {
 async fn a_moment_without_the_buyer_in_the_dns_makes_no_slovak_invoice_only_reported() {
     let w = need_db!(world("c5_sk_dns").await);
     let buyer = SLOVAK.buyer.endpoint;
-    // A worker that asks the SML's DNS, and would remember for an hour that a name is not there.
+    // A worker that asks the SML's DNS.
     let zone: dns::Zone = Default::default();
     let mut servers = hickory_resolver::config::NameServerConfig::udp_and_tcp("127.0.0.1".parse().unwrap());
     let port = dns::dns(zone.clone()).await.port();
     servers.connections.iter_mut().for_each(|c| c.port = port);
-    let mut resolver = hickory_resolver::Resolver::builder_with_config(
+    let resolver = hickory_resolver::Resolver::builder_with_config(
         hickory_resolver::config::ResolverConfig::from_parts(None, vec![], vec![servers]),
         Default::default(),
     );
-    resolver.options_mut().negative_min_ttl = Some(std::time::Duration::from_secs(3600));
     let mut asks = w.env.st.clone();
     asks.lookup = std::sync::Arc::new(fiscenvo_asp::transport::Lookup::Sml {
         zone: dns::ZONE.into(),
@@ -323,6 +322,12 @@ async fn a_moment_without_the_buyer_in_the_dns_makes_no_slovak_invoice_only_repo
     let second = reported(2).await;
     attempts(&[true, true]).await;
     assert!(!told(&second).await);
+    // The next look is not before the name servers on the way have forgotten the last answer, whatever else gets through, and
+    // the looks are no failures.
+    let waits =
+        "SELECT count(*) FROM jobs WHERE kind = 'send' AND done_at IS NULL AND attempts = 0 AND waits_for IS NULL
+                    AND run_at > now() + interval '15 minutes'";
+    assert_eq!(w.env.count(waits).await, 1);
     attempts(&[true]).await;
     assert!(told(&second).await);
     assert_eq!((w.reports("SK").len(), w.c3.received.lock().unwrap().len()), (2, 1));
@@ -759,8 +764,10 @@ async fn one_authority_that_answers_makes_no_other_authoritys_reports_due() {
         w.accepted(&omani().document(Kind::Invoice, 1).unwrap()).await,
         w.accepted(&SLOVAK.document(Kind::Invoice, 1).unwrap()).await,
     ];
-    let wait = "UPDATE jobs SET attempts = 3, lease = gen_random_uuid(), run_at = now() + interval '1 hour' WHERE kind = 'report'";
-    sqlx::query(wait).execute(&w.env.st.db).await.unwrap();
+    // (At the test's one access point; elsewhere each has its own.)
+    let wait = "UPDATE jobs SET attempts = 3, waits_for = CASE ref_id WHEN $1::uuid THEN 'ap:POP000774' ELSE 'ap:POP000773' END,
+                       wake_from = now(), run_at = now() + interval '1 hour' WHERE kind = 'report'";
+    sqlx::query(wait).bind(&waiting[0]).execute(&w.env.st.db).await.unwrap();
     let next = w.accepted(&SLOVAK.document(Kind::Invoice, 2).unwrap()).await;
     fiscenvo_asp::jobs::run_due(&w.env.st).await.unwrap();
     let mut due = vec![];

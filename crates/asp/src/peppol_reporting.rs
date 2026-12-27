@@ -133,10 +133,21 @@ pub async fn schedule_in(tx: &mut sqlx::PgConnection, receiver: &str) -> Result<
     if fresh {
         crate::pipeline::enqueue_in(tx, JOB, id, BUILD_DELAY_SECS).await?;
     }
-    // A period whose job ended without sending it (out of attempts, refused) gets another one each day; not one whose job
-    // is still open.
-    let unsent: Vec<Uuid> =
-        sqlx::query_scalar("SELECT id FROM peppol_reports WHERE sent_at IS NULL").fetch_all(&mut *tx).await?;
+    // A period of the last twelve months whose job ended without sending it gets another one each day, unless OpenPeppol
+    // has refused it: that is for the operator. As long as nothing of it is there it goes where the setting says today.
+    let unsent: Vec<Uuid> = sqlx::query_scalar(
+        "UPDATE peppol_reports r
+            SET receiver = CASE WHEN tsr_sent_at IS NULL AND eusr_sent_at IS NULL
+                                     AND NOT EXISTS (SELECT 1 FROM peer_acceptances a WHERE a.ref_id = r.id)
+                                THEN $1 ELSE receiver END
+          WHERE sent_at IS NULL AND period >= to_char((now() AT TIME ZONE 'UTC') - interval '12 months', 'YYYY-MM')
+            AND NOT EXISTS (SELECT 1 FROM peer_refusals p WHERE p.ref_id = r.id)
+            AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.ref_id = r.id AND j.done_at IS NULL)
+          RETURNING id",
+    )
+    .bind(receiver)
+    .fetch_all(&mut *tx)
+    .await?;
     for id in unsent {
         crate::pipeline::enqueue_in(tx, JOB, id, 0).await?;
     }

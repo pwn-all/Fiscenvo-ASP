@@ -87,6 +87,7 @@ async fn a_webhook_endpoint_down_for_hours_gets_every_event_once_soon_after_it_i
     assert!(env.hooks.lock().unwrap().is_empty());
     // The endpoint is back. The first retry that falls due finds it up ...
     f.hooks.set(Fault::None);
+    env.waited_for_hours().await;
     sqlx::query("UPDATE jobs SET run_at = now() WHERE id = (SELECT min(id) FROM jobs WHERE kind = 'webhook' AND done_at IS NULL)")
         .execute(&f.direct)
         .await
@@ -138,6 +139,7 @@ async fn a_receiving_access_point_and_corner_5_down_for_hours_get_the_backlog_so
     );
     f.peer.set(Fault::None);
     f.c5.set(Fault::None);
+    env.waited_for_hours().await;
     // No retry falls due: the next invoice and its report get through at their first attempt, and the others to the same
     // access point follow at once.
     let n = n + 1;
@@ -191,7 +193,7 @@ async fn an_endpoint_that_comes_back_weak_costs_the_waiting_events_none_of_their
             .unwrap();
     }
     drop(conn);
-    let wait = "UPDATE jobs SET attempts = 8, lease = gen_random_uuid(), run_at = now() + interval '2 hours'
+    let wait = "UPDATE jobs SET attempts = 8, waits_for = 'client:' || client_id || ':webhook', wake_from = now(), run_at = now() + interval '2 hours'
                  WHERE id IN (SELECT id FROM jobs WHERE kind = 'webhook' ORDER BY id LIMIT 40)";
     sqlx::query(wait).execute(&env.st.db).await.unwrap();
     // It is back, takes the first of five new events and refuses most of what follows.
@@ -205,6 +207,7 @@ async fn an_endpoint_that_comes_back_weak_costs_the_waiting_events_none_of_their
     assert!(weak.requests.load(Ordering::SeqCst) < 45, "and the endpoint is not flooded");
     // Healthy again: the next success brings the rest, two by two.
     weak.healthy.store(true, Ordering::SeqCst);
+    env.waited_for_hours().await;
     sqlx::query("UPDATE jobs SET run_at = now() WHERE id = (SELECT max(id) FROM jobs WHERE done_at IS NULL)")
         .execute(&env.st.db)
         .await
@@ -233,30 +236,37 @@ async fn what_others_get_through_costs_a_waiting_document_none_of_its_days() {
     assert_eq!(code, 202, "{d}");
     let id = Uuid::parse_str(d["id"].as_str().unwrap()).unwrap();
     jobs::run_due(&env.st).await.unwrap();
-    let of = async || -> (i32, i32) {
-        sqlx::query_as("SELECT attempts, max_attempts FROM jobs WHERE kind = 'send' AND ref_id = $1")
-            .bind(id)
-            .fetch_one(&env.st.db)
-            .await
-            .unwrap()
-    };
-    let budget = fiscenvo_asp::pipeline::JOB_SEND.1;
-    assert_eq!(of().await, (1, budget));
-    for n in 2..=31 {
-        assert_eq!(env.submit(&a, &invoice(n), None).await.0, 202);
-        jobs::run_due(&env.st).await.unwrap();
-    }
-    assert!(
-        rounds_without_fast_forward(&env, 20, async || {
-            count(&env.st.db, "SELECT count(*) FROM documents WHERE direction = 'outbound' AND state = 'sent'").await
-                == 30
-        })
+    // Its attempts, and the seconds until the next one.
+    let of = async || -> (i32, f64) {
+        sqlx::query_as(
+            "SELECT attempts, extract(epoch FROM run_at - now())::float8 FROM jobs WHERE kind = 'send' AND ref_id = $1",
+        )
+        .bind(id)
+        .fetch_one(&env.st.db)
         .await
-    );
-    let (attempts, max) = of().await;
-    assert!(attempts > 1, "it was tried again");
-    assert_eq!(max - attempts, budget - 1, "at nobody's cost");
-    assert!(attempts <= 4, "and not at every success: {attempts}");
+        .unwrap()
+    };
+    let others = async |from: u32| {
+        for n in from..from + 15 {
+            assert_eq!(env.submit(&a, &invoice(n), None).await.0, 202);
+            jobs::run_due(&env.st).await.unwrap();
+        }
+        let left = "SELECT count(*) FROM documents WHERE direction = 'outbound' AND state <> 'sent'";
+        assert!(rounds_without_fast_forward(&env, 20, async || count(&env.st.db, left).await == 1).await);
+    };
+    others(100).await;
+    assert!(matches!(of().await, (0 | 1, 20.0..)), "it failed a moment ago: {:?}", of().await);
+    // Hours later their successes bring it forward: one attempt, which is none of its own, and the next not soon after.
+    sqlx::query("UPDATE jobs SET attempts = 9, woken = 0, waits_for = 'ap:POP000001', wake_from = now(), run_at = now() + interval '5 hours' WHERE ref_id = $1 AND kind = 'send'")
+        .bind(id)
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    let failed = || env.st.metrics.as4_send_failed.load(Ordering::Relaxed);
+    let before = failed();
+    others(200).await;
+    assert_eq!(failed() - before, 1);
+    assert!(matches!(of().await, (8 | 9, 40.0..)), "{:?}", of().await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -285,8 +295,15 @@ async fn a_busy_endpoint_is_not_asked_again_before_the_time_it_names() {
     f.hooks.set(Fault::None);
     event().await;
     jobs::run_due(&env.st).await.unwrap();
-    let delivered = env.hooks.lock().unwrap().len();
-    assert_eq!((delivered, count(&f.direct, waits).await), (1, 1));
+    let delivered = || env.hooks.lock().unwrap().len();
+    assert_eq!((delivered(), count(&f.direct, waits).await), (1, 1));
+    // After that time (and hours of the same answer) it goes with the next one that gets through, not on its own backoff.
+    env.waited_for_hours().await;
+    event().await;
+    for _ in 0..2 {
+        jobs::run_due(&env.st).await.unwrap();
+    }
+    assert_eq!(delivered(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

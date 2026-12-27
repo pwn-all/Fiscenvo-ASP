@@ -31,23 +31,40 @@ use crate::{AppState, answered};
 
 pub enum Outcome {
     Done,
+    /// A failed attempt: another one after a wait that doubles each time.
     Retry(String),
+    /// The same, because `who` does not answer or is busy: not before the time they ask for (`Retry-After`), and as soon as
+    /// they answer another job ([`answers`]).
+    Unanswered {
+        who: String,
+        why: String,
+        after: Duration,
+    },
     Fail(String),
     /// Not this worker's turn (a concurrency quota is full): run again after this long, no attempt counted.
     Defer(Duration),
     /// The other side answered properly: not yet. Run again after this long; a row of failures before it is over (the
     /// attempts start again), or what waits for weeks would fail of passing errors.
     NotYet(Duration),
-    /// A failed attempt whose receiver says when to come back: not sooner, whatever else gets through to it.
-    RetryAfter(String, Duration),
     /// Another worker holds the job now (this worker's lease expired): record nothing.
     LeaseLost,
+}
+
+/// A key that this worker does not have yet (they are being rotated) is a retry; damaged data stays damaged.
+impl From<crate::crypto::VaultError> for Outcome {
+    fn from(e: crate::crypto::VaultError) -> Self {
+        match e {
+            crate::crypto::VaultError::UnknownKey => Outcome::Retry(e.to_string()),
+            crate::crypto::VaultError::Damaged => Outcome::Fail(e.to_string()),
+        }
+    }
 }
 
 impl From<SendError> for Outcome {
     fn from(e: SendError) -> Self {
         match e {
             SendError::Transient(m) | SendError::Lapsed(m) => Outcome::Retry(m),
+            SendError::Silent { who, why } => Outcome::Unanswered { who, why, after: Duration::ZERO },
             SendError::Permanent(m) | SendError::Unregistered(m) => Outcome::Fail(m),
             // Another worker's message to the same access point will be done in a moment.
             SendError::Busy => {
@@ -331,15 +348,14 @@ async fn abandoned(st: &AppState) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// Between the claims: ends what [`abandoned`] finds, and asks whether any job waits for a receiver to come back, so that
-/// a success looks for them ([`recovered`]) only then.
+/// Between the claims: ends what [`abandoned`] finds, and asks whether any job waits for somebody, so that [`answers`] looks
+/// for them only then.
 async fn housekeeping(st: &AppState) -> Result<(), sqlx::Error> {
     abandoned(st).await?;
-    let waiting: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM jobs WHERE done_at IS NULL AND lease IS NOT NULL AND run_at > now())",
-    )
-    .fetch_one(&st.db)
-    .await?;
+    let waiting: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM jobs WHERE done_at IS NULL AND waits_for IS NOT NULL)")
+            .fetch_one(&st.db)
+            .await?;
     st.metrics.jobs_waiting.store(waiting, Ordering::Relaxed);
     Ok(())
 }
@@ -492,12 +508,10 @@ pub async fn run_due(st: &AppState) -> Result<usize, sqlx::Error> {
 /// effects were recorded is done already (see [`fence_done`]), whatever this worker heard back.
 async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::Error> {
     let (id, kind) = (job.id, job.kind.as_str());
-    let (outcome, asked) = match outcome {
-        Outcome::RetryAfter(msg, after) => (Outcome::Retry(msg), Some(after)),
-        outcome => (outcome, None),
+    let (who, asked) = match &outcome {
+        Outcome::Unanswered { who, after, .. } => (Some(who.clone()), *after),
+        _ => (None, Duration::ZERO),
     };
-    // A wait that was asked for, by us or by the other side, gives the lease up; a job backing off after a failure keeps
-    // its last one: that is what `recovered` wakes.
     match outcome {
         Outcome::LeaseLost => {
             crate::metrics::inc(&st.metrics.leases_lost);
@@ -512,16 +526,10 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
             .execute(&st.db)
             .await?;
             crate::metrics::inc(&st.metrics.jobs_done);
-            // The simulated network of a sandbox says nothing about the real one; its webhooks are real.
-            if (job.attempts > 1 || st.metrics.jobs_waiting.load(Ordering::Relaxed))
-                && (!job.sandbox || kind == "webhook")
-            {
-                recovered(st, job).await?;
-            }
         }
         Outcome::Defer(after) | Outcome::NotYet(after) => {
             crate::metrics::inc(&st.metrics.jobs_deferred);
-            sqlx::query("UPDATE jobs SET run_at = now() + make_interval(secs => $3), locked_until = NULL, lease = NULL, attempts = $4 WHERE id = $1 AND lease = $2 AND done_at IS NULL")
+            sqlx::query("UPDATE jobs SET run_at = now() + make_interval(secs => $3), locked_until = NULL, waits_for = NULL, attempts = $4 WHERE id = $1 AND lease = $2 AND done_at IS NULL")
                 .bind(id)
                 .bind(job.lease)
                 .bind(after.as_secs_f64())
@@ -529,22 +537,29 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
                 .execute(&st.db)
                 .await?;
         }
-        Outcome::Retry(msg) | Outcome::RetryAfter(msg, _) if job.attempts < job.max => {
+        Outcome::Retry(msg) | Outcome::Unanswered { why: msg, .. } if job.attempts < job.max => {
             crate::metrics::inc(&st.metrics.jobs_failed);
             crate::metrics::inc(&st.metrics.jobs_retried);
             tracing::warn!(job = id, kind, attempts = job.attempts, error = %msg, "job will be retried");
-            let delay = backoff(job.attempts - 1).max(asked.unwrap_or_default()).as_secs_f64();
-            sqlx::query("UPDATE jobs SET run_at = now() + make_interval(secs => $3), locked_until = NULL, last_error = $4, lease = CASE WHEN $5 THEN lease END WHERE id = $1 AND lease = $2 AND done_at IS NULL")
-                .bind(id)
-                .bind(job.lease)
-                .bind(delay)
-                .bind(&msg)
-                .bind(asked.is_none())
-                .execute(&st.db)
-                .await?;
-            st.metrics.jobs_waiting.store(true, Ordering::Relaxed);
+            let waits = who.is_some();
+            sqlx::query(
+                "UPDATE jobs SET run_at = now() + make_interval(secs => $3), locked_until = NULL, last_error = $4, waits_for = $5,
+                        wake_from = now() + make_interval(secs => greatest($6, 30 * power(2, least(woken, 10))))
+                  WHERE id = $1 AND lease = $2 AND done_at IS NULL",
+            )
+            .bind(id)
+            .bind(job.lease)
+            .bind(backoff(job.attempts - 1).max(asked).as_secs_f64())
+            .bind(&msg)
+            .bind(who)
+            .bind(asked.as_secs_f64())
+            .execute(&st.db)
+            .await?;
+            if waits {
+                st.metrics.jobs_waiting.store(true, Ordering::Relaxed);
+            }
         }
-        Outcome::Retry(msg) | Outcome::RetryAfter(msg, _) | Outcome::Fail(msg) => {
+        Outcome::Retry(msg) | Outcome::Unanswered { why: msg, .. } | Outcome::Fail(msg) => {
             crate::metrics::inc(&st.metrics.jobs_failed);
             let mut tx = st.db.begin().await?;
             let held: Option<(i64,)> =
@@ -598,71 +613,31 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
     Ok(())
 }
 
-/// So often the success of another job makes a waiting one due. Each time is on top of its own attempts, which stay for the
-/// backoff: a document whose own trouble is not the receiver's must not lose days of attempts to its neighbours' successes.
-const WOKEN_AT_MOST: i32 = 3;
-
-/// A job succeeded: its receiver answers (the access point, corner 5, a tax authority's service, the webhook endpoint). The
-/// next two jobs that back off from the same one are due now, and each of them that gets through brings two more: a backlog
-/// drains within moments, while a receiver that comes back weak is not knocked over by all of it at once.
-async fn recovered(st: &AppState, job: &Job) -> Result<(), sqlx::Error> {
-    let budgets = [
-        pipeline::JOB_SEND,
-        pipeline::JOB_CLEAR,
-        pipeline::JOB_REPORT,
-        pipeline::JOB_REPORT_WITHDRAW,
-        pipeline::JOB_IRAS,
-        pipeline::JOB_MLS,
-        pipeline::JOB_WEBHOOK,
-    ];
-    let Some((_, budget)) = budgets.into_iter().find(|(kind, _)| *kind == job.kind) else { return Ok(()) };
-    let woken = sqlx::query(
-        "WITH me AS (
-             SELECT (SELECT client_id FROM jobs WHERE id = $2) AS client_id,
-                    (SELECT partner_id FROM webhook_events WHERE id = $3) AS partner_id,
-                    (SELECT tax_id FROM clearances WHERE document_id = $3) AS tax_id,
-                    (SELECT peer_ap FROM documents WHERE id = $3) AS peer_ap,
-                    (SELECT split_part(CASE direction WHEN 'outbound' THEN sender ELSE receiver END, ':', 1)
-                       FROM documents WHERE id = $3) AS reporter
-         ),
-         picked AS (
-             SELECT j.id FROM jobs j, me
-              WHERE j.kind = $1 AND j.priority = $4 AND j.done_at IS NULL AND j.lease IS NOT NULL AND j.run_at > now()
-                AND j.max_attempts < $5
-                AND CASE $1
-                      -- Those without an access point waited for the network's directory, which has answered.
-                      WHEN 'send' THEN EXISTS (SELECT 1 FROM documents d WHERE d.id = j.ref_id
-                                                  AND (d.peer_ap = me.peer_ap OR d.peer_ap IS NULL))
-                      WHEN 'mls' THEN EXISTS (SELECT 1 FROM documents d WHERE d.id = j.ref_id AND d.peer_ap = me.peer_ap)
-                      -- A partner's events are about its clients, and go to the partner.
-                      WHEN 'webhook' THEN (j.client_id = me.client_id OR me.partner_id IS NOT NULL)
-                                          AND EXISTS (SELECT 1 FROM webhook_events e WHERE e.id = j.ref_id
-                                                         AND e.partner_id IS NOT DISTINCT FROM me.partner_id)
-                      -- MyInvois lets us in for one taxpayer at a time.
-                      WHEN 'clear' THEN EXISTS (SELECT 1 FROM clearances c WHERE c.document_id = j.ref_id AND c.tax_id = me.tax_id)
-                      WHEN 'iras' THEN true
-                      -- Each country has its own corner 5.
-                      ELSE EXISTS (SELECT 1 FROM documents d WHERE d.id = j.ref_id
-                                      AND split_part(CASE d.direction WHEN 'outbound' THEN d.sender ELSE d.receiver END, ':', 1)
-                                          = me.reporter)
-                    END
-              ORDER BY j.run_at LIMIT 2 FOR UPDATE OF j SKIP LOCKED
-         )
-         UPDATE jobs SET run_at = now(), max_attempts = max_attempts + 1 FROM picked WHERE jobs.id = picked.id",
-    )
-    .bind(&job.kind)
-    .bind(job.id)
-    .bind(job.ref_id)
-    .bind(pipeline::priority(&job.kind))
-    .bind(budget + WOKEN_AT_MOST)
-    .execute(&st.db)
-    .await?
-    .rows_affected();
-    if woken > 0 {
-        tracing::debug!(kind = job.kind, woken, "a receiver answers; jobs that waited for it are due now");
-        st.wake.notify_one();
+/// `who` answers: the next two jobs that wait for them are due, and each that gets through brings two more, so a backlog drains
+/// within moments and a receiver that comes back weak is not knocked over by all of it at once. It is an extra attempt, which
+/// costs a job none of its own; after a failure the next one is not before 30 s, a minute, two and so on have passed: the
+/// trouble may be the document's.
+pub(crate) async fn answers(st: &AppState, who: &str) {
+    if !st.metrics.jobs_waiting.load(Ordering::Relaxed) {
+        return;
     }
-    Ok(())
+    let woken = sqlx::query(
+        "WITH picked AS (
+             SELECT id FROM jobs WHERE waits_for = $1 AND done_at IS NULL AND run_at > now() AND run_at > wake_from
+              ORDER BY run_at LIMIT 2 FOR UPDATE SKIP LOCKED
+         )
+         UPDATE jobs SET run_at = greatest(now(), wake_from), waits_for = NULL, woken = woken + 1, attempts = greatest(attempts - 1, 0)
+           FROM picked WHERE jobs.id = picked.id",
+    )
+    .bind(who)
+    .execute(&st.db)
+    .await;
+    match woken {
+        Ok(r) if r.rows_affected() > 0 => st.wake.notify_one(),
+        Ok(_) => {}
+        // They have their own time.
+        Err(e) => tracing::warn!(error = %e, who, "waking the jobs that wait"),
+    }
 }
 
 /// Whether a verified signed Receipt was already durably recorded for `(ref_id, transmission)` in `conn`.
@@ -1040,9 +1015,7 @@ async fn load(st: &AppState, id: Uuid) -> Result<Doc, Outcome> {
     let Some(r) = row else {
         return Err(Outcome::Fail("document no longer exists".into()));
     };
-    let open = |field: &str, b: &[u8]| {
-        st.vault.open_string(&format!("doc:{id}:{field}"), b).map_err(|e| Outcome::Fail(e.to_string()))
-    };
+    let open = |field: &str, b: &[u8]| st.vault.open_string(&format!("doc:{id}:{field}"), b).map_err(Outcome::from);
     let payload = blob(st, id, "payload", &r.payload).await?;
     let tdd = match &r.tdd {
         Some(t) => Some(blob(st, id, "tdd", t).await?),
@@ -1394,6 +1367,9 @@ pub(crate) async fn settle_in(
     transition_in(conn, st, id, None, Some("failed"), Some(note)).await
 }
 
+/// As [`answers`] knows it.
+const IRAS: &str = "iras";
+
 /// Singapore: IRAS gets the envelope that the receiver's access point has signed for or confirmed by its MLS (`iras`).
 async fn report_to_iras(st: &AppState, job: &Job) -> Outcome {
     let id = job.ref_id;
@@ -1435,9 +1411,9 @@ async fn report_to_iras(st: &AppState, job: &Job) -> Outcome {
     let (fta, detail) = match crate::iras::submit(st, to, &d.sender, &d.sbdh_instance_id, envelope).await {
         Ok(Verdict::Accepted(acknowledgement)) => ("accepted", format!("acknowledged by IRAS: {acknowledgement}")),
         Ok(Verdict::Rejected(why)) => ("rejected", format!("refused by IRAS: {why}")),
-        Err((why, Some(after))) => return Outcome::RetryAfter(why, after),
-        Err((why, None)) => return Outcome::Retry(why),
+        Err((why, after)) => return Outcome::Unanswered { who: IRAS.into(), why, after: after.unwrap_or_default() },
     };
+    answers(st, IRAS).await;
     let recorded = async {
         let mut tx = st.db.begin().await?;
         fence_done(&mut tx, job).await?;
@@ -1462,12 +1438,16 @@ async fn reported_only(st: &AppState, job: &Job, why: &str) -> Outcome {
         };
     let looks = (1..LOOKS).find(|n| last.as_deref() == Some(&look(*n))).unwrap_or(0) + 1;
     if looks < LOOKS {
-        // Or the next look is this process's memory of the last answer.
-        if let transport::Lookup::Sml { resolver, .. } = st.lookup.as_ref() {
-            resolver.clear_cache();
-        }
-        // Not sooner because another document got through: that says nothing about this buyer.
-        return Outcome::RetryAfter(look(looks), backoff(0));
+        // Nothing has failed: the job looks again.
+        let counted = sqlx::query("UPDATE jobs SET last_error = $3 WHERE id = $1 AND lease = $2 AND done_at IS NULL")
+            .bind(job.id)
+            .bind(job.lease)
+            .bind(look(looks))
+            .execute(&st.db);
+        return match counted.await {
+            Ok(_) => Outcome::Defer(BETWEEN_LOOKS),
+            Err(e) => db(e),
+        };
     }
     let done = async {
         let mut tx = st.db.begin().await?;
@@ -1483,8 +1463,9 @@ async fn reported_only(st: &AppState, job: &Job, why: &str) -> Outcome {
     }
 }
 
-/// With the job's backoff they take about two minutes.
 const LOOKS: u32 = 3;
+/// Every name server on the way keeps "no such name" for 15 minutes (the SML zone's SOA record): each look is past them.
+const BETWEEN_LOOKS: Duration = Duration::from_secs(20 * 60);
 
 /// Records the access point a document goes to, only while this claim holds the job: a worker that lost its lease
 /// (stalled, partitioned) must not overwrite what the current holder recorded, or the MLS from the access point that has
@@ -2480,7 +2461,8 @@ async fn send_mls(st: &AppState, job: &Job) -> Outcome {
             let (target_c2, ep) =
                 match transport::resolve(st, &Id::participant(&requested_c2), &mls_dt, &mls_proc).await {
                     Ok(ep) => (requested_c2.clone(), ep),
-                    Err(SendError::Permanent(reason) | SendError::Unregistered(reason))
+                    // A lapsed certificate there too: an MLS is due within minutes, not when its operator renews it.
+                    Err(SendError::Permanent(reason) | SendError::Unregistered(reason) | SendError::Lapsed(reason))
                         if d.mls_target.is_none() && !requested_c2.eq_ignore_ascii_case(&default_c2) =>
                     {
                         tracing::warn!(
@@ -2755,6 +2737,15 @@ mod tests {
         assert!((30..=38).contains(&a), "{a}");
         assert!(super::backoff(3).as_secs() >= 240);
         assert!(super::backoff(30).as_secs() <= 6 * 3600 + 6 * 3600 / 4);
+    }
+
+    #[test]
+    fn a_receiver_that_exists_is_looked_for_again() {
+        use super::{Outcome, SendError, unfound};
+        for e in [SendError::Permanent("x".into()), SendError::Unregistered("x".into()), SendError::Lapsed("x".into())]
+        {
+            assert!(matches!(unfound(e), Outcome::Retry(_)));
+        }
     }
 
     /// A receiver may be down over a weekend: an outage from Friday to Monday has lasted 70 hours.

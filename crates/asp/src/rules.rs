@@ -488,6 +488,12 @@ mod tests {
         assert!(ours.iter().all(|v| v.rule == "F" && v.message.starts_with("is ") && v.message.ends_with('…')));
         assert_eq!(stopped.iter().map(|v| v.rule.as_str()).collect::<Vec<_>>(), ["asp-rules"]);
         assert!(found.iter().all(|v| v.message.chars().count() <= 513));
+        // Nor does the engine keep what the observer has read.
+        let sheet = without_locations(&SHEET.replace("xs:decimal(.)", "."));
+        let sheet = Executable::new(&einvoice_xslt::load(&sheet).unwrap()).unwrap();
+        let (options, mut findings) = (TransformOptions::default(), Findings::default());
+        let report = sheet.transform_compact(format!("<a>{xml}</a>"), None, &options, &mut findings).unwrap();
+        assert!(findings.found.len() == 100 && report.output.len() < 2);
     }
 
     #[test]

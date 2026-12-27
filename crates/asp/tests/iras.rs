@@ -407,6 +407,15 @@ async fn iras_is_asked_again_when_it_says_so_and_after_an_hour_at_the_latest() {
         assert_eq!(attempts, asked as i32, "it counts as an attempt");
         assert!(after > f64::from(seconds) - 60.0 && after <= f64::from(seconds), "{after}");
     }
+    // Another sale gets through: IRAS has asked for its time all the same.
+    let other = w.accepted(&sale(2)).await;
+    for _ in 0..3 {
+        fiscenvo_asp::jobs::run_due(&w.env.st).await.unwrap();
+    }
+    assert_eq!(w.env.doc(&w.key, &other).await["fta_state"], "accepted");
+    let waits =
+        "SELECT count(*) FROM jobs WHERE kind = 'iras' AND done_at IS NULL AND run_at > now() + interval '50 minutes'";
+    assert_eq!(w.env.count(waits).await, 1);
     w.reaches(&id, "sent", "accepted").await;
 }
 

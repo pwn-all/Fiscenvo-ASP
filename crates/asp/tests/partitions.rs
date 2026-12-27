@@ -435,6 +435,15 @@ async fn hot_queries_use_indexes_and_touch_only_their_months() {
     let plan = explain(&db, sqlx::query(repeats).bind(c).bind("7")).await;
     assert!(plan.iter().all(|(n, _)| uses_index(n)), "{plan:?}");
 
+    // The next job that waits for somebody who answers (jobs::answers), among those that are due and those that wait for another.
+    exec(&db, "INSERT INTO jobs (kind, ref_id, max_attempts, run_at, waits_for, wake_from)
+               SELECT 'send', gen_random_uuid(), 22, now() + make_interval(mins => g - 10000), 'ap:' || g % 2, now() FROM generate_series(1, 20000) g").await;
+    exec(&db, "ANALYZE jobs").await;
+    let waits = "EXPLAIN (FORMAT JSON) SELECT id FROM jobs WHERE waits_for = $1 AND done_at IS NULL AND run_at > now() AND run_at > wake_from
+                  ORDER BY run_at LIMIT 2 FOR UPDATE SKIP LOCKED";
+    let plan = explain(&db, sqlx::query(waits).bind("ap:1")).await;
+    assert!(plan.iter().all(|(n, _)| n == "Index Scan"), "{plan:?}");
+
     // A job's history by its object.
     let plan = explain(
         &db,

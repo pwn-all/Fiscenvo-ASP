@@ -789,7 +789,9 @@ async fn served(st: &AppState, raw: &str) -> Result<Option<(Id, Vec<(Id, Id)>)>,
         return Ok(Some((Id::participant(&ours), vec![(mls::document_type(), mls::process())])));
     }
     let mut row: Option<(String, Vec<String>)> = None;
-    for db in [&st.read_db, &st.db] {
+    // (Without a replica both are one pool.)
+    let replica = !std::sync::Arc::ptr_eq(&st.read_db.connect_options(), &st.db.connect_options());
+    for db in replica.then_some(&st.read_db).into_iter().chain([&st.db]) {
         row = sqlx::query_as(
             "SELECT value, specifications FROM participants WHERE lower(value) = lower($1) AND status = 'registered'",
         )

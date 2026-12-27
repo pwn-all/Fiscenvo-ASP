@@ -841,8 +841,14 @@ pub fn view_json(st: &AppState, r: ViewRow) -> ApiResult<Value> {
         pint_version,
     } = r;
     let errors: Value = match errors {
-        Some(e) => serde_json::from_slice(&st.vault.open(&format!("doc:{id}:errors"), &e).map_err(ApiError::internal)?)
-            .unwrap_or(Value::Null),
+        Some(e) => match st.vault.open(&format!("doc:{id}:errors"), &e) {
+            Ok(e) => serde_json::from_slice(&e).unwrap_or(Value::Null),
+            // One that this replica cannot read (sealed with a key that it does not have yet) does not take the list away.
+            Err(e) => {
+                tracing::error!(%id, error = %e, "a document's errors cannot be read");
+                Value::Null
+            }
+        },
         None => json!([]),
     };
     let status = bridge_status(&state, &fta_state, report_only);
@@ -1431,7 +1437,7 @@ async fn replace_refused_in(
         None
     } else if cleared {
         Some(format!(
-            "which the tax authority has validated and which counts there: cancel it (POST /v1/documents/{old}/cancel) and submit this one again once its clearance is cancelled"
+            "which the tax authority has validated and which counts there: cancel it (POST /v1/documents/{old}/cancel) and submit this one again once its clearance is cancelled; more than 72 hours after the validation it cannot be cancelled any more: issue a credit note, and this one under a new number"
         ))
     } else if !settled && (!stands || report_unanswered(conn, st, old).await?) {
         // Another report now could be overtaken by it.
@@ -1721,11 +1727,11 @@ pub async fn receive(st: &AppState, h: &Header, payload: &str, m: &As4Message<'_
     else {
         return Ok(Received::NotServiced);
     };
-    // A national SMP names us before our record says so, and as long as a removal waits there. The operator has verified both
-    // kinds, and a refusal is final for the sender.
+    // A national SMP names us before our record says so, and as long as a removal waits there or has failed. The operator has
+    // verified them all, and a refusal is final for the sender.
     let owner: Option<(Uuid, String)> = sqlx::query_as(
         "SELECT client_id, country FROM participants
-          WHERE lower(value) = lower($1) AND (status = 'registered' OR $3 AND status IN ('pending', 'deleting'))
+          WHERE lower(value) = lower($1) AND (status = 'registered' OR $3 AND status IN ('pending', 'failed', 'deleting', 'delete_failed'))
             AND $2 = ANY(specifications)",
     )
     .bind(&h.receiver.value)

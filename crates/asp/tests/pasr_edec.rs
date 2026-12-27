@@ -188,6 +188,9 @@ async fn mls_to_rejects_uncorrelated_spid_and_falls_back_on_unregistered_sub_spi
     let (rl, rurl) = bind().await;
     serve(rl, rogue_peer.clone().router());
     let rogue_url = format!("{rurl}/as4");
+    let now = fiscenvo_asp::now_secs() as i64;
+    let ca = peppol::testpki::TestCa::new("Test Peppol AP CA");
+    let (expired, _) = ca.issue_with("POP000773", 32, None, Some((now - 2 * 86_400, now - 86_400)));
 
     let env = need_db!(
         setup_with("pasr_mls_to", |cfg| {
@@ -195,6 +198,7 @@ async fn mls_to_rejects_uncorrelated_spid_and_falls_back_on_unregistered_sub_spi
             let fiscenvo_asp::config::Directory::Static { path } = &cfg.directory else { unreachable!() };
             let mut dir: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
             dir["0242:000222"] = json!({ "url": rogue_url, "cert_pem": rogue_cert });
+            dir["0242:000773-MLS.old"] = json!({ "url": "http://127.0.0.1:9/as4", "cert_pem": expired });
             let p = format!("{path}.mls-to.json");
             std::fs::write(&p, dir.to_string()).unwrap();
             cfg.directory = fiscenvo_asp::config::Directory::Static { path: p };
@@ -266,6 +270,22 @@ async fn mls_to_rejects_uncorrelated_spid_and_falls_back_on_unregistered_sub_spi
     let (h, payload) = sbdh::parse(&mls_sbd).unwrap();
     assert_eq!(h.receiver.value, "0242:000773");
     assert!(payload.contains("<cbc:EndpointID schemeID=\"0242\">000773</cbc:EndpointID>"), "{payload}");
+
+    // The certificate there has expired: an MLS is due within minutes, not when its operator renews it.
+    let mut h_old = invoice_header(SELLER, BUYER, &Uuid::new_v4().to_string());
+    h_old.mls_to = Some(Id::participant("0242:000773-MLS.old"));
+    let (_, body) = env.as4_send(&env.c5.creds, &h_old, &invoice(4), &new_message_id()).await;
+    assert!(body.contains("eb:Receipt"), "{body}");
+    let old: Uuid = sqlx::query_scalar("SELECT id FROM documents WHERE sbdh_instance_id = $1")
+        .bind(&h_old.instance_id)
+        .fetch_one(&env.st.db)
+        .await
+        .unwrap();
+    env.call(&kb, M::POST, &format!("/v1/documents/{old}/acknowledge"), None).await;
+    let sent = format!(
+        "SELECT count(*) FROM documents WHERE id = '{old}' AND mls_sent_at IS NOT NULL AND mls_target = '0242:000773'"
+    );
+    env.until("MLS falls back to 0242:000773", async || env.count(&sent).await == 1).await;
 
     // 3. Neither the sub-SPIS nor the C2's own SPID is registered: a gap that may close, so it is tried again.
     let nowhere = peppol::testpki::self_signed_credentials("POP000444");

@@ -293,9 +293,10 @@ Peppol AP and SMP certificates are valid for a limited time and must be renewed 
 
 ## Encryption key rotation (`ARCHIVE_KEYS`)
 
-Prepend a new key (`k2:<new>,k1:<old>`) and restart: new data is sealed with `k2`, old data still opens with `k1`.
-In a rolling restart, workers that do not have `k2` yet put off what is sealed with it ("sealed with a key that
-ARCHIVE_KEYS does not have here"), and the others do it.
+In two rolling restarts: first append the new key (`k1:<old>,k2:<new>`), so that every service can open what it seals, then
+put it first (`k2:<new>,k1:<old>`). New data is sealed with `k2`, old data still opens with `k1`. Prepended at once, the
+services that were not restarted yet meet data that they cannot open: workers leave it to the others ("sealed with a key
+that ARCHIVE_KEYS does not have here"), and the API shows a document's errors and events empty until then.
 Keep every key as long as data sealed with it is retained (7+ years per UAE PASR Annexure Item 5). Re-sealing old rows with the new key is not
 automated yet. `API_KEY_PEPPER` cannot rotate without reissuing every API key.
 
@@ -432,18 +433,25 @@ job none of its attempts, and happens to it three times at most; a webhook endpo
 
 * **Registered, and not in the SML's DNS** (`asp_participants_unpublished`): once a day the leader looks up every participant
   registered in the SML and compares the SMP that DNS names with `SMP_PUBLIC_URL`. The workers' log names each one
-  ("registered here, and the SML's DNS does not name our SMP for it") and what DNS shows. Nobody can send to such a
-  participant. `no SMP`: ask OpenPeppol's service desk (from 17 November to 8 December 2026 the SML confirmed
+  ("registered here, and the SML's DNS does not name our SMP for it") and what DNS shows; `SELECT value FROM participants WHERE
+  unpublished` lists them. Nobody can send to such a participant. `no SMP`: ask OpenPeppol's service desk (from 17 November to 8 December 2026 the SML confirmed
   registrations that it never published). Another SMP: it moved to another provider; finish the migration (above) or
   ask the client. The number is that of the last check, so it goes down the day after the repair.
+* **A monthly Peppol report not sent** (`SELECT period, receiver, sent_at FROM peppol_reports ORDER BY period`): a period of the
+  last twelve months is queued again each day, to `PEPPOL_REPORTING_RECEIVER` as it is set by then. Not one that OpenPeppol
+  refused with a signed error (`last_error` of its last job in `jobs`): once that is settled, `DELETE FROM peer_refusals WHERE
+  ref_id = (SELECT id FROM peppol_reports WHERE period = '2026-12')` has it queued the next day.
 * **A document waits for more than a day** (`asp_documents_oldest_open_seconds`): `SELECT kind, ref_id, attempts, run_at,
   last_error FROM jobs WHERE done_at IS NULL AND created_at < now() - interval '1 day' AND kind IN ('send', 'clear',
   'report', 'iras')`. With attempts, its receiver is down. Without, something waits without end: MyInvois still says
   "Submitted" (ask IRBM), the document's eDelivery partner is not in `EDELIVERY_PARTNERS_PATH` any more or its certificate has
   expired (the document has an event that says so), or no worker has the connection or the corner 5 it needs.
+* **Malaysian documents wait although MyInvois answers:** it allows 12 logins, 12 searches and 100 submissions a minute for your
+  client id, whichever taxpayer they are for. A document whose submission had no answer is searched for before it is submitted
+  again, and so is one that MyInvois calls a repeat (DV302): after an outage in the middle of the submissions, or when a taxpayer
+  exports hundreds of invoices again that another system has just submitted, they take up to an hour.
 * **FTA corner 5 unreachable** or not to be found (its SMP or the SML does not know it): reports are retried with backoff for
-  days. Per the MoF guidelines (V2.1 §15.4),
-  notify affected clients and the FTA (e-invoicingsupport@tax.gov.ae) of the disruption, and make sure delayed
+  days. Per the MoF guidelines (V2.1 §15.4), notify affected clients and the FTA (e-invoicingsupport@tax.gov.ae) of the disruption, and make sure delayed
   documents are reported once service is restored (check `fta_state = pending` and the jobs table).
 * **Our AP down:** senders retry; after restore, check `jobs` for `send` jobs that ran out of attempts
   (`last_error`, `done_at`).

@@ -849,6 +849,24 @@ async fn the_monthly_tsr_and_eusr_count_transmissions_and_go_to_openpeppol() {
     fiscenvo_asp::peppol_reporting::schedule(&env.st).await.unwrap();
     fiscenvo_asp::peppol_reporting::schedule(&env.st).await.unwrap();
     assert_eq!(env.count(open).await, 1);
+    // Neither one that OpenPeppol has refused, nor one of years ago: that is for the operator.
+    sqlx::query(used_up).execute(&env.st.db).await.unwrap();
+    let period_of = "SELECT id FROM peppol_reports WHERE sent_at IS NULL";
+    let last: Uuid = sqlx::query_scalar(period_of).fetch_one(&env.st.db).await.unwrap();
+    let refused = "INSERT INTO peer_refusals (ref_id, transmission) VALUES ($1, 'TransactionStatisticsReport')";
+    sqlx::query(refused).bind(last).execute(&env.st.db).await.unwrap();
+    let old = "INSERT INTO peppol_reports (id, period, sent_at) VALUES (gen_random_uuid(), '2024-01', NULL)";
+    sqlx::query(old).execute(&env.st.db).await.unwrap();
+    fiscenvo_asp::peppol_reporting::schedule(&env.st).await.unwrap();
+    assert_eq!(env.count(open).await, 0);
+    // It was refused where the setting named the wrong one. Mended, the period goes to the right one.
+    sqlx::query("DELETE FROM peer_refusals").execute(&env.st.db).await.unwrap();
+    sqlx::query("UPDATE peppol_reports SET receiver = '0242:999999' WHERE id = $1")
+        .bind(last)
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    fiscenvo_asp::peppol_reporting::schedule(&env.st).await.unwrap();
     env.st.lookup = known;
     env.until("last month's reports sent", async || {
         env.count("SELECT count(*) FROM peppol_reports WHERE sent_at IS NOT NULL").await == 2

@@ -7,11 +7,16 @@ XSLT engine that runs the official validation rules in our process (`asp::rules`
 
 Only what the published version refuses to load was added: `format-integer()` with zero pictures (Peppol BIS Billing
 3.1.0), `castable as xs:time` and `item()` (PINT), `lower-case()`, `floor()`, `ceiling()`, and `adjust-date-to-timezone()` and
-`adjust-dateTime-to-timezone()` with a literal timezone (PINT OM); and bounds of what a transformation may take, as anyone may
-send a document: the work (`TransformOptions::max_work`), the digits of a number, the text that becomes a sequence of its characters, the
-different names of a document; a limit that a function meets is never set aside by `and` or `or`; and the children of a name are
-read from the index that the descendants were read from, so that what each line asks of the document costs no walk over all lines. Tests, examples and the lint
-tables were left out. To see the difference: `diff -r` against `cargo vendor`'s copy of 0.4.0.
+`adjust-dateTime-to-timezone()` with a literal timezone (PINT OM). And, as anyone may send a document, bounds of what a
+transformation may take:
+
+* the work (`TransformOptions::max_work`), the digits of a number, the text that becomes a sequence of its characters, the
+  different names of a document; a limit that a function meets is never set aside by `and` or `or`;
+* the children of a name are read from the index that the descendants were read from, so that what each line asks of the
+  document costs no walk over all lines;
+* `transform_compact` keeps no text of its result, which the observer has read.
+
+Tests, examples and the lint tables were left out. To see the difference: `diff -r` against `cargo vendor`'s copy of 0.4.0.
 
 Remove a directory and its line in `Cargo.toml` when a release of the crate has such a bound and loads every rule set of `asp::rules`
 (the test `every_rule_set_loads`).

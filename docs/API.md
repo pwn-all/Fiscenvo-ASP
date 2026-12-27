@@ -114,8 +114,9 @@ registration number is no `BRN`). The delivery details and Incoterms, optional a
 event says that MyInvois has not answered, request it again: a document that was not sent yet waits until it is known. A
 buyer's request to reject one comes from MyInvois to the seller by e-mail and in its portal, not through this API.
 
-A validated document that the buyer's access point refuses (`state` `failed`) still counts at MyInvois: cancel it, and once its
-`clearance.state` is `cancelled` submit the corrected one under the same number (`409` before).
+A validated document that the buyer's access point refuses (`state` `failed`) still counts at MyInvois: cancel it within the 72
+hours, and once its `clearance.state` is `cancelled` submit the corrected one under the same number (`409` before). After that
+time only a credit note takes it back, and the corrected one needs a new number.
 
 Cancel here, not in MyInvois's own portal: once a document is validated the service does not ask MyInvois about it again. One that
 you cancel in the portal while its buyer cannot be reached is still delivered, and its `clearance` still says `valid`.
@@ -145,7 +146,7 @@ an access point alone and is not submitted here.
 | | Oman (`0248:`, PINT OM) | Slovakia (`0245:`, BIS Billing 3.0) |
 | --- | --- | --- |
 | Reported | every document issued, and every accepted one received from an Omani seller | what a seller with a VAT identifier issues to a Slovak buyer; nothing for the receiver |
-| Buyer not on Peppol | the substitute identifiers of the authority (`REPORT_ONLY_ENDPOINTS`) as the buyer's endpoint | his own identifier: the report goes out at once; when the network has said three times in a row, over about two minutes, that he is not there, the document is only reported, and an event says that he has to get it another way |
+| Buyer not on Peppol | the substitute identifiers of the authority (`REPORT_ONLY_ENDPOINTS`) as the buyer's endpoint | his own identifier: the report goes out at once; when the network has said three times in a row, 20 minutes apart, that he is not there, the document is only reported, and an event says that he has to get it another way |
 | The receiver's access point refuses it (`state` `failed`) | the report is withdrawn, as soon as the authority has answered it or `MLS_DEADLINE_MINUTES` are over; one never sent is not (`not_required`) | the report stands until the document is corrected or cancelled |
 | Correction | submit it again under the same number once `fta_state` is `withdrawn` or `not_required` (`409` before) | submit it again under the same number: its report replaces the refused one's (`409` until the authority has that one and has answered it, or the same time is over) |
 | Giving it up | nothing to do | `POST /v1/documents/{id}/cancel`: the report is withdrawn in the same way (`409` when you ask again) |
@@ -180,6 +181,7 @@ The sender of a document of another specification than PINT AE gets neither unle
 A sender can send the same document twice, each time in a new envelope: that is a valid transmission in Peppol, so you get both.
 When an earlier document from the same seller has the same kind, number and UUID (without a UUID: the same issue date), the later
 one has an event `note` with "the same document was received before" and the `id` of the first. Look for it before you book.
+(Copies that arrive at the same moment do not see each other: compare the number too.)
 
 ## Participants
 

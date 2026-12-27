@@ -422,7 +422,7 @@ impl Target for WholeText {
     fn processing_instruction(&mut self, _target: &str, _data: &str) {}
 }
 
-/// The result kept as a [`CompactOutput`], read by an observer as it is written.
+/// The result read by an observer as it is written, and not kept.
 pub(crate) struct Compact<'o> {
     pub(crate) builder: CompactBuilder,
     pub(crate) observer: &'o mut dyn ResultObserver,
@@ -438,7 +438,10 @@ impl std::fmt::Debug for Compact<'_> {
 
 impl Target for Compact<'_> {
     fn commit(&mut self, out: &mut String) -> Result<()> {
-        self.builder.push(out)?;
+        // Only that something was written: the text is the observer's, and may be gigabytes.
+        if self.builder.is_empty() && !out.is_empty() {
+            self.builder.push("x")?;
+        }
         out.clear();
         Ok(())
     }

@@ -363,7 +363,10 @@ async fn the_partner_webhook_is_its_own_and_signed_with_its_own_secret() {
         fiscenvo_asp::webhooks::emit_in(&mut conn, &env.st, client.parse().unwrap(), "document.updated", json!({}));
     own.await.unwrap();
     drop(conn);
-    let wait = "UPDATE jobs SET attempts = 3, lease = gen_random_uuid(), run_at = now() + interval '1 hour' WHERE done_at IS NULL";
+    let wait = "UPDATE jobs SET attempts = 3, wake_from = now(), run_at = now() + interval '1 hour',
+                       waits_for = (SELECT coalesce('partner:' || e.partner_id, 'client:' || e.client_id) || ':webhook'
+                                      FROM webhook_events e WHERE e.id = ref_id)
+                 WHERE done_at IS NULL";
     sqlx::query(wait).execute(&env.st.db).await.unwrap();
     issue(&env, &pkey, &client, &["documents:read"]).await;
     for _ in 0..2 {

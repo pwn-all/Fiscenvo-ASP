@@ -183,7 +183,9 @@ async fn a_registration_that_dns_does_not_show_is_found_the_next_day() {
     shows(["servfail"; 3]);
     assert_eq!(checked().await, 2, "a DNS that fails changes nothing");
     shows([ours, ours, "servfail"]);
-    assert_eq!(checked().await, 0, "and is no finding");
+    assert_eq!(checked().await, 1, "nor about the one that it says nothing about");
+    shows([ours; 3]);
+    assert_eq!(checked().await, 0);
 }
 
 #[tokio::test]

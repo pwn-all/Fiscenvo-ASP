@@ -111,22 +111,12 @@ fn db(e: sqlx::Error) -> String {
 pub async fn run(st: &AppState, id: Uuid) -> Outcome {
     match attempt(st, id).await {
         Ok(()) => Outcome::Done,
-        Err((e, None)) => Outcome::Retry(e),
-        Err((e, Some(after))) => Outcome::RetryAfter(e, after),
+        Err((why, None)) => Outcome::Retry(why),
+        Err((why, Some((who, after)))) => Outcome::Unanswered { who, why, after },
     }
 }
 
-/// How long an endpoint that is busy asks to be left alone (RFC 9110 section 10.2.3: seconds, or a date), an hour at most.
-fn retry_after(status: reqwest::StatusCode, value: Option<&str>) -> Option<Duration> {
-    let value = value.filter(|_| matches!(status.as_u16(), 429 | 503))?.trim();
-    let secs = value.parse::<u64>().ok().or_else(|| {
-        let at = time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc2822).ok()?;
-        u64::try_from((at - time::OffsetDateTime::now_utc()).whole_seconds()).ok()
-    })?;
-    Some(Duration::from_secs(secs.min(3600)))
-}
-
-/// [`attempt`] without the wait that the endpoint asks for.
+/// [`attempt`]'s verdict in words.
 pub async fn deliver(st: &AppState, id: Uuid) -> Result<(), String> {
     attempt(st, id).await.map_err(|(e, _)| e)
 }
@@ -134,8 +124,8 @@ pub async fn deliver(st: &AppState, id: Uuid) -> Result<(), String> {
 /// One delivery attempt; Ok when the receiver answered 2xx. A partner's event goes to the partner's webhook
 /// only, never to the client's (and the reverse), and nowhere while the partner is disabled. Two workers may
 /// deliver the same event (a lease taken over): once delivered it stays delivered, whatever the other attempt
-/// heard.
-async fn attempt(st: &AppState, id: Uuid) -> Result<(), (String, Option<Duration>)> {
+/// heard. Otherwise why not, and the endpoint that did not take it with the time that it asks for.
+async fn attempt(st: &AppState, id: Uuid) -> Result<(), (String, Option<(String, Duration)>)> {
     let row: Option<(
         String,
         Vec<u8>,
@@ -167,7 +157,7 @@ async fn attempt(st: &AppState, id: Uuid) -> Result<(), (String, Option<Duration
     let sig = crypto::webhook_signature(&secret, time::OffsetDateTime::now_utc().unix_timestamp(), &body);
     // Checked again as when it was set (public https), whatever put it in the database; a refusal is a failed
     // attempt like any other.
-    let mut wait = None;
+    let mut wait = Duration::ZERO;
     let outcome = match check_url(&url, st.cfg.allow_private_network) {
         Err(e) => Err(e),
         Ok(url) => {
@@ -186,8 +176,7 @@ async fn attempt(st: &AppState, id: Uuid) -> Result<(), (String, Option<Duration
             match res {
                 Ok(r) if r.status().is_success() => Ok(()),
                 Ok(r) => {
-                    let asked = r.headers().get("Retry-After").and_then(|v| v.to_str().ok());
-                    wait = retry_after(r.status(), asked);
+                    wait = crate::net::retry_after(&r).unwrap_or_default();
                     Err(format!("HTTP {}", r.status()))
                 }
                 Err(e) => Err(format!("unreachable: {}", crate::net::why(e))),
@@ -206,33 +195,18 @@ async fn attempt(st: &AppState, id: Uuid) -> Result<(), (String, Option<Duration
     .await
     .map_err(|e| (db(e), None))?;
     match &outcome {
-        Ok(()) => crate::metrics::inc(&st.metrics.webhooks_delivered),
+        Ok(()) => {
+            crate::metrics::inc(&st.metrics.webhooks_delivered);
+            crate::jobs::answers(st, &owner).await;
+        }
         Err(_) => crate::metrics::inc(&st.metrics.webhooks_failed),
     }
-    outcome.map_err(|e| (e, wait))
+    outcome.map_err(|e| (e, Some((owner, wait))))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_busy_endpoint_says_when_to_come_back_in_seconds_or_as_a_date() {
-        let [busy, limited, broken] = [503, 429, 500].map(|c| reqwest::StatusCode::from_u16(c).unwrap());
-        let secs = |status, value| retry_after(status, value).map(|d| d.as_secs());
-        assert_eq!(secs(busy, Some("120")), Some(120));
-        assert_eq!(secs(limited, Some(" 86400 ")), Some(3600), "an hour at most");
-        let http = time::macros::format_description!(
-            "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT"
-        );
-        let [past, future] =
-            [-30, 30].map(|m| (time::OffsetDateTime::now_utc() + time::Duration::minutes(m)).format(&http).unwrap());
-        let soon = secs(busy, Some(&future)).unwrap();
-        assert!((1700..=1800).contains(&soon), "{soon}");
-        for (status, value) in [(busy, None), (busy, Some("soon")), (busy, Some(&past)), (broken, Some("120"))] {
-            assert_eq!(secs(status, value), None, "{status} {value:?}");
-        }
-    }
 
     #[test]
     fn urls() {

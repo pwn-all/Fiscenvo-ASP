@@ -303,10 +303,8 @@ impl Executable {
         self.serialization
     }
 
-    /// [`Executable::transform_with`], the result kept as a
-    /// [`CompactOutput`](crate::CompactOutput) instead of a string, and read as it is
-    /// written by `observer`: a large result in less memory, read without parsing its
-    /// text.
+    /// [`Executable::transform_with`], the result read as it is written by `observer`,
+    /// without parsing its text, and not kept: `output` says only whether there was any.
     ///
     /// # Errors
     ///

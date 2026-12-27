@@ -97,7 +97,7 @@ manifest digest before promoting any public tag. To deploy the exact manifest yo
   `fiscenvo-asp country`): Peppol BIS Billing 3.0, XRechnung, NLCIUS, and PINT for the EU, Singapore, Malaysia, Australia
   and New Zealand, Japan, and Oman, beside PINT AE ([CONFIGURATION.md](CONFIGURATION.md#country)). Their official rules run in
   this process; `migrate` downloads them (pinned by SHA-256), `rules-import` takes them from a file. The default is `AE`:
-  without the setting the service exchanges what it did. Migrations `0034` to `0041`; roll every service before turning it
+  without the setting the service exchanges what it did. Migrations `0034` to `0045`; roll every service before turning it
   on. What each country still needs is in [ROADMAP.md](ROADMAP.md).
 - **Malaysia, MyInvois:** with `MYINVOIS_CLIENT_ID` a Malaysian participant's documents are converted, signed, submitted to
   the tax authority and sent over Peppol once it has validated them, with its reference in them
@@ -131,6 +131,36 @@ manifest digest before promoting any public tag. To deploy the exact manifest yo
   on with the new one, and PostgreSQL ends the transactions of a service whose own host vanished after two leases instead of
   two hours ([OPERATIONS.md](OPERATIONS.md#incidents)). With PgBouncer, take over `idle_transaction_timeout` from
   `deploy/pgbouncer/pgbouncer.ini`.
+- **What passes fails nothing, also with the default setting.** Found by a search through published outages of 2025 and 2026
+  and tests of each; the list is in [SECURITY-TESTS.md](SECURITY-TESTS.md#outages-and-failover):
+  - Documents and status messages (MLS) are tried for three days (22 attempts), longer than a receiver is down over a weekend;
+    it was 26 to 33 hours. Jobs already queued keep their old number.
+  - While the SML's DNS fails, invoices wait. On hosts whose resolver has search domains (every Kubernetes pod) they were failed as
+    "not registered". So do reports to the tax authority and the monthly Peppol reports when their receiver cannot be found; a
+    monthly report of the last year that was never sent is queued again each day, old ones after the upgrade too.
+  - A receiver whose certificate was revoked or is of a CA no longer trusted, and an SMP whose certificate has expired or was
+    revoked, are waited for like an expired access point certificate; nothing is sent meanwhile. `GET /v1/lookup` says
+    `reachable: false` with the reason in all these cases (an expired one was `502`).
+  - After an outage the backlog of a receiver goes out in a few doublings instead of all at once, and a receiver that comes back
+    weak costs nothing its attempts. Webhooks: `Retry-After` is respected, up to an hour.
+  - A connection that does not come about is given up after 10 s, so that the host's next address is tried; a message has the time
+    that its size needs at 100 KB/s on top of `HTTP_TIMEOUT_SECS`; the recorded reasons say why: refused, unknown host,
+    certificate, timeout.
+  - A failover of the database: connections to a server that takes no writes are dropped, and `/readyz` is ready only when it takes
+    them (through PgBouncer run `RECONNECT` on its console). `DATABASE_READ_URL` is used by `asp-api`, `asp-smp` and `serve` only;
+    the others start without it, and the SMP asks the primary before it answers `404`.
+  - `/readyz` answers within 5 s. Take over the readiness probes of `deploy/k8s` (`timeoutSeconds: 6`, `periodSeconds: 4`,
+    `failureThreshold: 3`).
+  - A new access point certificate is in our SMP's answers as soon as the SMP has restarted, not up to ten minutes later.
+- **New for the operator, also with the default setting:** once a day the registered participants are compared with the SML's DNS
+  (`asp_participants_unpublished`, alert `AspParticipantsUnpublished`); `asp_documents_oldest_open_seconds` and
+  `AspDocumentsWaiting` tell of a document that waits for more than a day: load the new `deploy/prometheus/alerts.yml`.
+  `document-retry` also sends a status message that was given up, `participant-verify` registers a participant again whose
+  registration `failed`. `ARCHIVE_KEYS` is rotated in two rolling restarts ([OPERATIONS.md](OPERATIONS.md#encryption-key-rotation-archive_keys)).
+  Replication for production has to be synchronous ([DEPLOYMENT.md](DEPLOYMENT.md)).
+- **API, also with the default setting:** an upload that stops or arrives too slowly gets `408` with `Retry-After` instead of
+  `400`: send it again with the same `Idempotency-Key`. A key with other than ASCII characters is refused with `400`; it was
+  ignored without a word. A document that a sender sends again in a new envelope has a `note` event with the id of the first.
 - **`failed` is not always the last word, also with the default setting:** when the attempts ran out because every receipt was
   lost, a positive MLS that arrives later still counts: the receiver's makes `state` `delivered` (the document is then counted
   in the Peppol reports and not sent again), corner 5's makes `fta_state` `accepted`.

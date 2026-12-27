@@ -56,6 +56,9 @@ pub fn valid_tax_id(v: &str) -> bool {
 enum Trouble {
     #[error("{0}")]
     Retry(String),
+    /// The same, and nothing has arrived there: no connection, or no access token.
+    #[error("{0}")]
+    Unsent(String),
     #[error("{0}")]
     Fail(String),
     #[error("MyInvois asks to wait {0:?}")]
@@ -67,10 +70,19 @@ enum Trouble {
 impl From<Trouble> for Outcome {
     fn from(t: Trouble) -> Outcome {
         match t {
-            Trouble::Retry(m) => Outcome::Retry(m),
+            Trouble::Retry(m) | Trouble::Unsent(m) => Outcome::Retry(m),
             Trouble::Fail(m) => Outcome::Fail(m),
             Trouble::Wait(d) => Outcome::Defer(d),
             Trouble::LeaseLost => Outcome::LeaseLost,
+        }
+    }
+}
+
+impl From<crate::crypto::VaultError> for Trouble {
+    fn from(e: crate::crypto::VaultError) -> Trouble {
+        match e {
+            crate::crypto::VaultError::UnknownKey => Trouble::Retry(e.to_string()),
+            crate::crypto::VaultError::Damaged => Trouble::Fail(e.to_string()),
         }
     }
 }
@@ -147,10 +159,12 @@ fn instant(v: &Value) -> Option<OffsetDateTime> {
 }
 
 async fn receive(sent: Result<reqwest::Response, reqwest::Error>) -> Result<Answer, Trouble> {
-    let res = sent.map_err(|e| Trouble::Retry(format!("MyInvois: {}", crate::net::why(e))))?;
+    let res = sent.map_err(|e| {
+        let trouble = if e.is_connect() { Trouble::Unsent } else { Trouble::Retry };
+        trouble(format!("MyInvois: {}", crate::net::why(e)))
+    })?;
     let status = res.status().as_u16();
-    let after = res.headers().get("Retry-After").and_then(|v| v.to_str().ok()?.trim().parse().ok());
-    let retry_after = after.map(|s: u64| Duration::from_secs(s.clamp(1, 900)));
+    let retry_after = crate::net::retry_after(&res);
     let body = crate::net::capped(res, 4 << 20).await.map_err(|e| Trouble::Retry(format!("MyInvois: {e}")))?;
     match status {
         429 => Err(Trouble::Wait(retry_after.unwrap_or(Duration::from_secs(60)))),
@@ -204,9 +218,13 @@ impl Client<'_> {
 
     async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Answer, Trouble> {
         let http = self.st.http.client().map_err(Trouble::Fail)?;
+        let token = self.token().await.map_err(|e| match e {
+            Trouble::Retry(why) => Trouble::Unsent(why),
+            e => e,
+        })?;
         let mut req = http
             .request(method, format!("{}/api/v1.0/{path}", self.connection.api))
-            .bearer_auth(self.token().await?)
+            .bearer_auth(token)
             .header("Accept", "application/json")
             .header("Accept-Language", "en");
         if let Some(body) = &body {
@@ -381,18 +399,27 @@ async fn step(st: &AppState, job: &Job) -> Result<Outcome, Trouble> {
     let connection =
         st.cfg.myinvois.as_ref().ok_or_else(|| Trouble::Retry("this worker has no MyInvois connection".into()))?;
     let client = Client { st, connection, tax_id: &row.tax_id };
-    match (row.state.as_str(), &row.cancel_reason) {
+    let outcome = match (row.state.as_str(), &row.cancel_reason) {
         ("valid", Some(reason)) => cancel(&client, job, &row, reason).await,
         ("queued", _) if row.document_state == "validated" => submit(&client, job, &row).await,
         ("submitted", _) => poll(&client, job, &row).await,
-        _ => Ok(Outcome::Done),
+        _ => return Ok(Outcome::Done),
+    };
+    // It lets us in for one taxpayer at a time.
+    let who = format!("myinvois:{}", row.tax_id);
+    if matches!(outcome, Ok(Outcome::Done | Outcome::NotYet(_))) {
+        crate::jobs::answers(st, &who).await;
+    }
+    match outcome {
+        Err(Trouble::Retry(why) | Trouble::Unsent(why)) => Ok(Outcome::Unanswered { who, why, after: Duration::ZERO }),
+        outcome => outcome,
     }
 }
 
 async fn submit(client: &Client<'_>, job: &Job, row: &Row) -> Result<Outcome, Trouble> {
     let (st, id) = (client.st, job.ref_id);
     let number = row.number.as_deref().unwrap_or_default();
-    let open = |b: &[u8]| st.vault.open_string(&context(id), b).map_err(|e| Trouble::Fail(e.to_string()));
+    let open = |b: &[u8]| st.vault.open_string(&context(id), b).map_err(Trouble::from);
     let mut document = open(&row.document)?;
     if !row.signed {
         let signer =
@@ -420,7 +447,7 @@ async fn submit(client: &Client<'_>, job: &Job, row: &Row) -> Result<Outcome, Tr
         "codeNumber": number,
     }]});
     let a = match client.call(Method::POST, "documentsubmissions/", Some(body)).await {
-        Err(Trouble::Wait(d)) => {
+        Err(e @ (Trouble::Wait(_) | Trouble::Unsent(_))) => {
             // Not taken: the next attempt need not search for it.
             sqlx::query(
                 "UPDATE clearances SET attempts = attempts - 1, attempted_at = CASE WHEN attempts > 1 THEN attempted_at END WHERE document_id = $1",
@@ -428,7 +455,7 @@ async fn submit(client: &Client<'_>, job: &Job, row: &Row) -> Result<Outcome, Tr
             .bind(id)
             .execute(&st.db)
             .await?;
-            return Err(Trouble::Wait(d));
+            return Err(e);
         }
         answer => answer?,
     };
@@ -506,7 +533,7 @@ async fn poll(client: &Client<'_>, job: &Job, row: &Row) -> Result<Outcome, Trou
             let repeat = found.iter().any(|v| v.rule.ends_with("DV302"));
             if let Some(at) = row.attempted_at.filter(|_| repeat) {
                 let document = client.st.vault.open_string(&context(job.ref_id), &row.document);
-                let document = document.map_err(|e| Trouble::Fail(e.to_string()))?;
+                let document = document?;
                 let other = |d: &Value| d["uuid"].as_str() != Some(uuid) && d["status"] != "Invalid";
                 // It compares with what came in the two hours before.
                 return match client.find(job.ref_id, &document, at - time::Duration::hours(2), other).await? {
@@ -622,7 +649,7 @@ async fn reject(st: &AppState, job: &Job, found: Vec<Violation>) -> Result<Outco
 async fn cancel(client: &Client<'_>, job: &Job, row: &Row, reason: &[u8]) -> Result<Outcome, Trouble> {
     let (st, id) = (client.st, job.ref_id);
     let uuid = row.authority_id.as_deref().unwrap_or_default();
-    let reason = st.vault.open_string(&context(id), reason).map_err(|e| Trouble::Fail(e.to_string()))?;
+    let reason = st.vault.open_string(&context(id), reason)?;
     let body = json!({ "status": "cancelled", "reason": reason });
     let a = client.call(Method::PUT, &format!("documents/state/{uuid}/state"), Some(body)).await?;
     let cancelled = |status: &Value| status.as_str().is_some_and(|s| s.eq_ignore_ascii_case("cancelled"));
@@ -663,7 +690,8 @@ pub async fn request_cancel(st: &AppState, client: Uuid, id: Uuid, reason: &str)
     use crate::error::ApiError;
     let mut tx = st.db.begin().await?;
     let state: Option<(Option<String>, bool)> = sqlx::query_as(
-        "SELECT c.state, d.mls_rejected FROM documents d LEFT JOIN clearances c ON c.document_id = d.id
+        "SELECT c.state, d.mls_rejected AND starts_with(d.sender, '0245:')
+           FROM documents d LEFT JOIN clearances c ON c.document_id = d.id
           WHERE d.id = $1 AND d.client_id = $2 FOR UPDATE OF d",
     )
     .bind(id)
@@ -672,7 +700,7 @@ pub async fn request_cancel(st: &AppState, client: Uuid, id: Uuid, reason: &str)
     .await?;
     match state.ok_or_else(ApiError::not_found)? {
         (Some(s), _) if s == "valid" => {}
-        // `pipeline::cancel_refused` has done it and its answer was lost, or the refusal alone was enough.
+        // Slovakia: `pipeline::cancel_refused` has done it and its answer was lost, or the refusal alone was enough.
         (None, true) => {
             return Err(ApiError::conflict(
                 "it is cancelled already: the receiver refused it, and any report of it is being taken back (its fta_state)",

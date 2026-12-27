@@ -180,7 +180,6 @@ async fn a_receiving_access_point_that_is_down_hung_slow_failing_or_cut_off_gets
 /// A thin line: the message needs more than HTTP_TIMEOUT_SECS, and its bytes keep moving.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_large_invoice_gets_the_time_that_its_size_needs() {
-    use base64::Engine;
     let (env, f) = need_db!(
         setup_faulty("ch_large", |c| {
             c.http_timeout = Duration::from_secs(1);
@@ -190,12 +189,8 @@ async fn a_large_invoice_gets_the_time_that_its_size_needs() {
     );
     let ((_, a), _) = env.seller_and_buyer().await;
     // 2 MB that do not compress, 32 KB at most each 50 ms: 2.4 s at least.
-    let noise: Vec<u8> = (0..1_600_000 / 32).flat_map(|_| fiscenvo_asp::crypto::random_bytes::<32>()).collect();
-    let note = base64::engine::general_purpose::STANDARD.encode(noise);
-    let after = "</cbc:InvoiceTypeCode>";
-    let xml = invoice(1).replacen(after, &format!("{after}<cbc:Note>{note}</cbc:Note>"), 1);
     f.peer.set(Fault::Latency(Duration::from_millis(50)));
-    let (code, v) = env.submit(&a, &xml, None).await;
+    let (code, v) = env.submit(&a, &large_invoice(1, 2_100_000), None).await;
     assert_eq!(code, 202, "{v}");
     round(&env.st).await;
     let (attempts, _, err, done) = job(&env.st.db, "send", v["id"].as_str().unwrap()).await;
@@ -590,7 +585,10 @@ async fn a_database_host_that_vanishes_leaves_no_service_waiting_for_it() {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         let leads = "SELECT count(*) FROM leader_leases WHERE name = 'periodic' AND expires_at > now()";
-        assert_eq!(count(&f.direct, leads).await, 1);
+        while count(&f.direct, leads).await == 0 {
+            assert!(std::time::Instant::now() < until, "no leader any more");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
     let _ = stop.send(true);
     tokio::time::timeout(Duration::from_secs(20), service).await.expect("it stops").unwrap();

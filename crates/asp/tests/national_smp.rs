@@ -361,9 +361,15 @@ async fn what_arrives_while_a_national_smp_publishes_or_removes_a_participant_is
     let id = env.registered(client, value).await;
     let peer = peppol::testpki::self_signed_credentials("POP000222");
     let (document_type, process) = SLOVAK.spec().document_type(fiscenvo_asp::ubl::Kind::Invoice, false).unwrap();
-    for (status, taken) in
-        [("pending", true), ("registered", true), ("deleting", true), ("unverified", false), ("deleted", false)]
-    {
+    for (status, taken) in [
+        ("pending", true),
+        ("failed", true),
+        ("registered", true),
+        ("deleting", true),
+        ("delete_failed", true),
+        ("unverified", false),
+        ("deleted", false),
+    ] {
         sqlx::query("UPDATE participants SET status = $2, specifications = '{bis-billing-3}' WHERE id = $1")
             .bind(id)
             .bind(status)

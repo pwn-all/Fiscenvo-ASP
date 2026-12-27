@@ -113,8 +113,7 @@ async fn call(
     let res = req.send().await.map_err(|e| unanswered(format!("IRAS: {}", crate::net::why(e))))?;
     let status = res.status().as_u16();
     if matches!(status, 429 | 503) {
-        let after = res.headers().get("Retry-After").and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok());
-        return Err((format!("IRAS answered {status}"), after.map(|s| Duration::from_secs(s.min(3600)))));
+        return Err((format!("IRAS answered {status}"), crate::net::retry_after(&res)));
     }
     let body = crate::net::capped(res, 1 << 20).await.map_err(|e| unanswered(format!("IRAS: {e}")))?;
     Ok((status, serde_json::from_slice(&body).unwrap_or(Value::Null)))

@@ -106,6 +106,19 @@ pub fn why(e: reqwest::Error) -> String {
     text
 }
 
+/// How long a server that is busy asks to be left alone (RFC 9110 section 10.2.3: seconds, or a date), an hour at most.
+pub fn retry_after(r: &reqwest::Response) -> Option<Duration> {
+    asked(r.headers().get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim())
+}
+
+fn asked(value: &str) -> Option<Duration> {
+    let secs = value.parse::<u64>().ok().or_else(|| {
+        let at = time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc2822).ok()?;
+        u64::try_from((at - time::OffsetDateTime::now_utc()).whole_seconds()).ok()
+    })?;
+    Some(Duration::from_secs(secs.clamp(1, 3600)))
+}
+
 tokio::task_local! {
     /// Set while the service acts for a sandbox account (its API requests and its jobs).
     static SANDBOX: ();
@@ -182,6 +195,19 @@ pub async fn capped(mut res: reqwest::Response, max: usize) -> Result<Vec<u8>, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_busy_server_says_when_to_come_back_in_seconds_or_as_a_date() {
+        let secs = |value| asked(value).map(|d| d.as_secs());
+        assert_eq!([secs("120"), secs("0"), secs("86400")], [Some(120), Some(1), Some(3600)]);
+        let http = time::macros::format_description!(
+            "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT"
+        );
+        let [past, future] =
+            [-30, 30].map(|m| (time::OffsetDateTime::now_utc() + time::Duration::minutes(m)).format(&http).unwrap());
+        assert!((1700..=1800).contains(&secs(&future).unwrap()));
+        assert_eq!([secs(&past), secs("soon"), secs("")], [None; 3]);
+    }
 
     #[tokio::test]
     async fn the_peppol_client_is_out_of_reach_inside_a_sandbox_scope() {

@@ -7,7 +7,6 @@ use std::time::Duration;
 use peppol::sbdh::Id;
 use peppol::xml::{Document, Kind, NodeId, esc, esc_attr};
 
-use crate::cache::Entry;
 use crate::transport::{self, Lookup, SendError};
 use crate::{AppState, net};
 
@@ -183,12 +182,9 @@ fn our_smp(st: &AppState) -> Option<reqwest::Url> {
     st.cfg.smp_public_url.as_deref().and_then(|url| reqwest::Url::parse(url.trim_end_matches('/')).ok())
 }
 
-/// Where [`check`] leaves the number that it found (`metrics::queue` reads it).
-pub const UNPUBLISHED: &str = "sml_unpublished";
-
 /// Once a day: does the SML's DNS name our SMP for each participant that we registered there? From 17 November to 8 December
 /// 2026 it confirmed registrations and did not publish some of them: their senders were told "not registered", and nobody
-/// here heard of it. A DNS that does not answer says nothing about a participant.
+/// here heard of it. A DNS that does not answer says nothing about a participant: what the last look found stands.
 /// shortcut: 20 a second and half an hour a day, about 36 000 participants (the other periodic tasks wait meanwhile);
 /// with more of them go on the next day where this one stopped.
 pub async fn check(st: &AppState) -> Result<(), sqlx::Error> {
@@ -197,7 +193,7 @@ pub async fn check(st: &AppState) -> Result<(), sqlx::Error> {
         return Ok(());
     };
     let started = std::time::Instant::now();
-    let (mut last, mut found) = (String::new(), 0);
+    let (mut last, mut silent_in_a_row) = (String::new(), 0);
     loop {
         // (DNS needs some minutes to show a new one.)
         let page: Vec<String> = sqlx::query_scalar(
@@ -215,24 +211,36 @@ pub async fn check(st: &AppState) -> Result<(), sqlx::Error> {
             let st = st.clone();
             lookups.spawn(async move { (transport::smp_of(&st, &Id::participant(&value)).await, value) });
         }
-        let (asked, mut silent) = (lookups.len(), 0);
+        let (mut fine, mut missing) = (vec![], vec![]);
         while let Some(looked_up) = lookups.join_next().await {
             let Ok((shown, participant)) = looked_up else { continue };
+            if shown.as_ref().is_err_and(SendError::is_passing) {
+                silent_in_a_row += 1;
+                continue;
+            }
+            silent_in_a_row = 0;
             let shows = match shown {
-                Ok(Some(url)) if reqwest::Url::parse(&url).is_ok_and(|url| url == ours) => continue,
-                Err(SendError::Transient(_)) => {
-                    silent += 1;
+                Ok(Some(url)) if reqwest::Url::parse(&url).is_ok_and(|url| url == ours) => {
+                    fine.push(participant);
                     continue;
                 }
                 Ok(shown) => shown.unwrap_or_else(|| "no SMP".into()),
                 Err(e) => e.to_string(),
             };
-            found += 1;
             tracing::error!(participant, shows, "registered here, and the SML's DNS does not name our SMP for it");
+            missing.push(participant);
         }
-        if asked > 0 && silent == asked {
-            tracing::warn!("the SML's DNS does not answer; our registrations are checked again tomorrow");
-            return Ok(());
+        sqlx::query(
+            "UPDATE participants SET unpublished = value = ANY($2) WHERE status = 'registered' AND unpublished <> (value = ANY($2))
+                AND (value = ANY($1) OR value = ANY($2))",
+        )
+        .bind(&fine)
+        .bind(&missing)
+        .execute(&st.db)
+        .await?;
+        if silent_in_a_row >= 3 * PAGE {
+            tracing::warn!(last, "the SML's DNS does not answer; the rest of our registrations is checked tomorrow");
+            break;
         }
         if started.elapsed() > Duration::from_secs(1800) {
             tracing::warn!(last, "not every registration was compared with the SML's DNS today");
@@ -242,8 +250,6 @@ pub async fn check(st: &AppState) -> Result<(), sqlx::Error> {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
-    let until = crate::now_secs() + 3 * 86_400;
-    st.cache.put(&st.db, UNPUBLISHED, Entry::new(found.to_string().into_bytes(), until, until)).await;
     Ok(())
 }
 

@@ -1017,6 +1017,27 @@ async fn no_trouble_on_the_line_to_myinvois_loses_or_doubles_an_invoice() {
     assert_eq!(env.count("SELECT count(*) FROM documents WHERE direction = 'inbound'").await, ids.len() as i64);
 }
 
+/// What never got there is not looked for afterwards: hundreds may wait, and a search takes five seconds a page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_outage_that_nothing_got_through_costs_no_search() {
+    let (mut env, irbm, key) = need_db!(malaysia("my_outage").await);
+    let line = line_to_myinvois(&mut env).await;
+    line.set(Fault::Down);
+    for n in 1..=3 {
+        assert_eq!(env.submit(&key, &malaysian(n), None).await.0, 202);
+    }
+    for _ in 0..3 {
+        env.run_jobs().await;
+    }
+    let never_there = "SELECT count(*) FROM clearances WHERE attempted_at IS NULL AND attempts = 0 AND signed";
+    assert_eq!(env.count(never_there).await, 3);
+    line.set(Fault::None);
+    let sent = "SELECT count(*) FROM documents WHERE direction = 'outbound' AND state = 'sent'";
+    env.until("sent", async || env.count(sent).await == 3).await;
+    let a = irbm.lock().unwrap();
+    assert!(a.documents.len() == 3 && !a.calls.iter().any(|c| c == "search"), "{:?}", a.calls);
+}
+
 /// Three workers, and a MyInvois that takes a few requests a second and loses some answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn three_workers_at_once_and_a_busy_myinvois_make_one_valid_document_of_each_invoice() {
@@ -1121,14 +1142,16 @@ async fn a_busy_or_misconfigured_myinvois_is_waited_for_or_told() {
     for n in [4, 5] {
         own.push(env.submit(&key, &malaysian(n), None).await.1["id"].as_str().unwrap().to_string());
     }
-    let due = async |id: &str| -> bool {
-        sqlx::query_scalar("SELECT run_at <= now() FROM jobs WHERE kind = 'clear' AND ref_id = $1::uuid")
+    let woken = async |id: &str| -> i16 {
+        sqlx::query_scalar("SELECT woken FROM jobs WHERE kind = 'clear' AND ref_id = $1::uuid")
             .bind(id)
             .fetch_one(&env.st.db)
             .await
             .unwrap()
     };
-    let wait = "UPDATE jobs SET attempts = 1, lease = gen_random_uuid(), run_at = now() + interval '1 hour' WHERE kind = 'clear' AND done_at IS NULL";
+    let wait = "UPDATE jobs SET attempts = 1, wake_from = now(), run_at = now() + interval '1 hour',
+                       waits_for = (SELECT 'myinvois:' || c.tax_id FROM clearances c WHERE c.document_id = ref_id)
+                 WHERE kind = 'clear' AND done_at IS NULL";
     sqlx::query(wait).execute(&env.st.db).await.unwrap();
     while env.doc(&key, &own[0]).await["clearance"]["state"] != "valid" {
         sqlx::query("UPDATE jobs SET run_at = now() WHERE kind = 'clear' AND ref_id = $1::uuid")
@@ -1138,7 +1161,21 @@ async fn a_busy_or_misconfigured_myinvois_is_waited_for_or_told() {
             .unwrap();
         fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
     }
-    assert_eq!((due(&own[1]).await, due(v["id"].as_str().unwrap()).await), (true, false));
+    assert_eq!((woken(&own[1]).await, woken(v["id"].as_str().unwrap()).await), (1, 0));
+}
+
+/// ARCHIVE_KEYS rotated one replica after the other: the one without the new key leaves the document to the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_without_the_new_archive_key_fails_no_clearance() {
+    let (env, _, key) = need_db!(malaysia("my_keys").await);
+    let (_, v) = env.submit(&key, &malaysian(1), None).await;
+    let id = v["id"].as_str().unwrap();
+    let cfg = fiscenvo_asp::config::Config { archive_keys: vec![("other".into(), [7; 32])], ..(*env.st.cfg).clone() };
+    fiscenvo_asp::jobs::run_due(&AppState::with_pool(cfg, env.st.db.clone()).unwrap()).await.unwrap();
+    let waits =
+        "SELECT count(*) FROM jobs WHERE kind = 'clear' AND done_at IS NULL AND last_error LIKE '%ARCHIVE_KEYS%'";
+    assert_eq!(env.count(waits).await, 1);
+    env.until("sent", async || env.doc(&key, id).await["state"] == "sent").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -374,6 +374,15 @@ async fn an_smp_that_is_down_hung_failing_or_cut_off_delays_sending_and_never_fa
         assert!(err.contains("SMP"), "{what}: {err}");
         ids.push(id);
     }
+    // What goes to receivers at other SMPs meanwhile says nothing about this one, and costs the waiting ones nothing.
+    env.waited_for_hours().await;
+    let (kc, elsewhere) = (env.client("Desert Foods", ALL).await.0, "0235:1000000099");
+    env.registered(kc, elsewhere).await;
+    net.zone.lock().unwrap().insert(bdxl(elsewhere), net.smp_url.clone());
+    assert_eq!(env.submit(&ka, &invoice_to(19, elsewhere), None).await.0, 202);
+    fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+    let untouched = "SELECT count(*) FROM jobs WHERE kind = 'send' AND done_at IS NULL AND attempts = 1 AND woken = 0 AND run_at > now()";
+    assert_eq!(env.count(untouched).await, ids.len() as i64);
     // It is back: the first that is found brings the others, which never got as far as an access point, hours before their
     // own next attempts.
     smp.set(Fault::None);

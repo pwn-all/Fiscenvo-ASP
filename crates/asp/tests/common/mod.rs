@@ -476,6 +476,13 @@ impl Env {
         jobs::run_due(&self.st).await.unwrap();
     }
 
+    /// As if the last attempts of the jobs that wait for somebody were hours ago: they go as soon as that one answers.
+    pub async fn waited_for_hours(&self) {
+        let later = "UPDATE jobs SET wake_from = now(), run_at = now() + CASE WHEN waits_for IS NULL THEN '0' ELSE '5 hours' END::interval
+                      WHERE done_at IS NULL AND wake_from IS NOT NULL";
+        sqlx::query(later).execute(&self.st.db).await.unwrap();
+    }
+
     pub async fn doc(&self, key: &str, id: &str) -> Value {
         self.get(key, &format!("/v1/documents/{id}")).await.1
     }
@@ -644,6 +651,15 @@ pub async fn op(env: &Env, cmd: &str, args: &[&str]) -> String {
 }
 
 /// The fixture invoice to `receiver` (a participant id) with a fresh UUID and number `n`.
+/// An invoice with a note of `bytes` bytes that do not compress.
+pub fn large_invoice(n: u32, bytes: usize) -> String {
+    use base64::Engine;
+    let noise: Vec<u8> = (0..bytes / 4 * 3 / 32).flat_map(|_| fiscenvo_asp::crypto::random_bytes::<32>()).collect();
+    let note = base64::engine::general_purpose::STANDARD.encode(noise);
+    let after = "</cbc:InvoiceTypeCode>";
+    invoice(n).replacen(after, &format!("{after}<cbc:Note>{note}</cbc:Note>"), 1)
+}
+
 pub fn invoice_to(n: u32, receiver: &str) -> String {
     let (scheme, value) = receiver.split_once(':').unwrap();
     invoice(n).replace(

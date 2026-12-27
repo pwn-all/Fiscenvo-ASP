@@ -179,12 +179,11 @@ pub async fn queue(db: &PgPool, fta_deadline: std::time::Duration, mls_deadline:
                      WHERE direction = 'inbound' AND mls_required AND mls_sent_at IS NULL
                        AND NOT sandbox AND created_at < now() - make_interval(secs => $2)
                  ) mls_overdue),
-                coalesce((SELECT convert_from(value, 'UTF8')::bigint FROM shared_cache WHERE key = $3 AND expires_at > now()), 0)
+                (SELECT count(*) FROM participants WHERE unpublished AND status = 'registered')
          FROM jobs WHERE done_at IS NULL",
     )
     .bind(fta_deadline.as_secs_f64())
     .bind(mls_deadline.as_secs_f64())
-    .bind(crate::sml::UNPUBLISHED)
     .fetch_one(db)
     .await;
     let (

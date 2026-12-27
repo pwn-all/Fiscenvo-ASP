@@ -193,6 +193,25 @@ async fn three_hundred_and_fifty_milliseconds_there_and_back_cost_time_and_no_re
     assert_eq!(w.metrics.jobs_retried.load(Ordering::Relaxed), 0, "nothing takes the distance for a failure");
 }
 
+/// 2 Mbit/s: an invoice of 4 MB is 15 s on its way, three times as long as the receiver may take to answer a small one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs scripts/chaos.sh (Docker)"]
+async fn a_large_invoice_crosses_a_thin_line_at_the_first_attempt() {
+    let (env, line) = need_db!(far_away("dk_thin", Duration::from_secs(5)).await);
+    let ((_, a), _) = env.seller_and_buyer().await;
+    line.weather("rate 2mbit delay 40ms");
+    let sent = std::time::Instant::now();
+    let (code, v) = env.submit(&a, &large_invoice(1, 4_000_000), None).await;
+    assert_eq!(code, 202, "{v}");
+    eprintln!("submitted over the same line in {:?}", sent.elapsed());
+    let (stop, task, w) = worker(&env).await;
+    settled(&env, 1, 120).await;
+    let _ = stop.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(20), task).await;
+    assert!(sent.elapsed() > Duration::from_secs(20), "the line was as thin as that: {:?}", sent.elapsed());
+    assert_eq!(w.metrics.jobs_retried.load(Ordering::Relaxed), 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs scripts/chaos.sh (Docker)"]
 async fn packets_lost_late_doubled_and_out_of_order_lose_and_double_no_document() {
