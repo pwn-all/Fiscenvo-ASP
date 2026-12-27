@@ -595,7 +595,8 @@ idempotent so that the outcome is exactly once:
   idempotent), never a registration the partner is not told about;
 * what a job records before sending (the access point it sends to) is written under the same lease check, so a
   worker that lost its lease cannot overwrite it; a receiver's signed refusal is recorded by message when it
-  arrives (`peer_refusals`), so a later EBMS:4001 after a refusal is never taken as delivery;
+  arrives (`peer_refusals`; while the database is away, as soon as it is back), so a later EBMS:4001 after a refusal is never
+  taken as delivery;
 * an object uploaded for a row (a document, a receipt) is deleted again only when the row surely was not stored:
   after an error from COMMIT it stays (an orphan at worst), never the only copy of a stored document.
 
