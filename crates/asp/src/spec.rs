@@ -188,8 +188,8 @@ pub fn not_enabled(u: &Ubl, enabled: &[&'static Spec]) -> Violation {
 }
 
 /// What this service checks itself in a document of another specification than PINT AE, before the official
-/// artefacts: the document type exists, the process is its own, and nobody sells or
-/// issues with it whose country has its own.
+/// artefacts: the document type exists, the process is its own, the issue date is of the common era (the XSD knows
+/// earlier ones), and nobody sells or issues with it whose country has its own.
 pub fn check(spec: &Spec, u: &Ubl) -> Vec<Violation> {
     let mut v = Vec::new();
     match spec.document_type(u.kind, u.self_billed) {
@@ -198,6 +198,9 @@ pub fn check(spec: &Spec, u: &Ubl) -> Vec<Violation> {
             v.push(fatal("asp-process", format!("The ProfileID of {} is {}", spec.name, process.value)))
         }
         Some(_) => {}
+    }
+    if u.issue_date.starts_with('-') {
+        v.push(fatal("asp-issue-date", format!("The issue date {} is before the common era", u.issue_date)));
     }
     let own = |p: &ubl::Party| {
         p.endpoint.as_deref().and_then(crate::corner5::of).filter(|a| a.specification.is_some_and(|s| s != spec.name))

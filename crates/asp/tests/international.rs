@@ -241,6 +241,21 @@ async fn the_official_rules_decide_or_nothing_is_stored() {
     assert!(verdict.unwrap_err().0.contains("are not loaded"));
 }
 
+/// An answer's `issue_date` is a date, though the official rules of XRechnung and NLCIUS take whatever the XSD does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_issue_date_is_answered_and_found_without_its_time_zone() {
+    let env = need_db!(setup_with("intl_issue_date", international().await).await);
+    let (_, key) = everyone(&env).await;
+    let zoned = bis_invoice(1, NO_SELLER, AT_BUYER).replace("</cbc:IssueDate>", "+01:00</cbc:IssueDate>");
+    let (code, v) = env.submit(&key, &zoned, None).await;
+    assert_eq!((code, v["issue_date"].as_str()), (202, Some("2026-12-15")), "{v}");
+    let (_, v) = env.get(&key, "/v1/documents?issued_from=2026-12-15&issued_to=2026-12-15").await;
+    assert_eq!(v["items"].as_array().unwrap().len(), 1, "{v}");
+    let before_christ = bis_invoice(2, NO_SELLER, AT_BUYER).replace("<cbc:IssueDate>", "<cbc:IssueDate>-");
+    let (code, v) = env.submit(&key, &before_christ, None).await;
+    assert_eq!((code, v["errors"][0]["rule"].as_str()), (422, Some("asp-issue-date")), "{v}");
+}
+
 /// A sandbox account tries the other specifications as a real one would.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sandbox_account_exchanges_other_specifications() {

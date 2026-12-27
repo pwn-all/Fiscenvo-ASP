@@ -739,6 +739,8 @@ pub async fn validate(st: &AppState, xml: &str) -> Result<Result<Ubl, Vec<Violat
         }
         if violations.is_empty() {
             u.pint_version = version;
+            // The day alone, as the API answers and filters: XRechnung and NLCIUS let a date name its time zone.
+            u.issue_date.truncate(10);
             return Ok(Ok(u));
         }
         first.get_or_insert(violations);
