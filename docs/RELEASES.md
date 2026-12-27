@@ -106,12 +106,13 @@ Each command must exit 0. With `--format json --jq '.[0].verificationResult.sign
 - `[workspace.package].version` in [`Cargo.toml`](../Cargo.toml) is the single source of truth; every crate
   inherits it via `version.workspace = true`, and every binary prints it on `--version`.
 - Release tags are `v<version>` (for example `v2.0.0`). The release workflow refuses to publish if the tag
-  does not match `Cargo.toml`, if this file has no matching section under **Release notes**, or if `ci.yml` has not passed
-  for the tag's commit within an hour.
+  does not match `Cargo.toml`, if this file has no matching section under **Release notes**, if `ci.yml` has not passed
+  for the tag's commit within an hour, or if the tag was moved or deleted meanwhile.
 - Pre-releases (versions containing `-`) are marked as GitHub Pre-releases and publish only the versioned image
   tag (`:<version>`), never `:latest`.
 - Stable releases (no `-`) publish as full GitHub Releases; `:latest` and GitHub's "Latest" release marker advance
-  only when the version is at or above the highest existing stable semver tag.
+  only when the version is at or above the highest existing stable semver tag. Delete the tag of a release that never came
+  out: it would hold both back.
 - Schema migrations are additive; run `fiscenvo-asp migrate` before rolling the services to a new release
   ([DEPLOYMENT.md](DEPLOYMENT.md)). When upgrading from a release older than migration 0021, drain workers older
   than migration 0021 before running `migrate` so legacy workers do not record refusals into `jobs.peer_refused`

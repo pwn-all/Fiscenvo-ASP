@@ -5,15 +5,16 @@
 set -euo pipefail
 stop() { echo "::error::$1 Nothing is published: run this job again once ci has passed for the commit."; exit 1; }
 for i in $(seq 120); do
-  # "open URL", or "success URL", "failure URL", ... or nothing: no run. When GitHub does not answer, it is asked again.
-  if run=$(gh run list -R "$GITHUB_REPOSITORY" -w ci.yml -e push -c "$1" --json number,status,conclusion,url --jq '
-      map(select(.status != "completed"))[0] // max_by(.number) // empty
-      | (if .status == "completed" then .conclusion else "open" end) + " " + .url'); then
-    case $run in
-      "success "*) echo "ci has passed for $1: ${run#* }"; exit ;;
-      "open "*) echo "waiting for ${run#* }" ;;
-      "") [ "$i" -lt 10 ] || stop "There is no run of the ci workflow for commit $1." ;;
-      *) stop "The ci workflow ended with '${run%% *}' for commit $1: ${run#* }." ;;
+  # A line for each run, the newest first: "in_progress URL", "completed URL success", "completed URL failure", ...
+  # When GitHub does not answer, it is asked again.
+  if runs=$(gh run list -R "$GITHUB_REPOSITORY" -w ci.yml -e push -c "$1" --json number,status,conclusion,url \
+      --jq 'sort_by(-.number)[] | "\(.status) \(.url) \(.conclusion)"'); then
+    read -r status url conclusion <<< "$(grep -v '^completed ' <<< "$runs" || echo "$runs")"
+    case "$status $conclusion" in
+      "completed success") echo "ci has passed for $1: $url"; exit ;;
+      "completed "*) stop "The ci workflow ended with '$conclusion' for commit $1: $url." ;;
+      " ") [ "$i" -lt 10 ] || stop "There is no run of the ci workflow for commit $1." ;;
+      *) echo "waiting for $url" ;;
     esac
   fi
   sleep 30

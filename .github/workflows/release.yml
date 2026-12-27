@@ -36,7 +36,7 @@ jobs:
       label: ${{ steps.id.outputs.label }}
       prerelease: ${{ steps.id.outputs.prerelease }}
       is_latest: ${{ steps.id.outputs.is_latest }}
-      built: ${{ steps.id.outputs.built }}
+      built: ${{ steps.built.outputs.at }}
     steps:
       # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843); detect SHA-256 vs SHA-1 from GITHUB_SHA.
       - name: Check out
@@ -118,7 +118,6 @@ jobs:
             echo "label=$label"
             echo "prerelease=$prerelease"
             echo "is_latest=$is_latest"
-            echo "built=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           } >> "$GITHUB_OUTPUT"
       # Every other job needs this one: nothing of a tag is built, signed or published before.
       - name: Wait until the ci workflow has passed for this commit
@@ -126,6 +125,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: scripts/ci-passed.sh "$GITHUB_SHA"
+      - id: built
+        run: echo "at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
 
   linux:
     name: Linux binaries (${{ matrix.arch }})
@@ -383,6 +384,11 @@ jobs:
             --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
           gh attestation verify "oci://${IMAGE}@${DIGEST}" --repo "$GITHUB_REPOSITORY" \
             --cert-identity "https://github.com/$GITHUB_WORKFLOW_REF"
+      # The wait for ci is long enough to move or delete the tag, and a release cannot be changed once it is out.
+      - name: The tag still names this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF" --jq .sha)" = "$GITHUB_SHA"
       - name: Promote public image tags
         env:
           TOKEN: ${{ github.token }}

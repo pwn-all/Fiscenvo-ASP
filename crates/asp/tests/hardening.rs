@@ -256,6 +256,7 @@ fn no_job_of_a_release_publishes_before_ci_has_passed_for_its_commit() {
     let step = gate.split("\n      - ").find(|s| s.contains("run: scripts/ci-passed.sh \"$GITHUB_SHA\"")).unwrap();
     assert!(step.contains("\n        if: github.event_name == 'push'\n") && !gate.contains("continue-on-error"));
     assert!(gate.contains("actions: read"), "may read the runs of ci");
+    assert!(gate.find("ci-passed.sh") < gate.find("date -u"), "an image's date is that of its build, not of the wait");
     let mut publishing = vec![];
     for (name, body) in jobs.iter().filter(|(_, body)| body.contains(": write")) {
         let needs = body.lines().find_map(|l| l.strip_prefix("    needs: ")).unwrap_or_default();
@@ -298,7 +299,7 @@ fn ci_passed(answers: &str) -> (bool, String, Vec<String>) {
           IFS='|' read -ra answers <<< "$ANSWERS|"
           n=$(wc -l < "$ASKED")
           [ "$n" -le ${#answers[@]} ] || n=${#answers[@]}
-          [ "${answers[n - 1]}" != '!' ] && printf %s "${answers[n - 1]}"
+          [ "${answers[n - 1]}" != '!' ] && printf %b "${answers[n - 1]}"
         }"#;
     std::fs::write(dir.join("stub"), stub).unwrap();
     let out = std::process::Command::new("bash")
@@ -314,21 +315,31 @@ fn ci_passed(answers: &str) -> (bool, String, Vec<String>) {
 
 #[test]
 fn only_a_ci_run_that_passed_lets_a_release_go_on() {
-    let (passed, _, asked) = ci_passed("success https://run/1");
+    let (passed, _, asked) = ci_passed("completed https://run/1 success");
     assert!(passed && asked.len() == 1);
-    for part in ["run list -R owner/name ", " -w ci.yml ", " -e push ", " -c 0123abcd "] {
-        assert!(asked[0].contains(part), "asks for this commit's runs of ci: {}", asked[0]);
+    for part in ["run list -R owner/name ", " -w ci.yml ", " -e push ", " -c 0123abcd ", "sort_by(-.number)"] {
+        assert!(asked[0].contains(part), "asks for this commit's runs of ci, the newest first: {}", asked[0]);
     }
-    let (passed, said, asked) = ci_passed("|open https://run/1|!|open https://run/1|success https://run/1");
-    assert!(passed && asked.len() == 5, "waits for a run to show up and to end, whatever GitHub's trouble: {said}");
+    // The commit's branch and its tag have a run each: none may be open, then the newest decides.
+    let going = [
+        "",
+        "queued https://run/2",
+        "!",
+        "completed https://run/2 success\\nin_progress https://run/1",
+        "in_progress https://run/2\\ncompleted https://run/1 success",
+        "completed https://run/2 success\\ncompleted https://run/1 failure",
+    ];
+    let (passed, said, asked) = ci_passed(&going.join("|"));
+    assert!(passed && asked.len() == going.len(), "waits for a run to show up, for GitHub and for all runs: {said}");
     for conclusion in ["failure", "cancelled", "timed_out", "skipped"] {
-        let (passed, said, asked) = ci_passed(&format!("open https://run/1|{conclusion} https://run/1"));
+        let ended = format!("completed https://run/2 {conclusion}\\ncompleted https://run/1 success");
+        let (passed, said, asked) = ci_passed(&format!("in_progress https://run/2|{ended}"));
         assert!(!passed && asked.len() == 2, "{conclusion}: {said}");
-        assert!(said.contains(&format!("'{conclusion}'")) && said.contains("https://run/1"), "{said}");
+        assert!(said.contains(&format!("'{conclusion}'")) && said.contains("https://run/2"), "{said}");
     }
     let (passed, said, asked) = ci_passed("");
     assert!(!passed && said.contains("There is no run") && asked.len() < 20, "{said}");
-    for never in ["open https://run/1", "!"] {
+    for never in ["in_progress https://run/1", "!"] {
         let (passed, said, _) = ci_passed(never);
         assert!(!passed && said.contains("within an hour"), "{never}: {said}");
     }
@@ -337,12 +348,18 @@ fn only_a_ci_run_that_passed_lets_a_release_go_on() {
 #[test]
 fn a_release_is_signed_attested_and_verified_before_it_is_public() {
     let (_, jobs) = release_workflow();
-    let image =
-        ["cosign sign ", "uses: actions/attest@", "cosign verify ", "gh attestation verify ", "-t \"$IMAGE:$VERSION\""];
+    let image = [
+        "cosign sign ",
+        "uses: actions/attest@",
+        "cosign verify ",
+        "gh attestation verify ",
+        "run: test \"$(gh api \"repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF\" --jq .sha)\" = \"$GITHUB_SHA\"",
+        "-t \"$IMAGE:$VERSION\"",
+    ];
     let files = ["sign-blob ", "verify-blob ", "uses: actions/attest@", "gh attestation verify ", "gh release create "];
-    for (job, steps) in [("image-publish", image), ("release", files)] {
+    for (job, steps) in [("image-publish", &image[..]), ("release", &files[..])] {
         let body = &jobs.iter().find(|(name, _)| name == job).unwrap().1;
-        let at = steps.map(|s| body.find(s).unwrap_or_else(|| panic!("{job}: no {s}")));
+        let at: Vec<_> = steps.iter().map(|s| body.find(s).unwrap_or_else(|| panic!("{job}: no {s}"))).collect();
         assert!(at.is_sorted(), "{job}: {steps:?} in this order, not {at:?}");
     }
 }
@@ -362,6 +379,8 @@ fn every_archive_and_image_has_the_licences_and_its_programs_name_their_crates()
     for file in ["third_party/einvoice-xdm/LICENSES/MIT.txt", "third_party/toolchain.txt"] {
         assert!(texts.contains(&read(file)), "{file}");
     }
+    let of_its_tables = |t: &str| t.starts_with("\nregex-syntax ") && t.contains("UNICODE, INC. LICENSE AGREEMENT");
+    assert!(texts.split(&"=".repeat(80)).any(of_its_tables), "what a crate carries has terms of its own");
 }
 
 #[test]
@@ -371,7 +390,9 @@ fn ci_tests_the_oldest_postgresql_that_is_promised_the_upgrade_and_what_is_relea
     assert!(ci.contains("postgres: [18, 16]") && ci.contains("TEST_POSTGRES: ${{ matrix.postgres }}"));
     assert!(read("scripts/test.sh").contains("postgres:${TEST_POSTGRES:-18}-alpine"));
     assert!(ci.contains("run: scripts/upgrade-test.sh"), "from the last release and back");
-    assert!(ci.contains("gh release view") && ci.contains("cargo audit --file"), "advisories for the newest release");
+    let nightly = ci.split("\n      - ").find(|s| s.contains("gh release view") && s.contains("cargo audit --file"));
+    let when = "if: github.event_name == 'schedule' && !cancelled()";
+    assert!(nightly.unwrap().contains(when), "advisories for the newest release, whatever they say of this commit");
 }
 
 #[test]
