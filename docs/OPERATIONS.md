@@ -299,15 +299,9 @@ openssl x509 -in new.pem -noout -subject -issuer -dates   # your seat ID; the AP
 cmp <(openssl x509 -in new.pem -noout -pubkey) <(openssl pkey -in new.key -pubout) && echo "one pair"
 ```
 
-How the steps below are done:
-
-| | Certificates and keys | Settings of `asp-ap` | "Restart" |
-| --- | --- | --- | --- |
-| systemd | `/etc/fiscenvo-asp/secrets/<service>/`, `root:<user>`, mode `0440` | `/etc/fiscenvo-asp/ap.env` | `systemctl restart asp-ap`, one host after the other, the next when `/readyz` of this one says `ready` |
-| Compose, `prod` | `$ASP_SECRETS_DIR/<service>/`, `root:65532`, mode `0440` | `$ASP_SECRETS_DIR/ap.env` | `docker compose --profile prod up -d --no-deps --force-recreate prod-ap`, with the variables that you start it with |
-| Kubernetes | Secrets | the Deployment | ["On Kubernetes"](#on-kubernetes) |
-
-The all-in-one process (`fiscenvo-asp serve`) stands for every service that is named.
+The commands that change the files and restart the services are at the end: [on hosts](#on-hosts) (systemd, or the `prod` profile of
+Compose) and [on Kubernetes](#on-kubernetes). The all-in-one process (`fiscenvo-asp serve`) stands for every service that is named;
+its files are in `/etc/fiscenvo-asp/secrets/`, its settings in `asp.env`.
 
 ### The SMP certificate
 
@@ -374,14 +368,16 @@ step 2.)
 * **Before step 1, eDelivery partners** without an `own_cert_path`: they know the access point's certificate. Give each of them
   the old files as `own_cert_path` and `own_key_path` in `EDELIVERY_PARTNERS_PATH`, restart `asp-api`, `asp-ap` and `asp-worker`,
   and change them later, on the day agreed on with the partner.
-* **After step 1**, every `asp-ap` is ready and none has logged `PEPPOL_AP_SECOND_CERT_PATH is not used`: it says that of a
-  certificate that is not valid yet. A replica that refuses to start names the reason; the ones before it go on meanwhile.
+* **After step 1**, every `asp-ap` is ready and has logged `PEPPOL_AP_SECOND_CERT_PATH is used` (`RUST_LOG` is `info`, the default).
+  If one says `… is not used`, the new certificate is not valid yet: wait until it is. If one says neither, it holds no second pair,
+  and after step 2 it would refuse every sender that still has the old certificate: a setting is misspelt, or it runs 2.0.0 or
+  older, which knows none. A replica that refuses to start names the reason; the ones before it go on meanwhile.
 * **After step 2**, `GET /v1/lookup` for one of your participants shows the new certificate (`certificate.not_after`; an answer is
   kept for ten minutes, `SMP_LOOKUP_CACHE_SECS`), `asp_certificate_expiry_seconds{certificate="ap"}` has gone up everywhere, and
   a test document that you send arrives. If anything is wrong, go back to the settings of step 1: they open both as well.
-  The operator host and `migrate` have copies of the certificate: replace them too. Then tell the national SMPs, which publish
-  the old one until they hear of the new: `fiscenvo-asp participants-republish` tells Oman's, in Malaysia, Singapore and Slovakia
-  you enter it yourself.
+  The operator host and `migrate` have copies of the certificate, the operator host for Oman's SMP also of the key: replace them
+  too. Then tell the national SMPs, which publish the old one until they hear of the new: `fiscenvo-asp participants-republish`
+  tells Oman's, in Malaysia, Singapore and Slovakia you enter it yourself.
 * **Step 3 when nobody uses the old one any more**: `sum(increase(asp_as4_inbound_second_certificate_total[1d]))` has been 0 for
   a day or two. It counts what other access points encrypted to the second certificate. While it rises, somebody still has the
   old one: a national SMP, or a sender that keeps our SMP's answer for long. After step 3 such a sender gets `EBMS:0102` and has
@@ -389,6 +385,51 @@ step 2.)
 
 An expired second certificate is not used, as if you had taken it away, and stops nothing: `asp_certificate_expiry_seconds` does
 not watch it.
+
+### On hosts
+
+The files are named as in [DEPLOYMENT.md](DEPLOYMENT.md#docker-compose-the-prod-profile). Do a step on one host after the other:
+on the next one when `/readyz` of what you have restarted says `ready`. With systemd, as root:
+
+```sh
+put() { install -o root -g "asp-$1" -m 0440 "$2" "/etc/fiscenvo-asp/secrets/$1/$3"; }   # put <service> <file> <its name there>
+restart() { systemctl restart "${@/#/asp-}"; }
+```
+
+With Compose, as root and with the variables exported that you start it with (`ASP_PROD_ENV_FILE`, `ASP_SECRETS_DIR`, `ASP_IMAGE`):
+
+```sh
+put() { install -o root -g 65532 -m 0440 "$2" "$ASP_SECRETS_DIR/$1/$3"; }
+restart() { docker compose --profile prod up -d --no-deps --force-recreate "${@/#/prod-}"; }
+```
+
+The SMP's in step 4:
+
+```sh
+for s in worker smp; do put $s smp-new.pem smp.pem; put $s smp-new.key smp.key; restart $s; done
+```
+
+The access point's, step 1. Before it add the two settings to `/etc/fiscenvo-asp/ap.env`, or with Compose to
+`$ASP_SECRETS_DIR/ap.env`, where the files are in `/run/secrets/asp/`:
+
+```sh
+# PEPPOL_AP_SECOND_CERT_PATH=/etc/fiscenvo-asp/secrets/ap/ap-second.pem
+# PEPPOL_AP_SECOND_KEY_PATH=/etc/fiscenvo-asp/secrets/ap/ap-second.key
+put ap ap-new.pem ap-second.pem; put ap ap-new.key ap-second.key
+restart ap
+```
+
+Step 2, when every `asp-ap` holds both pairs:
+
+```sh
+put ap ap-old.pem ap-second.pem; put ap ap-old.key ap-second.key
+for s in ap worker; do put $s ap-new.pem ap.pem; put $s ap-new.key ap.key; done   # only these two have the key
+for s in smp api; do put $s ap-new.pem ap.pem; done
+restart ap smp worker api
+```
+
+Step 3, days later, when nobody uses the old one any more: take the two settings out again, `restart ap`, and remove
+`ap-second.pem` and `ap-second.key`.
 
 ### On Kubernetes
 
@@ -407,22 +448,35 @@ ap_secret() {
   kubectl -n fiscenvo-asp create secret generic asp-peppol-ap --type=kubernetes.io/tls "$@" --dry-run=client -o yaml \
     | kubectl -n fiscenvo-asp replace -f -
 }
-finished() { for d in "$@"; do kubectl -n fiscenvo-asp rollout status "deployment/$d" || return; done; }
+finished() {
+  for d in "$@"; do kubectl -n fiscenvo-asp rollout status "deployment/$d" || return; done
+  while kubectl -n fiscenvo-asp get pods | grep Terminating; do sleep 5; done   # the old pods still answer
+}
+```
 
-# Step 1
+Step 1, which ends with a line from each pod:
+
+```sh
 ap_secret --from-file=tls.crt=ap-old.pem --from-file=tls.key=ap-old.key \
   --from-file=second.crt=ap-new.pem --from-file=second.key=ap-new.key
 kubectl -n fiscenvo-asp set env deployment/asp-ap \
   PEPPOL_AP_SECOND_CERT_PATH=/run/secrets/asp/ap/second.crt PEPPOL_AP_SECOND_KEY_PATH=/run/secrets/asp/ap/second.key
 finished asp-ap
+kubectl -n fiscenvo-asp logs -l app.kubernetes.io/name=asp-ap --prefix --tail=-1 | grep 'PEPPOL_AP_SECOND_CERT_PATH is used'
+```
 
-# Step 2
+Step 2:
+
+```sh
 ap_secret --from-file=tls.crt=ap-new.pem --from-file=tls.key=ap-new.key \
   --from-file=second.crt=ap-old.pem --from-file=second.key=ap-old.key
 kubectl -n fiscenvo-asp rollout restart deployment/asp-ap deployment/asp-smp deployment/asp-worker deployment/asp-api
 finished asp-ap asp-smp asp-worker asp-api
+```
 
-# Step 3
+Step 3, days later, when nobody uses the old one any more:
+
+```sh
 kubectl -n fiscenvo-asp set env deployment/asp-ap PEPPOL_AP_SECOND_CERT_PATH- PEPPOL_AP_SECOND_KEY_PATH-
 finished asp-ap
 ap_secret --from-file=tls.crt=ap-new.pem --from-file=tls.key=ap-new.key

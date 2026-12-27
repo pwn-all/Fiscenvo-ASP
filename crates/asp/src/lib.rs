@@ -742,6 +742,9 @@ impl AppState {
         let unused = second.and_then(transport::outside_validity);
         if let Some(why) = &unused {
             tracing::warn!("PEPPOL_AP_SECOND_CERT_PATH is not used: {why}");
+        } else if let Some(cert) = second {
+            // The runbook waits for this line before it goes on: a misspelt setting would say nothing.
+            tracing::info!(serial = cert.serial_decimal(), "PEPPOL_AP_SECOND_CERT_PATH is used");
         }
         // Production refuses development certificates: ours must chain to the configured Peppol CAs.
         if cfg.stage == config::Stage::Production {

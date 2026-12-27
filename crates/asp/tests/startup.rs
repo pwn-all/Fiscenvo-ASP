@@ -276,12 +276,17 @@ async fn serve_answers_until_sigterm_then_drains_and_exits_cleanly() {
     };
     let f = Files::new();
     let smp_port = common::free_port();
+    let (second, second_key) = peppol::testpki::self_signed("POP000001");
+    std::fs::write(f.path("second.pem"), second).unwrap();
+    std::fs::write(f.path("second.key"), second_key).unwrap();
     let mut env = test_stage(&f, &db);
     env.extend([
         ("SMP_ADDR", format!("127.0.0.1:{smp_port}")),
         ("SMP_PUBLIC_URL", format!("http://127.0.0.1:{smp_port}")),
         ("SMP_CERT_PATH", f.path("smp.pem")),
         ("SMP_KEY_PATH", f.path("smp.key")),
+        ("PEPPOL_AP_SECOND_CERT_PATH", f.path("second.pem")),
+        ("PEPPOL_AP_SECOND_KEY_PATH", f.path("second.key")),
     ]);
     let addr = |k: &str| env.iter().find(|(n, _)| *n == k).unwrap().1.clone();
     let (api, ap, ops) = (addr("API_ADDR"), addr("AP_ADDR"), addr("OPS_ADDR"));
@@ -333,6 +338,7 @@ async fn serve_answers_until_sigterm_then_drains_and_exits_cleanly() {
     let log = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "exit {:?}: {log}", out.status);
     assert!(log.contains("listening") && log.contains("\"stopped\""), "{log}");
+    assert!(log.contains("PEPPOL_AP_SECOND_CERT_PATH is used"), "docs/OPERATIONS.md waits for it: {log}");
     assert!(http.get(format!("http://{api}/healthz")).send().await.is_err(), "the listener is closed");
 }
 
