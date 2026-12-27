@@ -118,6 +118,8 @@ pub struct Queue {
     pub ready: i64,
     pub running: i64,
     pub oldest_ready_secs: f64,
+    /// Age of the oldest open job that carries a document or its report, waiting ones included.
+    pub oldest_document_secs: f64,
     pub dead_7d: i64,
     /// Days until the first partitioned table runs out of partitions.
     pub partitions_ahead_days: f64,
@@ -128,12 +130,14 @@ pub struct Queue {
 }
 
 pub async fn queue(db: &PgPool, fta_deadline: std::time::Duration, mls_deadline: std::time::Duration) -> Option<Queue> {
-    let r: Result<(i64, i64, i64, f64, i64, f64, i64, i64), _> = sqlx::query_as(
+    let r: Result<(i64, i64, i64, f64, f64, i64, f64, i64, i64), _> = sqlx::query_as(
         "SELECT count(*),
                 count(*) FILTER (WHERE run_at <= now() AND attempts < max_attempts AND (locked_until IS NULL OR locked_until < now())),
                 count(*) FILTER (WHERE locked_until >= now()),
                 coalesce(extract(epoch FROM now() - min(run_at) FILTER (WHERE run_at <= now() AND attempts < max_attempts
                     AND (locked_until IS NULL OR locked_until < now())))::float8, 0),
+                coalesce(extract(epoch FROM now() - min(created_at)
+                    FILTER (WHERE kind IN ('send', 'clear', 'report', 'iras')))::float8, 0),
                 (SELECT count(*) FROM jobs WHERE done_at > now() - interval '7 days' AND last_error IS NOT NULL),
                 (SELECT coalesce(min(extract(epoch FROM upper - now()) / 86400), 0)::float8
                  FROM (SELECT max(upper_bound) AS upper FROM asp_partitions GROUP BY parent) t),
@@ -177,8 +181,27 @@ pub async fn queue(db: &PgPool, fta_deadline: std::time::Duration, mls_deadline:
     .bind(mls_deadline.as_secs_f64())
     .fetch_one(db)
     .await;
-    r.ok().map(|(open, ready, running, oldest_ready_secs, dead_7d, partitions_ahead_days, fta_overdue, mls_overdue)| {
-        Queue { open, ready, running, oldest_ready_secs, dead_7d, partitions_ahead_days, fta_overdue, mls_overdue }
+    let (
+        open,
+        ready,
+        running,
+        oldest_ready_secs,
+        oldest_document_secs,
+        dead_7d,
+        partitions_ahead_days,
+        fta_overdue,
+        mls_overdue,
+    ) = r.ok()?;
+    Some(Queue {
+        open,
+        ready,
+        running,
+        oldest_ready_secs,
+        oldest_document_secs,
+        dead_7d,
+        partitions_ahead_days,
+        fta_overdue,
+        mls_overdue,
     })
 }
 
@@ -273,6 +296,11 @@ impl Metrics {
                 ("asp_jobs_ready", "Jobs that could run now (queue depth for autoscaling)", q.ready as f64),
                 ("asp_jobs_running", "Jobs held under a live lease", q.running as f64),
                 ("asp_jobs_oldest_ready_seconds", "Age of the oldest job that could run now", q.oldest_ready_secs),
+                (
+                    "asp_documents_oldest_open_seconds",
+                    "Age of the oldest document or report still to be sent, cleared or reported (waiting ones too)",
+                    q.oldest_document_secs,
+                ),
                 ("asp_jobs_dead", "Jobs that ran out of attempts in the last 7 days", q.dead_7d as f64),
                 (
                     "asp_partitions_ahead_days",

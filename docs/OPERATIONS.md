@@ -349,7 +349,8 @@ the region per client in the contract.
   OCSP, by CRL, soft-failed; latency histograms (`asp_validate_seconds`, `asp_as4_build_seconds`,
   `asp_as4_send_seconds`, `asp_as4_receive_seconds`, `asp_job_seconds{kind}`). Workers add the cluster-wide queue:
   `asp_jobs_due`, `asp_jobs_ready`, `asp_jobs_running`, `asp_jobs_oldest_ready_seconds`, `asp_jobs_dead`,
-  `asp_partitions_ahead_days`, `asp_fta_reports_overdue`, `asp_mls_overdue` (take the max across workers, not the
+  `asp_documents_oldest_open_seconds` (the oldest document or report still to be sent, cleared or reported, also while it only
+  waits), `asp_partitions_ahead_days`, `asp_fta_reports_overdue`, `asp_mls_overdue` (take the max across workers, not the
   sum). Every listener
   counts `asp_connections_refused_total` and `asp_slow_clients_cut_total`; `asp_documents_late_total` counts
   submissions after the 14-Business-Day transmission deadline. Sandbox documents count in none of the document
@@ -361,7 +362,8 @@ the region per client in the contract.
 * Ready-made rules: `deploy/prometheus/alerts.yml` (every metric they read is exported; a test checks it).
   `AspNotReady` matches scrape jobs named `asp-*` or, for pods found by their annotations, the pod label
   `app_kubernetes_io_name` (keep the usual `labelmap` of `__meta_kubernetes_pod_label_(.+)`).
-* Alert on: `asp_jobs_dead > 0`; `asp_jobs_oldest_ready_seconds > 300` (workers too few or stuck); `sum(asp_leader)
+* Alert on: `asp_jobs_dead > 0`; `asp_jobs_oldest_ready_seconds > 300` (workers too few or stuck);
+  `asp_documents_oldest_open_seconds > 86400` (Incidents, "A document waits for more than a day"); `sum(asp_leader)
   != 1` for 5 minutes; `asp_job_lease_expiries_total` rising (workers dying); `asp_as4_send_failed_total` rising;
   `asp_revocation_soft_failed_total > 0` in production (should be impossible); `fta_state = failed` documents;
   `asp_fta_reports_overdue > 0` (pending TDD submissions or withdrawals not delivered to corner 5 within `FTA_REPORTING_DEADLINE_MINUTES`, default 15 min per
@@ -413,6 +415,11 @@ answers again after an outage, everything waiting for it is due at once instead 
   document counts as sent (the signed notice is the evidence, see its events); when the receiver had refused the
   earlier attempt, the document fails with the reason: ask the receiver's operator, it does not have it.
 
+* **A document waits for more than a day** (`asp_documents_oldest_open_seconds`): `SELECT kind, ref_id, attempts, run_at,
+  last_error FROM jobs WHERE done_at IS NULL AND created_at < now() - interval '1 day' AND kind IN ('send', 'clear',
+  'report', 'iras')`. With attempts, its receiver is down. Without, something waits without end: MyInvois still says
+  "Submitted" (ask IRBM), the document's eDelivery partner is not in `EDELIVERY_PARTNERS_PATH` any more or its certificate has
+  expired (the document has an event that says so), or no worker has the connection or the corner 5 it needs.
 * **FTA corner 5 unreachable:** reports are retried with backoff for days. Per the MoF guidelines (V2.1 §15.4),
   notify affected clients and the FTA (e-invoicingsupport@tax.gov.ae) of the disruption, and make sure delayed
   documents are reported once service is restored (check `fta_state = pending` and the jobs table).

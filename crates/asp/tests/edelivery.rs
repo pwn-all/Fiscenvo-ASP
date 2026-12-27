@@ -179,7 +179,8 @@ async fn a_document_for_a_partners_participant_goes_there_and_to_the_tax_authori
     let files = Files::new();
     let mut another = entry("https://blue.example/msh", &files.write("blue.pem", &self_signed("blue-ap").0));
     another["participants"] = json!([SELLER]);
-    for partners in [vec![], files.load(&json!([another])).unwrap()] {
+    let id = d["id"].as_str().unwrap();
+    for partners in [vec![], vec![], files.load(&json!([another])).unwrap()] {
         let cfg = fiscenvo_asp::config::Config { edelivery: partners, ..(*env.st.cfg).clone() };
         jobs::run_due(&AppState::with_pool(cfg, env.st.db.clone()).unwrap()).await.unwrap();
         let waiting =
@@ -187,6 +188,9 @@ async fn a_document_for_a_partners_participant_goes_there_and_to_the_tax_authori
         assert_eq!((env.count(waiting).await, blue.got.lock().unwrap().len()), (1, 0));
         sqlx::query("UPDATE jobs SET run_at = now()").execute(&env.st.db).await.unwrap();
     }
+    // The client hears why, once and not at every look.
+    let events = env.doc(&key, id).await["events"].to_string();
+    assert_eq!(events.matches("edelivery:blue is not configured for").count(), 1, "{events}");
     env.run_jobs().await;
     // The FTA gets its report all the same.
     env.until("reported", async || {

@@ -1130,7 +1130,10 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
                     // The operator's to mend, however long that takes.
                     Err(why) => {
                         tracing::warn!(%id, "{why}; the document waits");
-                        return Outcome::Defer(Duration::from_secs(600));
+                        return match told_that_it_waits(st, job, &why).await {
+                            Ok(()) => Outcome::Defer(Duration::from_secs(600)),
+                            Err(e) => db(e),
+                        };
                     }
                 },
                 None => transport::resolve(st, &h.receiver, &doctype, &process).await,
@@ -1255,6 +1258,22 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
             db(e)
         }
     }
+}
+
+/// One event for each reason a document waits for (kept in `last_error` until then), not one at every look.
+async fn told_that_it_waits(st: &AppState, job: &Job, why: &str) -> Result<(), sqlx::Error> {
+    let mut tx = st.db.begin().await?;
+    fence(&mut tx, job).await?;
+    let new = sqlx::query("UPDATE jobs SET last_error = $2 WHERE id = $1 AND last_error IS DISTINCT FROM $2")
+        .bind(job.id)
+        .bind(why)
+        .execute(&mut *tx)
+        .await?;
+    if new.rows_affected() == 1 {
+        let note = format!("{why}: the document waits until the operator has mended it");
+        transition_in(&mut tx, st, job.ref_id, None, None, Some(&note)).await?;
+    }
+    tx.commit().await
 }
 
 /// What is owed once the receiver's access point has a document: Peppol's statistics and, for a Singaporean sale, its

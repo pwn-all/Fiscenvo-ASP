@@ -21,6 +21,11 @@ groups:
         for: 5m
         labels: { severity: page }
         annotations: { summary: "work waits for more than 5 minutes: too few or stuck workers" }
+      - alert: AspDocumentsWaiting
+        expr: max(asp_documents_oldest_open_seconds) > 86400
+        for: 15m
+        labels: { severity: warn }
+        annotations: { summary: "a document or its report has waited for more than a day (docs/OPERATIONS.md, Incidents)" }
       - alert: AspNoLeader
         expr: sum(asp_leader) != 1
         for: 5m
