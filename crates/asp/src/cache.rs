@@ -5,8 +5,10 @@
 //! CRL or OCSP answer against the issuer, SMP metadata against the SMP's signature), so correctness never
 //! depends on what any cache holds or on replicas agreeing.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Instant;
 
 use sqlx::PgPool;
 
@@ -30,10 +32,13 @@ pub struct Cache {
     inner: Arc<Inner>,
 }
 
+/// The lock of one key's fetches, and how the last one under it failed, and when.
+type Flight = tokio::sync::Mutex<Option<(Instant, Box<dyn Any + Send>)>>;
+
 struct Inner {
     capacity: usize,
     local: Mutex<HashMap<String, Entry>>,
-    flights: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    flights: Mutex<HashMap<String, Weak<Flight>>>,
 }
 
 impl Cache {
@@ -65,7 +70,7 @@ impl Cache {
     }
 
     /// One lock per key, shared by the tasks of this replica that want it at the same time.
-    fn flight(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    fn flight(&self, key: &str) -> Arc<Flight> {
         let mut f = self.inner.flights.lock().expect("cache lock");
         if let Some(l) = f.get(key).and_then(Weak::upgrade) {
             return l;
@@ -73,7 +78,7 @@ impl Cache {
         if f.len() > 1024 {
             f.retain(|_, w| w.strong_count() > 0);
         }
-        let l = Arc::new(tokio::sync::Mutex::new(()));
+        let l = Arc::new(Flight::default());
         f.insert(key.to_string(), Arc::downgrade(&l));
         l
     }
@@ -159,10 +164,11 @@ impl Cache {
 
     /// The value for `key`: this replica's copy, else the shared one, else `fetch` (one fetch per key at a time
     /// in this replica). A value past `refresh_after` is fetched again; when that fails, the old value serves
-    /// until `expires_at`, and only then the error is returned.
+    /// until `expires_at`, and only then the error is returned: also to those that waited for this fetch, else each
+    /// of them would wait for a hung source in its turn.
     pub async fn get_or_fetch<E, F, Fut>(&self, db: &PgPool, key: &str, fetch: F) -> Result<Entry, E>
     where
-        E: std::fmt::Display,
+        E: std::fmt::Display + Clone + Send + 'static,
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<Entry, E>>,
     {
@@ -180,7 +186,7 @@ impl Cache {
         fetch: F,
     ) -> Result<Entry, E>
     where
-        E: std::fmt::Display,
+        E: std::fmt::Display + Clone + Send + 'static,
         P: FnOnce(&E) -> bool,
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<Entry, E>>,
@@ -190,12 +196,16 @@ impl Cache {
             return Ok(e);
         }
         let flight = self.flight(key);
-        let _one_at_a_time = flight.lock().await;
+        let asked = Instant::now();
+        let mut failed = flight.lock().await;
         let now = crate::now_secs();
         // Another task may have fetched it while this one waited.
         let local = self.local_get(key, now);
         if let Some(e) = local.clone().filter(|e| e.refresh_after > now) {
             return Ok(e);
+        }
+        if let Some(err) = failed.as_ref().filter(|(at, _)| *at >= asked).and_then(|(_, e)| e.downcast_ref::<E>()) {
+            return Err(err.clone());
         }
         let shared = Self::shared_get(db, key).await;
         if let Some(e) = shared.clone().filter(|e| e.refresh_after > now) {
@@ -210,6 +220,7 @@ impl Cache {
             Err(err) => {
                 if !allow_stale(&err) {
                     self.forget(db, key).await;
+                    *failed = Some((Instant::now(), Box::new(err.clone())));
                     return Err(err);
                 }
                 // The fetch may have taken a while: what expired meanwhile is no answer.
@@ -224,7 +235,10 @@ impl Cache {
                         self.local_put(key, stale.clone(), now);
                         Ok(stale)
                     }
-                    None => Err(err),
+                    None => {
+                        *failed = Some((Instant::now(), Box::new(err.clone())));
+                        Err(err)
+                    }
                 }
             }
         }
@@ -307,5 +321,30 @@ mod tests {
         let fresh =
             c.get_or_fetch(&db, "s", || async { Ok::<_, String>(Entry::new(vec![2], now + 3600, now + 7200)) }).await;
         assert_eq!(fresh.unwrap().value.as_slice(), &[2]);
+    }
+
+    /// A source that hangs costs its timeout once, not once for each of those that wait for it.
+    #[tokio::test]
+    async fn those_that_waited_for_a_fetch_that_failed_get_its_failure() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap();
+        let c = Cache::new(10);
+        let calls = AtomicU32::new(0);
+        let hung = || async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            Err::<Entry, String>(format!("timeout {}", calls.fetch_add(1, Ordering::SeqCst)))
+        };
+        for allow_stale in [true, false] {
+            let round = calls.load(Ordering::SeqCst);
+            let four = (0..4).map(|_| c.get_or_fetch_if(&db, "k", |_| allow_stale, hung));
+            for answer in futures_util::future::join_all(four).await {
+                assert_eq!(answer.unwrap_err(), format!("timeout {round}"));
+            }
+            // Who comes later asks the source again.
+            assert_eq!(c.get_or_fetch(&db, "k", hung).await.unwrap_err(), format!("timeout {}", round + 1));
+        }
     }
 }

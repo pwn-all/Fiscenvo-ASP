@@ -52,7 +52,7 @@ pub fn valid_tax_id(v: &str) -> bool {
 }
 
 /// Why a call has no answer to act on.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 enum Trouble {
     #[error("{0}")]
     Retry(String),
