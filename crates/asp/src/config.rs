@@ -396,6 +396,8 @@ pub struct Config {
     /// The operator's country (`COUNTRY`): the preset of other settings, and the sender's country of our MLS and Peppol
     /// Reporting.
     pub country: String,
+    /// MyInvois of Malaysia's tax authority (`MYINVOIS_CLIENT_ID`), for the participants with a `tax_id`.
+    pub myinvois: Option<crate::myinvois::Connection>,
     /// Outbound calls may reach private and loopback addresses (test stage only: ALLOW_PRIVATE_NETWORK=true).
     pub allow_private_network: bool,
     pub http_timeout: Duration,
@@ -423,6 +425,7 @@ impl std::fmt::Debug for Config {
             .field("fta_c5_participant", &self.fta_c5_participant)
             .field("fta_reporting", &self.fta_reporting)
             .field("specifications", &self.specifications.iter().map(|s| s.name).collect::<Vec<_>>())
+            .field("myinvois", &self.myinvois.as_ref().map(|c| &c.api))
             .field("enable_tdd_withdraw", &self.enable_tdd_withdraw)
             .field("cluster", &self.cluster)
             .finish_non_exhaustive()
@@ -552,6 +555,10 @@ impl Config {
         if fta_c5_participant.as_deref().is_some_and(|p| p.strip_prefix("0242:").is_none_or(str::is_empty)) {
             return Err(ConfigError("FTA_C5_PARTICIPANT must be 0242:<SPID>".into()));
         }
+        let myinvois = myinvois(&env, stage, service)?;
+        if myinvois.is_some() && !specifications.iter().any(|s| s.name == "pint-my") {
+            return Err(ConfigError("MYINVOIS_CLIENT_ID needs pint-my in PEPPOL_SPECIFICATIONS".into()));
+        }
         let mls_type = var("MLS_TYPE").unwrap_or_else(|| preset.map_or("ALWAYS_SEND", |c| c.mls_type).into());
         if !matches!(mls_type.as_str(), "ALWAYS_SEND" | "FAILURE_ONLY") {
             return Err(ConfigError("MLS_TYPE must be ALWAYS_SEND or FAILURE_ONLY".into()));
@@ -628,6 +635,7 @@ impl Config {
             validator_url,
             specifications,
             country,
+            myinvois,
             allow_private_network: flag("ALLOW_PRIVATE_NETWORK")?,
             http_timeout: secs(&env, "HTTP_TIMEOUT_SECS", 60)?,
             max_concurrent_requests: env.parsed("MAX_CONCURRENT_REQUESTS", 64)?,
@@ -742,6 +750,44 @@ fn checked_url(name: &str, url: &str, https: bool) -> Result<(), ConfigError> {
         return Err(ConfigError(format!("{name} must be https in production")));
     }
     Ok(())
+}
+
+fn myinvois(env: &Env<'_>, stage: Stage, service: Service) -> Result<Option<crate::myinvois::Connection>, ConfigError> {
+    let Some(client_id) = env.var("MYINVOIS_CLIENT_ID") else {
+        let others = ["MYINVOIS_CLIENT_SECRET", "MYINVOIS_CERT_PATH", "MYINVOIS_KEY_PATH", "MYINVOIS_API_URL"];
+        return match others.into_iter().find(|n| env.var(n).is_some()) {
+            Some(name) => Err(ConfigError(format!("{name} needs MYINVOIS_CLIENT_ID"))),
+            None => Ok(None),
+        };
+    };
+    let (mut api, portal) = match stage {
+        Stage::Test => ("https://preprod-api.myinvois.hasil.gov.my".into(), "https://preprod.myinvois.hasil.gov.my"),
+        Stage::Production => ("https://api.myinvois.hasil.gov.my".into(), "https://myinvois.hasil.gov.my"),
+    };
+    if let Some(url) = env.var("MYINVOIS_API_URL") {
+        if stage == Stage::Production {
+            return Err(ConfigError("MYINVOIS_API_URL is a test-stage setting".into()));
+        }
+        checked_url("MYINVOIS_API_URL", &url, false)?;
+        api = url.trim_end_matches('/').to_string();
+    }
+    let mut connection = crate::myinvois::Connection {
+        api,
+        portal: portal.into(),
+        client_id,
+        client_secret: String::new(),
+        signer: None,
+    };
+    if service.runs_jobs() {
+        let needed = |name: &str| ConfigError(format!("{name} is required with MYINVOIS_CLIENT_ID"));
+        connection.client_secret = env.required("MYINVOIS_CLIENT_SECRET")?;
+        let cert = env.file("MYINVOIS_CERT_PATH")?.ok_or_else(|| needed("MYINVOIS_CERT_PATH"))?;
+        let key = env.secret_file("MYINVOIS_KEY_PATH", stage)?.ok_or_else(|| needed("MYINVOIS_KEY_PATH"))?;
+        let signer = peppol::cert::Credentials::from_pem(&cert, &key)
+            .map_err(|e| ConfigError(format!("MYINVOIS_CERT_PATH, MYINVOIS_KEY_PATH: {e}")))?;
+        connection.signer = Some(signer.into());
+    }
+    Ok(Some(connection))
 }
 
 fn public_url(name: &str, url: &str, stage: Stage) -> Result<(), ConfigError> {
@@ -1282,6 +1328,39 @@ mod tests {
             };
             refused(&m, mentions);
         }
+    }
+
+    #[test]
+    fn the_connection_to_myinvois_is_complete_or_absent() {
+        let mut m = base();
+        assert!(load(&m).unwrap().myinvois.is_none());
+        m.insert("COUNTRY", "MY".into());
+        m.insert("MYINVOIS_CLIENT_SECRET", "s".into());
+        refused(&m, "MYINVOIS_CLIENT_SECRET needs MYINVOIS_CLIENT_ID");
+        m.insert("MYINVOIS_CLIENT_ID", "erp".into());
+        refused(&m, "MYINVOIS_CERT_PATH is required");
+        let certificate = m["PEPPOL_AP_CERT_PATH"].clone();
+        m.insert("MYINVOIS_CERT_PATH", certificate.clone());
+        refused(&m, "MYINVOIS_KEY_PATH is required");
+        m.insert("MYINVOIS_KEY_PATH", certificate);
+        refused(&m, "MYINVOIS_CERT_PATH, MYINVOIS_KEY_PATH: ");
+        let key = m["PEPPOL_AP_KEY_PATH"].clone();
+        m.insert("MYINVOIS_KEY_PATH", key);
+        let c = load(&m).unwrap();
+        assert!(format!("{c:?}").contains("https://api.myinvois.hasil.gov.my"), "{c:?}");
+        let c = c.myinvois.unwrap();
+        assert_eq!((c.portal.as_str(), c.client_secret.as_str()), ("https://myinvois.hasil.gov.my", "s"));
+        // The API learns that there is a connection, and none of its secrets.
+        let api = Config::from_lookup_for(&|n| m.get(n).cloned(), Service::Api).unwrap().myinvois.unwrap();
+        assert!(api.client_secret.is_empty() && api.signer.is_none());
+        m.insert("MYINVOIS_API_URL", "https://stand-in.example/".into());
+        refused(&m, "MYINVOIS_API_URL is a test-stage setting");
+        m.insert("PEPPOL_STAGE", "test".into());
+        assert_eq!(load(&m).unwrap().myinvois.unwrap().api, "https://stand-in.example");
+        m.remove("MYINVOIS_API_URL");
+        assert_eq!(load(&m).unwrap().myinvois.unwrap().api, "https://preprod-api.myinvois.hasil.gov.my");
+        m.insert("PEPPOL_SPECIFICATIONS", "pint-sg".into());
+        refused(&m, "MYINVOIS_CLIENT_ID needs pint-my");
     }
 
     #[test]

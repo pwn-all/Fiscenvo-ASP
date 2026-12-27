@@ -87,6 +87,31 @@ duplicate rules, answers and follow-up; the media type says which one you send. 
 compares the UBL written from the body, so a repeat of the same JSON is the same request. A JSON document that
 cannot become UBL is `422 invalid_document` and nothing is stored; errors of a stored one also name the JSON field.
 
+### Malaysia: MyInvois first
+
+An invoice of a Malaysian company counts only once the tax authority's platform, MyInvois, has validated it. For a
+participant with a `tax_id` (its TIN; [Participants](#participants)) the service does that before it sends a document: it
+submits it as the company's intermediary, waits, writes the reference of the validation into the document (that is what the
+receiver gets, and `GET /v1/documents/{id}/xml` shows) and sends it. `clearance` in `GET /v1/documents/{id}` has its state,
+MyInvois's `uuid` and the public `link` that belongs in the QR code of a printed copy. What MyInvois refuses is `rejected`
+with its reasons in `errors`, and its number is free for a corrected document.
+
+MyInvois asks for more than PINT MY does. A document without it is refused at once (`422`, `asp-myinvois-…`), by
+`POST /v1/documents` only (`/v1/validate` does not know for whom it would be):
+
+* both parties' TIN, telephone number, address line, city and, in Malaysia, state (`CountrySubentity`: its name or IRBM code);
+* the seller's MSIC code with its description (`Party/IndustryClassificationCode` and its `name`);
+* a classification of every line (`ItemClassificationCode` with `listID="CG"`), and the reason of an exemption;
+* the exchange rate to MYR (`TaxExchangeRate`) of a document in another currency;
+* for a credit, debit or refund note: number and MyInvois `uuid` of the invoice (`InvoiceDocumentReference/ID` and `UUID`).
+
+Two things PINT MY cannot say are query parameters: `myinvois_type` (`04` for a refund note, which PINT MY codes as a credit
+note; `13`, `14` for self-billed ones) and `counterparty_id_type` (`NRIC`, `PASSPORT` or `ARMY` where the other party's
+registration number is no `BRN`). The delivery details and Incoterms, optional at MyInvois, are not submitted.
+
+`POST /v1/documents/{id}/cancel` with a `reason` has a validated document cancelled (MyInvois allows it for 72 hours). A
+buyer's request to reject one comes from MyInvois to the seller by e-mail and in its portal, not through this API.
+
 ## Retrying safely
 
 Send an `Idempotency-Key` with every submission (Fiscenvo sends the document's UUID). A `503`, a `502` or `504`
@@ -121,6 +146,10 @@ curl -sS $ASP_API/v1/participants -H "Authorization: Bearer $ASP_KEY" -H 'Conten
   -d '{"identifier":"0192:991825827","name":"Fjord AS","country":"NO","specifications":["bis-billing-3"]}'
 curl -sS "$ASP_API/v1/lookup?participant=9914:ATU12345675&specification=bis-billing-3" -H "Authorization: Bearer $ASP_KEY"
 ```
+
+A participant in Malaysia with `pint-my` also has a `tax_id`: its TIN at the tax authority (`TIN:registration number` where
+one TIN has several businesses), or `exempt` when its documents need no validation by MyInvois or get it elsewhere. The
+company first appoints the operator as its intermediary in the MyInvois portal.
 
 To change a participant's country or specifications, remove it and claim it again.
 

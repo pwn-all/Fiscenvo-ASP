@@ -100,7 +100,7 @@ fn model() -> &'static Model {
     })
 }
 
-pub(super) fn decimal(s: &str) -> Option<Decimal> {
+pub(crate) fn decimal(s: &str) -> Option<Decimal> {
     let s = s.trim_matches(WS);
     let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
     if !digits.bytes().all(|b| b.is_ascii_digit() || b == b'.') || !digits.bytes().any(|b| b.is_ascii_digit()) {

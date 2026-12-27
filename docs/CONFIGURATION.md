@@ -155,6 +155,10 @@ participants of several countries. Give every service the same values.
 | Variable | Meaning | Format and default | How to verify |
 | -------- | ------- | ------------------ | ------------- |
 | `COUNTRY` | The country you are a service provider in. Presets `PEPPOL_SPECIFICATIONS` and `MLS_TYPE`; the country of a participant that names none (with `AE` it must name it); your own country in Peppol Reporting and MLS (`COUNTRY_C1`) | ISO 3166-1 alpha-2; default `AE`. A country without a preset needs `PEPPOL_SPECIFICATIONS` | `fiscenvo-asp country XX`; `fiscenvo-asp report-preview YYYY-MM` of a month in which an MLS came in since: its `ReceiverCountry` in the TSR. |
+| `MYINVOIS_CLIENT_ID` | Turns the MyInvois connection on (Malaysia); needs `pint-my` | the client id of your ERP in the MyInvois portal; in every service | `asp-api` takes a `tax_id`; a document's `clearance` in `GET /v1/documents/{id}` |
+| `MYINVOIS_CLIENT_SECRET` | Its secret; `asp-worker` and `serve` only | text | a wrong one: `last_error` of the `clear` job says `MyInvois login …` |
+| `MYINVOIS_CERT_PATH`, `MYINVOIS_KEY_PATH` | The certificate and RSA key that sign what is submitted; `asp-worker` and `serve` only | PEM, PKCS#8; the key must not be readable by everyone in production | `asp_certificate_expiry_seconds{certificate="myinvois"}` |
+| `MYINVOIS_API_URL` | Another address of the API (a stand-in for tests) | URL; test stage only; default by `PEPPOL_STAGE` | – |
 | `PEPPOL_SPECIFICATIONS` | The specifications sent and received | comma-separated; default those of `COUNTRY`: `pint-ae`, `bis-billing-3`, `xrechnung`, `nlcius`, `pint-eu`, `pint-sg`, `pint-my`, `pint-aunz`, `pint-jp`, `pint-jp-nontax` (identifiers of the OpenPeppol code list 9.8, `asp::spec`) | `GET /v1/lookup?participant=…&specification=bis-billing-3`; a participant's ServiceGroup at our SMP lists its own document types only. |
 
 * **Validation.** PINT AE's rules are written in Rust. Every other specification is checked for the UBL 2.1 structure, its
@@ -181,6 +185,12 @@ participants of several countries. Give every service the same values.
   (`FTA_REPORTING`, `FTA_C5_PARTICIPANT`, `MLS_TYPE`) applies while `pint-ae` is listed. Without `pint-ae` the services
   refuse to start on a database that ever had a UAE participant (its reports may still need a retry or a withdrawal;
   a sandbox account's is no such participant) and while a report job is open.
+* **Malaysia: MyInvois.** `MYINVOIS_CLIENT_ID` connects the service to the tax authority's platform. Every document of a
+  participant with a `tax_id` is then submitted there and sent only once validated ([API.md](API.md#malaysia-myinvois-first));
+  without it only participants with `tax_id` `exempt` are taken. You need the client id and secret of an ERP registered as
+  *intermediary* in the MyInvois portal, a signing certificate with an RSA key from a licensed Malaysian CA, and every
+  client's appointment of you as its intermediary (with the right to submit, view and cancel). The host follows
+  `PEPPOL_STAGE`: preprod for `test`. A sandbox account's documents are checked and never submitted.
 * **Retention.** `RETENTION_YEARS` is at least 7 with `pint-ae`; elsewhere set what your country's tax law asks for.
 * **Turning it on.** Migrate, roll every service to this release, then set the variables everywhere
   ([DEPLOYMENT.md](DEPLOYMENT.md)).
@@ -198,6 +208,7 @@ that is set but not used is never read, so give each service only its own):
 | `S3_*` (with `BLOB_STORE=s3`) | yes | yes | – | yes | yes (the bucket) | yes |
 | `PEPPOL_AP_KEY_PATH` | – | yes | – | yes | – | `serve` |
 | `SMP_KEY_PATH`, `SMP_CERT_PATH` | – | – | yes | yes | – | yes |
+| `MYINVOIS_CLIENT_SECRET`, `MYINVOIS_KEY_PATH`, `MYINVOIS_CERT_PATH` | – | – | – | yes | – | `serve` |
 
 Outbound HTTP never uses a proxy from `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` (a proxy resolves host names itself,
 past the public-address check); give the services direct egress (Kubernetes: the network policies).

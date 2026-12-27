@@ -166,6 +166,9 @@ async fn every_country_exchanges_its_documents() {
             if p.country != "NO" {
                 body["country"] = p.country.into();
             }
+            if p.country == "MY" {
+                body["tax_id"] = "exempt".into();
+            }
             // The default for an EU country is BIS Billing 3.
             let preset = fiscenvo_asp::country::of(p.country).unwrap().specifications;
             if !preset.contains(&s.spec) {
@@ -201,6 +204,26 @@ async fn every_country_exchanges_its_documents() {
     }
     let refused = "SELECT count(*) FROM documents WHERE direction = 'inbound' AND state <> 'validated'";
     assert_eq!((sent, env.count(refused).await), (23, 0));
+}
+
+/// The reference of MyInvois's validation goes into the document after these rules have accepted it.
+#[test]
+#[ignore = "downloads the official rules; run explicitly"]
+fn a_malaysian_document_stays_valid_with_its_validation() {
+    let (loaded, spec) = (loaded(), spec::parse_list(["pint-my"].into_iter()).unwrap()[0]);
+    let invoice = fixture("invoice-my.xml");
+    let credit_note = SAMPLES.iter().find(|s| s.spec == "pint-my").unwrap().document(Kind::CreditNote, 1).unwrap();
+    for release in rules::releases(spec, false) {
+        for xml in [&invoice, &credit_note] {
+            let at = time::OffsetDateTime::now_utc();
+            let link = "https://myinvois.hasil.gov.my/F9D425P6DS7D8IU/share/LONG";
+            let validated = fiscenvo_asp::myinvois::document::enrich(xml, "F9D425P6DS7D8IU", link, at).unwrap();
+            for xml in [xml, &validated] {
+                assert!(ubl::parse(xml).is_ok(), "{:?}", ubl::parse(xml).err());
+                assert_eq!(loaded.check(spec, false, release.from, xml).unwrap(), vec![], "{}", release.version);
+            }
+        }
+    }
 }
 
 #[test]

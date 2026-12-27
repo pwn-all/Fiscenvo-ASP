@@ -104,7 +104,7 @@ pub fn certificate_expiry(cert: &peppol::cert::Cert) -> f64 {
     cert.validity().1 as f64 - crate::now_secs() as f64
 }
 
-/// The expiry gauge of the certificates this process uses (`which`: ap, smp).
+/// The expiry gauge of the certificates this process uses (`which`: ap, smp, myinvois).
 pub fn render_certificates(certs: &[(&str, &peppol::cert::Cert)], out: &mut String) {
     out.push_str("# HELP asp_certificate_expiry_seconds Seconds until the certificate expires (negative: expired)\n# TYPE asp_certificate_expiry_seconds gauge\n");
     for (which, c) in certs {

@@ -1233,6 +1233,57 @@
               "null"
             ]
           },
+          "clearance": {
+            "description": "`GET /v1/documents/{id}` and the answers to a submission and a cancellation: the validation by the tax authority that comes before the sending; only for a document that needs one here (Malaysia, `NewParticipant.tax_id`).",
+            "properties": {
+              "authority": {
+                "enum": [
+                  "MyInvois"
+                ],
+                "type": "string"
+              },
+              "link": {
+                "description": "Where anyone who has it can look the validated document up; MyInvois's QR code is this link.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "state": {
+                "description": "`queued`, `submitted` (the authority is validating it), `valid` (then it is sent), `invalid` (the document is `rejected`, the authority's reasons in `errors`), `cancelled`.",
+                "enum": [
+                  "queued",
+                  "submitted",
+                  "valid",
+                  "invalid",
+                  "cancelled"
+                ],
+                "type": "string"
+              },
+              "uuid": {
+                "description": "The authority's identifier of the document. A credit, debit or refund note of it names it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "validated_at": {
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "authority",
+              "state",
+              "uuid",
+              "link",
+              "validated_at"
+            ],
+            "type": "object"
+          },
           "created_at": {
             "format": "date-time",
             "type": "string"
@@ -2092,6 +2143,14 @@
               "array",
               "null"
             ]
+          },
+          "tax_id": {
+            "description": "For a participant in Malaysia with `pint-my`, and required there (not in the sandbox): its TIN at the tax authority IRBM, or `TIN:registration number` where one TIN has several businesses. Its documents are then submitted to MyInvois on its behalf (it has to appoint the operator as its intermediary there) and sent once validated. `exempt`: they need no validation, or get it elsewhere.",
+            "pattern": "^(exempt|[A-Za-z0-9]{1,14}(:[A-Za-z0-9]{1,20})?)$",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -2143,6 +2202,10 @@
               "string",
               "null"
             ]
+          },
+          "tax_id": {
+            "description": "As in `NewParticipant`; only there when it was given.",
+            "type": "string"
           }
         },
         "required": [
@@ -3292,6 +3355,39 @@
           },
           {
             "$ref": "#/components/parameters/Idempotency-Key"
+          },
+          {
+            "description": "For a document that MyInvois validates (Malaysia, see `NewParticipant.tax_id`): its exact IRBM type, where PINT MY has one code for two. Left out: `02`, `11` and `12`.",
+            "in": "query",
+            "name": "myinvois_type",
+            "schema": {
+              "enum": [
+                "01",
+                "02",
+                "03",
+                "04",
+                "11",
+                "12",
+                "13",
+                "14"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "For a document that MyInvois validates: what the other party's registration number is.",
+            "in": "query",
+            "name": "counterparty_id_type",
+            "schema": {
+              "default": "BRN",
+              "enum": [
+                "BRN",
+                "NRIC",
+                "PASSPORT",
+                "ARMY"
+              ],
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -3670,6 +3766,118 @@
           }
         ],
         "summary": "Acknowledge a received document",
+        "tags": [
+          "Documents"
+        ]
+      }
+    },
+    "/v1/documents/{id}/cancel": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/DocumentId"
+        }
+      ],
+      "post": {
+        "description": "For a sent document that a tax authority validated here (`clearance.state` `valid`: MyInvois, Malaysia; `409` otherwise). The authority is asked in the background, and decides: MyInvois lets the issuer cancel for 72 hours. Its answer is an event of the document, and `clearance.state` becomes `cancelled`. A document not yet sent is then not sent; one that was sent stays with its receiver, whom you have to tell.",
+        "operationId": "cancelDocument",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/traceparent"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "reason": "Wrong buyer details"
+              },
+              "schema": {
+                "properties": {
+                  "reason": {
+                    "description": "No control characters. The authority gets it.",
+                    "maxLength": 300,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "reason"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Document"
+                }
+              }
+            },
+            "description": "The authority will be asked. The document, without events.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              },
+              "traceparent": {
+                "$ref": "#/components/headers/traceparent"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnreadableJson"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "clientKey": [
+              "documents:write"
+            ]
+          },
+          {
+            "sandboxKey": [
+              "documents:write"
+            ]
+          }
+        ],
+        "summary": "Cancel a document at the tax authority",
         "tags": [
           "Documents"
         ]

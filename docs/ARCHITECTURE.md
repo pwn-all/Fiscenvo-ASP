@@ -357,6 +357,13 @@ or retries exhausted). Report-only receivers (the three UAE DCTCE SA 1.0.5 §13.
 `0235:9900000097` deemed supply, `0235:9900000098` buyer not subject to UAE e-invoicing, `0235:9900000099`
 non-Peppol exports) stay `validated` and report to corner 5 with `TDT-011=INP`.
 
+Where a tax authority has to validate a document before it is exchanged (`asp::myinvois`, Malaysia), a `clear` job stands
+between `validated` and the `send` job, with its own record in `clearances` (`queued` → `submitted` → `valid` | `invalid`,
+then perhaps `cancelled`). The conversion to MyInvois's JSON runs at submission, so that what it would miss is refused with
+the request; the job signs it, stores the signed bytes before it sends them, polls, then in one transaction replaces the
+payload by the one with the validated reference and queues the `send`. A lost answer makes no second document: a repeat
+sends the same bytes, after a search for what MyInvois itself tells a duplicate by (type, number, time of issue).
+
 `fta_state`: `pending` → `reported` (AS4 receipt from corner 5, official SPIS `0242:000773`) → `accepted` | `rejected`
 (corner 5's MLS for the TDD's SBDH instance id) | `withdrawn` (after a Withdraw TDD `TDT-006=W` is confirmed by corner
 5) | `failed`; `not_required` for documents of another specification, rejected submissions, international

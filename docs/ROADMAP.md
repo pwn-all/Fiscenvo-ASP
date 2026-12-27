@@ -33,9 +33,9 @@ from the European Commission; this one has none yet.
 
 | Wave | Content | Tested by |
 | ---- | ------- | --------- |
-| 1. Country | `COUNTRY`, `fiscenvo-asp country`, participant identifier checks, XRechnung, NLCIUS, the third Japanese specification | code list 9.8 and the check-digit functions of the official Schematron |
-| 2. Official rules | The published validation rules of every supported specification, fetched by version and checksum, run in the service itself | the same verdicts as Saxon-HE, valid and invalid documents |
-| 3. Malaysia | MyInvois clearance before the Peppol delivery: conversion, signature (JSON 1.1), submission, polling, cancellation; the validated reference in PINT MY | the signature of the official JSON samples reproduced; an emulator of the public API contract |
+| 1. Country (built) | `COUNTRY`, `fiscenvo-asp country`, participant identifier checks, XRechnung, NLCIUS, the third Japanese specification | code list 9.8 and the check-digit functions of the official Schematron |
+| 2. Official rules (built) | The published validation rules of every supported specification, fetched by version and checksum, run in the service itself | the same verdicts as Saxon-HE, valid and invalid documents |
+| 3. Malaysia (built) | MyInvois clearance before the Peppol delivery: conversion, signature (JSON 1.1), submission, polling, cancellation; the validated reference in PINT MY | the signature of the official JSON samples reproduced; an emulator of the public API contract |
 | 4. eDelivery | The EC eDelivery AS4 1.x profile on an endpoint of its own: agreements, party types, several payloads, compressed or not, the three key references, sign-only where a network prescribes it | Domibus and phase4, both directions |
 | 5. Corner 5 beyond the UAE | Tax Data Documents of Oman and Slovakia | official XSD, Schematron, examples and UUID test vectors |
 | 6. Singapore | The invoice data submission to IRAS after delivery (flow 1A: sales sent over the network) | an emulator of the IRAS API v2.0 contract, the cases of the IMDA test script |
@@ -115,7 +115,7 @@ What would settle each is a document or an account, not more code.
 | -------- | ---------- |
 | The corner 5 participants of Oman and Slovakia: a pattern is published, the exact value is not confirmed by a second source | the authority, when it onboards the operator (`C5_PARTICIPANT` has no default there) |
 | Interfaces of the Malaysian and Slovak national SMPs | MDEC; the Financial Administration of Slovakia |
-| MyInvois with an intermediary certificate of a foreign operator; rejection on behalf of a buyer | the MyInvois sandbox, a licensed Malaysian CA |
+| MyInvois itself: our submissions are proven against an emulator and the SDK's samples only; an intermediary's certificate of a foreign operator; rejection on behalf of a buyer | an account in the MyInvois sandbox, a certificate of a licensed Malaysian CA |
 | IRAS: what `DUPLICATE_RECORD` answers after a lost response; rate limits | the IRAS sandbox |
 | MLS policies: Germany asks for `ALWAYS_SEND`; Luxembourg's and Belgium's texts are release candidates | the approved PASRs |
 | Croatia: whether `eb:AgreementRef` is required, and other contradictions between text and samples | the test portal of the tax administration |

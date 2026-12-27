@@ -490,6 +490,12 @@ impl Document {
         let (s, e) = self.el(id).span;
         &self.source[s..e]
     }
+
+    /// The document with `xml` written in front of an element.
+    pub fn insert_before(&self, id: NodeId, xml: &str) -> String {
+        let (before, after) = self.source.split_at(self.el(id).span.0);
+        [before, xml, after].concat()
+    }
 }
 
 fn resolve_in(nodes: &[Node], id: NodeId, prefix: Option<&str>) -> Result<Option<Arc<str>>, XmlError> {

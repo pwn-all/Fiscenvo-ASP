@@ -81,6 +81,11 @@ against the source, not against the partner's word, before verifying: the partne
 then `participant.registered` ([PARTNERS.md](PARTNERS.md)). Sandbox participants never come here: they are never
 verified or published.
 
+A participant in Malaysia also names its TIN at the tax authority (`tax id` at the end of its line): check that it is the
+claimant's too, and that the company has appointed you as its intermediary in the MyInvois portal. The documents of whoever
+is verified with a TIN are submitted in that taxpayer's name. `fiscenvo-asp participant-tax-id <participant-id>
+<TIN[:registration number]|exempt>` corrects it for the documents still to come.
+
 ### Partners
 
 A partner (an ERP or accounting vendor reselling the service) onboards its customers through `/v1/partner`

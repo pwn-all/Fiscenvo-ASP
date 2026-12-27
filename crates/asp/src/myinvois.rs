@@ -1,0 +1,616 @@
+//! MyInvois, the invoice platform of Malaysia's tax authority (IRBM). An invoice counts only once IRBM has validated it,
+//! and PINT MY (BIS 1.5.3) has the sender's service provider see to that before the Peppol delivery: a `clear` job submits
+//! the document as the intermediary of its taxpayer, waits for the validation, writes the reference into the document
+//! and only then queues the `send` job.
+//!
+//! One document is one submission. A lost answer never makes a second one: the signed bytes are stored before they are
+//! sent, and a repeat first looks for the document at MyInvois.
+//!
+//! shortcut: no request budget of our own, MyInvois's 429 and Retry-After pace us; a limiter shared by the workers when
+//! one client id submits more than its 100 documents a minute for long.
+
+pub mod document;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use peppol::cert::Credentials;
+use reqwest::Method;
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::cache::Entry;
+use crate::jobs::{Job, Outcome, db, fence, fence_done};
+use crate::pipeline::{self, Conn, transition_in};
+use crate::ubl::Violation;
+use crate::{AppState, now_secs};
+
+/// The operator's connection: an ERP client id of the MyInvois portal, and the certificate that signs for every client.
+#[derive(Clone)]
+pub struct Connection {
+    /// Base URL of the API.
+    pub api: String,
+    /// Base URL of the portal, where a validated document can be looked at.
+    pub portal: String,
+    pub client_id: String,
+    /// Only in the services that run jobs.
+    pub client_secret: String,
+    pub signer: Option<Arc<Credentials>>,
+}
+
+/// The value of `tax_id` for a participant whose documents need no clearance here.
+pub const EXEMPT: &str = "exempt";
+
+/// `TIN` or `TIN:registration number`, as the `onbehalfof` header takes it, or `exempt`.
+pub fn valid_tax_id(v: &str) -> bool {
+    let part = |s: &str, max| (1..=max).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric());
+    match v.split_once(':') {
+        Some((tin, rob)) => part(tin, 14) && part(rob, 20),
+        None => v == EXEMPT || part(v, 14),
+    }
+}
+
+/// Why a call has no answer to act on.
+#[derive(Debug, thiserror::Error)]
+enum Trouble {
+    #[error("{0}")]
+    Retry(String),
+    #[error("{0}")]
+    Fail(String),
+    #[error("MyInvois asks to wait {0:?}")]
+    Wait(Duration),
+    #[error("lease lost")]
+    LeaseLost,
+}
+
+impl From<Trouble> for Outcome {
+    fn from(t: Trouble) -> Outcome {
+        match t {
+            Trouble::Retry(m) => Outcome::Retry(m),
+            Trouble::Fail(m) => Outcome::Fail(m),
+            Trouble::Wait(d) => Outcome::Defer(d),
+            Trouble::LeaseLost => Outcome::LeaseLost,
+        }
+    }
+}
+
+impl From<sqlx::Error> for Trouble {
+    fn from(e: sqlx::Error) -> Trouble {
+        match db(e) {
+            Outcome::LeaseLost => Trouble::LeaseLost,
+            _ => Trouble::Retry("database unavailable".into()),
+        }
+    }
+}
+
+struct Answer {
+    status: u16,
+    retry_after: Option<Duration>,
+    body: Value,
+}
+
+impl Answer {
+    /// Any other answer than those the caller knows: what MyInvois said, for the operator. Not repeated: MyInvois refuses
+    /// the request as it is.
+    fn refused(&self, what: &str) -> Trouble {
+        let said = errors(&self.body).into_iter().map(|v| format!("[{}] {}", v.rule, v.message)).collect::<Vec<_>>();
+        Trouble::Fail(format!("MyInvois refused {what} ({}): {}", self.status, said.join("; ")))
+    }
+}
+
+/// The findings in an error answer: the detailed ones when there are any. The API and its gateway answer in two forms.
+fn errors(body: &Value) -> Vec<Violation> {
+    fn walk(e: &Value, out: &mut Vec<Violation>) {
+        let inner = ["innerError", "details"].iter().find_map(|k| e[*k].as_array()).filter(|a| !a.is_empty());
+        if let Some(inner) = inner {
+            return inner.iter().take(100).for_each(|i| walk(i, out));
+        }
+        let text = |keys: &[&str]| keys.iter().find_map(|k| e[*k].as_str()).unwrap_or_default().to_string();
+        let mut message: String = text(&["error", "message"]).chars().take(1000).collect();
+        let path = text(&["propertyPath"]);
+        if !path.is_empty() {
+            message = format!("{message} ({path})");
+        }
+        let code = match text(&["errorCode", "code"]) {
+            c if c.is_empty() => "myinvois".into(),
+            c => format!("myinvois-{c}"),
+        };
+        if !message.is_empty() {
+            out.push(Violation { rule: code, severity: "fatal", message });
+        }
+    }
+    let mut out = vec![];
+    match body.get("error") {
+        Some(e) if e.is_object() => walk(e, &mut out),
+        _ => walk(body, &mut out),
+    }
+    if out.is_empty() {
+        out.push(Violation { rule: "myinvois".into(), severity: "fatal", message: "no reason was given".into() });
+    }
+    out
+}
+
+/// Identifiers of MyInvois go into URLs and into the document that is sent on.
+fn identifier(v: &Value) -> Option<&str> {
+    v.as_str().filter(|s| {
+        (1..=200).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+    })
+}
+
+fn instant(v: &Value) -> Option<OffsetDateTime> {
+    OffsetDateTime::parse(v.as_str()?, &time::format_description::well_known::Rfc3339).ok()
+}
+
+async fn receive(sent: Result<reqwest::Response, reqwest::Error>) -> Result<Answer, Trouble> {
+    let res = sent.map_err(|e| Trouble::Retry(format!("MyInvois: {}", e.without_url())))?;
+    let status = res.status().as_u16();
+    let after = res.headers().get("Retry-After").and_then(|v| v.to_str().ok()?.trim().parse().ok());
+    let retry_after = after.map(|s: u64| Duration::from_secs(s.clamp(1, 900)));
+    let body = crate::net::capped(res, 4 << 20).await.map_err(|e| Trouble::Retry(format!("MyInvois: {e}")))?;
+    match status {
+        429 => Err(Trouble::Wait(retry_after.unwrap_or(Duration::from_secs(60)))),
+        500.. => Err(Trouble::Retry(format!("MyInvois answered {status}"))),
+        _ => Ok(Answer { status, retry_after, body: serde_json::from_slice(&body).unwrap_or(Value::Null) }),
+    }
+}
+
+/// Calls MyInvois on behalf of a taxpayer.
+struct Client<'a> {
+    st: &'a AppState,
+    connection: &'a Connection,
+    tax_id: &'a str,
+}
+
+impl Client<'_> {
+    fn token_key(&self) -> String {
+        format!("myinvois:{}:{}", self.connection.client_id, self.tax_id)
+    }
+
+    /// The taxpayer's access token, shared by the workers until shortly before it expires (12 logins a minute are allowed).
+    async fn token(&self) -> Result<String, Trouble> {
+        let (st, key) = (self.st, self.token_key());
+        let login = || async {
+            let form = [
+                ("client_id", self.connection.client_id.as_str()),
+                ("client_secret", &self.connection.client_secret),
+                ("grant_type", "client_credentials"),
+                ("scope", "InvoicingAPI"),
+            ];
+            let form = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(form).finish();
+            let http = st.http.client().map_err(Trouble::Fail)?;
+            let sent = http
+                .post(format!("{}/connect/token", self.connection.api))
+                .header("onbehalfof", self.tax_id)
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .body(form)
+                .send();
+            let a = receive(sent.await).await?;
+            let Some(token) = a.body["access_token"].as_str().filter(|_| a.status == 200) else {
+                // The client id, its secret or the taxpayer's appointment of this intermediary: the operator mends it.
+                let why = a.body["error"].as_str().or(a.body["message"].as_str()).unwrap_or("no reason given");
+                return Err(Trouble::Retry(format!("MyInvois login for {} ({}): {why}", self.tax_id, a.status)));
+            };
+            let until = now_secs() + a.body["expires_in"].as_u64().unwrap_or(3600).saturating_sub(300);
+            Ok(Entry::new(st.vault.seal(&key, token.as_bytes()), until, until))
+        };
+        let entry = st.cache.get_or_fetch_if(&st.db, &key, |_| false, login).await?;
+        st.vault.open_string(&key, &entry.value).map_err(|e| Trouble::Retry(e.to_string()))
+    }
+
+    async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Answer, Trouble> {
+        let http = self.st.http.client().map_err(Trouble::Fail)?;
+        let mut req = http
+            .request(method, format!("{}/api/v1.0/{path}", self.connection.api))
+            .bearer_auth(self.token().await?)
+            .header("Accept", "application/json")
+            .header("Accept-Language", "en");
+        if let Some(body) = &body {
+            req = req.json(body);
+        }
+        let a = receive(req.send().await).await?;
+        if a.status == 401 {
+            self.st.cache.forget(&self.st.db, &self.token_key()).await;
+            return Err(Trouble::Retry("MyInvois did not accept its own token".into()));
+        }
+        Ok(a)
+    }
+
+    /// The document as MyInvois lists it, submitted since `first`. It is told by what MyInvois itself tells a duplicate by:
+    /// its type, number and time of issue. The search takes no number with special characters: numbers are compared here.
+    async fn find(
+        &self,
+        document: &str,
+        first: OffsetDateTime,
+        wanted: impl Fn(&Value) -> bool,
+    ) -> Result<Option<Value>, Trouble> {
+        let ours: Value = serde_json::from_str(document).map_err(|e| Trouble::Fail(e.to_string()))?;
+        let field = |name: &str| ours["Invoice"][0][name][0]["_"].as_str().unwrap_or_default();
+        let (number, issued) = (field("ID"), format!("{}T{}", field("IssueDate"), field("IssueTime")));
+        let issued = instant(&json!(issued)).ok_or_else(|| Trouble::Fail("a document without its time".into()))?;
+        let now = OffsetDateTime::now_utc();
+        let stamp = |t: OffsetDateTime| {
+            t.to_offset(time::UtcOffset::UTC)
+                .format(time::macros::format_description!("[year]-[month]-[day]T[hour]:[minute]:[second]Z"))
+                .unwrap_or_default()
+        };
+        // At most 31 days are searched; a minute for clocks that differ.
+        let from = first.max(now - time::Duration::days(30)) - time::Duration::minutes(1);
+        for page in 1..=20 {
+            if page > 1 {
+                // One search in five seconds is allowed.
+                tokio::time::sleep(SEARCH_PACE).await;
+            }
+            let path = format!(
+                "documents/search?submissionDateFrom={}&submissionDateTo={}&issueDateFrom={}&issueDateTo={}&documentType={}&invoiceDirection=Sent&pageSize=100&pageNo={page}",
+                stamp(from),
+                stamp(now + time::Duration::minutes(10)),
+                stamp(issued - time::Duration::seconds(1)),
+                stamp(issued + time::Duration::seconds(1)),
+                field("InvoiceTypeCode"),
+            );
+            let a = self.call(Method::GET, &path, None).await?;
+            if a.status != 200 {
+                return Err(a.refused("the search for a document"));
+            }
+            let found = a.body["result"].as_array().map(Vec::as_slice).unwrap_or_default();
+            let same = |d: &&Value| {
+                d["internalId"].as_str() == Some(number) && instant(&d["dateTimeIssued"]) == Some(issued) && wanted(d)
+            };
+            if let Some(d) = found.iter().find(same) {
+                return Ok(Some(d.clone()));
+            }
+            if page >= a.body["metadata"]["totalPages"].as_u64().unwrap_or(1) {
+                return Ok(None);
+            }
+        }
+        Err(Trouble::Retry("too many documents of one time to find this one at MyInvois".into()))
+    }
+}
+
+const SEARCH_PACE: Duration = Duration::from_secs(5);
+
+#[derive(sqlx::FromRow)]
+struct Row {
+    state: String,
+    tax_id: String,
+    document: Vec<u8>,
+    signed: bool,
+    /// The first attempt, and how many there were.
+    attempted_at: Option<OffsetDateTime>,
+    attempts: i32,
+    submission_id: Option<String>,
+    authority_id: Option<String>,
+    cancel_reason: Option<Vec<u8>>,
+    number: Option<String>,
+    document_state: String,
+}
+
+fn context(id: Uuid) -> String {
+    format!("doc:{id}:clearance")
+}
+
+/// Stores the clearance of a new document with its job, in the transaction that stores the document.
+pub async fn queue_in(
+    conn: &mut Conn,
+    st: &AppState,
+    id: Uuid,
+    tax_id: &str,
+    unsigned: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO clearances (document_id, tax_id, document) VALUES ($1, $2, $3)")
+        .bind(id)
+        .bind(tax_id)
+        .bind(st.vault.seal(&context(id), unsigned.as_bytes()))
+        .execute(&mut *conn)
+        .await?;
+    pipeline::enqueue_in(conn, pipeline::JOB_CLEAR, id, 0).await?;
+    transition_in(conn, st, id, None, None, Some("to be validated by MyInvois (IRBM) before it is sent")).await
+}
+
+/// The clearance of a document as the API shows it.
+pub async fn view(st: &AppState, id: Uuid) -> Result<Option<Value>, sqlx::Error> {
+    let row: Option<(String, Option<String>, Option<String>, Option<OffsetDateTime>)> =
+        sqlx::query_as("SELECT state, authority_id, link, validated_at FROM clearances WHERE document_id = $1")
+            .bind(id)
+            .fetch_optional(&st.db)
+            .await?;
+    Ok(row.map(|(state, uuid, link, at)| {
+        json!({ "authority": "MyInvois", "state": state, "uuid": uuid, "link": link, "validated_at": at.map(crate::rfc3339) })
+    }))
+}
+
+/// The `clear` job: the next step of a document's clearance, whatever that is.
+pub async fn run(st: &AppState, job: &Job) -> Outcome {
+    step(st, job).await.unwrap_or_else(Outcome::from)
+}
+
+async fn step(st: &AppState, job: &Job) -> Result<Outcome, Trouble> {
+    let id = job.ref_id;
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT c.state, c.tax_id, c.document, c.signed, c.attempted_at, c.attempts, c.submission_id, c.authority_id, c.cancel_reason,
+                d.number, d.state AS document_state
+           FROM clearances c JOIN documents d ON d.id = c.document_id WHERE c.document_id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&st.db)
+    .await?;
+    let row = row.ok_or_else(|| Trouble::Fail("the document has no clearance".into()))?;
+    let connection =
+        st.cfg.myinvois.as_ref().ok_or_else(|| Trouble::Retry("this worker has no MyInvois connection".into()))?;
+    let client = Client { st, connection, tax_id: &row.tax_id };
+    match (row.state.as_str(), &row.cancel_reason) {
+        ("valid", Some(reason)) => cancel(&client, job, &row, reason).await,
+        ("queued", _) if row.document_state == "validated" => submit(&client, job, &row).await,
+        ("submitted", _) => poll(&client, job, &row).await,
+        _ => Ok(Outcome::Done),
+    }
+}
+
+async fn submit(client: &Client<'_>, job: &Job, row: &Row) -> Result<Outcome, Trouble> {
+    let (st, id) = (client.st, job.ref_id);
+    let number = row.number.as_deref().unwrap_or_default();
+    let open = |b: &[u8]| st.vault.open_string(&context(id), b).map_err(|e| Trouble::Fail(e.to_string()));
+    let mut document = open(&row.document)?;
+    if !row.signed {
+        let signer =
+            client.connection.signer.as_ref().ok_or_else(|| Trouble::Fail("no MyInvois signing key".into()))?;
+        document = document::sign(&document, signer, OffsetDateTime::now_utc());
+    }
+    // An earlier attempt may have reached MyInvois although its answer never came.
+    if let Some(at) = row.attempted_at
+        && let Some(found) = client.find(&document, at, |d| d["status"] != "Invalid").await?
+    {
+        return submitted(client, job, &found["submissionUid"], &found["uuid"]).await;
+    }
+    let mut tx = st.db.begin().await?;
+    fence(&mut tx, job).await?;
+    sqlx::query("UPDATE clearances SET document = $2, signed = true, attempts = attempts + 1, attempted_at = coalesce(attempted_at, now()) WHERE document_id = $1")
+        .bind(id)
+        .bind(st.vault.seal(&context(id), document.as_bytes()))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let body = json!({ "documents": [{
+        "format": "JSON",
+        "document": peppol::dsig::b64(document.as_bytes()),
+        "documentHash": crate::crypto::hex(&peppol::dsig::sha256(document.as_bytes())),
+        "codeNumber": number,
+    }]});
+    let a = match client.call(Method::POST, "documentsubmissions/", Some(body)).await {
+        Err(Trouble::Wait(d)) => {
+            // Not taken: the next attempt need not search for it.
+            sqlx::query(
+                "UPDATE clearances SET attempts = attempts - 1, attempted_at = CASE WHEN attempts > 1 THEN attempted_at END WHERE document_id = $1",
+            )
+            .bind(id)
+            .execute(&st.db)
+            .await?;
+            return Err(Trouble::Wait(d));
+        }
+        answer => answer?,
+    };
+    match a.status {
+        // The same bytes within ten minutes: the earlier attempt arrived, and the search does not show it yet.
+        422 => Err(Trouble::Wait(a.retry_after.unwrap_or(Duration::from_secs(60)))),
+        200..=299 => match a.body["acceptedDocuments"].get(0) {
+            Some(accepted) => submitted(client, job, &a.body["submissionUID"], &accepted["uuid"]).await,
+            None => reject(st, job, errors(&a.body["rejectedDocuments"][0])).await,
+        },
+        _ => Err(a.refused("the submission")),
+    }
+}
+
+async fn submitted(client: &Client<'_>, job: &Job, submission: &Value, uuid: &Value) -> Result<Outcome, Trouble> {
+    let (Some(submission), Some(uuid)) = (identifier(submission), identifier(uuid)) else {
+        return Err(Trouble::Retry("MyInvois accepted the document without naming it".into()));
+    };
+    let mut tx = client.st.db.begin().await?;
+    fence(&mut tx, job).await?;
+    sqlx::query(
+        "UPDATE clearances SET state = 'submitted', submission_id = $2, authority_id = $3 WHERE document_id = $1",
+    )
+    .bind(job.ref_id)
+    .bind(submission)
+    .bind(uuid)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| match &e {
+        sqlx::Error::Database(d) if d.is_unique_violation() => {
+            Trouble::Fail(format!("MyInvois has another document of this number, type and time: {uuid}"))
+        }
+        _ => e.into(),
+    })?;
+    let note = format!("submitted to MyInvois as {uuid}");
+    transition_in(&mut tx, client.st, job.ref_id, None, None, Some(&note)).await?;
+    tx.commit().await?;
+    Ok(Outcome::Defer(FIRST_LOOK))
+}
+
+/// The SDK: every 3 to 5 seconds. Later looks come after a tenth of the time already waited.
+const FIRST_LOOK: Duration = Duration::from_secs(4);
+
+async fn poll(client: &Client<'_>, job: &Job, row: &Row) -> Result<Outcome, Trouble> {
+    let uuid = row.authority_id.as_deref().unwrap_or_default();
+    let submission = row.submission_id.as_deref().unwrap_or_default();
+    let a = client.call(Method::GET, &format!("documentsubmissions/{submission}?pageNo=1&pageSize=100"), None).await?;
+    if a.status != 200 {
+        return Err(Trouble::Retry(a.refused("the status of a submission").to_string()));
+    }
+    let documents = a.body["documentSummary"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let found = documents.iter().find(|d| d["uuid"].as_str() == Some(uuid));
+    match found.map(|d| (d, d["status"].as_str().unwrap_or_default())) {
+        Some((d, "Valid")) => valid(client, job, d).await,
+        Some((_, "Invalid")) => {
+            let details = client.call(Method::GET, &format!("documents/{uuid}/details"), None).await?;
+            let steps = details.body["validationResults"]["validationSteps"].as_array().cloned().unwrap_or_default();
+            let mut found: Vec<Violation> = steps.iter().filter(|s| s["error"].is_object()).flat_map(errors).collect();
+            if details.status != 200 || found.is_empty() {
+                found = errors(&details.body);
+            }
+            // Refused as a repeat of a document that an attempt with a lost answer did bring in: that one counts.
+            let repeat = row.attempts > 1 && found.iter().any(|v| v.rule.ends_with("DV302"));
+            if let Some(at) = row.attempted_at.filter(|_| repeat) {
+                let document = client.st.vault.open_string(&context(job.ref_id), &row.document);
+                let document = document.map_err(|e| Trouble::Fail(e.to_string()))?;
+                let other = |d: &Value| d["uuid"].as_str() != Some(uuid) && d["status"] != "Invalid";
+                if let Some(first) = client.find(&document, at, other).await? {
+                    return submitted(client, job, &first["submissionUid"], &first["uuid"]).await;
+                }
+            }
+            reject(client.st, job, found).await
+        }
+        Some((_, "Cancelled")) => {
+            sqlx::query("UPDATE clearances SET state = 'cancelled' WHERE document_id = $1")
+                .bind(job.ref_id)
+                .execute(&client.st.db)
+                .await?;
+            Err(Trouble::Fail("cancelled at MyInvois before it was sent".into()))
+        }
+        _ => {
+            let waited =
+                row.attempted_at.map(|at| (OffsetDateTime::now_utc() - at).as_seconds_f64()).unwrap_or_default();
+            Ok(Outcome::Defer(Duration::from_secs_f64((waited / 10.0).clamp(FIRST_LOOK.as_secs_f64(), 600.0))))
+        }
+    }
+}
+
+/// Validated: the document gets its reference and goes on its way, or is done when its receiver is not on the network.
+async fn valid(client: &Client<'_>, job: &Job, summary: &Value) -> Result<Outcome, Trouble> {
+    let (st, id) = (client.st, job.ref_id);
+    let known = (identifier(&summary["uuid"]), identifier(&summary["longId"]), instant(&summary["dateTimeValidated"]));
+    let (Some(uuid), Some(long), Some(at)) = known else {
+        return Err(Trouble::Retry("MyInvois validated the document without its link or time".into()));
+    };
+    let link = format!("{}/{uuid}/share/{long}", client.connection.portal);
+    let (old, report_only): (Vec<u8>, bool) =
+        sqlx::query_as("SELECT payload, report_only FROM documents WHERE id = $1").bind(id).fetch_one(&st.db).await?;
+    let blob = format!("doc:{id}:payload");
+    let payload = st.blobs.get_string(&st.vault, &blob, &old).await.map_err(|e| Trouble::Retry(e.to_string()))?;
+    let payload = document::enrich(&payload, uuid, &link, at).map_err(Trouble::Fail)?;
+    let new = st.blobs.put(&st.vault, &blob, payload.as_bytes()).await.map_err(|e| Trouble::Retry(e.to_string()))?;
+    let mut committing = false;
+    let recorded: Result<(), sqlx::Error> = async {
+        let mut tx = st.db.begin().await?;
+        fence_done(&mut tx, job).await?;
+        sqlx::query("UPDATE clearances SET state = 'valid', link = $2, validated_at = $3 WHERE document_id = $1")
+            .bind(id)
+            .bind(&link)
+            .bind(at)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE documents SET payload = $2 WHERE id = $1").bind(id).bind(&new).execute(&mut *tx).await?;
+        let note = format!("validated by MyInvois: {link}");
+        transition_in(&mut tx, st, id, None, None, Some(&note)).await?;
+        if report_only {
+            let note = "report-only receiver: validated by MyInvois, not sent over Peppol";
+            transition_in(&mut tx, st, id, Some("delivered"), None, Some(note)).await?;
+        } else {
+            pipeline::enqueue_in(&mut tx, pipeline::JOB_SEND, id, 0).await?;
+        }
+        committing = true;
+        tx.commit().await
+    }
+    .await;
+    match recorded {
+        Ok(()) => {
+            let _ = st.blobs.delete(&old).await;
+            st.wake.notify_one();
+            Ok(Outcome::Done)
+        }
+        Err(e) => {
+            // After an error from COMMIT the new payload may be the recorded one: it stays.
+            if !committing {
+                let _ = st.blobs.delete(&new).await;
+            }
+            Err(e.into())
+        }
+    }
+}
+
+/// Refused: the document is rejected with IRBM's reasons, and its number is free for a corrected one.
+async fn reject(st: &AppState, job: &Job, found: Vec<Violation>) -> Result<Outcome, Trouble> {
+    let mut tx = st.db.begin().await?;
+    fence_done(&mut tx, job).await?;
+    sqlx::query("UPDATE clearances SET state = 'invalid' WHERE document_id = $1")
+        .bind(job.ref_id)
+        .execute(&mut *tx)
+        .await?;
+    pipeline::refuse_in(&mut tx, st, job.ref_id, &found).await?;
+    tx.commit().await?;
+    st.wake.notify_one();
+    Ok(Outcome::Done)
+}
+
+async fn cancel(client: &Client<'_>, job: &Job, row: &Row, reason: &[u8]) -> Result<Outcome, Trouble> {
+    let (st, id) = (client.st, job.ref_id);
+    let uuid = row.authority_id.as_deref().unwrap_or_default();
+    let reason = st.vault.open_string(&context(id), reason).map_err(|e| Trouble::Fail(e.to_string()))?;
+    let body = json!({ "status": "cancelled", "reason": reason });
+    let a = client.call(Method::PUT, &format!("documents/state/{uuid}/state"), Some(body)).await?;
+    let mut done = a.status == 200;
+    if !done {
+        // Refused as already cancelled when it is our own earlier request that was carried out.
+        let details = client.call(Method::GET, &format!("documents/{uuid}/details"), None).await?;
+        done = details.body["status"] == "Cancelled";
+    }
+    let mut tx = st.db.begin().await?;
+    fence_done(&mut tx, job).await?;
+    let sql = match done {
+        true => "UPDATE clearances SET state = 'cancelled' WHERE document_id = $1",
+        false => "UPDATE clearances SET cancel_reason = NULL WHERE document_id = $1",
+    };
+    sqlx::query(sql).bind(id).execute(&mut *tx).await?;
+    let note = match done {
+        true => format!("cancelled at MyInvois: {reason}"),
+        false => a.refused("the cancellation").to_string(),
+    };
+    transition_in(&mut tx, st, id, None, None, Some(&note)).await?;
+    tx.commit().await?;
+    st.wake.notify_one();
+    Ok(Outcome::Done)
+}
+
+/// The client's request to cancel a validated document. Whether it still can (72 hours, no notes against it) is
+/// MyInvois's answer, which comes as an event.
+pub async fn request_cancel(st: &AppState, client: Uuid, id: Uuid, reason: &str) -> crate::error::ApiResult<()> {
+    use crate::error::ApiError;
+    let mut tx = st.db.begin().await?;
+    let state: Option<(Option<String>, bool)> = sqlx::query_as(
+        "SELECT c.state, c.cancel_reason IS NOT NULL FROM documents d LEFT JOIN clearances c ON c.document_id = d.id
+          WHERE d.id = $1 AND d.client_id = $2 FOR UPDATE OF d",
+    )
+    .bind(id)
+    .bind(client)
+    .fetch_optional(&mut *tx)
+    .await?;
+    match state.ok_or_else(ApiError::not_found)? {
+        (Some(s), false) if s == "valid" => {}
+        (Some(s), true) if s == "valid" => return Err(ApiError::conflict("the cancellation was already requested")),
+        _ => return Err(ApiError::conflict("only a document that a tax authority validated here can be cancelled")),
+    }
+    sqlx::query("UPDATE clearances SET cancel_reason = $2 WHERE document_id = $1")
+        .bind(id)
+        .bind(st.vault.seal(&context(id), reason.as_bytes()))
+        .execute(&mut *tx)
+        .await?;
+    pipeline::enqueue_in(&mut tx, pipeline::JOB_CLEAR, id, 0).await?;
+    tx.commit().await?;
+    st.wake.notify_one();
+    Ok(())
+}
+
+/// The job's attempts ran out: a cancellation can be asked for again; a document that was not validated has failed.
+pub async fn give_up(conn: &mut Conn, st: &AppState, id: Uuid, msg: &str) -> Result<(), sqlx::Error> {
+    let cancelling =
+        sqlx::query("UPDATE clearances SET cancel_reason = NULL WHERE document_id = $1 AND state = 'valid'")
+            .bind(id)
+            .execute(&mut *conn)
+            .await?;
+    if cancelling.rows_affected() == 1 {
+        let note = format!("MyInvois could not be asked to cancel it: {msg}");
+        transition_in(conn, st, id, None, None, Some(&note)).await
+    } else {
+        transition_in(conn, st, id, Some("failed"), None, Some(msg)).await
+    }
+}

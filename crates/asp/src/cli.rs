@@ -11,6 +11,7 @@ pub const USAGE: &str = "usage: (and the partner and account commands below)
   fiscenvo-asp serve             (every service in one process; scaled deployments run asp-api, asp-ap, asp-smp, asp-worker)
   fiscenvo-asp migrate           (applies the database migrations; run once per release, before the services)
   fiscenvo-asp participant-verify <participant-id>   (after checking the client owns the TIN; registers it in the SML)
+  fiscenvo-asp participant-tax-id <participant-id> <TIN[:registration number]|exempt>   (Malaysia: on whose behalf MyInvois validates its documents)
   fiscenvo-asp sml-smp-register <physical-ip>   (uses SML_SMP_ID and SMP_PUBLIC_URL)
   fiscenvo-asp sml-smp-read <physical-ip>
   fiscenvo-asp sml-smp-update <physical-ip>
@@ -57,6 +58,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
             "serve"
                 | "migrate"
                 | "participant-verify"
+                | "participant-tax-id"
                 | "report-preview"
                 | "rules-import"
                 | "document-retry"
@@ -170,6 +172,27 @@ pub async fn command(st: &AppState, cmd: &str, args: &[String]) -> Result<(), St
             let id = Uuid::parse_str(id).map_err(|_| "participant id is a UUID".to_string())?;
             verify_participant(st, id).await?;
             println!("{id} verified; SML registration queued");
+            Ok(())
+        }
+        ("participant-tax-id", [id, tax_id]) => {
+            let id = Uuid::parse_str(id).map_err(|_| "participant id is a UUID".to_string())?;
+            let participant: Option<(String, bool, bool)> = sqlx::query_as(
+                "SELECT p.value, p.country = 'MY' AND 'pint-my' = ANY(p.specifications), c.sandbox
+                   FROM participants p JOIN clients c ON c.id = p.client_id WHERE p.id = $1 AND p.status <> 'deleted'",
+            )
+            .bind(id)
+            .fetch_optional(&st.db)
+            .await
+            .map_err(|e| e.to_string())?;
+            let (value, malaysian, sandbox) = participant.ok_or("no participant with this id")?;
+            let tax_id = crate::api::tax_id(st, malaysian, sandbox, Some(tax_id)).map_err(|e| e.message)?;
+            sqlx::query("UPDATE participants SET tax_id = $2, updated_at = now() WHERE id = $1")
+                .bind(id)
+                .bind(&tax_id)
+                .execute(&st.db)
+                .await
+                .map_err(|e| e.to_string())?;
+            println!("{value}: {}; documents already submitted keep theirs", tax_id.unwrap_or_default());
             Ok(())
         }
         _ => Err(format!("{USAGE}{}", crate::partner::CLI_USAGE)),

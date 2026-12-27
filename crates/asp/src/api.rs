@@ -15,6 +15,7 @@ use crate::AppState;
 use crate::auth::Caller;
 use crate::error::{ApiError, ApiResult, JsonBody, Params, RawBody};
 use crate::json_doc;
+use crate::myinvois::document::Hints;
 use crate::pipeline;
 use crate::spec;
 use crate::ubl;
@@ -34,6 +35,7 @@ pub fn router(st: AppState) -> Router {
         .route("/v1/documents/{id}/tdd", get(tdd))
         .route("/v1/documents/{id}/evidence", get(evidence))
         .route("/v1/documents/{id}/acknowledge", post(acknowledge))
+        .route("/v1/documents/{id}/cancel", post(cancel))
         .route("/v1/validate", post(validate).layer(DefaultBodyLimit::disable()))
         .route("/v1/schemas/document", get(document_schema))
         .route("/v1/usage", get(usage))
@@ -186,6 +188,7 @@ async fn json_errors(st: &AppState, body: Bytes, violations: Vec<ubl::Violation>
 async fn submit(
     State(st): State<AppState>,
     c: Caller,
+    Params(hints): Params<Hints>,
     headers: HeaderMap,
     RawBody(body): RawBody,
 ) -> ApiResult<Response> {
@@ -201,12 +204,12 @@ async fn submit(
             Err(r) => return Ok(refused(&st, r)),
         };
         let (state, raw) = (st.clone(), body.clone());
-        pipeline::submit_with(&st, c.client_id, c.sandbox, &prepared.xml, key, move |v| async move {
+        pipeline::submit_with(&st, c.client_id, c.sandbox, &prepared.xml, key, &hints, move |v| async move {
             json_errors(&state, raw, v).await
         })
         .await?
     } else {
-        pipeline::submit(&st, c.client_id, c.sandbox, xml_text(&body)?, key).await?
+        pipeline::submit(&st, c.client_id, c.sandbox, xml_text(&body)?, key, &hints).await?
     };
     let status = match (view["status"].as_str(), created) {
         (Some("rejected"), _) => StatusCode::UNPROCESSABLE_ENTITY,
@@ -615,21 +618,48 @@ async fn acknowledge(State(st): State<AppState>, c: Caller, Path(id): Path<Strin
 }
 
 #[derive(Deserialize)]
+struct Cancellation {
+    reason: String,
+}
+
+/// Has the tax authority cancel a document it validated.
+async fn cancel(
+    State(st): State<AppState>,
+    c: Caller,
+    Path(id): Path<String>,
+    JsonBody(b): JsonBody<Cancellation>,
+) -> ApiResult<Response> {
+    c.require("documents:write")?;
+    let (id, reason) = (parse_id(&id)?, b.reason.trim());
+    if !(1..=300).contains(&reason.chars().count()) || reason.chars().any(char::is_control) {
+        return Err(ApiError::bad_request("reason is required: 1 to 300 characters, no control characters"));
+    }
+    crate::myinvois::request_cancel(&st, c.client_id, id, reason).await?;
+    Ok((StatusCode::ACCEPTED, Json(pipeline::view(&st, c.client_id, id, false).await?)).into_response())
+}
+
+#[derive(Deserialize)]
 pub struct NewParticipant {
     pub(crate) identifier: String,
     pub(crate) name: String,
     pub(crate) country: Option<String>,
     pub(crate) specifications: Option<Vec<String>>,
+    /// Malaysia: `TIN[:registration number]`, or `exempt`.
+    pub(crate) tax_id: Option<String>,
 }
 
-/// id, value, name, country, status, status_detail, created_at, specifications.
+/// id, value, name, country, status, status_detail, created_at, specifications, tax_id.
 pub(crate) type ParticipantRow =
-    (Uuid, String, String, String, String, Option<String>, time::OffsetDateTime, Vec<String>);
+    (Uuid, String, String, String, String, Option<String>, time::OffsetDateTime, Vec<String>, Option<String>);
 
 pub(crate) fn participant_json(r: &ParticipantRow) -> Value {
     // A sandbox participant is usable at once, as a registered one is (status_detail says it is never published).
     let status = if r.4 == "sandbox" { "registered" } else { r.4.as_str() };
-    json!({ "id": r.0, "identifier": r.1, "name": r.2, "country": r.3, "specifications": r.7, "status": status, "status_detail": r.5, "created_at": crate::rfc3339(r.6) })
+    let mut v = json!({ "id": r.0, "identifier": r.1, "name": r.2, "country": r.3, "specifications": r.7, "status": status, "status_detail": r.5, "created_at": crate::rfc3339(r.6) });
+    if let Some(tax_id) = &r.8 {
+        v["tax_id"] = json!(tax_id);
+    }
+    v
 }
 
 async fn add_participant(
@@ -690,6 +720,22 @@ fn participant_specifications(
     Ok(asked.iter().map(|s| s.name.into()).collect())
 }
 
+/// Who clears a Malaysian participant's documents has to be said: an invoice that MyInvois never saw is none.
+pub(crate) fn tax_id(st: &AppState, malaysian: bool, sandbox: bool, given: Option<&str>) -> ApiResult<Option<String>> {
+    use crate::myinvois::{EXEMPT, valid_tax_id};
+    const WHAT: &str = "the participant's TIN at Malaysia's tax authority (TIN, or TIN:registration number), or `exempt` when its documents need no validation by MyInvois or get it elsewhere";
+    match given.map(str::trim) {
+        None if malaysian && !sandbox => Err(ApiError::bad_request(format!("tax_id is required: {WHAT}"))),
+        None => Ok(None),
+        Some(_) if !malaysian => Err(ApiError::bad_request("tax_id is for a participant in Malaysia with pint-my")),
+        Some(t) if !valid_tax_id(t) => Err(ApiError::bad_request(format!("tax_id is {WHAT}"))),
+        Some(t) if t != EXEMPT && !sandbox && st.cfg.myinvois.is_none() => {
+            Err(ApiError::bad_request("tax_id: this service is not connected to MyInvois; only `exempt` can be served"))
+        }
+        Some(t) => Ok(Some(t.to_string())),
+    }
+}
+
 /// A participant claim (`POST /v1/participants`, and a partner's for its client): unverified until the operator
 /// verifies it; a sandbox account's participant is usable at once and never published. `evidence` is sealed. A
 /// partner's claim (`audit`: its key's actor name and the partner) is audited in the same transaction.
@@ -723,6 +769,8 @@ pub(crate) async fn create_participant(
     {
         return Err(ApiError::bad_request("country must be an ISO 3166-1 alpha-2 code"));
     }
+    let malaysian = specifications.iter().any(|s| s == "pint-my") && country == "MY";
+    let tax_id = tax_id(st, malaysian, sandbox, p.tax_id.as_deref())?;
     // Somebody else's verified participant: refused at once (unverified claims and sandbox participants do not
     // block anyone; a sandbox account may use any TIN).
     let taken: Option<(Uuid,)> = sqlx::query_as(
@@ -745,8 +793,8 @@ pub(crate) async fn create_participant(
     let sealed = evidence.map(|e| st.vault.seal(&format!("participant:{id}:evidence"), e.to_string().as_bytes()));
     let mut tx = st.db.begin().await?;
     let inserted = sqlx::query(
-        "INSERT INTO participants (id, client_id, scheme, value, name, country, status, status_detail, evidence, specifications)
-         SELECT $1, $2, split_part($3, ':', 1), $3, $4, $5, $6, $7, $8, $10
+        "INSERT INTO participants (id, client_id, scheme, value, name, country, status, status_detail, evidence, specifications, tax_id)
+         SELECT $1, $2, split_part($3, ':', 1), $3, $4, $5, $6, $7, $8, $10, $11
           WHERE (SELECT count(*) FROM participants WHERE client_id = $2 AND status = $6) < $9",
     )
     .bind(id)
@@ -759,6 +807,7 @@ pub(crate) async fn create_participant(
     .bind(sealed)
     .bind(MAX_UNVERIFIED_CLAIMS)
     .bind(&specifications)
+    .bind(tax_id)
     .execute(&mut *tx)
     .await;
     match inserted {
@@ -788,7 +837,7 @@ pub(crate) async fn create_participant(
     }
     tx.commit().await?;
     let row = sqlx::query_as(
-        "SELECT id, value, name, country, status, status_detail, created_at, specifications FROM participants WHERE id = $1",
+        "SELECT id, value, name, country, status, status_detail, created_at, specifications, tax_id FROM participants WHERE id = $1",
     )
     .bind(id)
     .fetch_one(&st.db)
@@ -799,13 +848,13 @@ pub(crate) async fn create_participant(
 async fn participants(State(st): State<AppState>, c: Caller) -> ApiResult<Json<Value>> {
     c.require("participants:read")?;
     let rows: Vec<ParticipantRow> =
-        sqlx::query_as("SELECT id, value, name, country, status, status_detail, created_at, specifications FROM participants WHERE client_id = $1 AND status <> 'deleted' ORDER BY created_at").bind(c.client_id).fetch_all(&st.db).await?;
+        sqlx::query_as("SELECT id, value, name, country, status, status_detail, created_at, specifications, tax_id FROM participants WHERE client_id = $1 AND status <> 'deleted' ORDER BY created_at").bind(c.client_id).fetch_all(&st.db).await?;
     Ok(Json(json!({ "items": rows.iter().map(participant_json).collect::<Vec<_>>() })))
 }
 
 async fn participant(State(st): State<AppState>, c: Caller, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     c.require("participants:read")?;
-    let row = sqlx::query_as("SELECT id, value, name, country, status, status_detail, created_at, specifications FROM participants WHERE id = $1 AND client_id = $2").bind(parse_id(&id)?).bind(c.client_id).fetch_optional(&st.db).await?;
+    let row = sqlx::query_as("SELECT id, value, name, country, status, status_detail, created_at, specifications, tax_id FROM participants WHERE id = $1 AND client_id = $2").bind(parse_id(&id)?).bind(c.client_id).fetch_optional(&st.db).await?;
     Ok(Json(participant_json(&row.ok_or_else(ApiError::not_found)?)))
 }
 

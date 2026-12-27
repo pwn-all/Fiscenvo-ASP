@@ -20,6 +20,7 @@ pub mod json_doc;
 pub mod leader;
 pub mod limits;
 pub mod metrics;
+pub mod myinvois;
 pub mod net;
 pub mod partitions;
 pub mod partner;
@@ -694,6 +695,9 @@ async fn metrics_text(State(st): State<AppState>) -> impl IntoResponse {
     let mut certs = vec![("ap", &st.ap_cert)];
     if let Some(s) = &st.smp {
         certs.push(("smp", &s.cert));
+    }
+    if let Some(s) = st.cfg.myinvois.as_ref().and_then(|c| c.signer.as_ref()) {
+        certs.push(("myinvois", &s.cert));
     }
     metrics::render_certificates(&certs, &mut out);
     out.push_str(&format!(

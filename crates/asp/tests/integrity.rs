@@ -292,7 +292,7 @@ async fn a_lost_commit_answer_never_deletes_the_stored_document_or_its_evidence(
     lose(b"INSERT INTO documents", &move |r| {
         let (x, k) = (x2.clone(), idem.clone());
         Box::pin(async move {
-            assert!(fiscenvo_asp::pipeline::submit(&r, ca, false, &x, Some(&k)).await.is_err());
+            assert!(fiscenvo_asp::pipeline::submit(&r, ca, false, &x, Some(&k), &Default::default()).await.is_err());
         })
     })
     .await;

@@ -172,6 +172,7 @@ pub async fn fence_done(conn: &mut Conn, job: &Job) -> Result<(), sqlx::Error> {
 /// during a rolling upgrade never claims or dead-letters a job kind introduced by a newer release.
 pub const KNOWN_JOB_KINDS: &[&str] = &[
     "send",
+    "clear",
     "report",
     "report_withdraw",
     "mls",
@@ -548,7 +549,7 @@ async fn recovered(st: &AppState, job: &Job) -> Result<(), sqlx::Error> {
                  WHEN 'send' THEN EXISTS (SELECT 1 FROM documents d JOIN documents me ON me.id = $3
                                           WHERE d.id = j.ref_id AND d.peer_ap = me.peer_ap)
                  WHEN 'webhook' THEN j.client_id = (SELECT client_id FROM jobs WHERE id = $2)
-                 ELSE $1 IN ('report', 'report_withdraw')
+                 ELSE $1 IN ('report', 'report_withdraw', 'clear')
                END",
     )
     .bind(&job.kind)
@@ -764,6 +765,7 @@ async fn give_up(
             pipeline::record_event_in(conn, st, ref_id, "note", Some(&detail)).await?;
             Ok(false)
         }
+        "clear" => crate::myinvois::give_up(conn, st, ref_id, msg).await.map(|()| false),
         "mls" => {
             if needs_acceptance_reconciliation(conn, kind, ref_id).await? {
                 reopen_for_reconciliation(conn, job_id, "accepted by peer; pending evidence reconciliation").await?;
@@ -801,6 +803,7 @@ async fn run(st: &AppState, job: &Job) -> Outcome {
     let ref_id = job.ref_id;
     match job.kind.as_str() {
         "send" => send(st, job).await,
+        "clear" => crate::myinvois::run(st, job).await,
         "report" => report(st, job).await,
         "report_withdraw" => report_withdraw(st, job).await,
         "mls" => send_mls(st, job).await,
@@ -846,6 +849,8 @@ struct Doc {
     has_receipt: bool,
     has_tdd_receipt: bool,
     has_tdd_withdraw_receipt: bool,
+    /// Its clearance was cancelled at the tax authority.
+    cancelled: bool,
     peer_ap: Option<String>,
     mls_to: Option<String>,
     mls_sent_at: Option<time::OffsetDateTime>,
@@ -892,6 +897,7 @@ struct Row {
     has_receipt: bool,
     has_tdd_receipt: bool,
     has_tdd_withdraw_receipt: bool,
+    cancelled: bool,
 }
 
 async fn load(st: &AppState, id: Uuid) -> Result<Doc, Outcome> {
@@ -903,7 +909,8 @@ async fn load(st: &AppState, id: Uuid) -> Result<Doc, Outcome> {
                 mls_sent_at, mls_outcome, mls_target, mls_instance_id, errors, fta_state,
                 receipt IS NOT NULL AS has_receipt,
                 tdd_receipt IS NOT NULL AS has_tdd_receipt,
-                tdd_withdraw_receipt IS NOT NULL AS has_tdd_withdraw_receipt
+                tdd_withdraw_receipt IS NOT NULL AS has_tdd_withdraw_receipt,
+                EXISTS (SELECT 1 FROM clearances WHERE document_id = $1 AND state = 'cancelled') AS cancelled
          FROM documents WHERE id = $1",
     )
     .bind(id)
@@ -958,6 +965,7 @@ async fn load(st: &AppState, id: Uuid) -> Result<Doc, Outcome> {
         has_receipt: r.has_receipt,
         has_tdd_receipt: r.has_tdd_receipt,
         has_tdd_withdraw_receipt: r.has_tdd_withdraw_receipt,
+        cancelled: r.cancelled,
         peer_ap: r.peer_ap,
         mls_to: r.mls_to,
         mls_sent_at: r.mls_sent_at,
@@ -1058,6 +1066,7 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
     };
     let delivered = match load_acceptance(st, (id, "document")).await {
         Ok(Some(delivered)) => delivered,
+        Ok(None) if d.cancelled => return Outcome::Fail("cancelled at the tax authority before it was sent".into()),
         Ok(None) => {
             let h = header(
                 &d.sender,

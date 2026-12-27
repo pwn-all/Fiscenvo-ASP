@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
+use crate::myinvois::document::Hints;
 use crate::spec::Spec;
 use crate::ubl::{self, Ubl, Violation};
 
@@ -17,6 +18,8 @@ pub const INBOUND: &str = "inbound";
 
 /// Job kinds and their attempt budgets (backoff doubles from 30 s up to 6 h between attempts).
 pub const JOB_SEND: (&str, i32) = ("send", 14);
+/// The tax authority's validation before the sending, and its cancellation (`myinvois`).
+pub const JOB_CLEAR: (&str, i32) = ("clear", 40);
 pub const JOB_REPORT: (&str, i32) = ("report", 40);
 pub const JOB_REPORT_WITHDRAW: (&str, i32) = ("report_withdraw", 40);
 pub const JOB_MLS: (&str, i32) = ("mls", 14);
@@ -40,7 +43,7 @@ pub async fn enqueue(st: &AppState, job: (&str, i32), ref_id: Uuid, delay_secs: 
 pub fn priority(kind: &str) -> i16 {
     match kind {
         "mls" | "sim_mls" => 0,
-        "send" => 1,
+        "send" | "clear" => 1,
         "report" | "report_withdraw" | "sim_fta" => 2,
         "webhook" | "smp_register" | "smp_delete" => 3,
         _ => 5,
@@ -250,6 +253,7 @@ struct RetryRow {
     withdraw_reconcile: bool,
     withdraw_resubmit: bool,
     overdue_needs_confirm: bool,
+    uncleared: bool,
     tdd_attempt: i32,
     tdd_withdraw_attempt: i32,
     payload: Vec<u8>,
@@ -324,6 +328,7 @@ pub async fn retry_with(st: &AppState, id: Uuid, confirm_c5_missing: bool) -> Re
                      AND coalesce(tdd_withdraw_sent_at, created_at) < now() - make_interval(secs => $2)
                      AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'report_withdraw' AND ref_id = d.id AND done_at IS NULL))
                 )) AS overdue_needs_confirm,
+                EXISTS (SELECT 1 FROM clearances c WHERE c.document_id = d.id AND c.state IN ('queued', 'submitted')) AS uncleared,
                 tdd_attempt, tdd_withdraw_attempt,
                 payload,
                 tdd, tdd_instance_id, tdd_receipt, tdd_peer_ap,
@@ -353,6 +358,7 @@ pub async fn retry_with(st: &AppState, id: Uuid, confirm_c5_missing: bool) -> Re
         withdraw_reconcile,
         withdraw_resubmit,
         overdue_needs_confirm,
+        uncleared,
         tdd_attempt,
         tdd_withdraw_attempt,
         payload: payload_blob,
@@ -377,7 +383,7 @@ pub async fn retry_with(st: &AppState, id: Uuid, confirm_c5_missing: bool) -> Re
     let mut queued = vec![];
     for (job, failed, reconcile, label, reset_sql) in [
         (
-            JOB_SEND,
+            if uncleared { JOB_CLEAR } else { JOB_SEND },
             send_failed,
             send_reconcile,
             "validated",
@@ -401,7 +407,7 @@ pub async fn retry_with(st: &AppState, id: Uuid, confirm_c5_missing: bool) -> Re
         if !failed && !reconcile {
             continue;
         }
-        let need_reset = (job.0 == "send" && (failed || (state == "failed" && !mls_rejected)))
+        let need_reset = (matches!(job.0, "send" | "clear") && (failed || (state == "failed" && !mls_rejected)))
             || (job.0 == "report" && (failed || (fta == "failed" && !fta_mls_rejected)))
             || (job.0 == "report_withdraw" && fta == "failed");
         if need_reset {
@@ -740,7 +746,11 @@ pub async fn view_on(st: &AppState, db: &sqlx::PgPool, client: Uuid, id: Uuid, w
             .await?;
     let row = row.ok_or_else(ApiError::not_found)?;
     let created = row.created_at;
+    let malaysian = row.doctype.contains("@my-");
     let mut v = view_json(st, row)?;
+    if malaysian && let Some(clearance) = crate::myinvois::view(st, id).await? {
+        v["clearance"] = clearance;
+    }
     if with_events {
         let events: Vec<(String, Option<Vec<u8>>, time::OffsetDateTime)> =
             sqlx::query_as(
@@ -851,6 +861,12 @@ fn unique_violation(e: &sqlx::Error) -> Option<&str> {
     }
 }
 
+/// Refuses an accepted document after all: a tax authority did, before it was sent.
+pub async fn refuse_in(conn: &mut Conn, st: &AppState, id: Uuid, found: &[Violation]) -> Result<(), sqlx::Error> {
+    store_errors_in(conn, st, id, &found).await?;
+    transition_in(conn, st, id, Some("rejected"), None, Some(&summary(found))).await
+}
+
 /// The checks of a submission (POST /v1/documents and POST /v1/validate): the profile, then our endpoint policy.
 pub async fn check(st: &AppState, xml: &str) -> ApiResult<Result<Ubl, Vec<Violation>>> {
     let checked = validate(st, xml).await.map_err(|Unavailable(e)| {
@@ -875,8 +891,9 @@ pub async fn submit(
     sandbox: bool,
     xml: &str,
     idempotency_key: Option<&str>,
+    hints: &Hints,
 ) -> ApiResult<(bool, Value)> {
-    submit_with(st, client, sandbox, xml, idempotency_key, |v| std::future::ready(json!(v))).await
+    submit_with(st, client, sandbox, xml, idempotency_key, hints, |v| std::future::ready(json!(v))).await
 }
 
 /// [`submit`] with the stored errors of a refused document written by `describe` (a JSON submission names the
@@ -887,9 +904,14 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
     sandbox: bool,
     xml: &str,
     idempotency_key: Option<&str>,
+    hints: &Hints,
     describe: impl FnOnce(Vec<Violation>) -> F + Send,
 ) -> ApiResult<(bool, Value)> {
-    let digest = sha256(xml.as_bytes());
+    let digest = match hints == &Hints::default() {
+        true => sha256(xml.as_bytes()),
+        // Another document for the tax authority.
+        false => sha256(format!("{xml}\n{hints:?}").as_bytes()),
+    };
     if let Some(v) = idempotent_repeat(st, client, idempotency_key, &digest).await? {
         return Ok((false, v));
     }
@@ -900,11 +922,7 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
         }
         return Err(crate::sandbox::refuse(st, client).await);
     }
-    let checked = check(st, xml).await?;
-    let errors = match &checked {
-        Err(v) => describe(v.clone()).await,
-        Ok(_) => Value::Null,
-    };
+    let mut checked = check(st, xml).await?;
     let (sender, receiver, doctype, process) = match &checked {
         Ok(u) => {
             let (s, r) = u.sender_receiver();
@@ -918,11 +936,12 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
         Err(_) => Default::default(),
     };
     let mut sender_country = None;
+    let mut clearance = None;
     if let Some(spec) = checked.as_ref().ok().and_then(Ubl::spec) {
         // A client may only send as a participant it registered, verified and in the SML (a sandbox account: one
         // of its sandbox participants), and in a specification of that participant.
-        sender_country = sqlx::query_scalar::<_, String>(
-            "SELECT country FROM participants WHERE client_id = $1 AND lower(value) = lower($2) AND status = $3 AND $4 = ANY(specifications)",
+        let participant: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT country, tax_id FROM participants WHERE client_id = $1 AND lower(value) = lower($2) AND status = $3 AND $4 = ANY(specifications)",
         )
         .bind(client)
         .bind(&sender)
@@ -930,16 +949,34 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
         .bind(spec.name)
         .fetch_optional(&st.db)
         .await?;
-        if sender_country.is_none() {
+        let Some((country, tax_id)) = participant else {
             let of = if spec.is_uae() { String::new() } else { format!(" for {}", spec.name) };
             return Err(ApiError::forbidden(format!(
                 "{sender} is not a registered participant of this account{of} (POST /v1/participants, then the operator's verification)"
             )));
+        };
+        sender_country = Some(country);
+        if let Some(tax_id) = tax_id.filter(|t| t != crate::myinvois::EXEMPT && spec.name == "pint-my") {
+            let (xml, hints) = (xml.to_string(), hints.clone());
+            let now = time::OffsetDateTime::now_utc();
+            let built = tokio::task::spawn_blocking(move || {
+                crate::myinvois::document::build(&xml, &tax_id, &hints, now).map(|document| (tax_id, document))
+            });
+            match built.await.map_err(ApiError::internal)? {
+                // A sandbox account's documents go nowhere, to no tax authority either.
+                Ok(c) => clearance = (!sandbox).then_some(c),
+                Err(v) => checked = Err(v),
+            }
         }
     }
+    let errors = match &checked {
+        Err(v) => describe(v.clone()).await,
+        Ok(_) => Value::Null,
+    };
     // The FTA's rules (the report, report-only buyers, the 14 Business Days) are PINT AE's.
     let uae = checked.as_ref().ok().and_then(Ubl::spec).is_some_and(Spec::is_uae);
-    let report_only = uae && st.cfg.report_only_endpoints.iter().any(|e| e.eq_ignore_ascii_case(&receiver));
+    let report_only =
+        (uae || clearance.is_some()) && st.cfg.report_only_endpoints.iter().any(|e| e.eq_ignore_ascii_case(&receiver));
     let id = Uuid::new_v4();
     let u = checked.as_ref().ok();
     // Final from the first event on for a document of another specification. A refused one is never reported either:
@@ -1091,7 +1128,9 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
                 );
                 transition_in(&mut tx, st, id, None, None, Some(&note)).await?;
             }
-            if report_only {
+            if let Some((tax_id, document)) = &clearance {
+                crate::myinvois::queue_in(&mut tx, st, id, tax_id, document).await?;
+            } else if report_only {
                 let note = "report-only receiver: reported to the FTA, not sent over Peppol";
                 transition_in(&mut tx, st, id, None, None, Some(note)).await?;
             } else {

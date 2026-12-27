@@ -115,12 +115,9 @@ pub static COUNTRIES: [Country; 22] = [
         operator: &[
             "MDEC's accreditation (a company of at least a year, paid-up capital, ISO/IEC 27001)",
             "an account at the Malaysian SMP: identifiers are registered there, not at your own SMP",
-            "the clients' authorisation as MyInvois intermediary, and a signing certificate of a Malaysian licensed CA",
+            "for MyInvois (MYINVOIS_CLIENT_ID): an ERP client id, every client's appointment of you as intermediary, a signing certificate of a licensed Malaysian CA",
         ],
-        missing: &[
-            "the validation of every invoice by MyInvois (IRBM) before it is delivered",
-            "the interface of the Malaysian SMP (not public)",
-        ],
+        missing: &["the interface of the Malaysian SMP (not public)"],
         ..bis("MY", "Malaysia", &["0230"])
     },
     Country {

@@ -51,7 +51,7 @@ Upgrading from a pre-PASR release (migration `0026` or earlier): raise `RETENTIO
 `fiscenvo-asp document-retry` for any withdrawals requested during cutover), or roll **all** `asp-worker` replicas
 strictly before rolling `asp-ap` ([RELEASES.md](RELEASES.md), [OPERATIONS.md](OPERATIONS.md)).
 
-Upgrading to other specifications (migrations `0034` to `0036`): run `migrate` with the new `COUNTRY` or
+Upgrading to other specifications (migrations `0034` to `0039`): run `migrate` with the new `COUNTRY` or
 `PEPPOL_SPECIFICATIONS`, so that it stores their validation rules (it needs `repo1.maven.org` on port 443, or
 [`rules-import`](CONFIGURATION.md#country)): the services do not start without them. With `DATABASE_READ_URL`, let the replica catch up with
 the migration before you roll `asp-smp` (its lookups answer `503` until then). Roll **every** service to this release before you

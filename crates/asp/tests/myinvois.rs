@@ -1,0 +1,682 @@
+//! MyInvois (`asp::myinvois`) against a stand-in for IRBM's API that answers as its SDK documents it.
+mod common;
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use axum::Router;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use base64::Engine;
+use common::*;
+use fiscenvo_asp::myinvois::document::{self, Hints};
+use fiscenvo_asp::myinvois::{Connection, valid_tax_id};
+use peppol::cert::Credentials;
+use reqwest::Method as M;
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use uuid::Uuid;
+
+const MY_SELLER: &str = "0230:01202001234567";
+const MY_BUYER: &str = "0230:01201901234567";
+/// Its access point is down.
+const MY_AWAY: &str = "0230:01202101234567";
+const TIN: &str = "C2584563222";
+
+fn malaysian(n: u32) -> String {
+    fixture("invoice-my.xml")
+        .replace("6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", &Uuid::new_v4().to_string())
+        .replace("MY-0001", &format!("MY/{n:04} #&amp;"))
+}
+
+struct Submitted {
+    uuid: String,
+    submission: String,
+    number: String,
+    issued: String,
+    document: String,
+    /// What the next looks at it find; the last one stays.
+    status: VecDeque<&'static str>,
+    error: Value,
+    at: OffsetDateTime,
+}
+
+#[derive(Default)]
+struct Authority {
+    documents: Vec<Submitted>,
+    logins: usize,
+    /// What the next submissions run into.
+    script: VecDeque<&'static str>,
+    /// The search does not show a document yet.
+    unlisted: bool,
+    /// The cancellation is refused.
+    keep: bool,
+    calls: Vec<String>,
+}
+
+type Irbm = Arc<Mutex<Authority>>;
+
+fn answer(status: u16, body: Value) -> Response {
+    (StatusCode::from_u16(status).unwrap(), axum::Json(body)).into_response()
+}
+
+fn wait(status: u16, body: Value) -> Response {
+    (StatusCode::from_u16(status).unwrap(), [("Retry-After", "1")], axum::Json(body)).into_response()
+}
+
+async fn login(State(a): State<Irbm>, headers: HeaderMap, body: String) -> Response {
+    assert_eq!(body, "client_id=erp&client_secret=s%26cret&grant_type=client_credentials&scope=InvoicingAPI");
+    if headers["onbehalfof"] == "C000" {
+        return answer(400, json!({ "error": "invalid_client" }));
+    }
+    assert_eq!(headers["onbehalfof"], TIN);
+    let mut a = a.lock().unwrap();
+    a.logins += 1;
+    answer(200, json!({ "access_token": format!("token {}", a.logins), "token_type": "Bearer", "expires_in": 3600 }))
+}
+
+async fn submissions(State(a): State<Irbm>, headers: HeaderMap, body: String) -> Response {
+    let mut a = a.lock().unwrap();
+    assert_eq!(headers["authorization"], format!("Bearer token {}", a.logins));
+    let does = a.script.pop_front().unwrap_or("Valid");
+    a.calls.push(format!("submit {does}"));
+    match does {
+        "429" => return wait(429, json!({})),
+        "401" => return answer(401, json!({})),
+        "422" => return wait(422, json!({ "error": { "code": "DuplicateSubmission", "message": "again" } })),
+        "400" => return answer(400, json!({ "error": { "code": "BadStructure", "message": "no" } })),
+        "reject" => {
+            let error = json!({ "code": "ValidationError", "message": "Validation Error", "target": "MY",
+                "details": [{ "code": "CF321", "message": "Issuance date too old", "propertyPath": "Invoice.IssueDate" }] });
+            return answer(
+                202,
+                json!({ "submissionUID": null, "acceptedDocuments": [],
+                "rejectedDocuments": [{ "invoiceCodeNumber": "MY", "error": error }] }),
+            );
+        }
+        _ => {}
+    }
+    let body: Value = serde_json::from_str(&body).unwrap();
+    let d = &body["documents"][0];
+    let bytes = base64::engine::general_purpose::STANDARD.decode(d["document"].as_str().unwrap()).unwrap();
+    let hash: String = peppol::dsig::sha256(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!((d["format"].as_str(), d["documentHash"].as_str()), (Some("JSON"), Some(&*hash)));
+    let n = a.documents.len() + 1;
+    let status = match does {
+        "Invalid" | "DV302" => ["Submitted", "Invalid"],
+        _ => ["Submitted", "Valid"],
+    };
+    let error = json!({ "errorCode": "Error03", "error": "Validation failed", "innerError": [
+        { "errorCode": if does == "DV302" { "DV302" } else { "CV103" }, "error": "The TIN is unknown", "propertyPath": "Invoice" }] });
+    let (uuid, submission) = (format!("UUID{n}"), format!("SUB{n}"));
+    let document = String::from_utf8(bytes).unwrap();
+    let v: Value = serde_json::from_str(&document).unwrap();
+    let field = |name: &str| v["Invoice"][0][name][0]["_"].as_str().unwrap().to_string();
+    assert_eq!(d["codeNumber"], field("ID"));
+    a.documents.push(Submitted {
+        uuid: uuid.clone(),
+        submission: submission.clone(),
+        number: d["codeNumber"].as_str().unwrap().into(),
+        issued: format!("{}T{}", field("IssueDate"), field("IssueTime")),
+        document,
+        status: status.into(),
+        error,
+        at: OffsetDateTime::now_utc(),
+    });
+    match does {
+        "lose" => answer(504, json!({})),
+        _ => answer(
+            202,
+            json!({ "submissionUID": submission, "acceptedDocuments": [{ "uuid": uuid, "invoiceCodeNumber": d["codeNumber"] }],
+            "rejectedDocuments": [] }),
+        ),
+    }
+}
+
+fn summary(d: &mut Submitted) -> Value {
+    let status = d.status[0];
+    if d.status.len() > 1 {
+        d.status.pop_front();
+    }
+    json!({ "uuid": d.uuid, "submissionUid": d.submission, "longId": if status == "Valid" { "LONG" } else { "" }, "internalId": d.number, "dateTimeIssued": d.issued,
+        "status": status, "dateTimeValidated": "2026-12-15T08:09:10Z" })
+}
+
+async fn submission(State(a): State<Irbm>, Path(id): Path<String>) -> Response {
+    let mut a = a.lock().unwrap();
+    let found: Vec<Value> = a.documents.iter_mut().filter(|d| d.submission == id).map(summary).collect();
+    answer(200, json!({ "submissionUid": id, "documentCount": 1, "overallStatus": "x", "documentSummary": found }))
+}
+
+async fn search(State(a): State<Irbm>, Query(q): Query<Vec<(String, String)>>) -> Response {
+    let get = |name: &str| q.iter().find(|p| p.0 == name).unwrap().1.clone();
+    let mut a = a.lock().unwrap();
+    a.calls.push("search".into());
+    let time = |name: &str| OffsetDateTime::parse(&get(name), &Rfc3339).unwrap();
+    let [from, to, issued_from, issued_to] =
+        ["submissionDateFrom", "submissionDateTo", "issueDateFrom", "issueDateTo"].map(time);
+    assert!(to - from < time::Duration::days(31));
+    if a.unlisted {
+        return answer(200, json!({ "result": [], "metadata": { "totalPages": 1, "totalCount": 0 } }));
+    }
+    // What was asked for is on the second page, after one of the same number.
+    let first = get("pageNo") == "1";
+    let found: Vec<Value> = (a.documents.iter_mut())
+        .filter(|d| from <= d.at && d.at <= to && d.document.contains(&format!("[{{\"_\":\"{}\"", get("documentType"))))
+        .filter(|d| (issued_from..issued_to).contains(&at(&d.issued)))
+        .map(|d| match first {
+            true => json!({ "internalId": d.number, "dateTimeIssued": "2026-12-15T00:00:01Z", "status": "Valid", "uuid": "OTHER", "submissionUid": "OTHER" }),
+            false => summary(d),
+        })
+        .collect();
+    answer(200, json!({ "result": found, "metadata": { "totalPages": 2, "totalCount": 101 } }))
+}
+
+async fn details(State(a): State<Irbm>, Path(uuid): Path<String>) -> Response {
+    let mut a = a.lock().unwrap();
+    let d = a.documents.iter_mut().find(|d| d.uuid == uuid).unwrap();
+    let steps = json!([{ "name": "Structure", "status": "Valid", "error": null }, { "name": "Taxpayer", "status": "Invalid", "error": d.error }]);
+    answer(
+        200,
+        json!({ "uuid": uuid, "status": d.status[0], "validationResults": { "status": "Invalid", "validationSteps": steps } }),
+    )
+}
+
+async fn cancelled(State(a): State<Irbm>, Path(uuid): Path<String>, axum::Json(body): axum::Json<Value>) -> Response {
+    assert_eq!(body, json!({ "status": "cancelled", "reason": "Wrong \"buyer\"" }));
+    let mut a = a.lock().unwrap();
+    a.calls.push("cancel".into());
+    if a.keep {
+        let e = json!({ "code": "OperationPeriodOver", "message": "The time for cancellation has expired" });
+        return answer(400, json!({ "error": e }));
+    }
+    let d = a.documents.iter_mut().find(|d| d.uuid == uuid).unwrap();
+    d.status = ["Cancelled"].into();
+    answer(200, json!({ "uuid": uuid, "status": "Cancelled" }))
+}
+
+/// A Malaysian operator's service, its MyInvois, and the key of its client with both participants.
+async fn malaysia(schema: &str) -> Option<(Env, Irbm, String)> {
+    let irbm = Irbm::default();
+    let (l, api) = bind().await;
+    serve(
+        l,
+        Router::new()
+            .route("/connect/token", post(login))
+            .route("/api/v1.0/documentsubmissions/", post(submissions))
+            .route("/api/v1.0/documentsubmissions/{id}", get(submission))
+            .route("/api/v1.0/documents/search", get(search))
+            .route("/api/v1.0/documents/{uuid}/details", get(details))
+            .route("/api/v1.0/documents/state/{uuid}/state", put(cancelled))
+            .with_state(irbm.clone()),
+    );
+    let validator = international().await;
+    let env = setup_with(schema, |c| {
+        validator(c);
+        c.specifications = fiscenvo_asp::spec::parse_list(["pint-ae", "pint-my"].into_iter()).unwrap();
+        c.country = "MY".into();
+        c.report_only_endpoints = vec!["0230:EI00000000010".into()];
+        c.myinvois = Some(Connection {
+            api,
+            portal: "https://portal.example".into(),
+            client_id: "erp".into(),
+            client_secret: "s&cret".into(),
+            signer: Some(signer().into()),
+        });
+        let fiscenvo_asp::config::Directory::Static { path } = &c.directory else { unreachable!() };
+        let mut peers: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        for p in [MY_SELLER, MY_BUYER] {
+            peers[p] = peers[BUYER].clone();
+        }
+        peers[MY_AWAY] = json!({ "url": "http://127.0.0.1:9/as4", "cert_pem": peers[BUYER]["cert_pem"] });
+        std::fs::write(path, peers.to_string()).unwrap();
+    })
+    .await?;
+    let (_, key) = env.client("Kedai", ALL).await;
+    for (identifier, tax_id) in [(MY_SELLER, TIN), (MY_BUYER, "exempt")] {
+        let body = json!({ "identifier": identifier, "name": "n", "tax_id": tax_id });
+        let (code, v) = env.pcall(&key, M::POST, "/v1/participants", body).await;
+        assert_eq!((code, &v["tax_id"], &v["country"]), (201, &json!(tax_id), &json!("MY")), "{v}");
+    }
+    sqlx::query("UPDATE participants SET status = 'registered'").execute(&env.st.db).await.unwrap();
+    Some((env, irbm, key))
+}
+
+async fn cli(st: &fiscenvo_asp::AppState, cmd: &str, args: &[&str]) -> Result<(), String> {
+    fiscenvo_asp::cli::command(st, cmd, &args.iter().map(|a| a.to_string()).collect::<Vec<_>>()).await
+}
+
+fn signer() -> Credentials {
+    static PEM: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    let (cert, key) = PEM.get_or_init(|| peppol::testpki::self_signed("Kedai"));
+    Credentials::from_pem(cert, key).unwrap()
+}
+
+/// What `sign` was given, as IRBM takes the signature off again.
+fn unsigned(signed: &str) -> String {
+    format!("{}}}]}}", signed.split_once(",\"UBLExtensions\":").unwrap().0)
+}
+
+fn at(when: &str) -> OffsetDateTime {
+    OffsetDateTime::parse(when, &Rfc3339).unwrap()
+}
+
+fn mapped(xml: &str, hints: &Hints) -> Result<Value, Vec<String>> {
+    match document::build(xml, TIN, hints, at("2026-12-15T03:00:00Z")) {
+        Ok(json) => Ok(serde_json::from_str::<Value>(&json).unwrap()["Invoice"][0].clone()),
+        Err(v) => Err(v.into_iter().map(|v| format!("{}: {}", v.rule, v.message)).collect()),
+    }
+}
+
+#[test]
+fn a_pint_document_is_told_in_the_terms_of_myinvois() {
+    let xml = malaysian(1);
+    let v = mapped(&xml, &Hints::default()).unwrap();
+    let ids = |party: &str| -> Vec<(String, String)> {
+        let ids = v[party][0]["Party"][0]["PartyIdentification"].as_array().unwrap();
+        let text = |v: &Value| v.as_str().unwrap().to_string();
+        ids.iter().map(|i| (text(&i["ID"][0]["schemeID"]), text(&i["ID"][0]["_"]))).collect()
+    };
+    let known = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+        list.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    };
+    assert_eq!(
+        ids("AccountingSupplierParty"),
+        known(&[("TIN", TIN), ("BRN", "202001234567"), ("SST", "W10180832000123"), ("TTX", "NA")])
+    );
+    assert_eq!(
+        ids("AccountingCustomerParty"),
+        known(&[("TIN", "C1234567890"), ("BRN", "201901234567"), ("SST", "NA")])
+    );
+    let at = |path: &str| v.pointer(path).unwrap_or_else(|| panic!("{path}: {v}")).clone();
+    for (path, value) in [
+        ("/ID/0/_", json!("MY/0001 #&")),
+        ("/InvoiceTypeCode/0", json!({ "_": "01", "listVersionID": "1.1" })),
+        // No time of its own: the start of its day in UTC, which is past.
+        ("/IssueDate/0/_", json!("2026-12-15")),
+        ("/IssueTime/0/_", json!("00:00:00Z")),
+        ("/AccountingSupplierParty/0/Party/0/PostalAddress/0/CountrySubentityCode/0/_", json!("14")),
+        ("/AccountingCustomerParty/0/Party/0/PostalAddress/0/CountrySubentityCode/0/_", json!("07")),
+        ("/AccountingCustomerParty/0/Party/0/PostalAddress/0/Country/0/IdentificationCode/0/_", json!("MYS")),
+        ("/PaymentMeans/0/PaymentMeansCode/0/_", json!("03")),
+        ("/TaxTotal/0/TaxAmount/0", json!({ "_": 9, "currencyID": "MYR" })),
+        ("/TaxTotal/0/TaxSubtotal/1/TaxCategory/0/ID/0/_", json!("E")),
+        ("/TaxTotal/0/TaxSubtotal/1/TaxCategory/0/TaxExemptionReason/0/_", json!("Exempt goods, schedule A")),
+        // Ten cost 50, and MyInvois wants the price of one.
+        ("/InvoiceLine/0/Price/0/PriceAmount/0/_", json!(5)),
+        ("/InvoiceLine/0/ItemPriceExtension/0/Amount/0/_", json!(100)),
+        // 10 per cent are a factor of 0.1.
+        ("/InvoiceLine/0/AllowanceCharge/0/MultiplierFactorNumeric/0/_", json!(0.1)),
+        ("/InvoiceLine/0/TaxTotal/0/TaxSubtotal/0/TaxCategory/0/ID/0/_", json!("01")),
+        ("/InvoiceLine/0/TaxTotal/0/TaxAmount/0/_", json!(9)),
+        (
+            "/InvoiceLine/0/Item/0/CommodityClassification/0/ItemClassificationCode/0",
+            json!({ "_": "022", "listID": "CLASS" }),
+        ),
+        ("/InvoiceLine/1/Item/0/Description/0/_", json!("Buku teks")),
+    ] {
+        assert_eq!(at(path), value, "{path}");
+    }
+    // The seller's clock is Malaysia's.
+    let timed = xml.replace("</cbc:IssueDate>", "</cbc:IssueDate><cbc:IssueTime>07:30:00</cbc:IssueTime>");
+    let v = mapped(&timed, &Hints::default()).unwrap();
+    assert_eq!((&v["IssueDate"][0]["_"], &v["IssueTime"][0]["_"]), (&json!("2026-12-14"), &json!("23:30:00Z")));
+}
+
+#[test]
+fn what_myinvois_would_miss_is_said_before_it_is_asked() {
+    let good = malaysian(1);
+    let hints = |kind: Option<&str>, id: Option<&str>| Hints {
+        myinvois_type: kind.map(str::to_string),
+        counterparty_id_type: id.map(str::to_string),
+    };
+    let none = Hints::default();
+    let without = |a: &str, b: &str| {
+        let (i, j) = (good.find(a).unwrap(), good.find(b).unwrap() + b.len());
+        format!("{}{}", &good[..i], &good[j..])
+    };
+    for (xml, hints, rule, mentions) in [
+        (without("<cbc:Telephone>+60", "5678</cbc:Telephone>"), &none, "missing", "the supplier's telephone"),
+        (without("<cbc:IndustryClass", "</cbc:IndustryClassificationCode>"), &none, "missing", "MSIC"),
+        (good.replace("Pulau Pinang", "Bayern"), &none, "state", "the buyer's CountrySubentity \"Bayern\""),
+        (good.replace("listID=\"CG\"", "listID=\"HS\""), &none, "missing", "the classification of line 1"),
+        (good.replace(TIN, "C999"), &none, "tin", "TIN C999 is not the TIN"),
+        (without("<cbc:TaxExemptionReason>", "</cbc:TaxExemptionReason>"), &none, "missing", "tax exemption"),
+        (good.replace(">380<", ">388<"), &none, "type", "type 388"),
+        (good.clone(), &hints(Some("02"), None), "type", "not a MyInvois document of type 02"),
+        (good.clone(), &hints(None, Some("VISA")), "type", "NRIC, PASSPORT or ARMY"),
+        (good.replace(">159.00<", ">99999999999999999.00<"), &none, "number", "PayableAmount"),
+        (good.replace("MYR", "USD"), &none, "missing", "exchange rate from USD to MYR"),
+        (good.replace(">380<", ">383<"), &none, "missing", "the invoice that is adjusted"),
+        (good.replace("Buku teks", &"x".repeat(300 * 1024)), &none, "size", "too large"),
+    ] {
+        let found = mapped(&xml, hints).unwrap_err();
+        let of = format!("asp-myinvois-{rule}: ");
+        assert!(found.iter().any(|f| f.starts_with(&of) && f.contains(mentions)), "{rule} {mentions}: {found:?}");
+    }
+    // Two IRBM types share a code of PINT MY: the client tells them apart.
+    let original = "<cac:BillingReference><cac:InvoiceDocumentReference><cbc:ID>MY-0</cbc:ID><cbc:UUID>F9D425P6DS7D8IU</cbc:UUID></cac:InvoiceDocumentReference></cac:BillingReference><cac:AccountingSupplierParty>";
+    let credit = good.replace(">380<", ">381<").replacen("<cac:AccountingSupplierParty>", original, 1);
+    for (asked, kind) in [(None, "02"), (Some("04"), "04")] {
+        let v = mapped(&credit, &hints(asked, Some("NRIC"))).unwrap();
+        assert_eq!(v["InvoiceTypeCode"][0]["_"], kind);
+        let id = &v["AccountingCustomerParty"][0]["Party"][0]["PartyIdentification"][1]["ID"][0]["schemeID"];
+        assert_eq!(id, "NRIC");
+        let uuid = &v["BillingReference"][0]["InvoiceDocumentReference"][0]["UUID"][0]["_"];
+        assert_eq!(uuid, "F9D425P6DS7D8IU");
+    }
+    for (v, ok) in [
+        ("exempt", true),
+        ("C2584563222", true),
+        ("IG1:202001234567", true),
+        ("", false),
+        ("C 1", false),
+        ("C1:", false),
+        ("C12345678901234", false),
+    ] {
+        assert_eq!(valid_tax_id(v), ok, "{v:?}");
+    }
+}
+
+/// The SDK's recipe: the signature and the document digest are over the document without its signature, the properties'
+/// digest over the QualifyingProperties.
+#[test]
+fn a_document_is_signed_as_the_sdk_says() {
+    let by = signer();
+    let json = document::build(&malaysian(1), TIN, &Hints::default(), at("2026-12-15T03:00:00Z")).unwrap();
+    let signed = document::sign(&json, &by, at("2026-12-15T03:00:01Z"));
+    assert_eq!(unsigned(&signed), json);
+    let v: Value = serde_json::from_str(&signed).unwrap();
+    let s = v
+        .pointer("/Invoice/0/UBLExtensions/0/UBLExtension/0/ExtensionContent/0/UBLDocumentSignatures/0/SignatureInformation/0/Signature/0")
+        .unwrap();
+    // RSA PKCS #1 v1.5 has one signature for a text.
+    assert_eq!(s["SignatureValue"][0]["_"], peppol::dsig::b64(&peppol::dsig::sign(&json, &by.key)));
+    let digest = |of: &str| json!(peppol::dsig::b64(&peppol::dsig::sha256(of.as_bytes())));
+    let references = &s["SignedInfo"][0]["Reference"];
+    assert_eq!(references[1]["DigestValue"][0]["_"], digest(&json));
+    let start = signed.find("{\"Target\":\"signature\"").unwrap();
+    let end = signed.find("]}],\"KeyInfo\"").unwrap();
+    assert_eq!(references[0]["DigestValue"][0]["_"], digest(&signed[start..end]), "{}", &signed[start..end]);
+    let properties = &s["Object"][0]["QualifyingProperties"][0]["SignedProperties"][0]["SignedSignatureProperties"][0];
+    assert_eq!(properties["SigningTime"][0]["_"], "2026-12-15T03:00:01Z");
+    let cert = &properties["SigningCertificate"][0]["Cert"][0];
+    assert_eq!(cert["CertDigest"][0]["DigestValue"][0]["_"], peppol::dsig::b64(&peppol::dsig::sha256(&by.cert.der)));
+    assert_eq!(cert["IssuerSerial"][0]["X509SerialNumber"][0]["_"], by.cert.serial_decimal());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invoice_is_sent_once_myinvois_has_validated_it() {
+    let (env, irbm, key) = need_db!(malaysia("my_valid").await);
+    let xml = malaysian(1);
+    let (code, v) = env.submit(&key, &xml, Some("k1")).await;
+    assert_eq!(
+        (code, v["state"].as_str(), v["fta_state"].as_str()),
+        (202, Some("validated"), Some("not_required")),
+        "{v}"
+    );
+    let id = v["id"].as_str().unwrap().to_string();
+    assert_eq!(env.doc(&key, &id).await["clearance"]["state"], "queued");
+    let clearance = async || env.doc(&key, &id).await["clearance"].clone();
+    // Not before: the submission waits, and nothing is on its way to the buyer.
+    env.run_jobs().await;
+    assert_eq!(clearance().await["state"], "submitted");
+    assert_eq!(env.count("SELECT count(*) FROM jobs WHERE kind = 'send'").await, 0);
+    let (code, v) =
+        env.call(&key, M::POST, &format!("/v1/documents/{id}/cancel"), Some(json!({ "reason": "r" }))).await;
+    assert_eq!(code, 409, "{v}");
+    let received = "SELECT count(*) FROM documents WHERE direction = 'inbound' AND state = 'validated'";
+    env.until("received", async || env.count(received).await == 1).await;
+    let c = clearance().await;
+    let link = "https://portal.example/UUID1/share/LONG";
+    assert_eq!(
+        c,
+        json!({ "authority": "MyInvois", "state": "valid", "uuid": "UUID1", "link": link, "validated_at": c["validated_at"] })
+    );
+    assert!(c["validated_at"].as_str().unwrap().starts_with("2026-12-15T08:09:10"), "{c}");
+    {
+        let a = irbm.lock().unwrap();
+        assert_eq!((a.documents.len(), a.logins, a.documents[0].number.as_str()), (1, 1, "MY/0001 #&"));
+        let json = unsigned(&a.documents[0].document);
+        assert!(a.documents[0].document.contains(&peppol::dsig::b64(&peppol::dsig::sign(&json, &signer().key))));
+    }
+    // What the buyer has says where to look it up; and it is still the seller's document.
+    let sent = env.http.get(format!("{}/v1/documents/{id}/xml", env.api)).bearer_auth(&key).send().await.unwrap();
+    let sent = sent.text().await.unwrap();
+    let i = sent.find("<cac:AdditionalDocumentReference").unwrap();
+    let j = sent.find("</cac:AdditionalDocumentReference>").unwrap() + "</cac:AdditionalDocumentReference>".len();
+    for part in
+        ["<cbc:ID>UUID1</cbc:ID><cbc:DocumentTypeCode>938<", link, "<cbc:ValidationDate>2026-12-15<", ">08:09:10Z<"]
+    {
+        assert!(sent[i..j].contains(part), "{part}: {}", &sent[i..j]);
+    }
+    assert_eq!(format!("{}{}", &sent[..i], &sent[j..]), xml);
+    let received: String = {
+        let (_, v) = env.get(&key, "/v1/documents?direction=inbound").await;
+        let id = v["items"][0]["id"].as_str().unwrap().to_string();
+        let r = env.http.get(format!("{}/v1/documents/{id}/xml", env.api)).bearer_auth(&key).send().await.unwrap();
+        r.text().await.unwrap()
+    };
+    assert!(received.contains(link));
+    assert_eq!(
+        env.submit(&key, &xml, Some("k1")).await.0,
+        200,
+        "a repeat of the request, though the document has changed"
+    );
+    // Self-billed: the buyer of the document is the taxpayer.
+    let self_billed = malaysian(2)
+        .replace("billing-1@my-1", "selfbilling-1@my-1")
+        .replace("urn:peppol:bis:billing", "urn:peppol:bis:selfbilling")
+        .replace(">380<", ">389<");
+    let (code, v) = env.submit(&key, &self_billed, None).await;
+    assert_eq!((code, v["state"].as_str()), (202, Some("validated")), "the issuer, the buyer, is exempt: {v}");
+    assert!(env.doc(&key, v["id"].as_str().unwrap()).await["clearance"].is_null());
+    assert_eq!(irbm.lock().unwrap().documents.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_myinvois_refuses_is_rejected_with_its_reasons() {
+    let (env, irbm, key) = need_db!(malaysia("my_invalid").await);
+    // What it would miss is said at once, and it is never asked.
+    let (code, v) = env.submit(&key, &malaysian(1).replace("Pulau Pinang", "Bayern"), None).await;
+    assert_eq!((code, v["errors"][0]["rule"].as_str()), (422, Some("asp-myinvois-state")), "{v}");
+    // Refused at once, refused by the validation, then corrected under the same number.
+    irbm.lock().unwrap().script = ["reject", "Invalid"].into();
+    for (rule, text) in [
+        ("myinvois-CF321", "Issuance date too old (Invoice.IssueDate)"),
+        ("myinvois-CV103", "The TIN is unknown (Invoice)"),
+    ] {
+        let (code, v) = env.submit(&key, &malaysian(1), None).await;
+        assert_eq!(code, 202, "{v}");
+        let id = v["id"].as_str().unwrap();
+        env.until("rejected", async || env.doc(&key, id).await["state"] == "rejected").await;
+        let d = env.doc(&key, id).await;
+        let error = &d["errors"][0];
+        assert_eq!((error["rule"].as_str(), error["message"].as_str()), (Some(rule), Some(text)), "{d}");
+        assert_eq!((&d["clearance"]["state"], &d["fta_state"]), (&json!("invalid"), &json!("not_required")), "{d}");
+    }
+    let (code, v) = env.submit(&key, &malaysian(1), None).await;
+    assert_eq!(code, 202, "{v}");
+    let id = v["id"].as_str().unwrap();
+    env.until("valid", async || env.doc(&key, id).await["clearance"]["state"] == "valid").await;
+    // The client's hint makes another document of the same XML.
+    let hinted = env.http.post(format!("{}/v1/documents?counterparty_id_type=VISA", env.api)).bearer_auth(&key);
+    let r = hinted.header("Content-Type", "application/xml").body(malaysian(7)).send().await.unwrap();
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["errors"][0]["rule"], "asp-myinvois-type", "{v}");
+}
+
+/// Whatever happens to an answer, one invoice becomes one valid document at MyInvois.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_answer_makes_no_second_document() {
+    let (env, irbm, key) = need_db!(malaysia("my_lost").await);
+    let submit = async |n: u32| {
+        let (code, v) = env.submit(&key, &malaysian(n), None).await;
+        assert_eq!(code, 202, "{v}");
+        v["id"].as_str().unwrap().to_string()
+    };
+    let cleared = async |id: &str| {
+        env.until("valid", async || env.doc(&key, id).await["clearance"]["state"] == "valid").await;
+        env.doc(&key, id).await["clearance"]["uuid"].as_str().unwrap().to_string()
+    };
+    let calls = || std::mem::take(&mut irbm.lock().unwrap().calls);
+    // Found by the search of the next attempt.
+    irbm.lock().unwrap().script = ["lose"].into();
+    assert_eq!(cleared(&submit(1).await).await, "UUID1");
+    assert_eq!(calls(), ["submit lose", "search", "search"], "two pages");
+    // Not listed yet: MyInvois itself refuses the same bytes, and the next search finds it.
+    {
+        let mut a = irbm.lock().unwrap();
+        (a.script, a.unlisted) = (["lose", "422"].into(), true);
+    }
+    let id = submit(2).await;
+    env.until("asked again", async || irbm.lock().unwrap().calls.contains(&"submit 422".to_string())).await;
+    irbm.lock().unwrap().unlisted = false;
+    assert_eq!(cleared(&id).await, "UUID2");
+    calls();
+    // Taken a second time, and refused as a duplicate of the first: that one counts.
+    {
+        let mut a = irbm.lock().unwrap();
+        (a.script, a.unlisted) = (["lose", "DV302"].into(), true);
+    }
+    let id = submit(3).await;
+    env.until("taken twice", async || irbm.lock().unwrap().documents.len() == 4).await;
+    irbm.lock().unwrap().unlisted = false;
+    assert_eq!(cleared(&id).await, "UUID3");
+    let same: Vec<String> = irbm.lock().unwrap().documents[2..].iter().map(|d| d.document.clone()).collect();
+    assert_eq!(same[0], same[1], "the bytes of an attempt never change");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_busy_or_misconfigured_myinvois_is_waited_for_or_told() {
+    let (env, irbm, key) = need_db!(malaysia("my_errors").await);
+    irbm.lock().unwrap().script = ["429", "401", "Valid", "400"].into();
+    let (_, v) = env.submit(&key, &malaysian(1), None).await;
+    let id = v["id"].as_str().unwrap();
+    env.until("valid", async || env.doc(&key, id).await["clearance"]["state"] == "valid").await;
+    assert_eq!(irbm.lock().unwrap().logins, 2, "a new token after the 401");
+    let attempts: i32 =
+        sqlx::query_scalar("SELECT attempts FROM jobs WHERE kind = 'clear'").fetch_one(&env.st.db).await.unwrap();
+    assert!(attempts <= 2, "waiting is no failed attempt: {attempts}");
+    // Refused for a reason that is not the document's: failed, until the operator tries again.
+    let (_, v) = env.submit(&key, &malaysian(2), None).await;
+    let id = v["id"].as_str().unwrap();
+    env.until("failed", async || env.doc(&key, id).await["state"] == "failed").await;
+    let d = env.doc(&key, id).await;
+    assert!(
+        d["events"].to_string().contains("MyInvois refused the submission (400): [myinvois-BadStructure] no"),
+        "{d}"
+    );
+    cli(&env.st, "document-retry", &[id]).await.unwrap();
+    env.until("valid", async || env.doc(&key, id).await["clearance"]["state"] == "valid").await;
+    // A TIN that did not appoint the operator: said, and tried again.
+    let seller: Uuid = sqlx::query_scalar("SELECT id FROM participants WHERE value = $1")
+        .bind(MY_SELLER)
+        .fetch_one(&env.st.db)
+        .await
+        .unwrap();
+    cli(&env.st, "participant-tax-id", &[&seller.to_string(), "C000"]).await.unwrap();
+    assert_eq!(env.get(&key, &format!("/v1/participants/{seller}")).await.1["tax_id"], "C000");
+    let (_, v) = env.submit(&key, &malaysian(3).replace(TIN, "C000"), None).await;
+    env.run_jobs().await;
+    let e: Option<String> = sqlx::query_scalar("SELECT last_error FROM jobs WHERE kind = 'clear' AND ref_id = $1")
+        .bind(Uuid::parse_str(v["id"].as_str().unwrap()).unwrap())
+        .fetch_one(&env.st.db)
+        .await
+        .unwrap();
+    assert!(e.as_deref().unwrap().contains("MyInvois login for C000 (400): invalid_client"), "{e:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_validated_document_can_be_cancelled() {
+    let (env, irbm, key) = need_db!(malaysia("my_cancel").await);
+    let cancel = async |id: &str, reason: &str| {
+        env.call(&key, M::POST, &format!("/v1/documents/{id}/cancel"), Some(json!({ "reason": reason }))).await
+    };
+    // Validated, and cancelled while its buyer could not be reached: the buyer never gets it.
+    let (_, v) = env.submit(&key, &malaysian(1).replace(&MY_BUYER[5..], &MY_AWAY[5..]), None).await;
+    let id = v["id"].as_str().unwrap();
+    env.until("valid", async || env.doc(&key, id).await["clearance"]["state"] == "valid").await;
+    assert_eq!(cancel(id, "Wrong \"buyer\"").await.0, 202);
+    env.until("not sent", async || env.doc(&key, id).await["state"] == "failed").await;
+    let d = env.doc(&key, id).await;
+    assert!(d["events"].to_string().contains("cancelled at the tax authority before it was sent"), "{d}");
+    // Sent already: it is cancelled at MyInvois, when that lets it.
+    let (_, v) = env.submit(&key, &malaysian(2), None).await;
+    let id = v["id"].as_str().unwrap();
+    env.until("sent", async || env.count("SELECT count(*) FROM documents WHERE direction = 'inbound'").await == 1)
+        .await;
+    assert_eq!(cancel(id, " ").await.0, 400);
+    irbm.lock().unwrap().keep = true;
+    assert_eq!(cancel(id, "Wrong \"buyer\"").await.0, 202);
+    assert_eq!(cancel(id, "Wrong \"buyer\"").await.0, 409, "one at a time");
+    env.until("refused", async || env.doc(&key, id).await["events"].to_string().contains("OperationPeriodOver")).await;
+    assert_eq!(env.doc(&key, id).await["clearance"]["state"], "valid");
+    irbm.lock().unwrap().keep = false;
+    assert_eq!(cancel(id, "Wrong \"buyer\"").await.0, 202);
+    env.until("cancelled", async || env.doc(&key, id).await["clearance"]["state"] == "cancelled").await;
+    let (code, v) = cancel(id, "again").await;
+    assert_eq!(code, 409, "{v}");
+    assert_eq!(cancel(&Uuid::new_v4().to_string(), "r").await.0, 404);
+    let (_, other) = env.client("Other", ALL).await;
+    let path = format!("/v1/documents/{id}/cancel");
+    assert_eq!(env.call(&other, M::POST, &path, Some(json!({ "reason": "r" }))).await.0, 404, "somebody else's");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_clears_a_malaysian_participants_documents_is_always_said() {
+    let (env, irbm, key) = need_db!(malaysia("my_who").await);
+    let add = async |key: &str, body: Value| env.pcall(key, M::POST, "/v1/participants", body).await;
+    let other = "0230:01202101234567";
+    for (body, mentions) in [
+        (json!({ "identifier": other, "name": "n" }), "tax_id is required"),
+        (json!({ "identifier": other, "name": "n", "tax_id": "C-1" }), "tax_id is the participant's TIN"),
+        (
+            json!({ "identifier": "0195:SGUEN201912345K", "name": "n", "country": "SG", "specifications": ["pint-my"], "tax_id": TIN }),
+            "for a participant in Malaysia",
+        ),
+    ] {
+        let (code, v) = add(&key, body.clone()).await;
+        assert!(code == 400 && v.to_string().contains(mentions), "{body}: {v}");
+    }
+    // Its buyer is on no network: validated, and done.
+    let general = malaysian(1).replace("schemeID=\"0230\">01201901234567", "schemeID=\"0230\">EI00000000010");
+    let (code, v) = env.submit(&key, &general, None).await;
+    assert_eq!(code, 202, "{v}");
+    let id = v["id"].as_str().unwrap();
+    env.until("done", async || env.doc(&key, id).await["state"] == "delivered").await;
+    assert_eq!(env.count("SELECT count(*) FROM jobs WHERE kind = 'send'").await, 0);
+    // A sandbox account's document is checked, and goes nowhere.
+    let (_, partner) = env.partner("ERP", false).await;
+    let (_, sandbox) = env.sandbox_client(&partner, "Kedai (test)").await;
+    for (identifier, tax_id) in [(MY_SELLER, json!(TIN)), (MY_BUYER, json!(null))] {
+        let (code, v) = add(&sandbox, json!({ "identifier": identifier, "name": "n", "tax_id": tax_id })).await;
+        assert_eq!(code, 201, "{v}");
+    }
+    let before = irbm.lock().unwrap().documents.len();
+    assert_eq!(env.submit(&sandbox, &malaysian(1).replace("Pulau Pinang", "Bayern"), None).await.0, 422);
+    let (code, v) = env.submit(&sandbox, &malaysian(1), None).await;
+    assert_eq!(code, 202, "{v}");
+    let id = v["id"].as_str().unwrap();
+    env.until("sent", async || env.doc(&sandbox, id).await["state"] == "delivered").await;
+    assert_eq!(irbm.lock().unwrap().documents.len(), before);
+    // Without the connection only documents that need none are taken.
+    let mut alone = env.st.clone();
+    alone.cfg = Arc::new(fiscenvo_asp::config::Config { myinvois: None, ..(*env.st.cfg).clone() });
+    let seller: Uuid = sqlx::query_scalar("SELECT id FROM participants WHERE value = $1 AND status = 'registered'")
+        .bind(MY_SELLER)
+        .fetch_one(&env.st.db)
+        .await
+        .unwrap();
+    let set = async |to: &str| cli(&alone, "participant-tax-id", &[&seller.to_string(), to]).await;
+    assert!(set(TIN).await.unwrap_err().contains("not connected to MyInvois"));
+    set("exempt").await.unwrap();
+    let (code, v) = env.submit(&key, &malaysian(9), None).await;
+    assert_eq!(code, 202, "{v}");
+    let id = v["id"].as_str().unwrap();
+    env.until("sent", async || env.doc(&key, id).await["state"] != "validated").await;
+    assert!(env.doc(&key, id).await["clearance"].is_null());
+}

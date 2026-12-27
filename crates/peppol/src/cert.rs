@@ -81,6 +81,12 @@ impl Cert {
         self.parsed.tbs_certificate().issuer().to_string()
     }
 
+    /// The issuer as .NET and Windows write it: the most specific name first, `, ` between the names.
+    pub fn issuer_spaced(&self) -> String {
+        let names: Vec<String> = self.parsed.tbs_certificate().issuer().iter_rdn().map(|n| n.to_string()).collect();
+        names.into_iter().rev().collect::<Vec<_>>().join(", ")
+    }
+
     /// The subject's common name: a Peppol AP's or SMP's seat id (e.g. `PAE000123`).
     pub fn common_name(&self) -> Option<String> {
         const CN: der::asn1::ObjectIdentifier = der::asn1::ObjectIdentifier::new_unwrap("2.5.4.3");

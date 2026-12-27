@@ -295,6 +295,22 @@ paths:
       parameters:
         - $ref: '#/components/parameters/traceparent'
         - $ref: '#/components/parameters/Idempotency-Key'
+        - name: myinvois_type
+          in: query
+          description: >-
+            For a document that MyInvois validates (Malaysia, see `NewParticipant.tax_id`): its exact IRBM type, where PINT MY
+            has one code for two. Left out: `02`, `11` and `12`.
+          schema:
+            type: string
+            enum: ['01', '02', '03', '04', '11', '12', '13', '14']
+        - name: counterparty_id_type
+          in: query
+          description: >-
+            For a document that MyInvois validates: what the other party's registration number is.
+          schema:
+            type: string
+            enum: [BRN, NRIC, PASSPORT, ARMY]
+            default: BRN
       requestBody:
         $ref: '#/components/requestBodies/Document'
       responses:
@@ -748,6 +764,74 @@ paths:
           $ref: '#/components/responses/Timeout'
         '409':
           $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/documents/{id}/cancel:
+    parameters:
+      - $ref: '#/components/parameters/DocumentId'
+    post:
+      tags: [Documents]
+      operationId: cancelDocument
+      summary: Cancel a document at the tax authority
+      description: >-
+        For a sent document that a tax authority validated here (`clearance.state` `valid`: MyInvois, Malaysia; `409`
+        otherwise). The authority is asked in the background, and decides: MyInvois lets the issuer cancel for 72 hours. Its
+        answer is an event of the document, and `clearance.state` becomes `cancelled`. A document not yet sent is then not
+        sent; one that was sent stays with its receiver, whom you have to tell.
+      security:
+        - clientKey: [documents:write]
+        - sandboxKey: [documents:write]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason:
+                  type: string
+                  minLength: 1
+                  maxLength: 300
+                  description: No control characters. The authority gets it.
+            example:
+              reason: Wrong buyer details
+      responses:
+        '202':
+          description: The authority will be asked. The document, without events.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            traceparent:
+              $ref: '#/components/headers/traceparent'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Document'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/UnreadableJson'
         '429':
           $ref: '#/components/responses/RateLimited'
         '500':
@@ -3218,6 +3302,31 @@ components:
           description: '`GET /v1/documents/{id}` only: every state change, oldest first.'
           items:
             $ref: '#/components/schemas/DocumentEvent'
+        clearance:
+          type: object
+          description: >-
+            `GET /v1/documents/{id}` and the answers to a submission and a cancellation: the validation by the tax authority
+            that comes before the sending; only for a document that needs one here (Malaysia, `NewParticipant.tax_id`).
+          required: [authority, state, uuid, link, validated_at]
+          properties:
+            authority:
+              type: string
+              enum: [MyInvois]
+            state:
+              type: string
+              description: >-
+                `queued`, `submitted` (the authority is validating it), `valid` (then it is sent), `invalid` (the document is
+                `rejected`, the authority's reasons in `errors`), `cancelled`.
+              enum: [queued, submitted, valid, invalid, cancelled]
+            uuid:
+              type: [string, 'null']
+              description: The authority's identifier of the document. A credit, debit or refund note of it names it.
+            link:
+              type: [string, 'null']
+              description: Where anyone who has it can look the validated document up; MyInvois's QR code is this link.
+            validated_at:
+              type: [string, 'null']
+              format: date-time
     DocumentEvent:
       type: object
       required: [event, detail, at]
@@ -3341,6 +3450,14 @@ components:
             its country.
           items:
             $ref: '#/components/schemas/Specification'
+        tax_id:
+          type: [string, 'null']
+          description: >-
+            For a participant in Malaysia with `pint-my`, and required there (not in the sandbox): its TIN at the tax authority
+            IRBM, or `TIN:registration number` where one TIN has several businesses. Its documents are then submitted to
+            MyInvois on its behalf (it has to appoint the operator as its intermediary there) and sent once validated.
+            `exempt`: they need no validation, or get it elsewhere.
+          pattern: '^(exempt|[A-Za-z0-9]{1,14}(:[A-Za-z0-9]{1,20})?)$'
     Participant:
       type: object
       required: [id, identifier, name, country, specifications, status, status_detail, created_at]
@@ -3370,6 +3487,9 @@ components:
         created_at:
           type: string
           format: date-time
+        tax_id:
+          type: string
+          description: As in `NewParticipant`; only there when it was given.
     ParticipantList:
       type: object
       required: [items]

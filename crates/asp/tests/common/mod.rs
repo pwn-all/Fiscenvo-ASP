@@ -252,6 +252,7 @@ pub fn config(ap_cert: &str, ap_key: &str, as4_endpoint: &str, directory_path: &
         validator_url: None,
         specifications: vec![&fiscenvo_asp::spec::PINT_AE],
         country: "AE".into(),
+        myinvois: None,
         allow_private_network: true,
         http_timeout: Duration::from_secs(20),
         max_concurrent_requests: 64,
