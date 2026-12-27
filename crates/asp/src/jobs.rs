@@ -5,9 +5,10 @@
 //! only by the holder of the current lease, in the transaction that checks it and ends the job, so a document is
 //! recorded as sent and reported exactly once whatever the number of workers, crashes and lost answers. Claims are fair: every
 //! (priority, client) lane gets a share of each claim, so one client's flood does not starve the others.
-//! Failures are retried with exponential backoff (30 s doubling to 6 h, with jitter) until the kind's attempt
-//! budget is spent (a poison message stops there: its document gets its final failed state and the job stays
-//! as a dead letter with its last error).
+//! Failures are retried with exponential backoff (30 s, an MLS 3 minutes, doubling to 6 h, with jitter) until the
+//! kind's attempt budget is spent (a poison message stops there: its document gets its final failed state and the job
+//! stays as a dead letter with its last error); status messages and reports to a tax authority are tried until they
+//! arrive.
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -156,15 +157,17 @@ pub(crate) fn db<E: std::fmt::Display + 'static>(e: E) -> Outcome {
     Outcome::Retry("database unavailable".into())
 }
 
-pub fn backoff(attempt: i32) -> Duration {
-    let base = shortest(attempt);
+fn backoff(kind: &str, attempt: i32) -> Duration {
+    let base = shortest(kind, attempt);
     let jitter = u64::from(crate::crypto::random_bytes::<2>()[0]) * base / 1024;
     Duration::from_secs(base + jitter)
 }
 
-/// [`backoff`] without its jitter.
-fn shortest(attempt: i32) -> u64 {
-    30u64.saturating_mul(1u64 << attempt.clamp(0, 20) as u32).min(6 * 3600)
+/// [`backoff`] without its jitter. For an MLS "an initial delay of no less than 3 minutes" (Service Provider
+/// Operational Guideline on MLS 1.0.0, 8).
+fn shortest(kind: &str, attempt: i32) -> u64 {
+    let first = if kind == "mls" { 180 } else { 30 };
+    (first << attempt.clamp(0, 20)).min(6 * 3600)
 }
 
 /// A claimed job: `lease` is the fencing token of this claim.
@@ -291,7 +294,8 @@ pub async fn claim(st: &AppState, n: i64) -> Result<Vec<Job>, sqlx::Error> {
              LIMIT $1
          )
          UPDATE jobs SET lease = gen_random_uuid(), locked_until = now() + make_interval(secs => $2),
-                attempts = attempts + 1, reclaims = reclaims + picked.expired::int
+                attempts = attempts + 1, reclaims = reclaims + picked.expired::int,
+                first_attempt_at = coalesce(first_attempt_at, now())
          FROM picked WHERE jobs.id = picked.id
          RETURNING jobs.id, jobs.kind, jobs.ref_id, jobs.attempts, jobs.max_attempts, jobs.lease, jobs.traceparent, jobs.waits_for, picked.expired,
                    coalesce((SELECT c.sandbox FROM clients c WHERE c.id = jobs.client_id), false)",
@@ -584,22 +588,28 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
             crate::metrics::inc(&st.metrics.jobs_retried);
             tracing::warn!(job = id, kind, attempts = job.attempts, error = %msg, "job will be retried");
             let waits = who.is_some();
-            sqlx::query(concat!(
+            let tried: Option<(time::OffsetDateTime, i32)> = sqlx::query_as(concat!(
                 "UPDATE jobs SET run_at = now() + make_interval(secs => $3), locked_until = NULL, last_error = $4, waits_for = $5,
                         wake_from = now() + make_interval(secs => greatest($6, 30 * power(2, least(woken, 10))))
                   WHERE ",
-                held!()
+                held!(),
+                " RETURNING first_attempt_at, attempts + woken"
             ))
             .bind(id)
             .bind(job.lease)
-            .bind(backoff(job.attempts - 1).max(asked).as_secs_f64())
+            .bind(backoff(kind, job.attempts - 1).max(asked).as_secs_f64())
             .bind(&msg)
             .bind(who)
             .bind(asked.as_secs_f64())
-            .execute(&st.db)
+            .fetch_optional(&st.db)
             .await?;
             if waits {
                 st.metrics.nobody_waits.store(false, Ordering::Relaxed);
+            }
+            if let Some((first, attempts)) = tried
+                && matches!(kind, "mls" | "report" | "report_withdraw" | "iras")
+            {
+                not_arrived(st, job, first, attempts, &msg).await;
             }
         }
         Outcome::Retry(msg) | Outcome::Unanswered { why: msg, .. } | Outcome::Fail(msg) => {
@@ -620,7 +630,7 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
                         error = %msg,
                         "job reached final attempt after durable peer acceptance; rescheduling for evidence reconciliation"
                     );
-                    let delay = backoff(job.attempts - 1).as_secs_f64();
+                    let delay = backoff(kind, job.attempts - 1).as_secs_f64();
                     sqlx::query(concat!(
                         "UPDATE jobs
                             SET run_at = now() + make_interval(secs => $3),
@@ -658,6 +668,43 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
         answers(st, who).await;
     }
     Ok(())
+}
+
+/// The log's record of a failed attempt to deliver a status message or a report, with what the Service Provider
+/// Operational Guideline on MLS 1.0.0 (5.5, 8) asks for. After a day the operator has to talk to the other side's.
+async fn not_arrived(st: &AppState, job: &Job, first: time::OffsetDateTime, attempts: i32, why: &str) {
+    // (An MLS has no id yet as long as its receiver was not found.)
+    let ids: Result<(String, Option<String>, Option<String>), sqlx::Error> = sqlx::query_as(
+        "SELECT sbdh_instance_id,
+                CASE $2 WHEN 'mls' THEN mls_instance_id WHEN 'report' THEN tdd_instance_id
+                        WHEN 'report_withdraw' THEN tdd_withdraw_instance_id END,
+                CASE $2 WHEN 'mls' THEN peer_ap END
+           FROM documents WHERE id = $1",
+    )
+    .bind(job.ref_id)
+    .bind(&job.kind)
+    .fetch_one(&st.db)
+    .await;
+    // The attempt itself is in the log already.
+    let Ok((document_instance, message_instance, access_point)) = ids else { return };
+    let now = time::OffsetDateTime::now_utc();
+    tracing::warn!(
+        kind = job.kind,
+        document = %job.ref_id,
+        document_instance,
+        message_instance,
+        access_point,
+        first_attempt = crate::rfc3339(first),
+        last_attempt = crate::rfc3339(now),
+        attempts,
+        error = why,
+        "{}",
+        if now - first < time::Duration::DAY {
+            "not delivered yet"
+        } else {
+            "not delivered for more than a day: whom to call is in docs/OPERATIONS.md, Incidents"
+        }
+    );
 }
 
 /// `who` answers: the next two jobs that wait for them are due, and each that gets through brings two more, so a backlog drains
@@ -2790,10 +2837,14 @@ async fn smp(st: &AppState, job: &Job, create: bool) -> Outcome {
 mod tests {
     #[test]
     fn backoff_grows_and_caps() {
-        let a = super::backoff(0).as_secs();
+        let a = super::backoff("send", 0).as_secs();
         assert!((30..=38).contains(&a), "{a}");
-        assert!(super::backoff(3).as_secs() >= 240);
-        assert!(super::backoff(30).as_secs() <= 6 * 3600 + 6 * 3600 / 4);
+        assert!(super::backoff("send", 3).as_secs() >= 240);
+        for kind in ["send", "mls"] {
+            assert!(super::backoff(kind, 30).as_secs() <= 6 * 3600 + 6 * 3600 / 4);
+        }
+        let mls = [0, 1, 2, 6, 7].map(|n| super::shortest("mls", n));
+        assert_eq!(mls, [180, 360, 720, 11_520, 21_600], "3 minutes at least, doubling");
     }
 
     #[test]
@@ -2805,12 +2856,15 @@ mod tests {
         }
     }
 
-    /// A receiver may be down over a weekend: an outage from Friday to Monday has lasted 70 hours.
+    /// A receiver may be down over a weekend: an outage from Friday to Monday has lasted 70 hours. What has to arrive
+    /// is tried for a year.
     #[test]
-    fn a_document_and_its_status_message_are_tried_for_three_days() {
-        for (kind, attempts) in [crate::pipeline::JOB_SEND, crate::pipeline::JOB_MLS] {
-            let waits: u64 = (0..attempts - 1).map(super::shortest).sum();
-            assert!(waits >= 72 * 3600, "{kind}: {} h", waits / 3600);
+    fn a_document_is_tried_for_three_days_and_its_status_message_and_reports_until_they_arrive() {
+        use crate::pipeline::{JOB_IRAS, JOB_MLS, JOB_REPORT, JOB_REPORT_WITHDRAW, JOB_SEND};
+        let days = |(kind, attempts)| (0..attempts - 1).map(|n| super::shortest(kind, n)).sum::<u64>() / 86_400;
+        assert_eq!(days(JOB_SEND), 3);
+        for job in [JOB_MLS, JOB_REPORT, JOB_REPORT_WITHDRAW, JOB_IRAS] {
+            assert!(days(job) >= 365, "{}: {} days", job.0, days(job));
         }
     }
 }

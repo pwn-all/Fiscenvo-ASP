@@ -257,8 +257,8 @@ pub async fn migrate_with(pool: &PgPool, target: Option<i64>, wait: std::time::D
 }
 
 /// Online, idempotent, bounded batched backfills (at most 5 000 rows per transaction, `lock_timeout = '5s'`)
-/// for the UAE PASR / DCTCE columns introduced in migrations 0030–0032. Runs outside any `ALTER TABLE` lock
-/// so live traffic is never blocked while upgrading from pre-PASR schemas.
+/// for the UAE PASR / DCTCE columns introduced in migrations 0030–0032, and for the attempts of jobs that release 2.0.0
+/// queued. Runs outside any `ALTER TABLE` lock so live traffic is never blocked while upgrading from pre-PASR schemas.
 async fn backfill_pasr_batched(conn: &mut sqlx::PgConnection) -> Result<(), String> {
     use sqlx::Connection;
     const BATCHES: &[(&str, &str)] = &[
@@ -332,6 +332,8 @@ async fn backfill_pasr_batched(conn: &mut sqlx::PgConnection) -> Result<(), Stri
               WHERE d.id = batch.id",
         ),
         (
+            // Stored by a release before 0030 (its last node is gone after a month). An operator may have ended the
+            // status message of a later document: docs/OPERATIONS.md, "Incidents".
             "inbound mls_required",
             "WITH batch AS (
                  SELECT d.id FROM documents d
@@ -340,6 +342,8 @@ async fn backfill_pasr_batched(conn: &mut sqlx::PgConnection) -> Result<(), Stri
                     AND NOT d.mls_required
                     AND d.mls_sent_at IS NULL
                     AND NOT starts_with(coalesce(d.peer_ap, ''), 'edelivery:')
+                    AND d.created_at <
+                        (SELECT installed_on + interval '30 days' FROM _sqlx_migrations WHERE version = 30)
                     AND (d.state = 'rejected'
                          OR EXISTS (SELECT 1 FROM jobs j WHERE j.kind = 'mls' AND j.ref_id = d.id AND j.done_at IS NULL))
                   LIMIT 5000
@@ -488,6 +492,15 @@ async fn backfill_pasr_batched(conn: &mut sqlx::PgConnection) -> Result<(), Stri
                FROM batch
              ON CONFLICT DO NOTHING",
         ),
+        (
+            "attempts of what is tried until it arrives (pipeline::JOB_MLS, JOB_REPORT, JOB_REPORT_WITHDRAW, JOB_IRAS)",
+            "WITH batch AS (
+                 SELECT id FROM jobs
+                  WHERE done_at IS NULL AND kind IN ('mls', 'report', 'report_withdraw', 'iras') AND max_attempts < 1500
+                  LIMIT 5000
+             )
+             UPDATE jobs j SET max_attempts = 1500 FROM batch WHERE j.id = batch.id",
+        ),
     ];
     for &(name, sql) in BATCHES {
         let mut total = 0u64;
@@ -506,7 +519,7 @@ async fn backfill_pasr_batched(conn: &mut sqlx::PgConnection) -> Result<(), Stri
             }
         }
         if total > 0 {
-            tracing::info!(backfill = name, rows = total, "online PASR backfill completed");
+            tracing::info!(backfill = name, rows = total, "online backfill completed");
         }
     }
     Ok(())

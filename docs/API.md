@@ -129,8 +129,8 @@ you cancel in the portal while its buyer cannot be reached is still delivered, a
 
 For a participant with a `tax_id` (its GST registration number; [Participants](#participants)) the service sends IRAS the same
 envelope as the receiver, once the receiver's access point has signed for it. `fta_state` is `pending` until then, then
-`accepted` (the event has IRAS's acknowledgement id), `rejected` (the event has its reasons) or `failed` (IRAS was not reached; the
-operator can repeat it). Nothing goes to IRAS that did not reach the receiver. A document that the receiver's access point refused
+`accepted` (the event has IRAS's acknowledgement id), `rejected` (the event has its reasons) or `failed` (it was not submitted, for
+the reason in the event; the operator can repeat it). While IRAS cannot be reached it stays `pending`. Nothing goes to IRAS that did not reach the receiver. A document that the receiver's access point refused
 is corrected by submitting it again under the same number **and the same UUID**: IRAS takes the last one (`409` with another
 UUID or with `iras=false`, and for a moment while the refused one is on its way to IRAS).
 

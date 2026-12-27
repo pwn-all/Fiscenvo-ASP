@@ -243,12 +243,11 @@ async fn iras_gets_the_envelope_the_receiver_signed_for() {
     }
     w.iras.lock().unwrap().status = None;
 
-    // Attempts that ran out are the operator's to repeat.
-    w.next(&["503"; 40]);
+    // However long IRAS is away: the sale waits for it.
+    w.next(&["503"; 60]);
     let id = w.accepted(&sale(4)).await;
-    w.reaches(&id, "sent", "failed").await;
-    fiscenvo_asp::cli::command(&w.env.st, "document-retry", std::slice::from_ref(&id)).await.unwrap();
-    w.reaches(&id, "sent", "accepted").await;
+    let d = w.reaches(&id, "sent", "accepted").await;
+    assert!(!d["events"].to_string().contains("fta_failed"), "{d}");
 
     // Every receipt of the buyer's access point was lost, and its status message comes after the last attempt or before
     // it: IRAS still gets the sale, Peppol's statistics count it, and the buyer's next access point does not get it.
@@ -463,9 +462,15 @@ async fn iras_gets_nothing_that_was_not_delivered_and_the_correction_of_what_was
     w.reaches(&corrected, "sent", "accepted").await;
     assert_eq!(w.kept(), 4);
 
-    // Refused by the buyer's access point, and IRAS cannot be reached: the operator may still send it.
-    w.next(&["503"; 40]);
+    // Refused by the buyer's access point after the attempts to reach IRAS ran out: the operator may still send it.
+    w.next(&["503"]);
     let late = w.accepted(&sale(5)).await;
+    w.reaches(&late, "sent", "pending").await;
+    sqlx::query("UPDATE jobs SET max_attempts = 1 WHERE kind = 'iras' AND ref_id = $1::uuid")
+        .bind(&late)
+        .execute(&w.env.st.db)
+        .await
+        .unwrap();
     w.reaches(&late, "sent", "failed").await;
     refuse(&w, &late).await;
     fiscenvo_asp::cli::command(&w.env.st, "document-retry", std::slice::from_ref(&late)).await.unwrap();

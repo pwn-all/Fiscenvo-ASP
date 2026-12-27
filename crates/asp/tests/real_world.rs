@@ -571,6 +571,23 @@ async fn rw30_signed_ebms_errors_from_a_receiver_are_final_only_when_resending_c
     let _ = Duration::ZERO;
 }
 
+/// A status message is tried for a year, but not against its receiver's word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rw30_a_status_message_that_its_receiver_refuses_for_good_is_given_up_at_once() {
+    let (env, r) = need_db!(refuser_env("rw_mls_refused", &["0242:000222"], |_| {}).await);
+    env.seller_and_buyer().await;
+    *r.answer.lock().unwrap() = EbmsError::new("EBMS:0004", "Other", "PEPPOL:NOT_SERVICED");
+    let h = invoice_header(SELLER, BUYER, &Uuid::new_v4().to_string());
+    let (_, answer) = env.as4_send(&r.creds, &h, &invoice(1), &new_message_id()).await;
+    assert!(answer.contains("Receipt"), "{answer}");
+    sqlx::query("UPDATE jobs SET run_at = now()").execute(&env.st.db).await.unwrap();
+    fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+    let given_up =
+        "SELECT attempts FROM jobs WHERE kind = 'mls' AND done_at IS NOT NULL AND last_error LIKE '%NOT_SERVICED%'";
+    let attempts: Option<i32> = sqlx::query_scalar(given_up).fetch_optional(&env.st.db).await.unwrap();
+    assert_eq!(attempts, Some(1));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rw31_a_refusal_still_counts_after_the_operators_retry_once_the_job_history_is_gone() {
     let (env, r) = need_db!(refuser_env("rw_refused_retry", &[], |_| {}).await);

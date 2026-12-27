@@ -18,16 +18,20 @@ use crate::ubl::{self, Ubl, Violation};
 pub const OUTBOUND: &str = "outbound";
 pub const INBOUND: &str = "inbound";
 
-/// Job kinds and their attempt budgets (backoff doubles from 30 s up to 6 h between attempts): 22 last three days, longer
-/// than a receiver is down over a weekend.
+/// Job kinds and their attempt budgets (backoff doubles from 30 s, for an MLS from 3 minutes, up to 6 h between
+/// attempts): 22 last three days, longer than a receiver is down over a weekend.
 pub const JOB_SEND: (&str, i32) = ("send", 22);
 /// The tax authority's validation before the sending, and its cancellation (`myinvois`).
 pub const JOB_CLEAR: (&str, i32) = ("clear", 40);
-pub const JOB_REPORT: (&str, i32) = ("report", 40);
-pub const JOB_REPORT_WITHDRAW: (&str, i32) = ("report_withdraw", 40);
+/// More than a year, for what has to be tried until it arrives: a status message (Service Provider Operational
+/// Guideline on MLS 1.0.0, 5.5) and a report to a tax authority (UAE DCTCE solution architecture 1.0.5, 16.3, case 9).
+/// Jobs that release 2.0.0 queued get it from [`crate::migrate`].
+const UNTIL_IT_ARRIVES: i32 = 1500;
+pub const JOB_REPORT: (&str, i32) = ("report", UNTIL_IT_ARRIVES);
+pub const JOB_REPORT_WITHDRAW: (&str, i32) = ("report_withdraw", UNTIL_IT_ARRIVES);
 /// Singapore's report, over HTTPS (`iras`).
-pub const JOB_IRAS: (&str, i32) = ("iras", 40);
-pub const JOB_MLS: (&str, i32) = ("mls", 22);
+pub const JOB_IRAS: (&str, i32) = ("iras", UNTIL_IT_ARRIVES);
+pub const JOB_MLS: (&str, i32) = ("mls", UNTIL_IT_ARRIVES);
 pub const JOB_WEBHOOK: (&str, i32) = ("webhook", 15);
 pub const JOB_SMP_REGISTER: (&str, i32) = ("smp_register", 12);
 pub const JOB_SMP_DELETE: (&str, i32) = ("smp_delete", 12);

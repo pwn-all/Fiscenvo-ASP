@@ -137,6 +137,8 @@ async fn a_receiving_access_point_and_corner_5_down_for_hours_get_the_backlog_so
         count(&f.direct, "SELECT count(*) FROM documents WHERE state = 'failed' OR fta_state = 'failed'").await,
         0
     );
+    // (Corner 5 for two weeks.)
+    sqlx::query("UPDATE jobs SET attempts = 60 WHERE kind = 'report'").execute(&f.direct).await.unwrap();
     f.peer.set(Fault::None);
     f.c5.set(Fault::None);
     env.waited_for_hours().await;

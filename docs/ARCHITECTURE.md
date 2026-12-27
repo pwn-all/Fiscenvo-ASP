@@ -457,9 +457,10 @@ The API's `status` maps this onto the vocabulary of Fiscenvo's `http` connector:
 `delivered`, `rejected`, `failed`.
 
 Every change is an event (sealed detail) and a webhook. Jobs live in PostgreSQL (see "Scaling", "Work queue") and
-are retried with exponential backoff (30 s doubling to 6 h, with jitter), each kind with its own attempt budget;
-what goes to a tax authority (report, clearance, IRAS) keeps trying for days, as the FTA allows delayed reporting after
-outages.
+are retried with exponential backoff (30 s, an MLS 3 minutes, doubling to 6 h, with jitter), each kind with its own
+attempt budget. An MLS (Service Provider Operational Guideline on MLS 1.0.0, 5.5 and 8), a report to a tax authority and its
+withdrawal (UAE DCTCE solution architecture 1.0.5, 16.3, case 9) and a submission to IRAS are tried until they arrive: the
+budget lasts more than a year, and only a refusal ends them sooner. A clearance has about eight days.
 
 ## Partners and the sandbox
 
@@ -564,9 +565,10 @@ A running job's lease is renewed every third of `JOB_LEASE_SECS`; when the renew
 worker took the job after it expired), the job is cancelled; so is one that runs for five leases (or five `HTTP_TIMEOUT_SECS`,
 if longer), as a failed attempt. A result is recorded only `WHERE lease = <ours>`, and
 a job's effects (a receipt, a transmission record, a state change) are recorded in a transaction that first locks
-its job row and checks the lease (`jobs::fence`). Failures retry with exponential backoff (30 s doubling to 6 h,
-jitter), or sooner, once whoever did not answer has answered another job ("Failures and recovery" below), until the kind's
-attempt budget is spent (22 attempts for a document and its MLS: three days). An answer that says
+its job row and checks the lease (`jobs::fence`). Failures retry with exponential backoff (30 s, an MLS 3 minutes, doubling
+to 6 h, jitter), or sooner, once whoever did not answer has answered another job ("Failures and recovery" below), until the
+kind's attempt budget is spent (22 attempts for a document: three days; more than a year for an MLS, a report, its withdrawal
+and IRAS). An answer that says
 "not yet" (a national SMP, MyInvois) is no failure and ends a row of them. A job whose worker dies during its last
 attempt is failed when its lease expires; a poison job therefore stops at its budget, its document or its report becomes `failed` (a withdrawal or an MLS that was given up is a note; until the operator retries it, or a positive
 MLS comes after all), and the job stays as a dead letter with its last error (`asp_jobs_dead`). Priorities: MLS (10-minute UAE PASR SLA) before sending
@@ -725,7 +727,7 @@ Each service drains on SIGTERM (readiness fails at once, requests still served f
 listeners stop accepting and finish; workers hand back unfinished jobs and the leader lease). `/readyz` checks
 that the database takes writes and, where used, the read replica and the object store. Metrics per service on the ops listener: counters per process,
 queue depth and age from the database (`asp_jobs_ready`, `asp_jobs_oldest_ready_seconds`, `asp_jobs_running`,
-`asp_jobs_dead`; `asp_documents_oldest_open_seconds`, also while a document only waits), overdue reports and status messages,
+`asp_jobs_dead`; `asp_documents_oldest_open_seconds`, also while a document, a report or an MLS only waits), overdue reports and status messages,
 lease expiries and losses, retries, deferrals, rate-limit and quota refusals, leadership, and
 latency histograms (validation, AS4 build, send, inbound verification, job duration per kind). Logs are JSON lines
 on stderr with the `trace_id` and `span_id` of the request or job; the W3C `traceparent` is read from requests,
@@ -743,7 +745,7 @@ The service assumes every dependency fails, and each failure has one tested beha
 | PostgreSQL unreachable, restarting, failing over, full, or its host gone without closing a connection | client API `503 unavailable` with `Retry-After` (`error::db_unavailable`), AS4 `503`, readiness fails; jobs retry, and no statement of the queue waits longer than a lease (`asp::answered`); transactions make every write all or nothing |
 | A worker or node dies, or loses the database (partition) | its leases expire and other workers take the jobs over; its late results are fenced; the leader lease moves |
 | Object store down, slow, failing, full, or answering with other bytes | submissions and inbound `503` (nothing half-stored); jobs retry, also when the store says `NoSuchKey` (a copy may lag behind the database) |
-| A receiver (access point, corner 5, MyInvois, IRAS, webhook endpoint, SMP, DNS, OCSP/CRL) down, hung, slow, failing, half-answering | bounded by timeouts, retried with backoff (30 s doubling to 6 h, per-kind budgets), never a final refusal; a job remembers who did not answer it (`jobs.waits_for`), and whenever that one answers, or another job gets past it with what the cache kept of its answer, the next two are due, as an extra attempt (`jobs::answers`), so a backlog drains in a few doublings and does not knock a weak receiver over |
+| A receiver (access point, corner 5, MyInvois, IRAS, webhook endpoint, SMP, DNS, OCSP/CRL) down, hung, slow, failing, half-answering | bounded by timeouts, retried with backoff (30 s, an MLS 3 minutes, doubling to 6 h; per-kind budgets, more than a year for an MLS and reports), never a final refusal; a job remembers who did not answer it (`jobs.waits_for`), and whenever that one answers, or another job gets past it with what the cache kept of its answer, the next two are due, as an extra attempt (`jobs::answers`), so a backlog drains in a few doublings and does not knock a weak receiver over |
 | Certificates expired (ours), or expired, revoked or of a CA no longer trusted (a receiver's, its SMP's) | what needs them is not sent, and retried with the reason; an expiry gauge of ours for alerts |
 | Clock skew between replicas | leases, leadership, rate limits and quotas use the database's clock; AS4 does not check timestamps |
 | Logs cannot be written | lines dropped and counted; the service goes on |

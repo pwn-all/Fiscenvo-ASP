@@ -195,7 +195,60 @@ async fn t1499_a_backlog_shows_in_the_queue_gauges_and_drains() {
     )
     .await
     .unwrap();
-    assert_eq!((q.dead_7d, q.oldest_ready_secs < 60.0, q.oldest_document_secs), (0, true, 0.0));
+    // (The status messages about them wait for the receiver's client: MLS_GRACE_SECONDS.)
+    assert_eq!((q.dead_7d, q.oldest_ready_secs < 60.0, q.oldest_document_secs < 60.0), (0, true, true));
+}
+
+/// A status message (MLS) is tried until it arrives: again after three minutes at the earliest, and longer than a
+/// document. The log says of each attempt what both operators need to find it, and after a day an alert and the log say
+/// that they have to talk (Service Provider Operational Guideline on MLS 1.0.0, 5.5 and 8).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_status_message_is_tried_until_it_arrives_and_its_operator_hears_when_that_takes_a_day() {
+    let logs = logs();
+    let (env, f) = need_db!(setup_faulty("sec_mls_down", |c| c.fta_reporting = false).await);
+    let (_, (_, key)) = env.seller_and_buyer().await;
+    let h = invoice_header(SELLER, BUYER, &uuid::Uuid::new_v4().to_string());
+    let (code, answer) = env.as4_send(&env.c5.creds, &h, &invoice(1), &new_message_id()).await;
+    assert!(code == 200 && answer.contains("Receipt"), "{answer}");
+    let id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM documents").fetch_one(&f.direct).await.unwrap();
+    env.call(&key, reqwest::Method::POST, &format!("/v1/documents/{id}/acknowledge"), None).await;
+    // Its sender's access point is down.
+    f.c5.set(Fault::Down);
+    let older = "UPDATE jobs SET attempts = 40, created_at = created_at - interval '1 day',
+                        first_attempt_at = first_attempt_at - interval '1 day'";
+    for (before, attempts, minutes) in [("SELECT 1", 1, 3.0), ("SELECT 1", 2, 6.0), (older, 41, 360.0)] {
+        sqlx::query(before).execute(&f.direct).await.unwrap();
+        sqlx::query("UPDATE jobs SET run_at = now()").execute(&f.direct).await.unwrap();
+        fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+        let job = "SELECT attempts, (extract(epoch FROM run_at - now()) / 60)::float8 FROM jobs WHERE done_at IS NULL";
+        let (made, next): (i32, f64) = sqlx::query_as(job).fetch_one(&f.direct).await.unwrap();
+        assert!(made == attempts && next > minutes - 0.2, "attempt {made}, the next one in {next} minutes");
+    }
+    let q = fiscenvo_asp::metrics::queue(&f.direct, Duration::ZERO, Duration::ZERO).await.unwrap();
+    assert!(q.oldest_document_secs > 86400.0, "the alert on asp_documents_oldest_open_seconds fires");
+    let mls: String = sqlx::query_scalar("SELECT mls_instance_id FROM documents").fetch_one(&f.direct).await.unwrap();
+    let text = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
+    let records: Vec<serde_json::Value> =
+        (text.lines().filter(|l| l.contains(&h.instance_id) && l.contains("not delivered")))
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["fields"].clone())
+            .collect();
+    assert_eq!(records.len(), 3, "{records:#?}");
+    for (r, (attempts, after_a_day)) in records.iter().zip([(1, false), (2, false), (41, true)]) {
+        let said = [&r["document_instance"], &r["message_instance"], &r["access_point"]];
+        assert_eq!(said, [h.instance_id.as_str(), &mls, "POP000773"], "{r}");
+        assert!(r["attempts"] == attempts && r["error"].as_str().is_some_and(|e| e.contains("AS4 POST")), "{r}");
+        let at = |name: &str| {
+            use time::format_description::well_known::Rfc3339;
+            time::OffsetDateTime::parse(r[name].as_str().unwrap(), &Rfc3339).unwrap()
+        };
+        let (days, message) = ((at("last_attempt") - at("first_attempt")).whole_days(), r["message"].as_str().unwrap());
+        assert_eq!((days, message.contains("more than a day")), (after_a_day.into(), after_a_day), "{r}");
+    }
+    // It is back.
+    f.c5.set(Fault::None);
+    sqlx::query("UPDATE jobs SET run_at = now()").execute(&f.direct).await.unwrap();
+    fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+    assert_eq!(env.count("SELECT count(*) FROM documents WHERE mls_sent_at IS NOT NULL").await, 1);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
