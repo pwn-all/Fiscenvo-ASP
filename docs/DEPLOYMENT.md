@@ -1,7 +1,7 @@
 # Deployment
 
-How to run Fiscenvo ASP at scale: the services, the docker compose `cluster` and `prod` profiles, Kubernetes, the database,
-and what was measured. The design behind it is in [ARCHITECTURE.md](ARCHITECTURE.md), "Scaling"; every variable is
+How to run Fiscenvo ASP at scale: the services, upgrades and other specifications, the docker compose `cluster` and `prod`
+profiles, Kubernetes, the database, and what was measured. The design behind it is in [ARCHITECTURE.md](ARCHITECTURE.md), "Scaling"; every variable is
 in [CONFIGURATION.md](CONFIGURATION.md); day-to-day operation in [OPERATIONS.md](OPERATIONS.md).
 
 ## The services
@@ -9,10 +9,10 @@ in [CONFIGURATION.md](CONFIGURATION.md); day-to-day operation in [OPERATIONS.md]
 | Binary | Listens on | Needs | Replicas |
 | ------ | ---------- | ----- | -------- |
 | `asp-api` | `API_ADDR` (client API), `OPS_ADDR` | database, object store, archive keys, API key pepper; the AP certificate (not its key) | 2 or more behind a load balancer |
-| `asp-ap` | `AP_ADDR` (`POST /as4`), `OPS_ADDR` | database, object store, archive keys, the AP certificate and key | 2 or more behind TLS on 443 (`AP_PUBLIC_URL`) |
-| `asp-smp` | `SMP_ADDR`, `OPS_ADDR` | database, the SMP certificate and key, the AP certificate; no archive keys, pepper or object store | 2 behind TLS on 443 (`SMP_PUBLIC_URL`) |
-| `asp-worker` | `OPS_ADDR` only | database, object store, archive keys, the AP and SMP certificates and keys | 2 or more; scale on queue depth |
-| `fiscenvo-asp migrate` | – | the database directly (not through PgBouncer), the object store | once per release, before the services |
+| `asp-ap` | `AP_ADDR` (`POST /as4`; for eDelivery partners `POST /edelivery/as4`), `OPS_ADDR` | database, object store, archive keys, the AP certificate and key | 2 or more behind TLS on 443 (`AP_PUBLIC_URL`) |
+| `asp-smp` | `SMP_ADDR`, `OPS_ADDR` | database, the SMP certificate and key, the AP certificate; no archive keys, pepper or object store | 2 behind TLS on 443 (`SMP_PUBLIC_URL`); none when national SMPs publish all your participants (Malaysia, Oman, Singapore, Slovakia) |
+| `asp-worker` | `OPS_ADDR` only | database, object store, archive keys, the AP and SMP certificates and keys; for MyInvois its client secret and signing certificate and key, for IRAS its API key | 2 or more; scale on queue depth |
+| `fiscenvo-asp migrate` | – | the database directly (not through PgBouncer), the object store, the AP certificate; for other specifications than PINT AE `repo1.maven.org` on 443 | once per release, before the services |
 
 Each binary reads only the secrets in its row (CONFIGURATION.md, "Scaling"): give it no others.
 
@@ -20,10 +20,13 @@ All binaries are in one image (`docker build -t fiscenvo-asp .`, distroless, non
 the service (`/usr/local/bin/asp-api` …). Each refuses to start on a schema older than its own (run `migrate` first)
 and on any inconsistent setting.
 
+## Upgrades
+
 A rolling upgrade: run `migrate` (migrations only add; the previous release keeps working on the new schema), then
-roll the services in any order (`make upgrade-test` does it under load from the last release, and back). Migrations from 0009 on apply to a live database without long strong locks: each
-sets `lock_timeout` (a migration that would queue behind a long transaction fails and is run again, instead of
-blocking every query), builds indexes on existing tables `CONCURRENTLY`, and adds foreign keys `NOT VALID` first;
+roll the services in any order (`make upgrade-test` does it under load from the last release, and back). Migrations from 0009 on apply to a live database without long strong locks: one that
+runs in a transaction sets `lock_timeout` (a migration that would queue behind a long transaction fails and is run again,
+instead of blocking every query) and adds foreign keys `NOT VALID` first; indexes on existing tables are built `CONCURRENTLY`,
+in files of their own without a transaction;
 from 0019 on, a migration that runs in a transaction takes strong locks on one existing table at most, so it never
 holds one table while it waits for another (`tests/partitions.rs` checks every new file). 0001-0008 are for an empty database (a fresh installation): they
 take strong locks while they build. A service drains on SIGTERM (readiness fails, requests still served for
@@ -31,10 +34,11 @@ take strong locks while they build. A service drains on SIGTERM (readiness fails
 
 Upgrading to partners and the sandbox (migrations 0009–0017): roll **every** worker to this release before you
 create the first partner or sandbox account. An older worker knows neither: it would run a sandbox account's jobs
-on the real network and deliver a partner's events to the client's webhook. Migrations 0010, 0012, 0015, 0016, 0018 and 0026
-build indexes with `CREATE INDEX CONCURRENTLY` (writes go on meanwhile; each waits for transactions older than
-itself). The services
-migrate under an advisory lock that they poll, so two processes starting at once take turns (`asp::migrate`).
+on the real network and deliver a partner's events to the client's webhook. Migrations 0010, 0012, 0015, 0016, 0018, 0026, 0028,
+0029, 0031, 0033, 0040 to 0042 and 0044 build indexes with `CREATE INDEX CONCURRENTLY` (writes go on meanwhile; each waits for transactions older than
+itself). `migrate` and
+`serve` run them under an advisory lock that they poll, so two processes starting at once take turns (`asp::migrate`); the
+services only check the schema.
 
 Upgrading from a release older than migration 0021: drain workers older than migration 0021 before running
 `fiscenvo-asp migrate` so legacy workers cannot write to the retired `jobs.peer_refused` column after migration 0022
@@ -51,16 +55,18 @@ Upgrading from a pre-PASR release (migration `0026` or earlier): raise `RETENTIO
 `fiscenvo-asp document-retry` for any withdrawals requested during cutover), or roll **all** `asp-worker` replicas
 strictly before rolling `asp-ap` ([RELEASES.md](RELEASES.md), [OPERATIONS.md](OPERATIONS.md)).
 
+### Specifications and tax authorities: on, off and back
+
 Upgrading to other specifications (migrations `0034` to `0045`): run `migrate` with the new `COUNTRY` or
 `PEPPOL_SPECIFICATIONS`, so that it stores their validation rules (it needs `repo1.maven.org` on port 443, or
-[`rules-import`](CONFIGURATION.md#country)): the services do not start without them. With `DATABASE_READ_URL`, let the replica catch up with
+[`rules-import`](CONFIGURATION.md#country)): `asp-api` and `asp-ap` do not start without them. With `DATABASE_READ_URL`, let the replica catch up with
 the migration before you roll `asp-smp` (its lookups answer `503` until then). Roll **every** service to this release before you
 set `PEPPOL_SPECIFICATIONS`. Turn a specification on in every `asp-ap` and `asp-worker` first, then in `asp-smp`, then in
 `asp-api`, and only then verify its first participant: an access point without it refuses its documents for good
 (`PEPPOL:NOT_SERVICED`), a document sent before the SMP publishes it fails for good, and a worker or operator command
 without it does not register a participant that has no other.
 
-To turn a specification off (not the last one: an empty setting means `pint-ae`; not `pint-ae` once there was a UAE participant
+To turn a specification off (not the last one: an empty setting means those of `COUNTRY`, `pint-ae` by default; not `pint-ae` once there was a UAE participant
 outside the sandbox or while a `report` or `report_withdraw` job of a sandbox account is open; nor `pint-om`, or `bis-billing-3`
 with `SK_C5_PARTICIPANT`, once there was an Omani or a Slovak participant). A participant whose sales go to MyInvois or IRAS is told
 `exempt` first (`fiscenvo-asp participant-tax-id <id> exempt`), once its documents are through:
@@ -110,10 +116,12 @@ another `COUNTRY` there is no way back to it.
 Adding the reports of Oman (`pint-om`) or Slovakia (`SK_C5_PARTICIPANT`): set the corner 5 in **every** service, `asp-worker` first and
 `asp-api` last. Only documents submitted from then on are reported. As with `pint-ae` there is no way back once there was such a
 participant outside the sandbox: no service starts without the setting. MyInvois and IRAS can be turned off again once no
-participant has a `tax_id` other than `exempt` and no `clear` or `iras` job is open; so can their specifications.
+participant has a `tax_id` other than `exempt`, no `clear` or `iras` job is open and no sale for IRAS is still to be sent; so
+can their specifications.
 
 Adding `pint-ae` to a service that ran without it: turn it on as above, with the UAE settings (`FTA_C5_PARTICIPANT`,
-`FTA_REPORTING`, `MLS_TYPE`), in **every** service and in `asp-api` last: once that has taken the first claim of a UAE
+`FTA_REPORTING`, `MLS_TYPE`, `RETENTION_YEARS` of at least `7`, and in the worker `SML_SMP_ID` with the certificate and key of
+your own SMP), in **every** service and in `asp-api` last: once that has taken the first claim of a UAE
 participant outside the sandbox, no service starts without `pint-ae`. Before that, see that the service at
 `VALIDATOR_URL`, if you have one, runs the rules of PINT AE when asked with `?pint=` ([CONFIGURATION.md](CONFIGURATION.md)): that answer
 does not say which rules ran, so nothing here notices others. A worker without `pint-ae` leaves the FTA reports to the
@@ -123,7 +131,7 @@ others.
 
 On one machine, for testing the scaled setup and for the benchmark: PostgreSQL, MinIO, 2× `asp-api`, 2× `asp-ap`,
 1× `asp-smp`, 3× `asp-worker`, the fake corner 5, and the one-shot `migrate` (schema and bucket) the services wait
-for. Test stage, self-signed certificates, a static directory routing every participant to the cluster's own AP.
+for. Test stage, certificates of a throw-away CA, a static directory routing every participant to the cluster's own AP.
 
 ```sh
 scripts/dev-setup.sh                      # secrets/ (gitignored): test certificates, keys, .env.dev, .env.cluster
@@ -155,7 +163,10 @@ archive key and no access point key. Three things are named, none has a default:
 | `api` | `DATABASE_URL`, `ARCHIVE_KEYS`, `API_KEY_PEPPER`, `S3_*` keys | `ap.pem`, the trust roots |
 | `ap` | `DATABASE_URL`, `ARCHIVE_KEYS`, `S3_*` keys | `ap.pem`, `ap.key`, the trust roots |
 | `smp` | `DATABASE_URL` | `ap.pem`, `smp.pem`, `smp.key`, the trust roots |
-| `worker` | `DATABASE_URL`, `ARCHIVE_KEYS`, `S3_*` keys | `ap.pem`, `ap.key`, `smp.pem`, `smp.key`, the trust roots |
+| `worker` | `DATABASE_URL`, `ARCHIVE_KEYS`, `S3_*` keys; for MyInvois `MYINVOIS_CLIENT_SECRET`, for IRAS `IRAS_API_KEY` | `ap.pem`, `ap.key`, `smp.pem`, `smp.key`, the trust roots; for MyInvois its signing certificate and key |
+
+With `EDELIVERY_PARTNERS_PATH` all of them but `smp` need that file and the partners' certificates, `ap` and `worker` also your
+own certificate and key with a partner, where it is not the access point's.
 
 ```sh
 ASP_PROD_ENV_FILE=/etc/fiscenvo-asp/asp.env ASP_SECRETS_DIR=/etc/fiscenvo-asp/secrets \
@@ -168,7 +179,7 @@ ASP_PROD_ENV_FILE=/etc/fiscenvo-asp/asp.env ASP_SECRETS_DIR=/etc/fiscenvo-asp/se
 
 * namespace `fiscenvo-asp` with the `restricted` Pod Security Standard;
 * `asp-config` (ConfigMap) with the non-secret settings — set the real public URLs, bucket and region in an overlay;
-* the `asp-migrate` Job (direct database URL, creates the bucket);
+* the `asp-migrate` Job (direct database URL, creates the bucket, stores the validation rules of other specifications);
 * Deployments `asp-api`, `asp-ap`, `asp-smp`, `asp-worker`: non-root, read-only root filesystem, no capabilities,
   seccomp `RuntimeDefault`, no service account token, startup/liveness (`/healthz`) and readiness (`/readyz`)
   probes on the ops port, requests and limits, spread over zones and nodes, `maxUnavailable: 0` rolling updates,
@@ -179,7 +190,7 @@ ASP_PROD_ENV_FILE=/etc/fiscenvo-asp/asp.env ASP_SECRETS_DIR=/etc/fiscenvo-asp/se
   every user can read, and Kubernetes' default (`0644`) is that. No `replicas` in the Deployments: the
   autoscalers own them;
 * Services, an Ingress for the `nginx` class (TLS ends there: a public CA, TLS 1.2+, short header timeouts; the
-  AS4 host must allow bodies of 2 × `MAX_DOCUMENT_BYTES` + 1 MiB; proxy timeouts 130 s, above
+  AS4 host (`/as4`, and `/edelivery/as4` for eDelivery partners) must allow bodies of 2 × `MAX_DOCUMENT_BYTES` + 1 MiB; proxy timeouts 130 s, above
   `REQUEST_TIMEOUT_SECS`); behind it every connection comes from the ingress pods, so `MAX_CONNECTIONS_PER_IP` is
   raised to 4096;
 * PodDisruptionBudgets (`minAvailable: 1`);
@@ -190,7 +201,7 @@ ASP_PROD_ENV_FILE=/etc/fiscenvo-asp/asp.env ASP_SECRETS_DIR=/etc/fiscenvo-asp/se
 * NetworkPolicies: default deny; ingress only from the ingress controller (to 8080/8081/8082) and monitoring (to
   9090); egress to DNS and the database for all, to public addresses on 80/443 (other access points, SMPs,
   OCSP/CRL, webhooks; private ranges excluded) for `asp-api`, `asp-ap`, `asp-worker`, and on 443 only for the
-  migrate Job (the bucket). `asp-smp` reaches nothing but DNS and the database. The database rule in the base is a
+  migrate Job (the bucket, and `repo1.maven.org` for the validation rules). `asp-smp` reaches nothing but DNS and the database. The database rule in the base is a
   placeholder that reaches nothing (`192.0.2.10/32`, a documentation address): replace it in an overlay with your
   database's address or namespace. That, and an object store on a private address (MinIO in the cluster), names
   exactly its pods or address, never a whole private range (that would open the cluster's API server and every
@@ -218,7 +229,9 @@ volumes; without `fsGroup` and `defaultMode` Kubernetes mounts them `0644` and t
 ### Secrets (never in git)
 
 Create them from your secrets manager (or with sealed-secrets / external-secrets); names and keys the manifests use. Outside
-the UAE leave `fta-c5-participant` empty, and set `COUNTRY` and `OM_C5_PARTICIPANT` or `SK_C5_PARTICIPANT` in `config.yaml`:
+the UAE leave `fta-c5-participant` empty and set `COUNTRY` in `config.yaml`, in Oman with `OM_C5_PARTICIPANT`, in Slovakia with
+`SK_C5_PARTICIPANT`. The manifests have no Secret for MyInvois or IRAS: give `asp-worker` theirs ("The services" above) in an
+overlay. The others:
 
 ```sh
 kubectl -n fiscenvo-asp create secret generic asp-db --from-literal=url='postgres://…@pgbouncer:6432/asp' \
@@ -268,7 +281,8 @@ drained (the script fails unless the workers went above one and back to one).
 `max_prepared_statements = 200` (required: the services' statements are named and PgBouncer prepares them on
 whichever server connection a client gets), `default_pool_size` 40 per database and user, `max_client_conn` 2000
 (the sum of `DATABASE_MAX_CONNECTIONS` over every replica, with room for a rolling update), no reset query,
-`query_wait_timeout` 30 s. Services: `DATABASE_URL` through PgBouncer, `DATABASE_PGBOUNCER=on`; the migrations go
+`query_wait_timeout` 30 s, `idle_transaction_timeout` 120 s (two `JOB_LEASE_SECS`: a service whose host vanished keeps its
+locks no longer). Services: `DATABASE_URL` through PgBouncer, `DATABASE_PGBOUNCER=on`; the migrations go
 to PostgreSQL itself (`fiscenvo-asp migrate` with the direct URL, or `DATABASE_DIRECT_URL`).
 
 * docker compose: add the profile `pgbouncer` to `cluster` (`ASP_DB_HOST=pgbouncer ASP_DB_PORT=6432
@@ -280,7 +294,7 @@ to PostgreSQL itself (`fiscenvo-asp migrate` with the direct URL, or `DATABASE_D
 
 ## Database
 
-* One PostgreSQL primary (managed, UAE region), optionally a streaming replica for `DATABASE_READ_URL` (only `asp-api` and
+* One PostgreSQL primary (managed; for the UAE in a UAE region), optionally a streaming replica for `DATABASE_READ_URL` (only `asp-api` and
   `asp-smp` read from it; they are not ready without it).
 * **Replication for production has to be synchronous.** PostgreSQL's standbys are asynchronous by default: a failover then loses
   the last transactions that the primary had confirmed. A client holds a `202` for an invoice that no longer exists, another
@@ -293,7 +307,7 @@ to PostgreSQL itself (`fiscenvo-asp migrate` with the direct URL, or `DATABASE_D
 * Sizing: the sum of `DATABASE_MAX_CONNECTIONS` over all replicas (default 10 each) must fit PostgreSQL's (or
   PgBouncer's) limit. Workers use about one connection per two running jobs at peak.
 * Backups and point-in-time recovery: docs/OPERATIONS.md. The object store needs its own versioning/backup policy
-  (S3 versioning or replication within the UAE region); objects are useless without `ARCHIVE_KEYS`.
+  (S3 versioning or replication, for the UAE within its regions); objects are useless without `ARCHIVE_KEYS`.
 * The large append-only tables are monthly partitions, created ahead and dropped whole after retention:
   ARCHITECTURE.md, "Database"; OPERATIONS.md, "Retention".
 
@@ -324,10 +338,10 @@ objects in MinIO per 1 000 invoices), and per-stage latencies: [BENCHMARK.md](BE
 ## Continuous integration and hardening checks
 
 `.github/workflows/ci.yml` (any CI can run the same commands): `cargo fmt --check`, `cargo clippy -D warnings`,
-every suite with throw-away PostgreSQL and MinIO (`scripts/test.sh`, chaos suites included), `cargo audit` and
+every suite with throw-away PostgreSQL and MinIO (`scripts/test.sh`, chaos suites included), once more through PgBouncer, `cargo audit` and
 `cargo deny check` (`scripts/audit.sh`, `deny.toml`), a short fuzzing run (`scripts/fuzz.sh short`; ten minutes
 per target nightly), the image check (`scripts/check-image.sh`: non-root, no shell, runs read-only without
-capabilities) and the official OpenPeppol artefacts. `crates/asp/tests/hardening.rs` keeps docker-compose.yml
+capabilities) and the official rules of every specification (nightly also the whole PINT AE corpus). `crates/asp/tests/hardening.rs` keeps docker-compose.yml
 and deploy/k8s at the restricted level (read-only root, no capabilities, no privilege escalation, seccomp,
 no service account token, resource limits). `.github/workflows/security.yml` runs CodeQL on the Rust code and the
 workflows; `.github/dependabot.yml` proposes dependency, action and image updates weekly. Every action is pinned to

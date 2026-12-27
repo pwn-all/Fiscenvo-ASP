@@ -7,7 +7,7 @@ static Linux binary archive with systemd.
 
 - **Try it locally on a simulated network:** follow the [Quick start](../README.md#quick-start) (`make quickstart`).
 - **Run the published image (`ghcr.io/pwn-all/fiscenvo-asp:<version>`, `linux/amd64` and `linux/arm64`):** verify
-  the image signature first ([RELEASES.md](RELEASES.md#container-image)), then see
+  the image signature first ([RELEASES.md](RELEASES.md#verifying-a-release)), then see
   [DEPLOYMENT.md](DEPLOYMENT.md) for the `cluster` and `prod` Compose profiles and the Kubernetes base.
 
 ```sh
@@ -25,7 +25,7 @@ of the public listeners ([OPERATIONS.md](OPERATIONS.md#components)).
 
 Download the archive for your architecture (`x86_64` or `aarch64`), `SHA256SUMS` and `SHA256SUMS.sigstore.json`
 from the [GitHub release](https://github.com/pwn-all/Fiscenvo-ASP/releases), then verify both the signature and
-the checksum ([RELEASES.md](RELEASES.md#linux-archives)):
+the checksum ([RELEASES.md](RELEASES.md#verifying-a-release)):
 
 ```sh
 V=v0.1.1-beta
@@ -96,7 +96,8 @@ Peppol PKI certificates yet, you can generate self-signed test certificates with
 from a source checkout).
 
 **All-in-one:** copy `.env.example` to `/etc/fiscenvo-asp/asp.env` (`root:fiscenvo-asp`, mode `0640`), set
-`DATABASE_URL`, `ARCHIVE_KEYS`, `API_KEY_PEPPER`, `PEPPOL_STAGE`, certificate paths under `/etc/fiscenvo-asp/secrets/`,
+`DATABASE_URL`, `ARCHIVE_KEYS`, `API_KEY_PEPPER`, `PEPPOL_STAGE`, outside the UAE `COUNTRY`
+([CONFIGURATION.md](CONFIGURATION.md#country)), certificate paths under `/etc/fiscenvo-asp/secrets/`,
 and storage (`BLOB_STORE=db` or S3 settings). Place private keys in `/etc/fiscenvo-asp/secrets/` owned by
 `root:fiscenvo-asp` mode `0440` (production refuses world-readable private keys):
 
@@ -104,7 +105,7 @@ and storage (`BLOB_STORE=db` or S3 settings). Place private keys in `/etc/fiscen
 sudo install -o root -g fiscenvo-asp -m 0640 .env.example /etc/fiscenvo-asp/asp.env
 ```
 
-**Scaled services:** keep `/etc/fiscenvo-asp/asp.env` strictly **non-secret** (`root:root`, mode `0644`: stage, URLs,
+**Scaled services:** keep `/etc/fiscenvo-asp/asp.env` strictly **non-secret** (`root:root`, mode `0644`: stage, country, URLs,
 timeouts, trust root paths), and put each service's secrets in its own mode `0600` file owned by its dedicated user
 (`/etc/fiscenvo-asp/api.env`, `ap.env`, `smp.env`, `worker.env`), with private keys only in that service's own
 `/etc/fiscenvo-asp/secrets/<service>/` directory (mode `0440`, `root:<user>`), matching the per-service table in
@@ -158,8 +159,10 @@ sudo systemd-run --pipe --wait \
   /usr/local/bin/fiscenvo-asp migrate
 ```
 
-`migrate` validates the configuration, applies the database schema, creates initial monthly partitions, and
-ensures the object-store bucket when `BLOB_STORE=s3`.
+`migrate` validates the configuration, applies the database schema, stores the validation rules of the specifications
+other than PINT AE (from `repo1.maven.org`; without internet access:
+[`rules-import`](CONFIGURATION.md#country)), creates initial monthly partitions, and ensures the object-store bucket
+when `BLOB_STORE=s3`.
 
 ### 7. Install and start systemd units
 

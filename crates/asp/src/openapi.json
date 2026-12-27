@@ -53,7 +53,7 @@
         }
       },
       "Idempotency-Key": {
-        "description": "Recommended. Your id of this request, for example the document's UUID; ASCII, at most 200 bytes after trimming (`400` otherwise). A repeat with the same key and body returns the first request's document (`200`); the same key with another body is `409`.",
+        "description": "Recommended. Your id of this request, for example the document's UUID; ASCII, at most 200 bytes after trimming (`400` otherwise). A repeat with the same key and body returns the first request's document (`200`); the same key with another body or other query parameters is `409`.",
         "example": "6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
         "in": "header",
         "name": "Idempotency-Key",
@@ -1372,7 +1372,7 @@
             "$ref": "#/components/schemas/State"
           },
           "status": {
-            "description": "One word for client software: `submitted` (accepted, on its way), `accepted` (sent), `delivered` (delivered; for a document only reported to the FTA, reported), `rejected` (refused by validation) or `failed` (sending failed, or the FTA refused or could not take the report).",
+            "description": "One word for client software: `submitted` (accepted, on its way), `accepted` (sent), `delivered` (delivered; for a document only reported to the tax authority, reported), `rejected` (refused by validation, here or by MyInvois, or replaced by its correction) or `failed` (sending failed, or the tax authority refused or could not take the report).",
             "enum": [
               "submitted",
               "accepted",
@@ -1429,7 +1429,7 @@
             ]
           },
           "event": {
-            "description": "The new state (`received`, `validated`, `rejected`, `sent`, `delivered`, `failed`), `fta_` and the new FTA state (`fta_reported`, `fta_accepted`, `fta_rejected`, `fta_failed`, `fta_pending`, `fta_not_required`), or `note` (a detail without a change of state).",
+            "description": "The new state (`received`, `validated`, `rejected`, `sent`, `delivered`, `failed`), `fta_` and the new `fta_state` (`fta_reported`, `fta_accepted`, `fta_rejected`, `fta_failed`, `fta_pending`, `fta_not_required`, `fta_withdrawn`), `fta_withdraw_reported` (corner 5 was asked to take the report back), or `note` (a detail without a change of state).",
             "type": "string"
           }
         },
@@ -1752,7 +1752,7 @@
         "type": "object"
       },
       "FtaState": {
-        "description": "The state of the report to the tax authority (the FTA in the UAE): `pending`, `reported` (handed to corner 5), then `accepted`, `rejected`, `withdrawn` (corner 5 has confirmed that the report is taken back) or `failed`; IRAS in Singapore answers at once, so nothing is `reported` there. `not_required` for a refused document, a received one from abroad, one of a country without such reports, or when reporting is turned off.",
+        "description": "The state of the report to the tax authority (the FTA in the UAE): `pending`, `reported` (handed to corner 5), then `accepted`, `rejected`, `withdrawn` (corner 5 has confirmed that the report is taken back) or `failed`; IRAS in Singapore answers at once, so nothing is `reported` there. `not_required` for a refused document, a received one from abroad (in Slovakia and Singapore every received one), a sale its authority wants no report of, one of a country without such reports, or when reporting is turned off.",
         "enum": [
           "pending",
           "reported",
@@ -2419,6 +2419,14 @@
               "array",
               "null"
             ]
+          },
+          "tax_id": {
+            "description": "As in `NewParticipant`.",
+            "pattern": "^(exempt|[A-Za-z0-9]{1,14}(:[A-Za-z0-9]{1,20})?)$",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -2540,7 +2548,7 @@
             "type": "string"
           },
           "rule": {
-            "description": "The rule id of the document's specification (`ibr-co-15`, `ibr-167-ae`), our own (`asp-ibt-034`), or for a JSON document `json-syntax`, `json-schema`, `json-value` or `json-total` (docs/JSON-INVOICES.md, \"Errors\").",
+            "description": "The rule id of the document's specification (`ibr-co-15`, `ibr-167-ae`), our own (`asp-ibt-034`), MyInvois's code (`myinvois-CF321`), or for a JSON document `json-syntax`, `json-schema`, `json-value` or `json-total` (docs/JSON-INVOICES.md, \"Errors\").",
             "type": "string"
           },
           "severity": {
@@ -3065,12 +3073,12 @@
     }
   },
   "info": {
-    "description": "The HTTP API of Fiscenvo-ASP, a UAE e-invoicing Accredited Service Provider service. Client software submits\nPINT AE invoices and credit notes (UBL 2.1, or a JSON document from which the service writes the UBL); the\nservice validates them, sends them over Peppol and reports them to the FTA, and receives documents for the\nclient's Peppol participants. Partners (ERP and accounting vendors) manage their client companies under\n`/v1/partner`. A sandbox company runs the same calls on a simulated network.\n\nThis document is the reference for every operation, answer and webhook. The guides are in the repository's\n`docs/` directory: `API.md` (overview and a first call), `CONNECTING.md`, `JSON-INVOICES.md`, `PARTNERS.md`\nand `SANDBOX.md`. The service serves this document at `GET /v1/openapi.json`.\n\n## Authentication\n\nEvery call except the three public ones (`/healthz`, `/v1/openapi.json`, `/v1/json-document.schema.json`)\nneeds `Authorization: Bearer <key>`. There are three kinds of key, told apart by their prefix. Each works only\nwhere it belongs; a key of another kind, a wrong or revoked key, or a key of a suspended company all get the\nsame `401`.\n\n| Key | Prefix | Works on |\n| --- | ------ | -------- |\n| Production client key | `fasp_` | the client API, for one production company |\n| Sandbox client key | `fasp_test_` | the client API, for one sandbox company |\n| Partner key | `fasp_partner_` | `/v1/partner/*` only |\n\nA key is `<prefix><key id>_<secret>`: a 12-character hex key id and a 64-character hex secret. Keys are shown\nonce and kept only as a keyed hash.\n\nClient key scopes: `documents:write`, `documents:read`, `participants:write`, `participants:read`,\n`webhooks:write`, `archive:read`. Partner key scopes: `clients:read`, `clients:write`, `keys:write`,\n`webhooks:write`. Each operation lists the scope it needs; a key without it gets `403`.\n\n## Errors\n\nErrors are JSON: `{\"error\": \"<code>\", \"message\": \"<text>\"}`. A JSON document refused before any UBL exists\nadds `errors`, one entry per problem. Malformed bodies and query strings get the same format. In a request\nbody, an optional field set to `null` is the same as leaving it out.\n\n| `error` | Status | Meaning |\n| ------- | ------ | ------- |\n| `bad_request` | 400, 422 | A malformed value, query string or body. `422` when a JSON body is well-formed but not the expected object (a missing or unknown field, a wrong type). |\n| `unauthorized` | 401 | No key, or a key that does not work here. Always the same answer. |\n| `forbidden` | 403 | The key lacks the scope, or the account may not do this. |\n| `not_found` | 404 | No such resource in this account (another account's resources too). |\n| `conflict` | 409 | The request conflicts with what is stored. |\n| `payload_too_large` | 413 | The body is over its limit. Not worth retrying. |\n| `unsupported_media_type` | 415 | Another `Content-Type` than the call takes. |\n| `invalid_document` | 422 | A JSON document that cannot become UBL, or a simulated inbound document that cannot be read. Nothing was stored. |\n| `rate_limited` | 429 | Over the key's per-minute limit, or too many requests in progress. |\n| `quota_exceeded` | 429 | A sandbox company stored its daily number of documents. |\n| `internal` | 500 | An unexpected failure. Quote `X-Request-Id`. |\n| `lookup_failed` | 502 | The Peppol SML, a receiver's SMP or a revocation service did not answer. |\n| `unavailable`, `storage_unavailable`, `validation_unavailable` | 503 | A dependency is down: the database, the document store or the validation service. Nothing was stored. |\n\nThe listener's own refusals are plain text, not JSON: `503` when the service has too many requests or too\nmuch request data at once, and `408` when a request takes longer than `REQUEST_TIMEOUT_SECS` or its body stops\narriving on the way. Every `503` and `408` carries `Retry-After`. An unknown path or method gets `404` or `405` without a body.\n\n## Limits\n\n* Requests per key per minute, across every replica: `RATE_LIMIT_PER_MINUTE` for production client keys\n  (default 600), `SANDBOX_RATE_LIMIT_PER_MINUTE` for sandbox keys (default 120),\n  `PARTNER_RATE_LIMIT_PER_MINUTE` for partner keys (default 300). Over it: `429 rate_limited`, without\n  `Retry-After`; wait and retry.\n* Requests of one company (or one partner) in progress at once: `CLIENT_MAX_CONCURRENT` (default 32); more get\n  `429 rate_limited`.\n* A sandbox company stores at most `SANDBOX_DAILY_DOCUMENTS` documents in any 24 hours (default 1000; `429\n  quota_exceeded`).\n* Bodies: documents up to `MAX_DOCUMENT_BYTES` (default 20 MiB), every other body up to 64 KiB; a larger one\n  gets `413`.\n\n## Request ids and tracing\n\nEvery answer carries `X-Request-Id` (the trace id) and a W3C `traceparent`. Send your own `traceparent` to\njoin our trace. Quote the request id when you report a problem.\n\n## Idempotency\n\n`POST /v1/documents` and `POST /v1/sandbox/inbound` take an `Idempotency-Key` header. A repeat with the same\nkey and body returns the document the first request stored (`200`; `422` with it when it was rejected, as the\nfirst answer was); the same key with another body is `409`.\nRepeat a request after a timeout, a broken connection, a `408`, a `503` or a `502`/`504` from a load balancer with\nthe same key and body. Other `4xx` answers are final.\n\n## Pages\n\nLists are pages with a cursor. Documents and webhook deliveries are newest first: pass `next_before` and\n`next_before_id` of one page as `before` and `before_id` for the next. A partner's clients are oldest first:\npass `next_after` as `after`. A page with fewer items than `limit` is the last one.\n\n## Not part of this API\n\nThe Peppol protocol endpoints are for other access points and the Peppol network, not for client software:\nthe access point's AS4 endpoint (`POST /as4`, on its own listener) and the SMP (`GET /{participant}` and\n`GET /{participant}/services/{document type}`, on its own listener). Health, readiness and metrics\n(`/healthz`, `/readyz`, `/metrics`) are on an internal listener. See `docs/ARCHITECTURE.md`,\n`docs/CONFIGURATION.md` and `docs/OPERATIONS.md` in the repository.\n",
+    "description": "The HTTP API of Fiscenvo-ASP, the software of an e-invoicing service provider. Client software submits invoices and\ncredit notes: UBL 2.1 of any `Specification` that the service exchanges, or a JSON document from which it writes a\nPINT AE one. The service validates them, sends them over Peppol, gives the tax authority what the country asks for\n(in the UAE a report of each document to the FTA), and receives documents for the client's Peppol participants.\nPartners (ERP and accounting vendors) manage their client companies under `/v1/partner`. A sandbox company runs the\nsame calls on a simulated network.\n\nThis document is the reference for every operation, answer and webhook. The guides are in the repository's\n`docs/` directory: `API.md` (overview and a first call), `CONNECTING.md`, `JSON-INVOICES.md`, `PARTNERS.md`\nand `SANDBOX.md`. The service serves this document at `GET /v1/openapi.json`.\n\n## Authentication\n\nEvery call except the three public ones (`/healthz`, `/v1/openapi.json`, `/v1/json-document.schema.json`)\nneeds `Authorization: Bearer <key>`. There are three kinds of key, told apart by their prefix. Each works only\nwhere it belongs; a key of another kind, a wrong or revoked key, or a key of a suspended company all get the\nsame `401`.\n\n| Key | Prefix | Works on |\n| --- | ------ | -------- |\n| Production client key | `fasp_` | the client API, for one production company |\n| Sandbox client key | `fasp_test_` | the client API, for one sandbox company |\n| Partner key | `fasp_partner_` | `/v1/partner/*` only |\n\nA key is `<prefix><key id>_<secret>`: a 12-character hex key id and a 64-character hex secret. Keys are shown\nonce and kept only as a keyed hash.\n\nClient key scopes: `documents:write`, `documents:read`, `participants:write`, `participants:read`,\n`webhooks:write`, `archive:read`. Partner key scopes: `clients:read`, `clients:write`, `keys:write`,\n`webhooks:write`. Each operation lists the scope it needs; a key without it gets `403`.\n\n## Errors\n\nErrors are JSON: `{\"error\": \"<code>\", \"message\": \"<text>\"}`. A JSON document refused before any UBL exists\nadds `errors`, one entry per problem. Malformed bodies and query strings get the same format. In a request\nbody, an optional field set to `null` is the same as leaving it out.\n\n| `error` | Status | Meaning |\n| ------- | ------ | ------- |\n| `bad_request` | 400, 422 | A malformed value, query string or body. `422` when a JSON body is well-formed but not the expected object (a missing or unknown field, a wrong type). |\n| `unauthorized` | 401 | No key, or a key that does not work here. Always the same answer. |\n| `forbidden` | 403 | The key lacks the scope, or the account may not do this. |\n| `not_found` | 404 | No such resource in this account (another account's resources too). |\n| `conflict` | 409 | The request conflicts with what is stored. |\n| `payload_too_large` | 413 | The body is over its limit. Not worth retrying. |\n| `unsupported_media_type` | 415 | Another `Content-Type` than the call takes. |\n| `invalid_document` | 422 | A JSON document that cannot become UBL, or a simulated inbound document that cannot be read. Nothing was stored. |\n| `rate_limited` | 429 | Over the key's per-minute limit, or too many requests in progress. |\n| `quota_exceeded` | 429 | A sandbox company stored its daily number of documents. |\n| `internal` | 500 | An unexpected failure. Quote `X-Request-Id`. |\n| `lookup_failed` | 502 | The Peppol SML, a receiver's SMP or a revocation service did not answer. |\n| `unavailable`, `storage_unavailable`, `validation_unavailable` | 503 | A dependency is down (the database, the document store, the validation service), or the official rules gave no verdict. Nothing was stored. |\n\nThe listener's own refusals are plain text, not JSON: `503` when the service has too many requests or too\nmuch request data at once, and `408` when a request takes longer than `REQUEST_TIMEOUT_SECS` or its body stops\narriving on the way. Every `503` and `408` carries `Retry-After`. An unknown path or method gets `404` or `405` without a body.\n\n## Limits\n\n* Requests per key per minute, across every replica: `RATE_LIMIT_PER_MINUTE` for production client keys\n  (default 600), `SANDBOX_RATE_LIMIT_PER_MINUTE` for sandbox keys (default 120),\n  `PARTNER_RATE_LIMIT_PER_MINUTE` for partner keys (default 300). Over it: `429 rate_limited`, without\n  `Retry-After`; wait and retry.\n* Requests of one company (or one partner) in progress at once: `CLIENT_MAX_CONCURRENT` (default 32); more get\n  `429 rate_limited`.\n* A sandbox company stores at most `SANDBOX_DAILY_DOCUMENTS` documents in any 24 hours (default 1000; `429\n  quota_exceeded`).\n* Bodies: documents up to `MAX_DOCUMENT_BYTES` (default 20 MiB), every other body up to 64 KiB; a larger one\n  gets `413`.\n\n## Request ids and tracing\n\nEvery answer carries `X-Request-Id` (the trace id) and a W3C `traceparent`. Send your own `traceparent` to\njoin our trace. Quote the request id when you report a problem.\n\n## Idempotency\n\n`POST /v1/documents` and `POST /v1/sandbox/inbound` take an `Idempotency-Key` header. A repeat with the same\nkey and body returns the document the first request stored (`200`; `422` with it when it is rejected by then); the\nsame key with another body or other query parameters is `409`.\nRepeat a request after a timeout, a broken connection, a `408`, a `503` or a `502`/`504` from a load balancer with\nthe same key and body. Other `4xx` answers are final, but for `429` and the `409` of a correction that comes too early\n(its message says what it waits for).\n\n## Pages\n\nLists are pages with a cursor. Documents and webhook deliveries are newest first: pass `next_before` and\n`next_before_id` of one page as `before` and `before_id` for the next. A partner's clients are oldest first:\npass `next_after` as `after`. A page with fewer items than `limit` is the last one.\n\n## Not part of this API\n\nThe Peppol protocol endpoints are for other access points and the Peppol network, not for client software:\nthe access point's AS4 endpoints (`POST /as4`, and `POST /edelivery/as4` for partners outside Peppol, on a listener of\ntheir own) and the SMP (`GET /{participant}` and\n`GET /{participant}/services/{document type}`, on its own listener). Health, readiness and metrics\n(`/healthz`, `/readyz`, `/metrics`) are on an internal listener. See `docs/ARCHITECTURE.md`,\n`docs/CONFIGURATION.md` and `docs/OPERATIONS.md` in the repository.\n",
     "license": {
       "identifier": "AGPL-3.0-or-later",
       "name": "AGPL-3.0-or-later"
     },
-    "summary": "UAE e-invoicing over Peppol with FTA reporting, for client software and partners.",
+    "summary": "E-invoicing over Peppol with reports to the tax authority, for client software and partners.",
     "title": "Fiscenvo-ASP API",
     "version": "1"
   },
@@ -3190,7 +3198,7 @@
     },
     "/v1/documents": {
       "get": {
-        "description": "This company's documents, sent and received, newest first, without their events. Filters are optional and combine. Answers come from the read replica when there is one, so a document submitted a moment ago may show up a moment later.",
+        "description": "This company's documents, sent and received, newest first, without their events. Filters are optional and combine. Answers come from the read replica when there is one (but for `acknowledged=false`), so a document submitted a moment ago may show up a moment later.",
         "operationId": "listDocuments",
         "parameters": [
           {
@@ -3348,7 +3356,7 @@
         ]
       },
       "post": {
-        "description": "Validates the document against PINT AE (the current release first, then the legacy one), stores it, and\nqueues its sending over Peppol and its report to the FTA. The document, its events and its jobs are stored\ntogether or not at all: an accepted document is always sent and, as PINT AE, reported.\n\nA UBL document of another specification this service exchanges (`Specification`) is validated against that\none's official rules and sent the same way; `fta_state` is `not_required` unless its country gets reports (Oman, Singapore, Slovakia). Its\nsender is a participant with that specification, never a `0235:` one.\n\n* The seller's endpoint (the buyer's, for self-billing) must be a registered participant of this company\n  (`403` otherwise); in the sandbox, one of its sandbox participants.\n* The same UUID (BTAE-07) cannot be submitted twice (`409`), nor the same invoice or credit note number of\n  the same seller under another UUID (`409` naming the first document).\n* A refused document is stored as `rejected` and answered `422` with its `errors`. It is kept 30 days for\n  troubleshooting; it is no tax record.\n* A JSON document (`application/json`) is read strictly, its amounts and totals are calculated as PINT AE\n  defines them, and the UBL written from it goes through the same steps. One that cannot become UBL is\n  `422 invalid_document` and nothing is stored. Its stored errors also name the JSON field (`path`).\n  The body and the UBL written from it are each limited to `MAX_DOCUMENT_BYTES`.\n",
+        "description": "Validates the document against PINT AE (the current release first, then the legacy one), stores it, and\nqueues its sending over Peppol and its report to the FTA. The document, its events and its jobs are stored\ntogether or not at all: an accepted document is always sent and, as PINT AE, reported.\n\nA UBL document of another specification this service exchanges (`Specification`) is validated against that\none's official rules and sent the same way; `fta_state` is `not_required` unless its country gets reports (Oman, Singapore, Slovakia). Its\nsender is a participant with that specification, never a `0235:` one.\n\n* The seller's endpoint (the buyer's, for self-billing) must be a registered participant of this company\n  (`403` otherwise); in the sandbox, one of its sandbox participants.\n* The same UUID (BTAE-07) cannot be submitted twice (`409`), nor the same invoice or credit note number of\n  the same seller under another UUID (`409` naming the first document). Outside the UAE a document that the\n  receiver's access point refused with an MLS `RE` (`state` `failed`) is corrected under the same number: the\n  new one takes its place, and the refused one becomes `rejected`.\n* A refused document is stored as `rejected` and answered `422` with its `errors`. It is kept 30 days for\n  troubleshooting; it is no tax record.\n* A JSON document (`application/json`) is read strictly, its amounts and totals are calculated as PINT AE\n  defines them, and the UBL written from it goes through the same steps. One that cannot become UBL is\n  `422 invalid_document` and nothing is stored. Its stored errors also name the JSON field (`path`).\n  The body and the UBL written from it are each limited to `MAX_DOCUMENT_BYTES`.\n",
         "operationId": "submitDocument",
         "parameters": [
           {
@@ -3412,7 +3420,7 @@
                 }
               }
             },
-            "description": "A repeat with the same `Idempotency-Key` and body: the document the first request stored, in its current state (a stored document that was refused is `422` again).",
+            "description": "A repeat with the same `Idempotency-Key` and body: the document the first request stored, in its current state (one that is `rejected` by then is `422`).",
             "headers": {
               "X-Request-Id": {
                 "$ref": "#/components/headers/X-Request-Id"
@@ -3450,7 +3458,7 @@
                 }
               }
             },
-            "description": "Accepted and validated; sending and, for a document under FTA reporting, its report are queued.",
+            "description": "Accepted and validated; its sending and, where a tax authority gets one, its report are queued.",
             "headers": {
               "X-Request-Id": {
                 "$ref": "#/components/headers/X-Request-Id"
@@ -3991,7 +3999,7 @@
     },
     "/v1/documents/{id}/tdd": {
       "get": {
-        "description": "The Peppol AE Tax Data Document built for the FTA (`404` \"no Tax Data Document yet\" before then). Pass `part=withdraw` to retrieve the Withdraw Tax Data Document (`TDT-006=W`).",
+        "description": "The Tax Data Document built for the tax authority's corner 5, in the UAE the FTA's Peppol AE one (`404` \"no Tax Data Document yet\" before then, and for a document without such a report). Pass `part=withdraw` to retrieve the one that takes the report back (`TDT-006=W`; in Oman and Slovakia `D`).",
         "operationId": "getDocumentTdd",
         "parameters": [
           {
@@ -4065,7 +4073,7 @@
     },
     "/v1/documents/{id}/xml": {
       "get": {
-        "description": "The UBL document as received (for a JSON submission, the UBL written from it; that is the stored tax record).",
+        "description": "The UBL document as received (for a JSON submission, the UBL written from it; that is the stored tax record). The service adds two things: the UUID that an Omani document lacks, and MyInvois's reference to a Malaysian one that it has validated.",
         "operationId": "getDocumentXml",
         "parameters": [
           {
@@ -4177,7 +4185,7 @@
     },
     "/v1/lookup": {
       "get": {
-        "description": "The verdict a sending job would reach: the receiver's endpoint for this document type, and its\ncertificate valid, issued by the Peppol CA and not revoked. Through the Peppol SML the answer adds `smp`\n(the SMP the SML names) and `document_types` (every document type the receiver registered there).\n\nAnswers come from caches of the receiver's SMP for `SMP_LOOKUP_CACHE_SECS` (also while that SMP cannot be\nreached); before answering \"not reachable\" the SMP is asked again. The verdict is signed by the receiver's\nSMP and checked by the service; the other details are as that SMP lists them. In the sandbox the lookup is\nsimulated: every identifier is reachable except `0235:1999999901` (`sandbox` is `true`).\n",
+        "description": "The verdict a sending job would reach: the receiver's endpoint for this document type, and its\ncertificate valid, issued by the Peppol CA and not revoked. Through the Peppol SML the answer adds `smp`\n(the SMP the SML names) and `document_types` (every document type the receiver registered there). It says\nnothing of the operator's eDelivery partners: a document for one of their participants goes to the partner.\n\nAnswers come from caches of the receiver's SMP for `SMP_LOOKUP_CACHE_SECS` (also while that SMP cannot be\nreached); before answering \"not reachable\" the SMP is asked again. The verdict is signed by the receiver's\nSMP and checked by the service; the other details are as that SMP lists them. In the sandbox the lookup is\nsimulated: every identifier is reachable except `0235:1999999901` (`sandbox` is `true`).\n",
         "operationId": "lookupParticipant",
         "parameters": [
           {
@@ -4209,7 +4217,7 @@
             }
           },
           {
-            "description": "One this service exchanges; by default the first of `PEPPOL_SPECIFICATIONS`, which is `pint-ae` unless the operator changed it.",
+            "description": "One this service exchanges; by default the first of `PEPPOL_SPECIFICATIONS`, whose default is that of the operator's `COUNTRY` (`pint-ae` in the UAE).",
             "in": "query",
             "name": "specification",
             "schema": {
@@ -4515,7 +4523,7 @@
         ]
       },
       "post": {
-        "description": "Claims the company's TIN as a Peppol participant: `0235:` and the first 10 digits of the TRN. Where the\noperator exchanges other specifications than PINT AE, a company outside the UAE claims its own Peppol\nidentifier, with its `country` and `specifications`.\n\n* Production: `unverified` until the operator has checked that the company owns the TIN; then `pending`\n  (the SML registration is queued), then `registered` (in our SMP and the Peppol SML) or `failed`. Only a\n  `registered` participant sends and receives.\n* Sandbox: `registered` at once, any TIN, never published (`status_detail` says so).\n\n`409` when another company holds the TIN as a verified participant, when the participant is already this\ncompany's, or when the company has 100 claims waiting for verification (a sandbox company: 100\nparticipants).\n",
+        "description": "Claims the company's TIN as a Peppol participant: `0235:` and the first 10 digits of the TRN. Where the\noperator exchanges other specifications than PINT AE, a company outside the UAE claims its own Peppol\nidentifier, with its `country` and `specifications`.\n\n* Production: `unverified` until the operator has checked that the company owns the TIN; then `pending`\n  (its registration is under way, `status_detail` says what it waits for), then `registered` (in our SMP and\n  the Peppol SML; in Malaysia, Oman, Singapore and Slovakia at the national SMP) or `failed`. Only a\n  `registered` participant sends and receives; one that a national SMP publishes receives as long as the\n  network finds it here.\n* Sandbox: `registered` at once, any TIN, never published (`status_detail` says so).\n\n`409` when another company holds the TIN as a verified participant, when the participant is already this\ncompany's, or when the company has 100 claims waiting for verification (a sandbox company: 100\nparticipants).\n",
         "operationId": "createParticipant",
         "parameters": [
           {
@@ -4595,7 +4603,7 @@
     },
     "/v1/participants/{id}": {
       "delete": {
-        "description": "Stops sending and receiving at once. A registered participant is deregistered from the SML (`202`; its `status` goes `deleting`, then `deleted`, or `delete_failed`). A claim never verified, or a sandbox participant, is removed at once (`204`).",
+        "description": "Stops sending at once, and receiving too, unless a national SMP publishes the participant (Malaysia, Oman, Singapore, Slovakia): that one receives until the network no longer finds it here. A registered participant is deregistered from the SML or the national SMP (`202`; its `status` goes `deleting`, then `deleted`, or `delete_failed`). A claim never verified, or a sandbox participant, is removed at once (`204`).",
         "operationId": "deleteParticipant",
         "parameters": [
           {
@@ -5304,6 +5312,9 @@
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
           },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
           "429": {
             "$ref": "#/components/responses/RateLimited"
           },
@@ -5908,7 +5919,7 @@
     },
     "/v1/sandbox/inbound": {
       "post": {
-        "description": "Sandbox keys only (a production key gets `403`). Takes a UBL document whose receiver is one of the\ncompany's participants, as if another access point had sent it. It then flows like a real received\ndocument: validation (a refused one is `rejected`, with MLS `RE` to the sender), the `document.received`\nwebhook, the report to the simulated FTA, and the MLS `AP` once the company acknowledges it (`AB` after\n5 minutes otherwise, `MLS_GRACE_SECONDS`, default `300` s). A sender of `0235:1999999903` gets the report refused.\nA document of another specification this service exchanges is not reported, and its MLS `AP` or `AB` is sent only\nwhere the service asks for them (`MLS_TYPE=ALWAYS_SEND`, the default).\n\nWith an `Idempotency-Key` a repeat is the same message again: `200` with the document it stored, never a\nsecond one.\n",
+        "description": "Sandbox keys only (a production key gets `403`). Takes a UBL document whose receiver is one of the\ncompany's participants, as if another access point had sent it. It then flows like a real received\ndocument: validation (a refused one is `rejected`, with MLS `RE` to the sender), the `document.received`\nwebhook, the report to the simulated FTA, and the MLS `AP` once the company acknowledges it (`AB` after\n5 minutes otherwise, `MLS_GRACE_SECONDS`, default `300` s). A sender of `0235:1999999903` gets the report refused.\nA document of another specification this service exchanges is not reported (but for a valid PINT OM one from an\nOmani sender), and its MLS `AP` or `AB` is sent only where the service asks for them (`MLS_TYPE=ALWAYS_SEND`,\nthe default but in Belgium).\n\nWith an `Idempotency-Key` a repeat is the same message again: `200` with the document it stored, never a\nsecond one.\n",
         "operationId": "simulateInbound",
         "parameters": [
           {
@@ -6067,7 +6078,7 @@
     },
     "/v1/usage": {
       "get": {
-        "description": "This company's documents by the day the service received them (UTC). `outbound` counts accepted submissions whatever happened to them afterwards, `outbound_rejected` refused ones (kept 30 days only, so older periods count fewer), `inbound` and `inbound_rejected` documents received for its participants. Periods without documents are left out.",
+        "description": "This company's documents by the day the service received them (UTC). `outbound` counts accepted submissions whatever happened to them afterwards, but for those that MyInvois refused or a correction replaced: they count as `outbound_rejected`, as refused submissions do (kept 30 days only, so older periods count fewer). `inbound` and `inbound_rejected` are documents received for its participants. Periods without documents are left out.",
         "operationId": "getUsage",
         "parameters": [
           {
@@ -6129,7 +6140,7 @@
     },
     "/v1/validate": {
       "post": {
-        "description": "The checks of `POST /v1/documents` without the submission: nothing is stored, sent or reported, and the number stays free. Whether this company may send as the seller is not checked (that depends on its participants, at submission). `200` either way; `errors` are what a submission gets in its `422`. For a JSON document the answer adds `ubl` (the UBL written from it, or `null`) and `totals` (ours, or `null`).",
+        "description": "The checks of `POST /v1/documents` without the submission: nothing is stored, sent or reported, and the number stays free. Whether this company may send as the seller is not checked (that depends on its participants, at submission), nor what MyInvois asks for (`asp-myinvois-…`). `200` either way; `errors` are what a submission gets in its `422`. For a JSON document the answer adds `ubl` (the UBL written from it, or `null`) and `totals` (ours, or `null`).",
         "operationId": "validateDocument",
         "parameters": [
           {
@@ -6695,7 +6706,7 @@
     },
     "document.updated": {
       "post": {
-        "description": "Every state change of one of the company's documents, sent or received.",
+        "description": "Every event of one of the company's documents, sent or received (a change of state, or a `note`).",
         "operationId": "onDocumentUpdated",
         "parameters": [
           {
@@ -6874,7 +6885,7 @@
           }
         },
         "security": [],
-        "summary": "A participant's SML registration failed for good (partner webhook)",
+        "summary": "A participant's registration failed; the operator can repeat it (partner webhook)",
         "tags": [
           "Partner"
         ]
@@ -6906,7 +6917,7 @@
           }
         },
         "security": [],
-        "summary": "A participant is registered in the SMP and the SML (partner webhook)",
+        "summary": "A participant is registered in the SMP and the SML, or at the national SMP (partner webhook)",
         "tags": [
           "Partner"
         ]

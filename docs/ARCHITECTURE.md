@@ -1,32 +1,47 @@
 # Architecture
 
-Fiscenvo ASP is the software of a UAE e-invoicing Accredited Service Provider: it takes PINT AE invoices and credit
-notes from client software (corner 1), validates them, delivers them over Peppol as corner 2, receives documents for
-its clients as corner 3, and reports every document to the FTA's corner 5 as a Peppol AE Tax Data Document (TDD).
+Fiscenvo ASP is the software of an e-invoicing service provider: it takes invoices and credit notes from client software
+(corner 1), validates them, delivers them over Peppol as corner 2, receives documents for its clients as corner 3, and does
+what the tax authority of the country asks for. In the UAE, for which it was made, that is a report to the FTA's corner 5,
+a Peppol AE Tax Data Document (TDD); `COUNTRY` sets it up for 22 other countries ([COUNTRIES.md](COUNTRIES.md)).
 [Fiscenvo](https://github.com/pwn-all/Fiscenvo) connects to it with its generic `http` ASP connector; any ERP can use
 the same API ([API.md](API.md)).
 
 Everything is Rust: the service core (`crates/asp`), four service binaries that scale independently on it
 (`asp-api`, `asp-ap`, `asp-smp`, `asp-worker`; "Scaling" below), the operator's tool (`fiscenvo-asp`, which also
-runs everything in one process for development) and one library with the whole Peppol stack (`crates/peppol`).
-There is no third-party access point, SMP or validator in a deployment.
+runs everything in one process for development), one library with the whole Peppol stack (`crates/peppol`) and the
+engine that runs the official rules of every specification but PINT AE (`third_party/`, MIT, with our changes).
+`asp-load` and `asp-link` are test tools. There is no third-party access point, SMP or validation service in a deployment.
 
-```
- client software ──/v1 API──►  crates/asp ───────────────── PostgreSQL (sealed archive, jobs, events)
- (Fiscenvo, ERPs) ◄─webhooks─   │  pipeline: validate → store → jobs (send, report, MLS, webhook, SML, reporting)
-                                │
-                                ├─ AS4 endpoint  POST /as4 ◄────── other access points (corner 2 for our receivers)
-                                ├─ SMP read API  GET /{participant}[/services/{doctype}]  ◄── senders' lookups
-                                └─ crates/peppol: AS4 send ───────► receivers' APs, FTA corner 5, OpenPeppol
-                                         SML/BDXL (DNS NAPTR) + SMP lookup, PKI + CRL, MLS, TSR/EUSR
+```mermaid
+flowchart LR
+  ERP["client software<br/>(Fiscenvo, ERPs)"] -- "/v1" --> API
+  IN["other access points,<br/>eDelivery partners"] -- "/as4<br/>/edelivery/as4" --> AS4
+  LOOK["senders' lookups"] -- "/{participant}…" --> SMP
+  subgraph ASP["crates/asp"]
+    API["client API:<br/>validate, store, queue"] --> DB
+    AS4["AS4 endpoints:<br/>verify, store, queue"] --> DB
+    SMP["SMP read API"] --> DB
+    DB[("PostgreSQL,<br/>object store")] --> JOBS["jobs"]
+  end
+  JOBS -- "webhooks" --> HOOK["client software"]
+  JOBS -- "crates/peppol: SML and<br/>SMP lookup, AS4" --> OUT["receivers' access points,<br/>eDelivery partners"]
+  JOBS -- "Tax Data Documents, AS4" --> C5["corner 5: UAE, Oman, Slovakia"]
+  JOBS -- "HTTPS" --> TAX["MyInvois, IRAS, Oman's SMP"]
+  JOBS -- "registrations,<br/>monthly statistics" --> NET["SML, OpenPeppol"]
 ```
 
 ## Specifications implemented
 
 | Area | Specification | Where |
 | ---- | ------------- | ----- |
-| Invoice format | [PINT AE Billing 1.0.5 and Self-Billing 1.0.5](https://docs.peppol.eu/poac/ae/v1.0.5/), released 2026-11-17 ([index](https://docs.peppol.eu/poac/ae/)); 1.0.4 (2026-07-29) is accepted as the previous release; [MoF Mandatory Field Requirements](https://mof.gov.ae/wp-content/uploads/2026/10/UAE-Electronic-Invoice-Mandatory-Field-Requirements.pdf) | `asp::ubl` |
+| Invoice format | [PINT AE Billing 1.0.5 and Self-Billing 1.0.5](https://docs.peppol.eu/poac/ae/v1.0.5/), released 2026-11-17 ([index](https://docs.peppol.eu/poac/ae/)); 1.0.4 (2026-07-29) is accepted as the previous release; [MoF Mandatory Field Requirements](https://mof.gov.ae/wp-content/uploads/2026/10/UAE-Electronic-Invoice-Mandatory-Field-Requirements.pdf) | `asp::ubl`, `asp::pint` |
 | FTA reporting | [Peppol AE Tax Data Document 1.0.5](https://docs.peppol.eu/poac/ae/v1.0.5/ae-tdd/), Final, 2026-11-17 ([release notes](https://docs.peppol.eu/poac/ae/v1.0.5/ae-tdd/release-notes/)); [UAE – Peppol DCTCE Enterprise Interoperability Architecture 1.0.0 & Solution Architecture 1.0.5](https://openpeppol.atlassian.net/wiki/spaces/PAE/pages/4267835414/Peppol+UAE+DCTCE); [UAE PASR (2025.06.10)](https://peppol.org/documentation/governance-documentation/peppol-authority-specific-requirements/) | `asp::tdd`, `asp::jobs`, `asp::ap` |
+| Invoice formats of other countries | Peppol BIS Billing 3.0 with self-billing, XRechnung 3.0 and NLCIUS 1.0 (UBL), PINT for the EU, Singapore, Malaysia, Oman, Australia and New Zealand, and Japan, by the official Schematron of the releases pinned in `asp::rules` | `asp::spec`, `asp::rules` |
+| Reports in Oman and Slovakia | [OM Tax Data Document](https://docs.peppol.eu/poac/om/) 1.0.1 and 1.0.2, Solution Architecture 1.0.5; [SK Tax Data Document 1.1.0](https://docs.peppol.eu/tdd/sk/v1.1.0/), Solution Architecture 1.2.2 | `asp::corner5` |
+| Clearance in Malaysia | [MyInvois SDK](https://sdk.myinvois.hasil.gov.my/), documents of version 1.1 in JSON, signed; PINT MY | `asp::myinvois` |
+| Submission in Singapore | IRAS API 2.0; IMDA's InvoiceNow technical playbook 1.4.3, flow 1A | `asp::iras` |
+| Registration in Oman | Oman SMP API Specifications 1.3 (2026-11-18) | `asp::national_smp` |
 | Transport | Peppol AS4 Profile 2.0.3, 2024-04-22, on CEF eDelivery AS4 1.14 ([spec](https://docs.peppol.eu/edelivery/as4/specification/), [eDEC index](https://docs.peppol.eu/edelivery/)) | `peppol::as4`, `dsig`, `xenc`, `mime` |
 | Transport outside Peppol | European Commission [eDelivery AS4 1.15/1.16](https://ec.europa.eu/digital-building-blocks/sites/spaces/DIGITAL/pages/943227070/eDelivery+AS4+-+1.16), common profile with the four corner enhancement, one-way push, one payload ([CONFIGURATION.md](CONFIGURATION.md#edelivery-partners-outside-peppol)) | `peppol::as4::Pmode`, `asp::edelivery` |
 | Envelope | [Peppol Business Message Envelope (SBDH) 2.0.2](https://docs.peppol.eu/edelivery/) (2026-07-02), with `COUNTRY_C1`, `MLS_TO`, `MLS_TYPE` | `peppol::sbdh`, `asp::pipeline` |
@@ -35,20 +50,22 @@ There is no third-party access point, SMP or validator in a deployment.
 | Delivery status | [Peppol MLS 1.1.0, Peppol Network Policy 1.0.0, and SPOG on MLS 1.0.0](https://docs.peppol.eu/edelivery/) (2026-07-02) | `peppol::mls`, `asp::ap`, `asp::jobs` |
 | Network reporting | [Peppol TSR 1.0, EUSR 1.1, Peppol Reporting SPOG 1.0.2, and SPOG on MLS 1.0.0 §10](https://docs.peppol.eu/edelivery/) (to `9925:be0848934496`, monthly) | `peppol::reporting`, `asp::peppol_reporting` |
 
-Identifiers used: participants `iso6523-actorid-upis::0235:<10-digit TIN>` (code list 9.8: `0235` = AE:TIN, issued by
+Identifiers used in the UAE: participants `iso6523-actorid-upis::0235:<10-digit TIN>` (code list 9.8: `0235` = AE:TIN, issued by
 the FTA); PINT AE document types `peppol-doctype-wildcard::urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:peppol:pint:billing-1@ae-1::2.1`
 (and CreditNote, and `selfbilling-1@ae-1`), process `cenbii-procid-ubl::urn:peppol:bis:billing`; TDD
 `busdox-docid-qns::urn:peppol:schema:taxdata:1.0::TaxData##urn:peppol:taxdata:ae-1::1.0`, process
-`urn:peppol:taxreporting`; MLS `…ApplicationResponse##urn:peppol:edec:mls:1.0::2.1`; service providers `0242:<SPID>`.
+`urn:peppol:taxreporting`; MLS `…ApplicationResponse##urn:peppol:edec:mls:1.0::2.1`; service providers `0242:<SPID>`. The document types of the other
+specifications are in `asp::spec`, the participant schemes of each country in [COUNTRIES.md](COUNTRIES.md).
 
 ## Own AS4 access point and SMP, in Rust
 
 The whole project is Rust and depends on no third-party access point or SMP. Oxalis-NG and phoss-ap (phase4) are
 used **only as test peers**, in Docker; so is Domibus.
 
-The Peppol layer implemented here is deliberately narrow: exactly what the Peppol AS4 profile uses, refusing
-everything else. It implements no cryptographic primitive and no certificate arithmetic; those come from the crates
-below.
+The Peppol layer implemented here is deliberately narrow: at `/as4` exactly what the Peppol AS4 profile uses, refusing
+everything else. What the eDelivery common profile has beside it (`peppol::as4::Pmode`: agreements, roles, party types, two
+more ways to name a key, payloads not encrypted or not compressed) is for configured partners only, at `/edelivery/as4`.
+It implements no cryptographic primitive and no certificate arithmetic; those come from the crates below.
 
 | Concern | Built on |
 | ------- | -------- |
@@ -81,15 +98,17 @@ below.
   the party ids have been checked, and after every XML-Enc structure check, so the unwrap is the last thing that can
   fail. All key and content decryption failures give one error (`EBMS:0102`). RSA decryption uses the constant-time
   `rsa` 0.10, which is not affected by the Marvin attack.
-* **Trust before work.** Order inbound: certificate (Peppol AP CA, CRL) → SignatureValue over SignedInfo → Body and
-  eb:Messaging digests → `From` PartyId = signer's CN, `To` = us → decrypt → attachment digest → decompress. A
-  stranger's refusal is answered unsigned (no RSA work for unauthenticated callers). SMP answers: signer under the
+* **Trust before work.** Order inbound: certificate (Peppol AP CA, OCSP or CRL) → SignatureValue over SignedInfo → Body and
+  eb:Messaging digests → `From` PartyId = signer's CN, `To` = us → decrypt → attachment digest → decompress. The same at
+  `/edelivery/as4`, with the partner's configured certificate and party ids in place of the CA and the CN. A stranger's
+  refusal is answered unsigned (no RSA work for unauthenticated callers). SMP answers: signer under the
   Peppol SMP CA → SignatureValue → digest of the whole document, off the async runtime. The receipt must be signed by
   the certificate the receiver's SMP published; a signed ebMS error counts as final only when it refers to the
   message we sent.
 * **Resource limits.** Body size limits on every listener; concurrent requests and time per request limited per
   listener; the SOAP envelope at most 1 MiB and 10 000 nodes, SMP answers 1 MiB and 50 000 nodes, documents 500 000
-  nodes; XML depth 128, 256 attributes per element, 256 namespace declarations per document, namespace URIs at most
+  nodes, each with as many attributes in all; a document's codes and identifiers 4 096 bytes; XML depth 128, 256
+  attributes per element, 256 namespace declarations per document, namespace URIs at most
   512 bytes (shared, not copied per element); canonicalisation linear in the document; at most 18 references and 32
   PrefixList entries per signature; the signature value is checked *before* any referenced content is digested;
   exactly one encrypted payload; on every listener (our own HTTP/1.1 accept loop, `asp::server`, not only a TLS
@@ -98,15 +117,16 @@ below.
   `HEADER_READ_TIMEOUT_SECS`, or takes it below `BODY_MIN_RATE` (counting only the time we wait on it, never more
   than `HEADER_READ_TIMEOUT_SECS` ahead, each answer on a kept-alive connection afresh) cut off,
   request bodies in memory at once within `MAX_BODY_BYTES_IN_FLIGHT` per listener (reserved as they arrive, before
-  authentication), and as many bytes of answers over 64 KiB waiting for their readers (at most half per account,
-  held until taken: handed to
-  the connection 64 KiB at a time), oversized bodies drained outside the request slots
+  authentication), and as many bytes of answers over 64 KiB waiting for their readers (an account's first answer whatever
+  its size, more of them within a quarter; held until taken: handed to the connection 64 KiB at a time), oversized bodies
+  drained outside the request slots
   and for a bounded time, at most `MAX_CONNECTIONS` connections and
   `MAX_CONNECTIONS_PER_IP` from one address, heads of 64 KiB (`crates/asp/tests/slow_clients.rs`: slowloris, slow
   POST, idle and excess connections on /v1, /as4 and the SMP; `crates/asp/tests/resource_bounds.rs`: bytes in
   memory, request slots, connections and database rows each measured); the AS4 payload is decompressed with a cap of `MAX_DOCUMENT_BYTES` and a ratio cap
   of 1000 (gzip bombs); every outbound answer is read with a cap (AS4 1 MiB, SMP and SML 1 MiB, CRLs 20 MiB,
-  validator 4 MiB); at most 64 cached CRLs; MIME part limit; signed SMP answers cached ten minutes; archive exports
+  validator and MyInvois 4 MiB, IRAS and Oman's SMP 1 MiB); at most `CACHE_LOCAL_ENTRIES` cached answers of all kinds in
+  a process; at most 16 MIME parts, each with 64 KiB of headers; signed SMP answers cached ten minutes; archive exports
   streamed.
 * **No server-side request forgery.** Every outbound call to an address someone else chose (SMP and AS4 endpoints
   from DNS and SMP answers, CRL distribution points, webhook URLs, the SML) uses one client whose resolver drops
@@ -131,12 +151,13 @@ below.
   fetched only for certificates that already chained to a Peppol CA, through the SSRF-safe client, with size
   (64 KiB, 20 MiB) and time limits.
 * **Who may say what.** An MLS changes a document only when it comes from the access point the transmission went
-  to (recorded before sending), and an FTA verdict only from the configured corner 5. A client's participant is
-  usable only after the operator verified the client owns the TIN; only registered participants send and receive.
+  to (recorded before sending), and a verdict on a report only from the corner 5 configured for its country. A client's
+  participant is usable only after the operator verified the client owns the identifier (in the UAE the TIN); only registered
+  participants send and receive (one that its country's SMP publishes receives from the verification on).
 * **Nothing half-done.** A submission or an inbound document is stored with its events, webhooks, duplicate marker
-  and jobs in one transaction: a receipt always means a stored document, an accepted submission is always sent and, in
-  PINT AE, reported. Temporary trouble (database, validation service, CRLs) is a retry (HTTP 503), never a rejection,
-  and never shows internal detail to a peer.
+  and jobs in one transaction: a receipt always means a stored document, an accepted submission is always sent (in Malaysia
+  once MyInvois has validated it) and, where its country's tax authority wants it, reported. Temporary trouble (database,
+  validation service, CRLs) is a retry (HTTP 503), never a rejection, and never shows internal detail to a peer.
 * **Retries are idempotent on the wire.** Every transmission's ebMS MessageId is derived from the document and
   what is sent, so a retry after a lost receipt is a duplicate the receiver drops, not a second invoice. Only a
   *signed* ebMS error about our message is taken as a final refusal, and only when resending cannot help
@@ -147,10 +168,10 @@ below.
   as the MessageId is made), so it holds across the job's failures, the operator's retries and the job history's
   retention, and for each of the two monthly reports apart.
 * **Consistency.** ebMS `originalSender`/`finalRecipient`, Service and Action must equal the SBDH, and the SBDH
-  sender, receiver, document type and process must equal the invoice's (otherwise it is rejected: MLS `RE`, TDD type
-  `F`); duplicates are detected per sending access point and ebMS MessageId (with a digest of what was signed) and
-  answered with a receipt without reprocessing; the same MessageId with other content, or an SBDH instance id
-  reused for another document, is refused.
+  sender, receiver, document type and process must equal the invoice's (otherwise it is rejected: MLS `RE`, in the UAE also
+  a TDD of type `F`); duplicates are detected per sending access point and ebMS MessageId (with a digest of the envelope's
+  identifiers and the document) and answered with a receipt without reprocessing; the same MessageId with other content, or
+  an SBDH instance id reused for another document, is refused.
 
 ### How correctness is shown
 
@@ -169,12 +190,12 @@ and the threat-by-threat map in [SECURITY-TESTS.md](SECURITY-TESTS.md). Beyond t
   verified, decrypted, stored and validated, and Oxalis accepts our receipt (`crates/asp/tests/interop_oxalis_inbound.rs`).
   Self-signed certificates, Oxalis "LOCAL" mode: `tests/interop/oxalis-env.sh`.
 * **Interoperability with phoss AP 0.15.1** (phase4), the Peppol profile, both directions, in Docker: a document each way with its
-  receipt and its MLS. It finds us through a DNS zone and SMP of the test's own (`crates/asp/tests/interop_phoss.rs`,
+  receipt and its MLS. It finds us through a DNS zone of the test's own and our SMP (`crates/asp/tests/interop_phoss.rs`,
   `make interop-phoss`).
 * **Interoperability of eDelivery partners** (`make interop-edelivery`), both directions, in Docker: Domibus 5.2.2.1 with each of the three
   key references and signed only (`crates/asp/tests/interop_domibus.rs`); phase4 4.9.3 under its CEF profile, compressed and not
   (`crates/asp/tests/interop_phase4.rs`; the peer is a small program on phase4's libraries, `tests/interop/phase4/Peer.java`).
-  Not tried with a real partner: TLS client certificates, pull, more than one payload.
+  Not tried with a real partner. Not supported: TLS client certificates, pull, more than one payload.
 * The SML naming example of the SML 1.3.0 specification (`0010:5798000000001` →
   `XUKHFQABQZIKI3YKVR2FHR4SNFA3PF5VPQ6K4TONV3LMVSY5ARVQ`) — `peppol::smp` tests.
 
@@ -192,7 +213,9 @@ and the threat-by-threat map in [SECURITY-TESTS.md](SECURITY-TESTS.md). Beyond t
   mutual TLS, DNS): see "Open questions" 6.
 
 Not covered yet, needed before production (see "Open questions"): the Peppol Testbed suites with a Peppol test
-certificate; the SML client against the live SMK/SML (needs the operator's Peppol SMP certificate).
+certificate; the SML client against the live SMK/SML (needs the operator's Peppol SMP certificate); the tax authorities
+themselves (corner 5, MyInvois, IRAS, Oman's SMP), for which the tests have stand-ins
+([ROADMAP.md](ROADMAP.md#open-questions)).
 
 ## PINT AE versions
 
@@ -296,19 +319,22 @@ the cases the current release refuses for ibr-co-14).
    the cached artefacts pinned by SHA-256 in `scripts/official-validate.sh`) runs the official artefacts again and
    fails on any disagreement or stale expectation (`UPDATE_PINT=1` rewrites them). On a new PINT AE release: add it
    to `asp::pint::VERSIONS` and the script's pins, run `make pint-diff`, implement the differences until it passes.
-5. **Residual risk**: a rule the corpus never triggers could be implemented wrongly (the untriggered list above);
+5. **Residual risk, and the other specifications** (below): a rule the corpus never triggers could be implemented wrongly
+   (the untriggered list above);
    XPath subtleties outside the generated shapes; code lists that change between releases (pinned with the
-   release). The official artefacts also run on our fixtures, every Tax Data Document variant, our MLS messages and
-   TSR/EUSR reports (`crates/asp/tests/official.rs`). They are **downloaded, never committed** (OpenPeppol's BIS
-   terms forbid redistribution without consent); only our generated documents and the verdicts are. An optional
-   external validation service can still be configured (`VALIDATOR_URL`, contract in `asp::validator`).
+   release). The official artefacts also run on our fixtures, every variant of the UAE's Tax Data Document, our MLS messages
+   and TSR/EUSR reports (`crates/asp/tests/official.rs`), and on the reports to Oman and Slovakia (`official_rules.rs`).
+   They are **downloaded, never committed** (OpenPeppol's BIS terms forbid redistribution without consent); only our
+   generated documents and the verdicts are. An optional external validation service can still be configured
+   (`VALIDATOR_URL`, contract in `asp::validator`).
 
    **Every other specification** (`asp::spec`) is checked by its official Schematron itself, compiled to XSLT and run in
    this process (`asp::rules`) by the Rust engine of `third_party/` (MIT, with patches that are described there), after the
    same UBL structure check. The files are those of [phive-rules](https://github.com/phax/phive-rules), pinned by SHA-256.
    What stands behind it:
-   * `scripts/compare-rules.py` compares each of the 82 rule files in use with the publisher's own of the same release:
-     every assertion's context, severity, test and text, and every helper definition. Run it when a release is added.
+   * `scripts/compare-rules.py` compares each of the 52 rule files in use with the publisher's own of the same release (82
+     there: most PINT have each file twice, for invoices and for credit notes): every assertion's context, severity, test and
+     text, and every helper definition. Run it when a release is added.
    * `crates/asp/tests/official_rules.rs` (`make official`) compares the engine with Saxon-HE on the same stylesheets:
      for each specification and release a valid document and every one-step damage of it, 47,318 documents and 1,087
      different rules on 2026-12-27, no difference; and exchanges documents of every specification end to end.
@@ -321,8 +347,9 @@ the cases the current release refuses for ibr-co-14).
    participant of another country, or a MoF predefined endpoint (the last two not for self-billing). Any other
    specification: the sender is a registered participant of another scheme (active and registrable in Peppol code list
    9.8, so not `0205`; never `0242`), the receiver one of such a scheme too, or of the UAE as the buyer of ordinary
-   billing. A 15-digit TRN or a TIN with spaces or dashes is no Peppol participant, so it is refused at once
-   (`asp-ibt-034`/`asp-ibt-049`) instead of failing the SML lookup later.
+   billing; a Slovak seller and a Slovak buyer exchange BIS Billing 3.0 only (`asp-sk-specification`). A 15-digit TRN or a
+   TIN with spaces or dashes is no Peppol participant, so it is refused at once (`asp-ibt-034`/`asp-ibt-049`) instead of
+   failing the SML lookup later.
 
 ## JSON documents
 
@@ -362,10 +389,13 @@ corner-5 report.
 ## Document life cycle
 
 `state`: `received` → `validated` | `rejected` → `sent` (signed AS4 receipt from the receiving AP: delivery
-evidence, kept sealed) → `delivered` (MLS AP/AB from the receiving AP) | `failed` (permanent AS4 error, MLS RE,
-or retries exhausted). Report-only receivers (the three UAE DCTCE SA 1.0.5 §13.4 predefined endpoints:
+evidence, kept sealed; the last state with an eDelivery partner, which sends no MLS) → `delivered` (MLS AP/AB from the
+receiving AP) | `failed` (permanent AS4 error, MLS RE, or retries exhausted). Outside the UAE a corrected document can take
+the number of one that the receiver refused, which then becomes `rejected`.
+Report-only receivers (the three UAE DCTCE SA 1.0.5 §13.4 predefined endpoints:
 `0235:9900000097` deemed supply, `0235:9900000098` buyer not subject to UAE e-invoicing, `0235:9900000099`
-non-Peppol exports) stay `validated` and report to corner 5 with `TDT-011=INP`.
+non-Peppol exports) stay `validated` and report to corner 5 with `TDT-011=INP`. So do Oman's five (`0248:997770000095` to
+`…99`; `INP` for exports and imports, `D` for the others) and a Slovak invoice whose buyer is not on Peppol (`D`).
 
 Where a tax authority has to validate a document before it is exchanged (`asp::myinvois`, Malaysia), a `clear` job stands
 between `validated` and the `send` job, with its own record in `clearances` (`queued` → `submitted` → `valid` | `invalid`,
@@ -398,18 +428,26 @@ withdrawal or replacement waits for corner 5's answer to the report before it, u
 processes last stands. Their reports take the
 fields over from the invoice as they are written there; the UAE's is built from the parsed invoice (`asp::tdd`).
 
+### National SMPs and IRAS
+
 A participant of a country with an SMP of its own (`asp::national_smp`) never reaches our SMP's records in the SML: the
 `smp_register` job tells Oman's over its API, or looks the participant up in the network until it is published at our access
 point. While somebody has something to do first, the job is deferred and not counted as a failure.
 
-Singapore's IRAS (`asp::iras`) is no Peppol participant. The transaction that records the receiver's receipt queues an `iras` job; it
+Singapore's IRAS (`asp::iras`) is no Peppol participant. The transaction that records the receiver's receipt (or, once the
+attempts to get one ran out, its positive MLS) queues an `iras` job; it
 sends the same envelope over HTTPS and gets the verdict in the answer. A lost answer makes no second submission: IRAS tells one by
 its sender and transmission id, both of which stay.
 
-Inbound (we are corner 3; the TDDs below only for a UAE `0235:*` receiver, with `pint-ae` enabled): `received` → `validated` (for UAE `0235:*` senders, TDD role 02 with `TDT-011=D` is
+### Received documents, status and retries
+
+Inbound (we are corner 3; the TDDs below for a UAE `0235:*` receiver, with `pint-ae` enabled, and in the same way for an
+Omani one, with `pint-om`, but only about valid documents of Omani senders; elsewhere corner 3 reports nothing):
+`received` → `validated` (for UAE `0235:*` senders, TDD role 02 with `TDT-011=D` is
 reported to corner 5; MLS `AP` once the client acknowledges, else `AB` after `MLS_GRACE_SECONDS`, default 300 s,
-inside the 10-minute UAE PASR MLS SLA; positive MLS is always sent for PINT AE documents per PASR §6, while
-non-PINT-AE documents follow Peppol Network Policy 1.0.0 Rule MLS-3 default `FAILURE_ONLY`) | `rejected` (for
+inside the 10-minute UAE PASR MLS SLA; positive MLS is always sent for PINT AE documents per PASR §6, for
+others when their envelope asks for it (`MLS_TYPE=ALWAYS_SEND`; without it `FAILURE_ONLY`, Peppol Network Policy 1.0.0 Rule MLS-3);
+an eDelivery partner gets no MLS) | `rejected` (for
 UAE `0235:*` senders, a TDD of type `F` — the "TDS" — is reported, and MLS `RE` with the rule ids goes back to
 corner 2 immediately). Inbound `MLS_TO` values are validated against SPIS 1.0.0 §3.4 and correlated to the signing
 C2 certificate's 6-digit SPID (SBDH 2.0.2 §2.6.1, SPOG on MLS 1.0.0 §5.1); invalid, uncorrelated, or unregistered
@@ -420,7 +458,8 @@ The API's `status` maps this onto the vocabulary of Fiscenvo's `http` connector:
 
 Every change is an event (sealed detail) and a webhook. Jobs live in PostgreSQL (see "Scaling", "Work queue") and
 are retried with exponential backoff (30 s doubling to 6 h, with jitter), each kind with its own attempt budget;
-the FTA report keeps trying for days, as the FTA allows delayed reporting after outages.
+what goes to a tax authority (report, clearance, IRAS) keeps trying for days, as the FTA allows delayed reporting after
+outages.
 
 ## Partners and the sandbox
 
@@ -432,8 +471,10 @@ reach partner routes and partner keys never reach client routes, and a partner h
 partner issues client keys only with scopes the operator allowed it (`partners.grantable_scopes`), and creates
 production companies only when the operator allowed it (`partners.production_allowed`). It can submit
 participants, never verify them: verification stays the operator's (`participant-verify`), because whoever holds a
-participant sends tax invoices and Tax Data Documents under that TIN, and the SML and SMP name us as its provider.
-Every change by a partner key or an operator command is in `audit_log`; a partner webhook (the same signed
+participant sends tax invoices and reports to the tax authority in that company's name, and the SML and SMP name us as its
+provider.
+Every change by a partner key, and by the operator's commands for partners, clients, keys and the verification of
+participants, is in `audit_log`; a partner webhook (the same signed
 delivery and retries as client webhooks, `webhook_events.partner_id`) tells it about keys, suspensions,
 participant verification and SML outcomes, and quota use.
 
@@ -446,7 +487,7 @@ then corner 5's verdict (`sim_fta`), each a job like the real ones. Three receiv
 rejection by the receiver and a refusal by the FTA. `POST /v1/sandbox/inbound` stores a document through the same
 code as a received AS4 message (`pipeline::receive_for`), without a Peppol Reporting record. Sandbox participants
 have the status `sandbox` (shown as `registered`): the SMP read API, inbound routing and the uniqueness of verified
-participants only know `registered` ones, so they are never published and hold no TIN. Production invoice numbers
+participants leave them out, so they are never published and hold no TIN. Production invoice numbers
 are unique per issuer among production documents only (migration 0010), sandbox ones per account.
 
 Defence in depth, each layer on its own: a sandbox account's API requests and jobs run inside a task-local scope
@@ -467,20 +508,29 @@ caches that are shared, leases and the queue are rows in PostgreSQL; documents a
 store. What stays in a process is either a copy that is checked on use (caches) or a pre-check that is never
 looser than the shared one (the rate-limit pre-check).
 
+```mermaid
+flowchart LR
+  S["senders' lookups"] --> LB["TLS terminator<br/>or ingress (443)"]
+  C["client software"] --> LB
+  O["other access points"] --> LB
+  LB -- "/{participant}…" --> SMP["asp-smp ×N"]
+  LB -- "/v1" --> API["asp-api ×N"]
+  LB -- "/as4<br/>/edelivery/as4" --> AP["asp-ap ×N"]
+  SMP --> PG[("PostgreSQL")]
+  API --> PG
+  API --> S3[("object store")]
+  AP --> PG
+  AP --> S3
+  PG <--> W["asp-worker ×N"]
+  S3 <--> W
+  W --> OUT["access points, corner 5,<br/>MyInvois, IRAS, SMPs,<br/>SML, webhooks"]
 ```
-             ┌───────────── TLS terminator / ingress (443) ─────────────┐
- client software ─► asp-api ×N        other APs ─► asp-ap ×N        senders' lookups ─► asp-smp ×N
-                     │  /v1                         │  POST /as4                       │  GET /{participant}…
-                     └────────────┬─────────────────┴──────────────┬───────────────────┘
-                                  ▼                                ▼
-                    PostgreSQL (primary; optional read replica,   S3-compatible object store
-                    PgBouncer): documents, events, jobs, leases,   (sealed documents, TDDs, receipts)
-                    rate buckets, quota slots, shared cache                ▲
-                                  ▲                                        │
-                                  └──────────── asp-worker ×N ─────────────┘
-                     jobs: send (AS4) · report (TDD to corner 5) · MLS · webhooks · SML · Peppol Reporting
-                     leader (one worker at a time): monthly TSR/EUSR · retention purge · revocation refresh
-```
+
+PostgreSQL (a primary; a read replica and PgBouncer are optional) holds the documents' records, events, jobs, leases, rate
+buckets, quota slots, the shared cache and the validation rules; the S3-compatible object store the sealed documents, reports and receipts. The
+workers' jobs: `clear` (MyInvois), `send` (AS4), `report` (Tax Data Documents to corner 5), `iras`, MLS, webhooks, registrations
+at the SML and the national SMPs, Peppol Reporting. The leader, one worker at a time, runs the periodic tasks: the monthly
+TSR and EUSR, retention purge, revocation refresh, comparison with the SML's DNS, sandbox clean-up, partitions, housekeeping.
 
 | Service | Does | Scales on | When an instance dies |
 | ------- | ---- | --------- | --------------------- |
@@ -503,14 +553,16 @@ ten thousand invoices does not delay another client's one), and the rows are loc
 grows with the number of lanes that have work queued at the same moment (one index probe each), not with the
 number of jobs. A
 running job's lease is renewed every third of `JOB_LEASE_SECS`; when the renewal finds the lease gone (another
-worker took the job after it expired), the job is cancelled. A result is recorded only `WHERE lease = <ours>`, and
+worker took the job after it expired), the job is cancelled; so is one that runs for five leases (or five `HTTP_TIMEOUT_SECS`,
+if longer), as a failed attempt. A result is recorded only `WHERE lease = <ours>`, and
 a job's effects (a receipt, a transmission record, a state change) are recorded in a transaction that first locks
 its job row and checks the lease (`jobs::fence`). Failures retry with exponential backoff (30 s doubling to 6 h,
-jitter) until the kind's attempt budget is spent (22 attempts for a document and its MLS: three days). An answer that says
+jitter), or sooner, once whoever did not answer has answered another job ("Failures and recovery" below), until the kind's
+attempt budget is spent (22 attempts for a document and its MLS: three days). An answer that says
 "not yet" (a national SMP, MyInvois) is no failure and ends a row of them. A job whose worker dies during its last
-attempt is failed when its lease expires; a poison job therefore stops at its budget, its document gets its final `failed` state, and the
-job stays as a dead letter with its last error (`asp_jobs_dead`). Priorities: MLS (10-minute UAE PASR SLA) before sending,
-before reporting, before webhooks and registrations, before monthly statistics. A worker that is stopped claims
+attempt is failed when its lease expires; a poison job therefore stops at its budget, its document becomes `failed` (until the operator retries it, or a positive
+MLS comes after all), and the job stays as a dead letter with its last error (`asp_jobs_dead`). Priorities: MLS (10-minute UAE PASR SLA) before sending
+and MyInvois's clearance, before reporting (IRAS too), before webhooks and registrations, before monthly statistics. A worker that is stopped claims
 nothing more, lets running jobs finish within `SHUTDOWN_DRAIN_SECS`, then hands the others back (the attempt not
 counted) so another worker takes them at once.
 
@@ -549,12 +601,14 @@ and an MLS; a worker stalled until its lease is taken over; a database failure w
 
 ### Leader election
 
-The periodic singletons (queuing the monthly TSR/EUSR, the retention purge, refreshing cached revocation answers
-before they expire, comparing our registrations with the SML's DNS, housekeeping of the shared tables) run in the workers, in whichever holds the lease row
+The periodic singletons (queuing the monthly TSR/EUSR, the retention purge, the sandbox cleanup, creating the next months'
+partitions, refreshing cached revocation answers before they expire, comparing our registrations with the SML's DNS,
+housekeeping of the shared tables) run in the workers, in whichever holds the lease row
 `leader_leases('periodic')`. The holder renews it every third of `LEADER_LEASE_SECS` counted from its last renewal,
 also while a task runs and across tasks (a purge or a slow revocation fetch can outlast the lease, and so can a
 run of short tasks); the renewal runs beside the task, which may hold the lease row until it commits. When a
-renewal finds the lease lost, or none succeeds for a whole lease, the running task is cancelled, so a stale leader
+renewal finds the lease lost, none succeeds for a whole lease, or the running task takes more than an hour, the task is
+cancelled, so a stale leader
 does not purge or change partitions next to a new one; on shutdown the running task is cancelled and the lease
 handed back at once. A takeover after expiry increases its `token`. Every run of a task records `(task, period)` in `singleton_runs` in the transaction that
 first checks, with `FOR SHARE`, that the holder still has the lease with that token (a takeover waits for that
@@ -568,7 +622,7 @@ at once. Tested in `cluster.rs` (failover, stale leader with its old token, grac
 
 ### Storage
 
-`BLOB_STORE=s3` keeps document payloads, Tax Data Documents and both AS4 receipts in an S3-compatible object
+`BLOB_STORE=s3` keeps document payloads, Tax Data Documents (withdrawals too) and all AS4 receipts in an S3-compatible object
 store (AWS S3 in `me-central-1` for UAE residency, MinIO, others); `db` keeps them in PostgreSQL (development, small
 installations). Either way the data is sealed first (XChaCha20-Poly1305, `ARCHIVE_KEYS`, the object's name
 authenticated, so a swapped object does not open); the store never sees a document. Requests are signed with AWS
@@ -580,8 +634,8 @@ row (an interrupted purge finishes on its next run); `fiscenvo-asp migrate` crea
 ### Database
 
 * **Connections**: `DATABASE_MAX_CONNECTIONS` per process; size PostgreSQL (or PgBouncer) for the sum.
-* **PgBouncer** (transaction pooling, 1.21+; `deploy/pgbouncer/pgbouncer.ini`): the services hold no session
-  state (no `SET`, `LISTEN`, advisory locks, temporary tables). Their statements are named and cached: sqlx
+* **PgBouncer** (transaction pooling, 1.21+; `deploy/pgbouncer/pgbouncer.ini`): with `DATABASE_PGBOUNCER=on`
+  the services hold no session state (no `SET`, `LISTEN`, advisory locks, temporary tables). Their statements are named and cached: sqlx
   prepares a statement (Parse, Describe, Sync) and runs it (Bind, Execute, Sync) in two round trips, and between
   them PgBouncer may hand the server connection to another client, so an unnamed statement can meet another
   client's parameters; PgBouncer tracks named statements (`max_prepared_statements` > 0) and prepares them again on
@@ -591,14 +645,14 @@ row (an interrupted purge finishes on its next run); `fiscenvo-asp migrate` crea
   (each test in a database of its own: a `search_path` does not survive transaction pooling either);
   `crates/asp/tests/pgbouncer.rs` holds the interleaving case (with unnamed statements, 1 933 of 3 600 of its
   queries fail).
-* **Read replica**: `DATABASE_READ_URL` serves document lists, archive exports and the SMP read API; everything a
+* **Read replica**: `DATABASE_READ_URL` serves document lists, archive exports, usage counts, a partner's list of clients and the SMP read API; everything a
   client must read back at once after writing (a submission's answer, a document by id, the list of what is not
   acknowledged) uses the primary, the SMP asks it before it says that a participant is not here, and so
   does the monthly Peppol Reporting (a lagging replica would miss the month's last transmissions; the month is
   counted, grouped by the database, two hours into the next month by the database's clock).
 * **Hot queries are indexed**: the claim (`jobs (priority, client_id, run_at) WHERE done_at IS NULL`), job lookups
-  by object, open-job uniqueness, finished-job purge; documents by client, idempotency key, invoice UUID, SBDH and
-  TDD instance ids, retention date; events by document; duplicate markers by (peer, MessageId); transmissions by
+  by object and by whom they wait for, open-job uniqueness, finished-job purge; documents by client, idempotency key,
+  invoice UUID and number, SBDH and TDD instance ids, retention date; events by document; duplicate markers by (peer, MessageId); transmissions by
   time; the shared cache by key and expiry. State that is cheap to lose (rate buckets, quota slots, the shared
   cache) is in UNLOGGED tables: no WAL, emptied after a crash or failover, which only resets limits and caches.
 * **Time partitioning** (migration 0005, `asp::partitions`): the append-only tables that grow with traffic are
@@ -629,7 +683,7 @@ row (an interrupted purge finishes on its next run); `fiscenvo-asp migrate` crea
 ### Caches
 
 Outbound SMP lookups (the receiver's signed answer, `SMP_LOOKUP_CACHE_SECS`), OCSP answers and CRLs (until their
-`nextUpdate`) and our own signed SMP answers are cached in two levels: each replica's memory with a time to live,
+`nextUpdate`), MyInvois's access tokens (sealed) and our own signed SMP answers are cached in two levels: each replica's memory with a time to live,
 in front of a table every replica shares. A missing or expired key is fetched once at a time per replica (single
 flight; when that fetch fails, those that waited for it get its failure), so a burst of messages to one receiver is one
 lookup. Correctness never depends on a cache: every value
@@ -662,7 +716,8 @@ Each service drains on SIGTERM (readiness fails at once, requests still served f
 listeners stop accepting and finish; workers hand back unfinished jobs and the leader lease). `/readyz` checks
 that the database takes writes and, where used, the read replica and the object store. Metrics per service on the ops listener: counters per process,
 queue depth and age from the database (`asp_jobs_ready`, `asp_jobs_oldest_ready_seconds`, `asp_jobs_running`,
-`asp_jobs_dead`), lease expiries and losses, retries, deferrals, rate-limit and quota refusals, leadership, and
+`asp_jobs_dead`; `asp_documents_oldest_open_seconds`, also while a document only waits), overdue reports and status messages,
+lease expiries and losses, retries, deferrals, rate-limit and quota refusals, leadership, and
 latency histograms (validation, AS4 build, send, inbound verification, job duration per kind). Logs are JSON lines
 on stderr with the `trace_id` and `span_id` of the request or job; the W3C `traceparent` is read from requests,
 stored with the jobs they queue, continued by the worker and sent on AS4 and webhook calls, so one trace follows a
@@ -676,26 +731,28 @@ The service assumes every dependency fails, and each failure has one tested beha
 
 | Failure | Behaviour |
 | ------- | --------- |
-| PostgreSQL unreachable, restarting, failing over, full | client API `503 unavailable` with `Retry-After` (`error::db_unavailable`), AS4 `503`, readiness fails; jobs retry; transactions make every write all or nothing |
+| PostgreSQL unreachable, restarting, failing over, full, or its host gone without closing a connection | client API `503 unavailable` with `Retry-After` (`error::db_unavailable`), AS4 `503`, readiness fails; jobs retry, and no statement of the queue waits longer than a lease (`asp::answered`); transactions make every write all or nothing |
 | A worker or node dies, or loses the database (partition) | its leases expire and other workers take the jobs over; its late results are fenced; the leader lease moves |
 | Object store down, slow, failing, full, or answering with other bytes | submissions and inbound `503` (nothing half-stored); jobs retry, also when the store says `NoSuchKey` (a copy may lag behind the database) |
-| A receiver (access point, corner 5, webhook endpoint, SMP, DNS, OCSP/CRL) down, hung, slow, failing, half-answering | bounded by timeouts, retried with backoff (30 s doubling to 6 h, per-kind budgets), never a final refusal; a job remembers who did not answer it (`jobs.waits_for`), and whenever that one answers, or another job gets past it with what the cache kept of its answer, the next two are due, as an extra attempt (`jobs::answers`), so a backlog drains in a few doublings and does not knock a weak receiver over |
-| Certificates expiring (ours, a receiver's) | retried with the reason, an expiry gauge for alerts |
+| A receiver (access point, corner 5, MyInvois, IRAS, webhook endpoint, SMP, DNS, OCSP/CRL) down, hung, slow, failing, half-answering | bounded by timeouts, retried with backoff (30 s doubling to 6 h, per-kind budgets), never a final refusal; a job remembers who did not answer it (`jobs.waits_for`), and whenever that one answers, or another job gets past it with what the cache kept of its answer, the next two are due, as an extra attempt (`jobs::answers`), so a backlog drains in a few doublings and does not knock a weak receiver over |
+| Certificates expired (ours), or expired, revoked or of a CA no longer trusted (a receiver's, its SMP's) | nothing is sent, retried with the reason; an expiry gauge of ours for alerts |
 | Clock skew between replicas | leases, leadership, rate limits and quotas use the database's clock; AS4 does not check timestamps |
 | Logs cannot be written | lines dropped and counted; the service goes on |
 
 ## Data at rest
 
-Document payloads, Tax Data Documents, AS4 receipts (ours and corner 5's), validation errors, event details, webhook
-payloads and webhook secrets are sealed with XChaCha20-Poly1305 under `ARCHIVE_KEYS`; the row id and column are authenticated, so a
+Document payloads, Tax Data Documents, what MyInvois gets, AS4 receipts (ours and corner 5's), validation errors, event
+details, a partner's evidence, webhook payloads and webhook secrets are sealed with XChaCha20-Poly1305 under `ARCHIVE_KEYS`; the row id and column are authenticated, so a
 ciphertext cannot be moved to another row. Identifiers, states and dates stay in clear for queries. API keys are
-stored as HMAC-SHA256 with a pepper. Retention is `RETENTION_YEARS` (default and minimum 7 per UAE PASR Annexure Item 5).
+stored as HMAC-SHA256 with a pepper. Retention is `RETENTION_YEARS` (default 7; with `pint-ae` at least 7, per UAE PASR Annexure Item 5).
 
 ## Open questions and resolved specifications
 
-1. **Run-time official validation.** Not needed: the Rust rules agree with the official XSD and Schematron of both
-   releases on the generated corpus ("Validation"); no Java at run time, the official artefacts run in CI
-   (`make pint-diff`). What remains is the residual risk listed there.
+Those of Peppol and the UAE; the other countries' are in [ROADMAP.md](ROADMAP.md#open-questions).
+
+1. **Run-time official validation.** Every specification but PINT AE has it (`asp::rules`). PINT AE does not need it: the
+   Rust rules agree with the official XSD and Schematron of both releases on the generated corpus ("Validation"), and
+   the official artefacts run in CI (`make pint-diff`). No Java at run time. What remains is the residual risk listed there.
 2. **FTA corner 5 (resolved by UAE DCTCE SA 1.0.5 & EIA 1.0.0).** SA 1.0.5 §13.5 publishes `0242:000773` as the
    FTA corner-5 participant identifier (`FTA_C5_PARTICIPANT` remains configurable for testbed/sandbox overrides),
    SA 1.0.5 §3.2/§4.2/§5.2/§7.2/§15.5 mandate `MLS_TYPE=ALWAYS_SEND` on every TDD and confirm TDDs by MLS

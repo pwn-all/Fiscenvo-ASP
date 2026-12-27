@@ -9,7 +9,7 @@ Facts checked on 2026-12-26 in the primary sources linked below. The status word
 | ---- | ------- |
 | **Supported** | Built, tested here against the official artefacts and a local stand-in for every remote party |
 | **Planned** | Specified from public primary sources; not built |
-| **Blocked** | A document, account or certificate we do not have is needed first; the "Needs" column names it |
+| **Blocked** | A document, account or certificate we do not have is needed first; the tables or "Open questions" name it |
 
 Nothing here means *accredited*: a tax or Peppol authority accredits an operator, never software
 ([ACCREDITATION.md](ACCREDITATION.md)). Products can earn an
@@ -19,12 +19,12 @@ from the European Commission; this one has none yet.
 ## Principles
 
 1. **One switch.** `COUNTRY` is a preset: it sets the defaults of the other settings, each of which can still be set by
-   hand. One installation can serve participants of several countries. `COUNTRY=AE` (the default) is the UAE service
-   exactly as before.
+   hand. One installation can serve participants of several countries. `COUNTRY=AE` (the default) exchanges and
+   reports what the UAE service did before.
 2. **A duty follows the participant we serve**: its country, the direction and the kind of document, not the
    specification alone (the same BIS invoice is reported in Slovakia and only delivered in Belgium). What a country
    requires cannot be left out by mistake in production.
-3. **Official rules, never an imitation of them.** Documents are checked by the published XSD and Schematron. A rule set
+3. **Official rules, never an imitation of them.** Documents are checked for the structure of the UBL 2.1 XSD and by the published Schematron. Only PINT AE's rules are our own code, held to the published ones by a differential test. A rule set
    that did not run accepts nothing.
 4. **What we could not confirm is not in the code.** It is a setting without a default, or it is in "Open questions".
 5. **One network profile per endpoint.** Peppol stays strict; a looser eDelivery profile is never reachable there.
@@ -33,11 +33,11 @@ from the European Commission; this one has none yet.
 
 | Wave | Content | Tested by |
 | ---- | ------- | --------- |
-| 1. Country (built) | `COUNTRY`, `fiscenvo-asp country`, participant identifier checks, XRechnung, NLCIUS, the third Japanese specification | code list 9.8 and the check-digit functions of the official Schematron |
-| 2. Official rules (built) | The published validation rules of every supported specification, fetched by version and checksum, run in the service itself | the same verdicts as Saxon-HE, valid and invalid documents |
-| 3. Malaysia (built) | MyInvois clearance before the Peppol delivery: conversion, signature (JSON 1.1), submission, polling, cancellation; the validated reference in PINT MY | the signature of the official JSON samples reproduced; an emulator of the public API contract |
+| 1. Country (built) | `COUNTRY`, `fiscenvo-asp country`, participant identifier checks, BIS Billing 3.0, XRechnung, NLCIUS, the PINT specifications of the EU, Singapore, Malaysia, Australia, New Zealand and Japan | code list 9.8 and the check-digit functions of the official Schematron |
+| 2. Official rules (built) | The published validation rules of every specification but PINT AE (its rules are built in), fetched by version and checksum, run in the service itself | the same verdicts as Saxon-HE, valid and invalid documents |
+| 3. Malaysia (built) | MyInvois clearance before the Peppol delivery: conversion, signature (JSON 1.1), submission, polling, cancellation; the validated reference in PINT MY | the signature of the official JSON samples reproduced (by hand); an emulator of the public API contract |
 | 4. eDelivery (built) | The EC eDelivery AS4 1.x profile on an endpoint of its own, between configured partners: agreements, party types, one payload with or without SBDH, compressed or not, the three key references | Domibus and phase4, both directions |
-| 5. Corner 5 beyond the UAE (built) | Tax Data Documents of Oman and Slovakia, PINT OM, corrections, withdrawals and cancellations; registration at the national SMPs (Oman's over its API, the others seen in the network) | official XSD, Schematron, examples and UUID test vectors; stand-ins for corner 5 and the SMPs |
+| 5. Corner 5 beyond the UAE (built) | Tax Data Documents of Oman and Slovakia, PINT OM, corrections, withdrawals and cancellations; registration at the national SMPs (Oman's over its API, the others seen in the network) | official Schematron, examples and UUID test vectors, the official XSD (by hand); stand-ins for corner 5 and the SMPs |
 | 6. Singapore (built) | The invoice data submission to IRAS after delivery (flow 1A: sales sent over the network) | an emulator of the IRAS API v2.0 contract |
 | 7. National platforms | See "After that" | per platform |
 
@@ -57,16 +57,16 @@ needs ISO/IEC 27001 or a recognised equivalent, and every provider needs it by 2
 
 | Country | Duty | Specifications | Beyond the exchange | Wave |
 | ------- | ---- | -------------- | ------------------- | ---- |
-| United Arab Emirates | from 2027 in phases | PINT AE | FTA corner 5 | Supported |
+| United Arab Emirates | from 2027 in phases | PINT AE | FTA corner 5; end-user verification at EmaraTax: its API is not public | Supported, EmaraTax blocked |
 | Belgium | B2B since 2026-01-01 | BIS Billing 3.0 | – (reporting 2028: format not published) | 1–2 |
 | Germany | B2B: receiving since 2025; issuing from 2027 (prior-year turnover above EUR 800,000, except agreed EDI), all from 2028; small businesses exempt from issuing | XRechnung 3.0, BIS Billing 3.0 | public bodies are addressed by Leitweg-ID | 1–2 (UBL; CII later) |
 | Netherlands | B2G | NLCIUS and BIS Billing 3.0 | every receiver must be registered for NLCIUS | 1–2 |
 | Norway | B2B issuing from 2027-01-01, to buyers registered in ELMA or another Peppol SMP; receiving from 2030 | BIS Billing and Self-Billing 3.0 | public bodies are in the ELMA SMP | 1–2 |
-| Austria, Denmark (Peppol), Estonia, Finland, Iceland, Ireland, Lithuania, Luxembourg, Slovenia, Sweden | B2G; B2B dates differ | BIS Billing 3.0 | – | 1–2 |
+| Austria, Denmark (Peppol), Estonia, Finland, Iceland, Ireland, Lithuania, Luxembourg, Slovenia, Sweden | B2G; B2B dates differ | BIS Billing 3.0 | – (Ireland: reporting 2028, format not published; Slovenia: e-SLOG 2.0 and the duties of listed providers from 2027-04-01, not built) | 1–2 |
 | Latvia | B2G; B2B 2028 | BIS Billing 3.0 | filing with VID within 5 working days: API description is behind a login | 1–2, filing blocked |
 | Australia, New Zealand | government | PINT A-NZ | – | 1–2 |
 | Japan | voluntary | PINT JP (standard, self-billing, non-registered) | – | 1–2 |
-| Malaysia | MyInvois: the last phase began 2026-01-01, later dates for newer businesses, exempt below RM 3 million | PINT MY | IRBM validation, before the delivery in the PINT MY process | 3 |
+| Malaysia | MyInvois: the last phase began 2026-01-01, later dates for newer businesses, exempt below RM 3 million | PINT MY | IRBM validation, before the delivery in the PINT MY process; the national SMP | 3; registering at the SMP from here blocked |
 | Singapore | GST InvoiceNow, in phases | PINT SG | IRAS submission; the national SMP. Purchases, sales off the network and petty cash are reported too, from the accounts: not by an access point alone | 6 (sales sent over the network); the SMP's API planned |
 | Oman | from 2027-04-01 (supplies above OMR 5 million), all from 2027-10-01 | PINT OM | OTA corner 5; the authority's SMP | 5 |
 | Slovakia | from 2027-01-01 | BIS Billing 3.0 | FS SR corner 5; the national SMP and its token | 5; registering at the SMP from here blocked |
@@ -75,7 +75,7 @@ needs ISO/IEC 27001 or a recognised equivalent, and every provider needs it by 2
 
 | Network | Differs from Peppol AS4 in | Wave |
 | ------- | -------------------------- | ---- |
-| EC eDelivery AS4 1.x (Domibus and phase4 with their own configurations) | agreement, party types, `SubjectKeyIdentifier` and `IssuerSerial` key references; several payloads in a message when a network needs them | 4 |
+| EC eDelivery AS4 1.x (Domibus and phase4 with their own configurations) | agreement, party types, `SubjectKeyIdentifier` and `IssuerSerial` key references; one payload in a message (several only when a network needs them: not built) | 4 |
 | Croatia, eRačun | signed but not encrypted; other agreement, SBDH values, SMP dialect; its certificates | 7, with the fiscalisation it is useless without |
 | Denmark, Nemhandel | XAdES in the SBDH, OIOUBL 2.1, MitID certificates | 7 |
 | United States, DBNAlliance | AES-256, XHE envelope, SMP 2.0 | 7, no duty |
@@ -103,7 +103,7 @@ Ordered by duty in force, public specification, and what can be proven without a
 | ---- | ---- |
 | 2027-02-22 | BIS Billing 3.1.0 and NLCIUS 2.0.3.14 mandatory |
 | 2027-02-28 | Message Level Status: every access point receives it |
-| 2027-03-08 | PINT A-NZ 1.1.4, PINT JP 1.2.0, PINT MY 1.3.2, PINT SG 1.5.0 mandatory |
+| 2027-03-08 | PINT A-NZ 1.1.4, PINT EU 1.1.2, PINT JP 1.2.0, PINT MY 1.3.2, PINT SG 1.5.0 mandatory |
 | 2027-03-31 | Message Level Status: sending mandatory; Message Level Response ends 2027-05-01 |
 | 2027-07-31 | XRechnung 3.0 stays in force at least until then; 4.0 is a draft |
 

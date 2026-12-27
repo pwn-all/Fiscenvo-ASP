@@ -2,8 +2,10 @@
 
 The sandbox is a company account that works exactly like a production one, on a simulated network. Its documents
 go through the real API, validation, the sealed archive, statuses and webhooks; then a simulated receiving access
-point takes them and answers, and a simulated FTA corner 5 takes the Tax Data Document and gives its verdict.
-Nothing leaves the service: no Peppol message, no SML or SMP entry, no report to the FTA.
+point takes them and answers, and a simulated corner 5 takes the Tax Data Document, where the country's tax authority
+gets one (in the UAE the FTA), and gives its verdict. Nothing leaves the service: no Peppol message, no SML or SMP
+entry, no report. The examples are of a UAE company; another country's participant and documents are as in
+[API.md](API.md#participants).
 
 Same host, same endpoints, same JSON: the key decides. A sandbox key starts `fasp_test_`, a production key `fasp_`.
 A company is created as one or the other and never changes ([PARTNERS.md](PARTNERS.md), "Going live").
@@ -153,13 +155,13 @@ curl -sS $ASP_API/v1/webhook/deliveries -H "Authorization: Bearer $KEY"
 | Participants | ready at once, any TIN, never published to the SMP or the SML; at most 100 per company | verified by the operator, then registered; at most 100 waiting for verification |
 | Companies | at most 100 per partner | as the operator allows the partner (at most 10 000 per partner in all) |
 | Sending | a simulated access point; no AS4 receipt | Peppol AS4; the signed receipt is kept |
-| FTA | a simulated corner 5; the Tax Data Document is built and kept, never sent | sent to the FTA's corner 5 |
+| Tax authority | a simulated corner 5; the Tax Data Document is built and kept, never sent, nor withdrawn when the receiver refuses the document. MyInvois and IRAS are not asked: no `clearance`, `fta_state` `not_required` | sent to the authority's corner 5 (in the UAE the FTA's); MyInvois and IRAS are asked for participants with a `tax_id` |
 | Lookup | simulated (`"sandbox": true`) | the Peppol SML and the receiver's SMP |
 | Invoice numbers | unique per sandbox company | unique per issuer |
 | Peppol Reporting (TSR/EUSR) | not counted | counted |
 | Rate limit | `SANDBOX_RATE_LIMIT_PER_MINUTE` per key (default 120) | `RATE_LIMIT_PER_MINUTE` (default 600) |
 | Volume | `SANDBOX_DAILY_DOCUMENTS` per company in any 24 hours (default 1000; `429 quota_exceeded`, also for requests sent at the same moment; the partner gets `quota.reached` once a day; a retry with the `Idempotency-Key` of a document already stored gets it, quota or not) | no quota |
-| Kept | `SANDBOX_RETENTION_DAYS` (default 30), then removed by the hourly cleanup | `RETENTION_YEARS` (default and minimum 7, UAE PASR): tax records |
+| Kept | `SANDBOX_RETENTION_DAYS` (default 30), then removed by the hourly cleanup | `RETENTION_YEARS` (default 7, with PINT AE also the minimum, UAE PASR): tax records |
 
 Sandbox documents are not tax records: nothing about them reaches the FTA, and they are deleted after the
 retention period.
@@ -167,19 +169,19 @@ retention period.
 ## How "nothing leaves" is made sure
 
 A sandbox company's API requests and jobs run in a sandbox scope. Inside it, the outbound client for the Peppol
-network refuses to connect; the transport (AS4 send, SMP lookup, SML DNS), the SML client and the corner-5 sender
-each refuse as well. The transport and the corner-5 sender also refuse any document marked sandbox, and the SML
-job and the SML migration commands any participant of a sandbox company, so a routing mistake cannot send one
+network, MyInvois and IRAS refuses to connect; the transport (AS4 send, SMP lookup, SML DNS), the SML and national
+SMP clients and the corner-5 sender each refuse as well. The transport, the corner-5 and the IRAS sender also refuse any
+document marked sandbox, and the registration job and the SML migration commands any participant of a sandbox company, so a routing mistake cannot send one
 anywhere either. A sandbox company using a real company's TIN never stands in the real company's way: the check is
 on the participant's own company. Tests
-send sandbox work through each real sender with a listener standing in for the network and check it never gets a
-connection ([SECURITY-TESTS.md](SECURITY-TESTS.md), "Partners and the sandbox").
+send sandbox work through the real AS4, corner-5 and MLS senders and the SML client, with a listener standing in for
+the network, and check it never gets a connection ([SECURITY-TESTS.md](SECURITY-TESTS.md), "Partners and the sandbox").
 
 ## Errors you may see only in the sandbox
 
 | Status | `error` | Meaning |
 | ------ | ------- | ------- |
-| `403` | `forbidden` | `POST /v1/sandbox/inbound` with a production key, or for a receiver that is not this company's participant. |
+| `403` | `forbidden` | `POST /v1/sandbox/inbound` with a production key, for a receiver that is not this company's participant, or in a specification that this participant does not exchange. |
 | `409` | `conflict` | `POST /v1/sandbox/inbound` with an `Idempotency-Key` already used for a different document. |
 | `422` | `invalid_document` | `POST /v1/sandbox/inbound` with a document that cannot be read at all (no sender or receiver to route by). |
 | `429` | `quota_exceeded` | The company's daily document quota is used up; retry later. |

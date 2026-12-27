@@ -1,5 +1,5 @@
 # Test only: the services reach each other, the fake corner 5 and the load generator on the host (webhooks) on
-# private addresses, which the base's egress policy keeps for the database and the object store.
+# private addresses, which the base's egress policies do not open.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

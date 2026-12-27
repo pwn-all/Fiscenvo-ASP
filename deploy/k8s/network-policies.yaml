@@ -8,7 +8,7 @@
 #    (443, public addresses).
 #  - everyone: DNS and PostgreSQL (or PgBouncer); smp nothing else.
 #  - an object store on a private address (MinIO in the cluster): add a policy in an overlay that allows exactly its
-#    pods or its address, never a whole private range (docs/DEPLOYMENT.md, "Object store").
+#    pods or its address, never a whole private range (docs/DEPLOYMENT.md, "Kubernetes").
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

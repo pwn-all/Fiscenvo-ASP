@@ -1,5 +1,5 @@
 [Unit]
-Description=Fiscenvo ASP Peppol AS4 access point (POST /as4)
+Description=Fiscenvo ASP AS4 access point (POST /as4, /edelivery/as4)
 Documentation=https://github.com/pwn-all/Fiscenvo-ASP/blob/main/docs/INSTALL.md
 After=network-online.target
 Wants=network-online.target

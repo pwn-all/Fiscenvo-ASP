@@ -3,7 +3,7 @@ Fiscenvo ASP — Linux binary archive
 Contents:
   fiscenvo-asp         All-in-one server and operator CLI
   asp-api              Scaled client API (/v1)
-  asp-ap               Scaled Peppol AS4 access point (POST /as4)
+  asp-ap               Scaled AS4 access point (POST /as4, /edelivery/as4)
   asp-smp              Scaled Peppol SMP read API
   asp-worker           Scaled background workers
   deploy/systemd/      Systemd unit files

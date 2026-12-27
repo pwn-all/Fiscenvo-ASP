@@ -1,6 +1,6 @@
 # Security policy
 
-Fiscenvo ASP carries tax invoices and reports to the Federal Tax Authority, so security reports have the highest
+Fiscenvo ASP carries tax invoices and reports to the tax authorities, so security reports have the highest
 priority. The design and its defences are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#security-reasoning); each
 threat and the test that covers it are in [docs/SECURITY-TESTS.md](docs/SECURITY-TESTS.md).
 
@@ -34,8 +34,9 @@ What to expect:
 
 In scope: the services and the operator's tool (`crates/asp*`), the Peppol stack (`crates/peppol`: XML,
 canonicalisation, XML-DSig, XML-Enc, AS4, SMP, SML, PKI, OCSP and CRL), the client, partner and sandbox APIs, the
-container image and the deployment manifests (`docker-compose.yml`, `deploy/`), and the PINT AE validation (for
-example, a document that passes the checks but breaks a PINT AE rule, or a Tax Data Document that misstates it).
+container image and the deployment manifests (`docker-compose.yml`, `deploy/`), and the validation, with the rule
+engine in `third_party/` (for example, a document that passes the checks but breaks a rule of its specification, or a
+report to a tax authority that misstates it).
 
 Out of scope: denial of service by volume, findings that require a compromised operator or host, the development
 profile and its test PKI, the fake corner 5 and other test tools, and reports produced only by automated scanners

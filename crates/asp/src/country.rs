@@ -52,7 +52,9 @@ pub static COUNTRIES: [Country; 23] = [
         only: true,
         mls_type: ALWAYS,
         operator: &["accreditation by the Ministry of Finance and the FTA (docs/ACCREDITATION.md)"],
-        missing: &[],
+        missing: &[
+            "the EmaraTax end-user verification API of MD 168/2026 (it is not public yet): you check by hand who owns a TIN",
+        ],
     },
     Country {
         operator: &["the ATO's accreditation: due diligence, insurance, security questionnaire, yearly review"],

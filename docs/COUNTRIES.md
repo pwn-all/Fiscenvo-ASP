@@ -12,6 +12,8 @@ Everywhere: OpenPeppol membership, a service provider agreement with the country
 * Participants: `0235` only.
 * The operator obtains or does:
   * accreditation by the Ministry of Finance and the FTA (docs/ACCREDITATION.md)
+* Not in this release:
+  * the EmaraTax end-user verification API of MD 168/2026 (it is not public yet): you check by hand who owns a TIN
 
 ## Australia (`AU`)
 

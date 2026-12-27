@@ -20,5 +20,5 @@ resources:
   - network-policies.yaml
 images:
   - name: fiscenvo-asp
-    newName: registry.example.ae/fiscenvo-asp   # your registry (UAE region)
+    newName: registry.example.ae/fiscenvo-asp   # your registry
     newTag: "0.1.1-beta"

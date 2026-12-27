@@ -16,7 +16,8 @@ transformation may take:
   document costs no walk over all lines;
 * `transform_compact` keeps no text of its result, which the observer has read.
 
-Tests, examples and the lint tables were left out. To see the difference: `diff -r` against `cargo vendor`'s copy of 0.4.0.
+Tests, examples and the lints but `unsafe_code = "forbid"` were left out. To see the difference:
+`curl -sSL https://static.crates.io/crates/einvoice-xdm/einvoice-xdm-0.4.0.crate | tar xz`, then `diff -r` against that.
 
-Remove a directory and its line in `Cargo.toml` when a release of the crate has such a bound and loads every rule set of `asp::rules`
-(the test `every_rule_set_loads`).
+Remove a directory and its line in `Cargo.toml` and `fuzz/Cargo.toml` when a release of the crate has such a bound and loads
+every rule set of `asp::rules` (`make official`, the test `our_engine_decides_as_saxon_does`).

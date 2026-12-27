@@ -37,7 +37,7 @@ comes from its addresses: raise it accordingly, and keep the terminator's own he
 also limits concurrent requests per listener (`MAX_CONCURRENT_REQUESTS`; a streamed answer, an archive export,
 keeps its slot until it is sent), request body bytes in memory at once per listener (`MAX_BODY_BYTES_IN_FLIGHT`,
 before authentication: an AS4 sender is authenticated by the message itself), as many bytes of answers over 64 KiB
-waiting for slow readers (at most half per account, so one tenant cannot fill the listener's pool; static files
+waiting for slow readers (an account's first answer whatever its size, more of them within a quarter, so one tenant cannot fill the listener's pool; static files
 such as the OpenAPI document hold no memory of their own and take no room; an answer that does not fit gets `503`
 with `Retry-After` when its request stored nothing, and otherwise is sent holding its request slot) and the time per request, body included
 (`REQUEST_TIMEOUT_SECS`). A body declared over the size limit is refused before any of this: read and dropped

@@ -131,11 +131,11 @@ revocation is in the audit log and goes to your webhook (`key.created`, `key.rev
 
 | Call | Scope | |
 | ---- | ----- | - |
-| `POST /v1/partner/clients/{id}/participants` `{"identifier":"0235:<TIN>","name":"…","country":"AE","evidence":{…}}` | clients:write | `201`. A production client's participant is `unverified` until the operator verifies it; a sandbox client's is usable at once. `evidence` is optional: a JSON object of at most 8 KiB, kept sealed, for the operator. A company outside the UAE: its own identifier, `country` and `specifications` ([API.md](API.md#participants)). |
+| `POST /v1/partner/clients/{id}/participants` `{"identifier":"0235:<TIN>","name":"…","country":"AE","evidence":{…}}` | clients:write | `201`. A production client's participant is `unverified` until the operator verifies it; a sandbox client's is usable at once. `evidence` is optional: a JSON object of at most 8 KiB, kept sealed, for the operator. A company outside the UAE: its own identifier, `country` and `specifications`, in Malaysia and Singapore also `tax_id` ([API.md](API.md#participants)). |
 | `GET /v1/partner/clients/{id}/participants` | clients:read | Every participant with its `status` and `status_detail`, removed and refused ones too. |
 
-Statuses: `unverified` (waiting for the operator) → `pending` (verified; the SML registration is queued) →
-`registered` (in our SMP and the Peppol SML; it sends and receives) or `failed`; `deleted` with the reason when the
+Statuses: `unverified` (waiting for the operator) → `pending` (verified; its registration is under way, `status_detail` says what it waits for) →
+`registered` (in our SMP and the Peppol SML, in Malaysia, Oman, Singapore and Slovakia at the national SMP; it sends and receives) or `failed`; `deleted` with the reason when the
 operator refused it. A sandbox participant shows `registered` at once, with the `status_detail` "sandbox: usable at
 once, never published to the SMP or the SML".
 
@@ -205,7 +205,7 @@ Events (each `data` has the `client_id`):
 | `key.revoked` | a key was revoked, or rotated (then `revoked_at` is the end of the grace period) | `key_id`, `revoked_at` |
 | `client.suspended`, `client.reactivated` | by you or the operator | `by` (`partner` or `operator`), `status` (`active` or `suspended`: the keys work only when neither suspension holds) |
 | `participant.verified` | the operator verified a participant | `participant_id`, `identifier`, `status`, `status_detail` |
-| `participant.registered`, `participant.failed` | the SML registration succeeded or failed for good | the same |
+| `participant.registered`, `participant.failed` | the registration (SML or national SMP) succeeded, or failed until the operator repeats it | the same |
 | `participant.rejected` | the operator refused a participant | `participant_id`, `identifier`, `reason` |
 | `quota.reached` | a sandbox client used its daily quota (once a day) | `quota`, `window_hours` |
 
@@ -214,7 +214,7 @@ the partner key and the client key at once.
 
 ## Audit
 
-Every change through the partner API and every operator command is recorded with who did it
+Every change through the partner API and every operator command on partners, clients, keys and participant claims is recorded with who did it
 (`partner_key:<key id>` or `operator`), the client, the action and its target; never a secret. The operator reads it
 with `fiscenvo-asp partner-audit <partner-id> [count]`.
 
@@ -228,7 +228,7 @@ Errors are the client API's JSON: `{"error":"<code>","message":"<text>"}`.
 | `401` | `unauthorized` | No key, a wrong or revoked key, a key of another kind, a disabled partner. Always the same answer. |
 | `403` | `forbidden` | The key lacks the scope; a production client without the operator's permission; a client-key scope the partner may not grant; reactivating a client the operator suspended. |
 | `404` | `not_found` | No such client or key, or one of another partner. |
-| `409` | `conflict` | The participant is already this client's, or another company's verified participant; the key is already being replaced (in its grace period); the partner's 10 000 clients (100 sandbox ones) or the client's 100 live keys are reached. |
+| `409` | `conflict` | The participant is already this client's, or another company's verified participant; the key is already being replaced (in its grace period); the partner's 10 000 clients (100 sandbox ones), the client's 100 live keys or its 100 claims waiting for verification (a sandbox client: 100 participants) are reached. |
 | `413` | `payload_too_large` | A body over 64 KiB. |
 | `415` | `unsupported_media_type` | Not `application/json`. |
 | `422` | `bad_request` | A body that is not the expected JSON, including any field the call does not name (`sandbox` or `partner_id` on a rename, `status` on a participant): nothing is set that the call does not name. |

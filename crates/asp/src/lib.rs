@@ -1,5 +1,6 @@
-//! Fiscenvo-ASP: a UAE e-invoicing Accredited Service Provider. Client API, Peppol access point (our own
-//! AS4 stack, crate `peppol`), SMP, FTA reporting (Tax Data Documents to corner 5), archive, webhooks.
+//! Fiscenvo-ASP: the software of an e-invoicing service provider. Client API, Peppol access point (our own AS4 stack,
+//! crate `peppol`), SMP, what the country's tax authority asks for (Tax Data Documents to corner 5, MyInvois, IRAS), archive,
+//! webhooks.
 
 pub mod ap;
 pub mod api;

@@ -27,10 +27,10 @@ upgrade-test:          ## nodes replaced one by one under load, from the last re
 keda-kind:             ## KEDA scales the workers out under a backlog and back in, on a local kind cluster
 	scripts/keda-kind.sh
 
-bench-hosts:           ## end to end on 1, 2, 3 simulated hosts (or real servers: DOCKER_HOSTS, docs/BENCHMARK.md)
+bench-hosts:           ## end to end on 1, 2, 3 simulated hosts (or real servers: DOCKER_HOSTS, see the script)
 	scripts/bench-hosts.sh
 
-bench:                 ## the cluster benchmark (1..3 workers) and the micro-benchmarks (docs/BENCHMARK.md)
+bench:                 ## the cluster benchmark (1..3 workers) and the micro-benchmarks of crates/peppol (docs/BENCHMARK.md)
 	scripts/bench-cluster.sh
 	cargo bench -p peppol -j 3
 
@@ -54,7 +54,7 @@ interop-edelivery:     ## eDelivery AS4 interop with Domibus (each key reference
 	  tests/interop/phase4-env.sh up && cargo test -p fiscenvo-asp --test interop_phase4 -- --ignored || status=1; \
 	  tests/interop/domibus-env.sh down; tests/interop/phase4-env.sh down; exit $$status
 
-pint-diff:            ## compare the generated PINT corpus with both pinned releases
+pint-diff:            ## compare the generated PINT AE corpus with both pinned releases
 	cargo test -p fiscenvo-asp -j 3 --test pint_differential -- --ignored --test-threads=3 --nocapture
 
 official:              ## the official artefacts of every specification against ours (needs Java, xmllint; some tests DATABASE_URL_TEST)

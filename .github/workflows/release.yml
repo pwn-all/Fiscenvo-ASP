@@ -164,7 +164,7 @@ jobs:
             "$builder" \
             sh -eu -c '
               apk add --no-cache build-base cmake clang linux-headers pkgconfig
-              cp -a /src/Cargo.toml /src/Cargo.lock /src/rustfmt.toml /src/crates .
+              cp -a /src/Cargo.toml /src/Cargo.lock /src/rustfmt.toml /src/crates /src/third_party .
               arch=$(uname -m)
               target="${arch}-unknown-linux-musl"
               CARGO_INCREMENTAL=0 \
@@ -318,7 +318,7 @@ jobs:
           docker buildx imagetools create -t "$IMAGE:$staging_tag" \
             --metadata-file /tmp/index-meta.json \
             --annotation "index:org.opencontainers.image.title=Fiscenvo ASP" \
-            --annotation "index:org.opencontainers.image.description=UAE e-invoicing Accredited Service Provider: PINT AE validation, Peppol AS4 and SMP, FTA reporting" \
+            --annotation "index:org.opencontainers.image.description=E-invoicing service provider for 23 countries: Peppol AS4 and SMP, official validation rules, reports to the tax authority" \
             --annotation "index:org.opencontainers.image.url=https://github.com/$GITHUB_REPOSITORY" \
             --annotation "index:org.opencontainers.image.documentation=https://github.com/$GITHUB_REPOSITORY/tree/main/docs" \
             --annotation "index:org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \

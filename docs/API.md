@@ -1,7 +1,7 @@
 # Client API (`/v1`)
 
 The client API is what a company's software (an ERP, an accounting app such as Fiscenvo) uses to send invoices
-and credit notes, follow them to the receiver and the FTA, and receive documents. Partners manage their client
+and credit notes, follow them to the receiver and the tax authority, and receive documents. Partners manage their client
 companies with the partner API under `/v1/partner` ([PARTNERS.md](PARTNERS.md)); a sandbox company uses the same
 calls on a simulated network ([SANDBOX.md](SANDBOX.md)).
 
@@ -55,11 +55,12 @@ own key with the scopes it uses.
 
 ## A document's life
 
-`POST /v1/documents` takes a PINT AE invoice or credit note, as UBL 2.1 (`application/xml`) or as our JSON
-document (`application/json`, [JSON-INVOICES.md](JSON-INVOICES.md)). The service validates it against PINT AE (the
+`POST /v1/documents` takes an invoice or credit note of a specification the operator exchanges, PINT AE by default, as
+UBL 2.1 (`application/xml`); a PINT AE one also as our JSON document (`application/json`,
+[JSON-INVOICES.md](JSON-INVOICES.md)). The service validates it against the rules of that specification (of PINT AE the
 current release first, then the legacy one; `pint_version` says which one it satisfied), stores it, sends it over
-Peppol and reports it to the FTA. The document, its events and its jobs are stored together or not at all: an
-accepted document is always sent and reported. A refused one is answered `422` with the rule ids and kept 30 days
+Peppol and reports it where the country's tax authority wants that (in the UAE the FTA). The document, its events and
+its jobs are stored together or not at all: an accepted document is always sent and, where it has to be, reported. A refused one is answered `422` with the rule ids and kept 30 days
 for troubleshooting; it is no tax record.
 
 Three fields follow it:
@@ -67,9 +68,9 @@ Three fields follow it:
 * `state`, the Peppol side: `received`, `validated` (or `rejected`), `sent` (the receiving access point signed a
   receipt; `GET /v1/documents/{id}/evidence`), `delivered` (its MLS said accepted) or `failed`
   (`delivered` after all when that MLS arrives later: only the receipts were lost).
-* `fta_state`, the report: `pending`, `reported` (the Tax Data Document reached the FTA's corner 5;
-  `GET /v1/documents/{id}/tdd`), `accepted`, `rejected`, `withdrawn` (Withdraw TDD confirmed after C3 rejection),
-  `not_required` or `failed`.
+* `fta_state`, the report to the tax authority: `pending`, `reported` (the Tax Data Document reached its corner 5;
+  `GET /v1/documents/{id}/tdd`), `accepted`, `rejected`, `withdrawn` (corner 5 has confirmed that the report is taken
+  back), `not_required` or `failed`.
 * `status`, one word for software that wants one: `submitted`, `accepted`, `delivered`, `rejected` or `failed`. It
   is the vocabulary of Fiscenvo's generic `http` ASP connector, so Fiscenvo works with endpoint `https://<host>/v1`
   and no code change.
@@ -79,7 +80,9 @@ Three fields follow it:
 `POST /v1/validate` runs the same checks and stores nothing.
 
 The same UUID (BTAE-07) cannot be submitted twice, nor the same invoice or credit note number of the same seller
-under another UUID: an ERP that exports an invoice again after a timeout must not create a second tax invoice.
+under another UUID: an ERP that exports an invoice again after a timeout must not create a second tax invoice. Outside
+the UAE there is one exception: a document that the receiver's access point refused with an MLS `RE` (`state` `failed`)
+is corrected under the same number, and the new one takes its place (what some countries ask for beside is below).
 
 ### Why JSON uses the same calls
 
@@ -104,7 +107,8 @@ MyInvois asks for more than PINT MY does. A document without it is refused at on
 * the seller's MSIC code with its description (`Party/IndustryClassificationCode` and its `name`);
 * a classification of every line (`ItemClassificationCode` with `listID="CG"`), and the reason of an exemption;
 * the exchange rate to MYR (`TaxExchangeRate`) of a document in another currency;
-* for a credit, debit or refund note: number and MyInvois `uuid` of the invoice (`InvoiceDocumentReference/ID` and `UUID`).
+* for a credit, debit or refund note: number and MyInvois `uuid` of the invoice (`InvoiceDocumentReference/ID` and `UUID`);
+* at most 300 KB in MyInvois's format, signature included, and no issue date to come.
 
 Two things PINT MY cannot say are query parameters: `myinvois_type` (`04` for a refund note, which PINT MY codes as a credit
 note; `13`, `14` for self-billed ones) and `counterparty_id_type` (`NRIC`, `PASSPORT` or `ARMY` where the other party's
@@ -132,7 +136,7 @@ UUID or with `iras=false`, and for a moment while the refused one is on its way 
 
 IRAS wants a sale with at least one line of the tax categories it names (SR, SRCA-S, SRCA-C, SRLVG, ZR, NA) and takes others too.
 That filter is yours: submit with the query parameter `iras=false` what is not to go there. The envelope may be 10 MB: a larger
-document reaches the buyer and is `rejected` with `asp-iras-size`. Submit its data to IRAS without the attachments, by another way
+document reaches the buyer, and its `fta_state` is `rejected` (`asp-iras-size` in the event). Submit its data to IRAS without the attachments, by another way
 than this one, and do not send the document again. A sale to a participant of an [eDelivery
 partner](CONFIGURATION.md#edelivery-partners-outside-peppol) needs `iras=false` (`403` otherwise).
 
@@ -145,7 +149,7 @@ an access point alone and is not submitted here.
 
 | | Oman (`0248:`, PINT OM) | Slovakia (`0245:`, BIS Billing 3.0) |
 | --- | --- | --- |
-| Reported | every document issued, and every accepted one received from an Omani seller | what a seller with a VAT identifier issues to a Slovak buyer; nothing for the receiver |
+| Reported | every document issued, and every accepted one received from an Omani sender | what a seller with a VAT identifier issues to a Slovak buyer; nothing for the receiver |
 | Buyer not on Peppol | the substitute identifiers of the authority (`REPORT_ONLY_ENDPOINTS`) as the buyer's endpoint | his own identifier: the report goes out at once; when the network has said three times in a row, 20 minutes apart, that he is not there, the document is only reported, and an event says that he has to get it another way |
 | The receiver's access point refuses it (`state` `failed`) | the report is withdrawn, as soon as the authority has answered it or `MLS_DEADLINE_MINUTES` are over; one never sent is not (`not_required`) | the report stands until the document is corrected or cancelled |
 | Correction | submit it again under the same number once `fta_state` is `withdrawn` or `not_required` (`409` before) | submit it again under the same number: its report replaces the refused one's (`409` until the authority has that one and has answered it, or the same time is over) |
@@ -164,10 +168,10 @@ copied from: leave it out. The samples of PINT OM 1.0.1 have such ones; those of
 ## Retrying safely
 
 Send an `Idempotency-Key` with every submission (ASCII, at most 200 bytes; Fiscenvo sends the document's UUID). A `503`, a
-`408`, a `502` or `504` from a load balancer, a timeout or a broken connection are temporary: repeat the request with the same key and
+`408`, a `429`, a `502` or `504` from a load balancer, a timeout or a broken connection are temporary: repeat the request with the same key and
 body, back off, and honour `Retry-After`. A repeat that reaches a stored submission gets `200` with that document,
-never a second one (`422` with its view when it was refused, as the first answer said); concurrent repeats get
-the same document. The same key with another body is `409`: a corrected document needs a key of its own, also where it keeps its
+never a second one (`422` with its view when it is `rejected` by then); concurrent repeats get
+the same document. The same key with another body or other query parameters is `409`: a corrected document needs a key of its own, also where it keeps its
 UUID. Other `4xx` answers are final, but for the `409` of a correction that comes too early: its message says what it waits for.
 
 ## Receiving
@@ -212,8 +216,9 @@ To change a participant's country or specifications, remove it and claim it agai
 
 ## Webhooks
 
-`PUT /v1/webhook` sets a public `https` URL and returns a signing secret, shown once. Every state change
-(`document.updated`) and every received document (`document.received`) is then posted to it; the reference
+`PUT /v1/webhook` sets a public `https` URL and returns a signing secret, shown once. Every event of a
+document (`document.updated`: a change of state, or a `note`) and every received document that passed validation
+(`document.received`) is then posted to it; the reference
 describes each payload under `webhooks`. `POST /v1/webhook/test` sends a test event now;
 `GET /v1/webhook/deliveries` shows what was sent, failed or is waiting, to find what your endpoint missed.
 
@@ -288,7 +293,7 @@ minute across every replica, each company a limit of requests in progress, and b
 
 ## Not this API
 
-Other access points reach the service over Peppol AS4 (at `/as4`) and look up our participants in our SMP; those
-listeners speak the Peppol protocols, not this API ([ARCHITECTURE.md](ARCHITECTURE.md),
+Other access points reach the service over Peppol AS4 (at `/as4`; eDelivery partners at `/edelivery/as4`) and look up
+our participants in our SMP; those listeners speak their protocols, not this API ([ARCHITECTURE.md](ARCHITECTURE.md),
 [CONFIGURATION.md](CONFIGURATION.md)). Health, readiness and metrics are on an internal listener
 ([OPERATIONS.md](OPERATIONS.md)); the client API answers `GET /healthz` too, for load balancers.

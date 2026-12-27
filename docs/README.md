@@ -4,6 +4,7 @@ Every guide, by category, with one line on what it covers. The [README](../READM
 quick start; the API reference is [openapi.yaml](openapi.yaml).
 
 - [Getting started](#getting-started)
+- [Countries](#countries)
 - [API](#api)
 - [Architecture](#architecture)
 - [Deployment and operations](#deployment-and-operations)
@@ -18,13 +19,20 @@ quick start; the API reference is [openapi.yaml](openapi.yaml).
 | [CONNECTING.md](CONNECTING.md) | Connecting client software step by step: account and key, participant, webhooks, sending, follow-up, receiving, archive, limits |
 | [SANDBOX.md](SANDBOX.md) | A sandbox company from zero to a first invoice in five minutes, test triggers, simulated inbound documents, what differs from production |
 
+## Countries
+
+| Guide | What it covers |
+| ----- | -------------- |
+| [COUNTRIES.md](COUNTRIES.md) | The 23 countries of `COUNTRY`: specifications, participant identifiers, what the operator has to obtain, what this release does not do |
+| [ROADMAP.md](ROADMAP.md) | Each country's duties and dates, what is built and what blocks the rest, eDelivery networks, national platforms, sources |
+
 ## API
 
 | Guide | What it covers |
 | ----- | -------------- |
-| [API.md](API.md) | How the client API `/v1` works: keys and scopes, a document's life, retrying safely, receiving, archive, errors and limits |
+| [API.md](API.md) | How the client API `/v1` works: keys and scopes, a document's life, what Malaysia, Singapore, Oman and Slovakia add, retrying safely, receiving, participants, archive, errors and limits |
 | [openapi.yaml](openapi.yaml) | The OpenAPI 3.1 reference of the client, partner and sandbox API and every webhook; served at `GET /v1/openapi.json` |
-| [JSON-INVOICES.md](JSON-INVOICES.md) | Invoices and credit notes as JSON: every field ([schema](json-document.schema.json)), how the totals are calculated, examples, errors |
+| [JSON-INVOICES.md](JSON-INVOICES.md) | PINT AE invoices and credit notes as JSON: every field ([schema](json-document.schema.json)), how the totals are calculated, examples, errors |
 | [PARTNERS.md](PARTNERS.md) | The partner API `/v1/partner` for ERP and accounting vendors: onboarding, keys, participants and verification, going live |
 | [Webhooks](API.md#webhooks) | Signed webhook deliveries, retries, the delivery history and signature verification in Python and Node.js |
 
@@ -32,7 +40,7 @@ quick start; the API reference is [openapi.yaml](openapi.yaml).
 
 | Guide | What it covers |
 | ----- | -------------- |
-| [ARCHITECTURE.md](ARCHITECTURE.md) | Specifications implemented, the Rust AS4 and SMP stack and its security reasoning, PINT AE versions, validation, document life cycle, scaling, open questions |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | Specifications implemented, the Rust AS4 and SMP stack and its security reasoning, PINT AE versions, validation, document life cycle with each tax authority's step, scaling, open questions |
 
 ## Deployment and operations
 
@@ -42,7 +50,7 @@ quick start; the API reference is [openapi.yaml](openapi.yaml).
 | [RELEASES.md](RELEASES.md) | Published images and Linux archives, verifying `SHA256SUMS` and container signatures with `cosign`, version policy, release notes |
 | [DEPLOYMENT.md](DEPLOYMENT.md) | The services and how each scales, docker compose profiles, Kubernetes, KEDA, PgBouncer, the database, CI checks |
 | [OPERATIONS.md](OPERATIONS.md) | The runbook: first start, participant verification, Peppol onboarding, certificate and key rotation, backups, retention, monitoring, incidents |
-| [CONFIGURATION.md](CONFIGURATION.md) | Every environment variable: meaning, format, who issues it (OpenPeppol, the MoF, the FTA) and how to verify it |
+| [CONFIGURATION.md](CONFIGURATION.md) | Every environment variable: meaning, format, who issues it (OpenPeppol, the tax authorities) and how to verify it; the countries and the eDelivery partner file |
 
 ## Security
 
@@ -56,12 +64,12 @@ quick start; the API reference is [openapi.yaml](openapi.yaml).
 
 | Guide | What it covers |
 | ----- | -------------- |
-| [BENCHMARK.md](BENCHMARK.md) | Methodology and results: end to end throughput and latency, inbound AS4, micro-benchmarks, memory, faults, separate hosts, test coverage |
+| [BENCHMARK.md](BENCHMARK.md) | Methodology and results: end to end throughput and latency, inbound AS4, micro-benchmarks, memory, faults, separate hosts |
 | [COMPARISON.md](COMPARISON.md) | Head-to-head Peppol AS4 v2.0.3 benchmark against Oxalis-NG, phase4 (`phoss-ap`) and Domibus under identical 2 vCPU / 2 GiB caps: throughput, latency, RAM/OOM limits, cold start and `SIGKILL` recovery |
 
 ## Compliance
 
 | Guide | What it covers |
 | ----- | -------------- |
-| [ACCREDITATION.md](ACCREDITATION.md) | The MoF requirements for ASPs mapped to what this code provides and what the operator must do, with sources |
-| [LICENSE](../LICENSE) | The GNU Affero General Public License v3.0 or later, the licence of this repository |
+| [ACCREDITATION.md](ACCREDITATION.md) | United Arab Emirates: the MoF requirements for ASPs mapped to what this code provides and what the operator must do, with sources |
+| [LICENSE](../LICENSE) | The GNU Affero General Public License v3.0 or later, the licence of this repository (`third_party/`: MIT) |

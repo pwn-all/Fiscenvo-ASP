@@ -44,15 +44,15 @@ groups:
         expr: sum(rate(asp_jobs_retried_total[15m])) > 1
         for: 15m
         labels: { severity: warn }
-        annotations: { summary: "many jobs are being retried: a receiver, corner 5 or a webhook endpoint is down" }
+        annotations: { summary: "many jobs are being retried: a receiver, corner 5, MyInvois, IRAS or a webhook endpoint is down" }
       - alert: AspCertificateExpiring
         expr: min(asp_certificate_expiry_seconds) < 30 * 86400
         labels: { severity: warn }
-        annotations: { summary: "the AP or SMP certificate expires within 30 days: renew it (OPERATIONS.md)" }
+        annotations: { summary: "a certificate (the AP's, the SMP's, MyInvois's or an eDelivery partner's) expires within 30 days: renew it (OPERATIONS.md)" }
       - alert: AspCertificateExpired
         expr: min(asp_certificate_expiry_seconds) <= 0
         labels: { severity: page }
-        annotations: { summary: "our certificate has expired: nothing is sent until it is renewed" }
+        annotations: { summary: "a certificate has expired: what needs it is not sent until it is renewed (ours of the access point: nothing at all)" }
       - alert: AspRevocationSoftFail
         expr: sum(increase(asp_revocation_soft_failed_total[1h])) > 0
         labels: { severity: page }
@@ -69,7 +69,7 @@ groups:
       - alert: AspFtaReportsOverdue
         expr: max(asp_fta_reports_overdue) > 0
         labels: { severity: page }
-        annotations: { summary: "pending FTA reports not delivered within FTA_REPORTING_DEADLINE_MINUTES: check corner 5" }
+        annotations: { summary: "reports to a tax authority not delivered within FTA_REPORTING_DEADLINE_MINUTES: check its corner 5 (Singapore: IRAS)" }
       - alert: AspMlsOverdue
         expr: max(asp_mls_overdue) > 0
         labels: { severity: page }

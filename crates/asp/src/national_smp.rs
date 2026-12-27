@@ -53,7 +53,7 @@ pub async fn manage(st: &AppState, create: bool, p: &Participant<'_>) -> Result<
         return if create { oman(st, api, &id, p, true).await } else { oman_remove(st, api, &id, p).await };
     }
     if matches!(st.lookup.as_ref(), Lookup::Static(_)) {
-        return Ok("no SML here (PEPPOL_STATIC_DIRECTORY): recorded locally only".into());
+        return Ok("no SML here (PEPPOL_DIRECTORY=static:…): recorded locally only".into());
     }
     let shown = shown(st, &id, &p.types).await?;
     if !create {

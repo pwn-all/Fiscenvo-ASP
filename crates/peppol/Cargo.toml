@@ -1,7 +1,7 @@
 [package]
 name = "peppol"
 version.workspace = true
-description = "Peppol AS4 access point building blocks: strict XML, exclusive C14N, WS-Security, ebMS3, SBDH, SMP/SML, PKI"
+description = "Peppol and eDelivery AS4 access point building blocks: strict XML, C14N, WS-Security, ebMS3, SBDH, SMP/SML, PKI"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
