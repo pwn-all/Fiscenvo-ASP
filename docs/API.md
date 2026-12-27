@@ -114,6 +114,12 @@ registration number is no `BRN`). The delivery details and Incoterms, optional a
 event says that MyInvois has not answered, request it again: a document that was not sent yet waits until it is known. A
 buyer's request to reject one comes from MyInvois to the seller by e-mail and in its portal, not through this API.
 
+A validated document that the buyer's access point refuses (`state` `failed`) still counts at MyInvois: cancel it, and once its
+`clearance.state` is `cancelled` submit the corrected one under the same number (`409` before).
+
+Cancel here, not in MyInvois's own portal: once a document is validated the service does not ask MyInvois about it again. One that
+you cancel in the portal while its buyer cannot be reached is still delivered, and its `clearance` still says `valid`.
+
 ### Singapore: IRAS afterwards
 
 For a participant with a `tax_id` (its GST registration number; [Participants](#participants)) the service sends IRAS the same

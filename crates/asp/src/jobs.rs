@@ -31,6 +31,8 @@ use crate::{AppState, answered};
 pub enum Outcome {
     Done,
     Retry(String),
+    /// A failed attempt whose receiver says when to come back (`Retry-After`): not sooner.
+    RetryAfter(String, Duration),
     Fail(String),
     /// Not this worker's turn (a concurrency quota is full): run again after this long, no attempt counted.
     Defer(Duration),
@@ -455,6 +457,7 @@ pub async fn run_due(st: &AppState) -> Result<usize, sqlx::Error> {
 /// effects were recorded is done already (see [`fence_done`]), whatever this worker heard back.
 async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::Error> {
     let (id, kind) = (job.id, job.kind.as_str());
+    let least = if let Outcome::RetryAfter(_, after) = &outcome { *after } else { Duration::ZERO };
     match outcome {
         Outcome::LeaseLost => {
             crate::metrics::inc(&st.metrics.leases_lost);
@@ -482,11 +485,11 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
                 .execute(&st.db)
                 .await?;
         }
-        Outcome::Retry(msg) if job.attempts < job.max => {
+        Outcome::Retry(msg) | Outcome::RetryAfter(msg, _) if job.attempts < job.max => {
             crate::metrics::inc(&st.metrics.jobs_failed);
             crate::metrics::inc(&st.metrics.jobs_retried);
             tracing::warn!(job = id, kind, attempts = job.attempts, error = %msg, "job will be retried");
-            let delay = backoff(job.attempts - 1).as_secs_f64();
+            let delay = backoff(job.attempts - 1).max(least).as_secs_f64();
             sqlx::query("UPDATE jobs SET run_at = now() + make_interval(secs => $3), locked_until = NULL, last_error = $4 WHERE id = $1 AND lease = $2 AND done_at IS NULL")
                 .bind(id)
                 .bind(job.lease)
@@ -495,7 +498,7 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
                 .execute(&st.db)
                 .await?;
         }
-        Outcome::Retry(msg) | Outcome::Fail(msg) => {
+        Outcome::Retry(msg) | Outcome::RetryAfter(msg, _) | Outcome::Fail(msg) => {
             crate::metrics::inc(&st.metrics.jobs_failed);
             let mut tx = st.db.begin().await?;
             let held: Option<(i64,)> =
@@ -1334,7 +1337,8 @@ async fn report_to_iras(st: &AppState, job: &Job) -> Outcome {
     let (fta, detail) = match crate::iras::submit(st, to, &d.sender, &d.sbdh_instance_id, envelope).await {
         Ok(Verdict::Accepted(acknowledgement)) => ("accepted", format!("acknowledged by IRAS: {acknowledgement}")),
         Ok(Verdict::Rejected(why)) => ("rejected", format!("refused by IRAS: {why}")),
-        Err(e) => return Outcome::Retry(e),
+        Err((why, Some(after))) => return Outcome::RetryAfter(why, after),
+        Err((why, None)) => return Outcome::Retry(why),
     };
     let recorded = async {
         let mut tx = st.db.begin().await?;

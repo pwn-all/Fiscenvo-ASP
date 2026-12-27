@@ -57,16 +57,36 @@ struct Authority {
     unlisted: bool,
     /// The search shows other systems' documents of the number only, of this version.
     others_only: Option<&'static str>,
-    /// The search answers without its result.
+    /// The search answers without its result, or refuses.
     silent: bool,
-    /// The details of a document cannot be had.
+    /// The details of a document cannot be had: a firewall is before them.
     no_details: bool,
     /// The cancellation is refused.
     keep: bool,
+    /// What the next cancellations are answered with 200, and are not done.
+    unkept: VecDeque<&'static str>,
+    /// It takes so many submissions and searches a second, and loses every fifth answer to a submission.
+    limit: Option<usize>,
+    second: (i64, usize),
+    submissions: usize,
+    turned_away: usize,
     calls: Vec<String>,
 }
 
 type Irbm = Arc<Mutex<Authority>>;
+
+impl Authority {
+    fn busy(&mut self) -> bool {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        if self.second.0 != now {
+            self.second = (now, 0);
+        }
+        self.second.1 += 1;
+        let busy = self.limit.is_some_and(|limit| self.second.1 > limit);
+        self.turned_away += usize::from(busy);
+        busy
+    }
+}
 
 fn answer(status: u16, body: Value) -> Response {
     (StatusCode::from_u16(status).unwrap(), axum::Json(body)).into_response()
@@ -89,8 +109,15 @@ async fn login(State(a): State<Irbm>, headers: HeaderMap, body: String) -> Respo
 
 async fn submissions(State(a): State<Irbm>, headers: HeaderMap, body: String) -> Response {
     let mut a = a.lock().unwrap();
-    assert_eq!(headers["authorization"], format!("Bearer token {}", a.logins));
-    let does = a.script.pop_front().unwrap_or("Valid");
+    // Workers that start together may log in twice.
+    let token = headers["authorization"].to_str().unwrap().strip_prefix("Bearer token ").unwrap();
+    assert!((1..=a.logins).contains(&token.parse().unwrap()));
+    if a.busy() {
+        return wait(429, json!({}));
+    }
+    a.submissions += 1;
+    let lost = a.limit.is_some() && a.submissions.is_multiple_of(5);
+    let does = a.script.pop_front().unwrap_or(if lost { "lose" } else { "Valid" });
     a.calls.push(format!("submit {does}"));
     match does {
         "429" => return wait(429, json!({})),
@@ -169,6 +196,9 @@ async fn submission(State(a): State<Irbm>, Path(id): Path<String>) -> Response {
 async fn search(State(a): State<Irbm>, Query(q): Query<Vec<(String, String)>>) -> Response {
     let get = |name: &str| q.iter().find(|p| p.0 == name).unwrap().1.clone();
     let mut a = a.lock().unwrap();
+    if a.busy() {
+        return wait(429, json!({}));
+    }
     a.calls.push("search".into());
     let time = |name: &str| OffsetDateTime::parse(&get(name), &Rfc3339).unwrap();
     let [from, to, issued_from, issued_to] =
@@ -178,7 +208,8 @@ async fn search(State(a): State<Irbm>, Query(q): Query<Vec<(String, String)>>) -
         return answer(200, json!({ "result": [], "metadata": { "totalPages": 1, "totalCount": 0 } }));
     }
     if a.silent {
-        return answer(200, json!({}));
+        let refused = json!({ "error": { "errorCode": "BadArgument", "error": "no" } });
+        return if a.calls.len().is_multiple_of(2) { answer(400, refused) } else { answer(200, json!({})) };
     }
     // What was asked for is on the second page, after three of the same number: of another time, and of another system.
     let first = get("pageNo") == "1";
@@ -207,7 +238,8 @@ async fn search(State(a): State<Irbm>, Query(q): Query<Vec<(String, String)>>) -
 async fn details(State(a): State<Irbm>, Path(uuid): Path<String>) -> Response {
     let mut a = a.lock().unwrap();
     if a.no_details {
-        return answer(500, json!({}));
+        a.calls.push("no details".into());
+        return (StatusCode::FORBIDDEN, "<html><body>Blocked</body></html>").into_response();
     }
     let d = a.documents.iter_mut().find(|d| d.uuid == uuid).unwrap();
     let steps = json!([{ "name": "Structure", "status": "Valid", "error": null }, { "name": "Taxpayer", "status": "Invalid", "error": d.error }]);
@@ -221,6 +253,14 @@ async fn cancelled(State(a): State<Irbm>, Path(uuid): Path<String>, axum::Json(b
     assert_eq!(body, json!({ "status": "cancelled", "reason": "Wrong \"buyer\"" }));
     let mut a = a.lock().unwrap();
     a.calls.push("cancel".into());
+    match a.unkept.pop_front() {
+        Some("page") => return "<html><body>We will be back soon</body></html>".into_response(),
+        Some(code) => {
+            let e = json!({ "errorCode": code, "error": "The document is referenced" });
+            return answer(200, json!({ "uuid": uuid, "error": e }));
+        }
+        None => {}
+    }
     if a.keep {
         let e = json!({ "code": "OperationPeriodOver", "message": "The time for cancellation has expired" });
         return answer(400, json!({ "error": e }));
@@ -736,6 +776,13 @@ async fn what_myinvois_refuses_is_rejected_with_its_reasons() {
         let (code, v) = env.submit(&key, &malaysian(1), None).await;
         assert_eq!(code, 202, "{v}");
         let id = v["id"].as_str().unwrap();
+        // Refused for a reason that cannot be had yet: it may be the one that another document counts.
+        if rule == "myinvois-CV103" {
+            irbm.lock().unwrap().no_details = true;
+            env.until("asked why", async || irbm.lock().unwrap().calls.contains(&"no details".to_string())).await;
+            assert_eq!(env.doc(&key, id).await["state"], "validated");
+            irbm.lock().unwrap().no_details = false;
+        }
         env.until("rejected", async || env.doc(&key, id).await["state"] == "rejected").await;
         let d = env.doc(&key, id).await;
         let error = &d["errors"][0];
@@ -828,6 +875,76 @@ async fn a_lost_answer_makes_no_second_document() {
     assert!(env.doc(&key, &id).await.to_string().contains("DV302"));
 }
 
+/// The database failed over or was restored without our last record of a submission, and MyInvois has it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_submission_that_the_database_forgot_is_found_again() {
+    let (env, irbm, key) = need_db!(malaysia("my_forgotten").await);
+    let submit = async |n: u32| env.submit(&key, &malaysian(n), None).await.1["id"].as_str().unwrap().to_string();
+    let id = submit(1).await;
+    let before = "CREATE TABLE before AS SELECT * FROM clearances";
+    sqlx::query(before).execute(&env.st.db).await.unwrap();
+    env.until("submitted", async || env.doc(&key, &id).await["clearance"]["state"] == "submitted").await;
+    for restore in [
+        "UPDATE clearances c SET state = b.state, document = b.document, signed = b.signed, attempts = b.attempts,
+                attempted_at = b.attempted_at, submission_id = b.submission_id, authority_id = b.authority_id
+           FROM before b WHERE b.document_id = c.document_id",
+        "UPDATE jobs SET attempts = 0 WHERE kind = 'clear'",
+    ] {
+        sqlx::query(restore).execute(&env.st.db).await.unwrap();
+    }
+    irbm.lock().unwrap().script = ["DV302"].into();
+    env.until("sent", async || env.doc(&key, &id).await["state"] == "sent").await;
+    let c = env.doc(&key, &id).await["clearance"].clone();
+    assert_eq!((c["state"].as_str(), c["uuid"].as_str()), (Some("valid"), Some("UUID1")), "the first one counts: {c}");
+    assert_eq!(irbm.lock().unwrap().documents.len(), 2);
+    // Nothing shows a first one: it is refused, as what MyInvois says.
+    {
+        let mut a = irbm.lock().unwrap();
+        (a.script, a.unlisted) = (["DV302"].into(), true);
+    }
+    let id = submit(2).await;
+    env.until("rejected", async || env.doc(&key, &id).await["state"] == "rejected").await;
+    assert!(env.doc(&key, &id).await.to_string().contains("DV302"));
+}
+
+/// The buyer's access point refuses what MyInvois has validated: it is cancelled there first, then corrected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_validated_invoice_that_the_buyer_refused_is_cancelled_and_then_corrected() {
+    let (env, irbm, key) = need_db!(malaysia("my_correct").await);
+    let xml = malaysian(1);
+    let first = env.submit(&key, &xml, None).await.1["id"].as_str().unwrap().to_string();
+    env.until("sent", async || env.doc(&key, &first).await["state"] == "sent").await;
+    let sbdh: String = sqlx::query_scalar("SELECT sbdh_instance_id FROM documents WHERE id = $1::uuid")
+        .bind(&first)
+        .fetch_one(&env.st.db)
+        .await
+        .unwrap();
+    let (h, mls) = mls_message("000001", &sbdh, peppol::mls::Code::Rejected);
+    let buyers = Credentials::from_pem(&env.ap_cert_pem, env.st.cfg.ap_key_pem.as_deref().unwrap()).unwrap();
+    assert_eq!(env.as4_send(&buyers, &h, &mls, &new_message_id()).await.0, 200);
+    assert_eq!(env.doc(&key, &first).await["state"], "failed");
+    // Both are told the way, the one with the old UUID too.
+    let corrected = xml.replace("Buku teks", "Buku latihan");
+    let uuid = |xml: &str| xml.split("<cbc:UUID>").nth(1).unwrap()[..36].to_string();
+    for xml in [corrected.clone(), corrected.replace(&uuid(&corrected), &Uuid::new_v4().to_string())] {
+        let (code, v) = env.submit(&key, &xml, None).await;
+        let advice = format!("cancel it (POST /v1/documents/{first}/cancel)");
+        assert!(code == 409 && v.to_string().contains(&advice), "{code} {v}");
+    }
+    let body = Some(json!({ "reason": "Wrong \"buyer\"" }));
+    assert_eq!(env.call(&key, M::POST, &format!("/v1/documents/{first}/cancel"), body).await.0, 202);
+    env.until("cancelled", async || env.doc(&key, &first).await["clearance"]["state"] == "cancelled").await;
+    // The answer to the corrected one is lost: the search shows the cancelled one too, which is not it.
+    irbm.lock().unwrap().script = ["lose"].into();
+    let (code, v) = env.submit(&key, &corrected, None).await;
+    assert_eq!(code, 202, "{v}");
+    let second = v["id"].as_str().unwrap();
+    env.until("sent", async || env.doc(&key, second).await["state"] == "sent").await;
+    assert_eq!(env.doc(&key, second).await["clearance"]["uuid"], "UUID2");
+    let d = env.doc(&key, &first).await;
+    assert!(d["state"] == "rejected" && d.to_string().contains(&format!("its correction {second}")), "{d}");
+}
+
 /// `env` with the worker's calls to MyInvois through a line that can fail, and a timeout that costs a test little.
 async fn line_to_myinvois(env: &mut Env) -> Proxy {
     let mut cfg = (*env.st.cfg).clone();
@@ -888,6 +1005,26 @@ async fn no_trouble_on_the_line_to_myinvois_loses_or_doubles_an_invoice() {
     .await;
     assert_eq!(taken(&irbm), vec![1; ids.len()], "each taken once, whatever got no answer");
     assert_eq!(env.count("SELECT count(*) FROM documents WHERE direction = 'inbound'").await, ids.len() as i64);
+}
+
+/// Three workers, and a MyInvois that takes a few requests a second and loses some answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_workers_at_once_and_a_busy_myinvois_make_one_valid_document_of_each_invoice() {
+    const N: u32 = 40;
+    let (env, irbm, key) = need_db!(malaysia("my_three").await);
+    irbm.lock().unwrap().limit = Some(10);
+    for n in 1..=N {
+        assert_eq!(env.submit(&key, &malaysian(n), None).await.0, 202);
+    }
+    three_workers(&env, "my_three", async || {
+        env.count("SELECT count(*) FROM documents WHERE direction = 'outbound' AND state = 'sent'").await
+            == i64::from(N)
+    })
+    .await;
+    assert_eq!(taken(&irbm), vec![1; N as usize]);
+    assert_eq!(env.count("SELECT count(*) FROM documents WHERE direction = 'inbound'").await, i64::from(N));
+    let a = irbm.lock().unwrap();
+    assert!(a.turned_away > 0 && a.calls.iter().any(|c| c == "submit lose"), "{} {:?}", a.turned_away, a.calls);
 }
 
 /// The worker dies between MyInvois's answer and its record of it, and another one takes over.
@@ -997,9 +1134,17 @@ async fn a_validated_document_can_be_cancelled() {
     let (_, v) = env.submit(&key, &malaysian(1).replace(&MY_BUYER[5..], &MY_AWAY[5..]), None).await;
     let id = v["id"].as_str().unwrap();
     env.until("valid", async || env.doc(&key, id).await["clearance"]["state"] == "valid").await;
+    // 200 alone cancels nothing. MyInvois says why not: that is its answer; a page is none, and it is asked again.
+    irbm.lock().unwrap().unkept = ["ActiveReferencingDocuments", "page"].into();
     assert_eq!(cancel(id, "Wrong \"buyer\"").await.0, 202);
+    env.until("refused", async || env.doc(&key, id).await["events"].to_string().contains("ActiveReferencing")).await;
+    assert_eq!(cancel(id, "Wrong \"buyer\"").await.0, 202);
+    env.until("a page", async || irbm.lock().unwrap().unkept.is_empty()).await;
+    let d = env.doc(&key, id).await;
+    assert_eq!((&d["state"], &d["clearance"]["state"]), (&json!("validated"), &json!("valid")), "{d}");
     env.until("not sent", async || env.doc(&key, id).await["state"] == "failed").await;
     let d = env.doc(&key, id).await;
+    assert_eq!(d["clearance"]["state"], "cancelled");
     assert!(d["events"].to_string().contains("cancelled at the tax authority before it was sent"), "{d}");
     // Nobody can say whether it is cancelled until the attempts run out: it waits, and the client asks again.
     let (_, v) = env.submit(&key, &malaysian(5).replace(&MY_BUYER[5..], &MY_AWAY[5..]), None).await;

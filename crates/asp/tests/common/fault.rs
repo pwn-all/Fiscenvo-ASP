@@ -95,8 +95,9 @@ pub fn http(status: &str, content_type: &str, body: &str) -> Fault {
     )
 }
 
-/// The ways in which a dependency fails its caller, whose timeout is `limit`.
-pub fn troubles(limit: Duration) -> [(&'static str, Fault); 7] {
+/// The ways in which a dependency, or what stands in front of it, fails its caller, whose timeout is `limit`. None of these
+/// answers is the dependency's own.
+pub fn troubles(limit: Duration) -> [(&'static str, Fault); 10] {
     let html = "<html><body>We will be back soon</body></html>";
     [
         ("refuses connections", Fault::Down),
@@ -106,6 +107,17 @@ pub fn troubles(limit: Duration) -> [(&'static str, Fault); 7] {
         ("has a maintenance page that says 200", http("200 OK", "text/html", html)),
         ("is busy", http("503 Service Unavailable", "application/json", "{}")),
         ("sends half an answer", Fault::Truncate(90)),
+        // Hours of these at a national platform on 12 June 2026, after an announced downtime.
+        ("has a firewall that forbids the call", http("403 Forbidden", "text/html", html)),
+        ("has a proxy that does not find it", http("404 Not Found", "text/html", html)),
+        (
+            "has a gateway that refuses in JSON of its own",
+            http(
+                "400 Bad Request",
+                "application/json",
+                r#"{"statusCode":400,"message":"Bad request","error":"Bad request"}"#,
+            ),
+        ),
     ]
 }
 

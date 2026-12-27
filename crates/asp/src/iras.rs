@@ -5,6 +5,8 @@
 //! A lost answer makes no second submission: IRAS tells one by its sender and transmission id, and says on a repeat that it
 //! has it (`DUPLICATE_RECORD`); then its acknowledgement is asked for.
 
+use std::time::Duration;
+
 use reqwest::Method;
 use serde_json::Value;
 
@@ -29,6 +31,13 @@ pub enum Verdict {
     Rejected(String),
 }
 
+/// Why there is no verdict yet, and how long IRAS asks to wait, when it does.
+pub type Unanswered = (String, Option<Duration>);
+
+fn unanswered(why: impl Into<String>) -> Unanswered {
+    (why.into(), None)
+}
+
 /// Submits an envelope, or asks what became of it; Err when there is no verdict yet.
 pub async fn submit(
     st: &AppState,
@@ -36,7 +45,7 @@ pub async fn submit(
     sender: &str,
     transmission: &str,
     envelope: String,
-) -> Result<Verdict, String> {
+) -> Result<Verdict, Unanswered> {
     if envelope.len() > MAX_BYTES {
         // Technical playbook, data extraction 2.9: a code, and the way out.
         return Ok(Verdict::Rejected(
@@ -72,17 +81,20 @@ pub async fn submit(
                     "[Aborted] IRAS has it and aborted its processing: ask IRAS's support before it is submitted again"
                         .into(),
                 )),
-                (None, other) => Err(format!("IRAS has it and gives no acknowledgement ({status}, {other:?})")),
+                (None, other) => {
+                    Err(unanswered(format!("IRAS has it and gives no acknowledgement ({status}, {other:?})")))
+                }
             }
         }
-        (400, _) => {
+        // API 2.0, 5.2.3 to 5.2.5: every refusal has these two. A 400 without them is a gateway's or a firewall's.
+        (400, Some(_)) if body["progress"] == "Rejected" => {
             let errors = body["errors"].as_array().map(Vec::as_slice).unwrap_or_default();
             let said: Vec<String> = errors.iter().take(20).map(|e| text(&e["description"])).collect();
             Ok(Verdict::Rejected(if said.is_empty() { text(&body["message"]) } else { said.join("; ") }))
         }
         // The key is the operator's to mend; anything else may pass.
-        (401, _) => Err("IRAS did not accept IRAS_API_KEY".into()),
-        _ => Err(format!("IRAS answered {status}")),
+        (401, _) => Err(unanswered("IRAS did not accept IRAS_API_KEY")),
+        _ => Err(unanswered(format!("IRAS answered {status} without its acknowledgement or refusal"))),
     }
 }
 
@@ -92,13 +104,18 @@ async fn call(
     method: Method,
     path: &str,
     body: Option<String>,
-) -> Result<(u16, Value), String> {
-    let mut req = st.http.client()?.request(method, format!("{}{path}", to.api)).header("KeyId", &to.key);
+) -> Result<(u16, Value), Unanswered> {
+    let mut req =
+        st.http.client().map_err(unanswered)?.request(method, format!("{}{path}", to.api)).header("KeyId", &to.key);
     if let Some(body) = body {
         req = req.header("Content-Type", "application/xml;charset=utf-8").body(body);
     }
-    let res = req.send().await.map_err(|e| format!("IRAS: {}", e.without_url()))?;
+    let res = req.send().await.map_err(|e| unanswered(format!("IRAS: {}", e.without_url())))?;
     let status = res.status().as_u16();
-    let body = crate::net::capped(res, 1 << 20).await.map_err(|e| format!("IRAS: {e}"))?;
+    if matches!(status, 429 | 503) {
+        let after = res.headers().get("Retry-After").and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok());
+        return Err((format!("IRAS answered {status}"), after.map(|s| Duration::from_secs(s.min(3600)))));
+    }
+    let body = crate::net::capped(res, 1 << 20).await.map_err(|e| unanswered(format!("IRAS: {e}")))?;
     Ok((status, serde_json::from_slice(&body).unwrap_or(Value::Null)))
 }
