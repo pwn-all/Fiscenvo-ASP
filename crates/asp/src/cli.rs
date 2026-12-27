@@ -297,10 +297,11 @@ async fn finish_migration(st: &AppState, id: &str, destination: &str) -> Result<
 
 /// The operator has checked that the client owns the TIN (EmaraTax, trade licence): the claim becomes a
 /// participant and is registered in the SML. A partner's submission is approved the same way (its evidence:
-/// `participant-pending`); the partner hears `participant.verified`, then `participant.registered`.
+/// `participant-pending`); the partner hears `participant.verified`, then `participant.registered`. A registration that
+/// failed (the SML was down for longer than its attempts last) is queued again in the same way.
 pub async fn verify_participant(st: &AppState, id: Uuid) -> Result<(), String> {
     let mut tx = st.db.begin().await.map_err(|e| e.to_string())?;
-    let row: Option<(Uuid, String)> = sqlx::query_as("UPDATE participants SET status = 'pending', status_detail = 'verified by the operator', updated_at = now() WHERE id = $1 AND status = 'unverified' RETURNING client_id, value")
+    let row: Option<(Uuid, String)> = sqlx::query_as("UPDATE participants SET status = 'pending', status_detail = 'verified by the operator', updated_at = now() WHERE id = $1 AND status IN ('unverified', 'failed') RETURNING client_id, value")
         .bind(id)
         .fetch_optional(&mut *tx)
         .await
@@ -311,7 +312,7 @@ pub async fn verify_participant(st: &AppState, id: Uuid) -> Result<(), String> {
             e => e.to_string(),
         })?;
     let Some((client, value)) = row else {
-        return Err("no unverified participant with this id".into());
+        return Err("no unverified participant with this id, nor one whose registration failed".into());
     };
     crate::sandbox::sml_guard(st, &mut *tx, id, true).await.map_err(|(_, msg)| msg)?;
     crate::partner::participant_event_in(&mut tx, st, client, id, &value, "participant.verified", Some("operator"))

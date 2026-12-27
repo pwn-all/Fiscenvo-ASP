@@ -287,6 +287,33 @@ async fn the_purge_drops_months_after_the_documents_and_the_leader_keeps_partiti
     assert!(text.contains("asp_partitions_ahead_days "), "{text}");
 }
 
+/// An export or a report over a table of events, on the day when its next month is due.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_read_delays_the_months_of_its_table_only_and_nobody_waits_long_behind_them() {
+    let db = need_db!(common::db("part_long_read").await);
+    partitions::ensure(&db).await.unwrap();
+    let later = OffsetDateTime::now_utc() + Duration::days(32);
+    let mut read = db.begin().await.unwrap();
+    sqlx::query("SELECT count(*) FROM document_events").execute(&mut *read).await.unwrap();
+    let waiting = tokio::spawn({
+        let db = db.clone();
+        async move { partitions::ensure_at(&db, later).await }
+    });
+    let started = std::time::Instant::now();
+    while !waiting.is_finished() {
+        event_at(&db, Uuid::new_v4(), OffsetDateTime::now_utc()).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(4), "inserts waited behind the maintenance: {took:?}");
+    let e = waiting.await.unwrap().unwrap_err();
+    assert!(e.to_string().contains("lock timeout"), "{e}");
+    // The other tables have theirs; this one gets it at the next try once the read has ended.
+    drop(read);
+    let created = partitions::ensure_at(&db, later).await.unwrap();
+    assert!(!created.is_empty() && created.iter().all(|name| name.starts_with("document_events_p")), "{created:?}");
+}
+
 /// The scan nodes of an EXPLAIN (FORMAT JSON) plan: (node type, relation).
 fn scans(plan: &Value, out: &mut Vec<(String, String)>) {
     // A bitmap heap scan reads what its child, a bitmap index scan, found: index use.
@@ -400,6 +427,13 @@ async fn hot_queries_use_indexes_and_touch_only_their_months() {
     .await;
     assert!(plan.iter().filter(|(_, r)| filled(r)).count() >= 6, "{plan:?}");
     assert!(plan.iter().filter(|(_, r)| filled(r)).all(|(n, _)| uses_index(n)), "{plan:?}");
+
+    // The document that a received one repeats (pipeline::store_inbound).
+    exec(&db, "UPDATE documents SET direction = 'inbound', number = sbdh_instance_id").await;
+    exec(&db, "ANALYZE documents").await;
+    let repeats = "EXPLAIN (FORMAT JSON) SELECT id FROM documents WHERE client_id = $1 AND direction = 'inbound' AND number = $2 ORDER BY created_at LIMIT 1";
+    let plan = explain(&db, sqlx::query(repeats).bind(c).bind("7")).await;
+    assert!(plan.iter().all(|(n, _)| uses_index(n)), "{plan:?}");
 
     // A job's history by its object.
     let plan = explain(

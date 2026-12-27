@@ -132,7 +132,7 @@ docker compose --env-file secrets/.env.dev --profile dev up --build
 `fiscenvo-asp migrate` applies the migrations under an advisory lock it polls, so several processes may start at
 once; one that waits logs "waiting for another process's migrations" every 10 s and gives up after 15 minutes
 (start it again once the other is done). Migrations of a later release are left alone, so the previous release
-still starts on the newer schema (a rolling upgrade, a rollback). Migrations 0010, 0012, 0015, 0016, 0018, 0026, 0028, 0029, 0031 and 0033 build indexes (on `documents`, `clients`, `participants`, `jobs`) with
+still starts on the newer schema (a rolling upgrade, a rollback). Migrations 0010, 0012, 0015, 0016, 0018, 0026, 0028, 0029, 0031, 0033 and 0040 to 0042 build indexes (on `documents`, `clients`, `participants`, `jobs`) with
 `CREATE INDEX CONCURRENTLY`: writes go on, and the build waits for transactions older than itself (a long report
 query delays it). After applying schema migrations, `fiscenvo-asp migrate` runs idempotent bounded 5 000-row per-transaction online backfills for the PASR columns without holding any `ALTER TABLE` lock. 0011 and 0017 then swap indexes and check a foreign key with `lock_timeout` set (a lock they wait
 for longer than 5 s fails them; run `migrate` again). 0017 locks several tables in one transaction, so on a live
@@ -235,7 +235,8 @@ trusted HTTPS certificate.
    Inspect `delete_failed` before retrying. Only run `fiscenvo-asp sml-smp-delete` when retiring an empty SMP.
 
 The CLI reports errors immediately. The worker retries transport failures, invalid success responses,
-server errors without a recognized SOAP fault and `InternalErrorFault`. For an ownership conflict,
+server errors without a recognized SOAP fault and `InternalErrorFault`. An SML that is down for longer than its attempts last (12, in
+about 14 to 18 hours) leaves the participant `failed`: run `participant-verify` again once it is back. For an ownership conflict,
 arrange migration with the current provider. Repeat onboarding separately for production with the
 production certificates, stage, SMP ID and addresses. Clear any test overrides first.
 

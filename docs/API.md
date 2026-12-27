@@ -171,6 +171,10 @@ UBL, then `POST /v1/documents/{id}/acknowledge`: the sender's access point then 
 the receiver has it"). Without an acknowledgement it gets `AB` after 5 minutes (`MLS_GRACE_SECONDS`, default `300` s).
 The sender of a document of another specification than PINT AE gets neither unless it asked for them.
 
+A sender can send the same document twice, each time in a new envelope: that is a valid transmission in Peppol, so you get both.
+When an earlier document from the same seller has the same kind, number and UUID (without a UUID: the same issue date), the later
+one has an event `note` with "the same document was received before" and the `id` of the first. Look for it before you book.
+
 ## Participants
 
 A company sends and receives as a Peppol participant: `0235:` and the first 10 digits of its TRN. Claim it with

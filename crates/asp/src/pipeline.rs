@@ -1849,8 +1849,31 @@ async fn store_inbound(
     let now = Current { client_id: client, state: "received", fta_state, report_only: false };
     event_in(&mut tx, st, id, "received", &now, Some(&format!("from access point {}", m.peer))).await?;
     match checked {
-        Ok(_) => {
+        Ok(u) => {
             transition_in(&mut tx, st, id, Some("validated"), None, None).await?;
+            // The same document in a new envelope is a valid transmission, but its receiver should not book it twice. (Two
+            // that arrive at the same moment do not see each other.)
+            let first: Option<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM documents
+                  WHERE client_id = $1 AND direction = 'inbound' AND number = $2 AND id <> $3 AND kind = $4
+                    AND lower(sender) = lower($5) AND lower(receiver) = lower($6)
+                    AND (doc_uuid = $7 OR $7 = '' AND doc_uuid IS NULL AND issue_date = $8)
+                  ORDER BY created_at LIMIT 1",
+            )
+            .bind(client)
+            .bind(&u.number)
+            .bind(id)
+            .bind(if h.doc_type == "CreditNote" { "credit_note" } else { "invoice" })
+            .bind(&h.sender.value)
+            .bind(&h.receiver.value)
+            .bind(&u.uuid)
+            .bind(&u.issue_date)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(first) = first {
+                let note = format!("the same document was received before, in another envelope: {first}");
+                record_event_in(&mut tx, st, id, "note", Some(&note)).await?;
+            }
             crate::webhooks::emit_in(
                 &mut tx,
                 st,

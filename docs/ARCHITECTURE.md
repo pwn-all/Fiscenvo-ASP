@@ -608,8 +608,8 @@ row (an interrupted purge finishes on its next run); `fiscenvo-asp migrate` crea
   deleted yet does not hold up the rest.
   A month of events goes only once none of its documents is left; events have no foreign key to `documents`, so
   purging a document does not delete its events row by row (they go with their month, at most a month
-  after the document). DDL runs with `lock_timeout = 5s`, so a long transaction delays the maintenance instead of
-  queueing every insert behind it. A document's events are read with its creation date as lower bound, so only
+  after the document). DDL runs with `lock_timeout = 500ms`, so a long transaction delays the maintenance of its table
+  (tried again every few seconds) instead of queueing every insert behind it. A document's events are read with its creation date as lower bound, so only
   the months from then on are searched. Not partitioned, on purpose: `documents` (each has its own retention date,
   30 days for refused submissions; unique keys over all time: idempotency key, invoice UUID, SBDH ids),
   `as4_received` (duplicate detection needs `(peer, MessageId)` unique over all time; kept 400 days, purged in
