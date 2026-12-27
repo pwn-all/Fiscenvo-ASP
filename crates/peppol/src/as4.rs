@@ -384,8 +384,9 @@ pub fn build_user_message_in(
     } else {
         Part { content_type: payload_type.into(), content_id: Some(cid.clone()), body: payload.clone() }
     };
+    let signed = if compress { payload.as_slice().into() } else { signed_form(mime_type, &payload)? };
     let soap =
-        sign_envelope(creds, &security_inner, &messaging, (&body_id, &messaging_id, &sig_bst), &[(&cid, &payload)]);
+        sign_envelope(creds, &security_inner, &messaging, (&body_id, &messaging_id, &sig_bst), &[(&cid, &signed)]);
     let digests = signed_digests(&soap)?;
     let (content_type, body) =
         mime::build(&[Part { content_type: SOAP_CT.into(), content_id: None, body: soap.into_bytes() }, attachment]);
@@ -586,12 +587,29 @@ fn check_signed_elements(env: &Envelope, sig: &dsig::ParsedSignature) -> Result<
     Ok(())
 }
 
-/// Every attachment (decrypted) must be signed exactly once, with a matching digest. Returns the canonical
-/// signed `ds:Reference` elements for the receipt.
+/// What the signature of an uncompressed payload covers: of XML the canonical form (SwA profile 1.1 §5.4.2).
+/// shortcut: other text/* as it is, normalise its line ends when a partner sends any.
+fn signed_form<'a>(media_type: &str, payload: &'a [u8]) -> Result<Cow<'a, [u8]>, String> {
+    if !is_xml(media_type) {
+        return Ok(payload.into());
+    }
+    let doc = std::str::from_utf8(payload).map_err(|e| e.to_string())?;
+    let doc = Document::parse(doc).map_err(|e| e.0)?;
+    Ok(crate::c14n::canonicalize(&doc, doc.root, crate::c14n::Mode::Exclusive(&[]), None).into_bytes().into())
+}
+
+fn is_xml(media_type: &str) -> bool {
+    let t = mime::media_type(media_type);
+    matches!(t.as_str(), "text/xml" | "application/xml") || t.ends_with("+xml")
+}
+
+/// Every attachment (decrypted) must be signed exactly once, with a matching digest; `xml` is the one signed in its
+/// canonical form. Returns the canonical signed `ds:Reference` elements for the receipt.
 fn check_signed_attachments(
     env: &Envelope,
     sig: &dsig::ParsedSignature,
     attachments: &HashMap<String, Vec<u8>>,
+    xml: Option<&str>,
 ) -> Result<Vec<String>, EbmsError> {
     let mut cids: Vec<&str> = Vec::new();
     for r in &sig.references {
@@ -603,7 +621,11 @@ fn check_signed_attachments(
                 return Err(EbmsError::policy("an attachment is signed twice"));
             }
             cids.push(cid);
-            dsig::check_digest(&r.digest, &dsig::sha256(bytes), cid)?;
+            let signed = match xml {
+                Some(x) if x == cid => signed_form("application/xml", bytes).map_err(EbmsError::policy)?,
+                _ => bytes.into(),
+            };
+            dsig::check_digest(&r.digest, &dsig::sha256(&signed), cid)?;
         }
     }
     if cids.len() != attachments.len() {
@@ -625,7 +647,7 @@ fn verify_envelope(
 ) -> Result<(Cert, Vec<String>), EbmsError> {
     let (cert, sig) = authenticate(env, partner, trust)?;
     check_signed_elements(env, &sig)?;
-    Ok((cert, check_signed_attachments(env, &sig, attachments)?))
+    Ok((cert, check_signed_attachments(env, &sig, attachments, None)?))
 }
 
 /// Decrypts every attachment the EncryptedKey's ReferenceList names, in place. Returns the MimeType each
@@ -972,7 +994,11 @@ pub fn receive_in(
     } else {
         HashMap::new()
     };
-    let signed_references = check_signed_attachments(&env, &sig, &attachments).map_err(&fail)?;
+    let xml = parts.iter().find(|(_, props)| {
+        partner.is_some() && !props.contains_key("CompressionType") && props.get("MimeType").is_some_and(|t| is_xml(t))
+    });
+    let signed_references =
+        check_signed_attachments(&env, &sig, &attachments, xml.map(|(cid, _)| cid.as_str())).map_err(&fail)?;
     let [(cid, props)] = parts.as_slice() else {
         return Err(fail(EbmsError::mismatch("a Peppol message carries exactly one payload")));
     };

@@ -10,7 +10,9 @@ use peppol::sbdh::Id;
 use peppol::testpki::self_signed_credentials;
 
 const PARTY: &str = "urn:oasis:names:tc:ebcore:partyid-type:unregistered";
-const DOC: &[u8] = b"<Invoice xmlns=\"urn:x\"/>";
+const DOC: &[u8] = b"<?xml version=\"1.0\"?>\n<Invoice b='2' a=\"1\" xmlns=\"urn:x\"><!-- c --></Invoice>\n";
+/// What the signature covers of it when it travels uncompressed (as WSS4J has it).
+const CANONICAL: &[u8] = b"<Invoice xmlns=\"urn:x\" a=\"1\" b=\"2\"></Invoice>";
 
 struct Aps {
     a: Credentials,
@@ -186,6 +188,8 @@ fn every_key_reference_packaging_and_agreement() {
         assert_eq!(soap(&sent).contains("EncryptedKey"), encrypt);
         assert_eq!(soap(&sent).contains("CompressionType"), compress);
         assert!(soap(&sent).contains("href=\"cid:message\"") && soap(&sent).contains(">text/xml<"));
+        let canonical = peppol::dsig::sha256(CANONICAL).to_vec();
+        assert_eq!(sent.digests.contains(&("cid:message".into(), canonical)), !compress);
         // What the receiver would do when it sends does not matter; that it wants encryption does.
         let receiver = with(b_about_a(), |_, q| q.encrypt = encrypt);
         assert_eq!(receive(&receiver, &sent).unwrap().sbd, DOC, "{encrypt} {compress}");
@@ -242,8 +246,8 @@ fn what_was_not_agreed_on_is_refused() {
     }
     // Signed only: a payload changed on the way.
     let mut changed = send(&with(a_about_b(), |_, q| (q.encrypt, q.compress) = (false, false)), &aps().a);
-    let at = changed.body.windows(DOC.len()).position(|w| w == DOC).unwrap();
-    changed.body[at + 1] = b'J';
+    let at = changed.body.windows(5).position(|w| w == b"b='2'").unwrap();
+    changed.body[at + 3] = b'3';
     assert!(why(receive(&sign_only, &changed)).starts_with("EBMS:0101"));
     assert_eq!(
         as4::claimed_sender("text/plain", b"x").unwrap_err().error.code,
