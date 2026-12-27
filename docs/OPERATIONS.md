@@ -439,8 +439,8 @@ job none of its attempts, and happens to it three times at most; a webhook endpo
   ask the client. The number is that of the last check, so it goes down the day after the repair.
 * **A monthly Peppol report not sent** (`SELECT period, receiver, sent_at FROM peppol_reports ORDER BY period`): a period of the
   last twelve months is queued again each day, to `PEPPOL_REPORTING_RECEIVER` as it is set by then. Not one that OpenPeppol
-  refused with a signed error (`last_error` of its last job in `jobs`): once that is settled, `DELETE FROM peer_refusals WHERE
-  ref_id = (SELECT id FROM peppol_reports WHERE period = '2026-12')` has it queued the next day.
+  refused (`last_error` of its job in `jobs`, later `job_history`): once that is settled, `INSERT INTO jobs (kind, ref_id,
+  max_attempts) SELECT 'peppol_report', id, 30 FROM peppol_reports WHERE period = '2026-12'` sends it.
 * **A document waits for more than a day** (`asp_documents_oldest_open_seconds`): `SELECT kind, ref_id, attempts, run_at,
   last_error FROM jobs WHERE done_at IS NULL AND created_at < now() - interval '1 day' AND kind IN ('send', 'clear',
   'report', 'iras')`. With attempts, its receiver is down. Without, something waits without end: MyInvois still says

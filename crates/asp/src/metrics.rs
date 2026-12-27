@@ -62,8 +62,8 @@ pub struct Metrics {
     pub jobs_done: AtomicU64,
     pub jobs_retried: AtomicU64,
     pub jobs_deferred: AtomicU64,
-    /// Not exported: some job waits for a receiver to come back, as far as this process knows (`jobs::recovered`).
-    pub jobs_waiting: AtomicBool,
+    /// Not exported: no job waits for anybody to answer, as far as this process has looked (`jobs::answers`; only workers look).
+    pub nobody_waits: AtomicBool,
     pub lease_expiries: AtomicU64,
     pub leases_lost: AtomicU64,
     pub leases_released: AtomicU64,

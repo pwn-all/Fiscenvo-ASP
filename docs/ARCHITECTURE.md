@@ -372,8 +372,10 @@ between `validated` and the `send` job, with its own record in `clearances` (`qu
 then perhaps `cancelled`). The conversion to MyInvois's JSON runs at submission, so that what it would miss is refused with
 the request; the job signs it, stores the signed bytes before it sends them, polls, then in one transaction replaces the
 payload by the one with the validated reference and queues the `send`. A lost answer makes no second document: a repeat
-sends the same bytes, after a search for what MyInvois itself tells a duplicate by (type, number, time of issue). It is searched
-for too when MyInvois calls a first attempt a repeat (DV302): a database that failed over may have lost the record of the one before.
+sends the same bytes, after a search for what MyInvois itself tells a duplicate by (type, number, time of issue). When it calls
+an attempt a repeat (DV302) the document that it names is looked at, also at the first attempt: a database that failed over may
+have lost the record of the one before. Either counts as this one only when the source that MyInvois keeps has the same lines:
+another system of the taxpayer may have given another sale the same number, time and total.
 Only the authority's own answer decides about a document or a participant, here as at IRAS and at Oman's SMP: a page of a firewall
 or a proxy, whatever its status, is a failed attempt.
 

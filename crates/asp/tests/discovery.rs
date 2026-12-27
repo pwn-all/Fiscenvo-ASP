@@ -494,8 +494,16 @@ async fn a_read_replica_that_is_behind_denies_no_participant_and_brings_no_ackno
     let ids = waiting().await;
     assert_eq!(ids.len(), 1);
     // The replica has the document by now, and not its acknowledgement.
+    for table in ["clients", "documents"] {
+        let rows = format!("SELECT coalesce(jsonb_agg(t), '[]') FROM {table} t");
+        let rows: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(rows)).fetch_one(&env.st.db).await.unwrap();
+        let copy = format!("INSERT INTO {table} SELECT * FROM jsonb_populate_recordset(NULL::{table}, $1)");
+        sqlx::query(sqlx::AssertSqlSafe(copy)).bind(rows).execute(&behind).await.unwrap();
+    }
     let path = format!("/v1/documents/{}/acknowledge", ids[0]);
     assert_eq!(env.call(&key, reqwest::Method::POST, &path, None).await.0, 200);
+    let stale = "SELECT count(*) FROM documents WHERE direction = 'inbound' AND acknowledged_at IS NULL";
+    assert_eq!(sqlx::query_scalar::<_, i64>(stale).fetch_one(&behind).await.unwrap(), 1);
     assert!(waiting().await.is_empty());
 }
 

@@ -55,6 +55,8 @@ struct Authority {
     script: VecDeque<&'static str>,
     /// The search does not show a document yet.
     unlisted: bool,
+    /// The search shows another system's sale of the same number, time, parties and total.
+    twin: bool,
     /// The search shows other systems' documents of the number only, of this version.
     others_only: Option<&'static str>,
     /// The search answers without its result, or refuses.
@@ -142,13 +144,23 @@ async fn submissions(State(a): State<Irbm>, headers: HeaderMap, body: String) ->
     assert_eq!((d["format"].as_str(), d["documentHash"].as_str()), (Some("JSON"), Some(&*hash)));
     let n = a.documents.len() + 1;
     let status = match does {
-        "Invalid" | "DV302" => ["Submitted", "Invalid"],
+        "Invalid" | "DV302" | "repeat" | "repeat of OTHER" => ["Submitted", "Invalid"],
         "Cancelled" => ["Submitted", "Cancelled"],
         _ => ["Submitted", "Valid"],
     };
-    let error = json!({ "errorCode": "Error03", "error": "Validation failed", "innerError": [
-        { "errorCode": if does == "DV302" { "DV302" } else { "CV103" }, "error": "The TIN is unknown", "propertyPath": "Invoice" }] });
     let (uuid, submission) = (format!("UUID{n}"), format!("SUB{n}"));
+    // As the SDK gives its text.
+    let first = if does == "repeat" { "UUID1" } else { "OTHER" };
+    let repeats = format!(
+        "Duplicated submitted document with UUID {uuid} where the values of configured attributes match with values for the document with UUID: {first}"
+    );
+    let (code, text) = match does {
+        "repeat" | "repeat of OTHER" => ("DV302", &*repeats),
+        "DV302" => ("DV302", "A duplicate"),
+        _ => ("CV103", "The TIN is unknown"),
+    };
+    let error = json!({ "errorCode": "Error03", "error": "Validation failed", "innerError": [
+        { "errorCode": code, "error": text, "propertyPath": "Invoice" }] });
     let document = String::from_utf8(bytes).unwrap();
     let v: Value = serde_json::from_str(&document).unwrap();
     let field = |name: &str| v["Invoice"][0][name][0]["_"].as_str().unwrap().to_string();
@@ -212,7 +224,7 @@ async fn search(State(a): State<Irbm>, Query(q): Query<Vec<(String, String)>>) -
         return if a.calls.len().is_multiple_of(2) { answer(400, refused) } else { answer(200, json!({})) };
     }
     // What was asked for is on the second page, after three of the same number: of another time, and of another system.
-    let first = get("pageNo") == "1";
+    let (first, twin) = (get("pageNo") == "1", a.twin);
     let (version, pages) = a.others_only.map_or(("1.1", 2), |version| (version, 1));
     let found: Vec<Value> = (a.documents.iter_mut())
         .filter(|d| from <= d.at && d.at <= to && d.document.contains(&format!("[{{\"_\":\"{}\"", get("documentType"))))
@@ -223,6 +235,9 @@ async fn search(State(a): State<Irbm>, Query(q): Query<Vec<(String, String)>>) -
                     json!({ "internalId": d.number, "dateTimeIssued": issued, "status": "Valid", "uuid": "OTHER", "submissionUid": "OTHER",
                         "typeVersionName": version, "totalPayableAmount": total, "supplierTIN": TIN, "buyerTIN": buyer })
                 };
+                if twin {
+                    return vec![other(&d.issued, 159.0, "C1234567890")];
+                }
                 vec![
                     other("2026-12-15T00:00:01Z", 159.0, "C1234567890"),
                     other(&d.issued, 1.0, "C1234567890"),
@@ -233,6 +248,20 @@ async fn search(State(a): State<Irbm>, Query(q): Query<Vec<(String, String)>>) -
         })
         .collect();
     answer(200, json!({ "result": found, "metadata": { "totalPages": pages, "totalCount": 101 } }))
+}
+
+/// The document as it was submitted; another system's is the last one's with a line of its own.
+async fn raw(State(a): State<Irbm>, Path(uuid): Path<String>) -> Response {
+    let mut a = a.lock().unwrap();
+    a.calls.push("raw".into());
+    let mut found = a.documents.iter().rev().find(|d| uuid == "OTHER" || d.uuid == uuid).map(|d| d.document.clone());
+    if uuid == "OTHER" {
+        let mut other: Value = serde_json::from_str(&found.unwrap()).unwrap();
+        other["Invoice"][0]["InvoiceLine"][0]["Item"][0]["Description"][0]["_"] = json!("Something else");
+        found = Some(other.to_string());
+    }
+    let submission = a.documents.iter().find(|d| d.uuid == uuid).map(|d| d.submission.clone());
+    answer(200, json!({ "uuid": uuid, "submissionUid": submission, "status": "Valid", "document": found }))
 }
 
 async fn details(State(a): State<Irbm>, Path(uuid): Path<String>) -> Response {
@@ -282,6 +311,7 @@ async fn malaysia(schema: &str) -> Option<(Env, Irbm, String)> {
             .route("/api/v1.0/documentsubmissions/{id}", get(submission))
             .route("/api/v1.0/documents/search", get(search))
             .route("/api/v1.0/documents/{uuid}/details", get(details))
+            .route("/api/v1.0/documents/{uuid}/raw", get(raw))
             .route("/api/v1.0/documents/state/{uuid}/state", put(cancelled))
             .with_state(irbm.clone()),
     );
@@ -715,6 +745,11 @@ async fn an_invoice_is_sent_once_myinvois_has_validated_it() {
     env.run_jobs().await;
     assert_eq!(clearance().await["state"], "submitted");
     assert_eq!(env.count("SELECT count(*) FROM jobs WHERE kind = 'send'").await, 0);
+    assert_eq!(
+        env.count("SELECT attempts::int8 FROM jobs WHERE kind = 'clear'").await,
+        0,
+        "taken: a row of failures is over"
+    );
     // "Submitted", it says at the first look, after a row of failures: they are over.
     sqlx::query("UPDATE jobs SET attempts = max_attempts - 1 WHERE kind = 'clear'").execute(&env.st.db).await.unwrap();
     env.run_jobs().await;
@@ -827,7 +862,7 @@ async fn a_lost_answer_makes_no_second_document() {
     // Found by the search of the next attempt.
     irbm.lock().unwrap().script = ["lose"].into();
     assert_eq!(cleared(&submit(1).await).await, "UUID1");
-    assert_eq!(calls(), ["submit lose", "search", "search"], "two pages");
+    assert_eq!(calls(), ["submit lose", "search", "search", "raw"], "two pages, and what it keeps");
     // An answer that says nothing is no refusal, and a search without its result no permission to submit again.
     {
         let mut a = irbm.lock().unwrap();
@@ -902,19 +937,39 @@ async fn a_submission_that_the_database_forgot_is_found_again() {
     ] {
         sqlx::query(restore).execute(&env.st.db).await.unwrap();
     }
-    irbm.lock().unwrap().script = ["DV302"].into();
+    // (It names the first one, which its search does not show yet.)
+    (irbm.lock().unwrap().script, irbm.lock().unwrap().unlisted) = (["repeat"].into(), true);
     env.until("sent", async || env.doc(&key, &id).await["state"] == "sent").await;
     let c = env.doc(&key, &id).await["clearance"].clone();
     assert_eq!((c["state"].as_str(), c["uuid"].as_str()), (Some("valid"), Some("UUID1")), "the first one counts: {c}");
     assert_eq!(irbm.lock().unwrap().documents.len(), 2);
-    // Nothing shows a first one: it is refused, as what MyInvois says.
-    {
-        let mut a = irbm.lock().unwrap();
-        (a.script, a.unlisted) = (["DV302"].into(), true);
-    }
+    // Nothing shows a first one: once the search must have it, ours is refused, as what MyInvois says.
+    irbm.lock().unwrap().script = ["DV302"].into();
     let id = submit(2).await;
+    env.until("submitted", async || env.doc(&key, &id).await["clearance"]["state"] == "submitted").await;
+    for _ in 0..3 {
+        env.run_jobs().await;
+    }
+    assert_eq!(env.doc(&key, &id).await["clearance"]["state"], "submitted", "the search may be behind");
+    let later = "UPDATE clearances SET attempted_at = attempted_at - interval '10 minutes' WHERE state = 'submitted'";
+    sqlx::query(later).execute(&env.st.db).await.unwrap();
     env.until("rejected", async || env.doc(&key, &id).await["state"] == "rejected").await;
     assert!(env.doc(&key, &id).await.to_string().contains("DV302"));
+}
+
+/// Another system of the taxpayer has given another sale the same number, second and total: its validation is not ours.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_validation_of_another_sale_is_never_taken_for_this_ones() {
+    let (env, irbm, key) = need_db!(malaysia("my_twin").await);
+    irbm.lock().unwrap().twin = true;
+    for (n, script) in [(1, "repeat of OTHER"), (2, "DV302")] {
+        irbm.lock().unwrap().script = [script].into();
+        let (_, v) = env.submit(&key, &malaysian(n), None).await;
+        let id = v["id"].as_str().unwrap();
+        env.until("rejected", async || env.doc(&key, id).await["state"] == "rejected").await;
+        let d = env.doc(&key, id).await;
+        assert!(d.to_string().contains("DV302") && !d.to_string().contains("\"OTHER\""), "{script}: {d}");
+    }
 }
 
 /// The buyer's access point refuses what MyInvois has validated: it is cancelled there first, then corrected.

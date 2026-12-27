@@ -356,7 +356,7 @@ async fn housekeeping(st: &AppState) -> Result<(), sqlx::Error> {
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM jobs WHERE done_at IS NULL AND waits_for IS NOT NULL)")
             .fetch_one(&st.db)
             .await?;
-    st.metrics.jobs_waiting.store(waiting, Ordering::Relaxed);
+    st.metrics.nobody_waits.store(!waiting, Ordering::Relaxed);
     Ok(())
 }
 
@@ -556,7 +556,7 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
             .execute(&st.db)
             .await?;
             if waits {
-                st.metrics.jobs_waiting.store(true, Ordering::Relaxed);
+                st.metrics.nobody_waits.store(false, Ordering::Relaxed);
             }
         }
         Outcome::Retry(msg) | Outcome::Unanswered { why: msg, .. } | Outcome::Fail(msg) => {
@@ -618,7 +618,7 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
 /// costs a job none of its own; after a failure the next one is not before 30 s, a minute, two and so on have passed: the
 /// trouble may be the document's.
 pub(crate) async fn answers(st: &AppState, who: &str) {
-    if !st.metrics.jobs_waiting.load(Ordering::Relaxed) {
+    if st.metrics.nobody_waits.load(Ordering::Relaxed) {
         return;
     }
     let woken = sqlx::query(
@@ -1438,12 +1438,15 @@ async fn reported_only(st: &AppState, job: &Job, why: &str) -> Outcome {
         };
     let looks = (1..LOOKS).find(|n| last.as_deref() == Some(&look(*n))).unwrap_or(0) + 1;
     if looks < LOOKS {
-        // Nothing has failed: the job looks again.
-        let counted = sqlx::query("UPDATE jobs SET last_error = $3 WHERE id = $1 AND lease = $2 AND done_at IS NULL")
-            .bind(job.id)
-            .bind(job.lease)
-            .bind(look(looks))
-            .execute(&st.db);
+        // Nothing has failed: the job looks again. (The time with the count: whoever takes over from this worker waits too.)
+        let counted = sqlx::query(
+            "UPDATE jobs SET last_error = $3, run_at = now() + make_interval(secs => $4) WHERE id = $1 AND lease = $2 AND done_at IS NULL",
+        )
+        .bind(job.id)
+        .bind(job.lease)
+        .bind(look(looks))
+        .bind(BETWEEN_LOOKS.as_secs_f64())
+        .execute(&st.db);
         return match counted.await {
             Ok(_) => Outcome::Defer(BETWEEN_LOOKS),
             Err(e) => db(e),

@@ -208,8 +208,8 @@ async fn call(st: &AppState, method: reqwest::Method, url: String, body: Option<
     // what was not done (the SML, the directory): a repeat does it all again.
     let failures = answer["failures"].as_array().map(Vec::as_slice).unwrap_or_default();
     let error = answer["code"].is_string();
-    if status == 200 && answer["participantId"].is_string() && failures.is_empty() || status == 404 && error && removes
-    {
+    let gone = removes && status == 404 && answer["code"] == "NOT_FOUND";
+    if status == 200 && answer["participantId"].is_string() && failures.is_empty() || gone {
         return Ok(());
     }
     let mut why = format!("the OTA's SMP answered {status}");

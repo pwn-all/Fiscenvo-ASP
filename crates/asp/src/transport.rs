@@ -313,9 +313,15 @@ async fn signed_metadata(st: &AppState, receiver: &Id, doctype: &Id, process: &I
         let (smp_url, registered) = registrations(st, receiver).await?;
         let chosen = smp::best_match(doctype, &registered)
             .ok_or_else(|| SendError::Permanent(format!("{} cannot receive {}", receiver.value, doctype.value)))?;
-        get_text(st, &smp::service_metadata_url(&smp_url, receiver, &chosen))
-            .await?
-            .ok_or_else(|| SendError::Permanent(format!("{} cannot receive {}", receiver.value, doctype.value)))
+        let url = smp::service_metadata_url(&smp_url, receiver, &chosen);
+        let signed = get_text(st, &url).await?;
+        let signed = signed
+            .ok_or_else(|| SendError::Permanent(format!("{} cannot receive {}", receiver.value, doctype.value)))?;
+        // (Not a maintenance page; whether it is what it says is seen with every use.)
+        if signed.contains("SignedServiceMetadata") {
+            crate::jobs::answers(st, &smp_at(&url)).await;
+        }
+        Ok(signed)
     };
     if ttl == 0 {
         return fetch().await;

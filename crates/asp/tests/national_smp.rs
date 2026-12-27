@@ -185,6 +185,9 @@ async fn no_trouble_on_the_line_to_the_otas_smp_registers_removes_or_fails_a_par
     let partly = json!({ "message": "Partly done", "participantId": "p", "results": { "smlUpdateStatus": "FAILED" },
         "failures": [{ "component": "SML", "reason": "Connection timeout" }] });
     let mut troubles = fault::troubles(LIMIT).to_vec();
+    let no_route = json!({ "status": 404, "code": "ROUTE_NOT_FOUND", "message": "no Route matched" });
+    troubles
+        .push(("does not get it: a gateway", fault::http("404 Not Found", "application/json", &no_route.to_string())));
     troubles.push(("could not tell the SML", fault::http("200 OK", "application/json", &partly.to_string())));
     let last_error = "SELECT coalesce(max(last_error), '') FROM jobs WHERE done_at IS NULL";
     let under_each = async |id: uuid::Uuid, status: &str| {

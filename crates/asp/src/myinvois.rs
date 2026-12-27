@@ -314,7 +314,8 @@ impl Client<'_> {
                     if corrected {
                         continue;
                     }
-                    if ours(d) {
+                    let uuid = identifier(&d["uuid"]).unwrap_or_default();
+                    if ours(d) && self.same_sale(uuid, document).await?.is_some() {
                         return Ok((Some(d.clone()), others));
                     }
                     others = true;
@@ -326,9 +327,39 @@ impl Client<'_> {
         }
         Err(Trouble::Retry("too many documents of one time to find this one at MyInvois".into()))
     }
+
+    /// MyInvois's document `uuid`, when it is this one: not cancelled, and of the same lines. Another system of the taxpayer
+    /// may have given another sale the same number, time and total.
+    async fn same_sale(&self, uuid: &str, document: &str) -> Result<Option<Value>, Trouble> {
+        let a = self.call(Method::GET, &format!("documents/{uuid}/raw"), None).await?;
+        let Some(theirs) = a.body["document"].as_str().filter(|_| a.status == 200) else {
+            return Err(Trouble::Retry(format!("MyInvois does not show its document {uuid} ({})", a.status)));
+        };
+        let lines = |document: &str| -> Option<Vec<(String, Option<f64>, Option<f64>)>> {
+            let document: Value = serde_json::from_str(document).ok()?;
+            let line = |l: &Value| {
+                let text = l["Item"][0]["Description"][0]["_"].as_str().unwrap_or_default().trim().to_string();
+                (text, l["InvoicedQuantity"][0]["_"].as_f64(), l["LineExtensionAmount"][0]["_"].as_f64())
+            };
+            Some(document["Invoice"][0]["InvoiceLine"].as_array()?.iter().map(line).collect())
+        };
+        // (One that is no JSON is another system's.)
+        let same = lines(theirs) == lines(document) && a.body["status"] != "Cancelled";
+        Ok(same.then_some(a.body))
+    }
+}
+
+/// The documents that an error of MyInvois names. DV302: "Duplicated submitted document with UUID … where the values of
+/// configured attributes match with values for the document with UUID: …".
+fn named(error: &str) -> Vec<&str> {
+    let words: Vec<&str> = error.split_whitespace().collect();
+    let after = words.windows(2).filter(|w| w[0].trim_end_matches(':') == "UUID").map(|w| w[1]);
+    after.map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric())).filter(|w| !w.is_empty()).collect()
 }
 
 const SEARCH_PACE: Duration = Duration::from_secs(5);
+/// What came in so long ago is in the search.
+const SEARCH_LAG: Duration = Duration::from_secs(600);
 
 #[derive(sqlx::FromRow)]
 struct Row {
@@ -499,7 +530,7 @@ async fn submitted(client: &Client<'_>, job: &Job, submission: &Value, uuid: &Va
     let note = format!("submitted to MyInvois as {uuid}");
     transition_in(&mut tx, client.st, job.ref_id, None, None, Some(&note)).await?;
     tx.commit().await?;
-    Ok(Outcome::Defer(FIRST_LOOK))
+    Ok(Outcome::NotYet(FIRST_LOOK))
 }
 
 /// The SDK: every 3 to 5 seconds. Later looks come after a tenth of the time already waited.
@@ -534,6 +565,14 @@ async fn poll(client: &Client<'_>, job: &Job, row: &Row) -> Result<Outcome, Trou
             if let Some(at) = row.attempted_at.filter(|_| repeat) {
                 let document = client.st.vault.open_string(&context(job.ref_id), &row.document);
                 let document = document?;
+                let first = found.iter().flat_map(|v| named(&v.message)).find(|first| *first != uuid);
+                if let Some(first) = first.map(str::to_string) {
+                    return match client.same_sale(&first, &document).await? {
+                        Some(theirs) => submitted(client, job, &theirs["submissionUid"], &json!(first)).await,
+                        // Another document has the number: ours is the repeat.
+                        None => reject(client.st, job, found).await,
+                    };
+                }
                 let other = |d: &Value| d["uuid"].as_str() != Some(uuid) && d["status"] != "Invalid";
                 // It compares with what came in the two hours before.
                 return match client.find(job.ref_id, &document, at - time::Duration::hours(2), other).await? {
@@ -542,7 +581,7 @@ async fn poll(client: &Client<'_>, job: &Job, row: &Row) -> Result<Outcome, Trou
                     (None, false) if row.attempts > 1 => Err(Trouble::Retry(
                         "MyInvois calls it a repeat (DV302) of a document that its search does not show".into(),
                     )),
-                    // Another document has the number: ours is the repeat.
+                    (None, false) if OffsetDateTime::now_utc() - at < SEARCH_LAG => Err(Trouble::Wait(SEARCH_LAG)),
                     _ => reject(client.st, job, found).await,
                 };
             }

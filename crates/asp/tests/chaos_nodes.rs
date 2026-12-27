@@ -262,6 +262,8 @@ async fn settled(db: &sqlx::PgPool, n: i64, c5: &FakePeer) {
     assert_eq!(count(db, "SELECT count(*) FROM documents WHERE direction = 'outbound'").await, n);
     assert_eq!(count(db, "SELECT count(*) FROM documents WHERE direction = 'inbound'").await, n);
     assert_eq!(count(db, "SELECT count(*) FROM document_events WHERE state = 'sent'").await, n);
+    // (Corner 5's status messages aside.) Whoever repeats one says so: it has the same MessageId.
+    assert_eq!(count(db, "SELECT count(*) FROM as4_received WHERE peer_ap <> 'POP000773'").await, n);
     assert_eq!(count(db, "SELECT count(*) FROM (SELECT document_id, state FROM document_events WHERE state IN ('sent', 'fta_reported', 'fta_accepted', 'validated', 'received') GROUP BY 1, 2 HAVING count(*) > 1) t").await, 0);
     assert_eq!(
         count(db, "SELECT count(*) FROM transmissions WHERE direction = 'tx' AND doctype LIKE '%Invoice-2%'").await,

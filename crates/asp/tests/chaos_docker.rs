@@ -306,22 +306,22 @@ async fn a_database_whose_disk_fills_up_loses_and_doubles_nothing() {
         tokio::time::sleep(Duration::from_secs(1)).await;
         docker(&["exec", &disk, "sh", "-c", "dd if=/dev/zero of=/disk/filler bs=1M 2>/dev/null; true"]);
         // Until a client is refused, and some time with the workers' own writes refused.
-        for i in 1000.. {
-            let (code, v) = env.submit(&a, &invoice(i), None).await;
-            if code == 503 {
-                break;
-            }
+        let mut accepted = 0;
+        while let (code, v) = env.submit(&a, &invoice(1000 + accepted), None).await
+            && code != 503
+        {
             assert_eq!(code, 202, "{v}");
+            accepted += 1;
         }
         tokio::time::sleep(Duration::from_secs(12)).await;
         let up = docker(&["inspect", "-f", "{{.State.Running}}", &pg]);
         docker(&["exec", &disk, "rm", "/disk/filler"]);
         docker(&["start", &pg]);
-        up
+        (up, accepted)
     };
-    let (ids, up) = tokio::join!(client(&env, &a, 1, 40), full);
+    let (ids, (up, accepted)) = tokio::join!(client(&env, &a, 1, 40), full);
     assert_eq!(ids.len(), 40);
-    let n = env.count("SELECT count(*) FROM documents WHERE direction = 'outbound'").await;
+    let n = i64::from(40 + accepted);
     settled(&env, n, 240).await;
     let _ = stop.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(20), task).await;
