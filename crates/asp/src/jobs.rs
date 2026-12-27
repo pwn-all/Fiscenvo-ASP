@@ -41,7 +41,7 @@ pub enum Outcome {
 impl From<SendError> for Outcome {
     fn from(e: SendError) -> Self {
         match e {
-            SendError::Transient(m) => Outcome::Retry(m),
+            SendError::Transient(m) | SendError::Lapsed(m) => Outcome::Retry(m),
             SendError::Permanent(m) | SendError::Unregistered(m) => Outcome::Fail(m),
             // Another worker's message to the same access point will be done in a moment.
             SendError::Busy => {
@@ -49,6 +49,15 @@ impl From<SendError> for Outcome {
             }
             SendError::Duplicate(_) => Outcome::Fail(e.to_string()),
         }
+    }
+}
+
+/// The lookup of a tax authority's corner 5 or of OpenPeppol, which exist: what the network does not show, or names wrongly,
+/// passes.
+pub(crate) fn unfound(e: SendError) -> Outcome {
+    match e {
+        SendError::Permanent(m) | SendError::Unregistered(m) => Outcome::Retry(m),
+        e => e.into(),
     }
 }
 
@@ -1635,7 +1644,7 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
             );
             let ep = match transport::resolve(st, &h.receiver, &doctype, &process).await {
                 Ok(ep) => ep,
-                Err(e) => return e.into(),
+                Err(e) => return unfound(e),
             };
             let sbd = sbdh::wrap(&h, &xml).into_bytes();
             let tx_key_ref = transmission.as_str();
@@ -2116,7 +2125,7 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
             );
             let ep = match transport::resolve(st, &h.receiver, &doctype, &process).await {
                 Ok(ep) => ep,
-                Err(e) => return e.into(),
+                Err(e) => return unfound(e),
             };
             let sbd = sbdh::wrap(&h, &xml).into_bytes();
             let w_tx_ref = w_transmission.as_str();

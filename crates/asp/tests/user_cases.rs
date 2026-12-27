@@ -798,7 +798,8 @@ async fn documents_are_kept_for_retention_years_and_refused_ones_for_thirty_days
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_monthly_tsr_and_eusr_count_transmissions_and_go_to_openpeppol() {
     // The reports' receiver is routed to the fake corner 5, which records what it gets.
-    let env = need_db!(setup_with("uc_peppol_reporting", |c| c.peppol_reporting_receiver = "0242:000773".into()).await);
+    let mut env =
+        need_db!(setup_with("uc_peppol_reporting", |c| c.peppol_reporting_receiver = "0242:000773".into()).await);
     let ((_, ka), _) = env.seller_and_buyer().await;
     let id = submitted(&env, &ka, &invoice(1)).await;
     env.until("sent and confirmed", async || {
@@ -835,6 +836,23 @@ async fn the_monthly_tsr_and_eusr_count_transmissions_and_go_to_openpeppol() {
     fiscenvo_asp::peppol_reporting::schedule(&env.st).await.unwrap();
     fiscenvo_asp::peppol_reporting::schedule(&env.st).await.unwrap();
     assert_eq!(env.count("SELECT count(*) FROM peppol_reports").await, 2);
+    // OpenPeppol cannot be found for a moment: the job waits.
+    let known = env.st.lookup.clone();
+    env.st.lookup = Arc::new(fiscenvo_asp::transport::Lookup::Static(Default::default()));
+    env.run_jobs().await;
+    let open = "SELECT count(*) FROM jobs WHERE kind = 'peppol_report' AND done_at IS NULL";
+    assert_eq!(env.count(open).await, 1);
+    // Its attempts run out: the next day's run queues the period again, and only that one.
+    let used_up = "UPDATE jobs SET done_at = now() WHERE kind = 'peppol_report' AND done_at IS NULL";
+    sqlx::query(used_up).execute(&env.st.db).await.unwrap();
+    fiscenvo_asp::peppol_reporting::schedule(&env.st).await.unwrap();
+    fiscenvo_asp::peppol_reporting::schedule(&env.st).await.unwrap();
+    assert_eq!(env.count(open).await, 1);
+    env.st.lookup = known;
+    env.until("last month's reports sent", async || {
+        env.count("SELECT count(*) FROM peppol_reports WHERE sent_at IS NOT NULL").await == 2
+    })
+    .await;
 }
 
 // ---- Health, readiness, metrics -------------------------------------------------------------------------------

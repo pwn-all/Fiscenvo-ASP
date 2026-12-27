@@ -106,7 +106,7 @@ pub async fn build(st: &AppState, period: &str) -> Result<(String, String), Stri
 /// still open at midnight are in by then (the guideline allows 15 days).
 pub const BUILD_DELAY_SECS: i64 = 2 * 3600;
 
-/// Queues last month's report once (called daily).
+/// Queues last month's report, and again what is not sent yet (called daily).
 pub async fn schedule(st: &AppState) -> Result<(), sqlx::Error> {
     let mut tx = st.db.begin().await?;
     schedule_in(&mut tx, &st.cfg.peppol_reporting_receiver).await?;
@@ -116,7 +116,7 @@ pub async fn schedule(st: &AppState) -> Result<(), sqlx::Error> {
 }
 
 /// [`schedule`] in the caller's transaction: the period row (with its locked reporting receiver) and its job
-/// together, or neither (a period row without a job is never sent); a period already queued is left alone. Last
+/// together, or neither; a period already queued or sent is left alone. Last
 /// month by the database's clock (UTC), not this worker's; built [`BUILD_DELAY_SECS`] later.
 pub async fn schedule_in(tx: &mut sqlx::PgConnection, receiver: &str) -> Result<bool, sqlx::Error> {
     let id = Uuid::new_v4();
@@ -132,6 +132,13 @@ pub async fn schedule_in(tx: &mut sqlx::PgConnection, receiver: &str) -> Result<
         == 1;
     if fresh {
         crate::pipeline::enqueue_in(tx, JOB, id, BUILD_DELAY_SECS).await?;
+    }
+    // A period whose job ended without sending it (out of attempts, refused) gets another one each day; not one whose job
+    // is still open.
+    let unsent: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM peppol_reports WHERE sent_at IS NULL").fetch_all(&mut *tx).await?;
+    for id in unsent {
+        crate::pipeline::enqueue_in(tx, JOB, id, 0).await?;
     }
     Ok(fresh)
 }
@@ -213,9 +220,14 @@ pub async fn send(st: &AppState, job: &crate::jobs::Job) -> Outcome {
                 mls_to: None,
                 mls_type: None,
             };
-            let sent = transport::send(
+            let ep = match transport::resolve(st, &receiver, &doctype, &reporting::process()).await {
+                Ok(ep) => ep,
+                Err(e) => return crate::jobs::unfound(e),
+            };
+            let sent = transport::post(
                 st,
                 (id, root),
+                &ep,
                 &sender,
                 &receiver,
                 &doctype,

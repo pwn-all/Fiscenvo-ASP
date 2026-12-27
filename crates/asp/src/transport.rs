@@ -22,7 +22,7 @@ pub struct Endpoint {
     pub partner: Option<Arc<Partner>>,
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum SendError {
     /// Worth retrying later (network, 5xx, DNS).
     #[error("{0}")]
@@ -33,6 +33,10 @@ pub enum SendError {
     /// The receiver is not on Peppol at all: as final as [`SendError::Permanent`].
     #[error("{0}")]
     Unregistered(String),
+    /// A certificate on the receiver's side is no good now: it has run out or was revoked, or its CA is no longer
+    /// trusted. Its operator's to mend: nothing is sent, and it is asked again later.
+    #[error("{0}")]
+    Lapsed(String),
     /// The receiving access point already has PEER_SEND_MAX_CONCURRENT messages from us in flight: later.
     #[error("the receiving access point is busy with our other messages")]
     Busy,
@@ -137,7 +141,9 @@ pub async fn smp_of(st: &AppState, participant: &Id) -> Result<Option<String>, S
         return Err(SendError::Permanent(crate::sandbox::REFUSED.into()));
     }
     let Lookup::Sml { zone, resolver } = st.lookup.as_ref() else { return Ok(None) };
-    let name = smp::bdxl_name(participant, zone);
+    // The final dot: a resolver with search domains (every pod's) would else go on to `<name>.svc.cluster.local` when
+    // the SML's DNS fails, and its "no such name" would say that nobody is registered.
+    let name = format!("{}.", smp::bdxl_name(participant, zone));
     let answer = match resolver.lookup(name.as_str(), RecordType::NAPTR).await {
         Ok(a) => a,
         Err(e) if e.is_no_records_found() => return Ok(None),
@@ -176,7 +182,7 @@ pub async fn lookup(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) ->
             let (st2, rt) = (st.clone(), tokio::runtime::Handle::current());
             let (receiver2, doctype2, process2) = (receiver.clone(), doctype.clone(), process.clone());
             let checked = tokio::task::spawn_blocking(move || {
-                let unavailable = std::cell::Cell::new(false);
+                let kind = std::cell::Cell::new(SendError::Permanent as fn(String) -> SendError);
                 let r = smp::read_signed_metadata(
                     &signed,
                     &receiver2,
@@ -184,21 +190,23 @@ pub async fn lookup(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) ->
                     &process2,
                     &|c| {
                         rt.block_on(trust(&st2, st2.smp_trust.as_ref(), c)).map_err(|e| {
-                            unavailable.set(matches!(e, TrustError::Unavailable(_)));
+                            // What the CA issued has run out or was revoked; the certificate of a stranger stays one.
+                            let issued = st2.smp_trust.as_ref().is_some_and(|s| s.issuer_of(c).is_some());
+                            kind.set(match e {
+                                TrustError::Unavailable(_) => SendError::Transient,
+                                TrustError::Untrusted(_) if issued => SendError::Lapsed,
+                                TrustError::Untrusted(_) => SendError::Permanent,
+                            });
                             format!("SMP signature: {e}")
                         })
                     },
                     &today(),
                 );
-                (r, unavailable.get())
+                r.map_err(|e| kind.get()(e.0))
             })
             .await
             .map_err(|e| SendError::Transient(format!("SMP verification task: {e}")))?;
-            let ep = match checked {
-                (Ok(ep), _) => ep,
-                (Err(e), true) => return Err(SendError::Transient(e.0)),
-                (Err(e), false) => return Err(SendError::Permanent(e.0)),
-            };
+            let ep = checked?;
             if st.cfg.stage == crate::config::Stage::Production && !ep.url.starts_with("https://") {
                 return Err(SendError::Permanent(format!(
                     "the receiver's SMP publishes a non-https endpoint {}",
@@ -347,19 +355,19 @@ pub(crate) fn digests_json(ref_digests: &[(String, String)]) -> Option<serde_jso
     if ref_digests.is_empty() { None } else { serde_json::to_value(ref_digests).ok() }
 }
 
-/// The receiver's access point, its certificate trusted. Before a final refusal, and when the certificate it names
-/// has expired, the cached SMP answers are dropped and the SMP asked again once: a receiver that replaced its
-/// certificate (revoked, expired, or rotated early) or changed its registrations publishes the new one at once,
-/// and a cached answer must neither fail its invoices for good nor hold them until the cache expires.
+/// The receiver's access point, its certificate trusted. Before a final refusal, and when a certificate has lapsed, the
+/// cached SMP answers are dropped and the SMP asked again once: a receiver that replaced its certificate (revoked,
+/// expired, or rotated early) or changed its registrations publishes the new one at once, and a cached answer must
+/// neither fail its invoices for good nor hold them until the cache expires.
 pub async fn resolve(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) -> Result<Endpoint, SendError> {
     match resolve_once(st, receiver, doctype, process).await {
-        Err((_, true))
+        Err(SendError::Permanent(_) | SendError::Unregistered(_) | SendError::Lapsed(_))
             if matches!(st.lookup.as_ref(), Lookup::Sml { .. }) && !st.cfg.cluster.smp_lookup_cache.is_zero() =>
         {
             forget_smp(st, receiver, doctype, process).await;
-            resolve_once(st, receiver, doctype, process).await.map_err(|(e, _)| e)
+            resolve_once(st, receiver, doctype, process).await
         }
-        r => r.map_err(|(e, _)| e),
+        r => r,
     }
 }
 
@@ -387,39 +395,21 @@ async fn stale_smp(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) {
     st.cache.stale(&st.db, &group_key(receiver)).await;
 }
 
-/// The endpoint, or why not and whether a newer SMP answer could change that.
-async fn resolve_once(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) -> Result<Endpoint, (SendError, bool)> {
-    let ep = lookup(st, receiver, doctype, process).await.map_err(|e| {
-        let stale = matches!(e, SendError::Permanent(_) | SendError::Unregistered(_));
-        (e, stale)
-    })?;
-    // An expired (or not yet valid) certificate is its operator's slip, mended by renewing it and updating the
-    // SMP: retried for days, not a final refusal of the invoice.
+async fn resolve_once(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) -> Result<Endpoint, SendError> {
+    let ep = lookup(st, receiver, doctype, process).await?;
+    // A certificate that is expired, not yet valid, revoked or of a CA no longer trusted (on 1 April 2026 all those of
+    // the old Peppol CA) is mended by renewing it and updating the SMP: retried for days, not a final refusal of the
+    // invoice.
     if let Some(m) = outside_validity(&ep.cert) {
-        return Err((
-            SendError::Transient(format!("receiver AP certificate {m}; retrying until its operator renews it")),
-            true,
-        ));
+        return Err(SendError::Lapsed(format!("receiver AP certificate {m}; retrying until its operator renews it")));
     }
     trust(st, st.ap_trust.as_ref(), &ep.cert).await.map_err(|e| match e {
-        TrustError::Untrusted(m) => (SendError::Permanent(format!("receiver AP certificate: {m}")), true),
-        TrustError::Unavailable(m) => (SendError::Transient(format!("receiver AP certificate: {m}")), false),
+        TrustError::Untrusted(m) => {
+            SendError::Lapsed(format!("receiver AP certificate: {m}; retrying until its operator replaces it"))
+        }
+        TrustError::Unavailable(m) => SendError::Transient(format!("receiver AP certificate: {m}")),
     })?;
     Ok(ep)
-}
-
-/// Sends an SBD to `receiver` over AS4 and checks the signed receipt.
-pub async fn send(
-    st: &AppState,
-    key: (uuid::Uuid, &str),
-    sender: &Id,
-    receiver: &Id,
-    doctype: &Id,
-    process: &Id,
-    sbd: Vec<u8>,
-) -> Result<Delivered, SendError> {
-    let ep = resolve(st, receiver, doctype, process).await?;
-    post(st, key, &ep, sender, receiver, doctype, process, sbd).await
 }
 
 fn acceptance_ctx(key: (uuid::Uuid, &str)) -> String {

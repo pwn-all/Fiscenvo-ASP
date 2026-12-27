@@ -225,6 +225,42 @@ async fn an_smp_answer_signed_outside_the_peppol_smp_ca_is_refused() {
     let (_, v) = lookup(&net.env, &ka, BUYER).await;
     assert_eq!(v["reachable"], false, "{v}");
     assert!(v["reason"].as_str().unwrap().contains("SMP signature"), "{v}");
+    let (_, _, _, err, done) = one_send(&net.env, &ka, 1).await;
+    assert!(done && err.contains("SMP signature"), "final: {err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_smp_whose_certificate_ran_out_delays_sending_until_it_is_renewed() {
+    use common::fault::{Proxy, addr_of};
+    let ca = TestCa::new("Test Peppol SMP CA");
+    let now = fiscenvo_asp::now_secs() as i64;
+    let expired = ca.issue_with("PAE000009", 22, None, Some((now - 2 * 86_400, now - 86_400)));
+    let (cert, key) = ca.issue_with("PAE000009", 23, None, None);
+    let roots = ca.pem.clone();
+    let net =
+        need_db!(network_with("dsc_smp_expired", Some(expired), move |c| c.smp_trust_roots_pem = Some(roots)).await);
+    let ((_, ka), _) = net.env.seller_and_buyer().await;
+    let smp = Proxy::to(&net.smp_url).await;
+    net.zone.lock().unwrap().insert(bdxl(BUYER), smp.url());
+    let (id, attempts, next, err, done) = one_send(&net.env, &ka, 1).await;
+    assert!(!done && attempts == 1 && next > 25.0, "retried: {err}");
+    assert!(err.contains("SMP signature") && err.contains("Expired"), "{err}");
+    assert_eq!(
+        net.env.count("SELECT count(*) FROM documents WHERE direction = 'inbound'").await,
+        0,
+        "nothing was sent"
+    );
+    // The SMP signs with its new certificate: its cached answer does not hold the invoice.
+    let mut cfg = (*net.env.st.cfg).clone();
+    (cfg.smp_cert_pem, cfg.smp_key_pem) = (Some(cert), Some(key));
+    let db = net.env.st.db.clone();
+    let st = fiscenvo_asp::AppState::build(cfg, fiscenvo_asp::config::Service::Smp, db.clone(), db).unwrap();
+    let (l, renewed) = bind().await;
+    serve(l, fiscenvo_asp::ap::smp_router(st));
+    sqlx::query("DELETE FROM shared_cache WHERE key LIKE 'smpserve:%'").execute(&net.env.st.db).await.unwrap();
+    *smp.upstreams.lock().unwrap() = vec![addr_of(&renewed)];
+    smp.cut();
+    net.env.until("sent", async || net.env.doc(&ka, &id).await["state"] == "sent").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -256,7 +292,7 @@ async fn an_sml_already_exists_answer_counts_only_when_dns_points_at_our_smp() {
     );
     let p = Id::participant(SELLER);
     zone.lock().unwrap().insert(bdxl(SELLER), "http://smp.other.test".into());
-    assert!(fiscenvo_asp::sml::manage(&env.st, true, &p).await.is_err(), "held by another SMP");
+    assert!(matches!(fiscenvo_asp::sml::manage(&env.st, true, &p).await, Err((false, _))), "held by another SMP");
     // (Another participant: the resolver caches the first answer.)
     zone.lock().unwrap().insert(bdxl(BUYER), "http://smp.ours.test".into());
     assert!(fiscenvo_asp::sml::manage(&env.st, true, &Id::participant(BUYER)).await.is_ok(), "ours already");
@@ -343,8 +379,17 @@ async fn an_smp_that_is_down_hung_failing_or_cut_off_delays_sending_and_never_fa
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failing_or_silent_sml_dns_delays_sending_and_never_fails_it() {
-    let net = need_db!(network("dsc_dns_down", None).await);
+    use hickory_resolver::config::{NameServerConfig, ResolverConfig};
+    let mut net = need_db!(network("dsc_dns_down", None).await);
     let ((_, ka), _) = net.env.seller_and_buyer().await;
+    // A pod's resolver: it has search domains, and `<name>.svc.cluster.local` does not exist whatever becomes of the SML.
+    let addr = net.env.st.cfg.dns_servers[0];
+    let mut server = NameServerConfig::udp_and_tcp(addr.ip());
+    server.connections.iter_mut().for_each(|c| c.port = addr.port());
+    let search = vec!["svc.cluster.local.".parse().unwrap()];
+    let pod = ResolverConfig::from_parts(None, search, vec![server]);
+    let resolver = hickory_resolver::Resolver::builder_with_config(pod, Default::default()).build().unwrap();
+    net.env.st.lookup = std::sync::Arc::new(fiscenvo_asp::transport::Lookup::Sml { zone: ZONE.into(), resolver });
     let env = &net.env;
     for (i, what) in ["servfail", "hang"].into_iter().enumerate() {
         net.zone.lock().unwrap().insert(bdxl(BUYER), what.into());
@@ -407,7 +452,7 @@ async fn smp_naming(net: &Net, ap_cert_pem: &str) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_receiver_that_replaced_its_certificate_is_asked_again_before_a_final_refusal() {
+async fn a_receiver_whose_certificate_is_no_longer_trusted_is_waited_for_until_it_is_replaced() {
     use common::fault::{Proxy, addr_of};
     let ca = TestCa::new("Test Peppol AP CA");
     let (cert, key) = ca.issue_with("POP000001", 31, None, None);
@@ -421,15 +466,22 @@ async fn a_receiver_that_replaced_its_certificate_is_asked_again_before_a_final_
         .await
     );
     let ((_, ka), _) = net.env.seller_and_buyer().await;
-    // The receiver's SMP still names a certificate the Peppol CA never issued: not reachable (the lookup
-    // checks the certificate as a sending job would).
+    // The receiver's SMP still names a certificate that no Peppol CA of today issued (on 1 April 2026 the old CA's all went
+    // at once): nothing is sent to it, and the invoice waits.
     let (old, _) = peppol::testpki::self_signed("POP000001");
     let smp = Proxy::to(&smp_naming(&net, &old).await).await;
     net.zone.lock().unwrap().insert(bdxl(BUYER), smp.url());
+    let (id, attempts, next, err, done) = one_send(&net.env, &ka, 1).await;
+    assert!(!done && attempts == 1 && next > 25.0, "retried: {err}");
+    assert!(err.contains("receiver AP certificate") && err.contains("not trusted"), "{err}");
+    assert_eq!(
+        net.env.count("SELECT count(*) FROM documents WHERE direction = 'inbound'").await,
+        0,
+        "nothing was sent"
+    );
     let (code, v) = lookup(&net.env, &ka, BUYER).await;
-    assert_eq!((code, v["reachable"].as_bool()), (200, Some(false)), "{v}");
-    assert!(v["reason"].as_str().unwrap().contains("receiver AP certificate"), "{v}");
-    // It publishes its new certificate: the cached answer naming the old one does not refuse for good.
+    assert_eq!(code, 502, "{v}");
+    // It publishes its new certificate: the cached answer naming the old one does not hold the invoice.
     sqlx::query("DELETE FROM shared_cache WHERE key LIKE 'smpserve:%'").execute(&net.env.st.db).await.unwrap();
     *smp.upstreams.lock().unwrap() = vec![addr_of(&net.smp_url)];
     smp.cut();
@@ -443,6 +495,7 @@ async fn a_receiver_that_replaced_its_certificate_is_asked_again_before_a_final_
     }
     let (code, v) = answer;
     assert_eq!((code, v["reachable"].as_bool()), (200, Some(true)), "{v}");
+    net.env.until("sent", async || net.env.doc(&ka, &id).await["state"] == "sent").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -5,6 +5,7 @@ mod common;
 use common::samples::{SAMPLES, SLOVAK, Sample};
 use common::*;
 use fiscenvo_asp::fake_peer::FakePeer;
+use fiscenvo_asp::transport::Lookup;
 use fiscenvo_asp::ubl::Kind;
 use peppol::cert::Credentials;
 use peppol::mls::Code;
@@ -198,6 +199,43 @@ async fn a_refused_slovak_invoice_is_corrected_or_cancelled() {
     w.reaches(&fourth, "sent", "accepted").await;
     let r = w.reports("SK");
     assert_eq!((r.len(), r[5].0.as_str(), &r[5].2), (6, "R", &r[4].2), "{r:?}");
+}
+
+/// Its SMP answers 404 during a change, or the SML does not know it for a moment: the authority exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reports_wait_for_a_corner_5_that_cannot_be_found() {
+    let mut w = need_db!(world("c5_unfound").await);
+    let known = w.env.st.lookup.clone();
+    let Lookup::Static(all) = known.as_ref() else { unreachable!() };
+    let without = all.iter().filter(|(id, _)| !id.contains("000773")).map(|(id, ep)| (id.clone(), ep.clone()));
+    let unknown = std::sync::Arc::new(Lookup::Static(without.collect()));
+    let waits = async |env: &Env, kind: &str| {
+        for _ in 0..2 {
+            env.run_jobs().await;
+        }
+        let (open, why): (bool, String) = sqlx::query_as(
+            "SELECT done_at IS NULL, coalesce(last_error, '') FROM jobs WHERE kind = $1 ORDER BY id DESC LIMIT 1",
+        )
+        .bind(kind)
+        .fetch_one(&env.st.db)
+        .await
+        .unwrap();
+        assert!(open && why.contains("not in the static directory"), "{kind}: {why}");
+    };
+    w.env.st.lookup = unknown.clone();
+    let id = w.accepted(&SLOVAK.document(Kind::Invoice, 1).unwrap()).await;
+    waits(&w.env, "report").await;
+    w.reaches(&id, "sent", "pending").await;
+    w.env.st.lookup = known.clone();
+    w.reaches(&id, "sent", "accepted").await;
+    // The withdrawal of a report too.
+    w.refuse(&id).await;
+    w.reaches(&id, "failed", "accepted").await;
+    w.env.st.lookup = unknown;
+    assert_eq!(w.cancel(&id).await.0, 202);
+    waits(&w.env, "report_withdraw").await;
+    w.env.st.lookup = known.clone();
+    w.reaches(&id, "failed", "withdrawn").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
