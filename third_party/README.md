@@ -19,8 +19,8 @@ transformation may take:
 Tests, examples and the lints but `unsafe_code = "forbid"` were left out. To see the difference:
 `curl -sSL https://static.crates.io/crates/einvoice-xdm/einvoice-xdm-0.4.0.crate | tar xz`, then `diff -r` against that.
 
-`toolchain.txt` is no code: the licences of what the Rust toolchain links into the programs, for `THIRD-PARTY-LICENSES`
-(`scripts/licenses.sh`).
+`toolchain.txt` and `ubl.txt` are no code: the licences of what the Rust toolchain links into the programs, and the notice of
+the UBL standard, for `THIRD-PARTY-LICENSES` (`scripts/licenses.sh`).
 
 Remove a directory and its line in `Cargo.toml` and `fuzz/Cargo.toml` when a release of the crate has such a bound and loads
 every rule set of `asp::rules` (`make official`, the test `our_engine_decides_as_saxon_does`).

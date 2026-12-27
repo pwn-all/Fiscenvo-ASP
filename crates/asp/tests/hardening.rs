@@ -376,7 +376,7 @@ fn every_archive_and_image_has_the_licences_and_its_programs_name_their_crates()
     assert_eq!(release.matches("scripts/sbom.sh ").count(), 2, "a list of what is in the archives and in the image");
     assert!(read(".github/workflows/ci.yml").contains("scripts/licenses.sh --check"), "CI notices an outdated file");
     let texts = read("THIRD-PARTY-LICENSES");
-    for file in ["third_party/einvoice-xdm/LICENSES/MIT.txt", "third_party/toolchain.txt"] {
+    for file in ["third_party/einvoice-xdm/LICENSES/MIT.txt", "third_party/toolchain.txt", "third_party/ubl.txt"] {
         assert!(texts.contains(&read(file)), "{file}");
     }
     let of_its_tables = |t: &str| t.starts_with("\nregex-syntax ") && t.contains("UNICODE, INC. LICENSE AGREEMENT");
