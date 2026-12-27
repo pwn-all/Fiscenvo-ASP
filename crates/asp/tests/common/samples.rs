@@ -47,8 +47,12 @@ const AU: Party = party("0151:51824753556", "AU", &[("51824753556", "GST")], "01
 const NZ: Party = party("0088:9429041234563", "NZ", &[("123456789", "GST")], "0088:9429041234563");
 const JP: Party = party("0221:T7000012050002", "JP", &[("T7000012050002", "VAT")], "");
 const JP_BUYER: Party = party("0188:7000012050002", "JP", &[], "0188:7000012050002");
+const OM: Party = party("0248:OM1234567890", "OM", &[("OM1234567890", "VAT")], "112345678900003");
+const OM_BUYER: Party = party("0248:OM1345678901", "OM", &[("OM1345678901", "VAT")], "112345679000001");
+const SK: Party = party("0245:2020317068", "SK", &[("SK2020317068", "VAT")], "");
+const SK_BUYER: Party = party("0245:2020317079", "SK", &[("SK2020317079", "VAT")], "");
 
-pub static SAMPLES: [Sample; 13] = [
+pub static SAMPLES: [Sample; 15] = [
     sample("bis-billing-3", false, ("EUR", "S", 25), "VAT", NO, AT),
     sample("bis-billing-3", true, ("EUR", "S", 25), "VAT", NO, AT),
     sample("xrechnung", false, ("EUR", "S", 19), "VAT", DE, AT),
@@ -62,7 +66,12 @@ pub static SAMPLES: [Sample; 13] = [
     sample("pint-jp", false, ("JPY", "S", 10), "VAT", JP, JP_BUYER),
     sample("pint-jp", true, ("JPY", "S", 10), "VAT", JP, JP_BUYER),
     sample("pint-jp-nontax", false, ("JPY", "S", 0), "VAT", JP_BUYER, JP),
+    sample("pint-om", false, ("OMR", "S", 5), "VAT", OM, OM_BUYER),
+    sample("pint-om", true, ("OMR", "S", 5), "VAT", OM, OM_BUYER),
 ];
+
+/// A domestic Slovak sale: reported, unlike the samples above in its specification.
+pub static SLOVAK: Sample = sample("bis-billing-3", false, ("EUR", "S", 23), "VAT", SK, SK_BUYER);
 
 const fn sample(
     spec: &'static str,
@@ -94,6 +103,8 @@ impl Sample {
             |name: &str, cents: u32| format!("<cbc:{name} currencyID=\"{currency}\">{}</cbc:{name}>", show(cents));
         let scheme = format!("<cac:TaxScheme><cbc:ID>{}</cbc:ID></cac:TaxScheme>", self.tax_scheme);
         let tax_category = format!("<cbc:ID>{category}</cbc:ID><cbc:Percent>{rate}</cbc:Percent>{scheme}");
+        // What only Oman asks for.
+        let om = |xml: &'static str| if self.spec == "pint-om" { xml } else { "" };
         let party = |role: &str, p: &Party| {
             let id = |tag: &str, id: &str| match id.split_once(':') {
                 Some((s, v)) => format!("<cbc:{tag} schemeID=\"{s}\">{v}</cbc:{tag}>"),
@@ -106,11 +117,13 @@ impl Sample {
                 .map(|(v, s)| format!("<cac:PartyTaxScheme><cbc:CompanyID>{v}</cbc:CompanyID><cac:TaxScheme><cbc:ID>{s}</cbc:ID></cac:TaxScheme></cac:PartyTaxScheme>"))
                 .collect();
             format!(
-                "<cac:{role}><cac:Party>{}<cac:PostalAddress><cbc:StreetName>Street 1</cbc:StreetName><cbc:CityName>City</cbc:CityName>\
-                 <cbc:PostalZone>1234</cbc:PostalZone><cac:Country><cbc:IdentificationCode>{}</cbc:IdentificationCode></cac:Country></cac:PostalAddress>{tax}\
+                "<cac:{role}><cac:Party>{}<cac:PostalAddress><cbc:StreetName>Street 1</cbc:StreetName>{}<cbc:CityName>City</cbc:CityName>\
+                 <cbc:PostalZone>1234</cbc:PostalZone>{}<cac:Country><cbc:IdentificationCode>{}</cbc:IdentificationCode></cac:Country></cac:PostalAddress>{tax}\
                  <cac:PartyLegalEntity><cbc:RegistrationName>{role}</cbc:RegistrationName>{}</cac:PartyLegalEntity>\
                  <cac:Contact><cbc:Name>Contact</cbc:Name><cbc:Telephone>+49 30 123456</cbc:Telephone><cbc:ElectronicMail>a@b.example</cbc:ElectronicMail></cac:Contact></cac:Party></cac:{role}>",
                 id("EndpointID", p.endpoint),
+                om("<cbc:AdditionalStreetName>Block 1</cbc:AdditionalStreetName>"),
+                om("<cac:AddressLine><cbc:Line>Office 1</cbc:Line></cac:AddressLine>"),
                 p.country,
                 id("CompanyID", p.legal),
             )
@@ -132,26 +145,45 @@ impl Sample {
         let line = |id: u32, name: &str, units: u32, price: u32| {
             format!(
                 "<cac:{root}Line><cbc:ID>{id}</cbc:ID><cbc:{quantity}Quantity unitCode=\"H87\">{units}</cbc:{quantity}Quantity>{}\
-                 <cac:Item><cbc:Name>{name}</cbc:Name><cac:ClassifiedTaxCategory>{tax_category}</cac:ClassifiedTaxCategory></cac:Item>\
-                 <cac:Price>{}</cac:Price></cac:{root}Line>",
+                 <cac:Item><cbc:Name>{name}</cbc:Name>{}<cac:ClassifiedTaxCategory>{tax_category}</cac:ClassifiedTaxCategory></cac:Item>\
+                 <cac:Price>{}</cac:Price>{}</cac:{root}Line>",
                 amount("LineExtensionAmount", units * price),
+                om(
+                    "<cac:AdditionalItemIdentification><cbc:ID schemeName=\"CC\">000000</cbc:ID></cac:AdditionalItemIdentification>\
+                    <cac:ItemSpecificationDocumentReference><cbc:ID schemeName=\"MP\">00000000</cbc:ID>\
+                    <cbc:DocumentTypeCode>S</cbc:DocumentTypeCode></cac:ItemSpecificationDocumentReference>"
+                ),
                 amount("PriceAmount", price),
+                if self.spec == "pint-om" {
+                    let tax = units * price * rate / 100;
+                    let (gross, tax) = (amount("Amount", units * price + tax), amount("TaxAmount", tax));
+                    format!(
+                        "<cac:ItemPriceExtension>{gross}<cac:TaxTotal>{tax}</cac:TaxTotal></cac:ItemPriceExtension>"
+                    )
+                } else {
+                    String::new()
+                },
             )
         };
         let (net, tax) = (15_000, 150 * rate);
-        Some(format!(
+        let xml = format!(
             "<{root} xmlns=\"urn:oasis:names:specification:ubl:schema:xsd:{root}-2\" xmlns:cac=\"{CAC}\" xmlns:cbc=\"{CBC}\">\
              <cbc:CustomizationID>{customization}</cbc:CustomizationID><cbc:ProfileID>{}</cbc:ProfileID><cbc:ID>S-{n}</cbc:ID>\
-             <cbc:UUID>{}</cbc:UUID><cbc:IssueDate>2026-12-15</cbc:IssueDate><cbc:{root}TypeCode>{code}</cbc:{root}TypeCode>\
+             <cbc:UUID>{}</cbc:UUID><cbc:IssueDate>2026-12-15</cbc:IssueDate>{}<cbc:{root}TypeCode{}>{code}</cbc:{root}TypeCode>\
              <cbc:DocumentCurrencyCode>{currency}</cbc:DocumentCurrencyCode><cbc:BuyerReference>r</cbc:BuyerReference>\
              <cac:InvoicePeriod><cbc:StartDate>2026-12-01</cbc:StartDate><cbc:EndDate>2026-12-15</cbc:EndDate></cac:InvoicePeriod>\
-             <cac:BillingReference><cac:InvoiceDocumentReference><cbc:ID>P-{n}</cbc:ID></cac:InvoiceDocumentReference></cac:BillingReference>\
+             <cac:BillingReference><cac:InvoiceDocumentReference><cbc:ID>P-{n}</cbc:ID>{}</cac:InvoiceDocumentReference></cac:BillingReference>\
              {}{}<cac:PaymentMeans><cbc:PaymentMeansCode>30</cbc:PaymentMeansCode><cac:PayeeFinancialAccount><cbc:ID>DE75512108001245126199</cbc:ID></cac:PayeeFinancialAccount></cac:PaymentMeans>\
              <cac:PaymentTerms><cbc:Note>30 days</cbc:Note></cac:PaymentTerms>\
              <cac:TaxTotal>{}<cac:TaxSubtotal>{}{}<cac:TaxCategory>{tax_category}</cac:TaxCategory></cac:TaxSubtotal></cac:TaxTotal>\
              <cac:LegalMonetaryTotal>{}{}{}{}</cac:LegalMonetaryTotal>{}{}</{root}>",
             process.value,
             uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, n.to_string().as_bytes()),
+            om("<cbc:IssueTime>09:00:00</cbc:IssueTime>"),
+            // BTOM-001: a full tax invoice, a self-billed one.
+            om(if self.self_billed { " name=\"10100000000000000000\"" } else { " name=\"10000000000000000000\"" }),
+            om("<cbc:UUID>97dce5ad-63eb-56db-a4e9-4c49ba06916c</cbc:UUID><cbc:IssueDate>2026-12-01</cbc:IssueDate>\
+                <cbc:DocumentStatusCode>CAN</cbc:DocumentStatusCode>"),
             party("AccountingSupplierParty", &self.seller),
             party("AccountingCustomerParty", &self.buyer),
             amount("TaxAmount", tax),
@@ -163,6 +195,15 @@ impl Sample {
             amount("PayableAmount", net + tax),
             line(1, "One", 2, 5_000),
             line(2, "Two", 1, 5_000),
-        ))
+        );
+        Some(if self.spec == "pint-om" { own_uuid(&xml) } else { xml })
     }
+}
+
+/// An Omani document with the UUID that its country computes for it, in place of the one it has.
+pub fn own_uuid(xml: &str) -> String {
+    let (before, rest) = xml.split_once("<cbc:UUID>").unwrap();
+    let bare = format!("{before}{}", rest.split_once("</cbc:UUID>").unwrap().1);
+    let whole = fiscenvo_asp::corner5::omani_uuid(&bare).unwrap().unwrap();
+    whole.replacen(&format!("<cbc:UUID xmlns:cbc=\"{CBC}\">"), "<cbc:UUID>", 1)
 }

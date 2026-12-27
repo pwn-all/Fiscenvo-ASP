@@ -8,11 +8,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use common::samples::{SAMPLES, Sample};
+use common::samples::{SAMPLES, SLOVAK, Sample};
 use common::*;
 use fiscenvo_asp::ubl::{self, Kind};
-use fiscenvo_asp::{rules, spec};
+use fiscenvo_asp::{corner5, rules, spec, tdd};
 use serde_json::json;
+use sha2::Digest as _;
 
 fn cache() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.cache/official")
@@ -116,7 +117,7 @@ fn saxon(sheets: &[PathBuf], dir: &Path) -> BTreeMap<String, Option<BTreeSet<Str
             {
                 let tag = hit.split('>').next().unwrap();
                 let get = |k: &str| tag.split(&format!(" {k}=\"")).nth(1).map(|v| v.split('"').next().unwrap());
-                if !matches!(get("flag"), Some("warning" | "information")) {
+                if !matches!(get("flag").or(get("role")), Some("warning" | "information")) {
                     rules.insert(get("id").unwrap_or("?").to_string());
                 }
             }
@@ -148,6 +149,7 @@ async fn every_country_exchanges_its_documents() {
     let env = setup_with("official_countries", |c| {
         c.specifications = specifications();
         c.country = "NO".into();
+        c.c5.insert("OM", "0242:000773".into());
         let fiscenvo_asp::config::Directory::Static { path } = &c.directory else { unreachable!() };
         let mut peers: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         for p in SAMPLES.iter().flat_map(|s| [&s.seller, &s.buyer]) {
@@ -166,7 +168,7 @@ async fn every_country_exchanges_its_documents() {
             if p.country != "NO" {
                 body["country"] = p.country.into();
             }
-            if p.country == "MY" {
+            if matches!(p.country, "MY" | "SG") {
                 body["tax_id"] = "exempt".into();
             }
             // The default for an EU country is BIS Billing 3.
@@ -186,7 +188,8 @@ async fn every_country_exchanges_its_documents() {
         for (k, kind) in [Kind::Invoice, Kind::CreditNote].into_iter().enumerate() {
             let Some(xml) = s.document(kind, (10 * i + k) as u32) else { continue };
             let (code, v) = env.submit(&key, &xml, None).await;
-            assert_eq!((code, v["fta_state"].as_str()), (202, Some("not_required")), "{}: {v}", s.spec);
+            let fta = if s.spec == "pint-om" { "pending" } else { "not_required" };
+            assert_eq!((code, v["fta_state"].as_str()), (202, Some(fta)), "{}: {v}", s.spec);
             sent += 1;
             let unpaid = xml.replace(
                 "<cbc:PayableAmount",
@@ -203,7 +206,85 @@ async fn every_country_exchanges_its_documents() {
         .await;
     }
     let refused = "SELECT count(*) FROM documents WHERE direction = 'inbound' AND state <> 'validated'";
-    assert_eq!((sent, env.count(refused).await), (23, 0));
+    assert_eq!((sent, env.count(refused).await), (27, 0));
+    // Oman's four are reported from both sides.
+    env.until("reported", async || {
+        env.count("SELECT count(*) FROM documents WHERE fta_state = 'accepted' AND doctype LIKE '%@om-1%'").await == 8
+    })
+    .await;
+}
+
+/// The reports of Oman and Slovakia under the authorities' own rules, which must see what is wrong with a damaged one.
+#[test]
+#[ignore = "downloads the official rules and runs Java (Saxon); run explicitly"]
+fn reports_satisfy_the_rules_of_oman_and_slovakia() {
+    cached("saxon.jar", "https://repo1.maven.org/maven2/net/sf/saxon/Saxon-HE/10.9/Saxon-HE-10.9.jar");
+    let name = "phive-rules-peppol-taxdata-5.1.4.jar";
+    let url = "https://repo1.maven.org/maven2/com/helger/phive/rules/phive-rules-peppol-taxdata/5.1.4/";
+    let jar = cached(name, &format!("{url}{name}"));
+    let sum: String = sha2::Sha256::digest(&jar).iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(sum, "b87b3e4d0470b135deb586fcc18e8cdf25adefd428916514889a2396253d926c");
+    let tmp = std::env::temp_dir().join(format!("asp-official-reports-{}", std::process::id()));
+    let omani: Vec<&Sample> = SAMPLES.iter().filter(|s| s.spec == "pint-om").collect();
+    for (country, samples, sheets) in [
+        ("OM", omani, vec!["om/1.0.1/peppol-om-tdd.xslt"]),
+        (
+            "SK",
+            vec![&SLOVAK],
+            vec![
+                "sk/1.1.0/Peppol-Slovak Republic-TDD.xslt",
+                "sk/1.1.0/CEN-EN16931-UBL.xslt",
+                "sk/1.1.0/PEPPOL-EN16931-UBL.xslt",
+            ],
+        ),
+    ] {
+        let extracted = |path: &str| {
+            let to = tmp.join("sheets").join(path);
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            let entry = format!("external/schematron/tdd/{path}");
+            let out = run(Command::new("unzip").arg("-p").arg(cache().join(name)).arg(entry));
+            assert!(out.status.success(), "{path}");
+            std::fs::write(&to, out.stdout).unwrap();
+            to
+        };
+        let sheets: Vec<PathBuf> = sheets.into_iter().map(extracted).collect();
+        let dir = tmp.join(country);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = corner5::AUTHORITIES.iter().find(|a| a.country == country).unwrap();
+        for (i, s) in samples.iter().enumerate() {
+            for (kind, name) in [(Kind::Invoice, "invoice"), (Kind::CreditNote, "creditnote")] {
+                let xml = s.document(kind, 1).unwrap();
+                let source = peppol::xml::Document::parse(&xml).unwrap();
+                let parsed = ubl::parse(&xml).unwrap().0;
+                let both = [(tdd::Role::Sender, "S"), (tdd::Role::Sender, "R"), (tdd::Role::Sender, a.withdraw)];
+                let receiver = (country == "OM").then_some((tdd::Role::Receiver, "S"));
+                for (n, (role, type_code)) in both.into_iter().chain(receiver).enumerate() {
+                    let r = tdd::Reporting {
+                        role,
+                        type_code,
+                        scope: "D",
+                        reporter: s.seller.endpoint,
+                        c5_id: "000773",
+                        representative_id: "000001",
+                        transport_header_id: None,
+                        date: "2027-04-02",
+                        time: "10:00:00Z",
+                    };
+                    let received = ("2027-04-02", "09:59:00Z");
+                    let report = a.report(&r, uuid::Uuid::new_v4(), received, Some(&parsed), &source).unwrap();
+                    std::fs::write(dir.join(format!("{i}-{name}-{n}.xml")), &report).unwrap();
+                    let damaged = report.replace(">OMR<", ">XXX<").replace(">EUR<", ">XXX<");
+                    assert_ne!(report, damaged);
+                    std::fs::write(dir.join(format!("damaged-{i}-{name}-{n}.xml")), damaged).unwrap();
+                }
+            }
+        }
+        for (file, refused) in saxon(&sheets, &dir) {
+            let refused = refused.unwrap_or_else(|| panic!("{file}: the rules stopped"));
+            assert_eq!(!refused.is_empty(), file.starts_with("damaged"), "{file} of {country}: {refused:?}");
+        }
+    }
+    std::fs::remove_dir_all(tmp).unwrap();
 }
 
 /// The reference of MyInvois's validation goes into the document after these rules have accepted it.

@@ -140,7 +140,8 @@ pub async fn queue(db: &PgPool, fta_deadline: std::time::Duration, mls_deadline:
                 (SELECT count(*) FROM (
                     SELECT id FROM documents
                      WHERE fta_state = 'pending' AND NOT sandbox
-                       AND CASE WHEN tdd_attempt > 0 OR mls_rejected THEN updated_at ELSE created_at END
+                       AND CASE WHEN direction = 'outbound' AND starts_with(sender, '0195:') THEN sent_at
+                                WHEN tdd_attempt > 0 OR mls_rejected THEN updated_at ELSE created_at END
                            < now() - make_interval(secs => $1)
                     UNION
                     SELECT id FROM documents
@@ -154,6 +155,11 @@ pub async fn queue(db: &PgPool, fta_deadline: std::time::Duration, mls_deadline:
                     SELECT id FROM documents
                      WHERE direction = 'outbound' AND NOT report_only AND state = 'sent'
                        AND NOT sandbox AND positive_mls_expected AND lower(receiver) LIKE '0235:%'
+                       AND coalesce(sent_at, created_at) < now() - make_interval(secs => $2)
+                    UNION
+                    SELECT id FROM documents
+                     WHERE direction = 'outbound' AND NOT report_only AND state = 'sent'
+                       AND NOT sandbox AND positive_mls_expected AND receiver LIKE '0248:%' AND sender LIKE '0248:%'
                        AND coalesce(sent_at, created_at) < now() - make_interval(secs => $2)
                     UNION
                     SELECT id FROM documents

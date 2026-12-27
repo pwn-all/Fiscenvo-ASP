@@ -243,7 +243,8 @@ pub fn config(ap_cert: &str, ap_key: &str, as4_endpoint: &str, directory_path: &
         sml_api_url: None,
         sml_test_ca_pem: None,
         sml_smp_id: None,
-        fta_c5_participant: Some("0242:000773".into()),
+        om_smp_api_url: None,
+        c5: [("AE", "0242:000773".to_string())].into(),
         fta_reporting: true,
         enable_tdd_withdraw: true,
         report_only_endpoints: vec!["0235:9900000097".into(), "0235:9900000098".into(), "0235:9900000099".into()],
@@ -252,6 +253,7 @@ pub fn config(ap_cert: &str, ap_key: &str, as4_endpoint: &str, directory_path: &
         validator_url: None,
         specifications: vec![&fiscenvo_asp::spec::PINT_AE],
         country: "AE".into(),
+        iras: None,
         myinvois: None,
         allow_private_network: true,
         http_timeout: Duration::from_secs(20),
@@ -727,7 +729,7 @@ pub fn bis_invoice(n: u32, seller: &str, buyer: &str) -> String {
 pub async fn international() -> impl FnOnce(&mut Config) {
     let (l, url) = bind().await;
     let validate = |axum::extract::RawQuery(q): axum::extract::RawQuery, body: String| async move {
-        let q = q.unwrap_or_default();
+        let (q, body) = (q.unwrap_or_default(), body.replace("&#64;", "@"));
         let asked = url::form_urlencoded::parse(q.as_bytes()).find(|(k, _)| k == "customization");
         let named = match asked {
             Some((_, v)) if !body.contains(&format!("<cbc:CustomizationID>{v}</cbc:CustomizationID>")) => None,

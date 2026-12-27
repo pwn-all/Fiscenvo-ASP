@@ -154,6 +154,9 @@ pub(crate) enum CallData {
     Available(bool),
     /// The static base URI, for `document()` of strings.
     Base(Option<String>),
+    /// The timezone of `adjust-date(Time)-to-timezone`, in minutes, from its literal argument;
+    /// `None` takes the timezone away.
+    Timezone(Option<i16>),
     /// `xs:decimal` of an argument whose static type is `xs:integer`: Saxon-HE 12.10
     /// casts it with its up-casting converter, which strips the trailing zeros
     /// (`AtomicValue::upcast`), where the cast of an operand typed at run time keeps
@@ -1241,6 +1244,50 @@ fn filter_of(
 }
 
 /// A call to a built-in function, its arguments compiled.
+/// The timezone argument of `adjust-date(Time)-to-timezone`: `()`, or `xs:dayTimeDuration` of a
+/// literal in hours and minutes.
+fn timezone_argument(arg: &ast::Expr) -> Result<Option<i16>> {
+    let minutes = match arg {
+        ast::Expr::Sequence(items) if items.is_empty() => return Ok(None),
+        ast::Expr::FunctionCall { name, args }
+            if name.local.as_str() == "dayTimeDuration"
+                && name.namespace.as_deref() == Some(einvoice_xpath::XS_NAMESPACE) =>
+        {
+            match args.as_slice() {
+                [ast::Expr::Literal(ast::Literal::String(text))] => offset_minutes(text.trim()),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    match minutes {
+        Some(minutes) => Ok(Some(minutes)),
+        None => err(
+            ErrorCode::Unsupported,
+            "a timezone that is neither () nor a literal xs:dayTimeDuration within 14 hours",
+        ),
+    }
+}
+
+/// `PT4H`, `-PT3H30M`: minutes, at most 14 hours either way.
+fn offset_minutes(text: &str) -> Option<i16> {
+    let (sign, text) = text.strip_prefix('-').map_or((1, text), |rest| (-1, rest));
+    let time = text.strip_prefix("PT")?;
+    let (hours, rest) = time.split_once('H').unwrap_or(("0", time));
+    let minutes = if rest.is_empty() && time.ends_with('H') {
+        "0"
+    } else {
+        rest.strip_suffix('M')?
+    };
+    let number = |part: &str| {
+        part.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| part.parse::<i16>().ok())?
+    };
+    let total = number(hours)?.checked_mul(60)?.checked_add(number(minutes)?)?;
+    (total <= 14 * 60).then_some(sign * total)
+}
+
 fn builtin_call(
     builtin: Builtin,
     mut data: CallData,
@@ -2231,6 +2278,11 @@ impl Compiler<'_> {
             };
         };
         let data = self.call_data(builtin, args)?;
+        // The timezone is in `data`: durations are not values here.
+        let args = match data {
+            CallData::Timezone(_) => &args[..1],
+            _ => args,
+        };
         let mut compiled = Vec::with_capacity(args.len());
         let mut arg_props = Vec::with_capacity(args.len());
         for arg in args {
@@ -2292,6 +2344,9 @@ impl Compiler<'_> {
                 self.availability(builtin, args).map(CallData::Available)
             }
             Builtin::Document => Ok(CallData::Base(self.context.static_base_uri())),
+            Builtin::AdjustDate | Builtin::AdjustDateTime => {
+                timezone_argument(&args[1]).map(CallData::Timezone)
+            }
             _ => Ok(CallData::None),
         }
     }

@@ -13,6 +13,8 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::Caller;
+use crate::config::Stage;
+use crate::corner5;
 use crate::error::{ApiError, ApiResult, JsonBody, Params, RawBody};
 use crate::json_doc;
 use crate::myinvois::document::Hints;
@@ -252,7 +254,7 @@ async fn validate(
         Some(p) => p.xml.as_str(),
         None => xml_text(&body)?,
     };
-    let mut answer = match pipeline::check(&st, xml).await? {
+    let mut answer = match pipeline::check(&st, xml).await?.1 {
         Ok(u) => {
             let (s, r) = u.sender_receiver();
             // Another specification than PINT AE has no version here, and may have no UUID.
@@ -622,7 +624,7 @@ struct Cancellation {
     reason: String,
 }
 
-/// Has the tax authority cancel a document it validated.
+/// Has the tax authority cancel a document it validated, or takes back the report of one that the receiver refused.
 async fn cancel(
     State(st): State<AppState>,
     c: Caller,
@@ -634,7 +636,9 @@ async fn cancel(
     if !(1..=300).contains(&reason.chars().count()) || reason.chars().any(char::is_control) {
         return Err(ApiError::bad_request("reason is required: 1 to 300 characters, no control characters"));
     }
-    crate::myinvois::request_cancel(&st, c.client_id, id, reason).await?;
+    if !pipeline::cancel_refused(&st, c.client_id, id, reason).await? {
+        crate::myinvois::request_cancel(&st, c.client_id, id, reason).await?;
+    }
     Ok((StatusCode::ACCEPTED, Json(pipeline::view(&st, c.client_id, id, false).await?)).into_response())
 }
 
@@ -717,20 +721,57 @@ fn participant_specifications(
         let others = others.join(", ");
         return Err(ApiError::bad_request(format!("specifications: {} is not one of {others}", s.name)));
     }
+    // A country's own specification is for its participants, who exchange no other.
+    let own = corner5::of(value).and_then(|a| a.specification);
+    let foreign = |name: &str| corner5::AUTHORITIES.iter().any(|a| a.specification == Some(name));
+    if let Some(s) = asked.iter().find(|s| own.map_or(foreign(s.name), |own| own != s.name)) {
+        let what = own.map_or(format!("not {}", s.name), |own| format!("{own} only"));
+        return Err(ApiError::bad_request(format!(
+            "specifications: a participant of scheme {scheme} exchanges {what}"
+        )));
+    }
     Ok(asked.iter().map(|s| s.name.into()).collect())
 }
 
-/// Who clears a Malaysian participant's documents has to be said: an invoice that MyInvois never saw is none.
-pub(crate) fn tax_id(st: &AppState, malaysian: bool, sandbox: bool, given: Option<&str>) -> ApiResult<Option<String>> {
+/// For which taxpayer the authority gets a participant's documents from us, where it takes them from the service
+/// provider: a duty that nobody mentioned would be missed.
+pub(crate) fn tax_id(
+    st: &AppState,
+    identifier: &str,
+    country: &str,
+    specifications: &[String],
+    sandbox: bool,
+    given: Option<&str>,
+) -> ApiResult<Option<String>> {
     use crate::myinvois::{EXEMPT, valid_tax_id};
-    const WHAT: &str = "the participant's TIN at Malaysia's tax authority (TIN, or TIN:registration number), or `exempt` when its documents need no validation by MyInvois or get it elsewhere";
+    let has = |name: &str| specifications.iter().any(|s| s == name);
+    let (authority, connected, what) = match country {
+        "MY" if has("pint-my") => (
+            "MyInvois",
+            st.cfg.myinvois.is_some(),
+            "the participant's TIN at Malaysia's tax authority (TIN, or TIN:registration number), or `exempt` when its documents need no validation by MyInvois or get it elsewhere",
+        ),
+        "SG" if has("pint-sg") => (
+            "IRAS",
+            st.cfg.iras.is_some(),
+            "the participant's GST registration number, or `exempt` when IRAS asks for no data of its sales or gets it elsewhere",
+        ),
+        _ if given.is_none() => return Ok(None),
+        _ => {
+            return Err(ApiError::bad_request(
+                "tax_id is for a participant in Malaysia with pint-my or in Singapore with pint-sg",
+            ));
+        }
+    };
     match given.map(str::trim) {
-        None if malaysian && !sandbox => Err(ApiError::bad_request(format!("tax_id is required: {WHAT}"))),
+        None if !sandbox => Err(ApiError::bad_request(format!("tax_id is required: {what}"))),
         None => Ok(None),
-        Some(_) if !malaysian => Err(ApiError::bad_request("tax_id is for a participant in Malaysia with pint-my")),
-        Some(t) if !valid_tax_id(t) => Err(ApiError::bad_request(format!("tax_id is {WHAT}"))),
-        Some(t) if t != EXEMPT && !sandbox && st.cfg.myinvois.is_none() => {
-            Err(ApiError::bad_request("tax_id: this service is not connected to MyInvois; only `exempt` can be served"))
+        Some(t) if !valid_tax_id(t) => Err(ApiError::bad_request(format!("tax_id is {what}"))),
+        Some(t) if t != EXEMPT && !sandbox && !connected => Err(ApiError::bad_request(format!(
+            "tax_id: this service is not connected to {authority}; only `exempt` can be served"
+        ))),
+        Some(t) if t != EXEMPT && country == "SG" && !identifier.starts_with("0195:") => {
+            Err(ApiError::bad_request("tax_id: IRAS knows a seller by its UEN (identifier 0195:SGUEN…)"))
         }
         Some(t) => Ok(Some(t.to_string())),
     }
@@ -752,6 +793,15 @@ pub(crate) async fn create_participant(
     // An operator outside the UAE has its own country's companies as clients, unless they say otherwise.
     let country = p.country.or_else(|| (foreign && st.cfg.country != "AE").then(|| st.cfg.country.clone()));
     let specifications = participant_specifications(st, &value, country.as_deref(), p.specifications)?;
+    if st.cfg.stage == Stage::Production
+        && !sandbox
+        && let Some(a) = corner5::of(&value).filter(|a| !st.cfg.reports_to(a))
+    {
+        return Err(ApiError::bad_request(format!(
+            "this service does not report to the {} yet, as {value}'s documents require",
+            a.name
+        )));
+    }
     let name = p.name.trim();
     if name.is_empty() || name.len() > 300 || name.chars().any(char::is_control) {
         return Err(ApiError::bad_request("name is required: 1 to 300 bytes, no control characters"));
@@ -769,8 +819,7 @@ pub(crate) async fn create_participant(
     {
         return Err(ApiError::bad_request("country must be an ISO 3166-1 alpha-2 code"));
     }
-    let malaysian = specifications.iter().any(|s| s == "pint-my") && country == "MY";
-    let tax_id = tax_id(st, malaysian, sandbox, p.tax_id.as_deref())?;
+    let tax_id = tax_id(st, &value, &country, &specifications, sandbox, p.tax_id.as_deref())?;
     // Somebody else's verified participant: refused at once (unverified claims and sandbox participants do not
     // block anyone; a sandbox account may use any TIN).
     let taken: Option<(Uuid,)> = sqlx::query_as(
@@ -940,7 +989,9 @@ async fn lookup(State(st): State<AppState>, c: Caller, Params(q): Params<LookupQ
                     "certificate": { "subject": ep.cert.subject(), "issuer": ep.cert.issuer(),
                                      "serial": ep.cert.serial_decimal(), "not_before": at(from), "not_after": at(to) } })
         }
-        Err(SendError::Permanent(m)) => json!({ "participant": p.value, "reachable": false, "reason": m }),
+        Err(SendError::Permanent(m) | SendError::Unregistered(m)) => {
+            json!({ "participant": p.value, "reachable": false, "reason": m })
+        }
         Err(e) => {
             // The detail (resolver addresses, upstream errors) stays in our log.
             tracing::warn!(error = %e, participant = %p.value, "lookup");

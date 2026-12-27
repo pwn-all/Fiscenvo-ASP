@@ -71,6 +71,10 @@ async fn smp_lifecycle_and_participant_jobs() {
     );
     server.state.lock().unwrap().next = Some(Failure::Reply(200, envelope(&wrong)));
     assert!(command(&env, "sml-smp-read", &[IP]).await.unwrap_err().contains("SOAP"));
+    command(&env, "sml-address-register", &[]).await.unwrap();
+    command(&env, "sml-address-register", &[]).await.unwrap();
+    assert_eq!(server.state.lock().unwrap().owners["0242:000001"], "old");
+    command(&env, "sml-address-delete", &[]).await.unwrap();
     let (key, id) = pending(&env).await;
     env.run_jobs().await;
     status(&env, &key, &id, "registered", "registered in the SML").await;

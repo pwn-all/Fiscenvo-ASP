@@ -108,10 +108,10 @@ Everywhere: OpenPeppol membership, a service provider agreement with the country
 * Participants: `0230`.
 * The operator obtains or does:
   * MDEC's accreditation (a company of at least a year, paid-up capital, ISO/IEC 27001)
-  * an account at the Malaysian SMP: identifiers are registered there, not at your own SMP
+  * an account at the Malaysian SMP: you register identifiers there, not at your own SMP; the service sees when one is published
   * for MyInvois (MYINVOIS_CLIENT_ID): an ERP client id, every client's appointment of you as intermediary, a signing certificate of a licensed Malaysian CA
 * Not in this release:
-  * the interface of the Malaysian SMP (not public)
+  * registration at the Malaysian SMP from here (its interface is not public)
 
 ## Netherlands (`NL`)
 
@@ -135,17 +135,28 @@ Everywhere: OpenPeppol membership, a service provider agreement with the country
   * public bodies: the central SMP ELMA
   * a check of every organisation number in the Brønnøysund register
 
+## Oman (`OM`)
+
+* Specifications: `pint-om`. MLS: `ALWAYS_SEND`.
+* Participants: `0248` only.
+* The operator obtains or does:
+  * the OTA's accreditation: an Omani commercial registration with an IT activity, two years of operation, paid-up capital of OMR 6,000, ISO/IEC 27001, the Omani test suite
+  * the participant identifier of the OTA's corner 5, for OM_C5_PARTICIPANT (reports are mandatory from 2027-04-01 for annual supplies above OMR 5 million, from 2027-10-01 for the others)
+  * every client connects its account to you in the Fawtara portal: only then can the service register it at the OTA's SMP
+* Not in this release:
+  * the QR code and the seller's UUID of a consumer's receipt: your client's system makes them
+
 ## Singapore (`SG`)
 
 * Specifications: `pint-sg`. MLS: `ALWAYS_SEND`.
 * Participants: `0195`.
 * The operator obtains or does:
   * IMDA's accreditation, renewed yearly
-  * an account at the national SMP: identifiers are registered there, not at your own SMP
-  * access to the IRAS API (APEX key)
+  * an account at the national SMP: you register identifiers there, not at your own SMP; the service sees when one is published
+  * for IRAS (IRAS_REPORTING): an API key of APEX, IRAS's admission to its API, and every client's activation of the submission at the national SMP
 * Not in this release:
-  * the submission of invoice data to IRAS (GST InvoiceNow Requirement)
-  * the national SMP's API
+  * the data that IRAS wants beside the sales sent here over Peppol: purchases, sales to buyers outside Peppol, petty cash, and the correction of what IRAS refused
+  * registration at the national SMP from here (it has an API)
   * SG Peppol BIS Billing 3.0, Invoice Response, Advanced Ordering and Order Balance, which IMDA tests
 
 ## Slovakia (`SK`)
@@ -154,9 +165,9 @@ Everywhere: OpenPeppol membership, a service provider agreement with the country
 * Participants: `0245` only.
 * The operator obtains or does:
   * the Slovak accreditation as a digital postman: a company established in the EU, the Slovak testbed
+  * the participant identifier of the Financial Administration's corner 5, for SK_C5_PARTICIPANT (reports are mandatory from 2027-01-01)
 * Not in this release:
-  * Tax Data Documents to the Financial Administration (mandatory from 2027-01-01)
-  * the national SMP and its registration token
+  * registration at the national SMP from here (its interface and token are not public): you do it there, the service sees when an identifier is published
 
 ## Slovenia (`SI`)
 

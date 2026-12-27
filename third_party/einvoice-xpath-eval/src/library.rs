@@ -198,6 +198,8 @@ impl<'a> Run<'a> {
             Builtin::Last
             | Builtin::Position
             | Builtin::CurrentDateTime
+            | Builtin::AdjustDate
+            | Builtin::AdjustDateTime
             | Builtin::Current
             | Builtin::Document
             | Builtin::SystemProperty => self.context_function(function, args, data, ctx),
@@ -397,7 +399,7 @@ impl<'a> Run<'a> {
         })
     }
 
-    /// `last`, `position`, `current-dateTime`, `current`, `document`,
+    /// `last`, `position`, `current-dateTime`, `adjust-date(Time)-to-timezone`, `current`, `document`,
     /// `system-property`: functions of the context.
     #[inline]
     fn context_function<'s>(
@@ -414,6 +416,26 @@ impl<'a> Run<'a> {
                 atomic(integer(ctx.position))
             }
             Builtin::CurrentDateTime => atomic(AtomicValue::DateTime(self.dc.current_date_time)),
+            Builtin::AdjustDate | Builtin::AdjustDateTime => {
+                let target = if function == Builtin::AdjustDate {
+                    AtomicType::Date
+                } else {
+                    AtomicType::DateTime
+                };
+                let CallData::Timezone(timezone) = data else {
+                    return err(ErrorCode::Internal, "no timezone to adjust to");
+                };
+                match self.atomic_opt(&args[0], ctx, What::Argument(0, function.name()))? {
+                    None => empty(),
+                    Some(value) => atomic(match value.cast(target)? {
+                        AtomicValue::Date(date) => {
+                            AtomicValue::Date(date.to_date_time().adjusted(*timezone)?.date())
+                        }
+                        AtomicValue::DateTime(at) => AtomicValue::DateTime(at.adjusted(*timezone)?),
+                        other => other,
+                    }),
+                }
+            }
             Builtin::Current => once(self.current.clone().ok_or_else(|| {
                 Error::new(
                     ErrorCode::Xtde1360,

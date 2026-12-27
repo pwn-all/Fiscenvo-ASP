@@ -179,6 +179,9 @@ pub async fn manage(st: &AppState, create: bool, p: &Id) -> Result<&'static str,
         return Err((false, crate::sandbox::REFUSED.into()));
     }
     if st.cfg.sml_smp_id.is_none() {
+        if st.cfg.stage == crate::config::Stage::Production {
+            return Err((false, format!("{} is for our own SMP, which is not set up (SML_SMP_ID)", p.value)));
+        }
         return Ok(
             "SML registration is not configured (SML_SMP_ID, SMP_CERT_PATH, SMP_KEY_PATH); recorded locally only",
         );

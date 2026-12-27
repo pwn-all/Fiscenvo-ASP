@@ -1,0 +1,350 @@
+//! Singapore's submission to IRAS (`asp::iras`) against a stand-in that answers as "Invoice Data Submission API 2.0"
+//! documents it.
+mod common;
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+
+use axum::Router;
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use common::samples::SAMPLES;
+use common::*;
+use fiscenvo_asp::AppState;
+use fiscenvo_asp::config::{Config, Service};
+use fiscenvo_asp::fake_peer::FakePeer;
+use fiscenvo_asp::ubl::Kind;
+use peppol::cert::Credentials;
+use peppol::mls::Code;
+use peppol::sbdh;
+use peppol::testpki::self_signed;
+use reqwest::Method as M;
+use serde_json::{Value, json};
+
+#[derive(Default)]
+struct Authority {
+    /// The envelopes it has, by sender and transmission.
+    kept: Vec<((String, String), String)>,
+    /// What the next submissions run into.
+    script: VecDeque<&'static str>,
+    calls: Vec<&'static str>,
+}
+
+type Iras = Arc<Mutex<Authority>>;
+
+fn answer(status: u16, body: Value) -> Response {
+    (StatusCode::from_u16(status).unwrap(), axum::Json(body)).into_response()
+}
+
+fn refusal(code: &str, description: &str) -> Response {
+    answer(
+        400,
+        json!({ "message": "Failed", "success": false, "progress": "Rejected", "errorCode": code,
+        "errors": [{ "id": code, "description": description }], "code": 400 }),
+    )
+}
+
+async fn submit(State(a): State<Iras>, headers: HeaderMap, body: String) -> Response {
+    let mut a = a.lock().unwrap();
+    a.calls.push("submit");
+    assert!(headers["keyid"] == "key" && headers["content-type"] == "application/xml;charset=utf-8");
+    let does = a.script.pop_front().unwrap_or("accept");
+    match does {
+        "401" => return answer(401, json!({ "message": "Unauthorised" })),
+        "503" => return answer(503, json!({})),
+        "refuse" => return refusal("IRASC5-008", "[IRASC5-008]-An Invoice MUST have a UUID value (BT-SG-003)."),
+        _ => {}
+    }
+    let (h, _) = sbdh::parse(&body).unwrap();
+    let key = (h.sender.value, h.instance_id);
+    if a.kept.iter().any(|(k, _)| *k == key) {
+        return refusal("DUPLICATE_RECORD", "The Instance identifier and Sender identifier MUST NOT be identical");
+    }
+    a.kept.push((key, body));
+    let id = format!("250108-s{:03}", a.kept.len());
+    match does {
+        // It has it, and the answer never arrives.
+        "lose" => answer(504, json!({})),
+        _ => answer(
+            200,
+            json!({ "message": "Acknowledged.", "success": true, "acknowledgementId": id,
+                          "progress": "ProcessingQueue", "code": 200 }),
+        ),
+    }
+}
+
+async fn status(State(a): State<Iras>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let mut a = a.lock().unwrap();
+    a.calls.push("status");
+    let key = (q["senderId"].clone(), q["transmissionId"].clone());
+    match a.kept.iter().position(|(k, _)| *k == key) {
+        Some(n) => answer(
+            200,
+            json!({ "success": true, "documents": [{ "status": "Processing", "acknowledgementId": format!("250108-s{:03}", n + 1) }] }),
+        ),
+        None => answer(404, json!({ "success": false, "errorCode": "NO_RECORD" })),
+    }
+}
+
+struct World {
+    env: Env,
+    c3: FakePeer,
+    iras: Iras,
+    key: String,
+}
+
+/// A Singaporean seller whose sales go to IRAS, and its buyer at another access point.
+async fn world(schema: &str) -> Option<World> {
+    let (cert, key) = self_signed("POP000333");
+    let c3 = FakePeer::new(Credentials::from_pem(&cert, &key).unwrap(), None);
+    let (l, url) = bind().await;
+    serve(l, c3.clone().router());
+    let iras = Iras::default();
+    let (l, api) = bind().await;
+    let routes = Router::new().route("/v1/submit", post(submit)).route("/v1/status", get(status));
+    serve(l, routes.with_state(iras.clone()));
+    let international = international().await;
+    let env = setup_with(schema, |c| {
+        international(c);
+        c.country = "SG".into();
+        c.specifications = fiscenvo_asp::spec::parse_list(["pint-sg"].into_iter()).unwrap();
+        c.iras = Some(fiscenvo_asp::iras::Connection { api, key: "key".into() });
+        let fiscenvo_asp::config::Directory::Static { path } = &c.directory else { unreachable!() };
+        let mut peers: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        peers[buyer()] = json!({ "url": format!("{url}/as4"), "cert_pem": cert });
+        std::fs::write(path, peers.to_string()).unwrap();
+    })
+    .await?;
+    let (_, key) = env.client("Lion", ALL).await;
+    let body = json!({ "identifier": seller(), "name": "n", "tax_id": "M90367395P" });
+    let (code, v) = env.pcall(&key, M::POST, "/v1/participants", body).await;
+    assert_eq!((code, v["country"].as_str(), v["tax_id"].as_str()), (201, Some("SG"), Some("M90367395P")), "{v}");
+    sqlx::query("UPDATE participants SET status = 'registered'").execute(&env.st.db).await.unwrap();
+    Some(World { env, c3, iras, key })
+}
+
+fn sample() -> &'static samples::Sample {
+    SAMPLES.iter().find(|s| s.spec == "pint-sg").unwrap()
+}
+
+fn seller() -> &'static str {
+    sample().seller.endpoint
+}
+
+fn buyer() -> &'static str {
+    sample().buyer.endpoint
+}
+
+fn sale(n: u32) -> String {
+    sample().document(Kind::Invoice, n).unwrap()
+}
+
+impl World {
+    async fn accepted(&self, xml: &str) -> String {
+        let (code, v) = self.env.submit(&self.key, xml, None).await;
+        assert_eq!(code, 202, "{v}");
+        v["id"].as_str().unwrap().into()
+    }
+
+    async fn reaches(&self, id: &str, state: &str, fta: &str) -> Value {
+        self.env
+            .until(&format!("{state}, {fta}"), async || {
+                let d = self.env.doc(&self.key, id).await;
+                d["state"] == state && d["fta_state"] == fta
+            })
+            .await;
+        self.env.doc(&self.key, id).await
+    }
+
+    fn next(&self, script: &[&'static str]) {
+        self.iras.lock().unwrap().script.extend(script);
+    }
+
+    fn kept(&self) -> usize {
+        self.iras.lock().unwrap().kept.len()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn iras_gets_the_envelope_the_receiver_signed_for() {
+    let w = need_db!(world("iras_sale").await);
+    let id = w.accepted(&sale(1)).await;
+    let d = w.reaches(&id, "sent", "accepted").await;
+    assert!(d["events"].to_string().contains("acknowledged by IRAS: 250108-s001"), "{d}");
+    let (theirs, receivers) = (w.iras.lock().unwrap().kept[0].1.clone(), w.c3.received.lock().unwrap()[0].clone());
+    assert_eq!(theirs, receivers);
+
+    // The key is wrong, IRAS is down, the answer is lost: one submission, and its acknowledgement in the end.
+    w.next(&["401", "503", "lose"]);
+    let id = w.accepted(&sale(2)).await;
+    let d = w.reaches(&id, "sent", "accepted").await;
+    assert!(d["events"].to_string().contains("acknowledged by IRAS: 250108-s002"), "{d}");
+    assert_eq!((w.kept(), w.iras.lock().unwrap().calls.last()), (2, Some(&"status")));
+
+    // What IRAS refuses is with the buyer all the same.
+    w.next(&["refuse"]);
+    let id = w.accepted(&sale(3)).await;
+    let d = w.reaches(&id, "sent", "rejected").await;
+    assert!(d["events"].to_string().contains("IRASC5-008"), "{d}");
+
+    // Attempts that ran out are the operator's to repeat.
+    w.next(&["503"; 40]);
+    let id = w.accepted(&sale(4)).await;
+    w.reaches(&id, "sent", "failed").await;
+    fiscenvo_asp::cli::command(&w.env.st, "document-retry", std::slice::from_ref(&id)).await.unwrap();
+    w.reaches(&id, "sent", "accepted").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn iras_gets_nothing_that_was_not_delivered_and_the_correction_of_what_was_refused() {
+    let w = need_db!(world("iras_order").await);
+    let nowhere = w.accepted(&sale(1).replace("SGUEN53012345D", "SGUEN53012345E")).await;
+    w.reaches(&nowhere, "failed", "pending").await;
+    assert!(w.iras.lock().unwrap().calls.is_empty());
+
+    let first = w.accepted(&sale(2)).await;
+    w.reaches(&first, "sent", "accepted").await;
+    let sbdh_id = w.iras.lock().unwrap().kept[0].0.1.clone();
+    let (h, xml) = mls_message("000333", &sbdh_id, Code::Rejected);
+    assert_eq!(w.env.as4_send(&w.c3.creds, &h, &xml, &new_message_id()).await.0, 200);
+    w.reaches(&first, "failed", "accepted").await;
+    assert_eq!(w.env.count("SELECT count(*) FROM jobs WHERE kind = 'report_withdraw'").await, 0);
+    // The same number and UUID: IRAS takes the last one.
+    let second = w.accepted(&sale(2).replace("Street 1", "Street 2")).await;
+    w.reaches(&second, "sent", "accepted").await;
+    assert_eq!((w.kept(), w.env.doc(&w.key, &first).await["state"].as_str()), (2, Some("rejected")));
+
+    // A sale of another UUID would be another one to IRAS, and one that is on its way there could arrive last.
+    let third = w.accepted(&sale(4)).await;
+    w.reaches(&third, "sent", "accepted").await;
+    refuse(&w, &third).await;
+    let uuid = w.env.doc(&w.key, &third).await["uuid"].as_str().unwrap().to_string();
+    let other = sale(4).replace(&uuid, "9c5b94b1-35ad-49bb-b118-8e8fc24abf80");
+    conflict(&w, &other, &format!("has to keep its UUID {uuid}")).await;
+    sqlx::query("UPDATE jobs SET done_at = NULL, locked_until = now() + interval '1 minute' WHERE kind = 'iras' AND ref_id = $1::uuid")
+        .bind(&third)
+        .execute(&w.env.st.db)
+        .await
+        .unwrap();
+    conflict(&w, &sale(4), "not recorded yet").await;
+    // One that waits is not sent any more: its correction is.
+    sqlx::query("UPDATE jobs SET locked_until = NULL WHERE kind = 'iras' AND done_at IS NULL")
+        .execute(&w.env.st.db)
+        .await
+        .unwrap();
+    let corrected = w.accepted(&sale(4)).await;
+    w.reaches(&corrected, "sent", "accepted").await;
+    assert_eq!(w.kept(), 4);
+
+    // Refused by the buyer's access point, and IRAS cannot be reached: the operator may still send it.
+    w.next(&["503"; 40]);
+    let late = w.accepted(&sale(5)).await;
+    w.reaches(&late, "sent", "failed").await;
+    refuse(&w, &late).await;
+    fiscenvo_asp::cli::command(&w.env.st, "document-retry", std::slice::from_ref(&late)).await.unwrap();
+    w.reaches(&late, "failed", "accepted").await;
+
+    // The seller knows which sales IRAS wants.
+    let (code, v) = submit_as(&w, "?iras=false", &sale(6)).await;
+    assert_eq!(code, 202, "{v}");
+    w.reaches(v["id"].as_str().unwrap(), "sent", "not_required").await;
+
+    // Its data goes nowhere once it is not activated any more.
+    w.next(&["503"]);
+    let id = w.accepted(&sale(7)).await;
+    w.env
+        .until("waits", async || {
+            w.env.count("SELECT count(*) FROM jobs WHERE kind = 'iras' AND done_at IS NULL AND attempts = 1").await == 1
+        })
+        .await;
+    fiscenvo_asp::cli::command(&w.env.st, "participant-tax-id", &[participant(&w).await, "exempt".into()])
+        .await
+        .unwrap();
+    let d = w.reaches(&id, "sent", "failed").await;
+    assert!(d.to_string().contains("no longer for IRAS"), "{d}");
+    assert_eq!(w.kept(), 5);
+
+    // Nothing is due for an exempt seller.
+    fiscenvo_asp::cli::command(&w.env.st, "participant-tax-id", &[participant(&w).await, "exempt".into()])
+        .await
+        .unwrap();
+    let id = w.accepted(&sale(3)).await;
+    w.reaches(&id, "sent", "not_required").await;
+    assert_eq!(w.kept(), 5);
+}
+
+/// The buyer's access point refuses the document.
+async fn refuse(w: &World, id: &str) {
+    let sbdh: String = sqlx::query_scalar("SELECT sbdh_instance_id FROM documents WHERE id = $1::uuid")
+        .bind(id)
+        .fetch_one(&w.env.st.db)
+        .await
+        .unwrap();
+    let (h, xml) = mls_message("000333", &sbdh, Code::Rejected);
+    assert_eq!(w.env.as4_send(&w.c3.creds, &h, &xml, &new_message_id()).await.0, 200);
+}
+
+async fn submit_as(w: &World, query: &str, xml: &str) -> (u16, Value) {
+    let req = w.env.http.post(format!("{}/v1/documents{query}", w.env.api)).bearer_auth(&w.key);
+    let res = req.header("Content-Type", "application/xml").body(xml.to_string()).send().await.unwrap();
+    (res.status().as_u16(), res.json().await.unwrap())
+}
+
+async fn conflict(w: &World, xml: &str, why: &str) {
+    let (code, v) = submit_as(w, "", xml).await;
+    assert!(code == 409 && v.to_string().contains(why), "{code} {v}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_service_does_not_start_without_iras_while_sales_are_owed_to_it() {
+    let w = need_db!(world("iras_start").await);
+    let mut cfg = (*w.env.st.cfg).clone();
+    cfg.database_url = url_for("iras_start").unwrap().0;
+    cfg.validator_url = Some("http://127.0.0.1:9".into());
+    let start = async |cfg: &Config| AppState::connect(cfg.clone(), Service::Worker).await.err();
+    assert_eq!(start(&cfg).await, None);
+    cfg.iras = None;
+    assert!(start(&cfg).await.unwrap().contains("IRAS_REPORTING is not set"));
+    sqlx::query("UPDATE participants SET tax_id = 'exempt'").execute(&w.env.st.db).await.unwrap();
+    assert_eq!(start(&cfg).await, None);
+}
+
+async fn participant(w: &World) -> String {
+    sqlx::query_scalar("SELECT id::text FROM participants").fetch_one(&w.env.st.db).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_singaporean_participant_says_whether_iras_wants_its_sales() {
+    let mut env = need_db!(
+        setup_with("iras_participants", |c| {
+            c.country = "SG".into();
+            c.specifications = fiscenvo_asp::spec::parse_list(["pint-sg"].into_iter()).unwrap();
+            c.validator_url = Some("http://127.0.0.1:9".into());
+        })
+        .await
+    );
+    let (client, key) = env.client("Lion", ALL).await;
+    for (tax_id, mentions) in [
+        (json!(null), "tax_id is required: the participant's GST registration number"),
+        (json!("M9 1"), "tax_id is the participant's GST"),
+        (json!("M90367395P"), "not connected to IRAS"),
+    ] {
+        let body = json!({ "identifier": seller(), "name": "n", "tax_id": tax_id });
+        let (code, v) = env.pcall(&key, M::POST, "/v1/participants", body).await;
+        assert!(code == 400 && v.to_string().contains(mentions), "{code} {v}");
+    }
+    let body = json!({ "identifier": seller(), "name": "n", "tax_id": "exempt" });
+    assert_eq!(env.pcall(&key, M::POST, "/v1/participants", body).await.0, 201);
+    // A worker without the connection leaves the submissions to those that have it.
+    sqlx::query("INSERT INTO jobs (kind, ref_id, client_id, max_attempts) VALUES ('iras', gen_random_uuid(), $1, 1)")
+        .bind(client)
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    assert!(fiscenvo_asp::jobs::claim(&env.st, 9).await.unwrap().is_empty());
+    let iras = Some(fiscenvo_asp::iras::Connection { api: String::new(), key: String::new() });
+    env.st.cfg = Arc::new(fiscenvo_asp::config::Config { iras, ..(*env.st.cfg).clone() });
+    assert_eq!(fiscenvo_asp::jobs::claim(&env.st, 9).await.unwrap().len(), 1);
+}

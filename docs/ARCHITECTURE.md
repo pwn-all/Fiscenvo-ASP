@@ -299,10 +299,10 @@ the cases the current release refuses for ibr-co-14).
    this process (`asp::rules`) by the Rust engine of `third_party/` (MIT, with patches that are described there), after the
    same UBL structure check. The files are those of [phive-rules](https://github.com/phax/phive-rules), pinned by SHA-256.
    What stands behind it:
-   * `scripts/compare-rules.py` compares each of the 74 rule files in use with the publisher's own of the same release:
+   * `scripts/compare-rules.py` compares each of the 82 rule files in use with the publisher's own of the same release:
      every assertion's context, severity, test and text, and every helper definition. Run it when a release is added.
    * `crates/asp/tests/official_rules.rs` (`make official`) compares the engine with Saxon-HE on the same stylesheets:
-     for each specification and release a valid document and every one-step damage of it, 42,370 documents and 973
+     for each specification and release a valid document and every one-step damage of it, 47,318 documents and 1,087
      different rules on 2026-12-27, no difference; and exchanges documents of every specification end to end.
    * Rules that stop with a type error on a document of a valid structure (Saxon-HE does too) refuse it
      (`asp-rules`); a failure of the engine itself is no verdict (`503`).
@@ -366,13 +366,29 @@ sends the same bytes, after a search for what MyInvois itself tells a duplicate 
 
 `fta_state`: `pending` → `reported` (AS4 receipt from corner 5, official SPIS `0242:000773`) → `accepted` | `rejected`
 (corner 5's MLS for the TDD's SBDH instance id) | `withdrawn` (after a Withdraw TDD `TDT-006=W` is confirmed by corner
-5) | `failed`; `not_required` for documents of another specification, rejected submissions, international
+5) | `failed`; `not_required` for documents of a country without such reports, rejected submissions, international
 (non-`0235:*`) inbound senders (SA 1.0.5 §8, EIA 1.0.0 §5.4), outbound documents rejected by C3 before TDD submission,
 and when reporting is off. Every TDD sent to corner 5 sets SBDH `MLS_TYPE=ALWAYS_SEND` and dynamic `TDT-011` (`D`
 domestic, `IP` cross-border Peppol, `INP` predefined/report-only). When C3 rejects an outbound document after its TDD
 was submitted, C2 automatically queues a Withdraw TDD (`TDT-006=W`) with a fresh SBDH `InstanceIdentifier`. When C5
 rejects a TDD (`fta_state=rejected`), `fiscenvo-asp document-retry` queues a Resubmit TDD (`TDT-006=R`) with a fresh
 SBDH `InstanceIdentifier` and a distinct transmission key.
+
+Oman and Slovakia (`asp::corner5`) use the same jobs, columns and states with a report of their own and these differences:
+what is exempt (`Authority::exempt`), the code that takes a report back (`D`), and what a refusal by C3 means. In Oman the report is
+withdrawn, as in the UAE. In Slovakia it stands (`report_stands`) until the client submits the corrected document under the
+same number, whose report is then an `R` with the `UUID` of the first (`tdd_uuid`), or cancels it. In both countries a
+withdrawal or replacement waits for corner 5's answer to the report before it, until `MLS_DEADLINE_MINUTES`: whatever corner 5
+processes last stands. Their reports take the
+fields over from the invoice as they are written there; the UAE's is built from the parsed invoice (`asp::tdd`).
+
+A participant of a country with an SMP of its own (`asp::national_smp`) never reaches our SMP's records in the SML: the
+`smp_register` job tells Oman's over its API, or looks the participant up in the network until it is published at our access
+point. While somebody has something to do first, the job is deferred and not counted as a failure.
+
+Singapore's IRAS (`asp::iras`) is no Peppol participant. The transaction that records the receiver's receipt queues an `iras` job; it
+sends the same envelope over HTTPS and gets the verdict in the answer. A lost answer makes no second submission: IRAS tells one by
+its sender and transmission id, both of which stay.
 
 Inbound (we are corner 3; the TDDs below only for a UAE `0235:*` receiver, with `pint-ae` enabled): `received` → `validated` (for UAE `0235:*` senders, TDD role 02 with `TDT-011=D` is
 reported to corner 5; MLS `AP` once the client acknowledges, else `AB` after `MLS_GRACE_SECONDS`, default 300 s,

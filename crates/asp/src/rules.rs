@@ -141,6 +141,8 @@ pub fn releases(spec: &Spec, self_billed: bool) -> &'static [Release] {
         ("pint-my", true) => {
             pint! { "1.3.1" from NOW "pint-my/1.3.1/xslt/selfbilling"; "1.3.2" from Q4_PINT "pint-my/1.3.2/xslt/selfbilling"; }
         }
+        ("pint-om", false) => pint! { "1.0.1" from NOW "pint-om/1.0.1/billing"; },
+        ("pint-om", true) => pint! { "1.0.1" from NOW "pint-om/1.0.1/selfbilling"; },
         ("pint-aunz", false) => {
             pint! { "1.1.3" from NOW "pint-aunz/1.1.3/xslt/billing"; "1.1.4" from Q4_PINT "pint-aunz/1.1.4/xslt/billing"; }
         }
@@ -319,8 +321,8 @@ impl ResultObserver for Findings {
         self.depth += 1;
         if matches!(name.local.as_str(), "failed-assert" | "successful-report") {
             let get = |k: &str| attributes.iter().find(|(n, _)| n.local == k).map(|(_, v)| v.as_str());
-            // An unknown severity refuses: nothing else stands behind these rules.
-            let harmless = matches!(get("flag"), Some("warning" | "information"));
+            // An unknown severity refuses: nothing else stands behind these rules. PINT OM puts it into the role.
+            let harmless = matches!(get("flag").or(get("role")), Some("warning" | "information"));
             self.open = Some((self.depth, get("id").unwrap_or("?").to_string(), !harmless, String::new()));
         }
     }
@@ -428,6 +430,13 @@ mod tests {
             found(r#"<a><x id="F" flag="fatal">1</x><x id="F" flag="fatal">1</x><x id="N">1</x></a>"#),
             [one("F"), one("N")]
         );
+        // PINT OM reports its own version on every document, with a role and no flag.
+        let role = SHEET.replace("flag=", "role=");
+        let om = rules(&[(NOW, &role)]).0.remove(&("pint-sg", false)).unwrap().remove(0).1.remove(0);
+        let om = Rules(BTreeMap::from([(("pint-om", false), vec![(NOW, vec![om])])]));
+        let found_om =
+            om.check(spec("pint-om"), false, NOW, r#"<a><x flag="information">1</x><x id="F" flag="fatal">1</x></a>"#);
+        assert_eq!(found_om.unwrap().iter().map(|v| v.rule.as_str()).collect::<Vec<_>>(), ["F"]);
         // Rules that stop on the document refuse it, and what they found before stands.
         let stopped = found(r#"<a><x id="F" flag="fatal">1</x><x id="W" flag="warning">one</x></a>"#);
         assert_eq!(stopped.iter().map(|(rule, _)| rule.as_str()).collect::<Vec<_>>(), ["F", "asp-rules", "asp-rules"]);
@@ -452,6 +461,29 @@ mod tests {
             let found = r.check(spec("pint-sg"), false, day, r#"<x id="F" flag="fatal">1</x>"#).unwrap();
             assert_eq!(found[0].rule, expected, "{day}");
         }
+    }
+
+    /// What PINT OM needs of the engine: the day in another time zone.
+    #[test]
+    fn dates_move_to_another_time_zone() {
+        let sheet = r#"<xsl:stylesheet version="2.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xmlns:svrl="http://purl.oclc.org/dsdl/svrl" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+            <xsl:template match="/"><svrl:schematron-output><xsl:for-each select="//x"><svrl:failed-assert id="x" flag="fatal"><svrl:text>
+            <xsl:value-of select="adjust-date-to-timezone(xs:date(@d), ())"/><xsl:text> </xsl:text>
+            <xsl:value-of select="adjust-date-to-timezone(xs:date(@d), xs:dayTimeDuration('PT4H'))"/><xsl:text> </xsl:text>
+            <xsl:value-of select="adjust-date-to-timezone(xs:date(@d), xs:dayTimeDuration('-PT3H30M'))"/>
+            </svrl:text></svrl:failed-assert></xsl:for-each></svrl:schematron-output></xsl:template></xsl:stylesheet>"#;
+        let r = rules(&[(NOW, sheet)]);
+        for (date, expected) in [
+            ("2027-01-01", "2027-01-01 2027-01-01+04:00 2027-01-01-03:30"),
+            ("2027-01-01Z", "2027-01-01 2027-01-01+04:00 2026-12-31-03:30"),
+            ("2028-03-01+14:00", "2028-03-01 2028-02-29+04:00 2028-02-29-03:30"),
+            ("2026-12-31-12:00", "2026-12-31 2026-12-31+04:00 2026-12-31-03:30"),
+        ] {
+            let found = r.check(spec("pint-sg"), false, NOW, &format!("<a><x d=\"{date}\"/></a>")).unwrap();
+            assert_eq!(found[0].message, expected, "{date}");
+        }
+        let odd = sheet.replace("'PT4H'", "'PT15H'");
+        assert!(Executable::new(&einvoice_xslt::load(&odd).unwrap()).is_err());
     }
 
     #[test]

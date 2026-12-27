@@ -43,7 +43,7 @@ const fn bis(code: &'static str, name: &'static str, schemes: &'static [&'static
     }
 }
 
-pub static COUNTRIES: [Country; 22] = [
+pub static COUNTRIES: [Country; 23] = [
     Country {
         code: "AE",
         name: "United Arab Emirates",
@@ -114,10 +114,10 @@ pub static COUNTRIES: [Country; 22] = [
         specifications: &["pint-my"],
         operator: &[
             "MDEC's accreditation (a company of at least a year, paid-up capital, ISO/IEC 27001)",
-            "an account at the Malaysian SMP: identifiers are registered there, not at your own SMP",
+            "an account at the Malaysian SMP: you register identifiers there, not at your own SMP; the service sees when one is published",
             "for MyInvois (MYINVOIS_CLIENT_ID): an ERP client id, every client's appointment of you as intermediary, a signing certificate of a licensed Malaysian CA",
         ],
-        missing: &["the interface of the Malaysian SMP (not public)"],
+        missing: &["registration at the Malaysian SMP from here (its interface is not public)"],
         ..bis("MY", "Malaysia", &["0230"])
     },
     Country {
@@ -138,15 +138,26 @@ pub static COUNTRIES: [Country; 22] = [
         ..bis("NO", "Norway", &["0192"])
     },
     Country {
+        specifications: &["pint-om"],
+        only: true,
+        operator: &[
+            "the OTA's accreditation: an Omani commercial registration with an IT activity, two years of operation, paid-up capital of OMR 6,000, ISO/IEC 27001, the Omani test suite",
+            "the participant identifier of the OTA's corner 5, for OM_C5_PARTICIPANT (reports are mandatory from 2027-04-01 for annual supplies above OMR 5 million, from 2027-10-01 for the others)",
+            "every client connects its account to you in the Fawtara portal: only then can the service register it at the OTA's SMP",
+        ],
+        missing: &["the QR code and the seller's UUID of a consumer's receipt: your client's system makes them"],
+        ..bis("OM", "Oman", &["0248"])
+    },
+    Country {
         specifications: &["pint-sg"],
         operator: &[
             "IMDA's accreditation, renewed yearly",
-            "an account at the national SMP: identifiers are registered there, not at your own SMP",
-            "access to the IRAS API (APEX key)",
+            "an account at the national SMP: you register identifiers there, not at your own SMP; the service sees when one is published",
+            "for IRAS (IRAS_REPORTING): an API key of APEX, IRAS's admission to its API, and every client's activation of the submission at the national SMP",
         ],
         missing: &[
-            "the submission of invoice data to IRAS (GST InvoiceNow Requirement)",
-            "the national SMP's API",
+            "the data that IRAS wants beside the sales sent here over Peppol: purchases, sales to buyers outside Peppol, petty cash, and the correction of what IRAS refused",
+            "registration at the national SMP from here (it has an API)",
             "SG Peppol BIS Billing 3.0, Invoice Response, Advanced Ordering and Order Balance, which IMDA tests",
         ],
         ..bis("SG", "Singapore", &["0195"])
@@ -155,10 +166,10 @@ pub static COUNTRIES: [Country; 22] = [
         only: true,
         operator: &[
             "the Slovak accreditation as a digital postman: a company established in the EU, the Slovak testbed",
+            "the participant identifier of the Financial Administration's corner 5, for SK_C5_PARTICIPANT (reports are mandatory from 2027-01-01)",
         ],
         missing: &[
-            "Tax Data Documents to the Financial Administration (mandatory from 2027-01-01)",
-            "the national SMP and its registration token",
+            "registration at the national SMP from here (its interface and token are not public): you do it there, the service sees when an identifier is published",
         ],
         ..bis("SK", "Slovakia", &["0245"])
     },

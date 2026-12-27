@@ -308,6 +308,27 @@ impl Date {
             .compare(&other.to_date_time(), implicit_timezone)
     }
 
+    fn next(self) -> Option<Self> {
+        let (year, month, day) = if is_valid_date(self.year, self.month, self.day + 1) {
+            (self.year, self.month, self.day + 1)
+        } else if self.month < 12 {
+            (self.year, self.month + 1, 1)
+        } else {
+            (self.year.checked_add(1)?, 1, 1)
+        };
+        Some(Self { year, month, day, ..self })
+    }
+
+    fn previous(self) -> Option<Self> {
+        let (year, month) = match (self.day, self.month) {
+            (1, 1) => (self.year.checked_sub(1)?, 12),
+            (1, month) => (self.year, month - 1),
+            (day, _) => return Some(Self { day: day - 1, ..self }),
+        };
+        let day = (28..=31).rev().find(|day| is_valid_date(year, month, *day))?;
+        Some(Self { year, month, day, ..self })
+    }
+
     fn fmt_date(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.year < 0 {
             f.write_str("-")?;
@@ -611,6 +632,36 @@ impl DateTime {
             minute,
             second,
             nanosecond,
+        })
+    }
+
+    /// `fn:adjust-dateTime-to-timezone`: the same instant in another timezone (minutes). A value
+    /// without a timezone gets it, and `None` takes it away, with the local time unchanged.
+    ///
+    /// # Errors
+    ///
+    /// `FORG0001` for a timezone beyond ±14:00, `FODT0001` for a year out of range.
+    pub fn adjusted(self, timezone: Option<i16>) -> Result<Self> {
+        if timezone.is_some_and(|tz| tz.abs() > 14 * 60) {
+            return Err(XdmError::new(ErrorCode::Forg0001, "Timezone out of range"));
+        }
+        let shift = match (self.date.timezone, timezone) {
+            (Some(from), Some(to)) => i32::from(to) - i32::from(from),
+            _ => 0,
+        };
+        let minutes = i32::from(self.hour) * 60 + i32::from(self.minute) + shift;
+        let mut date = self.date;
+        for _ in 0..minutes.div_euclid(1440).unsigned_abs() {
+            date = if minutes < 0 { date.previous() } else { date.next() }
+                .ok_or_else(|| XdmError::new(ErrorCode::Fodt0001, "Year out of range"))?;
+        }
+        date.timezone = timezone;
+        let of_day = minutes.rem_euclid(1440);
+        Ok(Self {
+            date,
+            hour: u8::try_from(of_day / 60).unwrap_or(0),
+            minute: u8::try_from(of_day % 60).unwrap_or(0),
+            ..self
         })
     }
 

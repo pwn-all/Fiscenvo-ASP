@@ -177,7 +177,12 @@ pub fn check(scheme: &str, value: &str) -> Result<(), &'static str> {
             "a DIČ: 10 digits, divisible by 11",
         ),
         "0246" => (german_economic_id(&v), "DE and 9 digits, like DE123456789 or DE123456789-00001.HQ"),
-        "0248" => (after("OM", 10, any), "OM and 10 digits"),
+        // The last one may be an X (PINT OM 1.0.2, IBR-182-OM).
+        "0248" => (
+            after("OM", 10, any)
+                || v.strip_suffix('X').is_some_and(|v| v.strip_prefix("OM").is_some_and(|n| digits(n, 9).is_some())),
+            "OM and 10 digits, the last of which may be an X",
+        ),
         // The Schematron's format (BIS Billing 3.1.0, PEPPOL-COMMON-R056).
         "9944" => (
             v.strip_prefix("NL")
@@ -255,7 +260,7 @@ mod tests {
                 &["DE123456789", "DE123456789-00001", "DE123456789-00001.HQ", "DE123456789.HQ"],
                 &["123456789", "DE123456789-1", "DE123456789."],
             ),
-            ("0248", &["OM1100003554", "om1100003554"], &["1100003554", "OM110000355"]),
+            ("0248", &["OM1100003554", "om1100003554", "OM110000355X"], &["1100003554", "OM110000355", "OM11000035X"]),
             ("9944", &["NL123456789B01"], &["123456789B01", "NL123456789"]),
             ("9925", &["BE0202239951", "no rule in the list"], &[]),
         ] {

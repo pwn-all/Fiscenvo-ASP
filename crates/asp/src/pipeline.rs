@@ -2,15 +2,17 @@
 //! report beside it: pending → reported → accepted or rejected. Every change is an event (kept sealed) and a
 //! webhook.
 
+use std::borrow::Cow;
+
 use peppol::sbdh::{self, Header, Id};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::corner5;
 use crate::error::{ApiError, ApiResult};
 use crate::myinvois::document::Hints;
-use crate::spec::Spec;
 use crate::ubl::{self, Ubl, Violation};
 
 pub const OUTBOUND: &str = "outbound";
@@ -22,6 +24,8 @@ pub const JOB_SEND: (&str, i32) = ("send", 14);
 pub const JOB_CLEAR: (&str, i32) = ("clear", 40);
 pub const JOB_REPORT: (&str, i32) = ("report", 40);
 pub const JOB_REPORT_WITHDRAW: (&str, i32) = ("report_withdraw", 40);
+/// Singapore's report, over HTTPS (`iras`).
+pub const JOB_IRAS: (&str, i32) = ("iras", 40);
 pub const JOB_MLS: (&str, i32) = ("mls", 14);
 pub const JOB_WEBHOOK: (&str, i32) = ("webhook", 15);
 pub const JOB_SMP_REGISTER: (&str, i32) = ("smp_register", 12);
@@ -44,7 +48,7 @@ pub fn priority(kind: &str) -> i16 {
     match kind {
         "mls" | "sim_mls" => 0,
         "send" | "clear" => 1,
-        "report" | "report_withdraw" | "sim_fta" => 2,
+        "report" | "report_withdraw" | "iras" | "sim_fta" => 2,
         "webhook" | "smp_register" | "smp_delete" => 3,
         _ => 5,
     }
@@ -158,7 +162,9 @@ pub async fn transition_in_with(
                         || (receipt_accepts && cur == "accepted")
                         || (allow_withdraw_reject_override
                             && matches!(cur, "pending" | "reported" | "accepted" | "failed"))))
-                    || (*n == "withdrawn" && cur != "withdrawn"));
+                    || (*n == "withdrawn" && cur != "withdrawn")
+                    // A report that never went out, of a document that needs none any more.
+                    || (*n == "not_required" && cur == "failed"));
             rank(n) >= rank(cur) && !(rank(cur) == 4 && *n != cur && !overridden)
         })
         .map(str::to_string)
@@ -241,7 +247,7 @@ struct RetryRow {
     report_only: bool,
     state: String,
     fta_state: String,
-    mls_rejected: bool,
+    refused: bool,
     fta_mls_rejected: bool,
     tdd_withdraw_mls_rejected: bool,
     send_failed: bool,
@@ -256,6 +262,9 @@ struct RetryRow {
     uncleared: bool,
     tdd_attempt: i32,
     tdd_withdraw_attempt: i32,
+    pint_ae: bool,
+    iras: bool,
+    reporter: String,
     payload: Vec<u8>,
     tdd: Option<Vec<u8>>,
     tdd_instance_id: Option<String>,
@@ -271,15 +280,19 @@ pub async fn retry(st: &AppState, id: Uuid) -> Result<Vec<&'static str>, RetryEr
     Ok(retry_with(st, id, false).await?.queued)
 }
 
+/// `confirm_c5_missing`: corner 5 never answered and has no such report. Not in Oman, where a report without an answer
+/// must not be sent again (SA 1.0.5 §5.6, §6.6): there the authority repeats its answer.
 pub async fn retry_with(st: &AppState, id: Uuid, confirm_c5_missing: bool) -> Result<RetryOutcome, RetryError> {
     let mut tx = st.db.begin().await?;
     let mls_deadline_secs = st.cfg.cluster.mls_deadline.as_secs_f64();
     let row: Option<RetryRow> = sqlx::query_as(
-        "SELECT client_id, direction, report_only, state, fta_state, mls_rejected, fta_mls_rejected,
+        "SELECT client_id, direction, report_only, state, fta_state, mls_rejected OR report_stands AS refused, fta_mls_rejected,
                 tdd_withdraw_mls_rejected,
-                (direction = 'outbound' AND state = 'failed' AND NOT mls_rejected AND receipt IS NULL
+                (direction = 'outbound' AND state = 'failed' AND NOT (mls_rejected OR report_stands) AND receipt IS NULL
                   AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'send' AND ref_id = d.id AND done_at IS NULL)) AS send_failed,
-                (fta_state = 'failed' AND NOT fta_mls_rejected AND NOT mls_rejected AND tdd_receipt IS NULL
+                (fta_state = 'failed' AND NOT fta_mls_rejected AND tdd_receipt IS NULL
+                  AND (NOT mls_rejected OR tdd_uuid IS NOT NULL AND tdd_dispatched_at IS NULL OR starts_with(sender, '0195:'))
+                  AND NOT (direction = 'outbound' AND state = 'rejected')
                   AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'report' AND ref_id = d.id AND done_at IS NULL)) AS report_failed,
                 (direction = 'outbound' AND receipt IS NULL AND state NOT IN ('received', 'rejected')
                   AND EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = d.id AND transmission = 'document')) AS send_reconcile,
@@ -291,7 +304,7 @@ pub async fn retry_with(st: &AppState, id: Uuid, confirm_c5_missing: bool) -> Re
                          AND transmission = CASE WHEN d.tdd_attempt = 0 THEN 'tdd' ELSE 'tdd-r-' || d.tdd_attempt END
                   )) AS report_reconcile,
                 (((fta_state = 'rejected' AND fta_mls_rejected)
-                  OR ($3 AND fta_state = 'reported' AND tdd_receipt IS NOT NULL
+                  OR ($3 AND may.again AND fta_state = 'reported' AND tdd_receipt IS NOT NULL
                       AND coalesce(tdd_sent_at, created_at) < now() - make_interval(secs => $2)))
                   AND NOT mls_rejected
                   AND NOT (direction = 'outbound' AND state = 'rejected')
@@ -313,11 +326,11 @@ pub async fn retry_with(st: &AppState, id: Uuid, confirm_c5_missing: bool) -> Re
                   )) AS withdraw_reconcile,
                 (direction = 'outbound' AND mls_rejected
                   AND (tdd_withdraw_mls_rejected
-                       OR ($3 AND fta_state = 'reported' AND tdd_withdraw_receipt IS NOT NULL
+                       OR ($3 AND may.again AND fta_state = 'reported' AND tdd_withdraw_receipt IS NOT NULL
                            AND coalesce(tdd_withdraw_sent_at, created_at) < now() - make_interval(secs => $2)))
                   AND fta_state NOT IN ('not_required', 'withdrawn')
                   AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'report_withdraw' AND ref_id = d.id AND done_at IS NULL)) AS withdraw_resubmit,
-                (NOT $3 AND fta_state = 'reported' AND (
+                (NOT $3 AND may.again AND fta_state = 'reported' AND (
                     (tdd_receipt IS NOT NULL AND NOT mls_rejected
                      AND NOT (direction = 'outbound' AND state = 'rejected')
                      AND coalesce(tdd_sent_at, created_at) < now() - make_interval(secs => $2)
@@ -329,11 +342,13 @@ pub async fn retry_with(st: &AppState, id: Uuid, confirm_c5_missing: bool) -> Re
                      AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'report_withdraw' AND ref_id = d.id AND done_at IS NULL))
                 )) AS overdue_needs_confirm,
                 EXISTS (SELECT 1 FROM clearances c WHERE c.document_id = d.id AND c.state IN ('queued', 'submitted')) AS uncleared,
-                tdd_attempt, tdd_withdraw_attempt,
+                tdd_attempt, tdd_withdraw_attempt, doctype LIKE '%@ae-1%' AS pint_ae, starts_with(sender, '0195:') AS iras,
+                CASE direction WHEN 'outbound' THEN sender ELSE receiver END AS reporter,
                 payload,
                 tdd, tdd_instance_id, tdd_receipt, tdd_peer_ap,
                 tdd_withdraw, tdd_withdraw_instance_id, tdd_withdraw_receipt, tdd_withdraw_peer_ap
-         FROM documents d WHERE id = $1 FOR UPDATE",
+         FROM documents d, LATERAL (SELECT NOT starts_with(CASE direction WHEN 'outbound' THEN sender ELSE receiver END, '0248:') AS again) may
+         WHERE id = $1 FOR UPDATE OF d",
     )
     .bind(id)
     .bind(mls_deadline_secs)
@@ -346,7 +361,7 @@ pub async fn retry_with(st: &AppState, id: Uuid, confirm_c5_missing: bool) -> Re
         report_only,
         mut state,
         fta_state: mut fta,
-        mls_rejected,
+        refused,
         fta_mls_rejected,
         tdd_withdraw_mls_rejected,
         send_failed,
@@ -361,6 +376,9 @@ pub async fn retry_with(st: &AppState, id: Uuid, confirm_c5_missing: bool) -> Re
         uncleared,
         tdd_attempt,
         tdd_withdraw_attempt,
+        pint_ae,
+        iras,
+        reporter,
         payload: payload_blob,
         tdd: old_tdd,
         tdd_instance_id: old_tdd_instance_id,
@@ -374,12 +392,12 @@ pub async fn retry_with(st: &AppState, id: Uuid, confirm_c5_missing: bool) -> Re
     else {
         return Ok(RetryOutcome { queued: vec![], needs_c5_confirmation: false });
     };
-    // Without PINT AE nobody would take a report job (`jobs::job_kinds`): only the sending is retried.
-    let uae = st.cfg.specifications.contains(&&crate::spec::PINT_AE);
+    // Without its authority nobody would take a report job here: only the sending is retried.
+    let reports = st.cfg.authority(&reporter).is_some() || iras;
     let [report_failed, report_reconcile, report_resubmit, withdraw_failed, withdraw_reconcile, withdraw_resubmit] =
         [report_failed, report_reconcile, report_resubmit, withdraw_failed, withdraw_reconcile, withdraw_resubmit]
-            .map(|due| due && uae);
-    let overdue_needs_confirm = overdue_needs_confirm && uae;
+            .map(|due| due && reports);
+    let overdue_needs_confirm = overdue_needs_confirm && reports;
     let mut queued = vec![];
     for (job, failed, reconcile, label, reset_sql) in [
         (
@@ -390,7 +408,7 @@ pub async fn retry_with(st: &AppState, id: Uuid, confirm_c5_missing: bool) -> Re
             "UPDATE documents SET state = 'validated', updated_at = now() WHERE id = $1 RETURNING state, fta_state",
         ),
         (
-            JOB_REPORT,
+            if iras { JOB_IRAS } else { JOB_REPORT },
             report_failed,
             report_reconcile,
             "fta_pending",
@@ -407,8 +425,8 @@ pub async fn retry_with(st: &AppState, id: Uuid, confirm_c5_missing: bool) -> Re
         if !failed && !reconcile {
             continue;
         }
-        let need_reset = (matches!(job.0, "send" | "clear") && (failed || (state == "failed" && !mls_rejected)))
-            || (job.0 == "report" && (failed || (fta == "failed" && !fta_mls_rejected)))
+        let need_reset = (matches!(job.0, "send" | "clear") && (failed || (state == "failed" && !refused)))
+            || (matches!(job.0, "report" | "iras") && (failed || (fta == "failed" && !fta_mls_rejected)))
             || (job.0 == "report_withdraw" && fta == "failed");
         if need_reset {
             (state, fta) = sqlx::query_as(reset_sql).bind(id).fetch_one(&mut *tx).await?;
@@ -450,10 +468,13 @@ pub async fn retry_with(st: &AppState, id: Uuid, confirm_c5_missing: bool) -> Re
             .get_string(&st.vault, &format!("doc:{id}:payload"), &payload_blob)
             .await
             .map_err(|e| RetryError::Blob(e.to_string()))?;
-        tokio::task::spawn_blocking(move || crate::tdd::validate_resubmit_payload(&payload_xml))
-            .await
-            .map_err(|e| RetryError::InvalidResubmit(format!("internal error validating payload: {e}")))?
-            .map_err(RetryError::InvalidResubmit)?;
+        // Elsewhere only a document that satisfied the rules is reported at all.
+        if pint_ae {
+            tokio::task::spawn_blocking(move || crate::tdd::validate_resubmit_payload(&payload_xml))
+                .await
+                .map_err(|e| RetryError::InvalidResubmit(format!("internal error validating payload: {e}")))?
+                .map_err(RetryError::InvalidResubmit)?;
+        }
         // Ensure prior attempt XML and receipt (if any) are preserved immutably in tdd_attempts
         // (never delete blobs before retain_until per UAE PASR Annexure Item 5).
         if let (Some(xml_blob), Some(inst)) = (old_tdd.as_ref(), old_tdd_instance_id.as_ref()) {
@@ -868,8 +889,19 @@ pub async fn refuse_in(conn: &mut Conn, st: &AppState, id: Uuid, found: &[Violat
 }
 
 /// The checks of a submission (POST /v1/documents and POST /v1/validate): the profile, then our endpoint policy.
-pub async fn check(st: &AppState, xml: &str) -> ApiResult<Result<Ubl, Vec<Violation>>> {
-    let checked = validate(st, xml).await.map_err(|Unavailable(e)| {
+/// With the document as it goes out: an Omani one gets the UUID its country computes ([`corner5::omani_uuid`]).
+pub async fn check<'a>(st: &AppState, xml: &'a str) -> ApiResult<(Cow<'a, str>, Result<Ubl, Vec<Violation>>)> {
+    let mut xml = Cow::Borrowed(xml);
+    let mut wrong = None;
+    if st.cfg.specifications.iter().any(|s| s.name == "pint-om") {
+        let owned = xml.to_string();
+        match tokio::task::spawn_blocking(move || corner5::omani_uuid(&owned)).await.map_err(ApiError::internal)? {
+            Some(Ok(completed)) => xml = Cow::Owned(completed),
+            Some(Err(v)) => wrong = Some(vec![v]),
+            None => {}
+        }
+    }
+    let checked = validate(st, &xml).await.map_err(|Unavailable(e)| {
         tracing::warn!(error = %e, "validation service unavailable");
         ApiError::new(
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -879,7 +911,8 @@ pub async fn check(st: &AppState, xml: &str) -> ApiResult<Result<Ubl, Vec<Violat
     })?;
     // A PINT-conformant endpoint need not be a participant we can send as or to.
     // Keep the local endpoint policy separate from the profile's scheme checks.
-    Ok(checked.and_then(|u| ubl::submission_endpoints(&u).map(|()| u).map_err(|v| vec![v])))
+    let checked = checked.and_then(|u| ubl::submission_endpoints(&u).map(|()| u).map_err(|v| vec![v]));
+    Ok((xml, checked.and_then(|u| wrong.map_or(Ok(u), Err))))
 }
 
 /// POST /v1/documents: a PINT AE invoice or credit note from a client's software. Stored with its events and
@@ -922,7 +955,7 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
         }
         return Err(crate::sandbox::refuse(st, client).await);
     }
-    let mut checked = check(st, xml).await?;
+    let (xml, mut checked) = check(st, xml).await?;
     let (sender, receiver, doctype, process) = match &checked {
         Ok(u) => {
             let (s, r) = u.sender_receiver();
@@ -937,6 +970,7 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
     };
     let mut sender_country = None;
     let mut clearance = None;
+    let mut iras = false;
     if let Some(spec) = checked.as_ref().ok().and_then(Ubl::spec) {
         // A client may only send as a participant it registered, verified and in the SML (a sandbox account: one
         // of its sandbox participants), and in a specification of that participant.
@@ -955,8 +989,16 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
                 "{sender} is not a registered participant of this account{of} (POST /v1/participants, then the operator's verification)"
             )));
         };
+        let taxed = matches!((country.as_str(), spec.name), ("MY", "pint-my") | ("SG", "pint-sg"));
+        if taxed && !sandbox && tax_id.is_none() {
+            return Err(ApiError::forbidden(format!(
+                "{sender} was registered without a tax_id: the operator has to say which one its tax authority knows, or `exempt` (fiscenvo-asp participant-tax-id)"
+            )));
+        }
         sender_country = Some(country);
-        if let Some(tax_id) = tax_id.filter(|t| t != crate::myinvois::EXEMPT && spec.name == "pint-my") {
+        let tax_id = tax_id.filter(|t| taxed && t != crate::myinvois::EXEMPT);
+        iras = tax_id.is_some() && spec.name == "pint-sg" && !sandbox && hints.iras != Some(false);
+        if let Some(tax_id) = tax_id.filter(|_| spec.name == "pint-my") {
             let (xml, hints) = (xml.to_string(), hints.clone());
             let now = time::OffsetDateTime::now_utc();
             let built = tokio::task::spawn_blocking(move || {
@@ -973,16 +1015,31 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
         Err(v) => describe(v.clone()).await,
         Ok(_) => Value::Null,
     };
-    // The FTA's rules (the report, report-only buyers, the 14 Business Days) are PINT AE's.
-    let uae = checked.as_ref().ok().and_then(Ubl::spec).is_some_and(Spec::is_uae);
-    let report_only =
-        (uae || clearance.is_some()) && st.cfg.report_only_endpoints.iter().any(|e| e.eq_ignore_ascii_case(&receiver));
     let id = Uuid::new_v4();
     let u = checked.as_ref().ok();
+    // The authority of the issuer's country, if it gets reports.
+    let authority = u.and_then(|_| st.cfg.authority(&sender));
+    let uae = authority.is_some_and(|a| a.country == "AE");
+    let exempt = authority.map(|a| {
+        a.exempt(&corner5::Facts {
+            outbound: true,
+            sender: &sender,
+            receiver: &receiver,
+            valid: true,
+            seller_vat: u.is_some_and(|u| u.seller.vat_id.is_some()),
+        })
+    });
+    let reported = exempt == Some(None) && st.cfg.fta_reporting;
+    // Another authority's substitute identifiers mean nothing to this one; and what nobody gets a report of is sent.
+    let stands_in = |a: &corner5::Authority| {
+        corner5::of(&receiver).is_none_or(|b| b == a || !b.report_only.contains(&receiver.as_str()))
+    };
+    let report_only = (exempt == Some(None) && authority.is_some_and(stands_in) || clearance.is_some())
+        && st.cfg.report_only_endpoints.iter().any(|e| e.eq_ignore_ascii_case(&receiver));
     // Final from the first event on for a document of another specification. A refused one is never reported either:
     // where only PINT AE is exchanged its first event says `pending` all the same, as it always did.
     let pint_ae_only = st.cfg.specifications.iter().all(|s| s.is_uae());
-    let fta_state = if uae || u.is_none() && pint_ae_only { "pending" } else { "not_required" };
+    let fta_state = if authority.is_some() || iras || u.is_none() && pint_ae_only { "pending" } else { "not_required" };
     let kind = u.map(|u| match u.kind {
         ubl::Kind::Invoice => "invoice",
         ubl::Kind::CreditNote => "credit_note",
@@ -1013,18 +1070,36 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
             drop(tx);
             return Ok(Some(Err(crate::sandbox::refuse(st, client).await)));
         }
-        if let Some(u) = u
-            && let Err(e) = crate::sandbox::check_number_in(&mut tx, client, &sender, u).await
-        {
-            return Ok(Some(Err(e)));
+    }
+    let mut corrects = None;
+    if let Some(u) = u.filter(|_| !uae) {
+        let new = Correction {
+            id,
+            sandbox,
+            reported,
+            sender: &sender,
+            kind: kind.unwrap_or("unknown"),
+            number: &u.number,
+            uuid: &u.uuid,
+        };
+        match replace_refused_in(&mut tx, st, client, &new).await? {
+            Ok(old_report) => corrects = old_report,
+            Err(e) => return Ok(Some(Err(e))),
         }
     }
+    if sandbox
+        && let Some(u) = u
+        && let Err(e) = crate::sandbox::check_number_in(&mut tx, client, &sender, u).await
+    {
+        return Ok(Some(Err(e)));
+    }
+    // The UAE and Oman have every document of their own answered.
     let positive_mls_expected = !report_only
-        && ubl::is_uae(&receiver)
+        && corner5::of(&sender).is_some_and(|a| a.country != "SK" && a.has(&receiver))
         && st.cfg.mls_type.eq_ignore_ascii_case("ALWAYS_SEND");
     let inserted = sqlx::query(
-        "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, number, doc_uuid, issue_date, sender, receiver, doctype, process, idempotency_key, request_sha256, payload, sbdh_instance_id, retain_until, report_only, pint_version, sandbox, positive_mls_expected, sender_country)
-         VALUES ($1, $2, 'outbound', 'received', $20, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $21)",
+        "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, number, doc_uuid, issue_date, sender, receiver, doctype, process, idempotency_key, request_sha256, payload, sbdh_instance_id, retain_until, report_only, pint_version, sandbox, positive_mls_expected, sender_country, mls_type)
+         VALUES ($1, $2, 'outbound', 'received', $20, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $21, $22)",
     )
     .bind(id)
     .bind(client)
@@ -1051,6 +1126,7 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
     .bind(positive_mls_expected)
     .bind(fta_state)
     .bind(sender_country)
+    .bind(&st.cfg.mls_type)
     .execute(&mut *tx)
     .await;
     if let Err(e) = &inserted
@@ -1100,6 +1176,13 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
         )))));
     }
     inserted?;
+    if let Some(report) = corrects {
+        sqlx::query("UPDATE documents SET tdd_attempt = 1, tdd_uuid = $2 WHERE id = $1")
+            .bind(id)
+            .bind(report)
+            .execute(&mut *tx)
+            .await?;
+    }
     let now = Current { client_id: client, state: "received", fta_state, report_only };
     event_in(&mut tx, st, id, "received", &now, None).await?;
     match &checked {
@@ -1130,19 +1213,26 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
             }
             if let Some((tax_id, document)) = &clearance {
                 crate::myinvois::queue_in(&mut tx, st, id, tax_id, document).await?;
-            } else if report_only {
-                let note = "report-only receiver: reported to the FTA, not sent over Peppol";
-                transition_in(&mut tx, st, id, None, None, Some(note)).await?;
+            } else if let Some(a) = authority.filter(|_| report_only) {
+                let note = format!("report-only receiver: reported to the {}, not sent over Peppol", a.name);
+                transition_in(&mut tx, st, id, None, None, Some(&note)).await?;
             } else {
                 enqueue_in(&mut tx, JOB_SEND, id, 0).await?;
             }
-            if !uae {
-                transition_in(&mut tx, st, id, None, None, Some(NOT_FTA)).await?;
-            } else if st.cfg.fta_reporting {
-                enqueue_in(&mut tx, JOB_REPORT, id, 0).await?;
-            } else {
-                let note = "FTA reporting is turned off (FTA_REPORTING=off)";
-                transition_in(&mut tx, st, id, None, Some("not_required"), Some(note)).await?;
+            match exempt {
+                None if iras => {
+                    let note = "its data goes to IRAS once the receiver's access point has signed for it";
+                    transition_in(&mut tx, st, id, None, None, Some(note)).await?;
+                }
+                None if hints.iras == Some(false) => {
+                    transition_in(&mut tx, st, id, None, None, Some("not for IRAS, as its sender says")).await?;
+                }
+                None => transition_in(&mut tx, st, id, None, None, Some(NOT_REPORTED)).await?,
+                Some(None) if reported => enqueue_in(&mut tx, JOB_REPORT, id, 0).await?,
+                Some(why) => {
+                    let note = why.unwrap_or("FTA reporting is turned off (FTA_REPORTING=off)");
+                    transition_in(&mut tx, st, id, None, Some("not_required"), Some(note)).await?;
+                }
             }
         }
     }
@@ -1197,8 +1287,165 @@ pub fn another_uuid(u: &Ubl) -> &'static str {
     if u.uuid.is_empty() { "" } else { " (another UUID)" }
 }
 
-/// Why a document of another specification has no Tax Data Document.
-const NOT_FTA: &str = "not a PINT AE document: no FTA Tax Data Document";
+/// A submitted document that may be the correction of a refused one.
+#[derive(Clone, Copy)]
+struct Correction<'a> {
+    id: Uuid,
+    sandbox: bool,
+    /// Its tax authority gets a report about it.
+    reported: bool,
+    sender: &'a str,
+    kind: &'a str,
+    number: &'a str,
+    uuid: &'a str,
+}
+
+/// The refused document, as [`replace_refused_in`] finds it.
+#[derive(sqlx::FromRow)]
+struct Refused {
+    id: Uuid,
+    fta_state: String,
+    report_stands: bool,
+    doc_uuid: Option<String>,
+    tdd_uuid: Option<Uuid>,
+    /// A correction itself, whose report replaces that of the one before it and never went out.
+    owes_report: bool,
+    /// An access point signed for it, and that is not recorded with it yet.
+    unrecorded: bool,
+}
+
+/// A new document under the number of one that the receiver's access point refused is its correction and takes its
+/// place (the UAE has its own rule: a credit note or a new number). Returns the UUID of the report that the new
+/// document's one replaces, where a refused document's report stands until then.
+async fn replace_refused_in(
+    conn: &mut Conn,
+    st: &AppState,
+    client: Uuid,
+    new: &Correction<'_>,
+) -> Result<ApiResult<Option<Uuid>>, sqlx::Error> {
+    let Correction { id: by, sandbox, reported, sender, kind, number, uuid } = *new;
+    // One a tax authority validated has to be cancelled there first.
+    let refused: Option<Refused> = sqlx::query_as(
+        "SELECT id, fta_state, report_stands, doc_uuid, tdd_uuid,
+                tdd_uuid IS NOT NULL AND tdd_dispatched_at IS NULL AND tdd_receipt IS NULL AS owes_report,
+                EXISTS (SELECT 1 FROM peer_acceptances p
+                         WHERE p.ref_id = d.id
+                           AND (p.transmission = 'document' AND d.receipt IS NULL
+                                OR p.transmission = CASE d.tdd_attempt WHEN 0 THEN 'tdd' ELSE 'tdd-r-' || d.tdd_attempt END
+                                   AND d.tdd_receipt IS NULL)) AS unrecorded
+           FROM documents d
+          WHERE client_id = $1 AND direction = 'outbound' AND lower(sender) = lower($2) AND kind = $3 AND number = $4
+            AND state = 'failed' AND (mls_rejected OR report_stands) AND sandbox = $5
+            AND NOT EXISTS (SELECT 1 FROM clearances c WHERE c.document_id = d.id AND c.state = 'valid')
+            FOR UPDATE",
+    )
+    .bind(client)
+    .bind(sender)
+    .bind(kind)
+    .bind(number)
+    .bind(sandbox)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(Refused { id: old, fta_state: fta, report_stands: stands, doc_uuid, tdd_uuid, owes_report, unrecorded }) =
+        refused
+    else {
+        return Ok(Ok(None));
+    };
+    // IRAS takes the last document of a UUID for the right one: nothing is withdrawn there, and one that waits is not
+    // sent at all. One on its way there now could arrive last.
+    let iras = corner5::of(sender).is_none();
+    sqlx::query(
+        "UPDATE jobs SET done_at = now()
+          WHERE ref_id = $1 AND kind = 'iras' AND done_at IS NULL AND (locked_until IS NULL OR locked_until < now())",
+    )
+    .bind(old)
+    .execute(&mut *conn)
+    .await?;
+    let working: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM jobs WHERE ref_id = $1 AND kind IN ('send', 'report', 'iras') AND done_at IS NULL)",
+    )
+    .bind(old)
+    .fetch_one(&mut *conn)
+    .await?;
+    let settled = iras || matches!(fta.as_str(), "withdrawn" | "not_required");
+    let why = if sandbox {
+        None
+    } else if !settled && (!stands || report_unanswered(conn, st, old).await?) {
+        // Another report now could be overtaken by it.
+        Some(format!(
+            "whose report to the tax authority is still open; submit it again once that one's fta_state is no longer {fta}"
+        ))
+    } else if stands && !reported {
+        Some("whose report to the tax authority stands, while this document would not be reported; cancel that one first".into())
+    } else if working || unrecorded {
+        // A replaced document's jobs do nothing any more: a receipt or a report would be lost.
+        Some("whose transmission is not recorded yet; submit it again in a minute".into())
+    } else if stands && owes_report {
+        Some("whose own report never reached the tax authority; the operator has to send it first (fiscenvo-asp document-retry)".into())
+    } else {
+        // IRAS's e-Tax Guide 11.10.
+        doc_uuid
+            .filter(|u| iras && fta != "not_required" && !u.eq_ignore_ascii_case(uuid))
+            .map(|u| format!("and has to keep its UUID {u}: IRAS would take it for another sale"))
+    };
+    if let Some(why) = why {
+        return Ok(Err(ApiError::conflict(format!("{kind} number {number} of {sender} corrects {old}, {why}"))));
+    }
+    sqlx::query(
+        "UPDATE documents SET state = 'rejected', updated_at = now(),
+                fta_state = CASE WHEN report_stands AND tdd_dispatched_at IS NULL OR $2 AND fta_state = 'pending'
+                                 THEN 'not_required' ELSE fta_state END
+          WHERE id = $1",
+    )
+    .bind(old)
+    .bind(iras)
+    .execute(&mut *conn)
+    .await?;
+    record_event_in(conn, st, old, "rejected", Some(&format!("replaced by its correction {by}"))).await?;
+    Ok(Ok(stands.then(|| tdd_uuid.unwrap_or(old))))
+}
+
+/// Whether corner 5 may still have a document's latest report before it: sent, however that ended here, and neither
+/// answered nor overdue. The architectures of Oman (§9.1.2) and Slovakia (§7.4.2): a report processed after the one that
+/// replaces it or takes it back stands.
+pub async fn report_unanswered(conn: &mut Conn, st: &AppState, id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM tdd_attempts t JOIN documents d ON d.id = t.document_id
+                         WHERE d.id = $1 AND t.kind <> 'W' AND t.attempt_no = d.tdd_attempt AND t.mls_code IS NULL
+                           AND coalesce(t.sent_at, t.dispatched_at) > now() - make_interval(secs => $2))",
+    )
+    .bind(id)
+    .bind(st.cfg.cluster.mls_deadline.as_secs_f64())
+    .fetch_one(conn)
+    .await
+}
+
+/// The client cancels a document that the receiver refused and whose report stands: the report is taken back. False
+/// when it is no such document.
+pub async fn cancel_refused(st: &AppState, client: Uuid, id: Uuid, reason: &str) -> Result<bool, sqlx::Error> {
+    let mut tx = st.db.begin().await?;
+    let cancelled = sqlx::query(
+        "UPDATE documents SET report_stands = false, mls_rejected = true, updated_at = now(),
+                tdd_withdraw_requested_at = coalesce(tdd_withdraw_requested_at, now())
+          WHERE id = $1 AND client_id = $2 AND report_stands AND state = 'failed'",
+    )
+    .bind(id)
+    .bind(client)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if cancelled == 1 {
+        enqueue_in(&mut tx, JOB_REPORT_WITHDRAW, id, 0).await?;
+        let note = format!("cancelled by the client, its report is taken back: {reason}");
+        record_event_in(&mut tx, st, id, "note", Some(&note)).await?;
+        tx.commit().await?;
+        st.wake.notify_one();
+    }
+    Ok(cancelled == 1)
+}
+
+/// Why a document of a country whose authority gets no reports here has none.
+const NOT_REPORTED: &str = "not a PINT AE document: no FTA Tax Data Document";
 
 pub fn is_pint_ae(doctype: &Id) -> bool {
     doctype.value.contains("##urn:peppol:pint:billing-1@ae-1")
@@ -1483,9 +1730,8 @@ async fn store_inbound(
             "ignoring invalid or uncorrelated SBDH MLS_TO; falling back to sender SPID"
         );
     }
-    // A UAE participant exchanges PINT AE only, and no other participant does (`api::participant_specifications`).
-    let uae = ubl::is_uae(&h.receiver.value) && st.cfg.specifications.contains(&&crate::spec::PINT_AE);
-    let fta_state = if uae { "pending" } else { "not_required" };
+    let authority = st.cfg.authority(&h.receiver.value);
+    let fta_state = if authority.is_some() { "pending" } else { "not_required" };
     let mls_required = checked.is_err() || should_send_positive_mls(&h.document_type, h.mls_type.as_deref());
     let inserted = sqlx::query(
         "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, number, doc_uuid, issue_date, sender, receiver, doctype, process, request_sha256, payload, sbdh_instance_id, as4_message_id, retain_until, peer_ap, mls_to, pint_version, sandbox, mls_required)
@@ -1578,16 +1824,20 @@ async fn store_inbound(
             enqueue_in(&mut tx, JOB_MLS, id, if sandbox { 0 } else { 15 }).await?;
         }
     }
-    // Per UAE DCTCE EIA 1.0.0 §4/§5.4 and SA 1.0.5 §8, C3 reports TDD/TDS to C5 only when C1 is a UAE sender (0235:*).
-    let domestic_sender = ubl::is_uae(&h.sender.value);
-    if !uae {
-        transition_in(&mut tx, st, id, None, None, Some(NOT_FTA)).await?;
-    } else if st.cfg.fta_reporting && domestic_sender {
-        enqueue_in(&mut tx, JOB_REPORT, id, 0).await?;
-    } else {
-        let note = (st.cfg.fta_reporting && !domestic_sender)
-            .then_some("international sender (non-UAE): FTA Tax Data Document reporting not required");
-        transition_in(&mut tx, st, id, None, Some("not_required"), note).await?;
+    let facts = corner5::Facts {
+        outbound: false,
+        sender: &h.sender.value,
+        receiver: &h.receiver.value,
+        valid: checked.is_ok(),
+        seller_vat: u.is_some_and(|u| u.seller.vat_id.is_some()),
+    };
+    match authority.map(|a| a.exempt(&facts)) {
+        None => transition_in(&mut tx, st, id, None, None, Some(NOT_REPORTED)).await?,
+        Some(None) if st.cfg.fta_reporting => enqueue_in(&mut tx, JOB_REPORT, id, 0).await?,
+        Some(why) => {
+            let note = why.filter(|_| st.cfg.fta_reporting);
+            transition_in(&mut tx, st, id, None, Some("not_required"), note).await?;
+        }
     }
     *committing = true;
     tx.commit().await?;

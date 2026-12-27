@@ -54,6 +54,8 @@ pub(crate) enum Builtin {
     StringJoin,
     Reverse,
     CurrentDateTime,
+    AdjustDate,
+    AdjustDateTime,
     DistinctValues,
     Id,
     // XSLT 2.0.
@@ -143,6 +145,20 @@ const FN_TABLE: &[(&str, Builtin, usize, usize, bool)] = &[
     ("string-join", Builtin::StringJoin, 2, 2, false),
     ("reverse", Builtin::Reverse, 1, 1, false),
     ("current-dateTime", Builtin::CurrentDateTime, 0, 0, false),
+    (
+        "adjust-date-to-timezone",
+        Builtin::AdjustDate,
+        2,
+        2,
+        false,
+    ),
+    (
+        "adjust-dateTime-to-timezone",
+        Builtin::AdjustDateTime,
+        2,
+        2,
+        false,
+    ),
     ("distinct-values", Builtin::DistinctValues, 1, 1, false),
     ("id", Builtin::Id, 1, 2, false),
     ("current", Builtin::Current, 0, 0, true),
@@ -163,8 +179,6 @@ const XS_TABLE: &[(&str, Builtin)] = &[
 /// Functions of the XPath 2.0 and XSLT 2.0 libraries that are not implemented: a call
 /// is refused as unsupported rather than reported as unknown.
 const KNOWN_UNSUPPORTED: &[&str] = &[
-    "adjust-date-to-timezone",
-    "adjust-dateTime-to-timezone",
     "adjust-time-to-timezone",
     "avg",
     "codepoint-equal",
@@ -372,6 +386,8 @@ impl Builtin {
             | Self::CodepointsToString
             | Self::StringJoin
             | Self::CurrentDateTime
+            | Self::AdjustDate
+            | Self::AdjustDateTime
             | Self::SystemProperty
             | Self::GenerateId
             | Self::XsDate

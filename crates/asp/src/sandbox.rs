@@ -511,13 +511,16 @@ async fn build_tdd(st: &AppState, id: Uuid, d: &Doc) -> Result<(), Outcome> {
     })?;
     let failed = !d.outbound && d.state == "rejected";
     let reporter = if d.outbound { d.sender.clone() } else { d.receiver.clone() };
-    let scope = crate::tdd::scope(d.outbound, d.report_only, &d.receiver);
+    let a = crate::corner5::of(&reporter)
+        .ok_or_else(|| Outcome::Fail(format!("no tax authority gets reports from {reporter}")))?;
+    let scope = a.scope(d.outbound, d.report_only, &d.receiver);
     let (outbound, spid) = (d.outbound, st.spid.clone());
     let now = time::OffsetDateTime::now_utc();
     let date = now.date().to_string();
     let time = format!("{:02}:{:02}:{:02}Z", now.hour(), now.minute(), now.second());
     let xml = tokio::task::spawn_blocking(move || {
-        let source = peppol::xml::Document::parse(&payload).ok()?;
+        let source = peppol::xml::Document::parse(&payload)
+            .map_err(|_| "the document is not XML; no Tax Data Document can carry it".to_string())?;
         let u = ubl::parse(&payload).ok().map(|(u, _)| u);
         let r = crate::tdd::Reporting {
             role: if outbound { crate::tdd::Role::Sender } else { crate::tdd::Role::Receiver },
@@ -530,11 +533,11 @@ async fn build_tdd(st: &AppState, id: Uuid, d: &Doc) -> Result<(), Outcome> {
             date: &date,
             time: &time,
         };
-        Some(crate::tdd::build(&r, u.as_ref(), &source))
+        a.report(&r, id, (&date, &time), u.as_ref(), &source)
     })
     .await
     .map_err(|e| Outcome::Retry(e.to_string()))?
-    .ok_or_else(|| Outcome::Fail("the document is not XML; no Tax Data Document can carry it".into()))?;
+    .map_err(Outcome::Fail)?;
     let sealed = st
         .blobs
         .put(&st.vault, &format!("doc:{id}:tdd"), xml.as_bytes())

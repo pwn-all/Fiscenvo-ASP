@@ -9,18 +9,21 @@ pub mod blob;
 pub mod cache;
 pub mod cli;
 pub mod config;
+pub mod corner5;
 pub mod country;
 pub mod crypto;
 pub mod deadlines;
 pub mod error;
 pub mod fake_peer;
 pub mod identifiers;
+pub mod iras;
 pub mod jobs;
 pub mod json_doc;
 pub mod leader;
 pub mod limits;
 pub mod metrics;
 pub mod myinvois;
+pub mod national_smp;
 pub mod net;
 pub mod partitions;
 pub mod partner;
@@ -219,7 +222,7 @@ async fn backfill_pasr_batched(conn: &mut sqlx::PgConnection) -> Result<(), Stri
             "WITH batch AS (
                  SELECT id FROM documents
                   WHERE positive_mls_expected
-                    AND (NOT lower(receiver) LIKE '0235:%' OR report_only)
+                    AND (NOT (lower(receiver) LIKE '0235:%' OR receiver LIKE '0248:%' AND sender LIKE '0248:%') OR report_only)
                   LIMIT 5000
              )
              UPDATE documents d
@@ -484,19 +487,61 @@ async fn check_schema(db: &PgPool) -> Result<(), String> {
     Ok(())
 }
 
-/// Without PINT AE nothing is reported to the FTA, nor resubmitted or withdrawn there: refused on a database that
-/// ever had a UAE participant (its row stays when it is removed), and while a sandbox report waits for a worker.
-async fn no_uae_duties(db: &PgPool) -> Result<(), String> {
-    let uae: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM participants p JOIN clients c ON c.id = p.client_id
-                         WHERE 'pint-ae' = ANY(p.specifications) AND NOT c.sandbox)
-             OR EXISTS (SELECT 1 FROM jobs WHERE done_at IS NULL AND kind IN ('report', 'report_withdraw'))",
-    )
-    .fetch_one(db)
-    .await
-    .map_err(|e| format!("UAE participants check: {e}"))?;
-    if uae {
-        return Err("PEPPOL_SPECIFICATIONS leaves out pint-ae, but this database has or had UAE participants, whose documents may still need the FTA, or open report jobs: keep pint-ae".into());
+/// Without a country's settings nothing is reported to its authority, nor resubmitted or withdrawn there: refused on a
+/// database that ever had one of its participants (the row stays when it is removed), and while a report waits.
+async fn no_open_duties(db: &PgPool, cfg: &Config) -> Result<(), String> {
+    for a in corner5::AUTHORITIES.iter().filter(|a| !cfg.reports_to(a)) {
+        let owed: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM participants p JOIN clients c ON c.id = p.client_id
+                             WHERE ($1 = ANY(p.specifications) OR $3 AND p.scheme = $2) AND NOT c.sandbox)
+                 OR EXISTS (SELECT 1 FROM jobs j JOIN documents d ON d.id = j.ref_id
+                             WHERE j.done_at IS NULL AND j.kind IN ('report', 'report_withdraw')
+                               AND starts_with(CASE d.direction WHEN 'outbound' THEN d.sender ELSE d.receiver END, $2 || ':'))",
+        )
+        .bind(a.specification)
+        .bind(a.scheme)
+        // In production nobody of the country is taken on without its reports (`api::create_participant`).
+        .bind(cfg.stage == config::Stage::Production)
+        .fetch_one(db)
+        .await
+        .map_err(|e| format!("tax reporting check: {e}"))?;
+        if owed {
+            return Err(match a.specification {
+                Some(s) => format!(
+                    "PEPPOL_SPECIFICATIONS leaves out {s}, but this database has or had participants of scheme {}, whose documents may still need the {}, or open report jobs: keep {s}",
+                    a.scheme, a.name
+                ),
+                None => format!(
+                    "{} is not set, but this database has or had participants of scheme {}, whose documents go to the {}, or open report jobs: keep it",
+                    a.setting, a.scheme, a.name
+                ),
+            });
+        }
+    }
+    for (setting, connected, job, specification, country) in [
+        ("MYINVOIS_CLIENT_ID", cfg.myinvois.is_some(), pipeline::JOB_CLEAR.0, "pint-my", "MY"),
+        ("IRAS_REPORTING", cfg.iras.is_some(), pipeline::JOB_IRAS.0, "pint-sg", "SG"),
+    ] {
+        let owed: bool = !connected
+            && sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM participants p JOIN clients c ON c.id = p.client_id
+                                 WHERE p.tax_id <> $1 AND $2 = ANY(p.specifications) AND p.country = $4 AND p.status <> 'deleted' AND NOT c.sandbox)
+                     OR EXISTS (SELECT 1 FROM jobs WHERE done_at IS NULL AND kind = $3)
+                     OR $4 = 'SG' AND EXISTS (SELECT 1 FROM documents WHERE fta_state = 'pending' AND starts_with(sender, '0195:')
+                                                 AND direction = 'outbound' AND state <> 'failed')",
+            )
+            .bind(myinvois::EXEMPT)
+            .bind(specification)
+            .bind(job)
+            .bind(country)
+            .fetch_one(db)
+            .await
+            .map_err(|e| format!("tax authority check: {e}"))?;
+        if owed {
+            return Err(format!(
+                "{setting} is not set, but this database has {specification} participants with a tax_id, or open `{job}` jobs: keep it until they are done and every such participant is `exempt` (fiscenvo-asp participant-tax-id)"
+            ));
+        }
     }
     Ok(())
 }
@@ -524,8 +569,8 @@ impl AppState {
         } else {
             check_schema(&db).await?;
         }
-        if !cfg.specifications.contains(&&spec::PINT_AE) && !matches!(service, Service::Migrate | Service::Cli) {
-            no_uae_duties(&db).await?;
+        if !matches!(service, Service::Migrate | Service::Cli) {
+            no_open_duties(&db, &cfg).await?;
         }
         let read_db = match &cfg.cluster.database_read_url {
             Some(url) => pool(&url.0, &cfg.cluster).await?,

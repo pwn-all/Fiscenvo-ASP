@@ -13,6 +13,7 @@ use peppol::sbdh::{self, Id};
 use peppol::smp;
 
 use crate::AppState;
+use crate::corner5;
 use crate::pipeline::{self, Received};
 
 /// The largest AS4 message: the document, encrypted and in MIME, plus the SOAP envelope.
@@ -326,6 +327,7 @@ async fn on_mls(
                     String,
                     String,
                     String,
+                    String,
                     bool,
                     bool,
                     String,
@@ -335,7 +337,7 @@ async fn on_mls(
                     Option<String>,
                     Option<String>,
                 )> = sqlx::query_as(
-                    "SELECT direction, state, fta_state, mls_rejected, tdd_withdraw_mls_rejected,
+                    "SELECT direction, CASE direction WHEN 'outbound' THEN sender ELSE receiver END, sender, fta_state, mls_rejected, tdd_withdraw_mls_rejected,
                             sbdh_instance_id, peer_ap,
                             tdd_instance_id, tdd_peer_ap,
                             tdd_withdraw_instance_id, tdd_withdraw_peer_ap
@@ -347,7 +349,8 @@ async fn on_mls(
                 .map_err(db)?;
                 let Some((
                     direction,
-                    _cur_state,
+                    reporter,
+                    sender,
                     cur_fta,
                     cur_mls_rejected,
                     cur_withdraw_mls_rejected,
@@ -393,9 +396,13 @@ async fn on_mls(
                 } else {
                     None
                 };
-                let from_c5 = st.cfg.fta_c5_participant.as_deref().is_some_and(|c| {
-                    let c_spis = c.strip_prefix("0242:").unwrap_or(c);
-                    h.sender.value.eq_ignore_ascii_case(c) && same_spid(&m.sender_spid, c_spis)
+                // Its MLS may come from its SPID where the reports go to an address below it (`001180-TaxAuthority.SVK`).
+                let from_c5 = corner5::of(&reporter).and_then(|a| st.cfg.c5.get(a.country)).is_some_and(|c5| {
+                    let spid = c5
+                        .split_once('-')
+                        .filter(|_| !crate::ubl::is_uae(&reporter))
+                        .map_or(c5.as_str(), |(spid, _)| spid);
+                    [c5, spid].iter().any(|c| h.sender.value.eq_ignore_ascii_case(c))
                 });
                 if expected != Some(msg.peer) || (!about_document && !from_c5) {
                     tracing::warn!(
@@ -437,21 +444,32 @@ async fn on_mls(
                         };
                         pipeline::transition_in(&mut tx, st, id, state, None, Some(&detail)).await.map_err(db)?;
                         if m.code == mls::Code::Rejected {
-                            let rejected: Option<(String, bool, bool, bool)> = sqlx::query_as(
-                                "UPDATE documents SET mls_rejected = true
+                            // Slovakia: the report stands until the document is corrected or cancelled.
+                            let stands = corner5::of(&sender).is_some_and(|a| !a.withdraws_refused)
+                                && !matches!(cur_fta.as_str(), "not_required" | "withdrawn");
+                            let rejected: Option<(String, bool, bool, bool, bool)> = sqlx::query_as(
+                                "UPDATE documents SET mls_rejected = mls_rejected OR NOT $2,
+                                        report_stands = $2 AND NOT mls_rejected
                                   WHERE id = $1 AND state = 'failed'
                                  RETURNING fta_state,
                                            (tdd IS NOT NULL OR tdd_instance_id IS NOT NULL OR tdd_receipt IS NOT NULL
-                                            OR tdd_peer_ap IS NOT NULL OR tdd_dispatched_at IS NOT NULL),
+                                            OR tdd_peer_ap IS NOT NULL OR tdd_dispatched_at IS NOT NULL
+                                            OR tdd_uuid IS NOT NULL),
                                            EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = $1 AND (transmission = 'tdd' OR transmission LIKE 'tdd-r-%')),
-                                           EXISTS (SELECT 1 FROM tdd_attempts WHERE document_id = $1 AND kind <> 'W')",
+                                           EXISTS (SELECT 1 FROM tdd_attempts WHERE document_id = $1 AND kind <> 'W'),
+                                           report_stands",
                             )
                             .bind(id)
+                            .bind(stands)
                             .fetch_optional(&mut *tx)
                             .await
                             .map_err(db)?;
-                            if let Some((fta_state, tdd_started, has_tdd_acceptance, has_tdd_attempt)) = rejected
-                                && st.cfg.fta_reporting
+                            if rejected.as_ref().is_some_and(|r| r.4) {
+                                let note = "refused by the receiver; its report to the tax authority stands until the corrected document is submitted under the same number, or this one is cancelled";
+                                pipeline::record_event_in(&mut tx, st, id, "note", Some(note)).await.map_err(db)?;
+                            } else if let Some((fta_state, tdd_started, has_tdd_acceptance, has_tdd_attempt, _)) =
+                                rejected
+                                && corner5::of(&sender).is_some()
                                 && !matches!(fta_state.as_str(), "not_required" | "withdrawn")
                             {
                                 if tdd_started
@@ -662,10 +680,7 @@ async fn served(st: &AppState, raw: &str) -> Result<Option<(Id, Vec<(Id, Id)>)>,
         tracing::warn!(error = %e, "SMP lookup");
         unavailable("database")
     })?;
-    Ok(row.map(|(value, names)| {
-        let served = st.cfg.specifications.iter().filter(|s| names.iter().any(|n| n == s.name));
-        (Id::participant(&value), served.flat_map(|s| s.registrations()).collect())
-    }))
+    Ok(row.map(|(value, names)| (Id::participant(&value), crate::national_smp::types(&st.cfg, &names))))
 }
 
 async fn service_group(State(st): State<AppState>, Path(participant): Path<String>) -> Response {

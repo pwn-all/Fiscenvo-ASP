@@ -20,6 +20,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::corner5::{self, Authority};
+use crate::iras::Verdict;
+use crate::national_smp::{self, Trouble};
 use crate::pipeline::{self, Conn, transition_in};
 use crate::tdd;
 use crate::transport::{self, SendError};
@@ -39,7 +42,7 @@ impl From<SendError> for Outcome {
     fn from(e: SendError) -> Self {
         match e {
             SendError::Transient(m) => Outcome::Retry(m),
-            SendError::Permanent(m) => Outcome::Fail(m),
+            SendError::Permanent(m) | SendError::Unregistered(m) => Outcome::Fail(m),
             // Another worker's message to the same access point will be done in a moment.
             SendError::Busy => {
                 Outcome::Defer(Duration::from_millis(250 + u64::from(crate::crypto::random_bytes::<1>()[0])))
@@ -174,6 +177,7 @@ pub const KNOWN_JOB_KINDS: &[&str] = &[
     "send",
     "clear",
     "report",
+    "iras",
     "report_withdraw",
     "mls",
     "webhook",
@@ -184,11 +188,12 @@ pub const KNOWN_JOB_KINDS: &[&str] = &[
     "sim_fta",
 ];
 
-/// Those of them this worker takes: without PINT AE (a rollout that is turning it on) the reports wait for a worker
-/// that knows the FTA.
+/// Those of them this worker takes: with no tax authority to report to (a rollout that is turning one on) the reports
+/// wait for a worker that knows it.
 fn job_kinds(st: &AppState) -> Vec<&'static str> {
-    let uae = st.cfg.specifications.contains(&&crate::spec::PINT_AE);
-    KNOWN_JOB_KINDS.iter().copied().filter(|k| uae || !k.starts_with("report")).collect()
+    let reports = st.cfg.reports();
+    let taken = |k: &&str| (reports || !k.starts_with("report")) && (st.cfg.iras.is_some() || *k != "iras");
+    KNOWN_JOB_KINDS.iter().copied().filter(taken).collect()
 }
 
 /// Claims up to `n` due jobs: lanes (priority, client) in priority order and by their oldest due job, each lane
@@ -549,7 +554,7 @@ async fn recovered(st: &AppState, job: &Job) -> Result<(), sqlx::Error> {
                  WHEN 'send' THEN EXISTS (SELECT 1 FROM documents d JOIN documents me ON me.id = $3
                                           WHERE d.id = j.ref_id AND d.peer_ap = me.peer_ap)
                  WHEN 'webhook' THEN j.client_id = (SELECT client_id FROM jobs WHERE id = $2)
-                 ELSE $1 IN ('report', 'report_withdraw', 'clear')
+                 ELSE $1 IN ('report', 'report_withdraw', 'clear', 'iras')
                END",
     )
     .bind(&job.kind)
@@ -766,6 +771,7 @@ async fn give_up(
             Ok(false)
         }
         "clear" => crate::myinvois::give_up(conn, st, ref_id, msg).await.map(|()| false),
+        "iras" => transition_in(conn, st, ref_id, None, Some("failed"), Some(msg)).await.map(|()| false),
         "mls" => {
             if needs_acceptance_reconciliation(conn, kind, ref_id).await? {
                 reopen_for_reconciliation(conn, job_id, "accepted by peer; pending evidence reconciliation").await?;
@@ -806,6 +812,7 @@ async fn run(st: &AppState, job: &Job) -> Outcome {
         "clear" => crate::myinvois::run(st, job).await,
         "report" => report(st, job).await,
         "report_withdraw" => report_withdraw(st, job).await,
+        "iras" => report_to_iras(st, job).await,
         "mls" => send_mls(st, job).await,
         "webhook" => match crate::webhooks::deliver(st, ref_id).await {
             Ok(()) => Outcome::Done,
@@ -834,6 +841,7 @@ struct Doc {
     tdd: Option<String>,
     tdd_instance_id: Option<String>,
     tdd_attempt: i32,
+    tdd_uuid: Option<Uuid>,
     tdd_peer_ap: Option<String>,
     tdd_dispatched_at: Option<time::OffsetDateTime>,
     tdd_withdraw: Option<String>,
@@ -852,12 +860,20 @@ struct Doc {
     /// Its clearance was cancelled at the tax authority.
     cancelled: bool,
     peer_ap: Option<String>,
+    mls_type: Option<String>,
     mls_to: Option<String>,
     mls_sent_at: Option<time::OffsetDateTime>,
     mls_outcome: Option<String>,
     mls_target: Option<String>,
     mls_instance_id: Option<String>,
     errors: Value,
+}
+
+impl Doc {
+    /// A Singaporean sale whose data IRAS does not have yet: nothing else of that country is ever `pending`.
+    fn owed_to_iras(&self) -> bool {
+        self.fta_state == "pending" && self.sender.starts_with("0195:")
+    }
 }
 
 #[derive(sqlx::FromRow)]
@@ -877,6 +893,7 @@ struct Row {
     tdd: Option<Vec<u8>>,
     tdd_instance_id: Option<String>,
     tdd_attempt: i32,
+    tdd_uuid: Option<Uuid>,
     tdd_peer_ap: Option<String>,
     tdd_dispatched_at: Option<time::OffsetDateTime>,
     tdd_withdraw: Option<Vec<u8>>,
@@ -887,6 +904,7 @@ struct Row {
     acknowledged_at: Option<time::OffsetDateTime>,
     created_at: time::OffsetDateTime,
     peer_ap: Option<String>,
+    mls_type: Option<String>,
     mls_to: Option<String>,
     mls_sent_at: Option<time::OffsetDateTime>,
     mls_outcome: Option<String>,
@@ -903,9 +921,9 @@ struct Row {
 async fn load(st: &AppState, id: Uuid) -> Result<Doc, Outcome> {
     let row: Option<Row> = sqlx::query_as(
         "SELECT direction, state, report_only, mls_rejected, kind, sender, sender_country, receiver, doctype, process,
-                sbdh_instance_id, payload, tdd, tdd_instance_id, tdd_attempt, tdd_peer_ap, tdd_dispatched_at,
+                sbdh_instance_id, payload, tdd, tdd_instance_id, tdd_attempt, tdd_uuid, tdd_peer_ap, tdd_dispatched_at,
                 tdd_withdraw, tdd_withdraw_instance_id, tdd_withdraw_attempt, tdd_withdraw_peer_ap,
-                tdd_withdraw_dispatched_at, acknowledged_at, created_at, peer_ap, mls_to,
+                tdd_withdraw_dispatched_at, acknowledged_at, created_at, peer_ap, mls_type, mls_to,
                 mls_sent_at, mls_outcome, mls_target, mls_instance_id, errors, fta_state,
                 receipt IS NOT NULL AS has_receipt,
                 tdd_receipt IS NOT NULL AS has_tdd_receipt,
@@ -953,6 +971,7 @@ async fn load(st: &AppState, id: Uuid) -> Result<Doc, Outcome> {
         tdd,
         tdd_instance_id: r.tdd_instance_id,
         tdd_attempt: r.tdd_attempt,
+        tdd_uuid: r.tdd_uuid,
         tdd_peer_ap: r.tdd_peer_ap,
         tdd_dispatched_at: r.tdd_dispatched_at,
         tdd_withdraw,
@@ -967,6 +986,7 @@ async fn load(st: &AppState, id: Uuid) -> Result<Doc, Outcome> {
         has_tdd_withdraw_receipt: r.has_tdd_withdraw_receipt,
         cancelled: r.cancelled,
         peer_ap: r.peer_ap,
+        mls_type: r.mls_type,
         mls_to: r.mls_to,
         mls_sent_at: r.mls_sent_at,
         mls_outcome: r.mls_outcome,
@@ -1032,6 +1052,20 @@ fn header(
     }
 }
 
+/// The envelope of an outbound document.
+fn document_header(st: &AppState, d: &Doc, doctype: &Id, process: &Id, country: &str) -> Header {
+    let (ns, root) =
+        if d.kind == "credit_note" { (ubl::CREDIT_NOTE_NS, "CreditNote") } else { (ubl::INVOICE_NS, "Invoice") };
+    let mls_type = Some(d.mls_type.as_deref().unwrap_or(&st.cfg.mls_type));
+    let mut h =
+        header(&d.sender, &d.receiver, doctype, process, &d.sbdh_instance_id, ns, "2.1", root, country, mls_type);
+    // Written twice, and the same both times: IRAS gets what the receiver got.
+    if d.owed_to_iras() {
+        h.created = parts(d.created_at).0;
+    }
+    h
+}
+
 async fn send(st: &AppState, job: &Job) -> Outcome {
     let id = job.ref_id;
     let d = match load(st, id).await {
@@ -1046,11 +1080,9 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
     let (Some(doctype), Some(process)) = (Id::parse(&d.doctype), Id::parse(&d.process)) else {
         return Outcome::Fail("stored identifiers are unreadable".into());
     };
-    let (ns, root) =
-        if d.kind == "credit_note" { (ubl::CREDIT_NOTE_NS, "CreditNote") } else { (ubl::INVOICE_NS, "Invoice") };
     // A database error is a retry, never a guess (the country goes into the envelope and the Peppol statistics).
-    let country = match d.sender_country {
-        Some(country) => country,
+    let country = match &d.sender_country {
+        Some(country) => country.clone(),
         // Submitted before migration 0035: the verified participant (one at most: participants_value), never an
         // unverified claim or a sandbox one.
         None => {
@@ -1068,21 +1100,15 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
         Ok(Some(delivered)) => delivered,
         Ok(None) if d.cancelled => return Outcome::Fail("cancelled at the tax authority before it was sent".into()),
         Ok(None) => {
-            let h = header(
-                &d.sender,
-                &d.receiver,
-                &doctype,
-                &process,
-                &d.sbdh_instance_id,
-                ns,
-                "2.1",
-                root,
-                &country,
-                Some(&st.cfg.mls_type),
-            );
+            let h = document_header(st, &d, &doctype, &process, &country);
             let sbd = sbdh::wrap(&h, &d.payload).into_bytes();
             let ep = match transport::resolve(st, &h.receiver, &doctype, &process).await {
                 Ok(ep) => ep,
+                Err(SendError::Unregistered(why))
+                    if d.fta_state != "not_required" && corner5::of(&d.sender).is_some_and(|a| a.country == "SK") =>
+                {
+                    return reported_only(st, job, &why).await;
+                }
                 Err(e) => return e.into(),
             };
             // Recorded after preflight and quota admission, right before HTTP POST: the receiver's MLS may
@@ -1135,7 +1161,7 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
             "UPDATE documents SET as4_message_id = $2, receipt = $3, peer_ap = $4,
                     sent_at = coalesce(sent_at, $5, now()), sent_ref_digests = coalesce(sent_ref_digests, $6)
               WHERE id = $1 AND receipt IS NULL
-              RETURNING state, mls_rejected",
+              RETURNING state, mls_rejected OR report_stands",
         )
         .bind(id)
         .bind(&delivered.message_id)
@@ -1145,7 +1171,7 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
         .bind(&ref_digests)
         .fetch_optional(&mut *tx)
         .await?;
-        if let Some((cur_state, mls_rejected)) = cur {
+        if let Some((cur_state, refused)) = cur {
             updated = 1;
             crate::peppol_reporting::record_tx_in(
                 &mut tx,
@@ -1164,7 +1190,7 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
             } else {
                 format!("signed AS4 receipt from access point {}", delivered.peer)
             };
-            if cur_state == "failed" && !mls_rejected {
+            if cur_state == "failed" && !refused {
                 // Late acceptance superseded an exhausted transport failure; never override a receiver MLS rejection.
                 sqlx::query("UPDATE documents SET state = 'validated', updated_at = now() WHERE id = $1")
                     .bind(id)
@@ -1175,6 +1201,9 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
                 pipeline::record_event_in(&mut tx, st, id, "sent", Some(&detail)).await?;
             } else {
                 pipeline::transition_in(&mut tx, st, id, Some("sent"), None, Some(&detail)).await?;
+            }
+            if d.owed_to_iras() {
+                pipeline::enqueue_in(&mut tx, pipeline::JOB_IRAS, id, 0).await?;
             }
         }
         committing = true;
@@ -1197,6 +1226,76 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
     }
 }
 
+/// Singapore: IRAS gets the envelope that the receiver's access point has signed for (`iras`).
+async fn report_to_iras(st: &AppState, job: &Job) -> Outcome {
+    let id = job.ref_id;
+    if let Err(e) = crate::sandbox::guard(st, id).await {
+        return e.into();
+    }
+    let d = match load(st, id).await {
+        Ok(d) => d,
+        Err(o) => return o,
+    };
+    if !d.owed_to_iras() || !d.has_receipt {
+        return Outcome::Done;
+    }
+    let (Some(to), Some(doctype), Some(process)) = (&st.cfg.iras, Id::parse(&d.doctype), Id::parse(&d.process)) else {
+        return Outcome::Fail("IRAS_REPORTING is off, or the stored identifiers are unreadable".into());
+    };
+    // Technical playbook, access point services 5.8 and 5.9: at every submission.
+    let activated: Result<bool, sqlx::Error> = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM documents d JOIN participants p ON p.client_id = d.client_id AND lower(p.value) = lower(d.sender)
+                         WHERE d.id = $1 AND p.status = 'registered' AND p.tax_id <> $2)",
+    )
+    .bind(id)
+    .bind(crate::myinvois::EXEMPT)
+    .fetch_one(&st.db)
+    .await;
+    match activated {
+        Ok(true) => {}
+        Ok(false) => {
+            return Outcome::Fail(format!(
+                "nothing sent to IRAS: {} is not registered here any more, or no longer for IRAS (its tax_id)",
+                d.sender
+            ));
+        }
+        Err(e) => return db(e),
+    }
+    let h = document_header(st, &d, &doctype, &process, d.sender_country.as_deref().unwrap_or("SG"));
+    let envelope = sbdh::wrap(&h, &d.payload);
+    let (fta, detail) = match crate::iras::submit(st, to, &d.sender, &d.sbdh_instance_id, envelope).await {
+        Ok(Verdict::Accepted(acknowledgement)) => ("accepted", format!("acknowledged by IRAS: {acknowledgement}")),
+        Ok(Verdict::Rejected(why)) => ("rejected", format!("refused by IRAS: {why}")),
+        Err(e) => return Outcome::Retry(e),
+    };
+    let recorded = async {
+        let mut tx = st.db.begin().await?;
+        fence_done(&mut tx, job).await?;
+        pipeline::transition_in(&mut tx, st, id, None, Some(fta), Some(&detail)).await?;
+        tx.commit().await
+    };
+    match recorded.await {
+        Ok(()) => Outcome::Done,
+        Err(e) => db(e),
+    }
+}
+
+/// Slovakia (SA 1.2.2 §5.5): an invoice whose buyer is not on Peppol is reported all the same, and nothing is sent.
+async fn reported_only(st: &AppState, job: &Job, why: &str) -> Outcome {
+    let done = async {
+        let mut tx = st.db.begin().await?;
+        fence_done(&mut tx, job).await?;
+        sqlx::query("UPDATE documents SET report_only = true WHERE id = $1").bind(job.ref_id).execute(&mut *tx).await?;
+        let note = format!("{why}: only reported; the invoice has to reach the buyer another way");
+        pipeline::transition_in(&mut tx, st, job.ref_id, None, None, Some(&note)).await?;
+        tx.commit().await
+    };
+    match done.await {
+        Ok(()) => Outcome::Done,
+        Err(e) => db(e),
+    }
+}
+
 /// Records the access point a job's message goes to (`sql` sets one column of the job's document to `$2`), only
 /// while this claim holds the job: a worker that lost its lease (stalled, partitioned) must not overwrite what the
 /// current holder recorded, or the MLS from the access point that has the document would be ignored.
@@ -1207,18 +1306,21 @@ async fn record_peer(st: &AppState, job: &Job, sql: &'static str, peer: &str) ->
     tx.commit().await
 }
 
-/// The FTA's corner 5 as a Peppol participant and its SPID value.
-fn c5(st: &AppState) -> Result<(String, String), Outcome> {
-    let p = st
-        .cfg
-        .fta_c5_participant
-        .clone()
-        .ok_or_else(|| Outcome::Fail("FTA_C5_PARTICIPANT is not configured".into()))?;
-    let spid = p
-        .strip_prefix("0242:")
-        .ok_or_else(|| Outcome::Fail("FTA_C5_PARTICIPANT must be 0242:<SPID>".into()))?
-        .to_string();
-    Ok((p, spid))
+/// The authority's corner 5 as a Peppol participant and its SPID value.
+fn c5(st: &AppState, a: &Authority) -> Result<(String, String), Outcome> {
+    // Not a failure of the report: during a rollout another worker knows the authority already.
+    let p = st.cfg.c5.get(a.country).ok_or_else(|| {
+        tracing::warn!(setting = a.setting, "a report waits for a worker with this setting");
+        Outcome::Defer(Duration::from_secs(60))
+    })?;
+    let spid =
+        p.strip_prefix("0242:").ok_or_else(|| Outcome::Fail(format!("{} must be 0242:<SPID>", a.setting)))?.to_string();
+    Ok((p.clone(), spid))
+}
+
+/// The authority a report goes to.
+fn authority(reporter: &str) -> Result<&'static Authority, Outcome> {
+    corner5::of(reporter).ok_or_else(|| Outcome::Fail(format!("no tax authority gets reports from {reporter}")))
 }
 
 async fn report(st: &AppState, job: &Job) -> Outcome {
@@ -1242,7 +1344,11 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
         return Outcome::Done;
     }
     let reporter = if outbound { &d.sender } else { &d.receiver };
-    let doctype = Id::new(tdd::DOCUMENT_TYPE_SCHEME, tdd::DOCUMENT_TYPE);
+    let a = match authority(reporter) {
+        Ok(a) => a,
+        Err(o) => return o,
+    };
+    let doctype = Id::new(tdd::DOCUMENT_TYPE_SCHEME, a.document_type);
     let process = Id::new("cenbii-procid-ubl", tdd::PROFILE_ID);
     let transmission = tdd_transmission(d.tdd_attempt);
     let delivered = match load_acceptance(st, (id, &transmission)).await {
@@ -1251,10 +1357,17 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
             // Only skip submitting when C3 rejected before any wire dispatch occurred. If tdd_peer_ap or
             // tdd_dispatched_at is already set, C5 may already hold this TDD (lost-receipt crash window):
             // finish/reconcile with C5 (receipt or signed EBMS:4001) so report_withdraw runs reliably.
-            if outbound && d.mls_rejected && d.tdd_peer_ap.is_none() && d.tdd_dispatched_at.is_none() {
+            // A correction's report goes out all the same: it stands for the refused document's, which corner 5 has, and
+            // its withdrawal follows.
+            if outbound
+                && d.mls_rejected
+                && d.tdd_uuid.is_none()
+                && d.tdd_peer_ap.is_none()
+                && d.tdd_dispatched_at.is_none()
+            {
                 return Outcome::Done;
             }
-            let (c5_participant, c5_spid) = match c5(st) {
+            let (c5_participant, c5_spid) = match c5(st, a) {
                 Ok(v) => v,
                 Err(o) => return o,
             };
@@ -1270,8 +1383,10 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                     } else {
                         "S"
                     };
-                    let scope = tdd::scope(outbound, d.report_only, &d.receiver);
+                    let scope = a.scope(outbound, d.report_only, &d.receiver);
                     let (_, date, time) = now_parts();
+                    let (_, received_on, received_at) = parts(d.created_at);
+                    let uuid = d.tdd_uuid.unwrap_or(id);
                     let reporter = if outbound { d.sender.clone() } else { d.receiver.clone() };
                     let (payload, sbdh_id, spid, c5) =
                         (d.payload.clone(), d.sbdh_instance_id.clone(), st.spid.clone(), c5_spid.clone());
@@ -1281,7 +1396,7 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                             "the received document is not XML; no Tax Data Document can carry it".to_string()
                         })?;
                         let ubl = ubl::parse(&payload).ok().map(|(u, _)| u);
-                        if type_code == "R" {
+                        if type_code == "R" && a.country == "AE" {
                             let Some(u) = ubl.as_ref() else {
                                 return Err(
                                     "cannot build Resubmit TDD (TDT-006=R): document is not valid UBL XML".to_string(),
@@ -1305,7 +1420,7 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                             date: &date,
                             time: &time,
                         };
-                        Ok(tdd::build(&r, ubl.as_ref(), &source))
+                        a.report(&r, uuid, (&received_on, &received_at), ubl.as_ref(), &source)
                     })
                     .await;
                     let xml = match built {
@@ -1328,7 +1443,7 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                             "UPDATE documents SET tdd = $2, tdd_instance_id = $3
                               WHERE id = $1 AND tdd IS NULL AND tdd_attempt = $4
                                 AND fta_state NOT IN ('not_required', 'withdrawn')
-                                AND NOT (direction = 'outbound' AND (state = 'rejected' OR mls_rejected))",
+                                AND NOT (direction = 'outbound' AND (state = 'rejected' OR mls_rejected AND tdd_uuid IS NULL))",
                         )
                         .bind(id)
                         .bind(&sealed)
@@ -1362,7 +1477,7 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                             let _ = st.blobs.delete(&sealed).await;
                             let skip: Result<bool, _> = sqlx::query_scalar(
                                 "SELECT fta_state IN ('not_required', 'withdrawn')
-                                     OR (direction = 'outbound' AND (state = 'rejected' OR mls_rejected))
+                                     OR (direction = 'outbound' AND (state = 'rejected' OR mls_rejected AND tdd_uuid IS NULL))
                                    FROM documents WHERE id = $1",
                             )
                             .bind(id)
@@ -1383,18 +1498,18 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                     }
                 }
             };
-            // Per UAE DCTCE SA 1.0.5 (§3.2, §4.2, §5.2, §7.2, §15.5) and EIA 1.0.0 (§4.1),
-            // every TDD/TDS sent to C5 MUST use TypeVersion=1.0 and MLS_TYPE=ALWAYS_SEND.
+            // Per UAE DCTCE SA 1.0.5 (§3.2, §4.2, §5.2, §7.2, §15.5) and EIA 1.0.0 (§4.1), and the architectures of
+            // Oman and Slovakia, every TDD/TDS sent to C5 MUST use TypeVersion=1.0 and MLS_TYPE=ALWAYS_SEND.
             let h = header(
                 reporter,
                 &c5_participant,
                 &doctype,
                 &process,
                 &instance,
-                tdd::TDD_NS,
+                a.namespace,
                 "1.0",
                 "TaxData",
-                "AE",
+                a.country,
                 Some("ALWAYS_SEND"),
             );
             let ep = match transport::resolve(st, &h.receiver, &doctype, &process).await {
@@ -1430,21 +1545,22 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                             transport::PostError::Send(SendError::Transient("database unavailable".into()))
                         });
                     }
+                    // `rejected` after it was sent: a corrected document has taken its place.
                     let state_row: Result<(bool, Option<String>, Option<time::OffsetDateTime>), sqlx::Error> =
                         sqlx::query_as(
-                            "SELECT mls_rejected, tdd_peer_ap, tdd_dispatched_at FROM documents WHERE id = $1 FOR UPDATE",
+                            "SELECT mls_rejected AND tdd_uuid IS NULL OR state = 'rejected', tdd_peer_ap, tdd_dispatched_at FROM documents WHERE id = $1 FOR UPDATE",
                         )
                         .bind(id)
                         .fetch_one(&mut *tx)
                         .await;
-                    let (cur_mls_rejected, cur_peer_ap, cur_dispatched) = match state_row {
+                    let (dropped, cur_peer_ap, cur_dispatched) = match state_row {
                         Ok(r) => r,
                         Err(e) => {
                             tracing::error!(error = %e, "job database error");
                             return Err(transport::PostError::Send(SendError::Transient("database unavailable".into())));
                         }
                     };
-                    if outbound && cur_mls_rejected && cur_peer_ap.is_none() && cur_dispatched.is_none() {
+                    if outbound && dropped && cur_peer_ap.is_none() && cur_dispatched.is_none() {
                         return Err(transport::PostError::Aborted);
                     }
                     let marked = async {
@@ -1542,21 +1658,21 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                 &delivered.peer,
                 &doctype,
                 &process,
-                Some("AE"),
-                Some((reporter, "AE")),
+                Some(a.country),
+                Some((reporter, a.country)),
             )
             .await?;
             let kind_note =
                 if d.tdd_attempt > 0 { "Resubmitted Tax Data Document (TDT-006=R)" } else { "Tax Data Document" };
             let (fta, detail) = match st.cfg.cluster.c5_confirmation {
                 crate::config::C5Confirmation::Mls => {
-                    ("reported", format!("{kind_note} delivered to the FTA's corner 5 ({})", delivered.peer))
+                    ("reported", format!("{kind_note} delivered to the {}'s corner 5 ({})", a.name, delivered.peer))
                 }
                 crate::config::C5Confirmation::Receipt => (
                     "accepted",
                     format!(
-                        "{kind_note} delivered to the FTA's corner 5 ({}); its signed receipt is the confirmation",
-                        delivered.peer
+                        "{kind_note} delivered to the {}'s corner 5 ({}); its signed receipt is the confirmation",
+                        a.name, delivered.peer
                     ),
                 ),
             };
@@ -1657,6 +1773,29 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
     if report_open {
         return Outcome::Defer(Duration::from_secs(2));
     }
+    if corner5::of(&d.sender).is_some_and(|a| a.country != "AE") {
+        // As it is now: `d` was read before the report job was seen to be over.
+        let now = async {
+            let mut conn = st.db.acquire().await?;
+            let owes: bool = sqlx::query_scalar(
+                "SELECT tdd_uuid IS NOT NULL AND tdd_dispatched_at IS NULL AND tdd_receipt IS NULL FROM documents WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&mut *conn)
+            .await?;
+            Ok::<_, sqlx::Error>((owes, pipeline::report_unanswered(&mut conn, st, id).await?))
+        };
+        match now.await {
+            Ok((true, _)) => {
+                return Outcome::Fail(
+                    "the report that replaces the earlier document's never went out, and this one takes it back; document-retry sends both".into(),
+                );
+            }
+            Ok((_, true)) => return Outcome::Defer(Duration::from_secs(15)),
+            Ok(_) => {}
+            Err(e) => return db(e),
+        }
+    }
     let any_tdd_evidence: bool = match sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = $1 AND (transmission = 'tdd' OR transmission LIKE 'tdd-r-%'))
              OR EXISTS (SELECT 1 FROM tdd_attempts WHERE document_id = $1 AND kind <> 'W'
@@ -1673,6 +1812,7 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
     // ambiguous lost-receipt crash or duplicate-confirmed historical S never suppresses a required Withdraw TDD.
     let had_submission = d.has_tdd_receipt
         || any_tdd_evidence
+        || d.tdd_uuid.is_some()
         || d.tdd_peer_ap.is_some()
         || d.tdd_dispatched_at.is_some()
         || d.tdd_withdraw_peer_ap.is_some()
@@ -1727,21 +1867,27 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
         }
     }
     let reporter = &d.sender;
-    let doctype = Id::new(tdd::DOCUMENT_TYPE_SCHEME, tdd::DOCUMENT_TYPE);
+    let a = match authority(reporter) {
+        Ok(a) => a,
+        Err(o) => return o,
+    };
+    let doctype = Id::new(tdd::DOCUMENT_TYPE_SCHEME, a.document_type);
     let process = Id::new("cenbii-procid-ubl", tdd::PROFILE_ID);
     let w_transmission = tdd_withdraw_transmission(d.tdd_withdraw_attempt);
     let delivered = match load_acceptance(st, (id, &w_transmission)).await {
         Ok(Some(delivered)) => delivered,
         Ok(None) => {
-            let (c5_participant, c5_spid) = match c5(st) {
+            let (c5_participant, c5_spid) = match c5(st, a) {
                 Ok(v) => v,
                 Err(o) => return o,
             };
             let (xml, instance) = match (d.tdd_withdraw.clone(), d.tdd_withdraw_instance_id.clone()) {
                 (Some(x), Some(i)) => (x, i),
                 _ => {
-                    let scope = tdd::scope(true, d.report_only, &d.receiver);
+                    let scope = a.scope(true, d.report_only, &d.receiver);
                     let (_, date, time) = now_parts();
+                    let (_, received_on, received_at) = parts(d.created_at);
+                    let uuid = d.tdd_uuid.unwrap_or(id);
                     let (reporter_owned, payload, sbdh_id, spid, c5) = (
                         d.sender.clone(),
                         d.payload.clone(),
@@ -1750,7 +1896,8 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
                         c5_spid.clone(),
                     );
                     let built = tokio::task::spawn_blocking(move || {
-                        let source = Document::parse(&payload).ok()?;
+                        let source = Document::parse(&payload)
+                            .map_err(|_| "the document is not XML; no Withdraw TDD can carry it".to_string())?;
                         let ubl = ubl::parse(&payload).ok().map(|(u, _)| u);
                         let r = tdd::Reporting {
                             role: tdd::Role::Sender,
@@ -1763,14 +1910,12 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
                             date: &date,
                             time: &time,
                         };
-                        Some(tdd::build(&r, ubl.as_ref(), &source))
+                        a.report(&r, uuid, (&received_on, &received_at), ubl.as_ref(), &source)
                     })
                     .await;
                     let xml = match built {
-                        Ok(Some(xml)) => xml,
-                        Ok(None) => {
-                            return Outcome::Fail("the document is not XML; no Withdraw TDD can carry it".into());
-                        }
+                        Ok(Ok(xml)) => xml,
+                        Ok(Err(msg)) => return Outcome::Fail(msg),
                         Err(e) => {
                             tracing::error!(%id, error = %e, "building a Withdraw Tax Data Document");
                             return Outcome::Retry("internal error".into());
@@ -1833,10 +1978,10 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
                 &doctype,
                 &process,
                 &instance,
-                tdd::TDD_NS,
+                a.namespace,
                 "1.0",
                 "TaxData",
-                "AE",
+                a.country,
                 Some("ALWAYS_SEND"),
             );
             let ep = match transport::resolve(st, &h.receiver, &doctype, &process).await {
@@ -1954,15 +2099,15 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
                 &delivered.peer,
                 &doctype,
                 &process,
-                Some("AE"),
-                Some((reporter, "AE")),
+                Some(a.country),
+                Some((reporter, a.country)),
             )
             .await?;
             match st.cfg.cluster.c5_confirmation {
                 crate::config::C5Confirmation::Receipt => {
                     let detail = format!(
-                        "Withdraw Tax Data Document (TDT-006=W) delivered to the FTA's corner 5 ({}); its signed receipt is the confirmation",
-                        delivered.peer
+                        "Withdraw Tax Data Document (TDT-006={}) delivered to the {}'s corner 5 ({}); its signed receipt is the confirmation",
+                        a.withdraw, a.name, delivered.peer
                     );
                     if tdd_withdraw_mls_rejected {
                         pipeline::record_event_in(&mut tx, st, id, "fta_withdraw_reported", Some(&detail)).await?;
@@ -1972,8 +2117,8 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
                 }
                 crate::config::C5Confirmation::Mls => {
                     let detail = format!(
-                        "Withdraw Tax Data Document (TDT-006=W) delivered to the FTA's corner 5 ({})",
-                        delivered.peer
+                        "Withdraw Tax Data Document (TDT-006={}) delivered to the {}'s corner 5 ({})",
+                        a.withdraw, a.name, delivered.peer
                     );
                     if !tdd_withdraw_mls_rejected && cur_fta != "withdrawn" {
                         sqlx::query("UPDATE documents SET fta_state = 'reported', updated_at = now() WHERE id = $1")
@@ -2082,7 +2227,7 @@ async fn send_mls(st: &AppState, job: &Job) -> Outcome {
             let (target_c2, ep) =
                 match transport::resolve(st, &Id::participant(&requested_c2), &mls_dt, &mls_proc).await {
                     Ok(ep) => (requested_c2.clone(), ep),
-                    Err(SendError::Permanent(reason))
+                    Err(SendError::Permanent(reason) | SendError::Unregistered(reason))
                         if d.mls_target.is_none() && !requested_c2.eq_ignore_ascii_case(&default_c2) =>
                     {
                         tracing::warn!(
@@ -2094,7 +2239,7 @@ async fn send_mls(st: &AppState, job: &Job) -> Outcome {
                         );
                         match transport::resolve(st, &Id::participant(&default_c2), &mls_dt, &mls_proc).await {
                             Ok(ep) => (default_c2.clone(), ep),
-                            Err(SendError::Permanent(r2)) => {
+                            Err(SendError::Permanent(r2) | SendError::Unregistered(r2)) => {
                                 tracing::error!(
                                     %id,
                                     default_c2 = %default_c2,
@@ -2108,7 +2253,7 @@ async fn send_mls(st: &AppState, job: &Job) -> Outcome {
                             Err(e) => return e.into(),
                         }
                     }
-                    Err(SendError::Permanent(reason)) => {
+                    Err(SendError::Permanent(reason) | SendError::Unregistered(reason)) => {
                         tracing::error!(
                             %id,
                             target = %requested_c2,
@@ -2249,22 +2394,23 @@ fn mls_issues(errors: &Value) -> Vec<Issue> {
         .unwrap_or_default()
 }
 
-/// Registers or removes a participant in the SML, only from the state that asked for it: a registration that
+/// Registers or removes a participant in the SML (or at its country's SMP), only from the state that asked for it: a registration that
 /// runs after the participant was deleted does nothing (and a deletion of a participant registered again
 /// neither). The new state, the partner's `participant.registered` and the job's end commit together, by the
 /// lease holder only: a worker that dies or loses the database after the SML answered leaves the job to run again
 /// (the SML call is idempotent), never a registration nobody was told about.
 async fn smp(st: &AppState, job: &Job, create: bool) -> Outcome {
     let participant = job.ref_id;
-    let row: Option<(String, String)> = match sqlx::query_as("SELECT value, status FROM participants WHERE id = $1")
-        .bind(participant)
-        .fetch_optional(&st.db)
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => return db(e),
-    };
-    let Some((value, status)) = row else {
+    let row: Option<(String, String, String, Vec<String>)> =
+        match sqlx::query_as("SELECT value, status, name, specifications FROM participants WHERE id = $1")
+            .bind(participant)
+            .fetch_optional(&st.db)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return db(e),
+        };
+    let Some((value, status, name, specifications)) = row else {
         return Outcome::Fail("participant no longer exists".into());
     };
     let (from, to) = if create { ("pending", "registered") } else { ("deleting", "deleted") };
@@ -2275,7 +2421,45 @@ async fn smp(st: &AppState, job: &Job, create: bool) -> Outcome {
     if let Err((retry, m)) = crate::sandbox::sml_guard(st, &st.db, participant, create).await {
         return if retry { Outcome::Retry(m) } else { Outcome::Fail(m) };
     }
-    match crate::sml::manage(st, create, &Id::participant(&value)).await {
+    let published = if national_smp::has(&value) {
+        // A registration that is still running would publish it again after the removal.
+        if !create {
+            let running: Result<bool, sqlx::Error> = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM jobs WHERE kind = 'smp_register' AND ref_id = $1 AND done_at IS NULL AND locked_until > now())",
+            )
+            .bind(participant)
+            .fetch_one(&st.db)
+            .await;
+            match running {
+                Ok(true) => return Outcome::Defer(Duration::from_secs(5)),
+                Ok(false) => {}
+                Err(e) => return db(e),
+            }
+        }
+        let types = match create {
+            true => national_smp::types(&st.cfg, &specifications),
+            false => national_smp::all_types(&specifications),
+        };
+        let p = national_smp::Participant { value: &value, name: &name, types };
+        match national_smp::manage(st, create, &p).await {
+            Ok(detail) => Ok(detail),
+            Err(Trouble::Wait(why)) => {
+                let told = sqlx::query(
+                    "UPDATE participants SET status_detail = $2, updated_at = now()
+                      WHERE id = $1 AND status = $3 AND status_detail IS DISTINCT FROM $2",
+                );
+                return match told.bind(participant).bind(&why).bind(from).execute(&st.db).await {
+                    Ok(_) => Outcome::Defer(Duration::from_secs(600)),
+                    Err(e) => db(e),
+                };
+            }
+            Err(Trouble::Retry(m)) => Err((true, m)),
+            Err(Trouble::Fail(m)) => Err((false, m)),
+        }
+    } else {
+        crate::sml::manage(st, create, &Id::participant(&value)).await.map(str::to_string)
+    };
+    match published {
         Ok(detail) => {
             let recorded = async {
                 let mut tx = st.db.begin().await?;

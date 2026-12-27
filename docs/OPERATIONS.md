@@ -84,7 +84,21 @@ verified or published.
 A participant in Malaysia also names its TIN at the tax authority (`tax id` at the end of its line): check that it is the
 claimant's too, and that the company has appointed you as its intermediary in the MyInvois portal. The documents of whoever
 is verified with a TIN are submitted in that taxpayer's name. `fiscenvo-asp participant-tax-id <participant-id>
-<TIN[:registration number]|exempt>` corrects it for the documents still to come.
+<TIN[:registration number]|exempt>` corrects it for the documents still to come. The same holds in Singapore for the GST
+registration number: verify the participant once it has activated the submission to IRAS at the national SMP, and set it to
+`exempt` when it ends that: nothing is submitted for it from then on, and what still waited becomes `failed`.
+
+Participants of Malaysia (`0230:`), Oman (`0248:`), Singapore (`0195:`) and Slovakia (`0245:`) are published by the national SMP, never by
+yours. After `participant-verify` the service registers an Omani one at the Oman Tax Authority's SMP; in the other countries you
+register it there, with the endpoint `AP_PUBLIC_URL` and your access point certificate. Until it is done the participant stays
+`pending` and its `status_detail` says what is missing: the registration, or in Oman the company's connection to you in the
+Fawtara portal. It is looked at every 10 minutes and never fails for waiting. A removal waits in the same way (`deleting`): in Oman
+until the company has disconnected you in the portal, elsewhere until you have removed it there. Invoice and credit note have to
+be there, self-billing need not.
+
+Your own address, `0242:<SPID>` with the document type of the Message Level Status, has to be registered as well: the authority and
+the other access points look it up to answer you, and until then every participant stays `pending`. With an SMP of your own run
+`fiscenvo-asp sml-address-register`; without one the service registers it at Oman's SMP itself, and in the other countries you do.
 
 ### Partners
 
@@ -181,7 +195,8 @@ map to this API one to one (docs/API.md).
    them (the issuing CAs, not the root).
 3. Publish the AS4 endpoint and the SMP on https/443 (`AP_PUBLIC_URL`, `SMP_PUBLIC_URL`).
 4. [Register the SMP in the SMK](#sml-management) with the test SMP certificate and `SML_SMP_ID`.
-   Our own SPID participant (`0242:<SPID>`) is served by the SMP automatically for MLS.
+   The SMP serves our own address (`0242:<SPID>`) for the status messages (MLS) sent to us; `fiscenvo-asp sml-address-register`
+   makes the SML name our SMP for it. Without that nobody can send us one, corner 5 included.
 5. Register a test participant through the API, verify it (`fiscenvo-asp participant-verify`) and check: `dig NAPTR <bdxl name>` resolves to your SMP; `GET
    /v1/lookup?participant=…` finds your own endpoint.
 6. **Peppol Testbed** ([testbed.peppol.org](https://www.testbed.peppol.org)): import the test AP certificate in the
@@ -270,6 +285,8 @@ Peppol AP and SMP certificates are valid for a limited time and must be renewed 
 4. CA rollovers (a new Peppol CA generation): put old and new issuing CAs in the trust files during the overlap.
 5. Check: `openssl x509 -noout -dates` on the new files; `GET /v1/lookup` for one of our participants shows the
    new certificate's CN; send a test document.
+6. With participants of Malaysia, Oman, Singapore or Slovakia: their national SMPs publish the old certificate until they are told.
+   `fiscenvo-asp participants-republish` tells Oman's in the same minutes; in the others you enter it yourself.
 
 ## Encryption key rotation (`ARCHIVE_KEYS`)
 
@@ -405,9 +422,12 @@ answers again after an outage, everything waiting for it is due at once instead 
   each with an event and a webhook in one transaction. For an overdue `fta_state = 'reported'` document awaiting a
   missing C5 MLS past `MLS_DEADLINE_MINUTES` (UAE DCTCE SA §§3.2.2/4.2.2/5.2.2/7.2.2), reconcile status with corner 5
   first and then pass `--confirm-c5-missing` (`fiscenvo-asp document-retry <document-id> --confirm-c5-missing`), which
-  records an audited operator confirmation note before minting a fresh attempt. When C3 rejects an outbound document
-  via MLS `RE` after its TDD was already submitted or dispatched, a Withdraw TDD (`TDT-006=W`) is queued automatically
-  (`fta_state = withdrawn` once C5 confirms). A receiver's earlier signed refusal of the same message stays recorded
+  records an audited operator confirmation note before minting a fresh attempt. Not for an Omani report: the architecture forbids
+  to send it again without an answer (SA 1.0.5 §5.6, §6.6), the authority has to repeat its answer. When C3 rejects an outbound document
+  via MLS `RE` after its TDD was already submitted or dispatched, a Withdraw TDD (`TDT-006=W`; in Oman `D`) is queued automatically
+  (`fta_state = withdrawn` once C5 confirms). A Slovak report stands until the client corrects or cancels the document
+  ([API.md](API.md#oman-and-slovakia-reports-and-corrections)); a cancelled correction whose own report failed for good needs
+  `document-retry`, which sends that report and then its withdrawal. A receiver's earlier signed refusal of the same message stays recorded
   (`peer_refusals`, kept with the document): if it then answers EBMS:4001, the document fails again with that reason.
   A document already delivered, one rejected by its receiver's MLS after delivery (sending is not retried), or one
   whose job is still running is left alone (the command says so). Inserting a job by hand does not leave `failed`.

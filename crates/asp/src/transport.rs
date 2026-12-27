@@ -26,6 +26,9 @@ pub enum SendError {
     /// Retrying will not help (receiver not on Peppol, refused by the receiving AP).
     #[error("{0}")]
     Permanent(String),
+    /// The receiver is not on Peppol at all: as final as [`SendError::Permanent`].
+    #[error("{0}")]
+    Unregistered(String),
     /// The receiving access point already has PEER_SEND_MAX_CONCURRENT messages from us in flight: later.
     #[error("the receiving access point is busy with our other messages")]
     Busy,
@@ -159,7 +162,7 @@ pub async fn lookup(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) ->
     match st.lookup.as_ref() {
         Lookup::Static(table) => {
             let ep = table.get(&receiver.value.to_lowercase()).or_else(|| table.get("*")).cloned();
-            ep.ok_or_else(|| SendError::Permanent(format!("{} is not in the static directory", receiver.value)))
+            ep.ok_or_else(|| SendError::Unregistered(format!("{} is not in the static directory", receiver.value)))
         }
         Lookup::Sml { .. } => {
             let signed = signed_metadata(st, receiver, doctype, process).await?;
@@ -248,17 +251,28 @@ fn metadata_key(receiver: &Id, doctype: &Id, process: &Id) -> String {
 async fn registrations_live(st: &AppState, receiver: &Id) -> Result<(String, Vec<Id>), SendError> {
     let smp_url = smp_of(st, receiver)
         .await?
-        .ok_or_else(|| SendError::Permanent(format!("{} is not registered in the Peppol SML", receiver.value)))?;
-    let (code, group) = get_text(st, &smp::service_group_url(&smp_url, receiver)).await?;
-    if code == 404 {
-        return Err(SendError::Permanent(format!("{} is unknown to its SMP", receiver.value)));
-    }
-    if code != 200 {
-        return Err(SendError::Transient(format!("SMP answered HTTP {code}")));
-    }
-    let registered = smp::service_group_doctypes(&group)
-        .map_err(|e| SendError::Transient(format!("unusable SMP answer: {}", e.0)))?;
+        .ok_or_else(|| SendError::Unregistered(format!("{} is not registered in the Peppol SML", receiver.value)))?;
+    let registered = service_group(st, &smp_url, receiver)
+        .await?
+        .ok_or_else(|| SendError::Permanent(format!("{} is unknown to its SMP", receiver.value)))?;
     Ok((smp_url, registered))
+}
+
+/// The document types an SMP lists for `receiver`; None when it does not know it.
+async fn service_group(st: &AppState, smp_url: &str, receiver: &Id) -> Result<Option<Vec<Id>>, SendError> {
+    match get_text(st, &smp::service_group_url(smp_url, receiver)).await? {
+        (404, _) => Ok(None),
+        (200, group) => smp::service_group_doctypes(&group)
+            .map(Some)
+            .map_err(|e| SendError::Transient(format!("unusable SMP answer: {}", e.0))),
+        (code, _) => Err(SendError::Transient(format!("SMP answered HTTP {code}"))),
+    }
+}
+
+/// The document types the network lists for `receiver` now, past the cache; none when it is not registered.
+pub(crate) async fn registered_now(st: &AppState, receiver: &Id) -> Result<Vec<Id>, SendError> {
+    let Some(smp_url) = smp_of(st, receiver).await? else { return Ok(vec![]) };
+    Ok(service_group(st, &smp_url, receiver).await?.unwrap_or_default())
 }
 
 /// The receiver's signed SMP metadata for this document type and process: from the caches (shared by every
@@ -351,6 +365,17 @@ async fn forget_smp(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) {
     st.cache.forget(&st.db, &group_key(receiver)).await;
 }
 
+/// [`lookup`] with what the SMP says now.
+pub(crate) async fn lookup_fresh(
+    st: &AppState,
+    receiver: &Id,
+    doctype: &Id,
+    process: &Id,
+) -> Result<Endpoint, SendError> {
+    forget_smp(st, receiver, doctype, process).await;
+    lookup(st, receiver, doctype, process).await
+}
+
 /// Marks the cached SMP answers due for a refresh without deleting them: the next lookup asks the SMP again, and
 /// still serves the cached answer via stale-if-error if the SMP is down too.
 async fn stale_smp(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) {
@@ -361,7 +386,7 @@ async fn stale_smp(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) {
 /// The endpoint, or why not and whether a newer SMP answer could change that.
 async fn resolve_once(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) -> Result<Endpoint, (SendError, bool)> {
     let ep = lookup(st, receiver, doctype, process).await.map_err(|e| {
-        let stale = matches!(e, SendError::Permanent(_));
+        let stale = matches!(e, SendError::Permanent(_) | SendError::Unregistered(_));
         (e, stale)
     })?;
     // An expired (or not yet valid) certificate is its operator's slip, mended by renewing it and updating the

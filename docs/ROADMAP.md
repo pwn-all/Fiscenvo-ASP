@@ -37,8 +37,8 @@ from the European Commission; this one has none yet.
 | 2. Official rules (built) | The published validation rules of every supported specification, fetched by version and checksum, run in the service itself | the same verdicts as Saxon-HE, valid and invalid documents |
 | 3. Malaysia (built) | MyInvois clearance before the Peppol delivery: conversion, signature (JSON 1.1), submission, polling, cancellation; the validated reference in PINT MY | the signature of the official JSON samples reproduced; an emulator of the public API contract |
 | 4. eDelivery | The EC eDelivery AS4 1.x profile on an endpoint of its own: agreements, party types, several payloads, compressed or not, the three key references, sign-only where a network prescribes it | Domibus and phase4, both directions |
-| 5. Corner 5 beyond the UAE | Tax Data Documents of Oman and Slovakia | official XSD, Schematron, examples and UUID test vectors |
-| 6. Singapore | The invoice data submission to IRAS after delivery (flow 1A: sales sent over the network) | an emulator of the IRAS API v2.0 contract, the cases of the IMDA test script |
+| 5. Corner 5 beyond the UAE (built) | Tax Data Documents of Oman and Slovakia, PINT OM, corrections, withdrawals and cancellations; registration at the national SMPs (Oman's over its API, the others seen in the network) | official XSD, Schematron, examples and UUID test vectors; stand-ins for corner 5 and the SMPs |
+| 6. Singapore (built) | The invoice data submission to IRAS after delivery (flow 1A: sales sent over the network) | an emulator of the IRAS API v2.0 contract |
 | 7. National platforms | See "After that" | per platform |
 
 Message Level Status, statistics reporting (TSR, EUSR), revocation checks and the SML are part of the access point
@@ -67,9 +67,9 @@ needs ISO/IEC 27001 or a recognised equivalent, and every provider needs it by 2
 | Australia, New Zealand | government | PINT A-NZ | – | 1–2 |
 | Japan | voluntary | PINT JP (standard, self-billing, non-registered) | – | 1–2 |
 | Malaysia | MyInvois: the last phase began 2026-01-01, later dates for newer businesses, exempt below RM 3 million | PINT MY | IRBM validation, before the delivery in the PINT MY process | 3 |
-| Singapore | GST InvoiceNow, in phases | PINT SG | IRAS submission; the national SMP. Purchases, sales off the network and petty cash are reported too, from the accounts: not by an access point alone | 6 (sales sent over the network) |
+| Singapore | GST InvoiceNow, in phases | PINT SG | IRAS submission; the national SMP. Purchases, sales off the network and petty cash are reported too, from the accounts: not by an access point alone | 6 (sales sent over the network); the SMP's API planned |
 | Oman | from 2027-04-01 (supplies above OMR 5 million), all from 2027-10-01 | PINT OM | OTA corner 5; the authority's SMP | 5 |
-| Slovakia | from 2027-01-01 | BIS Billing 3.0 | FS SR corner 5; the national SMP and its token | 5, SMP blocked |
+| Slovakia | from 2027-01-01 | BIS Billing 3.0 | FS SR corner 5; the national SMP and its token | 5; registering at the SMP from here blocked |
 
 ## eDelivery and its networks
 
@@ -113,10 +113,13 @@ What would settle each is a document or an account, not more code.
 
 | Question | Settled by |
 | -------- | ---------- |
-| The corner 5 participants of Oman and Slovakia: a pattern is published, the exact value is not confirmed by a second source | the authority, when it onboards the operator (`C5_PARTICIPANT` has no default there) |
+| The corner 5 participants of Oman and Slovakia: a pattern is published, the exact value is not confirmed by a second source | the authority, when it onboards the operator (`OM_C5_PARTICIPANT` and `SK_C5_PARTICIPANT` have no default) |
+| The UUID of an Omani invoice: the architecture (1.0.5, §11.2.3, with a test vector) takes the totals as they are written, the 72 samples of PINT OM and the Tax Data Document 1.0.2 take them with three decimals. The rules check neither. We compute it by the text, only where the client gave none; with three decimals both agree | the Oman Tax Authority |
+| Oman: from when the authority takes the Tax Data Document 1.0.2. It wants both registrations of a seller who has two; 1.0.1, in force, refuses the second. We send the one of VAT | OpenPeppol, the Oman Tax Authority |
+| Slovakia: whether the report of a corrected invoice (`R`) repeats the UUID of the report it replaces. We repeat it, as Oman's text asks for its own | the Financial Administration; the Slovak architecture 1.2.2 awaits its final approval |
 | Interfaces of the Malaysian and Slovak national SMPs | MDEC; the Financial Administration of Slovakia |
 | MyInvois itself: our submissions are proven against an emulator and the SDK's samples only; an intermediary's certificate of a foreign operator; rejection on behalf of a buyer | an account in the MyInvois sandbox, a certificate of a licensed Malaysian CA |
-| IRAS: what `DUPLICATE_RECORD` answers after a lost response; rate limits | the IRAS sandbox |
+| IRAS itself: our submissions are proven against an emulator only. After a lost answer we take `DUPLICATE_RECORD` for "it has it" and ask for the acknowledgement; the text does not say it so. Rate limits are not published | the IRAS sandbox |
 | MLS policies: Germany asks for `ALWAYS_SEND`; Luxembourg's and Belgium's texts are release candidates | the approved PASRs |
 | Croatia: whether `eb:AgreementRef` is required, and other contradictions between text and samples | the test portal of the tax administration |
 | Consent to redistribute the OpenPeppol Schematron files (they are fetched, never shipped) | OpenPeppol |
@@ -127,6 +130,7 @@ OpenPeppol: [specifications and dates](https://peppol.org/documentation/technica
 [code lists](https://docs.peppol.eu/edelivery/codelists/),
 [authority specific requirements](https://peppol.org/documentation/governance-documentation/peppol-authority-specific-requirements/),
 [Slovak Tax Data Document](https://docs.peppol.eu/tdd/sk/v1.1.0/).
+Oman: [PINT OM and Tax Data Document](https://docs.peppol.eu/poac/om/), [Decision 189/2026](https://qanoon.om/p/2026/ta20260189/).
 Malaysia: [MyInvois SDK](https://sdk.myinvois.hasil.gov.my/), [PINT MY](https://docs.peppol.eu/poac/my/).
 Singapore: [IMDA InvoiceNow](https://www.imda.gov.sg/how-we-can-help/nationwide-e-invoicing-framework),
 [IRAS GST InvoiceNow Requirement](https://www.iras.gov.sg/taxes/goods-services-tax-(gst)/gst-invoicenow-requirement).

@@ -332,6 +332,7 @@ fn what_myinvois_would_miss_is_said_before_it_is_asked() {
     let hints = |kind: Option<&str>, id: Option<&str>| Hints {
         myinvois_type: kind.map(str::to_string),
         counterparty_id_type: id.map(str::to_string),
+        ..Hints::default()
     };
     let none = Hints::default();
     let without = |a: &str, b: &str| {

@@ -2,8 +2,8 @@
 //! `COUNTRY`), with the identifiers of the OpenPeppol document type code list 9.8. PINT AE's rules are `pint`; every
 //! other one is checked by its official rules (`rules`, or the service at `VALIDATOR_URL`), never less.
 //!
-//! What a UAE participant (scheme 0235) issues is PINT AE and nothing else ([`check`]), so no other specification
-//! is a way around the FTA report.
+//! What a UAE participant (scheme 0235) issues is PINT AE and nothing else, and an Omani one (0248) PINT OM ([`check`]), so
+//! no other specification is a way around the report to the tax authority.
 
 use peppol::sbdh::Id;
 use peppol::smp::WILDCARD;
@@ -35,7 +35,7 @@ pub static PINT_AE: Spec = Spec {
     credit_notes: true,
 };
 
-static OTHERS: [Spec; 9] = [
+static OTHERS: [Spec; 10] = [
     Spec {
         name: "bis-billing-3",
         scheme: "busdox-docid-qns",
@@ -52,6 +52,7 @@ static OTHERS: [Spec; 9] = [
     pint("pint-eu", "urn:peppol:pint:billing-1@eu-1", None, true),
     pint("pint-sg", "urn:peppol:pint:billing-1@sg-1", None, true),
     pint("pint-my", "urn:peppol:pint:billing-1@my-1", Some("urn:peppol:pint:selfbilling-1@my-1"), true),
+    pint("pint-om", "urn:peppol:pint:billing-1@om-1", Some("urn:peppol:pint:selfbilling-1@om-1"), true),
     pint("pint-aunz", "urn:peppol:pint:billing-1@aunz-1", Some("urn:peppol:pint:selfbilling-1@aunz-1"), true),
     pint("pint-jp", "urn:peppol:pint:billing-1@jp-1", Some("urn:peppol:pint:selfbilling-1@jp-1"), false),
     // Businesses that are not registered for Japan's consumption tax.
@@ -81,7 +82,7 @@ const fn pint(
     Spec { name, scheme: WILDCARD, billing: (billing, PINT_BILLING), self_billing, credit_notes }
 }
 
-fn all() -> impl Iterator<Item = &'static Spec> {
+pub fn all() -> impl Iterator<Item = &'static Spec> {
     std::iter::once(&PINT_AE).chain(&OTHERS)
 }
 
@@ -147,6 +148,10 @@ impl Spec {
         !self_billed || self.self_billing.is_some()
     }
 
+    pub fn self_bills_with(&self, process: &Id) -> bool {
+        self.self_billing.is_some_and(|(_, p)| p == process.value)
+    }
+
     /// Document type and process of an invoice or credit note, self-billed or not; None when the specification has
     /// no such document.
     pub fn document_type(&self, kind: Kind, self_billed: bool) -> Option<(Id, Id)> {
@@ -183,7 +188,8 @@ pub fn not_enabled(u: &Ubl, enabled: &[&'static Spec]) -> Violation {
 }
 
 /// What this service checks itself in a document of another specification than PINT AE, before the official
-/// artefacts: the document type exists, the process is its own, and no UAE participant sells or issues with it.
+/// artefacts: the document type exists, the process is its own, and nobody sells or
+/// issues with it whose country has its own.
 pub fn check(spec: &Spec, u: &Ubl) -> Vec<Violation> {
     let mut v = Vec::new();
     match spec.document_type(u.kind, u.self_billed) {
@@ -193,12 +199,24 @@ pub fn check(spec: &Spec, u: &Ubl) -> Vec<Violation> {
         }
         Some(_) => {}
     }
-    let uae = |p: &ubl::Party| p.endpoint.as_deref().is_some_and(ubl::is_uae);
-    if uae(&u.seller) || uae(u.sender_receiver().0) {
-        v.push(fatal(
+    let own = |p: &ubl::Party| {
+        p.endpoint.as_deref().and_then(crate::corner5::of).filter(|a| a.specification.is_some_and(|s| s != spec.name))
+    };
+    match own(&u.seller).or_else(|| own(u.sender_receiver().0)) {
+        Some(a) if a.country == "AE" => v.push(fatal(
             "asp-uae-issuer",
             format!("A UAE participant sells and issues with PINT AE only, not with {}", spec.name),
-        ));
+        )),
+        Some(a) => v.push(fatal(
+            "asp-issuer",
+            format!(
+                "A participant of scheme {} sells and issues with {} only, not with {}",
+                a.scheme,
+                a.specification.unwrap_or_default(),
+                spec.name
+            ),
+        )),
+        None => {}
     }
     v
 }
@@ -250,6 +268,7 @@ mod tests {
             ("pint-eu", "eu-1", false),
             ("pint-sg", "sg-1", false),
             ("pint-my", "my-1", true),
+            ("pint-om", "om-1", true),
             ("pint-aunz", "aunz-1", true),
         ] {
             let mut expected = vec![];
@@ -278,7 +297,7 @@ mod tests {
                 assert_eq!(of_customization(customization), Some((spec, sb)), "{customization}");
             }
         }
-        assert_eq!(of_customization("urn:peppol:pint:billing-1@om-1"), None);
+        assert_eq!(of_customization("urn:peppol:pint:billing-1@sa-1"), None);
         let (bis, p) = OTHERS[0].document_type(Kind::Invoice, false).unwrap();
         assert_eq!(of_transmission(&Id::new(WILDCARD, "x"), &p), None);
         assert_eq!(of_transmission(&Id::new(WILDCARD, &bis.value), &p), None, "BIS has no wildcard scheme");
@@ -305,6 +324,10 @@ mod tests {
         assert!(check(jp, &u).is_empty());
         u.seller.endpoint = Some("0235:1001234567".into());
         assert_eq!(check(jp, &u)[0].rule, "asp-uae-issuer");
+        u.seller.endpoint = Some("0248:OM1100003554".into());
+        assert_eq!(check(jp, &u)[0].rule, "asp-issuer");
+        u.seller.endpoint = Some("0245:2020317068".into());
+        assert!(check(jp, &u).is_empty(), "Slovakia has no specification of its own");
     }
 
     #[test]
@@ -312,7 +335,7 @@ mod tests {
         let names = |l: &str| parse_list(l.split(',')).map(|v| v.iter().map(|s| s.name).collect::<Vec<_>>());
         assert_eq!(names("pint-ae,bis-billing-3").unwrap(), ["pint-ae", "bis-billing-3"]);
         assert!(names("pint-ae,pint-ae").unwrap_err().contains("twice"));
-        assert!(names("pint-om").unwrap_err().contains("bis-billing-3"));
+        assert!(names("pint-sa").unwrap_err().contains("bis-billing-3"));
         assert!(names("").is_err() && parse_list([].into_iter()).is_err());
     }
 }

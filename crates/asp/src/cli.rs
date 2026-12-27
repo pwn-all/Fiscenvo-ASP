@@ -11,11 +11,14 @@ pub const USAGE: &str = "usage: (and the partner and account commands below)
   fiscenvo-asp serve             (every service in one process; scaled deployments run asp-api, asp-ap, asp-smp, asp-worker)
   fiscenvo-asp migrate           (applies the database migrations; run once per release, before the services)
   fiscenvo-asp participant-verify <participant-id>   (after checking the client owns the TIN; registers it in the SML)
-  fiscenvo-asp participant-tax-id <participant-id> <TIN[:registration number]|exempt>   (Malaysia: on whose behalf MyInvois validates its documents)
+  fiscenvo-asp participant-tax-id <participant-id> <TIN[:registration number]|GST number|exempt>   (Malaysia: on whose behalf MyInvois validates its documents; Singapore: whose sales go to IRAS)
+  fiscenvo-asp participants-republish   (after a new access point certificate or address: tells Oman's SMP; ours needs no telling, Malaysia, Singapore and Slovakia hear it from you)
   fiscenvo-asp sml-smp-register <physical-ip>   (uses SML_SMP_ID and SMP_PUBLIC_URL)
   fiscenvo-asp sml-smp-read <physical-ip>
   fiscenvo-asp sml-smp-update <physical-ip>
   fiscenvo-asp sml-smp-delete
+  fiscenvo-asp sml-address-register      our own address (0242:<SPID>), for the status messages sent to us
+  fiscenvo-asp sml-address-delete
   fiscenvo-asp participant-migrate-out <participant-id> [key-file]   (prints a generated key if omitted)
   fiscenvo-asp participant-migrate-in <participant-id> <key-file>   (after verifying the TIN)
   fiscenvo-asp participant-migrate-finish <participant-id> <new-smp-url>   (old SMP after DNS cutover)
@@ -59,6 +62,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
                 | "migrate"
                 | "participant-verify"
                 | "participant-tax-id"
+                | "participants-republish"
                 | "report-preview"
                 | "rules-import"
                 | "document-retry"
@@ -66,6 +70,8 @@ pub async fn run(args: &[String]) -> Result<(), String> {
                 | "sml-smp-read"
                 | "sml-smp-update"
                 | "sml-smp-delete"
+                | "sml-address-register"
+                | "sml-address-delete"
                 | "participant-migrate-out"
                 | "participant-migrate-in"
                 | "participant-migrate-finish"
@@ -78,6 +84,8 @@ pub async fn run(args: &[String]) -> Result<(), String> {
     let service = match cmd {
         "serve" => Service::All,
         "migrate" => Service::Migrate,
+        // Oman's SMP knows us by the access point's certificate.
+        "participants-republish" => Service::Worker,
         _ => Service::Cli,
     };
     let cfg = Config::from_env_for(service).map_err(|e| e.to_string())?;
@@ -155,6 +163,14 @@ pub async fn command(st: &AppState, cmd: &str, args: &[String]) -> Result<(), St
             sml::smp(st, sml::Smp::Delete).await.map_err(|(_, msg)| msg)?;
             Ok(())
         }
+        // Status messages to us are looked up like anybody's documents: our SMP serves our own address, and the SML has
+        // to name our SMP for it.
+        ("sml-address-register" | "sml-address-delete", []) => {
+            let own = peppol::sbdh::Id::participant(&format!("0242:{}", st.spid));
+            let done = sml::manage(st, cmd == "sml-address-register", &own).await;
+            println!("{}: {}", own.value, done.map_err(|(_, msg)| msg)?);
+            Ok(())
+        }
         ("participant-migrate-out", [id]) => {
             let key = sml::migration_key();
             migrate_participant(st, id, sml::Migration::Prepare, &key).await?;
@@ -171,21 +187,30 @@ pub async fn command(st: &AppState, cmd: &str, args: &[String]) -> Result<(), St
         ("participant-verify", [id, ..]) => {
             let id = Uuid::parse_str(id).map_err(|_| "participant id is a UUID".to_string())?;
             verify_participant(st, id).await?;
-            println!("{id} verified; SML registration queued");
+            println!("{id} verified; its registration is queued (GET /v1/participants shows what it waits for)");
             Ok(())
+        }
+        ("participants-republish", []) => {
+            let told = crate::national_smp::republish(st).await?;
+            println!("{}", told.join("\n"));
+            match told.iter().filter(|t| t.contains(": FAILED, ")).count() {
+                0 => Ok(()),
+                n => Err(format!("{n} of {} not published", told.len())),
+            }
         }
         ("participant-tax-id", [id, tax_id]) => {
             let id = Uuid::parse_str(id).map_err(|_| "participant id is a UUID".to_string())?;
-            let participant: Option<(String, bool, bool)> = sqlx::query_as(
-                "SELECT p.value, p.country = 'MY' AND 'pint-my' = ANY(p.specifications), c.sandbox
+            let participant: Option<(String, String, Vec<String>, bool)> = sqlx::query_as(
+                "SELECT p.value, p.country, p.specifications, c.sandbox
                    FROM participants p JOIN clients c ON c.id = p.client_id WHERE p.id = $1 AND p.status <> 'deleted'",
             )
             .bind(id)
             .fetch_optional(&st.db)
             .await
             .map_err(|e| e.to_string())?;
-            let (value, malaysian, sandbox) = participant.ok_or("no participant with this id")?;
-            let tax_id = crate::api::tax_id(st, malaysian, sandbox, Some(tax_id)).map_err(|e| e.message)?;
+            let (value, country, specifications, sandbox) = participant.ok_or("no participant with this id")?;
+            let tax_id = crate::api::tax_id(st, &value, &country, &specifications, sandbox, Some(tax_id))
+                .map_err(|e| e.message)?;
             sqlx::query("UPDATE participants SET tax_id = $2, updated_at = now() WHERE id = $1")
                 .bind(id)
                 .bind(&tax_id)
@@ -232,6 +257,9 @@ async fn migrate_participant(st: &AppState, id: &str, step: sml::Migration, key:
     }
     .map_err(|e| e.to_string())?;
     let value = value.ok_or("participant missing or in the wrong state for migration")?;
+    if crate::national_smp::has(&value) {
+        return Err(format!("{value} is published by its country's SMP: the move is made there"));
+    }
     let registered = matches!(step, sml::Migration::Complete);
     crate::sandbox::sml_guard(st, &mut *tx, id, registered).await.map_err(|(_, msg)| msg)?;
     sml::migrate(st, &peppol::sbdh::Id::participant(&value), step, key).await.map_err(|(_, msg)| msg)?;

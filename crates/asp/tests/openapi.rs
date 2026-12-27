@@ -492,6 +492,8 @@ async fn real_answers_and_webhooks_match_the_document() {
     for part in ["xml", "tdd", "evidence"] {
         assert_eq!(a.call(&env, M::GET, &format!("/v1/documents/{id}/{part}"), Some(&ka), Body::None).await.0, 200);
     }
+    let cancel = Body::Json(json!({"reason": "Wrong buyer"}));
+    assert_eq!(a.call(&env, M::POST, &format!("/v1/documents/{id}/cancel"), Some(&ka), cancel).await.0, 409);
     let range = "from=2026-01-01&to=2026-12-31";
     let today = time::OffsetDateTime::now_utc().date();
     let around = format!("from={}&to={}", today - time::Duration::days(1), today + time::Duration::days(1));

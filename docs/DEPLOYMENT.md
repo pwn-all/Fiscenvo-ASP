@@ -51,7 +51,7 @@ Upgrading from a pre-PASR release (migration `0026` or earlier): raise `RETENTIO
 `fiscenvo-asp document-retry` for any withdrawals requested during cutover), or roll **all** `asp-worker` replicas
 strictly before rolling `asp-ap` ([RELEASES.md](RELEASES.md), [OPERATIONS.md](OPERATIONS.md)).
 
-Upgrading to other specifications (migrations `0034` to `0039`): run `migrate` with the new `COUNTRY` or
+Upgrading to other specifications (migrations `0034` to `0041`): run `migrate` with the new `COUNTRY` or
 `PEPPOL_SPECIFICATIONS`, so that it stores their validation rules (it needs `repo1.maven.org` on port 443, or
 [`rules-import`](CONFIGURATION.md#country)): the services do not start without them. With `DATABASE_READ_URL`, let the replica catch up with
 the migration before you roll `asp-smp` (its lookups answer `503` until then). Roll **every** service to this release before you
@@ -79,6 +79,10 @@ All-in-one processes do everything at once. Have the clients stop, and stop the 
 to turn a specification on or off; to turn one off without refusing documents of senders with a cached lookup, run
 `asp-smp` on its own for the change.
 
+There is no way back to an older release once there was a participant of Oman, or with `SK_C5_PARTICIPANT` one of Slovakia,
+outside the sandbox: their reports may still have to be corrected or withdrawn, only this release can do that, and no service
+starts without their settings. For the others:
+
 An older release takes every participant for a UAE one: its SMP would publish PINT AE for a participant of another
 country, and its worker would not know the country of a sender that was removed. So before you go back to an older
 release, on this one:
@@ -98,6 +102,10 @@ release, on this one:
 
 Do not retry their documents on the older release. It states `AE` as your own country in every MLS and Peppol report: with
 another `COUNTRY` there is no way back to it.
+
+Adding the reports of Oman (`pint-om`) or Slovakia (`SK_C5_PARTICIPANT`): set the corner 5 in **every** service, `asp-worker` first and
+`asp-api` last. Only documents submitted from then on are reported. As with `pint-ae` there is no way back once there was such a
+participant outside the sandbox: no service starts without the setting.
 
 Adding `pint-ae` to a service that ran without it: turn it on as above, with the UAE settings (`FTA_C5_PARTICIPANT`,
 `FTA_REPORTING`, `MLS_TYPE`), in **every** service and in `asp-api` last: once that has taken the first claim of a UAE
@@ -204,7 +212,8 @@ volumes; without `fsGroup` and `defaultMode` Kubernetes mounts them `0644` and t
 
 ### Secrets (never in git)
 
-Create them from your secrets manager (or with sealed-secrets / external-secrets); names and keys the manifests use:
+Create them from your secrets manager (or with sealed-secrets / external-secrets); names and keys the manifests use. Outside
+the UAE leave `fta-c5-participant` empty, and set `COUNTRY` and `OM_C5_PARTICIPANT` or `SK_C5_PARTICIPANT` in `config.yaml`:
 
 ```sh
 kubectl -n fiscenvo-asp create secret generic asp-db --from-literal=url='postgres://…@pgbouncer:6432/asp' \

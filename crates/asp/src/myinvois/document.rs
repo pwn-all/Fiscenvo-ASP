@@ -16,7 +16,8 @@ use time::{OffsetDateTime, UtcOffset};
 
 use crate::ubl::{CAC, CBC, Violation, WS};
 
-/// What a PINT MY document cannot say and MyInvois wants to know (query parameters of `POST /v1/documents`).
+/// What a document cannot say and a tax authority wants to know (query parameters of `POST /v1/documents`): MyInvois of
+/// a PINT MY one, IRAS of a PINT SG one.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct Hints {
     /// The exact IRBM type where PINT MY has one code for two: 381 is a credit note (02) or a refund note (04), 389 a
@@ -24,6 +25,8 @@ pub struct Hints {
     pub myinvois_type: Option<String>,
     /// What the other party's registration number is: BRN (the default), NRIC, PASSPORT or ARMY.
     pub counterparty_id_type: Option<String>,
+    /// `false`: no sale that IRAS wants. The seller applies that filter (IMDA's technical playbook 1.4.3, flow 1A).
+    pub iras: Option<bool>,
 }
 
 /// MyInvois refuses a larger document.

@@ -1,0 +1,514 @@
+//! The reports of Slovakia and Oman (`asp::corner5`), from the submission to the authority's answer. The UAE's are in
+//! tests/pasr_edec.rs; that these reports satisfy the authorities' own rules, in tests/official_rules.rs.
+mod common;
+
+use common::samples::{SAMPLES, SLOVAK, Sample};
+use common::*;
+use fiscenvo_asp::fake_peer::FakePeer;
+use fiscenvo_asp::ubl::Kind;
+use peppol::cert::Credentials;
+use peppol::mls::Code;
+use peppol::sbdh;
+use peppol::testpki::self_signed;
+use reqwest::Method as M;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+struct World {
+    env: Env,
+    /// The access point of every buyer that is on Peppol.
+    c3: FakePeer,
+    key: String,
+}
+
+fn omani() -> &'static Sample {
+    SAMPLES.iter().find(|s| s.spec == "pint-om" && !s.self_billed).unwrap()
+}
+
+/// A Slovak and an Omani seller, their buyers at another access point, and a corner 5 that takes both countries' reports
+/// at an address below its SPID.
+async fn world(schema: &str) -> Option<World> {
+    let (cert, key) = self_signed("POP000333");
+    let c3 = FakePeer::new(Credentials::from_pem(&cert, &key).unwrap(), None);
+    let (l, url) = bind().await;
+    serve(l, c3.clone().router());
+    let international = international().await;
+    let env = setup_with(schema, |c| {
+        international(c);
+        c.country = "SK".into();
+        c.specifications = fiscenvo_asp::spec::parse_list(["pint-om", "bis-billing-3"].into_iter()).unwrap();
+        c.c5 = [("SK", "0242:000773-SVK".to_string()), ("OM", "0242:000773-OMN".to_string())].into();
+        // The second is a real buyer that no report goes out about: it gets its invoice.
+        c.report_only_endpoints = vec!["0248:997770000097".into(), AT_BUYER.into()];
+        let fiscenvo_asp::config::Directory::Static { path } = &c.directory else { unreachable!() };
+        let mut peers: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        for spis in c.c5.values() {
+            peers[spis] = peers["0242:000773"].clone();
+        }
+        for buyer in [SLOVAK.buyer.endpoint, omani().buyer.endpoint, AT_BUYER] {
+            peers[buyer] = json!({ "url": format!("{url}/as4"), "cert_pem": cert });
+        }
+        std::fs::write(path, peers.to_string()).unwrap();
+    })
+    .await?;
+    let (client, key) = env.client("Seller", ALL).await;
+    for s in [&SLOVAK, omani()] {
+        let id = env.registered(client, s.seller.endpoint).await;
+        sqlx::query("UPDATE participants SET country = $2, specifications = ARRAY[$3] WHERE id = $1")
+            .bind(id)
+            .bind(s.seller.country)
+            .bind(s.spec)
+            .execute(&env.st.db)
+            .await
+            .unwrap();
+    }
+    Some(World { env, c3, key })
+}
+
+impl World {
+    async fn accepted(&self, xml: &str) -> String {
+        let (code, v) = self.env.submit(&self.key, xml, None).await;
+        assert_eq!(code, 202, "{v}");
+        v["id"].as_str().unwrap().into()
+    }
+
+    async fn reaches(&self, id: &str, state: &str, fta: &str) -> Value {
+        self.env
+            .until(&format!("{state}, {fta}"), async || {
+                let d = self.env.doc(&self.key, id).await;
+                d["state"] == state && d["fta_state"] == fta
+            })
+            .await;
+        self.env.doc(&self.key, id).await
+    }
+
+    /// The buyer's access point refuses the document.
+    async fn refuse(&self, id: &str) {
+        let sbdh: String = sqlx::query_scalar("SELECT sbdh_instance_id FROM documents WHERE id = $1::uuid")
+            .bind(id)
+            .fetch_one(&self.env.st.db)
+            .await
+            .unwrap();
+        let (h, xml) = mls_message("000333", &sbdh, Code::Rejected);
+        assert_eq!(self.env.as4_send(&self.c3.creds, &h, &xml, &new_message_id()).await.0, 200);
+    }
+
+    async fn cancel(&self, id: &str) -> (u16, Value) {
+        let body = Some(json!({ "reason": "wrong buyer" }));
+        self.env.call(&self.key, M::POST, &format!("/v1/documents/{id}/cancel"), body).await
+    }
+
+    /// The reports corner 5 has: type code, scope, UUID; and that each went out as the architectures say.
+    fn reports(&self, country: &str) -> Vec<(String, String, String)> {
+        let all = self.env.c5.received.lock().unwrap().clone();
+        let of = |xml: &str, tag: &str| {
+            let from = xml.find(&format!(":{tag}>")).unwrap() + tag.len() + 2;
+            xml[from..from + xml[from..].find('<').unwrap()].to_string()
+        };
+        let mut out = vec![];
+        for sbd in &all {
+            let (h, xml) = sbdh::parse(sbd).unwrap();
+            if h.country_c1.as_deref() != Some(country) {
+                continue;
+            }
+            assert_eq!((h.mls_type.as_deref(), h.type_version.as_str()), (Some("ALWAYS_SEND"), "1.0"));
+            assert!(h.receiver.value.starts_with("0242:000773-"), "{}", h.receiver.value);
+            assert!(h.document_type.value.starts_with(&h.standard), "{}", h.document_type.value);
+            let type_code = if country == "SK" { "TaxDataTypeCode" } else { "DocumentTypeCode" };
+            out.push((of(&xml, type_code), of(&xml, "DocumentScope"), of(&xml, "UUID")));
+        }
+        out
+    }
+
+    /// Of the first letters of `reports`: "SRD" for a report, its replacement and its withdrawal, all of one UUID.
+    fn story(&self, country: &str, uuid: &str) -> String {
+        self.reports(country).into_iter().filter(|r| r.2 == uuid).map(|r| r.0).collect()
+    }
+
+    async fn sql(&self, statement: &'static str, id: &str) {
+        sqlx::query(statement).bind(Uuid::parse_str(id).unwrap()).execute(&self.env.st.db).await.unwrap();
+    }
+
+    /// Corner 5 answers the report about `id` now, from the address `sender`.
+    async fn answered(&self, id: &str, sender: &str) {
+        let instance: String = sqlx::query_scalar("SELECT tdd_instance_id FROM documents WHERE id = $1::uuid")
+            .bind(id)
+            .fetch_one(&self.env.st.db)
+            .await
+            .unwrap();
+        let (mut h, mls) = mls_message("000773", &instance, Code::Accepted);
+        h.sender.value = sender.into();
+        assert_eq!(self.env.as4_send(&self.env.c5.creds, &h, &mls, &new_message_id()).await.0, 200);
+    }
+
+    async fn conflict(&self, xml: &str, why: &str) {
+        let (code, v) = self.env.submit(&self.key, xml, None).await;
+        assert!(code == 409 && v.to_string().contains(why), "{code} {v}");
+    }
+
+    fn verdict(&self, code: Option<Code>) {
+        *self.env.c5.verdict.lock().unwrap() = code;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_slovak_invoice_is_corrected_or_cancelled() {
+    let w = need_db!(world("c5_sk").await);
+    let xml = SLOVAK.document(Kind::Invoice, 1).unwrap();
+    let first = w.accepted(&xml).await;
+    w.reaches(&first, "sent", "accepted").await;
+    let s = w.reports("SK");
+    assert_eq!((s.len(), s[0].0.as_str()), (1, "S"), "{s:?}");
+    // While the buyer has it, the number is taken.
+    assert_eq!(w.env.submit(&w.key, &xml, None).await.0, 409);
+    assert_eq!(w.cancel(&first).await.0, 409);
+
+    // Its report stands when the buyer's access point refuses it: the correction replaces both.
+    w.refuse(&first).await;
+    let d = w.reaches(&first, "failed", "accepted").await;
+    assert!(d["events"].to_string().contains("under the same number"), "{d}");
+    let second = w.accepted(&xml.replace("Street 1", "Street 2")).await;
+    w.reaches(&second, "sent", "accepted").await;
+    let d = w.env.doc(&w.key, &first).await;
+    assert!(d["state"] == "rejected" && d.to_string().contains(&format!("its correction {second}")), "{d}");
+    let r = w.reports("SK");
+    assert_eq!((r.len(), r[1].0.as_str(), &r[1].2), (2, "R", &s[0].2), "{r:?}");
+
+    // Or the client gives it up.
+    w.refuse(&second).await;
+    w.reaches(&second, "failed", "accepted").await;
+    let (code, v) = w.cancel(&second).await;
+    assert_eq!(code, 202, "{v}");
+    w.reaches(&second, "failed", "withdrawn").await;
+    let d = w.reports("SK");
+    assert_eq!((d.len(), d[2].0.as_str(), &d[2].2), (3, "D", &s[0].2), "{d:?}");
+    assert_eq!(w.cancel(&second).await.0, 409);
+    let third = w.accepted(&xml).await;
+    w.reaches(&third, "sent", "accepted").await;
+    let again = w.reports("SK");
+    assert_eq!((again.len(), again[3].0.as_str()), (4, "S"));
+    assert_ne!(again[3].2, s[0].2, "a report of its own");
+
+    // The authority refuses a report: the operator sends it again.
+    w.verdict(Some(Code::Rejected));
+    let fourth = w.accepted(&SLOVAK.document(Kind::CreditNote, 2).unwrap()).await;
+    w.reaches(&fourth, "sent", "rejected").await;
+    w.verdict(Some(Code::Accepted));
+    fiscenvo_asp::cli::command(&w.env.st, "document-retry", std::slice::from_ref(&fourth)).await.unwrap();
+    w.reaches(&fourth, "sent", "accepted").await;
+    let r = w.reports("SK");
+    assert_eq!((r.len(), r[5].0.as_str(), &r[5].2), (6, "R", &r[4].2), "{r:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slovakia_gets_domestic_sales_of_vat_payers_and_from_the_sender_only() {
+    let w = need_db!(world("c5_sk_scope").await);
+    // A buyer who is not on Peppol yet: reported, and the seller learns that nobody got it.
+    let nowhere = SLOVAK.document(Kind::Invoice, 1).unwrap().replace(">2020317079<", ">2020317090<");
+    let id = w.accepted(&nowhere).await;
+    let d = w.reaches(&id, "validated", "accepted").await;
+    assert!(d.to_string().contains("only reported"), "{d}");
+    assert_eq!((w.reports("SK").len(), w.c3.received.lock().unwrap().len()), (1, 0));
+    let abroad = bis_invoice(2, SLOVAK.seller.endpoint, AT_BUYER);
+    let no_vat = SLOVAK.document(Kind::Invoice, 3).unwrap().replacen(
+        "<cac:PartyTaxScheme><cbc:CompanyID>SK2020317068</cbc:CompanyID><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:PartyTaxScheme>",
+        "",
+        1,
+    );
+    for (xml, why) in [(abroad, "not a domestic sale"), (no_vat, "no VAT identifier")] {
+        let id = w.accepted(&xml).await;
+        let d = w.reaches(&id, "sent", "not_required").await;
+        assert!(d.to_string().contains(why), "{d}");
+    }
+    // What a Slovak participant here receives, its sender's access point has reported.
+    let xml = SLOVAK.document(Kind::Invoice, 4).unwrap();
+    let xml = xml.replace("2020317068", "2020317057").replace("2020317079", "2020317068");
+    inbound(&w, &xml, "0245:2020317057", SLOVAK.seller.endpoint).await;
+    assert_eq!(states(&w).await, [("validated".to_string(), "not_required".to_string())]);
+    assert_eq!(w.reports("SK").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_omani_report_is_withdrawn_before_the_correction() {
+    let w = need_db!(world("c5_om").await);
+    let xml = omani().document(Kind::Invoice, 1).unwrap();
+    let given = xml.split("<cbc:UUID>").nth(1).unwrap()[..36].to_string();
+    let xml = xml.replacen(&format!("<cbc:UUID>{given}</cbc:UUID>"), "", 1);
+    let first = w.accepted(&xml).await;
+    let d = w.reaches(&first, "sent", "accepted").await;
+    let computed = Uuid::parse_str(d["uuid"].as_str().unwrap()).unwrap();
+    assert_eq!(computed.get_version_num(), 5);
+    let sent = w.c3.received.lock().unwrap()[0].clone();
+    assert!(sent.contains(&format!(">{computed}</cbc:UUID>")), "the buyer gets it with its UUID");
+    let s = w.reports("OM");
+    assert_eq!((s.len(), s[0].0.as_str(), s[0].1.as_str()), (1, "S", "D"), "{s:?}");
+
+    // The buyer's access point refuses it, and the authority has not confirmed the withdrawal yet.
+    w.verdict(None);
+    w.refuse(&first).await;
+    w.env.until("withdrawal sent", async || w.reports("OM").len() == 2).await;
+    let (code, v) = w.env.submit(&w.key, &xml, None).await;
+    assert_eq!(code, 409, "{v}");
+    assert!(v.to_string().contains("still open"), "{v}");
+    let instance: String = sqlx::query_scalar(
+        "SELECT tdd_withdraw_instance_id FROM documents WHERE id = $1::uuid AND tdd_withdraw_receipt IS NOT NULL",
+    )
+    .bind(&first)
+    .fetch_one(&w.env.st.db)
+    .await
+    .unwrap();
+    let (h, mls) = mls_message("000773", &instance, Code::Accepted);
+    assert_eq!(w.env.as4_send(&w.env.c5.creds, &h, &mls, &new_message_id()).await.0, 200);
+    w.reaches(&first, "failed", "withdrawn").await;
+    w.verdict(Some(Code::Accepted));
+    let second = w.accepted(&xml).await;
+    w.reaches(&second, "sent", "accepted").await;
+    let r = w.reports("OM");
+    assert_eq!(r.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["S", "D", "S"]);
+    assert!(r[1].2 == s[0].2 && r[2].2 != s[0].2, "{r:?}");
+
+    // An export has nobody on Peppol to go to.
+    let export = omani()
+        .document(Kind::Invoice, 2)
+        .unwrap()
+        .replace(">OM1345678901</cbc:EndpointID>", ">997770000097</cbc:EndpointID>");
+    let id = w.accepted(&export).await;
+    w.reaches(&id, "validated", "accepted").await;
+    assert_eq!(w.reports("OM")[3].1, "INP");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oman_hears_from_the_receiver_too() {
+    let w = need_db!(world("c5_om_in").await);
+    let (here, there) = (omani().seller.endpoint, omani().buyer.endpoint);
+    let swapped = |n: u32| {
+        let xml = omani().document(Kind::Invoice, n).unwrap();
+        xml.replace("OM1234567890", "#").replace("OM1345678901", "OM1234567890").replace('#', "OM1345678901")
+    };
+    inbound(&w, &swapped(1), there, here).await;
+    w.env.until("reported", async || states(&w).await == [("validated".into(), "accepted".into())]).await;
+    assert_eq!((w.reports("OM").len(), w.reports("OM")[0].0.as_str()), (1, "S"));
+    // One that was refused, and one from abroad, are not.
+    inbound(&w, &swapped(2).replace(">One<", ">REFUSE<"), there, here).await;
+    let abroad = swapped(3).replace("schemeID=\"0248\">OM1345678901", "schemeID=\"0192\">991825827");
+    inbound(&w, &abroad, NO_SELLER, here).await;
+    let all = states(&w).await;
+    assert_eq!(all[1..], [("rejected".into(), "not_required".into()), ("validated".into(), "not_required".into())]);
+    assert_eq!(w.reports("OM").len(), 1);
+}
+
+/// Whatever happens to a correction, no report is left standing at the authority, and none overtakes another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slovak_report_is_never_abandoned() {
+    let w = need_db!(world("c5_sk_open").await);
+    // The correction is refused and cancelled before its own report went out: the first one is still there.
+    for (n, resumed) in [(1, true), (2, false)] {
+        let xml = SLOVAK.document(Kind::Invoice, n).unwrap();
+        let first = w.accepted(&xml).await;
+        w.reaches(&first, "sent", "accepted").await;
+        let uuid = w.reports("SK").pop().unwrap().2;
+        w.refuse(&first).await;
+        let second = w.accepted(&xml).await;
+        assert!(fiscenvo_asp::pipeline::retry(&w.env.st, Uuid::parse_str(&first).unwrap()).await.unwrap().is_empty());
+        w.sql("UPDATE jobs SET kind = 'held' WHERE ref_id = $1 AND kind = 'report'", &second).await;
+        w.reaches(&second, "sent", "pending").await;
+        w.refuse(&second).await;
+        w.conflict(&xml, "never reached the tax authority").await;
+        assert_eq!(w.cancel(&second).await.0, 202);
+        // The receiver refuses it once more: nothing stands any longer.
+        w.refuse(&second).await;
+        let d = w.env.doc(&w.key, &second).await.to_string();
+        assert_eq!(d.matches("under the same number").count(), 1, "{d}");
+        if resumed {
+            w.sql("UPDATE jobs SET kind = 'report' WHERE ref_id = $1 AND kind = 'held'", &second).await;
+        } else {
+            // It failed for good: the withdrawal says so, and the operator sends both.
+            w.sql("UPDATE documents SET fta_state = 'failed' WHERE id = $1", &second).await;
+            for _ in 0..3 {
+                w.env.run_jobs().await;
+            }
+            assert_eq!(w.story("SK", &uuid), "S");
+            assert!(w.env.doc(&w.key, &second).await.to_string().contains("document-retry sends both"));
+            let queued = fiscenvo_asp::pipeline::retry(&w.env.st, Uuid::parse_str(&second).unwrap()).await.unwrap();
+            assert_eq!(queued, ["report", "report_withdraw"]);
+        }
+        w.reaches(&second, "failed", "withdrawn").await;
+        assert_eq!(w.story("SK", &uuid), "SRD");
+    }
+
+    // A correction that is not reported cannot replace a report.
+    let xml = SLOVAK.document(Kind::Invoice, 3).unwrap();
+    let abroad = xml.replace("schemeID=\"0245\">2020317079<", "schemeID=\"9915\">test<");
+    assert_ne!(xml, abroad);
+    let first = w.accepted(&xml).await;
+    w.reaches(&first, "sent", "accepted").await;
+    w.refuse(&first).await;
+    w.conflict(&abroad, "cancel that one first").await;
+    assert_eq!(w.cancel(&first).await.0, 202);
+    w.reaches(&first, "failed", "withdrawn").await;
+    w.accepted(&abroad).await;
+
+    // Corner 5 has not answered yet: neither a replacement nor a withdrawal may arrive before the report is processed.
+    w.verdict(None);
+    for (n, answered) in [(4, true), (5, false)] {
+        let xml = SLOVAK.document(Kind::Invoice, n).unwrap();
+        let first = w.accepted(&xml).await;
+        w.reaches(&first, "sent", "reported").await;
+        if !answered {
+            // Its receipt was lost and the attempts ran out: it may be there all the same.
+            w.sql(
+                "UPDATE documents SET fta_state = 'failed', tdd_receipt = NULL, tdd_sent_at = NULL WHERE id = $1",
+                &first,
+            )
+            .await;
+            w.sql("DELETE FROM peer_acceptances WHERE ref_id = $1 AND transmission = 'tdd'", &first).await;
+            w.sql("UPDATE tdd_attempts SET receipt = NULL, sent_at = NULL WHERE document_id = $1", &first).await;
+        }
+        let uuid = w.reports("SK").pop().unwrap().2;
+        w.refuse(&first).await;
+        w.conflict(&xml, "still open").await;
+        assert_eq!(w.cancel(&first).await.0, 202);
+        for _ in 0..3 {
+            w.env.run_jobs().await;
+        }
+        assert_eq!(w.story("SK", &uuid), "S");
+        match answered {
+            true => w.answered(&first, "0242:000773").await,
+            false => {
+                w.sql(
+                    "UPDATE tdd_attempts SET dispatched_at = now() - interval '1 hour' WHERE document_id = $1",
+                    &first,
+                )
+                .await
+            }
+        }
+        w.env.until("withdrawal sent", async || w.story("SK", &uuid) == "SD").await;
+    }
+    w.verdict(Some(Code::Accepted));
+
+    // The receipt of its delivery is not recorded yet: a replaced document's jobs would never do it.
+    let xml = SLOVAK.document(Kind::Invoice, 6).unwrap();
+    let first = w.accepted(&xml).await;
+    w.reaches(&first, "sent", "accepted").await;
+    w.refuse(&first).await;
+    w.sql("UPDATE documents SET as4_message_id = encode(receipt, 'hex'), receipt = NULL WHERE id = $1", &first).await;
+    w.conflict(&xml, "not recorded yet").await;
+    w.sql("UPDATE documents SET receipt = decode(as4_message_id, 'hex') WHERE id = $1", &first).await;
+    w.accepted(&xml).await;
+
+    // An Omani stand-in for a buyer is nobody in Slovakia.
+    let nobody = SLOVAK.document(Kind::Invoice, 7).unwrap();
+    let nobody = nobody.replace("schemeID=\"0245\">2020317079<", "schemeID=\"0248\">997770000097<");
+    let id = w.accepted(&nobody).await;
+    w.reaches(&id, "failed", "not_required").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oman_gets_each_report_once_and_under_the_right_uuid() {
+    let w = need_db!(world("c5_om_once").await);
+    let xml = omani().document(Kind::Invoice, 1).unwrap();
+    let (code, v) = w.env.submit(&w.key, &xml.replace(">S-1<", ">S-2<"), None).await;
+    assert!(code == 422 && v.to_string().contains("asp-om-uuid"), "copied with its UUID: {code} {v}");
+    let (code, v) = w.env.submit(&w.key, &xml.replace(">S-1<", ">S-2<").replace("@om-1", "&#64;om-1"), None).await;
+    assert!(code == 422 && v.to_string().contains("asp-om-uuid"), "however it is written: {code} {v}");
+
+    // Without an answer the operator must not send it again.
+    w.verdict(None);
+    let id = w.accepted(&xml).await;
+    w.reaches(&id, "sent", "reported").await;
+    w.sql("UPDATE documents SET tdd_sent_at = now() - interval '1 hour' WHERE id = $1", &id).await;
+    let retried = fiscenvo_asp::pipeline::retry_with(&w.env.st, Uuid::parse_str(&id).unwrap(), true).await.unwrap();
+    assert!(retried.queued.is_empty() && !retried.needs_c5_confirmation);
+    // Another address below the authority's SPID is not its corner 5.
+    w.answered(&id, "0242:000773-OTHER").await;
+    assert_eq!(w.env.doc(&w.key, &id).await["fta_state"], "reported");
+    w.answered(&id, "0242:000773-OMN").await;
+    assert_eq!(w.env.doc(&w.key, &id).await["fta_state"], "accepted");
+    w.verdict(Some(Code::Accepted));
+
+    // A worker that does not know the authority yet leaves its report to one that does.
+    let xml = omani().document(Kind::Invoice, 3).unwrap();
+    let id = w.accepted(&xml).await;
+    let mut old = w.env.st.clone();
+    let mut cfg = (*old.cfg).clone();
+    cfg.c5.remove("OM");
+    old.cfg = std::sync::Arc::new(cfg);
+    fiscenvo_asp::jobs::run_due(&old).await.unwrap();
+    w.reaches(&id, "sent", "accepted").await;
+
+    // A report that failed for good and never went out does not stand in the way of the correction.
+    for (n, built) in [(4, false), (5, true)] {
+        let xml = omani().document(Kind::Invoice, n).unwrap();
+        let id = w.accepted(&xml).await;
+        w.sql("UPDATE jobs SET done_at = now() WHERE ref_id = $1 AND kind = 'report'", &id).await;
+        w.reaches(&id, "sent", "pending").await;
+        w.sql("UPDATE documents SET fta_state = 'failed' WHERE id = $1", &id).await;
+        if built {
+            w.sql("UPDATE documents SET tdd_instance_id = 'built' WHERE id = $1", &id).await;
+        }
+        w.refuse(&id).await;
+        w.reaches(&id, "failed", "not_required").await;
+        let again = w.accepted(&xml).await;
+        w.reaches(&again, "sent", "accepted").await;
+    }
+}
+
+/// A participant whose country wants reports is taken on only by a service that sends them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn production_takes_on_nobody_whose_reports_it_does_not_send() {
+    let international = international().await;
+    let env = setup_with("c5_participants", |c| {
+        international(c);
+        c.specifications = fiscenvo_asp::spec::parse_list(["pint-ae", "pint-om", "bis-billing-3"].into_iter()).unwrap();
+        c.c5 = [("AE", "0242:000773".to_string()), ("OM", "0242:000773".to_string())].into();
+        c.country = "BE".into();
+        c.stage = fiscenvo_asp::config::Stage::Production;
+    });
+    let env = need_db!(env.await);
+    let (_, key) = env.client("Everyone", ALL).await;
+    for (id, country, specification, answer) in [
+        (
+            SLOVAK.seller.endpoint,
+            "SK",
+            "bis-billing-3",
+            Err("does not report to the Slovak Financial Administration yet"),
+        ),
+        (omani().seller.endpoint, "OM", "bis-billing-3", Err("exchanges pint-om only")),
+        (omani().seller.endpoint, "OM", "pint-om", Ok(())),
+        (NO_SELLER, "NO", "pint-om", Err("exchanges not pint-om")),
+    ] {
+        let body = json!({ "identifier": id, "name": "n", "country": country, "specifications": [specification] });
+        let (code, v) = env.pcall(&key, M::POST, "/v1/participants", body).await;
+        match answer {
+            Ok(()) => assert_eq!(code, 201, "{v}"),
+            Err(why) => assert!(code == 400 && v.to_string().contains(why), "{code} {v}"),
+        }
+    }
+    // Nor does it start once the setting is gone.
+    let (client, _) = env.client("Slovak", ALL).await;
+    env.registered(client, SLOVAK.seller.endpoint).await;
+    let mut cfg = (*env.st.cfg).clone();
+    cfg.database_url = url_for("c5_participants").unwrap().0;
+    cfg.c5.insert("SK", "0242:000773".into());
+    let start = async |cfg: &fiscenvo_asp::config::Config| {
+        fiscenvo_asp::AppState::connect(cfg.clone(), fiscenvo_asp::config::Service::Worker).await.err()
+    };
+    assert_eq!(start(&cfg).await, None);
+    cfg.c5.remove("SK");
+    assert!(start(&cfg).await.unwrap().contains("SK_C5_PARTICIPANT is not set"));
+}
+
+async fn inbound(w: &World, xml: &str, sender: &str, receiver: &str) {
+    let mut h = invoice_header(sender, receiver, &Uuid::new_v4().to_string());
+    let spec = if xml.contains("@om-1<") { omani() } else { &SLOVAK };
+    (h.document_type, h.process) = spec.spec().document_type(Kind::Invoice, false).unwrap();
+    let (_, answer) = w.env.as4_send(&w.c3.creds, &h, xml, &new_message_id()).await;
+    assert!(answer.contains("eb:Receipt"), "{}", answer.split("eb:Error ").nth(1).unwrap_or(&answer));
+}
+
+async fn states(w: &World) -> Vec<(String, String)> {
+    sqlx::query_as("SELECT state, fta_state FROM documents WHERE direction = 'inbound' ORDER BY created_at")
+        .fetch_all(&w.env.st.db)
+        .await
+        .unwrap()
+}

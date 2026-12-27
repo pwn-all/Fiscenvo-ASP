@@ -276,16 +276,8 @@ pub fn service_group_xml(smp_base: &str, participant: &Id, doctypes: &[Id]) -> S
     )
 }
 
-/// A SignedServiceMetadata for one participant and document type, signed with the SMP's key
-/// (enveloped, C14N 1.0, RSA-SHA256), pointing at our AS4 endpoint for each process.
-pub fn signed_metadata_xml(
-    smp: &Credentials,
-    participant: &Id,
-    doctype: &Id,
-    processes: &[Id],
-    ap_url: &str,
-    ap_cert: &Cert,
-) -> String {
+/// A ServiceMetadata for one participant and document type, pointing at our AS4 endpoint for each process.
+pub fn service_metadata_xml(participant: &Id, doctype: &Id, processes: &[Id], ap_url: &str, ap_cert: &Cert) -> String {
     let procs: String = processes
         .iter()
         .map(|p| {
@@ -299,12 +291,27 @@ pub fn signed_metadata_xml(
             )
         })
         .collect();
-    let unsigned = format!(
-        "<smp:SignedServiceMetadata xmlns:smp=\"{SMP_NS}\" xmlns:id=\"{IDS_NS}\" xmlns:wsa=\"{WSA_NS}\"><smp:ServiceMetadata><smp:ServiceInformation><id:ParticipantIdentifier scheme=\"{}\">{}</id:ParticipantIdentifier><id:DocumentIdentifier scheme=\"{}\">{}</id:DocumentIdentifier><smp:ProcessList>{procs}</smp:ProcessList></smp:ServiceInformation></smp:ServiceMetadata></smp:SignedServiceMetadata>",
+    format!(
+        "<smp:ServiceMetadata xmlns:smp=\"{SMP_NS}\" xmlns:id=\"{IDS_NS}\" xmlns:wsa=\"{WSA_NS}\"><smp:ServiceInformation><id:ParticipantIdentifier scheme=\"{}\">{}</id:ParticipantIdentifier><id:DocumentIdentifier scheme=\"{}\">{}</id:DocumentIdentifier><smp:ProcessList>{procs}</smp:ProcessList></smp:ServiceInformation></smp:ServiceMetadata>",
         esc_attr(&participant.scheme),
         esc(&participant.value),
         esc_attr(&doctype.scheme),
         esc(&doctype.value)
+    )
+}
+
+/// The same signed with the SMP's key (enveloped, C14N 1.0, RSA-SHA256): a SignedServiceMetadata.
+pub fn signed_metadata_xml(
+    smp: &Credentials,
+    participant: &Id,
+    doctype: &Id,
+    processes: &[Id],
+    ap_url: &str,
+    ap_cert: &Cert,
+) -> String {
+    let unsigned = format!(
+        "<smp:SignedServiceMetadata xmlns:smp=\"{SMP_NS}\">{}</smp:SignedServiceMetadata>",
+        service_metadata_xml(participant, doctype, processes, ap_url, ap_cert)
     );
     let doc = Document::parse(&unsigned).expect("our own metadata parses");
     let digest = dsig::sha256(c14n::canonicalize(&doc, doc.root, Mode::Inclusive, None).as_bytes());

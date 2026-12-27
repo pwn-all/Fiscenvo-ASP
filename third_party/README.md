@@ -6,7 +6,8 @@ XSLT engine that runs the official validation rules in our process (`asp::rules`
 `Cargo.toml` puts these copies in place of the published crates.
 
 Only what the published version refuses to load was added: `format-integer()` with zero pictures (Peppol BIS Billing
-3.1.0), `castable as xs:time` and `item()` (PINT), `lower-case()`, `floor()`, `ceiling()`. Tests, examples and the lint
+3.1.0), `castable as xs:time` and `item()` (PINT), `lower-case()`, `floor()`, `ceiling()`, and `adjust-date-to-timezone()` and
+`adjust-dateTime-to-timezone()` with a literal timezone (PINT OM). Tests, examples and the lint
 tables were left out. To see the difference: `diff -r` against `cargo vendor`'s copy of 0.4.0.
 
 Remove a directory and its line in `Cargo.toml` when a release of the crate loads every rule set of `asp::rules`

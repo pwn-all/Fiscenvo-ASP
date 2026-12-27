@@ -1752,7 +1752,7 @@
         "type": "object"
       },
       "FtaState": {
-        "description": "The FTA report's state: `pending`, `reported` (handed to corner 5), then `accepted`, `rejected`, `withdrawn` (after a Withdraw TDD `TDT-006=W` is confirmed by corner 5) or `failed`; `not_required` for a refused document, an international non-UAE inbound document, a document of another specification than PINT AE, or when reporting is turned off.",
+        "description": "The state of the report to the tax authority (the FTA in the UAE): `pending`, `reported` (handed to corner 5), then `accepted`, `rejected`, `withdrawn` (corner 5 has confirmed that the report is taken back) or `failed`; IRAS in Singapore answers at once, so nothing is `reported` there. `not_required` for a refused document, a received one from abroad, one of a country without such reports, or when reporting is turned off.",
         "enum": [
           "pending",
           "reported",
@@ -2145,7 +2145,7 @@
             ]
           },
           "tax_id": {
-            "description": "For a participant in Malaysia with `pint-my`, and required there (not in the sandbox): its TIN at the tax authority IRBM, or `TIN:registration number` where one TIN has several businesses. Its documents are then submitted to MyInvois on its behalf (it has to appoint the operator as its intermediary there) and sent once validated. `exempt`: they need no validation, or get it elsewhere.",
+            "description": "For a participant in Malaysia with `pint-my`, and required there (not in the sandbox): its TIN at the tax authority IRBM, or `TIN:registration number` where one TIN has several businesses. Its documents are then submitted to MyInvois on its behalf (it has to appoint the operator as its intermediary there) and sent once validated. `exempt`: they need no validation, or get it elsewhere. Likewise for a participant in Singapore with `pint-sg`: its GST registration number (its sales are submitted to IRAS once delivered), or `exempt`.",
             "pattern": "^(exempt|[A-Za-z0-9]{1,14}(:[A-Za-z0-9]{1,20})?)$",
             "type": [
               "string",
@@ -2185,7 +2185,7 @@
             "type": "array"
           },
           "status": {
-            "description": "`unverified` (waiting for the operator), `pending` (verified; the SML registration is queued), `registered` (it sends and receives), `failed`, `deleting`, `deleted` (removed, or refused by the operator with the reason in `status_detail`), `delete_failed`. A sandbox participant is `registered`.",
+            "description": "`unverified` (waiting for the operator), `pending` (verified; its registration is under way, `status_detail` says what it waits for), `registered` (it sends and receives), `failed`, `deleting`, `deleted` (removed, or refused by the operator with the reason in `status_detail`), `delete_failed`. A sandbox participant is `registered`.",
             "enum": [
               "unverified",
               "pending",
@@ -2658,7 +2658,7 @@
         "type": "object"
       },
       "Specification": {
-        "description": "A Peppol billing specification by our name for it, of those the operator exchanges (`PEPPOL_SPECIFICATIONS`, by default those of its `COUNTRY`): Peppol BIS Billing 3.0, Germany's XRechnung, the Netherlands' NLCIUS, and PINT for the UAE, the EU, Singapore, Malaysia, Australia and New Zealand, and Japan (`pint-jp-nontax`: businesses not registered for its consumption tax).",
+        "description": "A Peppol billing specification by our name for it, of those the operator exchanges (`PEPPOL_SPECIFICATIONS`, by default those of its `COUNTRY`): Peppol BIS Billing 3.0, Germany's XRechnung, the Netherlands' NLCIUS, and PINT for the UAE, the EU, Singapore, Malaysia, Australia and New Zealand, Oman, and Japan (`pint-jp-nontax`: businesses not registered for its consumption tax).",
         "enum": [
           "pint-ae",
           "bis-billing-3",
@@ -2669,7 +2669,8 @@
           "pint-my",
           "pint-aunz",
           "pint-jp",
-          "pint-jp-nontax"
+          "pint-jp-nontax",
+          "pint-om"
         ],
         "type": "string"
       },
@@ -3347,7 +3348,7 @@
         ]
       },
       "post": {
-        "description": "Validates the document against PINT AE (the current release first, then the legacy one), stores it, and\nqueues its sending over Peppol and its report to the FTA. The document, its events and its jobs are stored\ntogether or not at all: an accepted document is always sent and, as PINT AE, reported.\n\nA UBL document of another specification this service exchanges (`Specification`) is validated against that\none's official rules and sent the same way; it is no document for the FTA (`fta_state` `not_required`). Its\nsender is a participant with that specification, never a `0235:` one.\n\n* The seller's endpoint (the buyer's, for self-billing) must be a registered participant of this company\n  (`403` otherwise); in the sandbox, one of its sandbox participants.\n* The same UUID (BTAE-07) cannot be submitted twice (`409`), nor the same invoice or credit note number of\n  the same seller under another UUID (`409` naming the first document).\n* A refused document is stored as `rejected` and answered `422` with its `errors`. It is kept 30 days for\n  troubleshooting; it is no tax record.\n* A JSON document (`application/json`) is read strictly, its amounts and totals are calculated as PINT AE\n  defines them, and the UBL written from it goes through the same steps. One that cannot become UBL is\n  `422 invalid_document` and nothing is stored. Its stored errors also name the JSON field (`path`).\n  The body and the UBL written from it are each limited to `MAX_DOCUMENT_BYTES`.\n",
+        "description": "Validates the document against PINT AE (the current release first, then the legacy one), stores it, and\nqueues its sending over Peppol and its report to the FTA. The document, its events and its jobs are stored\ntogether or not at all: an accepted document is always sent and, as PINT AE, reported.\n\nA UBL document of another specification this service exchanges (`Specification`) is validated against that\none's official rules and sent the same way; `fta_state` is `not_required` unless its country gets reports (Oman, Singapore, Slovakia). Its\nsender is a participant with that specification, never a `0235:` one.\n\n* The seller's endpoint (the buyer's, for self-billing) must be a registered participant of this company\n  (`403` otherwise); in the sandbox, one of its sandbox participants.\n* The same UUID (BTAE-07) cannot be submitted twice (`409`), nor the same invoice or credit note number of\n  the same seller under another UUID (`409` naming the first document).\n* A refused document is stored as `rejected` and answered `422` with its `errors`. It is kept 30 days for\n  troubleshooting; it is no tax record.\n* A JSON document (`application/json`) is read strictly, its amounts and totals are calculated as PINT AE\n  defines them, and the UBL written from it goes through the same steps. One that cannot become UBL is\n  `422 invalid_document` and nothing is stored. Its stored errors also name the JSON field (`path`).\n  The body and the UBL written from it are each limited to `MAX_DOCUMENT_BYTES`.\n",
         "operationId": "submitDocument",
         "parameters": [
           {
@@ -3387,6 +3388,15 @@
                 "ARMY"
               ],
               "type": "string"
+            }
+          },
+          {
+            "description": "For a sale of a Singaporean participant with a `tax_id`: `false` when IRAS is not to get it (no line of a tax category that it wants).",
+            "in": "query",
+            "name": "iras",
+            "schema": {
+              "default": true,
+              "type": "boolean"
             }
           }
         ],
@@ -3778,7 +3788,7 @@
         }
       ],
       "post": {
-        "description": "For a sent document that a tax authority validated here (`clearance.state` `valid`: MyInvois, Malaysia; `409` otherwise). The authority is asked in the background, and decides: MyInvois lets the issuer cancel for 72 hours. Its answer is an event of the document, and `clearance.state` becomes `cancelled`. A document not yet sent is then not sent; one that was sent stays with its receiver, whom you have to tell.",
+        "description": "For a sent document that a tax authority validated here (`clearance.state` `valid`: MyInvois, Malaysia; `409` otherwise). The authority is asked in the background, and decides: MyInvois lets the issuer cancel for 72 hours. Its answer is an event of the document, and `clearance.state` becomes `cancelled`. A document not yet sent is then not sent; one that was sent stays with its receiver, whom you have to tell.\nAlso for a Slovak document (sender `0245:…`) that the receiver's access point refused (`state` `failed`) and that you do not correct: its report to the Financial Administration is withdrawn, and `fta_state` becomes `withdrawn`, or `not_required` when it was never sent.",
         "operationId": "cancelDocument",
         "parameters": [
           {
@@ -3794,7 +3804,7 @@
               "schema": {
                 "properties": {
                   "reason": {
-                    "description": "No control characters. The authority gets it.",
+                    "description": "No control characters. MyInvois gets it; elsewhere it is an event of the document.",
                     "maxLength": 300,
                     "minLength": 1,
                     "type": "string"

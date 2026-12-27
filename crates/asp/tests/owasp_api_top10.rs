@@ -1155,7 +1155,8 @@ fn api10_malicious_smp_answers_are_refused() {
     );
     assert!(read(&theirs, &ok).is_err());
     // Huge (node flood), DOCTYPE, redirect.
-    let huge = good.replacen("<smp:ServiceMetadata>", &format!("<smp:ServiceMetadata>{}", "<x/>".repeat(60_000)), 1);
+    let huge =
+        good.replacen("<smp:ServiceInformation>", &format!("<smp:ServiceInformation>{}", "<x/>".repeat(60_000)), 1);
     assert!(read(&huge, &ok).unwrap_err().0.contains("too many nodes"));
     let dtd = good.replacen("?>", "?><!DOCTYPE x [<!ENTITY e SYSTEM \"file:///etc/passwd\">]>", 1);
     assert!(read(&dtd, &ok).is_err());

@@ -93,16 +93,29 @@ manifest digest before promoting any public tag. To deploy the exact manifest yo
 
 ### Unreleased
 
-- **Other countries:** `COUNTRY` presets the service for one of 22 countries ([COUNTRIES.md](COUNTRIES.md),
+- **Other countries:** `COUNTRY` presets the service for one of 23 countries ([COUNTRIES.md](COUNTRIES.md),
   `fiscenvo-asp country`): Peppol BIS Billing 3.0, XRechnung, NLCIUS, and PINT for the EU, Singapore, Malaysia, Australia
-  and New Zealand, and Japan, beside PINT AE ([CONFIGURATION.md](CONFIGURATION.md#country)). Their official rules run in
+  and New Zealand, Japan, and Oman, beside PINT AE ([CONFIGURATION.md](CONFIGURATION.md#country)). Their official rules run in
   this process; `migrate` downloads them (pinned by SHA-256), `rules-import` takes them from a file. The default is `AE`:
-  without the setting the service exchanges what it did. Migrations `0034` to `0039`; roll every service before turning it
+  without the setting the service exchanges what it did. Migrations `0034` to `0041`; roll every service before turning it
   on. What each country still needs is in [ROADMAP.md](ROADMAP.md).
 - **Malaysia, MyInvois:** with `MYINVOIS_CLIENT_ID` a Malaysian participant's documents are converted, signed, submitted to
   the tax authority and sent over Peppol once it has validated them, with its reference in them
   ([API.md](API.md#malaysia-myinvois-first)). `tax_id` of a participant, `clearance` of a document,
   `POST /v1/documents/{id}/cancel`. Tested against an emulator written from the public SDK, not yet against MyInvois itself.
+- **Singapore, IRAS:** with `IRAS_REPORTING` the sales of a participant with a `tax_id` are submitted to IRAS after the delivery
+  ([API.md](API.md#singapore-iras-afterwards)). Tested against a stand-in written from the public API text, not yet
+  against IRAS itself.
+- **Oman and Slovakia, reports to the tax authority:** Tax Data Documents beside the exchange, with withdrawal, correction
+  under the same number and cancellation as each country has them ([API.md](API.md#oman-and-slovakia-reports-and-corrections));
+  `OM_C5_PARTICIPANT`, `SK_C5_PARTICIPANT`. Checked with the authorities' published samples, XSD and Schematron, not yet
+  with the authorities themselves.
+- **National SMPs:** participants of Malaysia, Oman, Singapore and Slovakia are no longer registered at your SMP. The service tells
+  Oman's over its API (`participants-republish` after a new certificate; tested against a stand-in, not yet against the
+  authority's test SMP); in the other three countries you register them there and the service waits until the network shows it.
+- **Your own address in the SML, also with the default setting:** `sml-address-register` (once) has the SML name your SMP for
+  `0242:<SPID>`. Without it nobody finds the address that status messages to you go to, corner 5's included; no release did it
+  before. Check yours with `GET /v1/lookup` of another access point, or `dig`.
 - **API and operator commands, also with the default setting:** every participant in an answer carries `specifications`
   (`["pint-ae"]`; a client that refuses unknown fields must take it), and each line of `participant-pending` ends with
   the country and the specifications, after the evidence. `GET /v1/lookup` takes `specification`.

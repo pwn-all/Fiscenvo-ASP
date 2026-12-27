@@ -31,7 +31,7 @@ pub struct Violation {
     pub message: String,
 }
 
-fn fatal(rule: &str, message: impl Into<String>) -> Violation {
+pub(crate) fn fatal(rule: &str, message: impl Into<String>) -> Violation {
     const MAX: usize = 512;
     let s = message.into();
     let mut chars = s.chars();
@@ -242,8 +242,15 @@ pub fn valid_foreign_participant(v: &str) -> bool {
 pub fn submission_endpoints(u: &Ubl) -> Result<(), Violation> {
     let (s, r) = u.sender_receiver();
     let (sender_term, receiver_term) = if u.self_billed { ("ibt-049", "ibt-034") } else { ("ibt-034", "ibt-049") };
-    if u.spec().is_some_and(|spec| !spec.is_uae()) {
+    if let Some(spec) = u.spec().filter(|spec| !spec.is_uae()) {
         let (s, r) = (s.endpoint.as_deref().unwrap_or_default(), r.endpoint.as_deref().unwrap_or_default());
+        // Slovak Solution Architecture 1.2.2 §9.2.1: a report on any other specification breaks its own rules.
+        if s.starts_with("0245:") && r.starts_with("0245:") && spec.name != "bis-billing-3" {
+            return Err(fatal(
+                "asp-sk-specification",
+                "Slovak sellers and buyers exchange Peppol BIS Billing 3.0 with each other",
+            ));
+        }
         let (term, e) = if !valid_foreign_participant(s) {
             (sender_term, s)
         } else if !valid_foreign_participant(r) && !valid_uae_participant(r) {

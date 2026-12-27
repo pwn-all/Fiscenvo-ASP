@@ -30,6 +30,7 @@ def pairs():
         ("jp", "pint-jp-sb", "pint-jp-sb/{}/xslt 1.1.3 1.2.0"), ("jp", "pint-jp-ntr", "pint-jp-ntr/{}/xslt 1.1.3 1.2.0"),
         ("my", "pint-my", "pint-my/{}/xslt/billing 1.3.1 1.3.2"), ("my", "pint-my-sb", "pint-my/{}/xslt/selfbilling 1.3.1 1.3.2"),
         ("sg", "pint-sg", "pint-sg/{}/xslt 1.4.1 1.5.0"),
+        ("om", "pint-om", "pint-om/{}/billing 1.0.1"), ("om", "pint-om-sb", "pint-om/{}/selfbilling 1.0.1"),
     ):
         path, *versions = path.split()
         for version, when in zip(versions, UPCOMING):

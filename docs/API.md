@@ -112,14 +112,53 @@ registration number is no `BRN`). The delivery details and Incoterms, optional a
 `POST /v1/documents/{id}/cancel` with a `reason` has a validated document cancelled (MyInvois allows it for 72 hours). A
 buyer's request to reject one comes from MyInvois to the seller by e-mail and in its portal, not through this API.
 
+### Singapore: IRAS afterwards
+
+For a participant with a `tax_id` (its GST registration number; [Participants](#participants)) the service sends IRAS the same
+envelope as the receiver, once the receiver's access point has signed for it. `fta_state` is `pending` until then, then
+`accepted` (the event has IRAS's acknowledgement id), `rejected` (the event has its reasons) or `failed` (IRAS was not reached; the
+operator can repeat it). Nothing goes to IRAS that did not reach the receiver. A document that the receiver's access point refused
+is corrected by submitting it again under the same number **and the same UUID**: IRAS takes the last one (`409` with another
+UUID, and for a moment while the refused one is on its way to IRAS).
+
+IRAS wants a sale with at least one line of the tax categories it names (SR, SRCA-S, SRCA-C, SRLVG, ZR, NA) and takes others too.
+That filter is yours: submit with the query parameter `iras=false` what is not to go there. The envelope may be 10 MB: a larger
+document reaches the buyer and is `rejected` with `asp-iras-size`. Submit its data to IRAS without the attachments, by another way
+than this one, and do not send the document again.
+
+What IRAS wants beside that (purchases, sales outside Peppol, petty cash, the correction of what it refused) does not come from
+an access point alone and is not submitted here.
+
+### Oman and Slovakia: reports and corrections
+
+`fta_state` also follows the report to the Oman Tax Authority or the Slovak Financial Administration, with the same words.
+
+| | Oman (`0248:`, PINT OM) | Slovakia (`0245:`, BIS Billing 3.0) |
+| --- | --- | --- |
+| Reported | every document issued, and every accepted one received from an Omani seller | what a seller with a VAT identifier issues to a Slovak buyer; nothing for the receiver |
+| Buyer not on Peppol | the substitute identifiers of the authority (`REPORT_ONLY_ENDPOINTS`) as the buyer's endpoint | his own identifier: the document is only reported, and an event says that he has to get it another way |
+| The receiver's access point refuses it (`state` `failed`) | the report is withdrawn, as soon as the authority has answered it or `MLS_DEADLINE_MINUTES` are over; one never sent is not (`not_required`) | the report stands until the document is corrected or cancelled |
+| Correction | submit it again under the same number once `fta_state` is `withdrawn` or `not_required` (`409` before) | submit it again under the same number: its report replaces the refused one's (`409` until the authority has that one and has answered it, or the same time is over) |
+| Giving it up | nothing to do | `POST /v1/documents/{id}/cancel`: the report is withdrawn in the same way |
+
+A corrected document takes the place of the refused one, which becomes `rejected` with an event that names it. A Slovak
+correction that would not be reported (another buyer abroad, say) gets `409` until you have cancelled the refused document. What no
+receiver refused is corrected by a credit note; between Slovak companies an error that changes neither amounts nor VAT is
+corrected by an invoice of type 384 with a number of its own and a reference to the first.
+
+An Omani document without `cbc:UUID` gets the one its country computes from seller, type, number, date and totals (UUIDv5). Write
+its totals with three decimals: the authority's text and its samples agree on the UUID of such a document only
+([ROADMAP.md](ROADMAP.md#open-questions)). A UUID that neither of them gives is refused (`asp-om-uuid`), as that of an invoice this one was
+copied from: leave it out. The samples of PINT OM 1.0.1 have such ones; those of 1.0.2 are right.
+
 ## Retrying safely
 
 Send an `Idempotency-Key` with every submission (Fiscenvo sends the document's UUID). A `503`, a `502` or `504`
 from a load balancer, a timeout or a broken connection are temporary: repeat the request with the same key and
 body, back off, and honour `Retry-After`. A repeat that reaches a stored submission gets `200` with that document,
 never a second one (`422` with its view when it was refused, as the first answer said); concurrent repeats get
-the same document. The same key with another body is `409`. Other `4xx`
-answers are final.
+the same document. The same key with another body is `409`: a corrected document needs a key of its own, also where it keeps its
+UUID. Other `4xx` answers are final, but for the `409` of a correction that comes too early: its message says what it waits for.
 
 ## Receiving
 
@@ -133,7 +172,8 @@ The sender of a document of another specification than PINT AE gets neither unle
 
 A company sends and receives as a Peppol participant: `0235:` and the first 10 digits of its TRN. Claim it with
 `POST /v1/participants`; the operator checks that the company owns the TIN, then the participant is registered in
-our SMP and the Peppol SML. Only a `registered` participant sends and receives. `GET /v1/lookup` tells whether a
+our SMP and the Peppol SML (in Malaysia, Oman, Singapore and Slovakia at the national SMP; `status_detail` says what a `pending`
+one waits for). Only a `registered` participant sends and receives. `GET /v1/lookup` tells whether a
 receiver can get a document of the operator's first specification over Peppol (PINT AE by default), and at which access
 point; name another one the operator exchanges with `specification`.
 
@@ -149,7 +189,8 @@ curl -sS "$ASP_API/v1/lookup?participant=9914:ATU12345675&specification=bis-bill
 
 A participant in Malaysia with `pint-my` also has a `tax_id`: its TIN at the tax authority (`TIN:registration number` where
 one TIN has several businesses), or `exempt` when its documents need no validation by MyInvois or get it elsewhere. The
-company first appoints the operator as its intermediary in the MyInvois portal.
+company first appoints the operator as its intermediary in the MyInvois portal. In Singapore with `pint-sg` the `tax_id` is
+the GST registration number, or `exempt` when IRAS asks for no data of its sales or gets it elsewhere.
 
 To change a participant's country or specifications, remove it and claim it again.
 

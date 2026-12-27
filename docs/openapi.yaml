@@ -276,7 +276,7 @@ paths:
         together or not at all: an accepted document is always sent and, as PINT AE, reported.
 
         A UBL document of another specification this service exchanges (`Specification`) is validated against that
-        one's official rules and sent the same way; it is no document for the FTA (`fta_state` `not_required`). Its
+        one's official rules and sent the same way; `fta_state` is `not_required` unless its country gets reports (Oman, Singapore, Slovakia). Its
         sender is a participant with that specification, never a `0235:` one.
 
         * The seller's endpoint (the buyer's, for self-billing) must be a registered participant of this company
@@ -311,6 +311,14 @@ paths:
             type: string
             enum: [BRN, NRIC, PASSPORT, ARMY]
             default: BRN
+        - name: iras
+          in: query
+          description: >-
+            For a sale of a Singaporean participant with a `tax_id`: `false` when IRAS is not to get it (no line of a tax
+            category that it wants).
+          schema:
+            type: boolean
+            default: true
       requestBody:
         $ref: '#/components/requestBodies/Document'
       responses:
@@ -782,6 +790,10 @@ paths:
         otherwise). The authority is asked in the background, and decides: MyInvois lets the issuer cancel for 72 hours. Its
         answer is an event of the document, and `clearance.state` becomes `cancelled`. A document not yet sent is then not
         sent; one that was sent stays with its receiver, whom you have to tell.
+
+        Also for a Slovak document (sender `0245:…`) that the receiver's access point refused (`state` `failed`) and that you
+        do not correct: its report to the Financial Administration is withdrawn, and `fta_state` becomes `withdrawn`, or
+        `not_required` when it was never sent.
       security:
         - clientKey: [documents:write]
         - sandboxKey: [documents:write]
@@ -799,7 +811,7 @@ paths:
                   type: string
                   minLength: 1
                   maxLength: 300
-                  description: No control characters. The authority gets it.
+                  description: No control characters. MyInvois gets it; elsewhere it is an event of the document.
             example:
               reason: Wrong buyer details
       responses:
@@ -3208,10 +3220,10 @@ components:
     FtaState:
       type: string
       description: >-
-        The FTA report's state: `pending`, `reported` (handed to corner 5), then `accepted`, `rejected`, `withdrawn`
-        (after a Withdraw TDD `TDT-006=W` is confirmed by corner 5) or `failed`; `not_required` for a refused document,
-        an international non-UAE inbound document, a document of another specification than PINT AE, or when
-        reporting is turned off.
+        The state of the report to the tax authority (the FTA in the UAE): `pending`, `reported` (handed to corner 5),
+        then `accepted`, `rejected`, `withdrawn` (corner 5 has confirmed that the report is taken back) or `failed`;
+        IRAS in Singapore answers at once, so nothing is `reported` there. `not_required` for a refused document, a
+        received one from abroad, one of a country without such reports, or when reporting is turned off.
       enum: [pending, reported, accepted, rejected, failed, not_required, withdrawn]
     Document:
       type: object
@@ -3420,9 +3432,9 @@ components:
       description: >-
         A Peppol billing specification by our name for it, of those the operator exchanges (`PEPPOL_SPECIFICATIONS`,
         by default those of its `COUNTRY`): Peppol BIS Billing 3.0, Germany's XRechnung, the Netherlands' NLCIUS, and PINT
-        for the UAE, the EU, Singapore, Malaysia, Australia and New Zealand, and Japan (`pint-jp-nontax`: businesses not
+        for the UAE, the EU, Singapore, Malaysia, Australia and New Zealand, Oman, and Japan (`pint-jp-nontax`: businesses not
         registered for its consumption tax).
-      enum: [pint-ae, bis-billing-3, xrechnung, nlcius, pint-eu, pint-sg, pint-my, pint-aunz, pint-jp, pint-jp-nontax]
+      enum: [pint-ae, bis-billing-3, xrechnung, nlcius, pint-eu, pint-sg, pint-my, pint-aunz, pint-jp, pint-jp-nontax, pint-om]
     NewParticipant:
       type: object
       required: [identifier, name]
@@ -3456,7 +3468,8 @@ components:
             For a participant in Malaysia with `pint-my`, and required there (not in the sandbox): its TIN at the tax authority
             IRBM, or `TIN:registration number` where one TIN has several businesses. Its documents are then submitted to
             MyInvois on its behalf (it has to appoint the operator as its intermediary there) and sent once validated.
-            `exempt`: they need no validation, or get it elsewhere.
+            `exempt`: they need no validation, or get it elsewhere. Likewise for a participant in Singapore with
+            `pint-sg`: its GST registration number (its sales are submitted to IRAS once delivered), or `exempt`.
           pattern: '^(exempt|[A-Za-z0-9]{1,14}(:[A-Za-z0-9]{1,20})?)$'
     Participant:
       type: object
@@ -3478,7 +3491,7 @@ components:
         status:
           type: string
           description: >-
-            `unverified` (waiting for the operator), `pending` (verified; the SML registration is queued),
+            `unverified` (waiting for the operator), `pending` (verified; its registration is under way, `status_detail` says what it waits for),
             `registered` (it sends and receives), `failed`, `deleting`, `deleted` (removed, or refused by the
             operator with the reason in `status_detail`), `delete_failed`. A sandbox participant is `registered`.
           enum: [unverified, pending, registered, failed, deleting, deleted, delete_failed]
