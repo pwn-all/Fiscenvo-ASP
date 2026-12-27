@@ -6,6 +6,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
@@ -56,29 +57,53 @@ struct PublicOnly;
 impl Resolve for PublicOnly {
     fn resolve(&self, name: Name) -> Resolving {
         Box::pin(async move {
-            let addrs: Vec<SocketAddr> =
-                tokio::net::lookup_host((name.as_str(), 0)).await?.filter(|a| is_public(a.ip())).collect();
+            let found = tokio::net::lookup_host((name.as_str(), 0)).await;
+            if let Err(e) = &found {
+                tracing::warn!(host = name.as_str(), error = %e, "name lookup");
+            }
+            let addrs: Vec<SocketAddr> = found.into_iter().flatten().filter(|a| is_public(a.ip())).collect();
+            // One answer for both: the error of a webhook must not tell its client which names exist in our network.
             if addrs.is_empty() {
-                return Err("the host resolves to no public address".into());
+                return Err("unknown host, or one without a public address".into());
             }
             Ok(Box::new(addrs.into_iter()) as Addrs)
         })
     }
 }
 
+/// The longest wait for a connection (shared by the addresses of the host, so that a dead one leaves time for the next).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// A client builder for outbound calls: no redirects, the public-only resolver unless `allow_private`, and no proxy
 /// from HTTP_PROXY/HTTPS_PROXY (a proxy resolves the host itself, past the public-only check).
-pub fn builder(allow_private: bool, timeout: std::time::Duration) -> reqwest::ClientBuilder {
+pub fn builder(allow_private: bool, timeout: Duration) -> reqwest::ClientBuilder {
     let b = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
+        .connect_timeout(timeout.min(CONNECT_TIMEOUT))
         .user_agent("Fiscenvo-ASP");
     if allow_private { b } else { b.dns_resolver(Arc::new(PublicOnly)) }
 }
 
-pub fn client(allow_private: bool, timeout: std::time::Duration) -> reqwest::Client {
+pub fn client(allow_private: bool, timeout: Duration) -> reqwest::Client {
     builder(allow_private, timeout).build().expect("outbound HTTP client")
+}
+
+/// Why a call failed, with what lies behind it (refused, unknown host, certificate, timeout): reqwest itself says only
+/// "error sending request". Without the URL, which may hold a secret.
+pub fn why(e: reqwest::Error) -> String {
+    let e = e.without_url();
+    let mut text = e.to_string();
+    let mut cause = std::error::Error::source(&e);
+    while let Some(c) = cause {
+        let c_text = c.to_string();
+        if !text.contains(&c_text) {
+            text += &format!(": {c_text}");
+        }
+        cause = c.source();
+    }
+    text
 }
 
 tokio::task_local! {
@@ -145,7 +170,7 @@ pub async fn capped(mut res: reqwest::Response, max: usize) -> Result<Vec<u8>, S
         return Err("response too large".into());
     }
     let mut out = Vec::new();
-    while let Some(chunk) = res.chunk().await.map_err(|e| e.without_url().to_string())? {
+    while let Some(chunk) = res.chunk().await.map_err(why)? {
         if out.len() + chunk.len() > max {
             return Err("response too large".into());
         }
@@ -160,7 +185,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_peppol_client_is_out_of_reach_inside_a_sandbox_scope() {
-        let p = Peppol::new(client(false, std::time::Duration::from_secs(1)));
+        let p = Peppol::new(client(false, Duration::from_secs(1)));
         assert!(!in_sandbox() && p.client().is_ok());
         let inside = sandboxed(async { (in_sandbox(), p.client().map(|_| ()).unwrap_err()) }).await;
         assert!(inside.0 && inside.1.contains("sandbox"));
@@ -184,5 +209,53 @@ mod tests {
             assert!(check_target(bad, false).is_err(), "{bad}");
         }
         assert!(check_target("http://127.0.0.1:8081/as4", true).is_ok());
+    }
+
+    /// The host has two addresses, and the first one drops every packet: the second one answers in time.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_dead_address_leaves_time_for_the_next_one() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = live.accept().await {
+                let _ = s.read(&mut [0u8; 1024]).await;
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
+            }
+        });
+        // A listener whose queue is full: the kernel drops further packets.
+        let dead = SocketAddr::new("127.0.0.2".parse().unwrap(), live_addr.port());
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(dead).unwrap();
+        let _full = socket.listen(1).unwrap();
+        let mut waiting = vec![];
+        while let Ok(s) = tokio::time::timeout(Duration::from_millis(300), tokio::net::TcpStream::connect(dead)).await {
+            waiting.push(s.unwrap());
+        }
+        let http =
+            builder(true, Duration::from_secs(4)).resolve_to_addrs("ap.test", &[dead, live_addr]).build().unwrap();
+        let answer = http.get(format!("http://ap.test:{}/", live_addr.port())).send().await;
+        assert_eq!(answer.expect("the living address").status().as_u16(), 200);
+    }
+
+    /// (A refused certificate: tests/sml_emulator.rs.)
+    #[tokio::test]
+    async fn a_failed_call_says_why_and_never_the_url() {
+        let refused = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap()
+        };
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_port = silent.local_addr().unwrap().port();
+        for (public_only, url, reason) in [
+            (false, format!("http://{refused}/hook?token=s3cret"), "Connection refused"),
+            (false, format!("http://127.0.0.1:{silent_port}/s3cret"), "timed out"),
+            (true, "http://localhost:1/s3cret".to_string(), "unknown host, or one without a public address"),
+        ] {
+            let http = client(!public_only, Duration::from_secs(1));
+            let text = why(http.get(&url).send().await.unwrap_err());
+            assert!(text.contains(reason) && !text.contains("s3cret"), "{url}: {text}");
+        }
     }
 }

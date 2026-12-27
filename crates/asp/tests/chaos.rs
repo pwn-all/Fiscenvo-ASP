@@ -177,6 +177,31 @@ async fn a_receiving_access_point_that_is_down_hung_slow_failing_or_cut_off_gets
     assert_eq!(metric(&f.ops, "asp_jobs_dead").await, 0.0);
 }
 
+/// A thin line: the message needs more than HTTP_TIMEOUT_SECS, and its bytes keep moving.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_invoice_gets_the_time_that_its_size_needs() {
+    use base64::Engine;
+    let (env, f) = need_db!(
+        setup_faulty("ch_large", |c| {
+            c.http_timeout = Duration::from_secs(1);
+            c.fta_reporting = false;
+        })
+        .await
+    );
+    let ((_, a), _) = env.seller_and_buyer().await;
+    // 2 MB that do not compress, 32 KB at most each 50 ms: 2.4 s at least.
+    let noise: Vec<u8> = (0..1_600_000 / 32).flat_map(|_| fiscenvo_asp::crypto::random_bytes::<32>()).collect();
+    let note = base64::engine::general_purpose::STANDARD.encode(noise);
+    let after = "</cbc:InvoiceTypeCode>";
+    let xml = invoice(1).replacen(after, &format!("{after}<cbc:Note>{note}</cbc:Note>"), 1);
+    f.peer.set(Fault::Latency(Duration::from_millis(50)));
+    let (code, v) = env.submit(&a, &xml, None).await;
+    assert_eq!(code, 202, "{v}");
+    round(&env.st).await;
+    let (attempts, _, err, done) = job(&env.st.db, "send", v["id"].as_str().unwrap()).await;
+    assert!(done && attempts == 1 && err.is_empty(), "sent at the first attempt: {err}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slow_receiving_access_point_within_the_timeout_just_takes_longer() {
     let (env, f) = need_db!(setup_faulty("ch_peer_slow", quick).await);

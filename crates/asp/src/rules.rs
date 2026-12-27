@@ -205,7 +205,7 @@ pub async fn fetch(db: &PgPool, http: &reqwest::Client, enabled: &[&'static Spec
         }
         let url = a.url();
         let failed = |e: String| format!("validation rules: {url}: {e} (without internet access: `rules-import`)");
-        let res = http.get(&url).send().await.map_err(|e| failed(e.without_url().to_string()))?;
+        let res = http.get(&url).send().await.map_err(|e| failed(crate::net::why(e)))?;
         if !res.status().is_success() {
             return Err(failed(format!("HTTP {}", res.status())));
         }

@@ -199,7 +199,7 @@ async fn call(st: &AppState, method: reqwest::Method, url: String, body: Option<
     if let Some(body) = body {
         req = req.header("Content-Type", "application/xml").body(body);
     }
-    let res = req.send().await.map_err(|e| Trouble::Retry(format!("the OTA's SMP: {}", e.without_url())))?;
+    let res = req.send().await.map_err(|e| Trouble::Retry(format!("the OTA's SMP: {}", net::why(e))))?;
     let status = res.status().as_u16();
     if matches!(status, 200 | 204) || status == 404 && removes {
         return Ok(());

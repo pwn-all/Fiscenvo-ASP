@@ -121,7 +121,7 @@ async fn get_text(st: &AppState, url: &str) -> Result<(u16, String), SendError> 
     let target =
         net::check_target(url, st.cfg.allow_private_network).map_err(|e| SendError::Permanent(format!("SMP: {e}")))?;
     let http = st.http.client().map_err(SendError::Permanent)?;
-    let res = http.get(target).send().await.map_err(|e| SendError::Transient(format!("SMP: {}", e.without_url())))?;
+    let res = http.get(target).send().await.map_err(|e| SendError::Transient(format!("SMP: {}", net::why(e))))?;
     let code = res.status().as_u16();
     // Classify non-200 answers (in particular authoritative 404s) from the response headers before consuming
     // the body: an oversized or interrupted error page must never downgrade a 404 into a transient failure
@@ -576,6 +576,13 @@ pub(crate) fn outside_validity(cert: &Cert) -> Option<String> {
     }
 }
 
+/// How long a message of so many bytes may take: HTTP_TIMEOUT_SECS, and what 100 KB/s need for its size (a line across
+/// the world that loses 1 % of its packets). A hung receiver of a big one holds its slot that much longer.
+/// With the default settings 20 MiB fit into the time that `jobs::run_one` gives a job.
+fn allowed(st: &AppState, bytes: usize) -> std::time::Duration {
+    st.cfg.http_timeout + std::time::Duration::from_micros(10 * bytes as u64)
+}
+
 /// Largest answer read from a receiving access point (a signal message is a few kilobytes).
 const MAX_AS4_ANSWER: usize = as4::MAX_ENVELOPE + 64 * 1024;
 
@@ -661,7 +668,7 @@ where
         st,
         &format!("send:{peer}"),
         st.cfg.cluster.peer_send_max_concurrent,
-        st.cfg.http_timeout + std::time::Duration::from_secs(30),
+        allowed(st, sbd.len()) + std::time::Duration::from_secs(30),
     )
     .await
     .map_err(|e| PostError::Send(SendError::Transient(format!("quota: {e}"))))?
@@ -694,10 +701,11 @@ where
         PostError::Send(SendError::Transient(m))
     };
     let res = req
+        .timeout(allowed(st, sent.body.len()))
         .body(sent.body.clone())
         .send()
         .await
-        .map_err(|e| failed(format!("AS4 POST {}: {}", ep.url, e.without_url())))?;
+        .map_err(|e| failed(format!("AS4 POST {}: {}", ep.url, net::why(e))))?;
     let status = res.status();
     let ct = res.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let body = net::capped(res, MAX_AS4_ANSWER)
