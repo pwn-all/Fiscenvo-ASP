@@ -49,6 +49,28 @@ first wave is installed: Slovakia requires a company established in the EU and i
 Australia evidence of its own, Singapore's accreditation also tests documents this software does not have (Invoice
 Response, Advanced Ordering, Order Balance).
 
+## Next releases
+
+2.0.1 mends 2.0.0 ([RELEASES.md](RELEASES.md)). No country is added before the next two are out.
+
+| Release | Content |
+| ------- | ------- |
+| 2.1: passing accreditation | What Peppol asks of every SMP and sender: the first redirect followed, business cards, the Peppol Directory. The Testbed's own files sent by a command, with evidence. Service levels measured by the month, and a client told of a delay within ten minutes. Operators by name in an audit log that shows tampering; commands instead of SQL for the person on call. A register of end users: identity, consent, yearly check, removal |
+| 2.2: connecting software | The JSON document for BIS Billing 3.0, then XRechnung and NLCIUS; names and amounts in the list of documents. Errors in plain words with their place, warnings, and a check against rules that are not mandatory yet. Why a document failed, as a code, and its repair by the client |
+
+These wait for somebody who needs them, or for a text that is not published:
+
+| What | Begins with |
+| ---- | ----------- |
+| The page that EmaraTax sends a UAE company to | the FTA's description of the interface |
+| Usage counted for bills, with the UAE's 100 free documents a year | the first operator who bills by it |
+| Cancellations and rejections that are made in the MyInvois portal | the first Malaysian operator |
+| A check that every stored document still opens, and sealing old ones with a new key | the first restore in production |
+| Events of all companies of a partner in one feed | software that cannot take webhooks |
+| Invoice Response | an operator in Singapore, or bookkeeping software in Denmark |
+| ZUGFeRD and CII | a German operator |
+| EN 16931:2026 | CEN's and KoSIT's files; accepted beside the 2017 edition from 2027-10-01 |
+
 ## Countries
 
 Every Peppol operator also needs
@@ -120,6 +142,9 @@ What would settle each is a document or an account, not more code.
 | Interfaces of the Malaysian and Slovak national SMPs | MDEC; the Financial Administration of Slovakia |
 | MyInvois itself: our submissions are proven against an emulator and the SDK's samples only; an intermediary's certificate of a foreign operator; rejection on behalf of a buyer | an account in the MyInvois sandbox, a certificate of a licensed Malaysian CA |
 | IRAS itself: our submissions are proven against an emulator only. After a lost answer we take `DUPLICATE_RECORD` for "it has it" and ask for the acknowledgement; the text does not say it so. Rate limits are not published | the IRAS sandbox |
+| UAE: whether the number of an invoice that was refused, withdrawn or cancelled may be used again (it stays taken here), and until when its report has to be withdrawn | the Ministry of Finance, the FTA |
+| UAE: a document for a buyer whom nobody serves here. The architecture (1.0.5, §7.1.2) wants a negative MLS and a report `F`, Peppol's AS4 profile (§4.4) a refusal of the message at once, which is what we do | the Ministry of Finance, OpenPeppol |
+| Whether the receiver's access point may wait for the receiver's acknowledgement before its positive MLS (`MLS_GRACE_SECONDS`, 5 minutes): rule MLS-4 of the Network Policy forbids intentional delays | OpenPeppol |
 | MLS policies: Germany asks for `ALWAYS_SEND`; Luxembourg's and Belgium's texts are release candidates | the approved PASRs |
 | Croatia: whether `eb:AgreementRef` is required, and other contradictions between text and samples | the test portal of the tax administration |
 | Consent to redistribute the OpenPeppol Schematron files (they are fetched, never shipped) | OpenPeppol |
