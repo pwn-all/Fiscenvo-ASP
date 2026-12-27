@@ -13,7 +13,7 @@ PORT="${PHASE4_PORT:-18680}"
 VERSION=4.9.3
 SOURCE="$(cd "$(dirname "$0")" && pwd)/phase4"
 
-docker rm -f "$NAME" >/dev/null 2>&1 || true
+docker rm -fv "$NAME" >/dev/null 2>&1 || true
 rm -rf "$DIR"
 [ "${1:-up}" = down ] && exit 0
 

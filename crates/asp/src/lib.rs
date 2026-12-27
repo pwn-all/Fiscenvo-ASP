@@ -268,6 +268,7 @@ async fn backfill_pasr_batched(conn: &mut sqlx::PgConnection) -> Result<(), Stri
                  SELECT id FROM documents
                   WHERE NOT sandbox
                     AND NOT (direction = 'outbound' AND state = 'rejected')
+                    AND (lower(sender) LIKE '0235:%' OR lower(receiver) LIKE '0235:%')
                     AND retain_until < created_at + interval '2562 days'
                   LIMIT 5000
              )

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end throughput on 1, 2, 3 ... hosts (docs/BENCHMARK.md, "Several hosts").
+# End-to-end throughput on 1, 2, 3 ... hosts (docs/BENCHMARK.md, "Simulated multi-host scaling").
 #
 # Simulated (the default, one machine): every "host" is one container running everything (`fiscenvo-asp serve`:
 # client API, AS4 endpoint, SMP, worker, leader election) with its own CPU and memory limit, on a network of its

@@ -294,7 +294,7 @@ mod tests {
                 let Some((d, p)) = spec.document_type(kind, sb) else { continue };
                 assert_eq!(of_transmission(&d, &p), Some(spec), "{}", d.uri());
                 let customization = if sb { spec.self_billing.unwrap().0 } else { spec.billing.0 };
-                assert_eq!(of_customization(customization), Some((spec, sb)), "{customization}");
+                assert_eq!(of_customization(customization), Some((spec, sb)), "{} {sb}", spec.name);
             }
         }
         assert_eq!(of_customization("urn:peppol:pint:billing-1@sa-1"), None);
@@ -318,7 +318,7 @@ mod tests {
         u.seller.endpoint = Some("0188:1234567890123".into());
         assert_eq!(check(jp, &u)[0].message, "pint-jp has no CreditNote");
         let refused = not_enabled(&u, &[&PINT_AE, &OTHERS[0]]);
-        assert!(refused.message.ends_with("is not of pint-ae, bis-billing-3"), "{}", refused.message);
+        assert!(refused.message.ends_with("is not of pint-ae, bis-billing-3"));
         u.kind = Kind::Invoice;
         u.profile_id = PINT_BILLING.into();
         assert!(check(jp, &u).is_empty());

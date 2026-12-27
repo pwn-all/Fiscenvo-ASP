@@ -15,7 +15,7 @@ PORT="${DOMIBUS_PORT:-18480}"
 KEY_REFERENCE="${KEY_REFERENCE:-IssuerSerial}"
 ENCRYPTION="${ENCRYPTION:-true}"
 
-docker rm -f "$NAME" >/dev/null 2>&1 || true
+docker rm -fv "$NAME" >/dev/null 2>&1 || true
 rm -rf "$DIR"
 [ "${1:-up}" = down ] && exit 0
 

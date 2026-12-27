@@ -84,14 +84,14 @@ authorities themselves. What the operator has to obtain in each country, and wha
 - **eDelivery partners outside Peppol.** Access points of the European Commission's eDelivery AS4 profile, on an endpoint of
   their own. [Partners](docs/CONFIGURATION.md#edelivery-partners-outside-peppol)
 - **PINT AE rules equal to the official ones.** Every fatal rule of 1.0.5 and 1.0.4 runs in Rust; on more than
-  23 000 generated documents per release, verdicts and rule ids match the official XSD and Schematron. Every other
+  23 000 generated documents per release, verdicts and rule ids match the official XSD and Schematron, two deliberate stricter checks aside. Every other
   specification is checked by its official Schematron itself, in the same process and with the verdicts of Saxon-HE.
   [Validation](docs/ARCHITECTURE.md#validation)
 - **Reports to the tax authorities.** In the UAE a Tax Data Document for every sent document and UAE-originated received
   document (`TDT-006`: `S` submit, `R` resubmit, `W` withdraw on C3 rejection, `F` failed inbound validation; dynamic
   `TDT-011` `D`/`IP`/`INP`; `MLS_TYPE=ALWAYS_SEND`), sent over Peppol to `0242:000773` (configurable); corner 5's receipt
   and MLS confirmation are kept. Oman and Slovakia get theirs the same way, with corrections and cancellations. MyInvois
-  (Malaysia) validates before the delivery, IRAS (Singapore) gets each sale after it.
+  (Malaysia) validates before the delivery, IRAS (Singapore) gets each sale after it, for companies that are not exempt.
   [Life cycle](docs/ARCHITECTURE.md#document-life-cycle)
 - **Client API with an OpenAPI 3.1 reference.** Scoped keys, idempotent submissions, statuses and events, inbound
   documents, an NDJSON archive export; tests keep the reference equal to the code. [API.md](docs/API.md) ·

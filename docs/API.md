@@ -60,7 +60,7 @@ UBL 2.1 (`application/xml`); a PINT AE one also as our JSON document (`applicati
 [JSON-INVOICES.md](JSON-INVOICES.md)). The service validates it against the rules of that specification (of PINT AE the
 current release first, then the legacy one; `pint_version` says which one it satisfied), stores it, sends it over
 Peppol and reports it where the country's tax authority wants that (in the UAE the FTA). The document, its events and
-its jobs are stored together or not at all: an accepted document is always sent and, where it has to be, reported. A refused one is answered `422` with the rule ids and kept 30 days
+its jobs are stored together or not at all, so nothing that was accepted is forgotten: `state` and `fta_state` say what became of it. A refused one is answered `422` with the rule ids and kept 30 days
 for troubleshooting; it is no tax record.
 
 Three fields follow it:
@@ -108,7 +108,7 @@ MyInvois asks for more than PINT MY does. A document without it is refused at on
 * a classification of every line (`ItemClassificationCode` with `listID="CG"`), and the reason of an exemption;
 * the exchange rate to MYR (`TaxExchangeRate`) of a document in another currency;
 * for a credit, debit or refund note: number and MyInvois `uuid` of the invoice (`InvoiceDocumentReference/ID` and `UUID`);
-* at most 300 KB in MyInvois's format, signature included, and no issue date to come.
+* at most 284 KiB in MyInvois's format (300 with the signature), and no issue date to come.
 
 Two things PINT MY cannot say are query parameters: `myinvois_type` (`04` for a refund note, which PINT MY codes as a credit
 note; `13`, `14` for self-billed ones) and `counterparty_id_type` (`NRIC`, `PASSPORT` or `ARMY` where the other party's

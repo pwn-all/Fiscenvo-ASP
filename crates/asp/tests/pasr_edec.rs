@@ -1612,6 +1612,16 @@ async fn pasr_backfill_withdraw_give_up_duplicate_digests_and_withdraw_gate() {
         .unwrap();
     assert!(w_rej_repaired, "migrate must repair tdd_withdraw_mls_rejected when W attempt has mls_code='RE'");
 
+    // The UAE's seven years are its documents': another country's keeps the date that RETENTION_YEARS gave it.
+    for (id, party) in [(doc_a, "0235:1001234567"), (doc_b, "0192:991825827")] {
+        let short = "UPDATE documents SET retain_until = created_at + interval '400 days', sender = $2, receiver = $2 WHERE id = $1";
+        sqlx::query(short).bind(id).bind(party).execute(&env.st.db).await.unwrap();
+    }
+    common::migrate("pasr_backfill_guards", None).await;
+    let kept = "SELECT (extract(epoch FROM retain_until - created_at) / 86400)::int8 FROM documents WHERE id = $1";
+    let kept = async |id: Uuid| -> i64 { sqlx::query_scalar(kept).bind(id).fetch_one(&env.st.db).await.unwrap() };
+    assert_eq!((kept(doc_a).await, kept(doc_b).await), (2562, 400));
+
     // 4. jobs::give_up for report_withdraw preserves 'accepted' and 'reported' without corrupting fta_state.
     *env.c5.verdict.lock().unwrap() = Some(Code::Accepted);
     let (_, d_acc) = env.submit(&ka, &invoice_to(21, BUYER_C3), None).await;

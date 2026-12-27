@@ -25,15 +25,12 @@ use uuid::Uuid;
 
 const BIN: &str = env!("CARGO_BIN_EXE_fiscenvo-asp");
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
-
 struct Node {
     child: Child,
     api: std::net::SocketAddr,
     ap: std::net::SocketAddr,
     ops: String,
+    log: std::path::PathBuf,
 }
 
 impl Drop for Node {
@@ -55,12 +52,13 @@ struct Quirks {
 fn node(db_url: &str, dir: &std::path::Path, ap_lb: &str, q: Quirks) -> Node {
     let (api, ap, ops) = (free_port(), free_port(), free_port());
     let mut c = command(q.bin.as_deref().unwrap_or(BIN), db_url, dir, ap_lb, [api, ap, ops]);
+    let log = dir.join(format!("node-{api}.log"));
     if q.logs_to_full_disk {
         // Every log write fails with ENOSPC; temporary files have nowhere to go.
         c.stderr(std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap());
         c.env("TMPDIR", "/nonexistent/asp-tmp");
     } else {
-        c.stderr(Stdio::null());
+        c.stderr(std::fs::File::create(&log).unwrap());
     }
     if let Some(lib) = q.clock_ahead {
         c.env("LD_PRELOAD", lib).env("FAKETIME", "+2h").env("FAKETIME_DONT_FAKE_MONOTONIC", "1");
@@ -71,6 +69,7 @@ fn node(db_url: &str, dir: &std::path::Path, ap_lb: &str, q: Quirks) -> Node {
         api: format!("127.0.0.1:{api}").parse().unwrap(),
         ap: format!("127.0.0.1:{ap}").parse().unwrap(),
         ops: format!("http://127.0.0.1:{ops}"),
+        log,
     }
 }
 
@@ -125,7 +124,8 @@ async fn wait_ready(n: &mut Node) {
             return;
         }
         if let Some(status) = n.child.try_wait().unwrap() {
-            panic!("node exited before it was ready: {status}");
+            let log = std::fs::read_to_string(&n.log).unwrap_or_default();
+            panic!("node exited before it was ready: {status}: {:#?}", log.lines().rev().take(5).collect::<Vec<_>>());
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

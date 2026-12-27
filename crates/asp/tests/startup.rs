@@ -42,10 +42,6 @@ impl Files {
     }
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
-
 /// A test-stage configuration as the development stack uses it.
 fn test_stage(f: &Files, db: &str) -> Vec<(&'static str, String)> {
     let mut v = database(db);
@@ -61,9 +57,9 @@ fn test_stage(f: &Files, db: &str) -> Vec<(&'static str, String)> {
         ("PEPPOL_REVOCATION_CHECK", "off".into()),
         ("FTA_C5_PARTICIPANT", "0242:000773".into()),
         ("ALLOW_PRIVATE_NETWORK", "true".into()),
-        ("API_ADDR", format!("127.0.0.1:{}", free_port())),
-        ("AP_ADDR", format!("127.0.0.1:{}", free_port())),
-        ("OPS_ADDR", format!("127.0.0.1:{}", free_port())),
+        ("API_ADDR", format!("127.0.0.1:{}", common::free_port())),
+        ("AP_ADDR", format!("127.0.0.1:{}", common::free_port())),
+        ("OPS_ADDR", format!("127.0.0.1:{}", common::free_port())),
     ]);
     v
 }
@@ -279,7 +275,7 @@ async fn serve_answers_until_sigterm_then_drains_and_exits_cleanly() {
         return;
     };
     let f = Files::new();
-    let smp_port = free_port();
+    let smp_port = common::free_port();
     let mut env = test_stage(&f, &db);
     env.extend([
         ("SMP_ADDR", format!("127.0.0.1:{smp_port}")),
@@ -345,7 +341,7 @@ async fn the_development_fake_peer_starts_answers_and_stops_on_sigterm() {
     let f = Files::new();
     let (code, _, err) = run(&[], &["fake-peer"]);
     assert_eq!((code, err.lines().last()), (1, Some("FAKE_PEER_CERT_PATH is required")));
-    let port = free_port();
+    let port = common::free_port();
     let env = vec![
         ("FAKE_PEER_ADDR", format!("127.0.0.1:{port}")),
         ("FAKE_PEER_CERT_PATH", f.path("ap.pem")),

@@ -12,7 +12,7 @@ PORT="${PHOSS_PORT:-18580}"
 # Where the test serves our access point and SMP, and answers DNS.
 OUR_PORT=18582 DNS_PORT=18583
 
-docker rm -f "$NAME" "$NAME-db" >/dev/null 2>&1 || true
+docker rm -fv "$NAME" "$NAME-db" >/dev/null 2>&1 || true
 docker network rm "$NAME" >/dev/null 2>&1 || true
 rm -rf "$DIR"
 [ "${1:-up}" = down ] && exit 0

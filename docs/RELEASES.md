@@ -113,7 +113,7 @@ manifest digest before promoting any public tag. To deploy the exact manifest yo
 - **eDelivery partners outside Peppol:** `EDELIVERY_PARTNERS_PATH` lists access points of the European Commission's eDelivery
   AS4 profile to exchange documents with, on a path of their own
   ([CONFIGURATION.md](CONFIGURATION.md#edelivery-partners-outside-peppol)). Tested with Domibus and phase4.
-- **National SMPs:** participants of Malaysia, Oman, Singapore and Slovakia are no longer registered at your SMP. The service tells
+- **National SMPs:** participants of Malaysia, Oman, Singapore and Slovakia are registered at their country's SMP, not at yours. The service tells
   Oman's over its API (`participants-republish` after a new certificate; tested against a stand-in, not yet against the
   authority's test SMP); in the other three countries you register them there and the service waits until the network shows it.
 - **Your own address in the SML, also with the default setting:** `sml-address-register` (once) has the SML name your SMP for

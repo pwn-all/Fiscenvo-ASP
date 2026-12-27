@@ -38,7 +38,7 @@ flowchart LR
 | Invoice format | [PINT AE Billing 1.0.5 and Self-Billing 1.0.5](https://docs.peppol.eu/poac/ae/v1.0.5/), released 2026-11-17 ([index](https://docs.peppol.eu/poac/ae/)); 1.0.4 (2026-07-29) is accepted as the previous release; [MoF Mandatory Field Requirements](https://mof.gov.ae/wp-content/uploads/2026/10/UAE-Electronic-Invoice-Mandatory-Field-Requirements.pdf) | `asp::ubl`, `asp::pint` |
 | FTA reporting | [Peppol AE Tax Data Document 1.0.5](https://docs.peppol.eu/poac/ae/v1.0.5/ae-tdd/), Final, 2026-11-17 ([release notes](https://docs.peppol.eu/poac/ae/v1.0.5/ae-tdd/release-notes/)); [UAE – Peppol DCTCE Enterprise Interoperability Architecture 1.0.0 & Solution Architecture 1.0.5](https://openpeppol.atlassian.net/wiki/spaces/PAE/pages/4267835414/Peppol+UAE+DCTCE); [UAE PASR (2025.06.10)](https://peppol.org/documentation/governance-documentation/peppol-authority-specific-requirements/) | `asp::tdd`, `asp::jobs`, `asp::ap` |
 | Invoice formats of other countries | Peppol BIS Billing 3.0 with self-billing, XRechnung 3.0 and NLCIUS 1.0 (UBL), PINT for the EU, Singapore, Malaysia, Oman, Australia and New Zealand, and Japan, by the official Schematron of the releases pinned in `asp::rules` | `asp::spec`, `asp::rules` |
-| Reports in Oman and Slovakia | [OM Tax Data Document](https://docs.peppol.eu/poac/om/) 1.0.1 and 1.0.2, Solution Architecture 1.0.5; [SK Tax Data Document 1.1.0](https://docs.peppol.eu/tdd/sk/v1.1.0/), Solution Architecture 1.2.2 | `asp::corner5` |
+| Reports in Oman and Slovakia | [OM Tax Data Document](https://docs.peppol.eu/poac/om/) 1.0.1, Solution Architecture 1.0.5 (the second registration that 1.0.2 adds is not built: [ROADMAP.md](ROADMAP.md#open-questions)); [SK Tax Data Document 1.1.0](https://docs.peppol.eu/tdd/sk/v1.1.0/), Solution Architecture 1.2.2 | `asp::corner5` |
 | Clearance in Malaysia | [MyInvois SDK](https://sdk.myinvois.hasil.gov.my/), documents of version 1.1 in JSON, signed; PINT MY | `asp::myinvois` |
 | Submission in Singapore | IRAS API 2.0; IMDA's InvoiceNow technical playbook 1.4.3, flow 1A | `asp::iras` |
 | Registration in Oman | Oman SMP API Specifications 1.3 (2026-11-18) | `asp::national_smp` |
@@ -155,8 +155,8 @@ It implements no cryptographic primitive and no certificate arithmetic; those co
   participant is usable only after the operator verified the client owns the identifier (in the UAE the TIN); only registered
   participants send and receive (one that its country's SMP publishes receives from the verification on).
 * **Nothing half-done.** A submission or an inbound document is stored with its events, webhooks, duplicate marker
-  and jobs in one transaction: a receipt always means a stored document, an accepted submission is always sent (in Malaysia
-  once MyInvois has validated it) and, where its country's tax authority wants it, reported. Temporary trouble (database,
+  and jobs in one transaction: a receipt always means a stored document, an accepted submission is on its way (in Malaysia
+  to MyInvois first, a report-only one to corner 5 alone) and ends sent and reported, or with a state that says why not. Temporary trouble (database,
   validation service, CRLs) is a retry (HTTP 503), never a rejection, and never shows internal detail to a peer.
 * **Retries are idempotent on the wire.** Every transmission's ebMS MessageId is derived from the document and
   what is sent, so a retry after a lost receipt is a duplicate the receiver drops, not a second invoice. Only a
@@ -560,7 +560,7 @@ its job row and checks the lease (`jobs::fence`). Failures retry with exponentia
 jitter), or sooner, once whoever did not answer has answered another job ("Failures and recovery" below), until the kind's
 attempt budget is spent (22 attempts for a document and its MLS: three days). An answer that says
 "not yet" (a national SMP, MyInvois) is no failure and ends a row of them. A job whose worker dies during its last
-attempt is failed when its lease expires; a poison job therefore stops at its budget, its document becomes `failed` (until the operator retries it, or a positive
+attempt is failed when its lease expires; a poison job therefore stops at its budget, its document or its report becomes `failed` (a withdrawal or an MLS that was given up is a note; until the operator retries it, or a positive
 MLS comes after all), and the job stays as a dead letter with its last error (`asp_jobs_dead`). Priorities: MLS (10-minute UAE PASR SLA) before sending
 and MyInvois's clearance, before reporting (IRAS too), before webhooks and registrations, before monthly statistics. A worker that is stopped claims
 nothing more, lets running jobs finish within `SHUTDOWN_DRAIN_SECS`, then hands the others back (the attempt not
@@ -622,7 +622,7 @@ at once. Tested in `cluster.rs` (failover, stale leader with its old token, grac
 
 ### Storage
 
-`BLOB_STORE=s3` keeps document payloads, Tax Data Documents (withdrawals too) and all AS4 receipts in an S3-compatible object
+`BLOB_STORE=s3` keeps document payloads, Tax Data Documents (withdrawals too) and their AS4 receipts (the record of each transmission's receipt, `peer_acceptances`, stays in PostgreSQL) in an S3-compatible object
 store (AWS S3 in `me-central-1` for UAE residency, MinIO, others); `db` keeps them in PostgreSQL (development, small
 installations). Either way the data is sealed first (XChaCha20-Poly1305, `ARCHIVE_KEYS`, the object's name
 authenticated, so a swapped object does not open); the store never sees a document. Requests are signed with AWS
@@ -735,7 +735,7 @@ The service assumes every dependency fails, and each failure has one tested beha
 | A worker or node dies, or loses the database (partition) | its leases expire and other workers take the jobs over; its late results are fenced; the leader lease moves |
 | Object store down, slow, failing, full, or answering with other bytes | submissions and inbound `503` (nothing half-stored); jobs retry, also when the store says `NoSuchKey` (a copy may lag behind the database) |
 | A receiver (access point, corner 5, MyInvois, IRAS, webhook endpoint, SMP, DNS, OCSP/CRL) down, hung, slow, failing, half-answering | bounded by timeouts, retried with backoff (30 s doubling to 6 h, per-kind budgets), never a final refusal; a job remembers who did not answer it (`jobs.waits_for`), and whenever that one answers, or another job gets past it with what the cache kept of its answer, the next two are due, as an extra attempt (`jobs::answers`), so a backlog drains in a few doublings and does not knock a weak receiver over |
-| Certificates expired (ours), or expired, revoked or of a CA no longer trusted (a receiver's, its SMP's) | nothing is sent, retried with the reason; an expiry gauge of ours for alerts |
+| Certificates expired (ours), or expired, revoked or of a CA no longer trusted (a receiver's, its SMP's) | what needs them is not sent, and retried with the reason; an expiry gauge of ours for alerts |
 | Clock skew between replicas | leases, leadership, rate limits and quotas use the database's clock; AS4 does not check timestamps |
 | Logs cannot be written | lines dropped and counted; the service goes on |
 
@@ -751,7 +751,7 @@ stored as HMAC-SHA256 with a pepper. Retention is `RETENTION_YEARS` (default 7; 
 Those of Peppol and the UAE; the other countries' are in [ROADMAP.md](ROADMAP.md#open-questions).
 
 1. **Run-time official validation.** Every specification but PINT AE has it (`asp::rules`). PINT AE does not need it: the
-   Rust rules agree with the official XSD and Schematron of both releases on the generated corpus ("Validation"), and
+   Rust rules agree with the official XSD and Schematron of both releases on the generated corpus, two deliberate stricter checks aside ("PINT AE versions"), and
    the official artefacts run in CI (`make pint-diff`). No Java at run time. What remains is the residual risk listed there.
 2. **FTA corner 5 (resolved by UAE DCTCE SA 1.0.5 & EIA 1.0.0).** SA 1.0.5 §13.5 publishes `0242:000773` as the
    FTA corner-5 participant identifier (`FTA_C5_PARTICIPANT` remains configurable for testbed/sandbox overrides),

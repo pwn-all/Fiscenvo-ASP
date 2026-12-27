@@ -172,11 +172,11 @@ For each stack, a verified message (`M_pre`) was delivered cleanly first, follow
 
 *Note on failed request counts during downtime:* During `SIGKILL` downtime, workers attempting new connections fail fast (`ECONNREFUSED`) and retry every 50 ms, so longer downtime generally causes proportionally more failed attempts (`56` for Fiscenvo-ASP's 0.45 s outage vs `376` for Oxalis-NG's 4.78 s outage vs `844` for phoss-ap's 7.85 s outage). On Domibus, Tomcat opens its listening socket early during Spring/WAR initialization and stalls incoming HTTP requests until the 5 s client timeout expires, resulting in fewer total loop iterations (`96` failed requests) across its 35.74 s outage.
 
-### 6.3 Steady-State Replay Deduplication (`as4-probe --mode replay`)
+### 6.3 Steady-State Replay Deduplication (the same message sent twice)
 
 | Stack | 1st Delivery | 2nd Delivery (identical `MessageId`) | Storage Impact |
 |---|---|---|---|
-| **Fiscenvo-ASP** | HTTP 200, verified Receipt | HTTP 200, verified stored Receipt | **+1 row** in `documents` (crash-durable PostgreSQL unique constraint; idempotent replay) |
+| **Fiscenvo-ASP** | HTTP 200, verified Receipt | HTTP 200, verified, newly signed Receipt | **+1 row** in `documents` (crash-durable PostgreSQL unique constraint; idempotent replay) |
 | **Oxalis-NG** | HTTP 200, verified Receipt | HTTP 200, newly signed Receipt | **+1 file** on disk (no DB state; overwrites `<transmissionId>.xml` in place) |
 | **phase4 / phoss-ap** | HTTP 200, verified Receipt | HTTP 200, `EBMS:4001` duplicate error | **+1 row** in `ap.inbound_transaction` (crash-durable PostgreSQL dedup) |
 | **Domibus** | HTTP 200, verified Receipt | HTTP 200, verified Receipt | PMode `duplicateDetection="true"` active; both deliveries succeeded without corruption *(log counter observed 4 `BUS-106` lines = 2 paired log entries during the window)* |
@@ -194,7 +194,7 @@ Throughput and memory numbers must be read alongside what each stack actually va
 | **SBDH Parsing & Header Validation** | Yes | Yes | Yes | Transport-level (ebMS3 headers; SBDH opaque unless plugin added) |
 | **Payload Encryption at Rest** | **Yes (XChaCha20-Poly1305 AEAD)** | No (plaintext XML on local disk) | No (plaintext XML on local disk / S3) | No (plaintext BLOB in H2/MySQL unless FS/DB encryption configured) |
 | **Durable Storage Backend on Inbound Receipt** | **PostgreSQL 18 (`documents` + `jobs` transactional row) + MinIO S3 encrypted archive** | Local filesystem only (no DB) | **PostgreSQL 18 (`ap.inbound_transaction` + Flyway) + local filesystem** | **Embedded H2 DB (or MySQL/Oracle) + ActiveMQ async plugin notification** |
-| **Crash-Durable `MessageId` Deduplication** | Yes (PostgreSQL unique index; returns stored Receipt) | No (stateless filesystem write) | Yes (PostgreSQL; rejects duplicate with `EBMS:4001`) | Yes (DB PMode duplicate detection) |
+| **Crash-Durable `MessageId` Deduplication** | Yes (PostgreSQL unique index; returns a newly signed Receipt) | No (stateless filesystem write) | Yes (PostgreSQL; rejects duplicate with `EBMS:4001`) | Yes (DB PMode duplicate detection) |
 | **Built-in UAE 5-Corner PINT AE Validation** | **Yes (built-in)** | No | No (optional external `phorm` HTTP service) | No |
 | **Built-in Corner 5 Tax Data Document (TDD) Reporting** | **Yes (built-in)** | No | No | No |
 | **Built-in Peppol MLS 1.1.0 Generation & Correlation** | **Yes (built-in)** | No | Yes (built-in; disabled in inbound-only bench) | No |

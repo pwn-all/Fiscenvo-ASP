@@ -288,8 +288,8 @@ that is set but not used is never read, so give each service only its own):
 | `S3_*` (with `BLOB_STORE=s3`) | yes | yes | – | yes | yes (the bucket) | yes |
 | `PEPPOL_AP_KEY_PATH` | – | yes | – | yes | – | `serve`, `participants-republish` |
 | `SMP_KEY_PATH`, `SMP_CERT_PATH` | – | – | yes | yes | – | yes |
-| `MYINVOIS_CLIENT_SECRET`, `MYINVOIS_KEY_PATH`, `MYINVOIS_CERT_PATH`, `IRAS_API_KEY` | – | – | – | yes | – | `serve` |
-| `own_key_path`, `own_cert_path` of an eDelivery partner | – | yes | – | yes | – | `serve` |
+| `MYINVOIS_CLIENT_SECRET`, `MYINVOIS_KEY_PATH`, `MYINVOIS_CERT_PATH`, `IRAS_API_KEY` | – | – | – | yes | – | `serve`, `participants-republish` |
+| `own_key_path`, `own_cert_path` of an eDelivery partner | – | yes | – | yes | – | `serve`, `participants-republish` |
 
 Outbound HTTP never uses a proxy from `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` (a proxy resolves host names itself,
 past the public-address check); give the services direct egress (Kubernetes: the network policies).

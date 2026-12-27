@@ -3,8 +3,8 @@
 The sandbox is a company account that works exactly like a production one, on a simulated network. Its documents
 go through the real API, validation, the sealed archive, statuses and webhooks; then a simulated receiving access
 point takes them and answers, and a simulated corner 5 takes the Tax Data Document, where the country's tax authority
-gets one (in the UAE the FTA), and gives its verdict. Nothing leaves the service: no Peppol message, no SML or SMP
-entry, no report. The examples are of a UAE company; another country's participant and documents are as in
+gets one (in the UAE the FTA), and gives its verdict. Nothing reaches the network: no Peppol message, no SML or SMP
+entry, no report. (Webhooks are real, and so is a validation service where the operator has one.) The examples are of a UAE company; another country's participant and documents are as in
 [API.md](API.md#participants).
 
 Same host, same endpoints, same JSON: the key decides. A sandbox key starts `fasp_test_`, a production key `fasp_`.
@@ -155,7 +155,7 @@ curl -sS $ASP_API/v1/webhook/deliveries -H "Authorization: Bearer $KEY"
 | Participants | ready at once, any TIN, never published to the SMP or the SML; at most 100 per company | verified by the operator, then registered; at most 100 waiting for verification |
 | Companies | at most 100 per partner | as the operator allows the partner (at most 10 000 per partner in all) |
 | Sending | a simulated access point; no AS4 receipt | Peppol AS4; the signed receipt is kept |
-| Tax authority | a simulated corner 5; the Tax Data Document is built and kept, never sent, nor withdrawn when the receiver refuses the document. MyInvois and IRAS are not asked: no `clearance`, `fta_state` `not_required` | sent to the authority's corner 5 (in the UAE the FTA's); MyInvois and IRAS are asked for participants with a `tax_id` |
+| Tax authority | a simulated corner 5; the Tax Data Document is built and kept, never sent, nor withdrawn when the receiver refuses the document. MyInvois and IRAS are not asked: no `clearance`, `fta_state` `not_required` | sent to the authority's corner 5 (in the UAE the FTA's); MyInvois and IRAS are asked for participants with a `tax_id` other than `exempt` |
 | Lookup | simulated (`"sandbox": true`) | the Peppol SML and the receiver's SMP |
 | Invoice numbers | unique per sandbox company | unique per issuer |
 | Peppol Reporting (TSR/EUSR) | not counted | counted |

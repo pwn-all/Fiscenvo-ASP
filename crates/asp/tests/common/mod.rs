@@ -153,6 +153,20 @@ pub async fn bind() -> (tokio::net::TcpListener, String) {
     (l, format!("http://{a}"))
 }
 
+/// A port for a program that is started a moment later: below those that the kernel gives to outgoing connections (on Linux
+/// from 32768 on), or one of a running load could take it before the program listens.
+pub fn free_port() -> u16 {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    loop {
+        // (Other test programs run at the same time.)
+        let n = std::process::id() * 31 + NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let port = 20_000 + (n % 12_000) as u16;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
 /// Serves `app` with the service's own listener loop and its default connection limits (`server`).
 pub fn serve(l: tokio::net::TcpListener, app: Router) {
     serve_with(l, app, limits(), Default::default());

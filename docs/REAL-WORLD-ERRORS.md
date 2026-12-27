@@ -6,7 +6,8 @@ right retry decision, or acceptance when the variant is legitimate. Each row cit
 source it comes from and names its test.
 
 Tests: `crates/asp/tests/real_world.rs` (`rwNN_…`), `crates/asp/tests/official_real_world.rs` (the PINT AE
-mistakes against the official artefacts, `make official`), and the outage suites (`chaos.rs`, `discovery.rs`,
+mistakes against the official artefacts,
+`cargo test -p fiscenvo-asp --test official_real_world -- --ignored`), and the outage suites (`chaos.rs`, `discovery.rs`,
 `revocation.rs`, `user_cases_faults.rs`, `chaos_nodes.rs`, `chaos_docker.rs`) for failures of the network and of
 our own infrastructure (docs/SECURITY-TESTS.md, "Outages"). The fuzz corpus is seeded from this catalogue
 (`fuzz/examples/seeds.rs`).
@@ -46,7 +47,7 @@ Sources used below:
 | RW-08 | `charset` parameter, `text/xml`, mixed-case media type; UBL labelled `application/json`, octet-stream, form posts | XML variants accepted; our JSON document is `application/json` ([JSON-INVOICES.md](JSON-INVOICES.md)), so UBL labelled JSON gets `415` naming `application/xml`, as do the others | `rw08_to_rw10_…`, `client_api_extras::validate_answers_what_a_submission_would_and_stores_nothing` |
 | RW-09 | empty body, a proxy's HTML error page, a PDF | `400`/`422`, never `5xx` | `rw08_to_rw10_…` |
 | RW-10 | document above `MAX_DOCUMENT_BYTES` (an embedded scan) | `413 payload_too_large` **readable by the client**: a body up to four times the limit is read and dropped before the answer, so HTTP/1.1 clients get the 413, not a broken pipe they would retry for ever | `rw08_to_rw10_…` |
-| RW-11 | receiver id under another scheme (GLN `0088`), the 15-digit TRN instead of the 10-digit TIN [ICD], spaces or dashes | `422` endpoint rule (stricter than the official rules on the TRN on purpose, `official_real_world`) | `rw11_to_rw15_…` |
+| RW-11 | the receiver's TIN under another scheme (GLN `0088`), the 15-digit TRN instead of the 10-digit TIN [ICD], spaces or dashes | `422` endpoint rule (stricter than the official rules on the TRN on purpose, `official_real_world`) | `rw11_to_rw15_…` |
 | RW-12 | amounts like `1,050.00`, `1050,00`, `AED 1050.00` [XML Schema] | `422`, rule `asp-amount`, for every amount element (`PayableAmount` included), not only the totals | `rw11_to_rw15_…`, `ubl::tests::amounts_in_spreadsheet_formats_are_refused` |
 | RW-13 | totals that do not add up after line-by-line rounding | `422`, `ibr-co-15` | `rw11_to_rw15_…` |
 | RW-14 | `DocumentCurrencyCode` USD with amounts in AED (a template left unchanged) | `422`, `ibr-126` (amounts in another currency) | `rw11_to_rw15_…` |
@@ -86,7 +87,7 @@ service's own checks catch every one of them; the test fails if one is caught on
 | RW-23 | a certificate from another CA (pilot PKI in production, self-signed) | EBMS:0101 | `rw22_to_rw26_…` |
 | RW-24 | a receiver we do not serve (stale SMP entry at the sender) | EBMS:0004 `PEPPOL:NOT_SERVICED` [P-AS4] | `rw22_to_rw26_…` |
 | RW-25 | SBDH receiver and invoice buyer differ (sender's mapping error) | receipt, then rejected as a business document (MLS RE), never stored for the wrong client | `rw22_to_rw26_…` |
-| RW-26 | a retry after a lost receipt (same MessageId, signed and encrypted again) | the same receipt, one stored copy | `rw22_to_rw26_…` |
+| RW-26 | a retry after a lost receipt (same MessageId, signed and encrypted again) | a receipt each time, each a message of its own; one stored copy | `rw22_to_rw26_…` |
 
 ## What receiving access points answer us (the retry decision)
 

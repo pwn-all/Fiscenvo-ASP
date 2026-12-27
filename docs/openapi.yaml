@@ -55,7 +55,7 @@ info:
     | `quota_exceeded` | 429 | A sandbox company stored its daily number of documents. |
     | `internal` | 500 | An unexpected failure. Quote `X-Request-Id`. |
     | `lookup_failed` | 502 | The Peppol SML, a receiver's SMP or a revocation service did not answer. |
-    | `unavailable`, `storage_unavailable`, `validation_unavailable` | 503 | A dependency is down (the database, the document store, the validation service), or the official rules gave no verdict. Nothing was stored. |
+    | `unavailable`, `storage_unavailable`, `validation_unavailable` | 503 | A dependency is down (the database, the document store, the validation service), or the official rules gave no verdict. Repeat the request with the same key and body: when the database failed at the last moment it may have been stored. |
 
     The listener's own refusals are plain text, not JSON: `503` when the service has too many requests or too
     much request data at once, and `408` when a request takes longer than `REQUEST_TIMEOUT_SECS` or its body stops
@@ -83,7 +83,8 @@ info:
 
     `POST /v1/documents` and `POST /v1/sandbox/inbound` take an `Idempotency-Key` header. A repeat with the same
     key and body returns the document the first request stored (`200`; `422` with it when it is rejected by then); the
-    same key with another body or other query parameters is `409`.
+    same key with another body or other query parameters is `409`. (The simulated inbound call answers `200` to every
+    repeat.)
     Repeat a request after a timeout, a broken connection, a `408`, a `503` or a `502`/`504` from a load balancer with
     the same key and body. Other `4xx` answers are final, but for `429` and the `409` of a correction that comes too early
     (its message says what it waits for).
@@ -276,7 +277,7 @@ paths:
       description: |
         Validates the document against PINT AE (the current release first, then the legacy one), stores it, and
         queues its sending over Peppol and its report to the FTA. The document, its events and its jobs are stored
-        together or not at all: an accepted document is always sent and, as PINT AE, reported.
+        together or not at all, so nothing that was accepted is forgotten: its `state` and `fta_state` say what became of it.
 
         A UBL document of another specification this service exchanges (`Specification`) is validated against that
         one's official rules and sent the same way; `fta_state` is `not_required` unless its country gets reports (Oman, Singapore, Slovakia). Its
@@ -980,8 +981,8 @@ paths:
       description: >-
         This company's documents by the day the service received them (UTC). `outbound` counts accepted
         submissions whatever happened to them afterwards, but for those that MyInvois refused or a correction
-        replaced: they count as `outbound_rejected`, as refused submissions do (kept 30 days only, so older periods
-        count fewer). `inbound` and `inbound_rejected` are documents received for its participants.
+        replaced: they count as `outbound_rejected`, as refused submissions do (those are kept 30 days where the
+        operator purges, so older periods may count fewer). `inbound` and `inbound_rejected` are documents received for its participants.
         Periods without documents are left out.
       security:
         - clientKey: [documents:read]
@@ -1133,7 +1134,7 @@ paths:
       operationId: deleteParticipant
       summary: Remove a participant
       description: >-
-        Stops sending at once, and receiving too, unless a national SMP publishes the participant (Malaysia, Oman,
+        New submissions stop at once (documents accepted before are still sent), and receiving too, unless a national SMP publishes the participant (Malaysia, Oman,
         Singapore, Slovakia): that one receives until the network no longer finds it here. A registered participant is
         deregistered from the SML or the national SMP (`202`; its `status` goes `deleting`, then `deleted`, or
         `delete_failed`). A claim never verified, or a sandbox participant, is removed at once (`204`).
