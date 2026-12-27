@@ -144,7 +144,9 @@ async fn submissions(State(a): State<Irbm>, headers: HeaderMap, body: String) ->
     assert_eq!((d["format"].as_str(), d["documentHash"].as_str()), (Some("JSON"), Some(&*hash)));
     let n = a.documents.len() + 1;
     let status = match does {
-        "Invalid" | "DV302" | "repeat" | "repeat of OTHER" | "repeat of BUYER" => ["Submitted", "Invalid"],
+        "Invalid" | "DV302" | "repeat" | "repeat of OTHER" | "repeat of BUYER" | "repeat of SELLER" => {
+            ["Submitted", "Invalid"]
+        }
         "Cancelled" => ["Submitted", "Cancelled"],
         _ => ["Submitted", "Valid"],
     };
@@ -155,7 +157,7 @@ async fn submissions(State(a): State<Irbm>, headers: HeaderMap, body: String) ->
         "Duplicated submitted document with UUID {uuid} where the values of configured attributes match with values for the document with UUID: {first}"
     );
     let (code, text) = match does {
-        "repeat" | "repeat of OTHER" | "repeat of BUYER" => ("DV302", &*repeats),
+        "repeat" | "repeat of OTHER" | "repeat of BUYER" | "repeat of SELLER" => ("DV302", &*repeats),
         "DV302" => ("DV302", "A duplicate"),
         _ => ("CV103", "The TIN is unknown"),
     };
@@ -250,22 +252,22 @@ async fn search(State(a): State<Irbm>, Query(q): Query<Vec<(String, String)>>) -
     answer(200, json!({ "result": found, "metadata": { "totalPages": pages, "totalCount": 101 } }))
 }
 
-/// The document as it was submitted; another system's is the last one's with a line, or a buyer, of its own.
+/// The document as it was submitted; another system's is the last one's with a line, a buyer or a seller of its own.
 async fn raw(State(a): State<Irbm>, Path(uuid): Path<String>) -> Response {
     let mut a = a.lock().unwrap();
     a.calls.push("raw".into());
-    let twin = matches!(&*uuid, "OTHER" | "BUYER");
+    let twin = matches!(&*uuid, "OTHER" | "BUYER" | "SELLER");
     let mut found = a.documents.iter().rev().find(|d| twin || d.uuid == uuid).map(|d| d.document.clone());
     if twin {
         let mut other: Value = serde_json::from_str(&found.unwrap()).unwrap();
         let invoice = &mut other["Invoice"][0];
-        let party = &mut invoice["AccountingCustomerParty"][0]["Party"][0]["PartyIdentification"][0]["ID"][0]["_"];
-        if uuid == "BUYER" {
-            assert!(party.is_string());
-            *party = json!("C9999999990");
-        } else {
-            invoice["InvoiceLine"][0]["Item"][0]["Description"][0]["_"] = json!("Something else");
-        }
+        let party = |role: &str| format!("/{role}/0/Party/0/PartyIdentification/0/ID/0/_");
+        let what = match &*uuid {
+            "BUYER" => party("AccountingCustomerParty"),
+            "SELLER" => party("AccountingSupplierParty"),
+            _ => "/InvoiceLine/0/Item/0/Description/0/_".into(),
+        };
+        *invoice.pointer_mut(&what).unwrap() = json!("Something else");
         found = Some(other.to_string());
     }
     let submission = a.documents.iter().find(|d| d.uuid == uuid).map(|d| d.submission.clone());
@@ -988,7 +990,7 @@ async fn a_worker_lost_at_the_last_attempt_does_not_fail_what_myinvois_has_taken
 async fn the_validation_of_another_sale_is_never_taken_for_this_ones() {
     let (env, irbm, key) = need_db!(malaysia("my_twin").await);
     irbm.lock().unwrap().twin = true;
-    for (n, script) in [(1, "repeat of OTHER"), (2, "DV302"), (3, "repeat of BUYER")] {
+    for (n, script) in [(1, "repeat of OTHER"), (2, "DV302"), (3, "repeat of BUYER"), (4, "repeat of SELLER")] {
         irbm.lock().unwrap().script = [script].into();
         let (_, v) = env.submit(&key, &malaysian(n), None).await;
         let id = v["id"].as_str().unwrap();

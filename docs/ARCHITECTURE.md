@@ -374,7 +374,7 @@ the request; the job signs it, stores the signed bytes before it sends them, pol
 payload by the one with the validated reference and queues the `send`. A lost answer makes no second document: a repeat
 sends the same bytes, after a search for what MyInvois itself tells a duplicate by (type, number, time of issue). When it calls
 an attempt a repeat (DV302) the document that it names is looked at, also at the first attempt: a database that failed over may
-have lost the record of the one before. Either counts as this one only when the source that MyInvois keeps has the same buyer,
+have lost the record of the one before. Either counts as this one only when the source that MyInvois keeps has the same parties,
 lines and total: another system of the taxpayer may have given another sale the same number and time. A repeat of which neither
 the answer nor the search names the first one is not refused, which would free its number: the job goes on until its attempts run out.
 Only the authority's own answer decides about a document or a participant, here as at IRAS and at Oman's SMP: a page of a firewall

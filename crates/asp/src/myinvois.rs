@@ -328,23 +328,24 @@ impl Client<'_> {
         Err(Trouble::Retry("too many documents of one time to find this one at MyInvois".into()))
     }
 
-    /// MyInvois's document `uuid`, when it is this one: not cancelled, for the same buyer, of the same lines and total. Another
-    /// system of the taxpayer may have given another sale the same number and time.
+    /// MyInvois's document `uuid`, when it is this one: not cancelled, between the same parties, of the same lines and total.
+    /// Another system of the taxpayer may have given another sale the same number and time.
     async fn same_sale(&self, uuid: &str, document: &str) -> Result<Option<Value>, Trouble> {
         let a = self.call(Method::GET, &format!("documents/{uuid}/raw"), None).await?;
         let Some(theirs) = a.body["document"].as_str().filter(|_| a.status == 200) else {
             return Err(Trouble::Retry(format!("MyInvois does not show its document {uuid} ({})", a.status)));
         };
-        let sale = |document: &str| -> Option<(Value, Option<f64>, Vec<(String, Option<f64>, Option<f64>)>)> {
+        let sale = |document: &str| -> Option<([Value; 3], Option<f64>, Vec<(String, Option<f64>, Option<f64>)>)> {
             let document: Value = serde_json::from_str(document).ok()?;
             let invoice = &document["Invoice"][0];
             let line = |l: &Value| {
                 let text = l["Item"][0]["Description"][0]["_"].as_str().unwrap_or_default().trim().to_string();
                 (text, l["InvoicedQuantity"][0]["_"].as_f64(), l["LineExtensionAmount"][0]["_"].as_f64())
             };
+            let between = ["AccountingSupplierParty", "AccountingCustomerParty", "DocumentCurrencyCode"];
             let payable = invoice["LegalMonetaryTotal"][0]["PayableAmount"][0]["_"].as_f64();
             let lines = invoice["InvoiceLine"].as_array()?.iter().map(line).collect();
-            Some((invoice["AccountingCustomerParty"].clone(), payable, lines))
+            Some((between.map(|name| invoice[name].clone()), payable, lines))
         };
         // (One that is no JSON is another system's.)
         let same = sale(theirs) == sale(document) && a.body["status"] != "Cancelled";

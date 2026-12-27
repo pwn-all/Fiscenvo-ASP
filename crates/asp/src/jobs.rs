@@ -1448,9 +1448,10 @@ async fn reported_only(st: &AppState, job: &Job, why: &str) -> Outcome {
         };
     let looks = (1..LOOKS).find(|n| last.as_deref() == Some(&look(*n))).unwrap_or(0) + 1;
     if looks < LOOKS {
-        // Nothing has failed: the job looks again. (The time with the count: whoever takes over from this worker waits too.)
+        // Nothing has failed: the job looks again. (All of it at once: whoever takes over from this worker waits too.)
         let counted = sqlx::query(
-            "UPDATE jobs SET last_error = $3, run_at = now() + make_interval(secs => $4), wake_from = 'infinity' WHERE id = $1 AND lease = $2 AND done_at IS NULL",
+            "UPDATE jobs SET last_error = $3, run_at = now() + make_interval(secs => $4), wake_from = 'infinity', attempts = attempts - 1
+              WHERE id = $1 AND lease = $2 AND done_at IS NULL",
         )
         .bind(job.id)
         .bind(job.lease)

@@ -566,7 +566,7 @@ r["during"] = {"reclaims": r["check"]["db"]["reclaims"] - b["reclaims"], "leader
 r["times"] = {"fault_at": tf - t0, "recovered_at": tr - t0, "last_done_at": l.get("end_to_end_seconds"),
               "catch_up_after_recovery": round(l.get("end_to_end_seconds", 0) - (tr - t0), 1)}
 print(json.dumps(r))
-if not l or l["accepted"] != l["count"] or not r["check"]["ok"]: sys.exit(f"FAILED: {r['label']}")
+if not l or l["completed_end_to_end"] != l["count"] or not r["check"]["ok"]: sys.exit(f"FAILED: {r['label']}")
 PY
 }
 
