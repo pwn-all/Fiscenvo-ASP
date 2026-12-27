@@ -101,6 +101,9 @@ pub fn parse(content_type: &str, body: &[u8], max_parts: usize) -> Result<Vec<Pa
     Ok(parts)
 }
 
+/// A part's header has a few hundred bytes.
+const MAX_HEADER: usize = 64 * 1024;
+
 fn part(raw: &[u8]) -> Result<Part, MimeError> {
     let (head_end, body_start) = match find(raw, b"\r\n\r\n", 0) {
         Some(i) => (i, i + 4),
@@ -109,6 +112,10 @@ fn part(raw: &[u8]) -> Result<Part, MimeError> {
             None => return err("part without header end"),
         },
     };
+    // Before a signature was looked at: each line costs many times its own length.
+    if head_end > MAX_HEADER {
+        return err("part header too large");
+    }
     let head = std::str::from_utf8(&raw[..head_end]).map_err(|_| MimeError("non-UTF-8 part header".into()))?;
     let mut headers: Vec<(String, String)> = Vec::new();
     for line in head.split('\n').map(|l| l.trim_end_matches('\r')) {

@@ -18,6 +18,9 @@ use crate::decimal::Decimal;
 use crate::error::{ErrorCode, Result, err};
 use crate::tables::java_decimal_digit;
 
+/// The most digits of a number, here and in a decimal: converting them takes the square of their count.
+pub(crate) const MAX_DIGITS: usize = 1000;
+
 /// `2^63`: Java's `(double) Long.MAX_VALUE` (and minus `(double) Long.MIN_VALUE`).
 const LONG_LIMIT: f64 = 9_223_372_036_854_775_808.0;
 
@@ -106,6 +109,9 @@ impl Integer {
             return Ok(Self::from(value));
         }
         let t = crate::double::trim_xml_whitespace(text);
+        if t.len() > MAX_DIGITS {
+            return bad_integer(text);
+        }
         let t = t.strip_prefix('+').unwrap_or(t);
         let parsed = java_big_integer(t)
             .ok_or_else(|| crate::error::XdmError::new(ErrorCode::Forg0001, message(text)))?;

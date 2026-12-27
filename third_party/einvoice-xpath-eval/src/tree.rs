@@ -48,6 +48,9 @@ use crate::limit::{DEFAULT_MAX_DEPTH, LimitExceeded, reading, work};
 /// "No node" in the parent, previous sibling and name fields.
 const NONE: u32 = u32::MAX;
 
+/// The most different names of a document: each holds its own copy of its namespace.
+const MAX_NAMES: usize = 1 << 16;
+
 /// Creation order of documents, for the document order of nodes in different trees.
 static NEXT_SERIAL: AtomicU64 = AtomicU64::new(0);
 
@@ -1273,6 +1276,9 @@ impl TreeBuilder {
 
     /// Adds a name to the table, without interning it.
     fn push_name(&mut self, name: QName) -> Result<u32, DocumentError> {
+        if self.names.len() >= MAX_NAMES {
+            return Err(DocumentError::new("more than 65536 different names"));
+        }
         let id = to_u32(self.names.len())?;
         self.names.push(name);
         Ok(id)

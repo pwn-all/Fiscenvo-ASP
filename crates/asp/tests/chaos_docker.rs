@@ -1,8 +1,9 @@
 //! Faults that need the real thing, run by `scripts/chaos.sh` (Docker): PostgreSQL killed and started again
 //! under load (a crash, not a clean shutdown); PostgreSQL frozen (`docker pause`: every connection hangs, as in
 //! a network partition) for longer than a job lease; MinIO on a small tmpfs filling up until it refuses writes
-//! (`XMinioStorageFull`) and then freed. Each: no document lost or doubled, the client is told to retry, and
-//! everything recovers once the fault ends. Ignored unless run by the script (it names the containers).
+//! (`XMinioStorageFull`) and then freed; and lines on which the kernel itself loses, delays, doubles and reorders
+//! packets, or lets nothing through at all (`tc netem`). Each: no document lost or doubled, the client is told to
+//! retry, and everything recovers once the fault ends. Ignored unless run by the script (it names the containers).
 
 mod common;
 
@@ -15,9 +16,10 @@ use serde_json::Value;
 use tokio::sync::watch;
 use uuid::Uuid;
 
-fn docker(args: &[&str]) {
+fn docker(args: &[&str]) -> String {
     let out = std::process::Command::new("docker").args(args).output().unwrap();
     assert!(out.status.success(), "docker {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap().trim().into()
 }
 
 /// A worker process on its own pool (the service's pool settings: bounded waits).
@@ -34,7 +36,7 @@ async fn worker(env: &Env) -> (watch::Sender<bool>, tokio::task::JoinHandle<()>,
 /// Submits `n` invoices as a client following docs/API.md: with an Idempotency-Key, again after a 5xx or a
 /// broken connection. Returns the accepted document ids (each once).
 async fn client(env: &Env, key: &str, from: u32, n: u32) -> Vec<String> {
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).build().unwrap();
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap();
     let mut ids = vec![];
     for i in from..from + n {
         let (xml, idem) = (invoice(i), Uuid::new_v4().to_string());
@@ -96,6 +98,125 @@ async fn settled(env: &Env, n: i64, secs: u64) {
     );
     let tdds = env.c5.received.lock().unwrap().iter().filter(|s| s.contains("TaxData")).count();
     assert_eq!(tdds as i64, 2 * n, "corner 5 has each report once");
+}
+
+/// A line on which the kernel does to the packets what [`Line::weather`] says: a container that forwards what it gets on a
+/// port to the same port of the host's loopback.
+struct Line {
+    container: String,
+    relay: String,
+    ip: String,
+    host: String,
+}
+
+impl Line {
+    fn new() -> Line {
+        let container = container("CHAOS_LINE_CONTAINER").expect("CHAOS_LINE_CONTAINER");
+        let of = |what: &str| {
+            docker(&[
+                "inspect",
+                "-f",
+                &format!("{{{{range .NetworkSettings.Networks}}}}{{{{.{what}}}}}{{{{end}}}}"),
+                &container,
+            ])
+        };
+        let line = Line {
+            ip: of("IPAddress"),
+            host: of("Gateway"),
+            relay: self::container("CHAOS_RELAY_CONTAINER").unwrap(),
+            container: container.clone(),
+        };
+        line.weather("delay 0ms");
+        line
+    }
+
+    /// The address of `url`, a listener on our loopback, at the other end of the line.
+    fn to(&self, url: &str) -> String {
+        let port = fault::addr_of(url).port();
+        let (host, listen) = (&self.host, format!("TCP-LISTEN:{port},reuseaddr,fork,nodelay"));
+        docker(&[
+            "exec",
+            "-d",
+            &self.relay,
+            "socat",
+            &format!("{listen},bind={host}"),
+            &format!("TCP:127.0.0.1:{port},nodelay"),
+        ]);
+        docker(&["exec", "-d", &self.container, "socat", &listen, &format!("TCP:{host}:{port},nodelay")]);
+        url.replacen("127.0.0.1", &self.ip, 1)
+    }
+
+    fn weather(&self, netem: &str) {
+        let set = format!("exec tc qdisc replace dev eth0 root netem {netem} limit 20000");
+        docker(&["exec", &self.container, "sh", "-c", &set]);
+    }
+}
+
+/// An environment whose buyer's access point and corner 5 are at the other end of a line, and so is the client.
+async fn far_away(schema: &str, timeout: Duration) -> Option<(Env, Line)> {
+    let line = Line::new();
+    let mut env = setup_with(schema, |c| {
+        c.http_timeout = timeout;
+        c.cluster.job_lease = Duration::from_secs(5);
+        let fiscenvo_asp::config::Directory::Static { path } = &c.directory else { unreachable!() };
+        let mut peers: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        for peer in [BUYER, "0242:000773"] {
+            peers[peer]["url"] = line.to(peers[peer]["url"].as_str().unwrap()).into();
+        }
+        std::fs::write(path, peers.to_string()).unwrap();
+    })
+    .await?;
+    env.api = line.to(&env.api);
+    Some((env, line))
+}
+
+/// `env` with a worker under `weather`, until `n` invoices of four clients at once are accepted, sent and reported.
+async fn exchanged_under(env: &Env, n: u32, weather: impl Future<Output = ()>) -> AppState {
+    let ((_, a), _) = env.seller_and_buyer().await;
+    let (stop, task, w) = worker(env).await;
+    let clients = futures_util::future::join_all((0..4).map(|c| client(env, &a, 1 + c * n / 4, n / 4)));
+    let (ids, ()) = tokio::join!(clients, weather);
+    assert_eq!(ids.concat().len(), n as usize);
+    settled(env, n.into(), 240).await;
+    let _ = stop.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(20), task).await;
+    w
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs scripts/chaos.sh (Docker)"]
+async fn three_hundred_and_fifty_milliseconds_there_and_back_cost_time_and_no_repeats() {
+    let (env, line) = need_db!(far_away("dk_far", Duration::from_secs(20)).await);
+    line.weather("delay 175ms 10ms");
+    let w = exchanged_under(&env, 24, async {}).await;
+    assert_eq!(w.metrics.jobs_retried.load(Ordering::Relaxed), 0, "nothing takes the distance for a failure");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs scripts/chaos.sh (Docker)"]
+async fn packets_lost_late_doubled_and_out_of_order_lose_and_double_no_document() {
+    let (env, line) = need_db!(far_away("dk_loss", Duration::from_secs(5)).await);
+    // One packet in eight, in bursts: far more than any provider would call a working line.
+    line.weather("delay 60ms 40ms 25% loss 12% 25% duplicate 2% reorder 10% 50%");
+    let w = exchanged_under(&env, 32, async {}).await;
+    eprintln!("retried jobs: {}", w.metrics.jobs_retried.load(Ordering::Relaxed));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs scripts/chaos.sh (Docker)"]
+async fn an_unplugged_cable_is_waited_for() {
+    let (env, line) = need_db!(far_away("dk_cable", Duration::from_secs(5)).await);
+    line.weather("delay 20ms");
+    let unplugged = async {
+        for _ in 0..2 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            line.weather("loss 100%");
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            line.weather("delay 20ms");
+        }
+    };
+    let w = exchanged_under(&env, 40, unplugged).await;
+    assert!(w.metrics.jobs_retried.load(Ordering::Relaxed) > 0, "the cable was out in the middle of it");
 }
 
 fn container(var: &str) -> Option<String> {

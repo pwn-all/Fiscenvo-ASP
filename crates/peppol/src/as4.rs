@@ -234,7 +234,7 @@ fn sign_envelope(
     security_inner: &str,
     messaging: &str,
     ids: (&str, &str, &str),
-    attachments: &[(&str, &[u8])],
+    attachments: &[(&str, [u8; 32])],
 ) -> String {
     let (body_id, messaging_id, sig_bst) = ids;
     let placeholder = "__SIGNATURE__";
@@ -252,8 +252,8 @@ fn sign_envelope(
             &dsig::element_digest(&doc, node, &[]),
         );
     }
-    for (cid, bytes) in attachments {
-        refs += &dsig::reference_xml(&RefKind::Attachment { cid: (*cid).into() }, &dsig::sha256(bytes));
+    for (cid, digest) in attachments {
+        refs += &dsig::reference_xml(&RefKind::Attachment { cid: (*cid).into() }, digest);
     }
     let signature = format!(
         "<ds:Signature Id=\"SIG-{}\">{}<ds:SignatureValue>AAAA</ds:SignatureValue><ds:KeyInfo>{}</ds:KeyInfo></ds:Signature>",
@@ -384,9 +384,9 @@ pub fn build_user_message_in(
     } else {
         Part { content_type: payload_type.into(), content_id: Some(cid.clone()), body: payload.clone() }
     };
-    let signed = if compress { payload.as_slice().into() } else { signed_form(mime_type, &payload)? };
+    let signed = if compress { dsig::sha256(&payload) } else { signed_digest(mime_type, &payload)? };
     let soap =
-        sign_envelope(creds, &security_inner, &messaging, (&body_id, &messaging_id, &sig_bst), &[(&cid, &signed)]);
+        sign_envelope(creds, &security_inner, &messaging, (&body_id, &messaging_id, &sig_bst), &[(&cid, signed)]);
     let digests = signed_digests(&soap)?;
     let (content_type, body) =
         mime::build(&[Part { content_type: SOAP_CT.into(), content_id: None, body: soap.into_bytes() }, attachment]);
@@ -587,15 +587,18 @@ fn check_signed_elements(env: &Envelope, sig: &dsig::ParsedSignature) -> Result<
     Ok(())
 }
 
-/// What the signature of an uncompressed payload covers: of XML the canonical form (SwA profile 1.1 §5.4.2).
+/// The digest of what the signature of an uncompressed payload covers: of XML the canonical form (SwA profile 1.1 §5.4.2).
 /// shortcut: other text/* as it is, normalise its line ends when a partner sends any.
-fn signed_form<'a>(media_type: &str, payload: &'a [u8]) -> Result<Cow<'a, [u8]>, String> {
+fn signed_digest(media_type: &str, payload: &[u8]) -> Result<[u8; 32], String> {
     if !is_xml(media_type) {
-        return Ok(payload.into());
+        return Ok(dsig::sha256(payload));
     }
     let doc = std::str::from_utf8(payload).map_err(|e| e.to_string())?;
     let doc = Document::parse(doc).map_err(|e| e.0)?;
-    Ok(crate::c14n::canonicalize(&doc, doc.root, crate::c14n::Mode::Exclusive(&[]), None).into_bytes().into())
+    // An invoice whose namespaces are declared once at its root grows about five times.
+    let max = 16 * payload.len() + (1 << 20);
+    crate::c14n::digest(&doc, crate::c14n::Mode::Exclusive(&[]), max)
+        .ok_or_else(|| "the payload's canonical form is too long".into())
 }
 
 fn is_xml(media_type: &str) -> bool {
@@ -622,10 +625,10 @@ fn check_signed_attachments(
             }
             cids.push(cid);
             let signed = match xml {
-                Some(x) if x == cid => signed_form("application/xml", bytes).map_err(EbmsError::policy)?,
-                _ => bytes.into(),
+                Some(x) if x == cid => signed_digest("application/xml", bytes).map_err(EbmsError::policy)?,
+                _ => dsig::sha256(bytes),
             };
-            dsig::check_digest(&r.digest, &dsig::sha256(&signed), cid)?;
+            dsig::check_digest(&r.digest, &signed, cid)?;
         }
     }
     if cids.len() != attachments.len() {
@@ -1004,6 +1007,9 @@ pub fn receive_in(
             && !props.contains_key("CompressionType")
             && media_type(cid, props).is_some_and(|t| is_xml(&t))
     });
+    if xml.and_then(|(cid, _)| attachments.get(cid)).is_some_and(|data| data.len() > limits.max_payload) {
+        return Err(fail(EbmsError::policy("payload too large")));
+    }
     let signed_references =
         check_signed_attachments(&env, &sig, &attachments, xml.map(|(cid, _)| cid.as_str())).map_err(&fail)?;
     let [(cid, props)] = parts.as_slice() else {

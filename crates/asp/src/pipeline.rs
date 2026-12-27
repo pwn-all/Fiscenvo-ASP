@@ -691,20 +691,21 @@ pub async fn validate(st: &AppState, xml: &str) -> Result<Result<Ubl, Vec<Violat
     let accepted = st.cfg.pint_versions.clone();
     let enabled = st.cfg.specifications.clone();
     let started = std::time::Instant::now();
-    let read = tokio::task::spawn_blocking(move || {
-        let (u, doc) = ubl::parse(&owned)?;
-        // Another specification has no version here ("").
-        let per_version: Vec<(&'static str, Vec<Violation>)> = match u.spec() {
-            Some(s) if !s.is_uae() && enabled.contains(&s) => vec![("", crate::spec::check(s, &u))],
-            _ if enabled.contains(&&crate::spec::PINT_AE) => {
-                crate::pint::order(&accepted).map(|v| (v, crate::pint::check(v, &u, &doc))).collect()
-            }
-            _ => vec![("", vec![crate::spec::not_enabled(&u, &enabled)])],
-        };
-        Ok((u, per_version))
-    })
-    .await
-    .map_err(|e| Unavailable(format!("validation task: {e}")))?;
+    let read = st
+        .compute(move || {
+            let (u, doc) = ubl::parse(&owned)?;
+            // Another specification has no version here ("").
+            let per_version: Vec<(&'static str, Vec<Violation>)> = match u.spec() {
+                Some(s) if !s.is_uae() && enabled.contains(&s) => vec![("", crate::spec::check(s, &u))],
+                _ if enabled.contains(&&crate::spec::PINT_AE) => {
+                    crate::pint::order(&accepted).map(|v| (v, crate::pint::check(v, &u, &doc))).collect()
+                }
+                _ => vec![("", vec![crate::spec::not_enabled(&u, &enabled)])],
+            };
+            Ok((u, per_version))
+        })
+        .await
+        .map_err(Unavailable)?;
     st.metrics.validate_latency.observe(started.elapsed().as_secs_f64());
     let (mut u, per_version) = match read {
         Ok(r) => r,
@@ -717,7 +718,7 @@ pub async fn validate(st: &AppState, xml: &str) -> Result<Result<Ubl, Vec<Violat
                 (Some(url), "") => crate::validator::official_customization(st, url, xml, &u.customization_id).await,
                 (Some(url), version) => crate::validator::official_for(st, url, xml, version).await,
                 (None, "") => match u.spec() {
-                    Some(s) => crate::rules::check(&st.rules, s, u.self_billed, xml).await,
+                    Some(s) => crate::rules::check(st, s, u.self_billed, xml).await,
                     None => Err("no specification".into()),
                 },
                 (None, _) => Ok(violations),
@@ -906,7 +907,7 @@ pub async fn check<'a>(st: &AppState, xml: &'a str) -> ApiResult<(Cow<'a, str>, 
     let mut wrong = None;
     if st.cfg.specifications.iter().any(|s| s.name == "pint-om") {
         let owned = xml.to_string();
-        match tokio::task::spawn_blocking(move || corner5::omani_uuid(&owned)).await.map_err(ApiError::internal)? {
+        match st.compute(move || corner5::omani_uuid(&owned)).await.map_err(ApiError::internal)? {
             Some(Ok(completed)) => xml = Cow::Owned(completed),
             Some(Err(v)) => wrong = Some(vec![v]),
             None => {}
@@ -1012,7 +1013,7 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
         if let Some(tax_id) = tax_id.filter(|_| spec.name == "pint-my") {
             let (xml, hints) = (xml.to_string(), hints.clone());
             let now = time::OffsetDateTime::now_utc();
-            let built = tokio::task::spawn_blocking(move || {
+            let built = st.compute(move || {
                 crate::myinvois::document::build(&xml, &tax_id, &hints, now).map(|document| (tax_id, document))
             });
             match built.await.map_err(ApiError::internal)? {

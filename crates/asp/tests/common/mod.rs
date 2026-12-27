@@ -397,7 +397,8 @@ async fn setup_inner(schema: &str, faulty: bool, tweak: impl FnOnce(&mut Config)
             as4: as4_endpoint,
             hook_url,
             hooks,
-            http: reqwest::Client::new(),
+            // (A test beside this one may set a proxy in the environment for a moment.)
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
             c5,
             ap_cert_pem: ap_cert,
         },

@@ -122,14 +122,17 @@ manifest digest before promoting any public tag. To deploy the exact manifest yo
 - **API and operator commands, also with the default setting:** every participant in an answer carries `specifications`
   (`["pint-ae"]`; a client that refuses unknown fields must take it), and each line of `participant-pending` ends with
   the country and the specifications, after the evidence. `GET /v1/lookup` takes `specification`.
+- **One message or document can take less, also with the default setting:** an unsigned AS4 message made of header lines took more
+  than a gigabyte of memory; document checks run on as many threads as there are processors, however many requests wait or have
+  given up; a number may have more than 28 digits (Java writes 34) and is calculated with 28.
 - **A lost database host needs no restart, also with the default setting:** when PostgreSQL's host vanished without closing its
   connections (power, network, a failover to another host), workers waited for its answers for ever. They now give up and go
   on with the new one, and PostgreSQL ends the transactions of a service whose own host vanished after two leases instead of
   two hours ([OPERATIONS.md](OPERATIONS.md#incidents)). With PgBouncer, take over `idle_transaction_timeout` from
   `deploy/pgbouncer/pgbouncer.ini`.
-- **`failed` is not always the last word, also with the default setting:** when the attempts to send ran out because every
-  receipt was lost, and the receiver's or corner 5's positive MLS arrives later, `state` becomes `delivered` and `fta_state`
-  `accepted`; the document is counted in the Peppol reports and is not sent again.
+- **`failed` is not always the last word, also with the default setting:** when the attempts ran out because every receipt was
+  lost, a positive MLS that arrives later still counts: the receiver's makes `state` `delivered` (the document is then counted
+  in the Peppol reports and not sent again), corner 5's makes `fta_state` `accepted`.
 - **AS4 errors, also with the default setting:** the `category` of an ebMS error that `/as4` answers with follows its code
   (ebMS 3.0 Core 6.7); it was always `Content`.
 

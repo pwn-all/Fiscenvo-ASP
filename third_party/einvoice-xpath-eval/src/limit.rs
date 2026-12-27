@@ -67,6 +67,11 @@ pub enum LimitExceeded {
         /// The maximum, in units.
         max: u32,
     },
+    /// A text of more than `max` bytes would be made a sequence of its characters or parts.
+    Text {
+        /// The maximum, in bytes.
+        max: u32,
+    },
 }
 
 thread_local! {
@@ -190,7 +195,8 @@ impl LimitExceeded {
             | Self::Nesting { max }
             | Self::Stack { max }
             | Self::TailCalls { max }
-            | Self::Work { max } => max,
+            | Self::Work { max }
+            | Self::Text { max } => max,
         }
     }
 }
@@ -214,6 +220,7 @@ impl fmt::Display for LimitExceeded {
                 f,
                 "templates ending with a call of another template more than {max} times in a row"
             ),
+            Self::Text { max } => write!(f, "a text of more than {max} bytes read character by character"),
             Self::Work { max } => write!(
                 f,
                 "more than {max} units of work: too many elements, or too long a value, that a rule compares with each other"

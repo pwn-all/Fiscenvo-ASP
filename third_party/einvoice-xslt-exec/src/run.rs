@@ -864,8 +864,9 @@ impl<'e, 'a> Runtime<'e, 'a> {
 
     /// Converts an evaluator error, giving back the error a host callback raised.
     fn xerr(&self, e: einvoice_xpath_eval::Error) -> TransformError {
-        if e.code() == ErrorCode::Host
-            && let Some(stashed) = self.stashed.borrow_mut().take()
+        // The error the evaluator gives back is the one stashed last, or one of its own.
+        if let Some(stashed) = self.stashed.borrow_mut().take()
+            && stashed.to_string() == e.message()
         {
             return stashed;
         }
@@ -903,8 +904,15 @@ impl<'e, 'a> Runtime<'e, 'a> {
     /// Keeps an error for [`Runtime::xerr`] and gives the evaluator a placeholder.
     fn stash(&self, e: TransformError) -> einvoice_xpath_eval::Error {
         let message = e.to_string();
+        // `and` and `or` never set these aside.
+        let code = match e.code() {
+            LIMIT => ErrorCode::Limit,
+            "UNSUPPORTED" => ErrorCode::Unsupported,
+            "INTERNAL" => ErrorCode::Internal,
+            _ => ErrorCode::Host,
+        };
         *self.stashed.borrow_mut() = Some(e);
-        einvoice_xpath_eval::Error::new(ErrorCode::Host, message)
+        einvoice_xpath_eval::Error::new(code, message)
     }
 
     fn evaluate(&self, expr: &CompiledExpr, context: &Context) -> Result<Vec<Item>> {

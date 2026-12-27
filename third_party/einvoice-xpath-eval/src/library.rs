@@ -12,6 +12,7 @@ use crate::error::{Error, ErrorCode, Result, err};
 use crate::eval::{Ctx, Iter, Order, Run, What, from_vec, once, sort_nodes, walkable};
 use crate::functions::Builtin;
 use crate::item::Item;
+use crate::limit::{LimitExceeded, work};
 use crate::tree::{Node, NodeKind};
 
 pub(crate) const fn ordinal(n: usize) -> &'static str {
@@ -22,6 +23,9 @@ pub(crate) const fn ordinal(n: usize) -> &'static str {
         _ => "fourth",
     }
 }
+
+/// The longest text made a sequence of its characters or its parts: an item takes 40 bytes and more.
+const MAX_ITEMIZED: usize = 1 << 20;
 
 fn atomic<'s>(value: AtomicValue) -> Iter<'s> {
     once(Item::Atomic(value))
@@ -385,6 +389,9 @@ impl<'a> Run<'a> {
             }
             Builtin::StringToCodepoints => {
                 let text = self.string_arg(&args[0], ctx, f, 0)?;
+                if text.len() > MAX_ITEMIZED {
+                    return Err(Error::limit_exceeded(LimitExceeded::Text { max: MAX_ITEMIZED as u32 }));
+                }
                 from_vec(
                     text.chars()
                         .map(|c| {
@@ -490,10 +497,13 @@ impl<'a> Run<'a> {
 
     /// An `xs:string?` argument; the empty sequence gives the empty string.
     fn string_arg(&self, arg: &Expr, ctx: &Ctx, f: &str, n: usize) -> Result<String> {
-        match self.atomic_opt(arg, ctx, What::Argument(n, f))? {
-            None => Ok(String::new()),
-            Some(value) => string_value(value, f, n),
-        }
+        let text = match self.atomic_opt(arg, ctx, What::Argument(n, f))? {
+            None => return Ok(String::new()),
+            Some(value) => string_value(value, f, n)?,
+        };
+        // Every character is looked at, and by some functions looked up.
+        work(text.len() / 4);
+        Ok(text)
     }
 
     /// An `xs:double` argument (exactly one value).
@@ -635,6 +645,9 @@ impl<'a> Run<'a> {
             Builtin::Matches => boolean(regex.is_match(&text)),
             Builtin::Replace => {
                 string(regex.replace(&text, replacement.as_deref().unwrap_or_default())?)
+            }
+            _ if text.len() > MAX_ITEMIZED => {
+                return Err(Error::limit_exceeded(LimitExceeded::Text { max: MAX_ITEMIZED as u32 }));
             }
             _ => {
                 let tokens: Vec<Item> = regex

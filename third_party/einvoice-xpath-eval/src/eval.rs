@@ -1341,6 +1341,7 @@ impl<'a> Run<'a> {
             return Ok(Box::new(std::iter::empty()));
         };
         Ok(Box::new((from..=to).map(|i| {
+            self.dc.check_stack()?;
             Ok(Item::Atomic(AtomicValue::Integer(Integer::from(i))))
         })))
     }

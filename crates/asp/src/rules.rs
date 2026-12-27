@@ -12,13 +12,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
-use std::sync::Arc;
 
 use einvoice_xslt_exec::{Executable, ResultObserver, TransformOptions};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use time::{Date, macros::date};
 
+use crate::AppState;
 use crate::spec::Spec;
 use crate::ubl::Violation;
 
@@ -287,7 +287,11 @@ fn without_locations(xslt: &str) -> String {
     let mut out = parts.next().unwrap_or_default().to_string();
     for part in parts {
         match part.split_once(close) {
-            Some((_, rest)) => out.push_str(rest),
+            // (With its line ends: an error names the line of the published stylesheet.)
+            Some((cut, rest)) => {
+                out.extend(cut.matches('\n'));
+                out.push_str(rest);
+            }
             None => out.extend([open, part]),
         }
     }
@@ -326,6 +330,11 @@ fn entry(zip: &[u8], name: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// As many findings as a client can use: they are stored, answered and sent on in the status message.
+const MAX_FINDINGS: usize = 100;
+/// A finding's text is collected this far (a value of the document can stand in it), and then cut to fit.
+const MAX_TEXT: usize = 8 * 1024;
+
 /// The findings of an SVRL report that refuse a document, as they are written.
 #[derive(Default)]
 struct Findings {
@@ -353,9 +362,11 @@ impl ResultObserver for Findings {
                 self.open = Some((depth, rule, refuses, text));
             } else if refuses {
                 let message = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                // Once each: an invoice can break one rule on every line.
-                if self.seen.insert((rule.clone(), message.clone())) {
-                    self.found.push(Violation { rule, severity: "fatal", message });
+                let v = crate::ubl::fatal(&rule, message);
+                // Once each: an invoice can break one rule on every line. Many texts name a value of the line: of those
+                // the first are enough.
+                if self.found.len() < MAX_FINDINGS && self.seen.insert((v.rule.clone(), v.message.clone())) {
+                    self.found.push(v);
                 }
             }
         }
@@ -363,7 +374,9 @@ impl ResultObserver for Findings {
     }
 
     fn text(&mut self, text: &str) {
-        if let Some((.., t)) = &mut self.open {
+        if let Some((.., t)) = &mut self.open
+            && t.len() < MAX_TEXT
+        {
             t.push_str(text);
         }
     }
@@ -389,11 +402,8 @@ impl Rules {
             }
             // The rules stop on some documents of a valid structure (a line without a price where a price is
             // calculated with), on the reference engine too and on every attempt: the document's doing.
-            findings.found.push(Violation {
-                rule: "asp-rules".into(),
-                severity: "fatal",
-                message: format!("The official rules cannot be evaluated on this document: {e}"),
-            });
+            let why = format!("The official rules cannot be evaluated on this document: {e}");
+            findings.found.push(crate::ubl::fatal("asp-rules", why));
             (findings.depth, findings.open) = (0, None);
             if e.limit().is_some() {
                 // It is refused, and the next stylesheet would take as long again.
@@ -410,17 +420,10 @@ impl Rules {
 }
 
 /// [`Rules::check`] today, off the async runtime.
-pub async fn check(
-    rules: &Arc<Rules>,
-    spec: &'static Spec,
-    self_billed: bool,
-    xml: &str,
-) -> Result<Vec<Violation>, String> {
-    let (rules, xml) = (rules.clone(), xml.to_string());
+pub async fn check(st: &AppState, spec: &'static Spec, self_billed: bool, xml: &str) -> Result<Vec<Violation>, String> {
+    let (rules, xml) = (st.rules.clone(), xml.to_string());
     let day = time::OffsetDateTime::now_utc().date();
-    tokio::task::spawn_blocking(move || rules.check(spec, self_billed, day, &xml))
-        .await
-        .map_err(|e| format!("validation task: {e}"))?
+    st.compute(move || rules.check(spec, self_billed, day, &xml)).await?
 }
 
 #[cfg(test)]
@@ -466,7 +469,7 @@ mod tests {
         // Rules that stop on the document refuse it, and what they found before stands.
         let stopped = found(r#"<a><x id="F" flag="fatal">1</x><x id="W" flag="warning">one</x></a>"#);
         assert_eq!(stopped.iter().map(|(rule, _)| rule.as_str()).collect::<Vec<_>>(), ["F", "asp-rules", "asp-rules"]);
-        assert!(stopped[1].1.contains("FORG0001"), "{stopped:?}");
+        assert!(stopped[1].1.contains("line 5: FORG0001"), "{stopped:?}");
         let deep = format!("{}{}", "<a>".repeat(100_000), "</a>".repeat(100_000));
         assert_eq!(found(&deep)[0].0, "asp-rules");
         assert!(r.check(spec("pint-sg"), true, NOW, "<a/>").unwrap_err().contains("not loaded"));
@@ -475,13 +478,27 @@ mod tests {
     }
 
     #[test]
+    fn as_many_and_as_long_findings_as_a_client_can_use() {
+        let r = rules(&[(NOW, &SHEET.replace("xs:decimal(.)", "."))]);
+        let long = "é".repeat(20_000);
+        let xml: String = (0..200).map(|n| format!(r#"<x id="F" flag="fatal">{n}{long}</x>"#)).collect();
+        let found = r.check(spec("pint-sg"), false, NOW, &format!("<a>{xml}</a>")).unwrap();
+        // (The second stylesheet stops on the text: that is said too.)
+        let (ours, stopped) = found.split_at(100);
+        assert!(ours.iter().all(|v| v.rule == "F" && v.message.starts_with("is ") && v.message.ends_with('…')));
+        assert_eq!(stopped.iter().map(|v| v.rule.as_str()).collect::<Vec<_>>(), ["asp-rules"]);
+        assert!(found.iter().all(|v| v.message.chars().count() <= 513));
+    }
+
+    #[test]
     fn what_the_rules_take_on_a_document_is_bounded() {
-        let elements = |n: usize| format!("<a>{}</a>", r#"<x id="F" flag="fatal">1</x>"#.repeat(n));
+        let elements = |n: usize| format!(r#"<a><x id="F" flag="fatal">1</x>{}</a>"#, r#"<y id="F">1</y>"#.repeat(n));
         let digits = |n: usize| format!(r#"<x id="F" flag="fatal">{}</x>"#, "1".repeat(n));
         let codes = "for $i in string-to-codepoints(.) return string-to-codepoints(.)[$i]";
         for (costly, few, many) in [
-            ("count(//x[. = current()])", elements(100), elements(2000)),
-            ("count(//x = //x/@id)", elements(40), elements(2000)),
+            ("count(for $y in //y return //y[. = $y])", elements(100), elements(2000)),
+            ("count(//y = //y/@id)", elements(100), elements(2000)),
+            ("count(1 to 100 * count(//y))", elements(100), elements(20_000)),
             ("count(for $i in 1 to string-length(.) return substring(., $i, 1))", digits(100), digits(10_000)),
             (&format!("count({codes})"), digits(100), digits(10_000)),
         ] {
@@ -491,6 +508,21 @@ mod tests {
             let refused = found(&many).pop().unwrap();
             assert!(refused.rule == "asp-rules" && refused.message.contains("units of work"), "{costly}: {refused:?}");
         }
+        // What costs far more than it reads.
+        let check = |sheet: &str, xml: &str| rules(&[(NOW, sheet)]).check(spec("pint-sg"), false, NOW, xml).unwrap();
+        let number = SHEET.replace("xs:decimal(.)", ". castable as xs:decimal");
+        for (n, said) in [(1000, "is true"), (1001, "is false"), (400_000, "is false")] {
+            assert_eq!(check(&number, &digits(n))[0].message, said, "{n} digits");
+        }
+        let itemized = SHEET.replace("xs:decimal(.)", "count(string-to-codepoints(.))");
+        assert!(check(&itemized, &digits(1_100_000))[0].message.contains("character by character"));
+        let names: String = (0..70_000).map(|n| format!("<n{n}/>")).collect();
+        assert!(check(SHEET, &format!("<a>{names}</a>"))[0].message.contains("different names"));
+        // A limit that a function meets ends the rules, also where the other operand alone would decide.
+        let deep = r#"<xsl:function name="u:deep" xmlns:u="urn:u"><xsl:param name="n"/><xsl:value-of select="u:deep($n)"/></xsl:function></xsl:stylesheet>"#;
+        let deep = SHEET.replace("xs:decimal(.)", "u:deep(1) or true()").replace("</xsl:stylesheet>", deep);
+        let deep = deep.replacen("xmlns:xs=", "xmlns:u=\"urn:u\" xmlns:xs=", 1);
+        assert!(check(&deep, &digits(1))[0].message.contains("LIMIT"));
     }
 
     #[test]

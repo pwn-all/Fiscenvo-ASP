@@ -4,6 +4,9 @@
 //! the whole document minus an enveloped signature).
 
 use std::collections::BTreeMap;
+use std::fmt::{self, Write};
+
+use sha2::{Digest, Sha256};
 
 use crate::xml::{Document, Kind, NodeId, XML_NS};
 
@@ -20,6 +23,31 @@ pub enum Mode<'a> {
 /// Canonical form of the subtree rooted at `apex`, leaving out `exclude` and everything below it.
 pub fn canonicalize(doc: &Document, apex: NodeId, mode: Mode<'_>, exclude: Option<NodeId>) -> String {
     let mut out = String::new();
+    // (Writing to a string does not fail.)
+    let _ = write(doc, apex, mode, exclude, &mut out);
+    out
+}
+
+/// The SHA-256 of a document's canonical form, hashed as it is written: the exclusive form names a namespace again at
+/// every element that uses it, so it can be far longer than the document. None when it has more than `max` bytes.
+pub fn digest(doc: &Document, mode: Mode<'_>, max: usize) -> Option<[u8; 32]> {
+    struct Hash {
+        sum: Sha256,
+        left: usize,
+    }
+    impl Write for Hash {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            self.left = self.left.checked_sub(s.len()).ok_or(fmt::Error)?;
+            self.sum.update(s);
+            Ok(())
+        }
+    }
+    let mut out = Hash { sum: Sha256::new(), left: max };
+    write(doc, doc.root, mode, None, &mut out).ok()?;
+    Some(out.sum.finalize().into())
+}
+
+fn write(doc: &Document, apex: NodeId, mode: Mode<'_>, exclude: Option<NodeId>, out: &mut impl Write) -> fmt::Result {
     let mut rendered = BTreeMap::new();
     let mut xml_attrs = Vec::new();
     if matches!(mode, Mode::Inclusive) {
@@ -36,8 +64,7 @@ pub fn canonicalize(doc: &Document, apex: NodeId, mode: Mode<'_>, exclude: Optio
             cur = doc.parent(p);
         }
     }
-    element(doc, apex, mode, exclude, &mut rendered, &xml_attrs, true, &mut out);
-    out
+    element(doc, apex, mode, exclude, &mut rendered, &xml_attrs, true, out)
 }
 
 fn element(
@@ -48,8 +75,8 @@ fn element(
     rendered: &mut BTreeMap<String, String>,
     inherited_xml: &[(String, String)],
     apex: bool,
-    out: &mut String,
-) {
+    out: &mut impl Write,
+) -> fmt::Result {
     let e = doc.el(id);
     // Namespace declarations to output: key "" is the default namespace.
     let mut decls: BTreeMap<String, String> = BTreeMap::new();
@@ -102,18 +129,18 @@ fn element(
         decls.iter().map(|(k, v)| (k.clone(), rendered.insert(k.clone(), v.clone()))).collect();
 
     let name = qname(e.prefix.as_deref(), &e.local);
-    out.push('<');
-    out.push_str(&name);
+    out.write_char('<')?;
+    out.write_str(&name)?;
     for (k, v) in &decls {
         if k.is_empty() {
-            out.push_str(" xmlns=\"");
+            out.write_str(" xmlns=\"")?;
         } else {
-            out.push_str(" xmlns:");
-            out.push_str(k);
-            out.push_str("=\"");
+            out.write_str(" xmlns:")?;
+            out.write_str(k)?;
+            out.write_str("=\"")?;
         }
-        attr_value(v, out);
-        out.push('"');
+        attr_value(v, out)?;
+        out.write_char('"')?;
     }
     let mut attrs: Vec<(&str, &str, String, &str)> = e
         .attrs
@@ -129,31 +156,32 @@ fn element(
     }
     attrs.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
     for (_, _, q, v) in &attrs {
-        out.push(' ');
-        out.push_str(q);
-        out.push_str("=\"");
-        attr_value(v, out);
-        out.push('"');
+        out.write_char(' ')?;
+        out.write_str(q)?;
+        out.write_str("=\"")?;
+        attr_value(v, out)?;
+        out.write_char('"')?;
     }
-    out.push('>');
+    out.write_char('>')?;
     for &c in &e.children {
         if Some(c) == exclude {
             continue;
         }
         match &doc.nodes[c].kind {
-            Kind::Element(_) => element(doc, c, mode, exclude, rendered, &[], false, out),
-            Kind::Text(t) => text(t, out),
+            Kind::Element(_) => element(doc, c, mode, exclude, rendered, &[], false, out)?,
+            Kind::Text(t) => text(t, out)?,
         }
     }
-    out.push_str("</");
-    out.push_str(&name);
-    out.push('>');
+    out.write_str("</")?;
+    out.write_str(&name)?;
+    out.write_char('>')?;
     for (k, prev) in saved {
         match prev {
             Some(v) => rendered.insert(k, v),
             None => rendered.remove(&k),
         };
     }
+    Ok(())
 }
 
 fn qname(prefix: Option<&str>, local: &str) -> String {
@@ -163,30 +191,32 @@ fn qname(prefix: Option<&str>, local: &str) -> String {
     }
 }
 
-fn text(t: &str, out: &mut String) {
+fn text(t: &str, out: &mut impl Write) -> fmt::Result {
     for c in t.chars() {
         match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '\r' => out.push_str("&#xD;"),
-            c => out.push(c),
+            '&' => out.write_str("&amp;")?,
+            '<' => out.write_str("&lt;")?,
+            '>' => out.write_str("&gt;")?,
+            '\r' => out.write_str("&#xD;")?,
+            c => out.write_char(c)?,
         }
     }
+    Ok(())
 }
 
-fn attr_value(v: &str, out: &mut String) {
+fn attr_value(v: &str, out: &mut impl Write) -> fmt::Result {
     for c in v.chars() {
         match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '"' => out.push_str("&quot;"),
-            '\t' => out.push_str("&#x9;"),
-            '\n' => out.push_str("&#xA;"),
-            '\r' => out.push_str("&#xD;"),
-            c => out.push(c),
+            '&' => out.write_str("&amp;")?,
+            '<' => out.write_str("&lt;")?,
+            '"' => out.write_str("&quot;")?,
+            '\t' => out.write_str("&#x9;")?,
+            '\n' => out.write_str("&#xA;")?,
+            '\r' => out.write_str("&#xD;")?,
+            c => out.write_char(c)?,
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -201,6 +231,20 @@ mod tests {
     fn inc(src: &str) -> String {
         let d = Document::parse(src).unwrap();
         canonicalize(&d, d.root, Mode::Inclusive, None)
+    }
+
+    #[test]
+    fn a_canonical_form_far_longer_than_its_document_is_hashed_up_to_a_bound() {
+        let names = |f: &dyn Fn(usize) -> String| (0..200).map(f).collect::<String>();
+        let declared = names(&|i| format!(" xmlns:n{i}=\"urn:{i}{}\"", "x".repeat(400)));
+        let element = format!("<e{}>\r&amp;</e>", names(&|i| format!(" n{i}:a=\"&lt;\"")));
+        let src = format!("<r{declared}>{}</r>", element.repeat(100));
+        let d = Document::parse(&src).unwrap();
+        let whole = exc(&src);
+        assert!(whole.len() > 20 * src.len(), "{} of {}", whole.len(), src.len());
+        let digest = |max| digest(&d, Mode::Exclusive(&[]), max);
+        assert_eq!(digest(whole.len()), Some(crate::dsig::sha256(whole.as_bytes())));
+        assert_eq!(digest(whole.len() - 1), None);
     }
 
     // Canonical XML 1.0, §3.2 "Whitespace in Document Content" (https://www.w3.org/TR/xml-c14n/#Example-WhitespaceInContent).

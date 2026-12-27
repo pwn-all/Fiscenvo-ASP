@@ -174,6 +174,9 @@ impl Decimal {
         if !found_digit {
             return bad_decimal(text, "no digits in value");
         }
+        if digits.len() > crate::integer::MAX_DIGITS {
+            return bad_decimal(text, "too many digits");
+        }
         let magnitude = digits
             .parse::<BigInt>()
             .or_else(|_| bad_decimal(text, "no digits in value"))?;

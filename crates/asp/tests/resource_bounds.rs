@@ -63,6 +63,15 @@ fn nested_amounts_are_read_once_not_once_per_level() {
     assert!(bytes < 16 * xml.len() as u64, "{} MiB allocated for a {} MiB document", bytes >> 20, xml.len() >> 20);
 }
 
+#[test]
+fn a_mime_part_of_nothing_but_header_lines_is_refused_before_it_is_taken_apart() {
+    // Read before any signature is looked at: 41 MiB of such lines took a gigabyte of memory.
+    let body = format!("--b\r\n{}\nx\r\n--b--\r\n", "a:\n".repeat(1 << 20));
+    let (out, bytes) = allocated_by(|| peppol::mime::parse("multipart/related; boundary=b", body.as_bytes(), 4));
+    assert!(out.unwrap_err().0.contains("header too large"));
+    assert!(bytes < 4096, "{bytes} bytes allocated");
+}
+
 /// The fixture invoice with `content` as the content of its one extension.
 fn with_extension(content: &str) -> String {
     let ext = "urn:oasis:names:specification:ubl:schema:xsd:CommonExtensionComponents-2";
@@ -288,6 +297,29 @@ async fn status_within(s: &mut tokio::net::TcpStream, max: std::time::Duration) 
     let mut buf = vec![0u8; 4096];
     let n = tokio::time::timeout(max, s.read(&mut buf)).await.ok()?.ok()?;
     String::from_utf8_lossy(&buf[..n]).lines().next().map(str::to_string)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn checks_that_nobody_waits_for_any_more_take_no_more_threads_than_there_are_processors() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let env = need_db!(common::setup("rb_compute").await);
+    let (running, most, ran) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+    let counts = std::sync::Arc::new((running, most, ran));
+    let check = || {
+        let counts = counts.clone();
+        env.st.compute(move || {
+            counts.1.fetch_max(counts.0.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            counts.0.fetch_sub(1, Ordering::SeqCst);
+            counts.2.fetch_add(1, Ordering::SeqCst);
+        })
+    };
+    let processors = std::thread::available_parallelism().unwrap().get();
+    let given_up = (0..3 * processors).map(|_| tokio::time::timeout(std::time::Duration::from_millis(50), check()));
+    assert!(futures_util::future::join_all(given_up).await.iter().all(Result::is_err));
+    check().await.unwrap();
+    assert_eq!(counts.1.load(Ordering::SeqCst), processors);
+    assert!(counts.2.load(Ordering::SeqCst) <= processors + 1, "those that gave up while they waited never ran");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

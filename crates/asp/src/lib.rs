@@ -95,6 +95,8 @@ pub struct AppState {
     pub metrics: Arc<metrics::Metrics>,
     /// Wakes this process's worker after work was queued here (other replicas poll).
     pub wake: Arc<tokio::sync::Notify>,
+    /// Turns for [`AppState::compute`].
+    pub processors: Arc<tokio::sync::Semaphore>,
     /// Set on a shutdown signal: readiness fails so load balancers stop sending requests.
     pub draining: Arc<std::sync::atomic::AtomicBool>,
     /// Our SPID (scheme 0242 value): MLS sender/receiver and TDD reporter's representative.
@@ -589,6 +591,17 @@ async fn no_open_duties(db: &PgPool, cfg: &Config) -> Result<(), String> {
 }
 
 impl AppState {
+    /// CPU work on a whole document, off the async runtime, on as many threads as there are processors at most: a thread
+    /// goes on when its request has timed out, but one that gives up while it waits for its turn has cost nothing.
+    pub async fn compute<T: Send + 'static>(&self, work: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+        let turn = self.processors.clone().acquire_owned().await.map_err(|e| e.to_string())?;
+        let task = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            work()
+        });
+        task.await.map_err(|e| format!("validation task: {e}"))
+    }
+
     /// Connects for `service`. The all-in-one process and `fiscenvo-asp migrate` apply the migrations (sqlx
     /// takes a lock, so concurrent starts are safe; through PgBouncer run `migrate` against the database
     /// directly); the scaled services and the other operator commands only check the schema is current.
@@ -717,6 +730,9 @@ impl AppState {
         let host = std::env::var("HOSTNAME").ok().filter(|h| !h.is_empty()).unwrap_or_else(|| "asp".into());
         let instance: Arc<str> = format!("{host}-{}", crypto::hex(&crypto::random_bytes::<4>())).into();
         Ok(AppState {
+            processors: Arc::new(tokio::sync::Semaphore::new(
+                std::thread::available_parallelism().map_or(2, std::num::NonZero::get),
+            )),
             vault: crypto::Vault::new(cfg.archive_keys.clone()),
             blobs: blob::Blobs::new(&cfg.cluster.blob_store, cfg.http_timeout),
             http: net::Peppol::new(net::client(cfg.allow_private_network, cfg.http_timeout)),
