@@ -110,6 +110,9 @@ manifest digest before promoting any public tag. To deploy the exact manifest yo
   under the same number and cancellation as each country has them ([API.md](API.md#oman-and-slovakia-reports-and-corrections));
   `OM_C5_PARTICIPANT`, `SK_C5_PARTICIPANT`. Checked with the authorities' published samples, XSD and Schematron, not yet
   with the authorities themselves.
+- **eDelivery partners outside Peppol:** `EDELIVERY_PARTNERS_PATH` lists access points of the European Commission's eDelivery
+  AS4 profile to exchange documents with, on a path of their own
+  ([CONFIGURATION.md](CONFIGURATION.md#edelivery-partners-outside-peppol)). Tested with Domibus and phase4.
 - **National SMPs:** participants of Malaysia, Oman, Singapore and Slovakia are no longer registered at your SMP. The service tells
   Oman's over its API (`participants-republish` after a new certificate; tested against a stand-in, not yet against the
   authority's test SMP); in the other three countries you register them there and the service waits until the network shows it.

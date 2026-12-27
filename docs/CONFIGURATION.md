@@ -214,6 +214,51 @@ participants of several countries. Give every service the same values.
 * **Turning it on.** Migrate, roll every service to this release, then set the variables everywhere
   ([DEPLOYMENT.md](DEPLOYMENT.md)).
 
+### eDelivery partners outside Peppol
+
+`EDELIVERY_PARTNERS_PATH` names a JSON file with access points that you exchange documents with by agreement, over the
+European Commission's [eDelivery AS4 1.15/1.16](https://ec.europa.eu/digital-building-blocks/sites/spaces/DIGITAL/pages/943227070/eDelivery+AS4+-+1.16)
+common profile: Domibus, phase4 and others. Without it nothing changes. Give `asp-api`, `asp-ap` and `asp-worker` the same file
+and restart them after a change; a mistake in it stops the start.
+
+```json
+[
+  {
+    "name": "ministry",
+    "url": "https://as4.example.org/domibus/services/msh",
+    "cert_path": "/etc/fiscenvo/ministry.pem",
+    "party": { "value": "ministry-ap", "type": "urn:oasis:names:tc:ebcore:partyid-type:unregistered" },
+    "own_party": { "value": "our-ap", "type": "urn:oasis:names:tc:ebcore:partyid-type:unregistered" },
+    "agreement": { "value": "A1", "type": "T1" },
+    "participants": ["9930:de123456789"]
+  }
+]
+```
+
+| Key | Meaning | Default |
+| --- | ------- | ------- |
+| `name` | Your name for it; `edelivery:<name>` in events and metrics | required |
+| `url`, `cert_path` | Its AS4 address, https in production, and the one certificate that signs its messages and gets ours encrypted | required |
+| `party`, `own_party` | Its and your `PartyId`, each with its `type`, if any. Messages are told apart by it: no two partners have the same | required |
+| `own_cert_path`, `own_key_path` | Your certificate and key with it | the Peppol access point's |
+| `agreement` | `AgreementRef` with its `type`; sent, and required from it | none sent, none taken |
+| `initiator_role`, `responder_role` | The roles of the sending and the receiving side | those of ebMS 3.0 |
+| `service` (`value`, `type`), `action` | What stands there for every document | the process and the document type, as in Peppol |
+| `sign_only` | The payload is signed and not encrypted, both ways: for a network that departs from the profile here, which demands encryption. Its content is then protected by https alone | `false` |
+| `compress` | We send payloads compressed; both are taken | `true` |
+| `bare` | We send the document itself instead of an SBDH with it; both are taken | `false` |
+| `payload_id`, `payload_type` | The Content-ID and `MimeType` of the payload, where it checks them | generated; `application/xml` |
+| `participants` | Whose documents go to it | required, may be empty |
+
+It sends to `https://<your access point>/edelivery/as4`. That path takes messages of listed partners only, signed with the
+certificate in the file; `/as4` stays strictly Peppol. Documents are checked and stored as any other, and a tax authority
+gets what it gets of any other. A document for one of the `participants` goes to the partner without an SMP lookup, and has no MLS
+and no part in Peppol Reporting: the signed receipt is the whole answer. A sandbox account's never does.
+
+The partner's address and certificate are yours to keep up to date
+(`asp_certificate_expiry_seconds{certificate="edelivery:<name>"}`); documents wait while the certificate is not valid or the
+partner is missing in the file. Supported is one payload in a message, pushed: no pull, no split and join.
+
 ### Scaling: services, database, queue, storage, caches, limits
 
 A deployment runs the services separately (`asp-api`, `asp-ap`, `asp-smp`, `asp-worker`), each with as many
