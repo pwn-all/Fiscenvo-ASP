@@ -30,7 +30,7 @@ quick start; the API reference is [openapi.yaml](openapi.yaml).
 
 | Guide | What it covers |
 | ----- | -------------- |
-| [API.md](API.md) | How the client API `/v1` works: keys and scopes, a document's life, what Malaysia, Singapore, Oman and Slovakia add, retrying safely, receiving, participants, archive, errors and limits |
+| [API.md](API.md) | How the client API `/v1` works: a generated client, keys and scopes, a document's life, what Malaysia, Singapore, Oman and Slovakia add, retrying safely, receiving, participants, archive, errors and limits |
 | [openapi.yaml](openapi.yaml) | The OpenAPI 3.1 reference of the client, partner and sandbox API and every webhook; served at `GET /v1/openapi.json` |
 | [JSON-INVOICES.md](JSON-INVOICES.md) | PINT AE invoices and credit notes as JSON: every field ([schema](json-document.schema.json)), how the totals are calculated, examples, errors |
 | [PARTNERS.md](PARTNERS.md) | The partner API `/v1/partner` for ERP and accounting vendors: onboarding, keys, participants and verification, going live |

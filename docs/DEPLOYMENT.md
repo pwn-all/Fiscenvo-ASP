@@ -340,7 +340,8 @@ objects in MinIO per 1 000 invoices), and per-stage latencies: [BENCHMARK.md](BE
 `.github/workflows/ci.yml` (any CI can run the same commands): `cargo fmt --check`, `cargo clippy -D warnings`,
 every suite with throw-away PostgreSQL and MinIO (`scripts/test.sh`, chaos suites included), once more through PgBouncer, `cargo audit` and
 `cargo deny check` (`scripts/audit.sh`, `deny.toml`), a short fuzzing run (`scripts/fuzz.sh short`; ten minutes
-per target nightly), the image check (`scripts/check-image.sh`: non-root, no shell, runs read-only without
+per target nightly), clients generated from the API description (`scripts/check-client.sh`: complete, compiled, tried),
+the image check (`scripts/check-image.sh`: non-root, no shell, runs read-only without
 capabilities) and the official rules of every specification (nightly also the whole PINT AE corpus). `crates/asp/tests/hardening.rs` keeps docker-compose.yml
 and deploy/k8s at the restricted level (read-only root, no capabilities, no privilege escalation, seccomp,
 no service account token, resource limits). `.github/workflows/security.yml` runs CodeQL on the Rust code and the

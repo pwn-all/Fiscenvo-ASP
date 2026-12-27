@@ -11,11 +11,10 @@ new integration: [CONNECTING.md](CONNECTING.md).
 
 ## The reference
 
-* [openapi.yaml](openapi.yaml) is an OpenAPI 3.1 document. Open it in any OpenAPI viewer, or generate a client from
-  it. The JSON document's body refers to [json-document.schema.json](json-document.schema.json).
-* The service serves the same document as JSON at `GET /v1/openapi.json`, without a key, cacheable for an hour.
-  The schema it refers to is beside it, at `GET /v1/json-document.schema.json`, so the reference resolves on the
-  service as it does in the repository.
+* [openapi.yaml](openapi.yaml) is an OpenAPI 3.1 document. Open it in any OpenAPI viewer. The JSON document's body
+  refers to [json-document.schema.json](json-document.schema.json).
+* The service serves the same document as JSON at `GET /v1/openapi.json`, without a key, cacheable for an hour, in one
+  file: that schema is in it. [Generate a client](#a-generated-client) from this one.
 * Why `/v1/openapi.json`: it describes `/v1`, so it sits under `/v1`; software configured with the base URL
   `https://<host>/v1` finds it at `<base URL>/openapi.json`; and the root of the host stays free.
 * Tests keep it true. Every route the service has is an operation in the document and the reverse; each
@@ -23,6 +22,31 @@ new integration: [CONNECTING.md](CONNECTING.md).
   are the code's; and real answers of a test server, every operation at least once, and real webhook deliveries
   validate against the documented status, media type, headers and schema
   ([SECURITY-TESTS.md](SECURITY-TESTS.md), API5 and API9; `crates/asp/tests/openapi.rs`).
+
+## A generated client
+
+These commands make a client in TypeScript and one in Python. `scripts/check-client.sh`, part of CI, makes the same two,
+compiles or type-checks them, and submits an invoice with each ([client.ts](../scripts/check-client/client.ts),
+[client.py](../scripts/check-client/client.py)).
+
+```sh
+curl -sSfO https://api.example.ae/v1/openapi.json
+generate() {
+  docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/local" openapitools/openapi-generator-cli:v7.29.0 generate \
+    -i /local/openapi.json --global-property apis,models,supportingFiles,splitOperationsByContentType=true "$@"
+}
+generate -g typescript-fetch -o /local/asp-typescript --additional-properties dateLibrary=string,generateAnyOfAsUnion=true
+generate -g python -o /local/asp-python
+```
+
+* A document goes out as JSON or as UBL: `submitDocument({ contentType: 'application/json', jsonDocument })` or
+  `submitDocument({ contentType: 'application/xml', body })`, in Python `submit_document_with_json(invoice)` or
+  `submit_document_with_xml(ubl)`. Without `splitOperationsByContentType` there is only one of the two.
+* The webhook events are not calls of yours: the client has their payloads (`DocumentUpdatedEvent`), no methods.
+* The generated Python reads only JSON. XML comes with `get_document_xml_without_preload_content(id)`, which raises no
+  error: look at its `status`.
+* The archive export is a line of JSON for each document. Read it as it comes, with `exportArchiveRaw(…)` (`.raw`) or
+  `export_archive_without_preload_content(…)`.
 
 ## Try it
 

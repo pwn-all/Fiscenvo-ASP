@@ -2,8 +2,8 @@
 
 How accounting software — Fiscenvo or any ERP — connects to a Fiscenvo ASP operator to send and receive
 e-invoices. The examples are of a UAE company. Elsewhere the calls are the same; the participant, the document and what
-the tax authority asks for differ ([API.md](API.md#participants)). Every call is in the reference, [openapi.yaml](openapi.yaml) (how it fits together: [API.md](API.md)); the
-example host is `https://api.example.ae`.
+the tax authority asks for differ ([API.md](API.md#participants)). Every call is in the reference, [openapi.yaml](openapi.yaml) (how it fits together: [API.md](API.md)); a
+client library can be [generated from it](API.md#a-generated-client). The example host is `https://api.example.ae`.
 
 Start in the sandbox: a sandbox account (keys `fasp_test_…`) takes the same calls on a simulated network, with test
 triggers for the failures your software must handle ([SANDBOX.md](SANDBOX.md)). Then the same steps below with a
