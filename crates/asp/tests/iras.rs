@@ -13,7 +13,7 @@ use axum::routing::{get, post};
 use common::samples::SAMPLES;
 use common::*;
 use fiscenvo_asp::AppState;
-use fiscenvo_asp::config::{Config, Service};
+use fiscenvo_asp::config::{Config, Service, Stage};
 use fiscenvo_asp::fake_peer::FakePeer;
 use fiscenvo_asp::ubl::Kind;
 use peppol::cert::Credentials;
@@ -29,6 +29,8 @@ struct Authority {
     kept: Vec<((String, String), String)>,
     /// What the next submissions run into.
     script: VecDeque<&'static str>,
+    /// What it says of the documents it has, instead of an acknowledgement.
+    aborted: bool,
     calls: Vec<&'static str>,
 }
 
@@ -80,6 +82,7 @@ async fn status(State(a): State<Iras>, Query(q): Query<HashMap<String, String>>)
     a.calls.push("status");
     let key = (q["senderId"].clone(), q["transmissionId"].clone());
     match a.kept.iter().position(|(k, _)| *k == key) {
+        Some(_) if a.aborted => answer(200, json!({ "success": true, "documents": [{ "status": "Aborted" }] })),
         Some(n) => answer(
             200,
             json!({ "success": true, "documents": [{ "status": "Processing", "acknowledgementId": format!("250108-s{:03}", n + 1) }] }),
@@ -87,6 +90,9 @@ async fn status(State(a): State<Iras>, Query(q): Query<HashMap<String, String>>)
         None => answer(404, json!({ "success": false, "errorCode": "NO_RECORD" })),
     }
 }
+
+/// The participant of an eDelivery partner.
+const OUTSIDE: &str = "0195:SGUEN53012345F";
 
 struct World {
     env: Env,
@@ -115,6 +121,14 @@ async fn world(schema: &str) -> Option<World> {
         let mut peers: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         peers[buyer()] = json!({ "url": format!("{url}/as4"), "cert_pem": cert });
         std::fs::write(path, peers.to_string()).unwrap();
+        // A partner outside Peppol; nothing is sent to it here.
+        std::fs::write(format!("{path}.pem"), &cert).unwrap();
+        let party = |name: &str| json!({ "value": name, "type": "t" });
+        let partner = json!([{ "name": "blue", "url": "https://blue.example/msh", "cert_path": format!("{path}.pem"),
+            "party": party("blue"), "own_party": party("us"), "participants": [OUTSIDE] }]);
+        std::fs::write(format!("{path}.partners.json"), partner.to_string()).unwrap();
+        c.edelivery =
+            fiscenvo_asp::edelivery::load(&format!("{path}.partners.json"), Stage::Test, Service::All).unwrap();
     })
     .await?;
     let (_, key) = env.client("Lion", ALL).await;
@@ -189,10 +203,28 @@ async fn iras_gets_the_envelope_the_receiver_signed_for() {
     let d = w.reaches(&id, "sent", "rejected").await;
     assert!(d["events"].to_string().contains("IRASC5-008"), "{d}");
 
+    // Its answer was lost, and then it gave the document up: nothing that a repeat could change.
+    w.next(&["lose"]);
+    w.iras.lock().unwrap().aborted = true;
+    let id = w.accepted(&sale(6)).await;
+    let d = w.reaches(&id, "sent", "rejected").await;
+    assert!(d["events"].to_string().contains("ask IRAS's support"), "{d}");
+    w.iras.lock().unwrap().aborted = false;
+
     // Attempts that ran out are the operator's to repeat.
     w.next(&["503"; 40]);
     let id = w.accepted(&sale(4)).await;
     w.reaches(&id, "sent", "failed").await;
+    fiscenvo_asp::cli::command(&w.env.st, "document-retry", std::slice::from_ref(&id)).await.unwrap();
+    w.reaches(&id, "sent", "accepted").await;
+
+    // Sent by a worker without the connection: said, and repeated once there is one.
+    let mut off = w.env.st.clone();
+    off.cfg = Arc::new(Config { iras: None, ..(*off.cfg).clone() });
+    let id = w.accepted(&sale(5)).await;
+    fiscenvo_asp::jobs::run_due(&off).await.unwrap();
+    let d = w.env.doc(&w.key, &id).await;
+    assert!(d["fta_state"] == "failed" && d["events"].to_string().contains("IRAS_REPORTING is off"), "{d}");
     fiscenvo_asp::cli::command(&w.env.st, "document-retry", std::slice::from_ref(&id)).await.unwrap();
     w.reaches(&id, "sent", "accepted").await;
 }
@@ -223,7 +255,10 @@ async fn iras_gets_nothing_that_was_not_delivered_and_the_correction_of_what_was
     let uuid = w.env.doc(&w.key, &third).await["uuid"].as_str().unwrap().to_string();
     let other = sale(4).replace(&uuid, "9c5b94b1-35ad-49bb-b118-8e8fc24abf80");
     conflict(&w, &other, &format!("has to keep its UUID {uuid}")).await;
-    sqlx::query("UPDATE jobs SET done_at = NULL, locked_until = now() + interval '1 minute' WHERE kind = 'iras' AND ref_id = $1::uuid")
+    let (code, v) = submit_as(&w, "?iras=false", &sale(4)).await;
+    assert!(code == 409 && v.to_string().contains("submit it without iras=false"), "{code} {v}");
+    // Also when the worker that sends it has stopped answering.
+    sqlx::query("UPDATE jobs SET done_at = NULL, locked_until = now() - interval '1 minute' WHERE kind = 'iras' AND ref_id = $1::uuid")
         .bind(&third)
         .execute(&w.env.st.db)
         .await
@@ -250,6 +285,12 @@ async fn iras_gets_nothing_that_was_not_delivered_and_the_correction_of_what_was
     let (code, v) = submit_as(&w, "?iras=false", &sale(6)).await;
     assert_eq!(code, 202, "{v}");
     w.reaches(v["id"].as_str().unwrap(), "sent", "not_required").await;
+
+    // IRAS wants another package for a sale outside Peppol.
+    let outside = sale(8).replace("SGUEN53012345D", &OUTSIDE[5..]);
+    let (code, v) = submit_as(&w, "", &outside).await;
+    assert!(code == 403 && v.to_string().contains("submit it with iras=false"), "{code} {v}");
+    assert_eq!(submit_as(&w, "?iras=false", &outside).await.0, 202);
 
     // Its data goes nowhere once it is not activated any more.
     w.next(&["503"]);

@@ -50,7 +50,7 @@ pub async fn manage(st: &AppState, create: bool, p: &Participant<'_>) -> Result<
     if id.value.starts_with("0248:")
         && let Some(api) = &st.cfg.om_smp_api_url
     {
-        return oman(st, api, create, &id, p).await;
+        return if create { oman(st, api, &id, p, true).await } else { oman_remove(st, api, &id, p).await };
     }
     if matches!(st.lookup.as_ref(), Lookup::Static(_)) {
         return Ok("no SML here (PEPPOL_STATIC_DIRECTORY): recorded locally only".into());
@@ -131,37 +131,49 @@ async fn own_address(st: &AppState) -> Result<(), Trouble> {
     }
 }
 
-async fn oman(st: &AppState, api: &str, create: bool, id: &Id, p: &Participant<'_>) -> Result<String, Trouble> {
-    let in_network = matches!(st.lookup.as_ref(), Lookup::Sml { .. });
-    if !create {
-        // The answer to a removal may have been lost, and the participant be another provider's since: the OTA would
-        // take that registration too.
-        if in_network && matches!(shown(st, id, &p.types).await?, Shown { here: false, elsewhere: true, .. }) {
-            return Ok("published for another access point now".into());
+async fn oman_remove(st: &AppState, api: &str, id: &Id, p: &Participant<'_>) -> Result<String, Trouble> {
+    // The answer to a removal may have been lost, and the participant be another provider's since: the OTA would
+    // take that registration too.
+    if matches!(st.lookup.as_ref(), Lookup::Sml { .. }) {
+        match shown(st, id, &p.types).await? {
+            Shown { here: false, elsewhere: true, .. } => return Ok("published for another access point now".into()),
+            Shown { elsewhere: true, .. } => {
+                return Err(Trouble::Wait(
+                    "partly published for another access point: a removal would take that registration too".into(),
+                ));
+            }
+            _ => {}
         }
-        call(st, reqwest::Method::DELETE, smp::service_group_url(api, id), None).await?;
-        return Ok("removed from the OTA's SMP".into());
     }
+    call(st, reqwest::Method::DELETE, smp::service_group_url(api, id), None).await?;
+    Ok("removed from the OTA's SMP".into())
+}
+
+/// `new`: it is not registered yet.
+async fn oman(st: &AppState, api: &str, id: &Id, p: &Participant<'_>, new: bool) -> Result<String, Trouble> {
     // Our own address for status messages, unless our own SMP publishes it. A repeat overwrites.
     if st.cfg.sml_smp_id.is_none() {
         let own = Id::participant(&format!("0242:{}", st.spid));
         let mls = (peppol::mls::document_type(), peppol::mls::process());
         put(st, api, &own, &format!("Service provider {}", st.spid), &mls).await?;
-    } else if in_network {
+    } else if matches!(st.lookup.as_ref(), Lookup::Sml { .. }) {
         own_address(st).await?;
     }
     for (n, service) in p.types.iter().enumerate() {
-        if let Err(e) = put(st, api, id, p.name, service).await {
-            // Senders would find the ones before it, and be refused here.
-            if let (true, Trouble::Fail(why)) = (n > 0, &e)
-                && let Err(left) = call(st, reqwest::Method::DELETE, smp::service_group_url(api, id), None).await
-            {
-                return Err(Trouble::Fail(format!(
-                    "{why}; what was published before that has to be removed: {left:?}"
-                )));
+        let Err(e) = put(st, api, id, p.name, service).await else { continue };
+        // Senders would find the ones before it, and be refused here. One by one: the whole participant can only be removed
+        // when the taxpayer is not connected to us. What a republish finds there is registered and stays.
+        if let (true, Trouble::Fail(why)) = (new, &e) {
+            let mut left = vec![];
+            for (doctype, _) in &p.types[..n] {
+                let undone = call(st, reqwest::Method::DELETE, smp::service_metadata_url(api, id, doctype), None).await;
+                left.extend(undone.err().map(|e| format!("{}: {e:?}", doctype.value)));
             }
-            return Err(e);
+            if !left.is_empty() {
+                return Err(Trouble::Fail(format!("{why}; still published and to be removed: {}", left.join("; "))));
+            }
         }
+        return Err(e);
     }
     Ok("published by the OTA's SMP".into())
 }
@@ -222,7 +234,7 @@ pub async fn republish(st: &AppState) -> Result<Vec<String>, String> {
     let mut told = vec![];
     for (value, name, specifications) in rows {
         let p = Participant { value: &value, name: &name, types: types(&st.cfg, &specifications) };
-        told.push(match oman(st, api, true, &Id::participant(&value), &p).await {
+        told.push(match oman(st, api, &Id::participant(&value), &p, false).await {
             Ok(done) => format!("{value}: {done}"),
             Err(Trouble::Wait(why) | Trouble::Retry(why) | Trouble::Fail(why)) => format!("{value}: FAILED, {why}"),
         });

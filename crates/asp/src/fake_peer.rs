@@ -31,6 +31,8 @@ pub struct FakePeer {
     pub fail_next: Arc<Mutex<u32>>,
     /// While true, answer HTTP 503 to every AS4 POST (simulates a Corner 5 outage without losing stats).
     pub down: Arc<std::sync::atomic::AtomicBool>,
+    /// While true, refuse every message for good (a signed ebMS error).
+    pub refuse: Arc<std::sync::atomic::AtomicBool>,
     /// Where to send MLS confirmations for Tax Data Documents: AS4 URL and certificate of the reporter's AP.
     pub confirm_to: Option<(String, Cert)>,
     pub http: reqwest::Client,
@@ -52,6 +54,7 @@ impl FakePeer {
             delay_ms: Default::default(),
             fail_next: Default::default(),
             down: Default::default(),
+            refuse: Default::default(),
             confirm_to,
             verdict: Arc::new(Mutex::new(Some(Code::Accepted))),
             http: reqwest::Client::new(),
@@ -135,9 +138,14 @@ async fn receive(State(p): State<FakePeer>, headers: HeaderMap, body: Bytes) -> 
     }
     let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let creds = p.creds.clone();
+    let refuse = p.refuse.load(std::sync::atomic::Ordering::Relaxed);
     let result = tokio::task::spawn_blocking(move || {
         let inbound = as4::receive(&ct, &body, &creds, &|_| Ok(()), Limits::default());
         match inbound {
+            Ok(i) if refuse => {
+                let e = as4::EbmsError::value_inconsistent("refused");
+                (None, as4::build_error(&creds, Some(&i.meta.message_id), &e, "fake.peer"), None)
+            }
             Ok(i) => {
                 let receipt = as4::build_receipt(&creds, &i.meta.message_id, &i.signed_references, "fake.peer");
                 (Some(String::from_utf8_lossy(&i.sbd).into_owned()), receipt, Some(i.meta.message_id))

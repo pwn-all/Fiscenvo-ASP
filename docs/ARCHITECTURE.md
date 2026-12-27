@@ -184,8 +184,7 @@ and the threat-by-threat map in [SECURITY-TESTS.md](SECURITY-TESTS.md). Beyond t
   mutual TLS, DNS): see "Open questions" 6.
 
 Not covered yet, needed before production (see "Open questions"): the Peppol Testbed suites with a Peppol test
-certificate; phoss-ap (phase4) as a second peer (it needs real Peppol test certificates, a local SMP and DNS); the
-SML client against the live SMK/SML (needs the operator's Peppol SMP certificate).
+certificate; the SML client against the live SMK/SML (needs the operator's Peppol SMP certificate).
 
 ## PINT AE versions
 

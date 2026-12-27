@@ -119,12 +119,13 @@ envelope as the receiver, once the receiver's access point has signed for it. `f
 `accepted` (the event has IRAS's acknowledgement id), `rejected` (the event has its reasons) or `failed` (IRAS was not reached; the
 operator can repeat it). Nothing goes to IRAS that did not reach the receiver. A document that the receiver's access point refused
 is corrected by submitting it again under the same number **and the same UUID**: IRAS takes the last one (`409` with another
-UUID, and for a moment while the refused one is on its way to IRAS).
+UUID or with `iras=false`, and for a moment while the refused one is on its way to IRAS).
 
 IRAS wants a sale with at least one line of the tax categories it names (SR, SRCA-S, SRCA-C, SRLVG, ZR, NA) and takes others too.
 That filter is yours: submit with the query parameter `iras=false` what is not to go there. The envelope may be 10 MB: a larger
 document reaches the buyer and is `rejected` with `asp-iras-size`. Submit its data to IRAS without the attachments, by another way
-than this one, and do not send the document again.
+than this one, and do not send the document again. A sale to a participant of an [eDelivery
+partner](CONFIGURATION.md#edelivery-partners-outside-peppol) needs `iras=false` (`403` otherwise).
 
 What IRAS wants beside that (purchases, sales outside Peppol, petty cash, the correction of what it refused) does not come from
 an access point alone and is not submitted here.

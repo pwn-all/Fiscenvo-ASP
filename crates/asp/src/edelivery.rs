@@ -14,8 +14,8 @@ use serde::Deserialize;
 
 use crate::AppState;
 use crate::config::{self, Service, Stage};
-use crate::transport::{Endpoint, SendError, outside_validity};
-use crate::ubl;
+use crate::transport::{Endpoint, outside_validity};
+use crate::{corner5, ubl};
 
 const PEER: &str = "edelivery:";
 
@@ -76,7 +76,7 @@ pub struct Partner {
     action: Option<String>,
     /// We send the document itself, not in an SBDH.
     pub bare: bool,
-    /// Who is reached through this partner, in lower case.
+    /// Who sends and is reached through this partner, in lower case.
     participants: Vec<String>,
 }
 
@@ -115,6 +115,10 @@ fn partner(e: Entry, stage: Stage, service: Service) -> Result<Partner, String> 
         return Err("name is 1 to 64 letters, digits, '-', '.' or '_'".into());
     }
     config::checked_url("url", &e.url, stage == Stage::Production).map_err(|e| e.0)?;
+    let test = (e.service.as_ref().map(|s| s.value.as_str()), e.action.as_deref());
+    if test == (Some(as4::TEST_SERVICE), Some(as4::TEST_ACTION)) {
+        return Err("service and action are those of ebMS's test messages, which no business application gets".into());
+    }
     let texts = [("party", Some(&e.party.value)), ("own_party", Some(&e.own_party.value))];
     let optional = [
         ("agreement", e.agreement.as_ref().map(|a| &a.value)),
@@ -143,6 +147,12 @@ fn partner(e: Entry, stage: Stage, service: Service) -> Result<Partner, String> 
         }
         if participants[..i].contains(p) {
             return Err(format!("{p} is listed twice"));
+        }
+        // The UAE and Oman have their taxable persons exchange over Peppol.
+        if stage == Stage::Production
+            && let Some(a) = corner5::of(p).filter(|a| a.specification.is_some())
+        {
+            return Err(format!("{p} is reached over Peppol only: the {} asks for that", a.name));
         }
     }
     let read = |path: &str| std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"));
@@ -185,18 +195,28 @@ fn partner(e: Entry, stage: Stage, service: Service) -> Result<Partner, String> 
 
 /// The partner a document for `receiver` goes to; None: over Peppol.
 pub fn of_receiver<'a>(st: &'a AppState, receiver: &str) -> Option<&'a Arc<Partner>> {
-    st.cfg.edelivery.iter().find(|p| p.participants.iter().any(|v| v.eq_ignore_ascii_case(receiver)))
+    st.cfg.edelivery.iter().find(|p| p.serves(receiver))
 }
 
-/// The endpoint of the partner a document was stored for (`peer`: its `documents.peer_ap`). The route is chosen
-/// once, with whether an MLS is expected: a partner removed since is waited for.
-pub fn endpoint(st: &AppState, peer: &str) -> Result<Endpoint, SendError> {
-    let p = st.cfg.edelivery.iter().find(|p| p.peer() == peer).ok_or_else(|| {
-        SendError::Transient(format!("{peer} is not configured any more (EDELIVERY_PARTNERS_PATH); retrying"))
-    })?;
+fn of_peer<'a>(st: &'a AppState, peer: &str) -> Option<&'a Arc<Partner>> {
+    st.cfg.edelivery.iter().find(|p| p.peer() == peer)
+}
+
+/// Whether the partner of a stored document gets it without an SBDH.
+pub fn bare(st: &AppState, peer: &str) -> bool {
+    of_peer(st, peer).is_some_and(|p| p.bare)
+}
+
+/// The endpoint of the partner a document was stored for (`peer`: its `documents.peer_ap`), or why it has to wait. The
+/// route is chosen once, with whether an MLS is expected; a partner of the same name that does not have this receiver is
+/// another one.
+pub fn endpoint(st: &AppState, peer: &str, receiver: &str) -> Result<Endpoint, String> {
+    let p = of_peer(st, peer)
+        .filter(|p| p.serves(receiver))
+        .ok_or_else(|| format!("{peer} is not configured for {receiver} any more (EDELIVERY_PARTNERS_PATH)"))?;
     let cert = p.ap().cert.clone();
     match outside_validity(&cert) {
-        Some(m) => Err(SendError::Transient(format!("the partner's certificate {m}; retrying until it is replaced"))),
+        Some(m) => Err(format!("the certificate of {peer}: {m}")),
         None => Ok(Endpoint { url: p.url.clone(), cert, partner: Some(p.clone()) }),
     }
 }
@@ -214,6 +234,11 @@ pub fn of_message(st: &AppState, content_type: &str, body: &[u8]) -> Result<Arc<
 impl Partner {
     fn ap(&self) -> &as4::Partner {
         self.pmode.partner.as_ref().expect("`partner` sets it")
+    }
+
+    /// Whether a participant sends and is reached through this partner.
+    pub fn serves(&self, participant: &str) -> bool {
+        self.participants.iter().any(|v| v.eq_ignore_ascii_case(participant))
     }
 
     /// The certificates to watch, named as in the metrics.
@@ -237,9 +262,12 @@ impl Partner {
     }
 }
 
-/// `originalSender` or `finalRecipient` as a participant: the profile leaves the `type` out, and some then write
-/// `scheme::value`.
+/// `originalSender` or `finalRecipient` as a participant: the profile recommends the `type` of an ebCore party (1.16, 4.1.2)
+/// or leaves it out, and some then write `scheme::value`.
 pub fn participant(id: &Id) -> Id {
+    if let Some(scheme) = id.scheme.strip_prefix("urn:oasis:names:tc:ebcore:partyid-type:iso6523:") {
+        return Id::participant(&format!("{scheme}:{}", id.value));
+    }
     if id.scheme.is_empty() { Id::parse(&id.value).unwrap_or_else(|| Id::participant(&id.value)) } else { id.clone() }
 }
 
@@ -256,9 +284,15 @@ pub fn unwrap(m: &as4::UserMessage, payload: &str) -> Result<(Header, String), S
             });
         }
     };
+    let (sender, receiver) = (participant(&m.original_sender), participant(&m.final_recipient));
+    let (from, to) = u.sender_receiver();
+    let is = |p: &ubl::Party, id: &Id| p.endpoint.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(&id.value));
+    if !is(from, &sender) || !is(to, &receiver) {
+        return Err("originalSender/finalRecipient are not the endpoints in the document".into());
+    }
     let header = Header {
-        sender: participant(&m.original_sender),
-        receiver: participant(&m.final_recipient),
+        sender,
+        receiver,
         document_type: u.document_type(),
         process: u.process(),
         instance_id: m.message_id.clone(),

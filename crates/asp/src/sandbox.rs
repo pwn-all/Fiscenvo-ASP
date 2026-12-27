@@ -513,7 +513,7 @@ async fn build_tdd(st: &AppState, id: Uuid, d: &Doc) -> Result<(), Outcome> {
     let reporter = if d.outbound { d.sender.clone() } else { d.receiver.clone() };
     let a = crate::corner5::of(&reporter)
         .ok_or_else(|| Outcome::Fail(format!("no tax authority gets reports from {reporter}")))?;
-    let scope = a.scope(d.outbound, d.report_only, &d.receiver);
+    let scope = a.scope(d.outbound, d.report_only, false, &d.receiver);
     let (outbound, spid) = (d.outbound, st.spid.clone());
     let now = time::OffsetDateTime::now_utc();
     let date = now.date().to_string();

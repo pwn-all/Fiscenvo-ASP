@@ -50,9 +50,12 @@ flowchart LR
 
 Made for the UAE first, it serves other countries too: `COUNTRY=NO` sets it up for Norway, and 22 more have a preset
 ([docs/COUNTRIES.md](docs/COUNTRIES.md)). It exchanges Peppol BIS Billing 3.0, XRechnung, NLCIUS, and PINT for the EU,
-Singapore, Malaysia, Australia, New Zealand and Japan, each checked by its official rules in the same process
-([settings](docs/CONFIGURATION.md#country), [roadmap](docs/ROADMAP.md)). In Malaysia it has MyInvois validate every
-invoice before it sends it.
+Singapore, Malaysia, Oman, Australia, New Zealand and Japan, each checked by its official rules in the same process
+([settings](docs/CONFIGURATION.md#country), [roadmap](docs/ROADMAP.md)). What a country's tax authority wants beside the
+exchange comes with it: validation by MyInvois before the delivery in Malaysia, reports to corner 5 in Oman and Slovakia,
+the submission to IRAS in Singapore. These are tested against stand-ins, not yet against the authorities. Beside Peppol it
+exchanges documents with access points of the European Commission's eDelivery profile
+([partners](docs/CONFIGURATION.md#edelivery-partners-outside-peppol)).
 
 ## Highlights
 

@@ -127,9 +127,11 @@ impl Authority {
         }
     }
 
-    /// The report's scope code.
-    pub fn scope(&self, outbound: bool, report_only: bool, receiver: &str) -> &'static str {
+    /// The report's scope code (code list TDD-ds: an international invoice is `IP` over Peppol, `INP` outside it, as to an
+    /// eDelivery partner).
+    pub fn scope(&self, outbound: bool, report_only: bool, partner: bool, receiver: &str) -> &'static str {
         match self.country {
+            "AE" | "OM" if outbound && partner && !self.has(receiver) => "INP",
             "AE" => tdd::scope(outbound, report_only, receiver),
             "OM" if outbound && [OMANI_EXPORT, OMANI_IMPORT].contains(&receiver) => "INP",
             "OM" if outbound && !self.has(receiver) => "IP",
@@ -611,13 +613,16 @@ mod tests {
             let why = a.exempt(&f);
             assert_eq!(why.is_none(), reported, "{} {} -> {}: {why:?}", a.country, f.sender, f.receiver);
         }
-        assert_eq!(om.scope(true, false, OMAN), "D");
-        assert_eq!(om.scope(true, true, "0248:997770000099"), "D", "a consumer");
-        assert_eq!(om.scope(true, true, OMANI_EXPORT), "INP");
-        assert_eq!(om.scope(true, true, OMANI_IMPORT), "INP");
-        assert_eq!(om.scope(true, false, ABROAD), "IP");
-        assert_eq!((om.scope(false, false, OMAN), sk.scope(true, false, SLOVAK)), ("D", "D"));
-        assert_eq!(ae.scope(true, false, ABROAD), "IP");
+        assert_eq!(om.scope(true, false, false, OMAN), "D");
+        assert_eq!(om.scope(true, true, false, "0248:997770000099"), "D", "a consumer");
+        assert_eq!(om.scope(true, true, false, OMANI_EXPORT), "INP");
+        assert_eq!(om.scope(true, true, false, OMANI_IMPORT), "INP");
+        assert_eq!(om.scope(true, false, false, ABROAD), "IP");
+        assert_eq!((om.scope(false, false, false, OMAN), sk.scope(true, false, false, SLOVAK)), ("D", "D"));
+        assert_eq!(ae.scope(true, false, false, ABROAD), "IP");
+        // An export to an eDelivery partner's participant does not go over Peppol.
+        assert_eq!((om.scope(true, false, true, ABROAD), ae.scope(true, false, true, ABROAD)), ("INP", "INP"));
+        assert_eq!((ae.scope(true, false, true, UAE), sk.scope(true, false, true, SLOVAK)), ("D", "D"));
         assert_eq!(om.customization(), "urn:peppol:taxdata:om-1");
         assert_eq!(sk.customization(), "urn:peppol:taxdata:sk-1");
         for a in &AUTHORITIES {

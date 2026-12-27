@@ -280,6 +280,7 @@ async fn backfill_pasr_batched(conn: &mut sqlx::PgConnection) -> Result<(), Stri
                     AND NOT d.sandbox
                     AND NOT d.mls_required
                     AND d.mls_sent_at IS NULL
+                    AND NOT starts_with(coalesce(d.peer_ap, ''), 'edelivery:')
                     AND (d.state = 'rejected'
                          OR EXISTS (SELECT 1 FROM jobs j WHERE j.kind = 'mls' AND j.ref_id = d.id AND j.done_at IS NULL))
                   LIMIT 5000

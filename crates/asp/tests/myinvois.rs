@@ -52,6 +52,10 @@ struct Authority {
     script: VecDeque<&'static str>,
     /// The search does not show a document yet.
     unlisted: bool,
+    /// The search answers without its result.
+    silent: bool,
+    /// The details of a document cannot be had.
+    no_details: bool,
     /// The cancellation is refused.
     keep: bool,
     calls: Vec<String>,
@@ -107,6 +111,7 @@ async fn submissions(State(a): State<Irbm>, headers: HeaderMap, body: String) ->
     let n = a.documents.len() + 1;
     let status = match does {
         "Invalid" | "DV302" => ["Submitted", "Invalid"],
+        "Cancelled" => ["Submitted", "Cancelled"],
         _ => ["Submitted", "Valid"],
     };
     let error = json!({ "errorCode": "Error03", "error": "Validation failed", "innerError": [
@@ -128,6 +133,7 @@ async fn submissions(State(a): State<Irbm>, headers: HeaderMap, body: String) ->
     });
     match does {
         "lose" => answer(504, json!({})),
+        "empty" => answer(202, json!({ "submissionUID": submission })),
         _ => answer(
             202,
             json!({ "submissionUID": submission, "acceptedDocuments": [{ "uuid": uuid, "invoiceCodeNumber": d["codeNumber"] }],
@@ -141,7 +147,9 @@ fn summary(d: &mut Submitted) -> Value {
     if d.status.len() > 1 {
         d.status.pop_front();
     }
-    json!({ "uuid": d.uuid, "submissionUid": d.submission, "longId": if status == "Valid" { "LONG" } else { "" }, "internalId": d.number, "dateTimeIssued": d.issued,
+    let document: Value = serde_json::from_str(&d.document).unwrap();
+    let total = &document["Invoice"][0]["LegalMonetaryTotal"][0]["PayableAmount"][0]["_"];
+    json!({ "typeVersionName": "1.1", "totalPayableAmount": total, "uuid": d.uuid, "submissionUid": d.submission, "longId": if status == "Valid" { "LONG" } else { "" }, "internalId": d.number, "dateTimeIssued": d.issued,
         "status": status, "dateTimeValidated": "2026-12-15T08:09:10Z" })
 }
 
@@ -162,14 +170,23 @@ async fn search(State(a): State<Irbm>, Query(q): Query<Vec<(String, String)>>) -
     if a.unlisted {
         return answer(200, json!({ "result": [], "metadata": { "totalPages": 1, "totalCount": 0 } }));
     }
-    // What was asked for is on the second page, after one of the same number.
+    if a.silent {
+        return answer(200, json!({}));
+    }
+    // What was asked for is on the second page, after two of the same number: of another time, and of another system.
     let first = get("pageNo") == "1";
     let found: Vec<Value> = (a.documents.iter_mut())
         .filter(|d| from <= d.at && d.at <= to && d.document.contains(&format!("[{{\"_\":\"{}\"", get("documentType"))))
         .filter(|d| (issued_from..issued_to).contains(&at(&d.issued)))
-        .map(|d| match first {
-            true => json!({ "internalId": d.number, "dateTimeIssued": "2026-12-15T00:00:01Z", "status": "Valid", "uuid": "OTHER", "submissionUid": "OTHER" }),
-            false => summary(d),
+        .flat_map(|d| match first {
+            true => {
+                let other = |issued: &str, total: f64| {
+                    json!({ "internalId": d.number, "dateTimeIssued": issued, "status": "Valid", "uuid": "OTHER", "submissionUid": "OTHER",
+                        "typeVersionName": "1.1", "totalPayableAmount": total })
+                };
+                vec![other("2026-12-15T00:00:01Z", 159.0), other(&d.issued, 1.0)]
+            }
+            false => vec![summary(d)],
         })
         .collect();
     answer(200, json!({ "result": found, "metadata": { "totalPages": 2, "totalCount": 101 } }))
@@ -177,6 +194,9 @@ async fn search(State(a): State<Irbm>, Query(q): Query<Vec<(String, String)>>) -
 
 async fn details(State(a): State<Irbm>, Path(uuid): Path<String>) -> Response {
     let mut a = a.lock().unwrap();
+    if a.no_details {
+        return answer(500, json!({}));
+    }
     let d = a.documents.iter_mut().find(|d| d.uuid == uuid).unwrap();
     let steps = json!([{ "name": "Structure", "status": "Valid", "error": null }, { "name": "Taxpayer", "status": "Invalid", "error": d.error }]);
     answer(
@@ -324,6 +344,134 @@ fn a_pint_document_is_told_in_the_terms_of_myinvois() {
     let timed = xml.replace("</cbc:IssueDate>", "</cbc:IssueDate><cbc:IssueTime>07:30:00</cbc:IssueTime>");
     let v = mapped(&timed, &Hints::default()).unwrap();
     assert_eq!((&v["IssueDate"][0]["_"], &v["IssueTime"][0]["_"]), (&json!("2026-12-14"), &json!("23:30:00Z")));
+}
+
+/// What the rules of PINT MY leave open and MyInvois wants in one form.
+#[test]
+fn the_free_forms_of_pint_my_are_read_as_its_rules_say() {
+    let good = malaysian(1);
+    let with = |changes: &[(&str, &str)]| {
+        let xml = changes.iter().fold(good.clone(), |xml, (from, to)| {
+            assert!(xml.contains(from), "{from}");
+            xml.replacen(from, to, 1)
+        });
+        mapped(&xml, &Hints::default())
+    };
+    const LINE_1: &str = "<cbc:LineExtensionAmount currencyID=\"MYR\">90.00</cbc:LineExtensionAmount>";
+    const EXEMPT: &str = "<cbc:ID>E</cbc:ID><cbc:Percent>0</cbc:Percent><cac:TaxScheme>";
+    let after_line_1 = |xml: &str| format!("{LINE_1}{xml}");
+    let tax = |subtotal: &str| {
+        after_line_1(&format!(
+            "<cac:TaxTotal><cbc:TaxAmount currencyID=\"MYR\">9.01</cbc:TaxAmount>{subtotal}</cac:TaxTotal>"
+        ))
+    };
+    let per_unit = |amount: &str| {
+        tax(&format!(
+            "<cac:TaxSubtotal><cbc:TaxAmount currencyID=\"MYR\">9.00</cbc:TaxAmount><cbc:PerUnitAmount currencyID=\"MYR\">{amount}</cbc:PerUnitAmount><cac:TaxCategory><cbc:ID>TTX</cbc:ID></cac:TaxCategory></cac:TaxSubtotal>"
+        ))
+    };
+    let scheme = |id: &str, scheme: &str| {
+        format!(
+            "<cac:PartyTaxScheme><cbc:CompanyID>{id}</cbc:CompanyID><cac:TaxScheme><cbc:ID>{scheme}</cbc:ID></cac:TaxScheme></cac:PartyTaxScheme>"
+        )
+    };
+    let prepaid = |amounts: &[&str]| -> String {
+        let one = |a: &&str| {
+            format!(
+                "<cac:PrepaidPayment><cbc:ID>P</cbc:ID><cbc:PaidAmount currencyID=\"MYR\">{a}</cbc:PaidAmount></cac:PrepaidPayment>"
+            )
+        };
+        format!("{}<cac:TaxTotal>", amounts.iter().map(one).collect::<String>())
+    };
+    let sst = scheme("W10180832000123", "VAT");
+    let supplier = "/AccountingSupplierParty/0/Party/0/PartyIdentification";
+    for (changes, path, value) in [
+        (
+            vec![(&*sst, format!("{sst}{}{}", scheme("B10-1", "VAT"), scheme("T-9", "AAL")))],
+            format!("{supplier}/2/ID/0/_"),
+            json!("W10180832000123;B10-1"),
+        ),
+        (vec![(&*sst, scheme("T-9", "AAL"))], format!("{supplier}/3/ID/0/_"), json!("T-9")),
+        (
+            vec![
+                (&*scheme(TIN, "GST"), String::new()),
+                (
+                    "<cac:PostalAddress>",
+                    format!(
+                        "<cac:PartyIdentification><cbc:ID>{TIN}</cbc:ID></cac:PartyIdentification><cac:PostalAddress>"
+                    ),
+                ),
+            ],
+            format!("{supplier}/0/ID/0/_"),
+            json!(TIN),
+        ),
+        (vec![("<cac:TaxTotal>", prepaid(&["10.00", "5.50"]))], "/PrepaidPayment/0/PaidAmount/0/_".into(), json!(15.5)),
+        (vec![("<cac:TaxTotal>", prepaid(&["10.00"]))], "/PrepaidPayment/0/ID/0/_".into(), json!("P")),
+        // 3 at 10 for 3: not three times the rounded price of one.
+        (
+            vec![
+                (">20<", ">3<".to_string()),
+                (">50.00<", ">10.00<".into()),
+                (">10</cbc:BaseQuantity>", ">3</cbc:BaseQuantity>".into()),
+            ],
+            "/InvoiceLine/0/ItemPriceExtension/0/Amount/0/_".into(),
+            json!(10),
+        ),
+        (
+            vec![(
+                LINE_1,
+                after_line_1(
+                    "<cac:ItemPriceExtension><cbc:Amount currencyID=\"USD\">7</cbc:Amount></cac:ItemPriceExtension>",
+                ),
+            )],
+            "/InvoiceLine/0/ItemPriceExtension/0/Amount/0/_".into(),
+            json!(100),
+        ),
+        (vec![(LINE_1, tax(""))], "/InvoiceLine/0/TaxTotal/0/TaxAmount/0/_".into(), json!(9.01)),
+        (
+            vec![(LINE_1, per_unit("0.45"))],
+            "/InvoiceLine/0/TaxTotal/0/TaxSubtotal/0/BaseUnitMeasure/0".into(),
+            json!({ "_": 20, "unitCode": "H87" }),
+        ),
+        (
+            vec![(
+                EXEMPT,
+                EXEMPT.replace(
+                    "<cac:TaxScheme>",
+                    "<cbc:TaxExemptionReason>Books</cbc:TaxExemptionReason><cac:TaxScheme>",
+                ),
+            )],
+            "/InvoiceLine/1/TaxTotal/0/TaxSubtotal/0/TaxCategory/0/TaxExemptionReason/0/_".into(),
+            json!("Books"),
+        ),
+    ] {
+        let changes: Vec<(&str, &str)> = changes.iter().map(|(a, b)| (*a, b.as_str())).collect();
+        let v = with(&changes).unwrap();
+        assert_eq!(v.pointer(&path), Some(&value), "{path}: {v}");
+    }
+    // Half a sen of tax on each of two lines is one sen, as it is on their sum.
+    let small = [
+        (">90.00</cbc:LineExtensionAmount>", ">0.05</cbc:LineExtensionAmount>"),
+        (">60.00</cbc:LineExtensionAmount>", ">0.05</cbc:LineExtensionAmount>"),
+        (EXEMPT, "<cbc:ID>SA</cbc:ID><cbc:Percent>10</cbc:Percent><cac:TaxScheme>"),
+    ];
+    let v = with(&small).unwrap();
+    let taxes = [0, 1].map(|n| v["InvoiceLine"][n]["TaxTotal"][0]["TaxAmount"][0]["_"].clone());
+    assert_eq!(taxes, [json!(0.01), json!(0)]);
+    let two = format!(
+        "</cac:ClassifiedTaxCategory><cac:ClassifiedTaxCategory>{EXEMPT}</cac:TaxScheme></cac:ClassifiedTaxCategory>"
+    );
+    for (from, to, says) in [
+        ("</cac:ClassifiedTaxCategory>", two, "missing: MyInvois needs the tax of line 1 by category"),
+        (LINE_1, per_unit("0.7"), "missing: MyInvois needs the number of units"),
+        (">2026-12-15<", ">2026-12-16<".into(), "future: MyInvois takes no document of a day to come"),
+    ] {
+        let found = with(&[(from, &to)]).unwrap_err();
+        assert!(found.iter().any(|f| f.contains(says)), "{says}: {found:?}");
+    }
+    // It is that day in Malaysia already.
+    let tomorrow = good.replace(">2026-12-15<", ">2026-12-16<");
+    assert!(document::build(&tomorrow, TIN, &Hints::default(), at("2026-12-15T16:30:00Z")).is_ok());
 }
 
 #[test]
@@ -528,6 +676,17 @@ async fn a_lost_answer_makes_no_second_document() {
     irbm.lock().unwrap().script = ["lose"].into();
     assert_eq!(cleared(&submit(1).await).await, "UUID1");
     assert_eq!(calls(), ["submit lose", "search", "search"], "two pages");
+    // An answer that says nothing is no refusal, and a search without its result no permission to submit again.
+    {
+        let mut a = irbm.lock().unwrap();
+        (a.script, a.silent) = (["empty"].into(), true);
+    }
+    let id = submit(9).await;
+    env.until("searched", async || irbm.lock().unwrap().calls.len() >= 3).await;
+    assert_eq!(irbm.lock().unwrap().documents.len(), 2);
+    irbm.lock().unwrap().silent = false;
+    assert_eq!(cleared(&id).await, "UUID2");
+    calls();
     // Not listed yet: MyInvois itself refuses the same bytes, and the next search finds it.
     {
         let mut a = irbm.lock().unwrap();
@@ -536,7 +695,7 @@ async fn a_lost_answer_makes_no_second_document() {
     let id = submit(2).await;
     env.until("asked again", async || irbm.lock().unwrap().calls.contains(&"submit 422".to_string())).await;
     irbm.lock().unwrap().unlisted = false;
-    assert_eq!(cleared(&id).await, "UUID2");
+    assert_eq!(cleared(&id).await, "UUID3");
     calls();
     // Taken a second time, and refused as a duplicate of the first: that one counts.
     {
@@ -544,10 +703,15 @@ async fn a_lost_answer_makes_no_second_document() {
         (a.script, a.unlisted) = (["lose", "DV302"].into(), true);
     }
     let id = submit(3).await;
-    env.until("taken twice", async || irbm.lock().unwrap().documents.len() == 4).await;
+    env.until("taken twice", async || irbm.lock().unwrap().documents.len() == 5).await;
+    // Until the search shows it, the document is not called invalid: the first one may count.
+    for _ in 0..3 {
+        env.run_jobs().await;
+    }
+    assert_eq!(env.doc(&key, &id).await["clearance"]["state"], "submitted");
     irbm.lock().unwrap().unlisted = false;
-    assert_eq!(cleared(&id).await, "UUID3");
-    let same: Vec<String> = irbm.lock().unwrap().documents[2..].iter().map(|d| d.document.clone()).collect();
+    assert_eq!(cleared(&id).await, "UUID4");
+    let same: Vec<String> = irbm.lock().unwrap().documents[3..].iter().map(|d| d.document.clone()).collect();
     assert_eq!(same[0], same[1], "the bytes of an attempt never change");
 }
 
@@ -611,9 +775,16 @@ async fn a_validated_document_can_be_cancelled() {
     env.until("sent", async || env.count("SELECT count(*) FROM documents WHERE direction = 'inbound'").await == 1)
         .await;
     assert_eq!(cancel(id, " ").await.0, 400);
-    irbm.lock().unwrap().keep = true;
+    {
+        let mut a = irbm.lock().unwrap();
+        (a.keep, a.no_details) = (true, true);
+    }
     assert_eq!(cancel(id, "Wrong \"buyer\"").await.0, 202);
     assert_eq!(cancel(id, "Wrong \"buyer\"").await.0, 409, "one at a time");
+    // Refused, and whether it is cancelled already cannot be seen: asked again, and nothing is said yet.
+    env.run_jobs().await;
+    assert!(!env.doc(&key, id).await["events"].to_string().contains("OperationPeriodOver"));
+    irbm.lock().unwrap().no_details = false;
     env.until("refused", async || env.doc(&key, id).await["events"].to_string().contains("OperationPeriodOver")).await;
     assert_eq!(env.doc(&key, id).await["clearance"]["state"], "valid");
     irbm.lock().unwrap().keep = false;
@@ -622,6 +793,16 @@ async fn a_validated_document_can_be_cancelled() {
     let (code, v) = cancel(id, "again").await;
     assert_eq!(code, 409, "{v}");
     assert_eq!(cancel(&Uuid::new_v4().to_string(), "r").await.0, 404);
+    // Cancelled in the taxpayer's portal before we saw it valid: over, and no repeat sends it.
+    irbm.lock().unwrap().script = ["Cancelled"].into();
+    let (_, v) = env.submit(&key, &malaysian(3), None).await;
+    let gone = v["id"].as_str().unwrap();
+    env.until("cancelled there", async || env.doc(&key, gone).await["state"] == "failed").await;
+    let d = env.doc(&key, gone).await;
+    assert_eq!(d["clearance"]["state"], "cancelled", "{d}");
+    assert!(d["events"].to_string().contains("cancelled at MyInvois before it was sent"), "{d}");
+    let queued = fiscenvo_asp::pipeline::retry(&env.st, Uuid::parse_str(gone).unwrap()).await.unwrap();
+    assert!(queued.is_empty(), "{queued:?}");
     let (_, other) = env.client("Other", ALL).await;
     let path = format!("/v1/documents/{id}/cancel");
     assert_eq!(env.call(&other, M::POST, &path, Some(json!({ "reason": "r" }))).await.0, 404, "somebody else's");

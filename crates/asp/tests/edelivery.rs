@@ -51,8 +51,20 @@ impl Blue {
         Router::new().route("/msh", post(blue)).with_state(self)
     }
 
-    /// A message to us: `xml` as it stands, from `0088:1` to `receiver`.
+    /// A message to us: `xml` as it stands, from [`SELLER`] to `receiver`.
     fn message(&self, id: &str, receiver: &str, service: (&str, &str), action: &str, xml: &str) -> as4::Sent {
+        self.message_from(SELLER, id, receiver, service, action, xml)
+    }
+
+    fn message_from(
+        &self,
+        sender: &str,
+        id: &str,
+        receiver: &str,
+        service: (&str, &str),
+        action: &str,
+        xml: &str,
+    ) -> as4::Sent {
         let meta = UserMessage {
             message_id: id.into(),
             timestamp: as4::now(),
@@ -62,7 +74,7 @@ impl Blue {
             service: service.0.into(),
             service_type: service.1.into(),
             action: action.into(),
-            original_sender: Id::new("", SELLER),
+            original_sender: Id::new("", sender),
             final_recipient: Id::new("", receiver),
         };
         let us = &self.pmode.partner.as_ref().unwrap().cert;
@@ -82,7 +94,8 @@ async fn blue(State(b): State<Blue>, headers: HeaderMap, body: Bytes) -> impl In
     ([("content-type", as4::SOAP_CT)], answer)
 }
 
-/// An entry of the partner file, as docs/CONFIGURATION.md describes it.
+/// An entry of the partner file, as docs/CONFIGURATION.md describes it. The seller sends through the partner in some tests
+/// and is a client here in others.
 fn entry(url: &str, cert_path: &str) -> Value {
     json!({
         "name": "blue",
@@ -91,7 +104,7 @@ fn entry(url: &str, cert_path: &str) -> Value {
         "party": { "value": "blue", "type": "urn:type" },
         "own_party": { "value": "us", "type": "urn:type" },
         "agreement": { "value": "A1", "type": "T1" },
-        "participants": [BUYER],
+        "participants": [BUYER, SELLER],
     })
 }
 
@@ -161,13 +174,19 @@ async fn a_document_for_a_partners_participant_goes_there_and_to_the_tax_authori
     let ((_, key), _) = env.seller_and_buyer().await;
     let (code, d) = env.submit(&key, &invoice(1), None).await;
     assert_eq!(code, 202, "{d}");
-    // The route was chosen with the submission: a process without the partner does not try Peppol instead.
-    let mut cfg = (*env.st.cfg).clone();
-    cfg.edelivery.clear();
-    jobs::run_due(&AppState::with_pool(cfg, env.st.db.clone()).unwrap()).await.unwrap();
-    let waiting = env.count("SELECT count(*) FROM jobs WHERE kind = 'send' AND done_at IS NULL AND last_error LIKE '%edelivery:blue is not configured any more%'").await;
-    assert_eq!((waiting, blue.got.lock().unwrap().len()), (1, 0));
-    sqlx::query("UPDATE jobs SET run_at = now()").execute(&env.st.db).await.unwrap();
+    // The route was chosen with the submission: a process without the partner, or with another one of its name, does not try
+    // Peppol instead. It waits, and that is no failed attempt.
+    let files = Files::new();
+    let mut another = entry("https://blue.example/msh", &files.write("blue.pem", &self_signed("blue-ap").0));
+    another["participants"] = json!([SELLER]);
+    for partners in [vec![], files.load(&json!([another])).unwrap()] {
+        let cfg = fiscenvo_asp::config::Config { edelivery: partners, ..(*env.st.cfg).clone() };
+        jobs::run_due(&AppState::with_pool(cfg, env.st.db.clone()).unwrap()).await.unwrap();
+        let waiting =
+            "SELECT count(*) FROM jobs WHERE kind = 'send' AND done_at IS NULL AND attempts = 0 AND run_at > now()";
+        assert_eq!((env.count(waiting).await, blue.got.lock().unwrap().len()), (1, 0));
+        sqlx::query("UPDATE jobs SET run_at = now()").execute(&env.st.db).await.unwrap();
+    }
     env.run_jobs().await;
     // The FTA gets its report all the same.
     env.until("reported", async || {
@@ -216,9 +235,14 @@ async fn a_partner_may_want_its_own_service_and_action_and_no_sbdh() {
         assert_eq!((meta.service.as_str(), meta.service_type.as_str()), ("bdx:noprocess", "tc1"));
         assert_eq!((meta.action.as_str(), meta.final_recipient.value.as_str()), ("TC1Leg1", BUYER));
     }
-    // And back: the header is made from the message and the document.
-    let sent = blue.message("in-1@blue", BUYER, ("bdx:noprocess", "tc1"), "TC1Leg1", &invoice(2));
+    // The report cannot name an SBDH that nobody got.
+    env.until("reported", async || env.c5.received.lock().unwrap().len() == 1).await;
+    assert!(!env.c5.received.lock().unwrap()[0].contains("TransportHeaderID"));
+    // And back: the header is made from the message and the document, which have to agree; ebCore's type is understood.
+    let mut sent = blue.message("in-1@blue", BUYER, ("bdx:noprocess", "tc1"), "TC1Leg1", &invoice(2));
     blue.receipted(&env, &sent).await;
+    sent = blue.message("in-3@blue", BUYER, ("bdx:noprocess", "tc1"), "TC1Leg1", &invoice_to(4, "0235:1009999999"));
+    blue.refused(&env, &sent, "are not the endpoints in the document").await;
     let (_, list) = env.get(&buyer, "/v1/documents?direction=inbound").await;
     assert_eq!((&list["items"][0]["state"], &list["items"][0]["sender"]), (&json!("validated"), &json!(SELLER)));
     blue.refused(
@@ -271,6 +295,12 @@ async fn a_partners_documents_are_received_once_without_mls_and_reporting() {
         (blue.message("m-6@blue", BUYER, ("other", ""), &action, &invoice(1)), "Service/Action"),
         (blue.message("m-7@blue", BUYER, service, &action, "<x/>"), "neither an SBDH"),
         (
+            blue.message_from("0235:1009999999", "m-10@blue", BUYER, service, &action, &{
+                sbd(&invoice_header("0235:1009999999", BUYER, "instance-2"), &one)
+            }),
+            "not one of the participants agreed on",
+        ),
+        (
             blue.message("m-8@blue", "0235:1009999999", service, &action, &invoice_to(1, "0235:1009999999")),
             "is not served here",
         ),
@@ -289,6 +319,9 @@ async fn a_partners_documents_are_received_once_without_mls_and_reporting() {
     let (_, body) = blue.send(&env, &m).await;
     assert!(body.contains("eb:Error") && !body.contains("PEPPOL:"), "{body}");
     assert_eq!(env.count("SELECT count(*) FROM documents WHERE peer_ap = 'edelivery:blue'").await, 3);
+    // Nor does a later migration think that one is owed.
+    migrate("edel_in", None).await;
+    assert_eq!(peppol_duties(&env).await, 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -307,7 +340,8 @@ async fn each_path_takes_its_own_messages_only() {
     let (cert, key) = self_signed("blue-ap");
     let mallory = Blue { creds: Arc::new(Credentials::from_pem(&cert, &key).unwrap()), ..blue.clone() };
     let forged = mallory.message("m-2@blue", BUYER, service, &h.document_type.uri(), &sbdh::wrap(&h, &invoice(1)));
-    blue.refused(&env, &forged, "another certificate than the partner").await;
+    // Whoever has not shown to be a partner gets one answer, and does not learn who is one.
+    blue.refused(&env, &forged, "not a message of a configured partner").await;
     let meta = UserMessage {
         original_sender: h.sender.clone(),
         final_recipient: h.receiver.clone(),
@@ -322,7 +356,7 @@ async fn each_path_takes_its_own_messages_only() {
     };
     let sbd = sbdh::wrap(&h, &invoice(1));
     let peppol = as4::build_user_message(&blue.creds, &env.st.ap_cert, &meta, sbd.as_bytes(), "x").unwrap();
-    blue.refused(&env, &peppol, "not a configured partner").await;
+    blue.refused(&env, &peppol, "not a message of a configured partner").await;
     assert_eq!(env.count("SELECT count(*) FROM documents").await, 0);
 
     // Without partners there is no such path.
@@ -357,6 +391,8 @@ fn the_partner_file_is_checked_at_startup() {
     };
     assert_eq!(files.load(&json!([good])).unwrap()[0].peer(), "edelivery:blue");
     assert!(files.load(&json!([])).unwrap().is_empty());
+    let mut test = set("service", json!({ "value": as4::TEST_SERVICE }));
+    test["action"] = json!(as4::TEST_ACTION);
     let other = |field: &str, v: Value| {
         let mut e = good.clone();
         (e["name"], e["party"]["value"], e["participants"]) = (json!("red"), json!("red"), json!([]));
@@ -380,6 +416,7 @@ fn the_partner_file_is_checked_at_startup() {
         (json!([set("payload_type", json!("xml\r\nX: y"))]), "payload_type"),
         (json!([set("participants", json!(["blue"]))]), "not a participant identifier"),
         (json!([set("participants", json!([BUYER, BUYER]))]), "listed twice"),
+        (json!([test]), "those of ebMS's test messages"),
         (json!([good, good]), "\"blue\" is listed twice"),
         (json!([good, other("party", good["party"].clone())]), "have the same party"),
         (json!([good, other("participants", json!([BUYER]))]), "is a participant of both"),
@@ -391,6 +428,22 @@ fn the_partner_file_is_checked_at_startup() {
         let path = files.write("production.json", &json!([e]).to_string());
         edelivery::load(&path, Stage::Production, Service::All).map(|_| ())
     };
-    assert!(production(good.clone()).is_ok());
-    assert!(production(set("url", json!("http://blue.example/msh"))).unwrap_err().contains("https in production"));
+    let abroad = set("participants", json!(["9930:de123456789"]));
+    assert!(production(abroad.clone()).is_ok());
+    let mut plain = abroad.clone();
+    plain["url"] = json!("http://blue.example/msh");
+    assert!(production(plain).unwrap_err().contains("https in production"));
+    for (participant, who) in [(BUYER, "FTA"), ("0248:OM1234567890", "OTA")] {
+        let e = production(set("participants", json!([participant]))).unwrap_err();
+        assert!(e.contains("over Peppol only") && e.contains(who), "{e}");
+    }
+}
+
+#[test]
+fn a_party_of_ebcore_is_a_participant() {
+    let iso = "urn:oasis:names:tc:ebcore:partyid-type:iso6523:0235";
+    let expected = Id::participant("0235:1007654321");
+    for id in [Id::new(iso, "1007654321"), Id::new("", BUYER), Id::new("", &format!("iso6523-actorid-upis::{BUYER}"))] {
+        assert_eq!(edelivery::participant(&id), expected);
+    }
 }

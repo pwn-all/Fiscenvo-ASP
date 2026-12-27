@@ -123,7 +123,7 @@ Every participant SOAPAction includes nine spaces before the colon. The SMP acti
 | `SK_C5_PARTICIPANT` | The same of the Slovak Financial Administration, for domestic sales of `0245:` participants. Setting it turns these reports on; with `COUNTRY=SK` they are on | `0242:<SPIS>`, no default (Solution Architecture 1.2.2 shows `0242:001180-TaxAuthority.SVK`) | Required in production with `COUNTRY=SK`; without it no `0245:` participant is taken on in production | As above |
 | `FTA_REPORTING` | Report Tax Data Documents, to all three authorities | `on` / `off`; anything else refuses to start. The default is `on` where there is an authority to report to: with `pint-ae`, `pint-om`, `COUNTRY=SK` or `SK_C5_PARTICIPANT` | `off` only in the test stage (production refuses to start), or without such an authority. | – |
 | `ENABLE_TDD_WITHDRAW` | Automatically enqueue Withdraw Tax Data Document (`TDT-006=W`, `report_withdraw`) jobs when C3 rejects an outbound document after TDD submission | `on` / `true` (default) or `off` / `false`; anything else refuses to start | Keep `true` in steady-state production. Set `false` only while rolling from a pre-PASR (migration `0026`) release so legacy `asp-worker` replicas cannot dead-letter `report_withdraw` jobs; when `false`, `tdd_withdraw_requested_at` is still recorded (`asp_fta_reports_overdue` flags it if left disabled) and `fiscenvo-asp document-retry` queues the withdrawal once re-enabled. | C3 MLS `RE` on a reported outbound invoice queues `report_withdraw` when `true`, or records a deferred note and `tdd_withdraw_requested_at` when `false`. |
-| `REPORT_ONLY_ENDPOINTS` | Predefined / substitute buyer endpoints reported to the authority without Peppol C2→C3 exchange (UAE DCTCE SA 1.0.5 §5.2, §13.4). A document that is not reported, whatever the reason, is sent instead | comma-separated; default with `pint-om` `0248:997770000095` to `…99` (consumers, exports, imports and others outside Peppol; Oman SA 1.0.5), with `pint-ae` `0235:9900000097,0235:9900000098,0235:9900000099` (`97` deemed supply `X1XXXXXX`, `98` buyer not subject to UAE e-invoicing, `99` non-Peppol exports `XXXXXXX1`); set empty or `none` to disable | – | Such documents stay `validated`, send TDD with `TDT-011=INP` (Oman: `INP` for `…97` and `…98`, exports and imports, `D` for the others), and become `delivered` once reported. |
+| `REPORT_ONLY_ENDPOINTS` | Predefined / substitute buyer endpoints reported to the authority without Peppol C2→C3 exchange (UAE DCTCE SA 1.0.5 §5.2, §13.4). A document that is not reported, whatever the reason (also `FTA_REPORTING=off` in the test stage), is sent instead | comma-separated; default with `pint-om` `0248:997770000095` to `…99` (consumers, exports, imports and others outside Peppol; Oman SA 1.0.5), with `pint-ae` `0235:9900000097,0235:9900000098,0235:9900000099` (`97` deemed supply `X1XXXXXX`, `98` buyer not subject to UAE e-invoicing, `99` non-Peppol exports `XXXXXXX1`); set empty or `none` to disable | – | Such documents stay `validated`, send TDD with `TDT-011=INP` (Oman: `INP` for `…97` and `…98`, exports and imports, `D` for the others), and become `delivered` once reported. |
 | `FTA_C5_CONFIRMATION` | How corner 5 confirms a Tax Data Document: `mls` = with a Peppol MLS (standard per UAE DCTCE SA 1.0.5 §3.2; AS4 receipt means `reported`, MLS means `accepted`/`rejected`/`withdrawn`); `receipt` = its signed AS4 receipt is the confirmation (`accepted`/`withdrawn` at once; a subsequent MLS `RE` still turns `accepted` into `rejected`) | `mls` (default) / `receipt` | Production requires `mls`; `receipt` is refused in production and intended only for test environments without a corner-5 MLS responder. | `fta_state` after the report job; the event says which. |
 | `FTA_REPORTING_DEADLINE_MINUTES` | Maximum time for C2 to deliver TDD submissions or withdrawals to corner 5 before alerting (UAE PASR Annexure Items 2, 3, 4: 15 minutes for domestic, cross-border, and no-exchange scenarios). Backwards-compatible `FTA_REPORTING_DEADLINE_HOURS` is still honoured if `_MINUTES` is unset (setting both is refused) | minutes, default `15`, `1` to `527040` | Default `15` matches UAE PASR Annexure Items 2–4. | Gauge `asp_fta_reports_overdue`; alert above 0. |
 | `TRANSMISSION_DEADLINE_BUSINESS_DAYS` | MD 197/2026 (MD 243/2025 Art. 6(5)): issue and transmit within this many Business Days of the transaction. A later submission is still sent and reported, with a note in its events | default `14`, at most `366` | – | `asp_documents_late_total`; event `note` "transmitted after the deadline". |
@@ -237,7 +237,7 @@ and restart them after a change; a mistake in it stops the start.
 
 | Key | Meaning | Default |
 | --- | ------- | ------- |
-| `name` | Your name for it; `edelivery:<name>` in events and metrics | required |
+| `name` | Your name for it; `edelivery:<name>` in events and metrics. Documents are bound to it: keep it for this party, whatever else changes, and never give it to another | required |
 | `url`, `cert_path` | Its AS4 address, https in production, and the one certificate that signs its messages and gets ours encrypted | required |
 | `party`, `own_party` | Its and your `PartyId`, each with its `type`, if any. Messages are told apart by it: no two partners have the same | required |
 | `own_cert_path`, `own_key_path` | Your certificate and key with it | the Peppol access point's |
@@ -248,7 +248,7 @@ and restart them after a change; a mistake in it stops the start.
 | `compress` | We send payloads compressed; both are taken | `true` |
 | `bare` | We send the document itself instead of an SBDH with it; both are taken | `false` |
 | `payload_id`, `payload_type` | The Content-ID and `MimeType` of the payload, where it checks them | generated; `application/xml` |
-| `participants` | Whose documents go to it | required, may be empty |
+| `participants` | Whose documents go to it, and who sends through it: a document of any other sender is refused. In production none of the UAE (`0235`) or Oman (`0248`), whose tax authorities ask for Peppol | required, may be empty |
 
 It sends to `https://<your access point>/edelivery/as4`. That path takes messages of listed partners only, signed with the
 certificate in the file; `/as4` stays strictly Peppol. Documents are checked and stored as any other, and a tax authority
@@ -257,7 +257,19 @@ and no part in Peppol Reporting: the signed receipt is the whole answer. A sandb
 
 The partner's address and certificate are yours to keep up to date
 (`asp_certificate_expiry_seconds{certificate="edelivery:<name>"}`); documents wait while the certificate is not valid or the
-partner is missing in the file. Supported is one payload in a message, pushed: no pull, no split and join.
+partner of that name with that receiver is missing in the file, which counts as no failed attempt.
+
+What the partner has to agree to, beside the table:
+
+* Four corners: every message names `originalSender` and `finalRecipient`. A document without an SBDH has to have the same two as
+  its endpoints.
+* One message, one payload, one way, pushed: no pull, no two-way exchange, no split and join. One agreement for each party.
+* The receipt is the only answer. One that does not come has the message repeated under the same `MessageId`, as over Peppol, until
+  the attempts end and the document is `failed`; no ebMS error (`EBMS:0301`) is sent to the partner about it.
+* Other message or part properties (`trackingIdentifier`, `ConversationId`) are taken and not passed on.
+
+A Singaporean sale to one of its participants is submitted with `iras=false`: IRAS takes sales outside Peppol only as data from the
+accounting system.
 
 ### Scaling: services, database, queue, storage, caches, limits
 

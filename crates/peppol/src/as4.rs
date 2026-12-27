@@ -1035,9 +1035,16 @@ fn error_messaging(messaging_id: &str, ref_to: Option<&str>, e: &EbmsError, doma
         ref_to.as_deref().map(|r| format!("<eb:RefToMessageId>{}</eb:RefToMessageId>", esc(r))).unwrap_or_default();
     let ref_attr = ref_to.as_deref().map(|r| format!(" refToMessageInError=\"{}\"", esc_attr(r))).unwrap_or_default();
     format!(
-        "<eb:Messaging S12:mustUnderstand=\"true\" wsu:Id=\"{messaging_id}\"><eb:SignalMessage><eb:MessageInfo><eb:Timestamp>{}</eb:Timestamp><eb:MessageId>{}</eb:MessageId>{ref_el}</eb:MessageInfo><eb:Error category=\"Content\" errorCode=\"{}\" origin=\"ebMS\" severity=\"failure\" shortDescription=\"{}\"{ref_attr}><eb:Description xml:lang=\"en\">{}</eb:Description><eb:ErrorDetail>{}</eb:ErrorDetail></eb:Error></eb:SignalMessage></eb:Messaging>",
+        "<eb:Messaging S12:mustUnderstand=\"true\" wsu:Id=\"{messaging_id}\"><eb:SignalMessage><eb:MessageInfo><eb:Timestamp>{}</eb:Timestamp><eb:MessageId>{}</eb:MessageId>{ref_el}</eb:MessageInfo><eb:Error category=\"{}\" errorCode=\"{}\" origin=\"ebMS\" severity=\"failure\" shortDescription=\"{}\"{ref_attr}><eb:Description xml:lang=\"en\">{}</eb:Description><eb:ErrorDetail>{}</eb:ErrorDetail></eb:Error></eb:SignalMessage></eb:Messaging>",
         now(),
         esc(&new_id(domain)),
+        // ebMS 3.0 Core 6.7 and AS4 3.2.
+        match e.code {
+            "EBMS:0005" | "EBMS:0006" | "EBMS:0301" | "EBMS:0302" | "EBMS:0303" => "Communication",
+            "EBMS:0007" | "EBMS:0008" | "EBMS:0009" => "Unpackaging",
+            "EBMS:0010" | "EBMS:0101" | "EBMS:0102" | "EBMS:0103" => "Processing",
+            _ => "Content",
+        },
         e.code,
         e.short,
         esc(&detail),

@@ -60,13 +60,15 @@ set `PEPPOL_SPECIFICATIONS`. Turn a specification on in every `asp-ap` and `asp-
 (`PEPPOL:NOT_SERVICED`), a document sent before the SMP publishes it fails for good, and a worker or operator command
 without it does not register a participant that has no other.
 
-To turn a specification off (not `pint-ae` once there was a UAE participant outside the sandbox or while a `report` or
-`report_withdraw` job of a sandbox account is open, and not the last one: an empty setting means `pint-ae`):
+To turn a specification off (not the last one: an empty setting means `pint-ae`; not `pint-ae` once there was a UAE participant
+outside the sandbox or while a `report` or `report_withdraw` job of a sandbox account is open; nor `pint-om`, or `bis-billing-3`
+with `SK_C5_PARTICIPANT`, once there was an Omani or a Slovak participant). A participant whose sales go to MyInvois or IRAS is told
+`exempt` first (`fiscenvo-asp participant-tax-id <id> exempt`), once its documents are through:
 
 1. let nothing new in: take it out of `PEPPOL_SPECIFICATIONS` of `asp-api` and of your operator commands, and wait until the
    old `asp-api` processes are gone;
 2. wait until none of its documents is still to be sent (`SELECT count(*) FROM jobs j JOIN documents d ON d.id = j.ref_id
-   WHERE j.done_at IS NULL AND j.kind = 'send' AND d.doctype LIKE ANY ('{%<its CustomizationID>%,%<its self-billing one>%}')`)
+   WHERE j.done_at IS NULL AND j.kind IN ('clear', 'send', 'iras') AND d.doctype LIKE ANY ('{%<its CustomizationID>%,%<its self-billing one>%}')`)
    and no participant is `pending`. One that failed can still be sent later (`document-retry`): it was accepted before;
 3. take it out of `asp-smp` and wait until no more of its documents arrive (senders cache their lookups): a participant
    removed before that refuses them for good;
@@ -91,7 +93,7 @@ release, on this one:
    processes are gone (with the all-in-one process, have the clients stop instead), and verify or migrate in no participant
    of another country. A service that ran without `pint-ae` first adds it (below): the older release needs those settings
    too;
-2. wait until no `send` and no `smp_register` job is open (`SELECT kind, count(*) FROM jobs WHERE done_at IS NULL GROUP BY kind`);
+2. wait until no `send`, `clear`, `iras` or `smp_register` job is open (`SELECT kind, count(*) FROM jobs WHERE done_at IS NULL GROUP BY kind`);
 3. set `PEPPOL_SPECIFICATIONS=pint-ae` on `asp-smp` too and wait until no more foreign documents arrive: a participant
    removed before that refuses those of senders with a cached lookup for good (as it does where `asp-smp` cannot be set
    apart);
@@ -105,7 +107,8 @@ another `COUNTRY` there is no way back to it.
 
 Adding the reports of Oman (`pint-om`) or Slovakia (`SK_C5_PARTICIPANT`): set the corner 5 in **every** service, `asp-worker` first and
 `asp-api` last. Only documents submitted from then on are reported. As with `pint-ae` there is no way back once there was such a
-participant outside the sandbox: no service starts without the setting.
+participant outside the sandbox: no service starts without the setting. MyInvois and IRAS can be turned off again once no
+participant has a `tax_id` other than `exempt` and no `clear` or `iras` job is open; so can their specifications.
 
 Adding `pint-ae` to a service that ran without it: turn it on as above, with the UAE settings (`FTA_C5_PARTICIPANT`,
 `FTA_REPORTING`, `MLS_TYPE`), in **every** service and in `asp-api` last: once that has taken the first claim of a UAE

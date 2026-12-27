@@ -1,5 +1,5 @@
 //! Participants that their country's SMP publishes (`asp::national_smp`): Oman's, told over a stand-in of its API 1.3, and
-//! one that the operator tells himself, found through the SML's DNS as any receiver is.
+//! one that the operator tells itself, found through the SML's DNS as any receiver is.
 mod common;
 
 #[path = "common/dns.rs"]
@@ -30,6 +30,8 @@ const IDS: &str = "http://busdox.org/transport/identifiers/1.0/";
 #[derive(Default)]
 struct Ota {
     connected: bool,
+    /// Refuses the document types whose identifier contains this.
+    refuses: Option<&'static str>,
     calls: Vec<(String, Vec<String>, String)>,
 }
 
@@ -40,13 +42,17 @@ async fn ota(State(ota): State<Arc<Mutex<Ota>>>, req: Request) -> Response {
     let mut ota = ota.lock().unwrap();
     // What is ours alone needs no taxpayer in the portal.
     let ours = path.contains("0242");
-    if !ours && (method == "PUT") != ota.connected {
+    let of_group = method == "DELETE" && !path.contains("/services/");
+    if !ours && (method == "PUT" && !ota.connected || of_group && ota.connected) {
         let wanted = if method == "PUT" { "Connected" } else { "Disconnected" };
         let details = format!("Action rejected: Connection status must be {wanted}.");
         let refused = json!({ "status": 400, "code": "BAD_REQUEST", "message": "Bad request", "details": details });
         return (StatusCode::BAD_REQUEST, axum::Json(refused)).into_response();
     }
-    let segments = path.split('/').skip(1).map(|s| smp::decode(s).unwrap()).collect();
+    let segments: Vec<String> = path.split('/').skip(1).map(|s| smp::decode(s).unwrap()).collect();
+    if method == "PUT" && ota.refuses.is_some_and(|r| segments[2].contains(r)) {
+        return (StatusCode::UNPROCESSABLE_ENTITY, axum::Json(json!({ "message": "Unknown type" }))).into_response();
+    }
     ota.calls.push((method, segments, body));
     axum::Json(json!({ "message": "done" })).into_response()
 }
@@ -130,6 +136,17 @@ async fn omani_participants_are_published_by_the_tax_authority() {
         (calls.len(), calls[0].0.as_str(), calls[0].1.as_slice()),
         (1, "DELETE", &[format!("iso6523-actorid-upis::{OMANI}")][..])
     );
+
+    // The invoice is taken and the credit note not: senders must not find the half of it.
+    *there.lock().unwrap() = Ota { connected: true, refuses: Some("CreditNote"), calls: vec![] };
+    let second = "0248:OM1234567891";
+    let (_, id) = participant(&env, &key, second, json!({ "identifier": second, "name": "n" })).await;
+    env.until("failed", async || row(&env, id).await.0 == "failed").await;
+    assert!(row(&env, id).await.1.contains("Unknown type"));
+    let mut calls = std::mem::take(&mut there.lock().unwrap().calls);
+    calls.retain(|c| !c.1[0].contains("::0242:"));
+    let told: Vec<_> = calls.iter().map(|c| (c.0.as_str(), c.1.len(), c.1[2].contains("xsd:Invoice"))).collect();
+    assert_eq!(told, [("PUT", 3, true), ("DELETE", 3, true)], "{calls:?}");
 }
 
 /// Who the national SMP names for a document type, unless [`Named::other`] has another for it; None: nobody.
@@ -265,7 +282,7 @@ async fn a_participant_of_another_national_smp_counts_once_the_network_finds_it_
 /// The answer to a removal was lost, and the taxpayer has another provider since.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_repeated_removal_leaves_the_next_providers_registration_alone() {
-    let there = Arc::new(Mutex::new(Ota { connected: true, calls: vec![] }));
+    let there = Arc::new(Mutex::new(Ota { connected: true, ..Ota::default() }));
     let (l, api) = bind().await;
     serve(l, Router::new().fallback(ota).with_state(there.clone()));
     let smp = national(fiscenvo_asp::spec::parse_list(["pint-om"].into_iter()).unwrap()[0]).await;
@@ -285,8 +302,13 @@ async fn a_repeated_removal_leaves_the_next_providers_registration_alone() {
     env.until("registered", async || row(&env, id).await.0 == "registered").await;
     there.lock().unwrap().calls.clear();
     smp.publishes(OMANI);
-    smp.named.set(Some(another()), &[]);
+    // Moved in part: the OTA would remove the moved part too.
+    smp.named.set(Some(another()), &[("CreditNote", Some((env.as4.clone(), env.st.ap_cert.clone())))]);
     assert_eq!(env.pcall(&key, M::DELETE, &format!("/v1/participants/{path}"), Value::Null).await.0, 202);
+    env.run_jobs().await;
+    let (status, detail) = row(&env, id).await;
+    assert!(status == "deleting" && detail.contains("partly published for another"), "{status}: {detail}");
+    smp.named.set(Some(another()), &[]);
     env.until("deleted", async || row(&env, id).await.0 == "deleted").await;
     assert!(there.lock().unwrap().calls.is_empty());
 }

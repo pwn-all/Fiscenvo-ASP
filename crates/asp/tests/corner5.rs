@@ -396,6 +396,24 @@ async fn a_slovak_report_is_never_abandoned() {
     w.sql("UPDATE documents SET receipt = decode(as4_message_id, 'hex') WHERE id = $1", &first).await;
     w.accepted(&xml).await;
 
+    // Corner 5's access point refuses the correction's report for good: the operator still owes it.
+    let xml = SLOVAK.document(Kind::Invoice, 8).unwrap();
+    let first = w.accepted(&xml).await;
+    w.reaches(&first, "sent", "accepted").await;
+    let uuid = w.reports("SK").pop().unwrap().2;
+    w.refuse(&first).await;
+    let refuses = |now| w.env.c5.refuse.store(now, std::sync::atomic::Ordering::Relaxed);
+    refuses(true);
+    let second = w.accepted(&xml).await;
+    w.reaches(&second, "sent", "failed").await;
+    w.refuse(&second).await;
+    w.conflict(&xml, "never reached the tax authority").await;
+    refuses(false);
+    let queued = fiscenvo_asp::pipeline::retry(&w.env.st, Uuid::parse_str(&second).unwrap()).await.unwrap();
+    assert_eq!(queued, ["report"]);
+    w.reaches(&second, "failed", "accepted").await;
+    assert_eq!(w.story("SK", &uuid), "SR");
+
     // An Omani stand-in for a buyer is nobody in Slovakia.
     let nobody = SLOVAK.document(Kind::Invoice, 7).unwrap();
     let nobody = nobody.replace("schemeID=\"0245\">2020317079<", "schemeID=\"0248\">997770000097<");
@@ -424,6 +442,20 @@ async fn oman_gets_each_report_once_and_under_the_right_uuid() {
     assert_eq!(w.env.doc(&w.key, &id).await["fta_state"], "reported");
     w.answered(&id, "0242:000773-OMN").await;
     assert_eq!(w.env.doc(&w.key, &id).await["fta_state"], "accepted");
+    // Both receipts were lost until the attempts ran out: the answers show that the messages had arrived.
+    let id = w.accepted(&omani().document(Kind::Invoice, 6).unwrap()).await;
+    w.reaches(&id, "sent", "reported").await;
+    w.sql("UPDATE documents SET state = 'failed', fta_state = 'failed' WHERE id = $1", &id).await;
+    w.answered(&id, "0242:000773-OMN").await;
+    let sbdh: String = sqlx::query_scalar("SELECT sbdh_instance_id FROM documents WHERE id = $1::uuid")
+        .bind(&id)
+        .fetch_one(&w.env.st.db)
+        .await
+        .unwrap();
+    let (h, mls) = mls_message("000333", &sbdh, Code::Accepted);
+    assert_eq!(w.env.as4_send(&w.c3.creds, &h, &mls, &new_message_id()).await.0, 200);
+    let d = w.env.doc(&w.key, &id).await;
+    assert_eq!((d["state"].as_str(), d["fta_state"].as_str()), (Some("delivered"), Some("accepted")), "{d}");
     w.verdict(Some(Code::Accepted));
 
     // A worker that does not know the authority yet leaves its report to one that does.

@@ -147,7 +147,7 @@ async fn domibus_and_we_exchange_documents() {
         "sign_only": !encrypted,
         "payload_id": "message",
         "payload_type": "text/xml",
-        "participants": [BUYER],
+        "participants": [BUYER, SELLER],
     }]);
     let file = std::env::temp_dir().join(format!("asp-domibus-{}.json", Uuid::new_v4()));
     std::fs::write(&file, entry.to_string()).unwrap();

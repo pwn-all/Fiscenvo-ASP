@@ -68,6 +68,10 @@ pub async fn submit(
                     text(&document["errorCode"]),
                     text(&document["errorDetail"])
                 ))),
+                (None, Some("Aborted")) => Ok(Verdict::Rejected(
+                    "[Aborted] IRAS has it and aborted its processing: ask IRAS's support before it is submitted again"
+                        .into(),
+                )),
                 (None, other) => Err(format!("IRAS has it and gives no acknowledgement ({status}, {other:?})")),
             }
         }

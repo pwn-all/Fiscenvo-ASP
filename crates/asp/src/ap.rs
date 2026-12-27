@@ -95,12 +95,18 @@ async fn receive_edelivery(State(st): State<AppState>, headers: HeaderMap, body:
     let (st2, ct2, body2) = (st.clone(), ct.clone(), body.clone());
     match tokio::task::spawn_blocking(move || edelivery::of_message(&st2, &ct2, &body2)).await {
         Ok(Ok(partner)) => receive(st, Some(partner), ct, body).await,
-        Ok(Err(r)) => ebms_error(&st, None, r.ref_to, r.error, false).await,
+        Ok(Err(r)) => not_a_partner(&st, r.error).await,
         Err(e) => {
             tracing::error!(error = %e, "AS4 receive task");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
+}
+
+/// One answer to everyone who has not shown to be a partner, so that nobody learns who is one; the log has the reason.
+async fn not_a_partner(st: &AppState, e: EbmsError) -> Response {
+    tracing::info!(code = e.code, detail = %e.detail, "not a message of an eDelivery partner");
+    ebms_error(st, None, None, EbmsError::auth("not a message of a configured partner"), false).await
 }
 
 fn content_type(headers: &HeaderMap) -> String {
@@ -151,6 +157,7 @@ async fn receive(st: AppState, partner: Option<Arc<Partner>>, ct: String, body: 
     let (inbound, parsed) = match result {
         Ok(Ok(v)) => v,
         Ok(Err((_, true))) => return unavailable("certificate revocation status"),
+        Ok(Err((r, false))) if partner.is_some() && !r.authenticated => return not_a_partner(&st, r.error).await,
         Ok(Err((r, false))) => {
             return ebms_error(&st, partner.as_deref(), r.ref_to, r.error, r.authenticated).await;
         }
@@ -228,6 +235,11 @@ async fn handle(
     if !c1.same_participant(&h.sender) || !c4.same_participant(&h.receiver) {
         return Err(Answer::Refuse(EbmsError::value_inconsistent(
             "originalSender/finalRecipient differ from the SBDH sender/receiver",
+        )));
+    }
+    if partner.is_some_and(|p| !p.serves(&c1.value)) {
+        return Err(Answer::Refuse(EbmsError::value_inconsistent(
+            "originalSender is not one of the participants agreed on with this partner",
         )));
     }
     let (service, action) = match partner {

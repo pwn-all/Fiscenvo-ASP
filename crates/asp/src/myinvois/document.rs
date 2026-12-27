@@ -106,6 +106,8 @@ fn group(name: &str, fields: Vec<Field>) -> Field {
 
 struct Mapping {
     currency: String,
+    /// The tax of the lines that state none, before rounding, by category and rate (`Mapping::inferred`).
+    inferred: RefCell<Vec<(String, Decimal, Decimal)>>,
     errors: RefCell<Vec<Violation>>,
 }
 
@@ -131,20 +133,25 @@ impl Mapping {
 
     fn party(&self, role: &str, p: At<'_>, id_type: &str, own_tin: Option<&str>) -> Vec<Field> {
         let seller = role == "supplier";
-        // As rule ibr-04-my reads them: every scheme but VAT (SST) and AAL (tourism tax) is the TIN.
-        let registration = |wanted: Option<&str>| {
-            p.all("PartyTaxScheme").into_iter().find_map(|t| {
-                let scheme = t.text("TaxScheme/ID")?.to_ascii_uppercase();
-                let is = match wanted {
-                    Some(w) => scheme == w,
-                    None => !matches!(scheme.as_str(), "VAT" | "AAL"),
+        // As BIS 1.5.3 (4.6.2) reads them: VAT is SST, AAL and TTX the tourism tax, every other scheme the TIN.
+        let registrations = |wanted: &str| -> Vec<String> {
+            let mut all: Vec<String> = vec![];
+            for t in p.all("PartyTaxScheme") {
+                let is = match t.text("TaxScheme/ID").unwrap_or_default().to_ascii_uppercase().as_str() {
+                    "" => continue,
+                    "VAT" => "SST",
+                    "AAL" | "TTX" => "TTX",
+                    _ => "TIN",
                 };
-                t.text("CompanyID").filter(|_| is)
-            })
+                all.extend(t.text("CompanyID").filter(|id| is == wanted && !all.contains(id)));
+            }
+            all
         };
-        let named =
-            p.all("PartyIdentification/ID").into_iter().find(|i| i.attr("schemeName").eq_ignore_ascii_case("TIN"));
-        let tin = registration(None).or_else(|| named?.value());
+        let ids = p.all("PartyIdentification/ID");
+        let named = ids.iter().find(|i| i.attr("schemeName").eq_ignore_ascii_case("TIN"));
+        // Rule ibr-04-my: the supplier's identifier without a scheme is its TIN too.
+        let bare = ids.iter().find(|i| seller && i.attr("schemeName").is_empty() && i.attr("schemeID").is_empty());
+        let tin = registrations("TIN").into_iter().next().or_else(|| named.or(bare)?.value());
         if let (Some(own), Some(tin)) = (own_tin, &tin)
             && !tin.eq_ignore_ascii_case(own)
         {
@@ -160,14 +167,12 @@ impl Mapping {
         let id = |scheme: &str, value: Option<String>| {
             vec![leaf("ID", string(&value.unwrap_or_else(|| "NA".into())), &[("schemeID", scheme)])]
         };
-        let mut ids = vec![
-            id("TIN", tin),
-            id(id_type, p.text("PartyLegalEntity/CompanyID")),
-            id("SST", registration(Some("VAT"))),
-        ];
+        // Sales tax and service tax have a number each.
+        let sst = Some(registrations("SST")).filter(|all| !all.is_empty()).map(|all| all.join(";"));
+        let mut ids = vec![id("TIN", tin), id(id_type, p.text("PartyLegalEntity/CompanyID")), id("SST", sst)];
         let mut industry = None;
         if seller {
-            ids.push(id("TTX", registration(Some("AAL"))));
+            ids.push(id("TTX", registrations("TTX").into_iter().next()));
             let msic = p.get("IndustryClassificationCode").filter(|c| !c.attr("name").trim().is_empty());
             industry = self
                 .need(
@@ -253,6 +258,21 @@ impl Mapping {
         )
     }
 
+    /// The tax of a line that states none, rounded so that the lines of a category and rate add up to what the tax of their
+    /// sum is: MyInvois wants the document's tax to be the sum of its lines'.
+    fn inferred(&self, code: &str, percent: Option<Decimal>, net: Option<Decimal>) -> Decimal {
+        let rate = percent.unwrap_or_default();
+        let tax = net.unwrap_or_default().checked_mul(rate).unwrap_or_default() / Decimal::ONE_HUNDRED;
+        let mut sums = self.inferred.borrow_mut();
+        let at = sums.iter().position(|s| s.0 == code && s.1 == rate).unwrap_or_else(|| {
+            sums.push((code.into(), rate, Decimal::ZERO));
+            sums.len() - 1
+        });
+        let before = cents(sums[at].2);
+        sums[at].2 += tax;
+        cents(sums[at].2) - before
+    }
+
     fn line(&self, l: At<'_>, exemption: &Option<String>) -> Vec<Field> {
         let id = l.text("ID").unwrap_or_default();
         let quantity = l.get("InvoicedQuantity").or(l.get("CreditedQuantity"));
@@ -260,29 +280,45 @@ impl Mapping {
         let net = l.number("LineExtensionAmount");
         // MyInvois has no base quantity: the price of one unit.
         let base = l.number("Price/BaseQuantity").filter(|b| !b.is_zero()).unwrap_or(Decimal::ONE);
-        let price = l.number("Price/PriceAmount").and_then(|p| p.checked_div(base)).map(|p| p.round_dp(10));
-        let subtotal = l.number("ItemPriceExtension/Amount").or_else(|| Some((price?.checked_mul(units)?).round_dp(2)));
+        let given = l.number("Price/PriceAmount");
+        let price = given.and_then(|p| p.checked_div(base)).map(|p| p.round_dp(10));
+        // The document's own subtotal, unless it is in another currency (the rules let that pass).
+        let subtotal = l
+            .get("ItemPriceExtension/Amount")
+            .filter(|a| a.attr("currencyID") == self.currency)
+            .and_then(|a| crate::ubl::decimal(&a.value()?))
+            .or_else(|| Some(cents(given?.checked_mul(units)?.checked_div(base)?)));
+        let categories = l.all("Item/ClassifiedTaxCategory");
+        // The line's own reason of an exemption, before the document's.
+        let exempted = |code: &str| {
+            let own = categories.iter().find(|c| c.text("ID").as_deref() == Some(code));
+            own.and_then(|c| c.text("TaxExemptionReason")).or_else(|| exemption.clone())
+        };
         let mut taxes: Vec<(Decimal, Vec<Field>)> = l
             .all("TaxTotal/TaxSubtotal")
             .into_iter()
             .map(|s| {
                 let code = s.text("TaxCategory/ID").unwrap_or_default();
                 let tax = s.number("TaxAmount").unwrap_or_default();
-                let reason = s.text("TaxCategory/TaxExemptionReason").or_else(|| exemption.clone());
-                let unit = s.get("BaseUnitMeasure");
+                let reason = s.text("TaxCategory/TaxExemptionReason").or_else(|| exempted(&code));
+                let unit_code = quantity.map(|q| q.attr("unitCode")).unwrap_or_default();
+                let unit = match (s.get("BaseUnitMeasure"), s.number("PerUnitAmount").filter(|p| !p.is_zero())) {
+                    (Some(u), _) => u.value().and_then(|v| crate::ubl::decimal(&v)).map(|n| (n, u.attr("unitCode"))),
+                    // The number of units is optional in PINT MY and follows from the two amounts.
+                    (None, Some(per_unit)) => {
+                        let n = tax.checked_div(per_unit).filter(|n| n.fract().is_zero());
+                        self.need(n, &format!("the number of units that the tax of line {id} is for (BaseUnitMeasure)"))
+                            .map(|n| (n, if n == units { unit_code } else { "C62" }))
+                    }
+                    (None, None) => None,
+                };
                 (
                     tax,
                     vec![
                         self.amount("TaxableAmount", s.number("TaxableAmount")),
                         self.amount("TaxAmount", Some(tax)),
                         s.number("TaxCategory/Percent").and_then(|p| number("Percent", p, &[])),
-                        unit.and_then(|u| {
-                            number(
-                                "BaseUnitMeasure",
-                                crate::ubl::decimal(&u.value()?)?,
-                                &[("unitCode", u.attr("unitCode"))],
-                            )
-                        }),
+                        unit.and_then(|(n, code)| number("BaseUnitMeasure", n, &[("unitCode", code)])),
                         self.amount("PerUnitAmount", s.number("PerUnitAmount")),
                         self.category(&code, reason),
                     ],
@@ -290,22 +326,25 @@ impl Mapping {
             })
             .collect();
         if taxes.is_empty() {
-            // The tax of the line is optional in PINT MY: from its category and rate.
+            // The breakdown of a line is optional in PINT MY: from its category and rate, and its tax where it states one.
             let code = l.text("Item/ClassifiedTaxCategory/ID").unwrap_or_default();
             let percent = l.number("Item/ClassifiedTaxCategory/Percent");
-            if code == "TTX" && percent.is_none_or(|p| p.is_zero()) {
+            let stated = l.number("TaxTotal/TaxAmount");
+            if categories.len() > 1 {
+                let what =
+                    format!("the tax of line {id} by category (its TaxTotal/TaxSubtotal), as it has more than one");
+                self.bad("missing", format!("MyInvois needs {what}"));
+            } else if code == "TTX" && stated.is_none() && percent.is_none_or(|p| p.is_zero()) {
                 self.bad("missing", format!("MyInvois needs the tourism tax of line {id} (its TaxTotal)"));
             }
-            let tax = net.unwrap_or_default().checked_mul(percent.unwrap_or_default()).unwrap_or_default()
-                / Decimal::ONE_HUNDRED;
-            let tax = tax.round_dp_with_strategy(2, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
+            let tax = stated.unwrap_or_else(|| self.inferred(&code, percent, net));
             taxes.push((
                 tax,
                 vec![
                     self.amount("TaxableAmount", net),
                     self.amount("TaxAmount", Some(tax)),
                     percent.and_then(|p| number("Percent", p, &[])),
-                    self.category(&code, exemption.clone()),
+                    self.category(&code, exempted(&code)),
                 ],
             ));
         }
@@ -364,13 +403,21 @@ impl Mapping {
     }
 }
 
+fn cents(v: Decimal) -> Decimal {
+    v.round_dp_with_strategy(2, rust_decimal::RoundingStrategy::MidpointAwayFromZero)
+}
+
 /// The unsigned MyInvois document of a valid PINT MY document sent for the taxpayer `tax_id` (`TIN` or `TIN:ROB`), or what
 /// it lacks. `now` stands in for an issue time the document does not have.
 pub fn build(xml: &str, tax_id: &str, hints: &Hints, now: OffsetDateTime) -> Result<String, Vec<Violation>> {
     let unreadable = |e: peppol::xml::XmlError| vec![Violation { rule: "xml".into(), severity: "fatal", message: e.0 }];
     let source = Document::parse(xml).map_err(unreadable)?;
     let d = At(&source, source.root);
-    let m = Mapping { currency: d.text("DocumentCurrencyCode").unwrap_or_default(), errors: Default::default() };
+    let m = Mapping {
+        currency: d.text("DocumentCurrencyCode").unwrap_or_default(),
+        inferred: Default::default(),
+        errors: Default::default(),
+    };
 
     // Far above any invoice, far below where sums of a document overflow.
     let measured = |n: &NodeId| ["currencyID", "unitCode"].iter().any(|a| source.attr(*n, None, a).is_some());
@@ -511,11 +558,25 @@ pub fn build(xml: &str, tax_id: &str, hints: &Hints, now: OffsetDateTime) -> Res
     let exemption = taxes.iter().find(|t| t.0 == "E").and_then(|t| t.3.clone());
 
     let total = |name: &str| m.amount(name, d.number(&format!("LegalMonetaryTotal/{name}")));
-    let prepaid = d.get("PrepaidPayment");
+    // MyInvois has one prepayment and takes it off the total: of several only the sum.
+    let prepayments = d.all("PrepaidPayment");
+    let prepaid = prepayments.first().filter(|_| prepayments.len() == 1);
+    let paid = d.number("LegalMonetaryTotal/PrepaidAmount").or_else(|| {
+        let amounts: Vec<Decimal> = prepayments.iter().filter_map(|p| p.number("PaidAmount")).collect();
+        (!amounts.is_empty()).then(|| amounts.iter().sum())
+    });
     let payment = d.get("PaymentMeans");
     let lines: Vec<Vec<Field>> =
         d.all("InvoiceLine").into_iter().chain(d.all("CreditNoteLine")).map(|l| m.line(l, &exemption)).collect();
-    let (date, time) = issued(&d.text("IssueDate").unwrap_or_default(), d.text("IssueTime").as_deref(), now);
+    let day = d.text("IssueDate").unwrap_or_default();
+    // Today in Malaysia is still to come in UTC (`issued`); a later day MyInvois refuses, and we do not move it to today.
+    if parsed(&day).is_some_and(|day| day > now.to_offset(MALAYSIA).date()) {
+        m.bad(
+            "future",
+            format!("MyInvois takes no document of a day to come (IssueDate {day}): submit it on that day"),
+        );
+    }
+    let (date, time) = issued(&day, d.text("IssueTime").as_deref(), now);
     let invoice = vec![
         text("ID", d.text("ID")),
         text("IssueDate", Some(date)),
@@ -542,20 +603,14 @@ pub fn build(xml: &str, tax_id: &str, hints: &Hints, now: OffsetDateTime) -> Res
             )
         }),
         group("PaymentTerms", vec![text("Note", d.text("PaymentTerms/Note"))]),
-        match prepaid {
-            Some(p) => group(
-                "PrepaidPayment",
-                vec![
-                    text("ID", p.text("ID")),
-                    m.amount("PaidAmount", p.number("PaidAmount")),
-                    text("PaidDate", p.text("PaidDate").or_else(|| p.text("ReceivedDate"))),
-                ],
-            ),
-            None => group(
-                "PrepaidPayment",
-                vec![m.amount("PaidAmount", d.number("LegalMonetaryTotal/PrepaidAmount").filter(|a| !a.is_zero()))],
-            ),
-        },
+        group(
+            "PrepaidPayment",
+            vec![
+                text("ID", prepaid.and_then(|p| p.text("ID"))),
+                m.amount("PaidAmount", paid.filter(|a| prepaid.is_some() || !a.is_zero())),
+                text("PaidDate", prepaid.and_then(|p| p.text("PaidDate").or_else(|| p.text("ReceivedDate")))),
+            ],
+        ),
         m.allowances(d, false),
         exchange,
         group(
@@ -737,11 +792,14 @@ pub fn enrich(xml: &str, uuid: &str, link: &str, validated: OffsetDateTime) -> R
     Ok(doc.insert_before(next, &reference))
 }
 
+fn parsed(date: &str) -> Option<time::Date> {
+    time::Date::parse(date.get(..10).unwrap_or(date), format_description!("[year]-[month]-[day]")).ok()
+}
+
 /// The issue date and time in UTC. The date and time of a PINT MY document are the seller's, in Malaysia, unless they name
 /// their offset; without a time the document counts as issued when its day began in UTC, or now when that is still to come.
 fn issued(date: &str, time: Option<&str>, now: OffsetDateTime) -> (String, String) {
-    let day = time::Date::parse(date.get(..10).unwrap_or(date), format_description!("[year]-[month]-[day]"))
-        .unwrap_or(now.date());
+    let day = parsed(date).unwrap_or(now.date());
     let at = time.and_then(|t| {
         let clock = time::Time::parse(t.get(..8)?, format_description!("[hour]:[minute]:[second]")).ok()?;
         let zone = match t.find(['Z', '+', '-']).map(|i| &t[i..]) {

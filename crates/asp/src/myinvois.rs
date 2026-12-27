@@ -227,6 +227,14 @@ impl Client<'_> {
         let ours: Value = serde_json::from_str(document).map_err(|e| Trouble::Fail(e.to_string()))?;
         let field = |name: &str| ours["Invoice"][0][name][0]["_"].as_str().unwrap_or_default();
         let (number, issued) = (field("ID"), format!("{}T{}", field("IssueDate"), field("IssueTime")));
+        // Another system of the taxpayer may have used the same number at the same second. The SDK does not say in which
+        // currency the search gives the amount: compared where there is only one.
+        let payable = ours["Invoice"][0]["LegalMonetaryTotal"][0]["PayableAmount"][0]["_"].as_f64();
+        let payable = payable.filter(|_| field("DocumentCurrencyCode") == "MYR");
+        let ours = |d: &Value| {
+            d["typeVersionName"].as_str().is_none_or(|v| v == "1.1")
+                && (d["totalPayableAmount"].as_f64().zip(payable)).is_none_or(|(a, b)| (a - b).abs() < 0.005)
+        };
         let issued = instant(&json!(issued)).ok_or_else(|| Trouble::Fail("a document without its time".into()))?;
         let now = OffsetDateTime::now_utc();
         let stamp = |t: OffsetDateTime| {
@@ -253,9 +261,14 @@ impl Client<'_> {
             if a.status != 200 {
                 return Err(a.refused("the search for a document"));
             }
-            let found = a.body["result"].as_array().map(Vec::as_slice).unwrap_or_default();
+            // Without a list it says neither that the document is there nor that it is not.
+            let unread = || Trouble::Retry("MyInvois answered a search without its result".into());
+            let found = a.body["result"].as_array().ok_or_else(unread)?;
             let same = |d: &&Value| {
-                d["internalId"].as_str() == Some(number) && instant(&d["dateTimeIssued"]) == Some(issued) && wanted(d)
+                d["internalId"].as_str() == Some(number)
+                    && instant(&d["dateTimeIssued"]) == Some(issued)
+                    && ours(d)
+                    && wanted(d)
             };
             if let Some(d) = found.iter().find(same) {
                 return Ok(Some(d.clone()));
@@ -393,9 +406,11 @@ async fn submit(client: &Client<'_>, job: &Job, row: &Row) -> Result<Outcome, Tr
     match a.status {
         // The same bytes within ten minutes: the earlier attempt arrived, and the search does not show it yet.
         422 => Err(Trouble::Wait(a.retry_after.unwrap_or(Duration::from_secs(60)))),
-        200..=299 => match a.body["acceptedDocuments"].get(0) {
-            Some(accepted) => submitted(client, job, &a.body["submissionUID"], &accepted["uuid"]).await,
-            None => reject(st, job, errors(&a.body["rejectedDocuments"][0])).await,
+        200..=299 => match (a.body["acceptedDocuments"].get(0), a.body["rejectedDocuments"].get(0)) {
+            (Some(accepted), _) => submitted(client, job, &a.body["submissionUID"], &accepted["uuid"]).await,
+            (None, Some(rejected)) => reject(st, job, errors(rejected)).await,
+            // It may have been taken: looked for before the next attempt.
+            (None, None) => Err(Trouble::Retry("MyInvois answered a submission without its result".into())),
         },
         _ => Err(a.refused("the submission")),
     }
@@ -454,18 +469,38 @@ async fn poll(client: &Client<'_>, job: &Job, row: &Row) -> Result<Outcome, Trou
                 let document = client.st.vault.open_string(&context(job.ref_id), &row.document);
                 let document = document.map_err(|e| Trouble::Fail(e.to_string()))?;
                 let other = |d: &Value| d["uuid"].as_str() != Some(uuid) && d["status"] != "Invalid";
-                if let Some(first) = client.find(&document, at, other).await? {
-                    return submitted(client, job, &first["submissionUid"], &first["uuid"]).await;
-                }
+                return match client.find(&document, at, other).await? {
+                    Some(first) => submitted(client, job, &first["submissionUid"], &first["uuid"]).await,
+                    // The search is behind; rejected, the number would be free while the first one counts.
+                    None => Err(Trouble::Retry(
+                        "MyInvois calls it a repeat (DV302) of a document that its search does not show".into(),
+                    )),
+                };
             }
             reject(client.st, job, found).await
         }
         Some((_, "Cancelled")) => {
+            let (st, id) = (client.st, job.ref_id);
+            let mut tx = st.db.begin().await?;
+            fence_done(&mut tx, job).await?;
             sqlx::query("UPDATE clearances SET state = 'cancelled' WHERE document_id = $1")
-                .bind(job.ref_id)
-                .execute(&client.st.db)
+                .bind(id)
+                .execute(&mut *tx)
                 .await?;
-            Err(Trouble::Fail("cancelled at MyInvois before it was sent".into()))
+            let note = "cancelled at MyInvois before it was sent";
+            transition_in(&mut tx, st, id, Some("failed"), None, Some(note)).await?;
+            tx.commit().await?;
+            st.wake.notify_one();
+            Ok(Outcome::Done)
+        }
+        Some((_, status)) if status != "Submitted" => {
+            Err(Trouble::Retry(format!("MyInvois gives the document a status we do not know: {status:?}")))
+        }
+        None if !a.body["overallStatus"]
+            .as_str()
+            .is_some_and(|s| s.replace(' ', "").eq_ignore_ascii_case("inprogress")) =>
+        {
+            Err(Trouble::Retry("MyInvois does not list the document in its submission".into()))
         }
         _ => {
             let waited =
@@ -552,6 +587,9 @@ async fn cancel(client: &Client<'_>, job: &Job, row: &Row, reason: &[u8]) -> Res
     if !done {
         // Refused as already cancelled when it is our own earlier request that was carried out.
         let details = client.call(Method::GET, &format!("documents/{uuid}/details"), None).await?;
+        if details.status != 200 {
+            return Err(Trouble::Retry(details.refused("to say whether the document is cancelled").to_string()));
+        }
         done = details.body["status"] == "Cancelled";
     }
     let mut tx = st.db.begin().await?;
@@ -589,11 +627,17 @@ pub async fn request_cancel(st: &AppState, client: Uuid, id: Uuid, reason: &str)
         (Some(s), true) if s == "valid" => return Err(ApiError::conflict("the cancellation was already requested")),
         _ => return Err(ApiError::conflict("only a document that a tax authority validated here can be cancelled")),
     }
-    sqlx::query("UPDATE clearances SET cancel_reason = $2 WHERE document_id = $1")
-        .bind(id)
-        .bind(st.vault.seal(&context(id), reason.as_bytes()))
-        .execute(&mut *tx)
-        .await?;
+    // Asked again here: another request may have come between.
+    let asked = sqlx::query(
+        "UPDATE clearances SET cancel_reason = $2 WHERE document_id = $1 AND state = 'valid' AND cancel_reason IS NULL",
+    )
+    .bind(id)
+    .bind(st.vault.seal(&context(id), reason.as_bytes()))
+    .execute(&mut *tx)
+    .await?;
+    if asked.rows_affected() == 0 {
+        return Err(ApiError::conflict("the cancellation was already requested"));
+    }
     pipeline::enqueue_in(&mut tx, pipeline::JOB_CLEAR, id, 0).await?;
     tx.commit().await?;
     st.wake.notify_one();
