@@ -24,6 +24,8 @@ async function main() {
   equal([sent.status, sent.ftaState], ['submitted', 'pending']);
   await documents.submitDocument({ contentType: 'application/xml', body: '<Invoice/>' });
   equal(await documents.getDocumentXml({ id: sent.id }), '<Invoice/>');
+  const receipt: string = await documents.getDocumentEvidence({ id: sent.id, accept: 'application/soap+xml' });
+  equal(receipt, '<Envelope/>');
 
   // The next page, with the cursor of the last one.
   const { items, nextBefore, nextBeforeId } = await documents.listDocuments({ limit: 1 });

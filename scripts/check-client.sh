@@ -21,7 +21,8 @@ cleanup() { docker rm -f "$STUB" >/dev/null 2>&1 || true; rm -rf "$TMP"; }
 trap cleanup EXIT
 cp crates/asp/src/openapi.json scripts/check-client/* "$TMP"
 cp crates/asp/tests/json/standard-invoice.json "$TMP/invoice.json"
-GENERATOR=$(scripts/pull.sh "$GENERATOR@$GENERATOR_DIGEST"); NODE=$(scripts/pull.sh "$NODE"); PYTHON=$(scripts/pull.sh "$PYTHON")
+GENERATOR=$(scripts/pull.sh "$GENERATOR@$GENERATOR_DIGEST")
+NODE=$(scripts/pull.sh "$NODE"); PYTHON=$(scripts/pull.sh "$PYTHON")
 
 generate() { # directory, arguments of the generator...
   docker run --rm --network none -u "$(id -u):$(id -g)" -v "$TMP:/local" "$GENERATOR" generate -i /local/openapi.json \
@@ -53,7 +54,7 @@ try() { # image, commands: with the stub on 127.0.0.1, in a copy of the files
     sh -ec "cp -r /work /tmp/work; cd /tmp/work; $2" || { docker logs "$STUB"; exit 1; }
 }
 try "$NODE" '
-  npm install --silent --ignore-scripts --before "$PACKAGES_OF" typescript@7.1.2
+  npm install --loglevel error --no-audit --no-fund --ignore-scripts --before "$PACKAGES_OF" typescript@7.1.2
   npx tsc --strict --target es2022 --module commonjs --resolveJsonModule --outDir js client.ts
   node js/client.js'
 echo "ok: the TypeScript client compiles and submits"

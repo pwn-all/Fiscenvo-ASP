@@ -45,6 +45,8 @@ generate -g python -o /local/asp-python
 * The webhook events are not calls of yours: the client has their payloads (`DocumentUpdatedEvent`), no methods.
 * The generated Python reads only JSON. XML comes with `get_document_xml_without_preload_content(id)`, which raises no
   error: look at its `status`.
+* The evidence is typed as the JSON that only `part: 'all'` gives. For the receipt, which is XML, add
+  `accept: 'application/soap+xml'`; in Python it is `get_document_evidence_as_soap_without_preload_content(id)`.
 * The archive export is a line of JSON for each document. Read it as it comes, with `exportArchiveRaw(…)` (`.raw`) or
   `export_archive_without_preload_content(…)`.
 

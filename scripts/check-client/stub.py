@@ -45,6 +45,8 @@ class Stub(BaseHTTPRequestHandler):
         cursor = {"next_before": DOCUMENT["created_at"], "next_before_id": DOCUMENT["id"]}
         if url.path == f"/v1/documents/{DOCUMENT['id']}/xml":
             self.answer(200, UBL, "application/xml; charset=UTF-8")
+        elif url.path == f"/v1/documents/{DOCUMENT['id']}/evidence":
+            self.answer(200, b"<Envelope/>", "application/soap+xml; charset=UTF-8")
         elif url.path == "/v1/archive/export":
             self.answer(200, b'{"number": "1"}\n{"number": "2"}\n', "application/x-ndjson")
         elif url.path == "/v1/lookup":

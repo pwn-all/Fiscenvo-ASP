@@ -21,6 +21,8 @@ with ApiClient(Configuration(host="http://127.0.0.1:8080", access_token="fasp_te
     # The generated client reads JSON; other answers come as they are.
     xml = documents.get_document_xml_without_preload_content(sent.id)
     assert (xml.status, xml.read()) == (200, b"<Invoice/>")
+    receipt = documents.get_document_evidence_as_soap_without_preload_content(sent.id)
+    assert (receipt.status, receipt.read()) == (200, b"<Envelope/>")
 
     # The next page, with the cursor of the last one.
     page = documents.list_documents(limit=1)
