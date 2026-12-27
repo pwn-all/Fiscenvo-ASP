@@ -1056,7 +1056,8 @@ fn header(
 fn document_header(st: &AppState, d: &Doc, doctype: &Id, process: &Id, country: &str) -> Header {
     let (ns, root) =
         if d.kind == "credit_note" { (ubl::CREDIT_NOTE_NS, "CreditNote") } else { (ubl::INVOICE_NS, "Invoice") };
-    let mls_type = Some(d.mls_type.as_deref().unwrap_or(&st.cfg.mls_type));
+    let partner = d.peer_ap.as_deref().is_some_and(crate::edelivery::is_peer);
+    let mls_type = (!partner).then(|| d.mls_type.as_deref().unwrap_or(&st.cfg.mls_type));
     let mut h =
         header(&d.sender, &d.receiver, doctype, process, &d.sbdh_instance_id, ns, "2.1", root, country, mls_type);
     // Written twice, and the same both times: IRAS gets what the receiver got.
@@ -1096,13 +1097,18 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
             }
         }
     };
+    // Stored for an access point outside Peppol (`pipeline::submit`).
+    let partner = d.peer_ap.as_deref().filter(|p| crate::edelivery::is_peer(p));
     let delivered = match load_acceptance(st, (id, "document")).await {
         Ok(Some(delivered)) => delivered,
         Ok(None) if d.cancelled => return Outcome::Fail("cancelled at the tax authority before it was sent".into()),
         Ok(None) => {
             let h = document_header(st, &d, &doctype, &process, &country);
-            let sbd = sbdh::wrap(&h, &d.payload).into_bytes();
-            let ep = match transport::resolve(st, &h.receiver, &doctype, &process).await {
+            let ep = match partner {
+                Some(peer) => crate::edelivery::endpoint(st, peer),
+                None => transport::resolve(st, &h.receiver, &doctype, &process).await,
+            };
+            let ep = match ep {
                 Ok(ep) => ep,
                 Err(SendError::Unregistered(why))
                     if d.fta_state != "not_required" && corner5::of(&d.sender).is_some_and(|a| a.country == "SK") =>
@@ -1111,6 +1117,8 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
                 }
                 Err(e) => return e.into(),
             };
+            let bare = ep.partner.as_ref().is_some_and(|p| p.bare);
+            let sbd = if bare { d.payload.clone() } else { sbdh::wrap(&h, &d.payload) }.into_bytes();
             // Recorded after preflight and quota admission, right before HTTP POST: the receiver's MLS may
             // arrive before this job has recorded the receipt, and only that access point may answer.
             let sent = match transport::post_with_preflight(
@@ -1173,15 +1181,17 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
         .await?;
         if let Some((cur_state, refused)) = cur {
             updated = 1;
-            crate::peppol_reporting::record_tx_in(
-                &mut tx,
-                &delivered.peer,
-                &doctype,
-                &process,
-                Some(&country),
-                Some((&d.sender, &country)),
-            )
-            .await?;
+            if !crate::edelivery::is_peer(&delivered.peer) {
+                crate::peppol_reporting::record_tx_in(
+                    &mut tx,
+                    &delivered.peer,
+                    &doctype,
+                    &process,
+                    Some(&country),
+                    Some((&d.sender, &country)),
+                )
+                .await?;
+            }
             let detail = if delivered.duplicate {
                 format!(
                     "access point {} already had it (signed EBMS:4001 notice; the first receipt was lost)",

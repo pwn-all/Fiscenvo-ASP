@@ -2,6 +2,7 @@
 //! development), trusting certificates (Peppol PKI chain + CRL, cached), and sending one AS4 message.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use peppol::as4::{self, Response, UserMessage};
 use peppol::cert::Cert;
@@ -10,12 +11,15 @@ use peppol::smp;
 use serde::Deserialize;
 
 use crate::config::Directory;
+use crate::edelivery::Partner;
 use crate::{AppState, net};
 
 #[derive(Debug, Clone)]
 pub struct Endpoint {
     pub url: String,
     pub cert: Cert,
+    /// An access point outside Peppol (`edelivery::endpoint`).
+    pub partner: Option<Arc<Partner>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -70,7 +74,7 @@ impl Lookup {
                     };
                     out.insert(
                         participant.to_lowercase(),
-                        Endpoint { url: e.url, cert: Cert::from_pem(&pem).map_err(|e| e.to_string())? },
+                        Endpoint { url: e.url, cert: Cert::from_pem(&pem).map_err(|e| e.to_string())?, partner: None },
                     );
                 }
                 Ok(Lookup::Static(out))
@@ -203,7 +207,7 @@ pub async fn lookup(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) ->
             }
             net::check_target(&ep.url, st.cfg.allow_private_network)
                 .map_err(|e| SendError::Permanent(format!("the receiver's SMP publishes an unusable endpoint: {e}")))?;
-            Ok(Endpoint { url: ep.url, cert: ep.cert })
+            Ok(Endpoint { url: ep.url, cert: ep.cert, partner: None })
         }
     }
 }
@@ -567,7 +571,7 @@ pub(crate) async fn record_acceptance(
 }
 
 /// Why `cert` cannot be used now (expired, not yet valid), if so.
-fn outside_validity(cert: &Cert) -> Option<String> {
+pub(crate) fn outside_validity(cert: &Cert) -> Option<String> {
     let (from, to) = cert.validity();
     let now = crate::now_secs();
     let when = |t: u64| {
@@ -629,19 +633,27 @@ where
     crate::sandbox::guard(st, key.0).await.map_err(PostError::Send)?;
     let target = net::check_target(&ep.url, st.cfg.allow_private_network)
         .map_err(|e| PostError::Send(SendError::Permanent(format!("AS4 endpoint: {e}"))))?;
+    let (service, action) = match &ep.partner {
+        Some(p) => p.collaboration(doctype, process),
+        None => (process.clone(), doctype.uri()),
+    };
     let meta = UserMessage {
         message_id: format!("{}@{}", uuid::Uuid::new_v5(&key.0, key.1.as_bytes()), st.cfg.message_domain),
         timestamp: as4::now(),
         conversation_id: uuid::Uuid::new_v4().to_string(),
         from_party: String::new(),
         to_party: String::new(),
-        service: process.value.clone(),
-        service_type: process.scheme.clone(),
-        action: doctype.uri(),
+        service: service.value,
+        service_type: service.scheme,
+        action,
         original_sender: sender.clone(),
         final_recipient: receiver.clone(),
     };
-    let creds = st.ap_creds().map_err(|e| PostError::Send(SendError::Transient(e)))?;
+    let creds = match &ep.partner {
+        Some(p) => p.creds(st),
+        None => st.ap_creds(),
+    }
+    .map_err(|e| PostError::Send(SendError::Transient(e)))?;
     // Signing with an expired certificate only earns refusals (a signed one would fail the document for good):
     // wait for the operator to rotate it (asp_certificate_expiry_seconds alerts before this happens).
     if let Some(m) = outside_validity(&creds.cert) {
@@ -650,7 +662,10 @@ where
             "our access point certificate {m}; renew it (docs/OPERATIONS.md)"
         ))));
     }
-    let peer = ep.cert.common_name().unwrap_or_default();
+    let peer = match &ep.partner {
+        Some(p) => p.peer(),
+        None => ep.cert.common_name().unwrap_or_default(),
+    };
     // Cluster-wide: at most PEER_SEND_MAX_CONCURRENT messages to one access point at once.
     let _slot = crate::limits::acquire(
         st,
@@ -665,10 +680,14 @@ where
     let cert = ep.cert.clone();
     let domain = st.cfg.message_domain.clone();
     let built = std::time::Instant::now();
-    let sent = tokio::task::spawn_blocking(move || as4::build_user_message(&creds, &cert, &meta, &sbd, &domain))
-        .await
-        .map_err(|e| PostError::Send(SendError::Transient(e.to_string())))?
-        .map_err(|e| PostError::Send(SendError::Permanent(e)))?;
+    let partner = ep.partner.clone();
+    let sent = tokio::task::spawn_blocking(move || {
+        let pmode = partner.as_ref().map_or(&as4::PEPPOL, |p| &p.pmode);
+        as4::build_user_message_in(pmode, &creds, &cert, &meta, &sbd, &domain)
+    })
+    .await
+    .map_err(|e| PostError::Send(SendError::Transient(e.to_string())))?
+    .map_err(|e| PostError::Send(SendError::Permanent(e)))?;
     st.metrics.as4_build_latency.observe(built.elapsed().as_secs_f64());
     let ref_digests = encode_digests(&sent.digests);
     let http = st.http.client().map_err(|e| PostError::Send(SendError::Permanent(e)))?;

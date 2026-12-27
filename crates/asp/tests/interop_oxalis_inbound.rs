@@ -82,6 +82,7 @@ async fn oxalis_sends_to_our_access_point() {
         request_timeout: Duration::from_secs(60),
         purge_expired: false,
         pint_versions: fiscenvo_asp::pint::VERSIONS.to_vec(),
+        edelivery: vec![],
         cluster: Default::default(),
     };
     let st = AppState::with_pool(cfg, pool).unwrap();

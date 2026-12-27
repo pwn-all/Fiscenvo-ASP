@@ -16,7 +16,11 @@ pub fn bdxl(value: &str) -> String {
 
 /// A UDP DNS server answering NAPTR queries for the names in `zone`.
 pub async fn dns(zone: Zone) -> SocketAddr {
-    let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    dns_at(zone, "127.0.0.1:0").await
+}
+
+pub async fn dns_at(zone: Zone, addr: &str) -> SocketAddr {
+    let sock = tokio::net::UdpSocket::bind(addr).await.unwrap();
     let addr = sock.local_addr().unwrap();
     tokio::spawn(async move {
         let mut buf = vec![0u8; 4096];

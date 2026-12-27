@@ -261,6 +261,7 @@ pub fn config(ap_cert: &str, ap_key: &str, as4_endpoint: &str, directory_path: &
         request_timeout: Duration::from_secs(60),
         purge_expired: false,
         pint_versions: fiscenvo_asp::pint::VERSIONS.to_vec(),
+        edelivery: vec![],
         cluster: fiscenvo_asp::config::Cluster {
             pgbouncer: pgbouncer().is_some(),
             // The fixtures carry a fixed issue date: no "transmitted late" notes as they age (tests/fta_deadlines.rs

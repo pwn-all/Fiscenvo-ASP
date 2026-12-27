@@ -36,13 +36,13 @@ from the European Commission; this one has none yet.
 | 1. Country (built) | `COUNTRY`, `fiscenvo-asp country`, participant identifier checks, XRechnung, NLCIUS, the third Japanese specification | code list 9.8 and the check-digit functions of the official Schematron |
 | 2. Official rules (built) | The published validation rules of every supported specification, fetched by version and checksum, run in the service itself | the same verdicts as Saxon-HE, valid and invalid documents |
 | 3. Malaysia (built) | MyInvois clearance before the Peppol delivery: conversion, signature (JSON 1.1), submission, polling, cancellation; the validated reference in PINT MY | the signature of the official JSON samples reproduced; an emulator of the public API contract |
-| 4. eDelivery | The EC eDelivery AS4 1.x profile on an endpoint of its own: agreements, party types, several payloads, compressed or not, the three key references, sign-only where a network prescribes it | Domibus and phase4, both directions |
+| 4. eDelivery (built) | The EC eDelivery AS4 1.x profile on an endpoint of its own, between configured partners: agreements, party types, one payload with or without SBDH, compressed or not, the three key references | Domibus and phase4, both directions |
 | 5. Corner 5 beyond the UAE (built) | Tax Data Documents of Oman and Slovakia, PINT OM, corrections, withdrawals and cancellations; registration at the national SMPs (Oman's over its API, the others seen in the network) | official XSD, Schematron, examples and UUID test vectors; stand-ins for corner 5 and the SMPs |
 | 6. Singapore (built) | The invoice data submission to IRAS after delivery (flow 1A: sales sent over the network) | an emulator of the IRAS API v2.0 contract |
 | 7. National platforms | See "After that" | per platform |
 
 Message Level Status, statistics reporting (TSR, EUSR), revocation checks and the SML are part of the access point
-already. Interoperability with Oxalis-NG and phase4 (phoss-ap) is tested after every wave, with Domibus from wave 4.
+already. Interoperability with Oxalis-NG and phase4 (phoss-ap) is tested after every wave, with Domibus since wave 4.
 
 What takes longest is not software. Accreditation, certificates and national SMP access should be applied for before the
 first wave is installed: Slovakia requires a company established in the EU and its accreditation, Oman a local presence,
@@ -75,7 +75,7 @@ needs ISO/IEC 27001 or a recognised equivalent, and every provider needs it by 2
 
 | Network | Differs from Peppol AS4 in | Wave |
 | ------- | -------------------------- | ---- |
-| EC eDelivery AS4 1.x (Domibus and phase4 with their own configurations) | agreement, party types, several payloads, `SubjectKeyIdentifier` and `IssuerSerial` key references | 4 |
+| EC eDelivery AS4 1.x (Domibus and phase4 with their own configurations) | agreement, party types, `SubjectKeyIdentifier` and `IssuerSerial` key references; several payloads in a message when a network needs them | 4 |
 | Croatia, eRačun | signed but not encrypted; other agreement, SBDH values, SMP dialect; its certificates | 7, with the fiscalisation it is useless without |
 | Denmark, Nemhandel | XAdES in the SBDH, OIOUBL 2.1, MitID certificates | 7 |
 | United States, DBNAlliance | AES-256, XHE envelope, SMP 2.0 | 7, no duty |
