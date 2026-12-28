@@ -792,7 +792,7 @@ async fn whatever_happens_the_reports_match_what_has_arrived() {
             }
             3..=7 => {
                 let id = Uuid::parse_str(&id).unwrap();
-                fiscenvo_asp::pipeline::retry_with(&w.env.st, id, roll(3) == 0).await.unwrap();
+                fiscenvo_asp::pipeline::retry_with(&w.env.st, id, roll(3) == 0, "operator").await.unwrap();
             }
             8 if roll(4) == 0 => {
                 if w.cancel(&id).await.0 == 202 {
@@ -819,7 +819,7 @@ async fn whatever_happens_the_reports_match_what_has_arrived() {
         answers(None, Code::Accepted).await;
         if round % 5 == 4 {
             for id in sqlx::query_scalar(refused).fetch_all(&w.env.st.db).await.unwrap() {
-                fiscenvo_asp::pipeline::retry_with(&w.env.st, id, false).await.unwrap();
+                fiscenvo_asp::pipeline::retry_with(&w.env.st, id, false, "operator").await.unwrap();
             }
         }
         quiet = if w.env.count(open).await == 0 { quiet + 1 } else { 0 };

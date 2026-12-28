@@ -484,10 +484,8 @@ production companies only when the operator allowed it (`partners.production_all
 participants, never verify them: verification stays the operator's (`participant-verify`), because whoever holds a
 participant sends tax invoices and reports to the tax authority in that company's name, and the SML and SMP name us as its
 provider.
-Every change by a partner key, and by the operator's commands for partners, clients, keys and the verification of
-participants, is in `audit_log`, and so is every change and check of an end user's record; a partner webhook (the same signed
-delivery and retries as client webhooks, `webhook_events.partner_id`) tells it about keys, suspensions,
-participant verification and SML outcomes, and quota use.
+Every change by a partner key is in the audit log (below); a partner webhook (the same signed delivery and retries as client
+webhooks, `webhook_events.partner_id`) tells it about keys, suspensions, participant verification and SML outcomes, and quota use.
 
 **End users** ([OPERATIONS.md](OPERATIONS.md#who-your-end-users-are), `asp::end_user`): what the operator has to know of the company
 behind a participant (OpenPeppol Internal Regulations Part II, §3.3.1). `end_user_history` has a sealed row for every version of the
@@ -496,6 +494,25 @@ there, the last check and when the next is due, so lists and gauges open nothing
 transaction that takes somebody on (`participant-verify`, `participant-migrate-in`): it refuses an incomplete record, and a check
 that names no source. A change sets the check due and touches neither the status nor the network; those who were there before the
 register are due without ever having been checked.
+
+**The audit log** ([OPERATIONS.md](OPERATIONS.md#who-did-what), `asp::audit`) has an entry for each change by an
+operator command, under a name that `cli::actor` asks for in one place for all of them, by a partner key, and by a
+client's key. `partner::audit` writes it in the transaction that makes the change, and `audit::commit` ends that
+transaction: it locks the end of the chain (`audit_head`, one row), gives the entry its number and a MAC (HMAC-SHA256
+over the MAC before it, the number and every column, with a key derived from the current one of `ARCHIVE_KEYS`, whose id
+stands beside it) and commits. The lock is the last that a transaction takes, so nobody who holds it waits for anybody,
+and it is held for two statements and the COMMIT, never during a call to somebody else; whoever does not get it within
+ten seconds has changed nothing (`503`). A change takes about a millisecond longer for that (0.6 and 1.7 ms, median),
+and the whole cluster makes some 360 of them in a second, one after the other (`audit::sealed_changes_a_second`,
+PostgreSQL 18 on the same 8 vCPUs, busy with other work); 200 000 entries are checked in less than a second. Submitting,
+receiving and reporting documents writes no entry.
+
+The seals are in a table of their own, `audit_chain`, to which a trigger adds a row for each entry. So `audit_log`
+itself is never updated (another trigger refuses that), and a node of the release before, which knows nothing of all
+this, writes as it did. What it has written, or somebody by hand, is sealed by the next transaction that seals or by the
+leader's hourly housekeeping, and marked as sealed by another; `audit-verify` names those entries, since nobody can tell
+the two apart. The retention purge takes a piece from the beginning of the chain, once it has checked it, and leaves an
+entry with the last MAC that went: there the check begins from then on.
 
 **Sandbox accounts** ([SANDBOX.md](SANDBOX.md), `asp::sandbox`) are client companies with `clients.sandbox`, fixed
 when created (a trigger refuses a change). Their keys start `fasp_test_` and must match the account's kind. Their
@@ -707,7 +724,7 @@ row (an interrupted purge finishes on its next run); `fiscenvo-asp migrate` crea
   the months from then on are searched. Not partitioned, on purpose: `documents` (each has its own retention date,
   30 days for refused submissions; unique keys over all time: idempotency key, invoice UUID, SBDH ids),
   `as4_received` (duplicate detection needs `(peer, MessageId)` unique over all time; kept 400 days, purged in
-  batches by its index), `singleton_runs` (`(task, period)` fences the leader; small), `jobs` (the queue, updated in place).
+  batches by its index), `audit_log` and `audit_chain` (one chain; changes are few), `singleton_runs` (`(task, period)` fences the leader; small), `jobs` (the queue, updated in place).
   `crates/asp/tests/partitions.rs`: conversion of populated tables, rows in their month, months ahead, retention
   (a month holding a retained document's events stays), EXPLAIN: the hot queries use indexes and touch only their
   months.

@@ -16,7 +16,7 @@ The operator creates your account and an API key, or your software vendor does t
 must know its clients:
 
 ```sh
-fiscenvo-asp client-create "Falcon Trading L.L.C"            # → client id
+fiscenvo-asp client-create "Falcon Trading L.L.C"            # → client id (in production with --by "<operator's name>")
 fiscenvo-asp key-create <client-id>                          # → fasp_<id>_<secret>, shown once
 ```
 

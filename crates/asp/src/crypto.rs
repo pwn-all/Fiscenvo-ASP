@@ -65,6 +65,12 @@ impl Vault {
     pub fn current_key_id(&self) -> &str {
         &self.keys[0].0
     }
+
+    /// HMAC-SHA256 with a key for `purpose` alone, derived from the key `id` of the ring.
+    pub fn mac(&self, id: &str, purpose: &str, parts: &[&[u8]]) -> Result<[u8; 32], VaultError> {
+        let (_, key) = self.keys.iter().find(|(k, _)| k == id).ok_or(VaultError::UnknownKey)?;
+        Ok(hmac(&hmac(key, &[purpose.as_bytes()]), parts))
+    }
 }
 
 pub fn random_bytes<const N: usize>() -> [u8; N] {

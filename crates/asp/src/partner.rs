@@ -172,7 +172,8 @@ pub(crate) fn text(v: &str, what: &str, max: usize) -> ApiResult<String> {
     Ok(t.to_string())
 }
 
-/// Records an action (never a secret) in the caller's transaction.
+/// Records an action (never a secret) in the caller's transaction, which [`crate::audit::commit`] ends. `partner`:
+/// found by the client where there is one.
 pub async fn audit(
     conn: &mut sqlx::PgConnection,
     actor: &str,
@@ -183,7 +184,8 @@ pub async fn audit(
     detail: Value,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO audit_log (actor, partner_id, client_id, action, target, detail) VALUES ($1, $2, $3, $4, $5, $6)",
+        "INSERT INTO audit_log (actor, partner_id, client_id, action, target, detail)
+         VALUES ($1, coalesce($2, (SELECT partner_id FROM clients WHERE id = $3)), $3, $4, $5, $6)",
     )
     .bind(actor)
     .bind(partner)
@@ -278,7 +280,7 @@ async fn create_client(
         )));
     }
     let id = create_client_in(&mut tx, &name, sandbox, Some(p.partner_id), &p.actor()).await?;
-    tx.commit().await?;
+    crate::audit::commit(tx, &st).await?;
     let row = owned(&st, &p, &id.to_string()).await?;
     Ok((StatusCode::CREATED, Json(client_json(&row))).into_response())
 }
@@ -376,7 +378,7 @@ async fn update_client(
         json!({ "name": name }),
     )
     .await?;
-    tx.commit().await?;
+    crate::audit::commit(tx, &st).await?;
     Ok(Json(client_json(&owned(&st, &p, &id).await?)))
 }
 
@@ -400,7 +402,7 @@ async fn set_suspended_api(st: AppState, p: Partner, id: String, suspended: bool
         return Err(ApiError::forbidden("the operator suspended this client; only the operator reactivates it"));
     }
     set_suspended_in(&mut tx, &st, c.0, suspended, false, &p.actor()).await?;
-    tx.commit().await?;
+    crate::audit::commit(tx, &st).await?;
     st.wake.notify_one();
     Ok(Json(client_json(&owned(&st, &p, &id).await?)))
 }
@@ -571,7 +573,7 @@ async fn issue_key(
         return Err(too_many_keys());
     }
     let (key_id, key) = issue_key_in(&mut tx, &st, c.0, c.2, &scopes, label.as_deref(), &p.actor()).await?;
-    tx.commit().await?;
+    crate::audit::commit(tx, &st).await?;
     st.wake.notify_one();
     // The key is shown once; only its hash is stored.
     Ok((
@@ -657,7 +659,7 @@ async fn revoke_key(
     if revoke_key_in(&mut tx, &st, Some(c.0), &key_id, 0, &p.actor()).await?.is_none() {
         return Err(ApiError::not_found());
     }
-    tx.commit().await?;
+    crate::audit::commit(tx, &st).await?;
     st.wake.notify_one();
     Ok(StatusCode::NO_CONTENT)
 }
@@ -739,7 +741,7 @@ async fn rotate_key(
     let until =
         revoke_key_in(&mut tx, &st, Some(c.0), &key_id, grace, &p.actor()).await?.ok_or_else(ApiError::not_found)?;
     let (new_id, key) = issue_key_in(&mut tx, &st, c.0, c.2, &scopes, label.as_deref(), &p.actor()).await?;
-    tx.commit().await?;
+    crate::audit::commit(tx, &st).await?;
     st.wake.notify_one();
     Ok((
         StatusCode::CREATED,
@@ -787,7 +789,7 @@ async fn add_participant(
         end_user: b.end_user,
     };
     let evidence = b.evidence.as_ref();
-    let v = crate::api::create_participant(&st, c.0, c.2, np, evidence, &p.actor(), Some(p.partner_id)).await?;
+    let v = crate::api::create_participant(&st, c.0, c.2, np, evidence, &p.actor()).await?;
     Ok((StatusCode::CREATED, Json(v)).into_response())
 }
 
@@ -898,8 +900,9 @@ async fn set_webhook(
         .bind(sealed)
         .execute(&mut *tx)
         .await?;
-    audit(&mut tx, &p.actor(), Some(p.partner_id), None, "webhook.set", &url, json!({})).await?;
-    tx.commit().await?;
+    let host = crate::webhooks::host(&url);
+    audit(&mut tx, &p.actor(), Some(p.partner_id), None, "webhook.set", host, json!({})).await?;
+    crate::audit::commit(tx, &st).await?;
     Ok(Json(json!({ "url": url, "secret": secret })))
 }
 
@@ -911,7 +914,7 @@ async fn delete_webhook(State(st): State<AppState>, p: Partner) -> ApiResult<Sta
         .execute(&mut *tx)
         .await?;
     audit(&mut tx, &p.actor(), Some(p.partner_id), None, "webhook.delete", "", json!({})).await?;
-    tx.commit().await?;
+    crate::audit::commit(tx, &st).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -977,8 +980,6 @@ pub const CLI_COMMANDS: [&str; 15] = [
     "partner-show",
 ];
 
-const OPERATOR: &str = "operator";
-
 fn uuid(s: &str, what: &str) -> Result<Uuid, String> {
     Uuid::parse_str(s).map_err(|_| format!("{what} is a UUID"))
 }
@@ -1003,8 +1004,8 @@ fn scope_list(arg: Option<&String>, known: &[&str]) -> Result<Vec<String>, Strin
     Ok(scopes)
 }
 
-/// Runs one of [`CLI_COMMANDS`]; Ok is what to print (ids, a key shown once, listings).
-pub async fn cli(st: &AppState, cmd: &str, args: &[String]) -> Result<String, String> {
+/// Runs one of [`CLI_COMMANDS`] for `actor`; Ok is what to print (ids, a key shown once, listings).
+pub async fn cli(st: &AppState, cmd: &str, args: &[String], actor: &str) -> Result<String, String> {
     let e = |e: sqlx::Error| e.to_string();
     let mut tx = st.db.begin().await.map_err(e)?;
     let out = match (cmd, args) {
@@ -1015,11 +1016,11 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String]) -> Result<String, St
                 Some(_) => return Err("the account is sandbox or production".into()),
             };
             let partner = rest.get(1).map(|p| uuid(p, "partner id")).transpose()?;
-            create_client_in(&mut tx, name, sandbox, partner, OPERATOR).await.map_err(e)?.to_string()
+            create_client_in(&mut tx, name, sandbox, partner, actor).await.map_err(e)?.to_string()
         }
         ("client-suspend" | "client-reactivate", [id]) => {
             let suspend = cmd == "client-suspend";
-            if !set_suspended_in(&mut tx, st, uuid(id, "client id")?, suspend, true, OPERATOR).await.map_err(e)? {
+            if !set_suspended_in(&mut tx, st, uuid(id, "client id")?, suspend, true, actor).await.map_err(e)? {
                 return Err("no such client, or it is already so".into());
             }
             String::new()
@@ -1034,13 +1035,13 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String]) -> Result<String, St
                 .map_err(e)?;
             let (sandbox,) = sandbox.ok_or("no such client")?;
             // The key is shown once; only its hash is stored.
-            issue_key_in(&mut tx, st, client, sandbox, &scopes, rest.get(1).map(String::as_str), OPERATOR)
+            issue_key_in(&mut tx, st, client, sandbox, &scopes, rest.get(1).map(String::as_str), actor)
                 .await
                 .map_err(e)?
                 .1
         }
         ("key-revoke", [key_id]) => {
-            if revoke_key_in(&mut tx, st, None, key_id, 0, OPERATOR).await.map_err(e)?.is_none() {
+            if revoke_key_in(&mut tx, st, None, key_id, 0, actor).await.map_err(e)?.is_none() {
                 return Err("no such active key".into());
             }
             String::new()
@@ -1054,7 +1055,7 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String]) -> Result<String, St
                 .execute(&mut *tx)
                 .await
                 .map_err(e)?;
-            audit(&mut tx, OPERATOR, Some(id), None, "partner.create", &id.to_string(), json!({ "name": name }))
+            audit(&mut tx, actor, Some(id), None, "partner.create", &id.to_string(), json!({ "name": name }))
                 .await
                 .map_err(e)?;
             id.to_string()
@@ -1134,7 +1135,7 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String]) -> Result<String, St
                 detail["keys_narrowed"] = json!(narrowed);
             }
             let action = format!("partner.set.{what}");
-            audit(&mut tx, OPERATOR, Some(id), None, &action, &id.to_string(), detail).await.map_err(e)?;
+            audit(&mut tx, actor, Some(id), None, &action, &id.to_string(), detail).await.map_err(e)?;
             String::new()
         }
         ("partner-key-create", [partner, rest @ ..]) => {
@@ -1153,7 +1154,7 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String]) -> Result<String, St
                     sqlx::Error::Database(d) if d.is_foreign_key_violation() => "no such partner".to_string(),
                     err => err.to_string(),
                 })?;
-            audit(&mut tx, OPERATOR, Some(partner), None, "partner_key.create", &key_id, json!({ "scopes": scopes }))
+            audit(&mut tx, actor, Some(partner), None, "partner_key.create", &key_id, json!({ "scopes": scopes }))
                 .await
                 .map_err(e)?;
             key
@@ -1167,33 +1168,12 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String]) -> Result<String, St
             .await
             .map_err(e)?;
             let (partner,) = row.ok_or("no such active partner key")?;
-            audit(&mut tx, OPERATOR, Some(partner), None, "partner_key.revoke", key_id, json!({})).await.map_err(e)?;
+            audit(&mut tx, actor, Some(partner), None, "partner_key.revoke", key_id, json!({})).await.map_err(e)?;
             String::new()
         }
         ("partner-audit", [partner, rest @ ..]) => {
-            let n: i64 = rest.first().map(|n| n.parse().map_err(|_| "count is a number")).transpose()?.unwrap_or(50);
-            let rows: Vec<(time::OffsetDateTime, String, Option<Uuid>, String, Option<String>, Option<Value>)> =
-                sqlx::query_as(
-                    "SELECT at, actor, client_id, action, target, detail FROM audit_log WHERE partner_id = $1
-                      ORDER BY at DESC, id DESC LIMIT $2",
-                )
-                .bind(uuid(partner, "partner id")?)
-                .bind(n.clamp(1, 10_000))
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(e)?;
-            rows.iter()
-                .map(|(at, actor, client, action, target, detail)| {
-                    let client = client.map(|c| c.to_string()).unwrap_or_else(|| "-".into());
-                    let detail = detail.as_ref().map(Value::to_string).unwrap_or_default();
-                    format!(
-                        "{}\t{actor}\t{client}\t{action}\t{}\t{detail}",
-                        crate::rfc3339(*at),
-                        target.as_deref().unwrap_or("")
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
+            drop(tx);
+            return crate::audit::list(st, "partner", partner, rest.first()).await;
         }
         ("participant-pending", []) => {
             let rows: Vec<(Uuid, String, String, Uuid, String, Option<Uuid>, Option<Vec<u8>>, time::OffsetDateTime, String, Vec<String>, Option<String>, Vec<String>)> =
@@ -1224,12 +1204,12 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String]) -> Result<String, St
                 .join("\n")
         }
         ("participant-reject", [id, reason @ ..]) if !reason.is_empty() => {
-            let reason = reason.join(" ");
+            let (id, reason) = (uuid(id, "participant id")?, reason.join(" "));
             let row: Option<(Uuid, String)> = sqlx::query_as(
                 "UPDATE participants SET status = 'deleted', status_detail = $2, updated_at = now()
                   WHERE id = $1 AND status = 'unverified' RETURNING client_id, value",
             )
-            .bind(uuid(id, "participant id")?)
+            .bind(id)
             .bind(format!("refused by the operator: {reason}"))
             .fetch_optional(&mut *tx)
             .await
@@ -1237,7 +1217,7 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String]) -> Result<String, St
             let (client, value) = row.ok_or("no unverified participant with this id")?;
             let partner = partner_of(&mut tx, client).await.map_err(e)?;
             let detail = json!({ "participant_id": id, "identifier": value, "reason": reason });
-            audit(&mut tx, OPERATOR, partner, Some(client), "participant.reject", id, detail.clone())
+            audit(&mut tx, actor, partner, Some(client), "participant.reject", &id.to_string(), detail.clone())
                 .await
                 .map_err(e)?;
             crate::webhooks::emit_partner_in(&mut tx, st, client, "participant.rejected", detail).await.map_err(e)?;
@@ -1245,11 +1225,13 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String]) -> Result<String, St
         }
         ("sandbox-cleanup", []) => {
             drop(tx);
-            return crate::sandbox::cleanup(st).await.map(|n| format!("{n} sandbox documents removed")).map_err(e);
+            let cleanup = async { crate::sandbox::cleanup(st).await.map_err(e) };
+            let n = crate::audit::outside(st, actor, None, "sandbox.cleanup", "", json!({}), cleanup).await?;
+            return Ok(format!("{n} sandbox documents removed"));
         }
         _ => return Err(format!("usage:{CLI_USAGE}")),
     };
-    tx.commit().await.map_err(e)?;
+    crate::audit::commit(tx, st).await.map_err(e)?;
     st.wake.notify_one();
     Ok(out)
 }

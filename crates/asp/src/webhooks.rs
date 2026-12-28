@@ -24,6 +24,11 @@ pub fn check_url(url: &str, allow_private: bool) -> Result<String, String> {
     Ok(u.to_string())
 }
 
+/// Where a checked URL goes, for the audit log: what comes after the host may be a secret of the receiver.
+pub(crate) fn host(url: &str) -> &str {
+    url.match_indices('/').nth(2).map_or(url, |(end, _)| &url[..end])
+}
+
 /// Stores an event and schedules its delivery (only when the client has a webhook), in the caller's
 /// transaction.
 pub async fn emit_in(

@@ -33,7 +33,7 @@ fn complete() -> Value {
 }
 
 async fn production(schema: &str) -> Option<Env> {
-    setup_with(schema, |c| c.stage = Stage::Production).await
+    setup_with(schema, |c| (c.stage, c.operator) = (Stage::Production, Some("Omar Said".into()))).await
 }
 
 async fn command(env: &Env, cmd: &str, args: &[&str]) -> Result<(), String> {
@@ -42,7 +42,9 @@ async fn command(env: &Env, cmd: &str, args: &[&str]) -> Result<(), String> {
 
 /// What a command of the register prints.
 async fn said(env: &Env, cmd: &str, args: &[&str]) -> Result<String, String> {
-    fiscenvo_asp::end_user::cli(&env.st, cmd, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>()).await
+    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let (actor, args) = fiscenvo_asp::cli::actor(&env.st, cmd, &args)?;
+    fiscenvo_asp::end_user::cli(&env.st, cmd, &args, &actor).await
 }
 
 async fn change(env: &Env, key: &str, id: &str, body: Value) -> (u16, Value) {
@@ -119,6 +121,7 @@ async fn in_production_nobody_is_published_before_the_record_is_complete_and_che
     assert_eq!(
         entries,
         [
+            (key_id.as_str(), "participant.submit"),
             (key_id.as_str(), "end_user.change"),
             (key_id.as_str(), "end_user.change"),
             (by, "end_user.check"),
@@ -500,7 +503,7 @@ async fn the_operator_enters_a_record_from_a_file() {
         (json!({ "adress": {} }).to_string(), &[][..], "unknown field `adress`"),
         (json!({ "agreement_date": "soon" }).to_string(), &[], "end_user.agreement_date must be a day"),
         // It would look as if a check had been recorded.
-        ("{}".into(), &["--against", "EmaraTax"], "\"--against\" is no option of this command"),
+        ("{}".into(), &["--against", "EmaraTax"], "usage:"),
     ] {
         let e = enter(body, options).await.unwrap_err();
         assert!(e.contains(mentions), "{e}");

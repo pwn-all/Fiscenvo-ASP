@@ -652,8 +652,8 @@ async fn cancel(
     if !(1..=300).contains(&reason.chars().count()) || reason.chars().any(char::is_control) {
         return Err(ApiError::bad_request("reason is required: 1 to 300 characters, no control characters"));
     }
-    if !pipeline::cancel(&st, c.client_id, id, reason).await? {
-        crate::myinvois::request_cancel(&st, c.client_id, id, reason).await?;
+    if !pipeline::cancel(&st, c.client_id, id, reason, &c.actor()).await? {
+        crate::myinvois::request_cancel(&st, c.client_id, id, reason, &c.actor()).await?;
     }
     Ok((StatusCode::ACCEPTED, Json(pipeline::view(&st, c.client_id, id, false).await?)).into_response())
 }
@@ -702,7 +702,7 @@ async fn add_participant(
     JsonBody(p): JsonBody<NewParticipant>,
 ) -> ApiResult<Response> {
     c.require("participants:write")?;
-    let v = create_participant(&st, c.client_id, c.sandbox, p, None, &c.actor(), None).await?;
+    let v = create_participant(&st, c.client_id, c.sandbox, p, None, &c.actor()).await?;
     Ok((StatusCode::CREATED, Json(v)).into_response())
 }
 
@@ -808,8 +808,8 @@ pub(crate) fn tax_id(
 }
 
 /// A participant claim (`POST /v1/participants`, and a partner's for its client): unverified until the operator
-/// verifies it; a sandbox account's participant is usable at once and never published. `evidence` is sealed. A
-/// partner's claim is audited in the same transaction. `actor`: whose key it was, as the audit log names it.
+/// verifies it; a sandbox account's participant is usable at once and never published. `evidence` is sealed. The claim
+/// is audited in the same transaction. `actor`: whose key it was, as the audit log names it.
 pub(crate) async fn create_participant(
     st: &AppState,
     client: Uuid,
@@ -817,7 +817,6 @@ pub(crate) async fn create_participant(
     p: NewParticipant,
     evidence: Option<&Value>,
     actor: &str,
-    partner: Option<Uuid>,
 ) -> ApiResult<Value> {
     let value = p.identifier.trim().to_string();
     let foreign = !ubl::is_uae(&value);
@@ -902,15 +901,12 @@ pub(crate) async fn create_participant(
         }
         Err(e) => return Err(e.into()),
     }
-    if partner.is_some() {
-        let detail = json!({ "identifier": value, "evidence": evidence.is_some() });
-        crate::partner::audit(&mut tx, actor, partner, Some(client), "participant.submit", &id.to_string(), detail)
-            .await?;
-    }
+    let detail = json!({ "identifier": value, "evidence": evidence.is_some() });
+    crate::partner::audit(&mut tx, actor, None, Some(client), "participant.submit", &id.to_string(), detail).await?;
     if let Some(end_user) = &p.end_user {
         crate::end_user::change_in(&mut tx, st, id, Some(client), end_user, actor).await?;
     }
-    tx.commit().await?;
+    crate::audit::commit(tx, st).await?;
     one_participant(st, client, id).await
 }
 
@@ -966,7 +962,7 @@ pub(crate) async fn change_end_user_of(
 ) -> ApiResult<Value> {
     let mut tx = st.db.begin().await?;
     crate::end_user::change_in(&mut tx, st, participant, Some(client), given, actor).await?;
-    tx.commit().await?;
+    crate::audit::commit(tx, st).await?;
     one_participant(st, client, participant).await
 }
 
@@ -977,23 +973,24 @@ async fn remove_participant(State(st): State<AppState>, c: Caller, Path(id): Pat
     // deregistered once, its job queued in the same transaction (a participant left `deleting` without one would
     // never be deregistered).
     let mut tx = st.db.begin().await?;
-    let to: Option<(String,)> = sqlx::query_as(
+    let to: Option<(String, String)> = sqlx::query_as(
         "UPDATE participants SET status = CASE WHEN status IN ('unverified', 'sandbox') THEN 'deleted' ELSE 'deleting' END, updated_at = now()
-         WHERE id = $1 AND client_id = $2 AND status NOT IN ('deleted', 'deleting') RETURNING status",
+         WHERE id = $1 AND client_id = $2 AND status NOT IN ('deleted', 'deleting') RETURNING status, value",
     )
     .bind(id)
     .bind(c.client_id)
     .fetch_optional(&mut *tx)
     .await?;
-    let answer = match to {
-        None => return Err(ApiError::not_found()),
-        Some((s,)) if s == "deleted" => StatusCode::NO_CONTENT,
-        Some(_) => {
-            pipeline::enqueue_in(&mut tx, pipeline::JOB_SMP_DELETE, id, 0).await?;
-            StatusCode::ACCEPTED
-        }
+    let (status, value) = to.ok_or_else(ApiError::not_found)?;
+    let answer = if status == "deleted" {
+        StatusCode::NO_CONTENT
+    } else {
+        pipeline::enqueue_in(&mut tx, pipeline::JOB_SMP_DELETE, id, 0).await?;
+        StatusCode::ACCEPTED
     };
-    tx.commit().await?;
+    let (client, detail) = (Some(c.client_id), json!({ "identifier": value }));
+    crate::partner::audit(&mut tx, &c.actor(), None, client, "participant.remove", &id.to_string(), detail).await?;
+    crate::audit::commit(tx, &st).await?;
     st.wake.notify_one();
     Ok(answer)
 }
@@ -1089,21 +1086,28 @@ async fn set_webhook(State(st): State<AppState>, c: Caller, JsonBody(w): JsonBod
     let url = crate::webhooks::check_url(&w.url, st.cfg.allow_private_network).map_err(ApiError::bad_request)?;
     let secret = format!("whsec_{}", crate::crypto::hex(&crate::crypto::random_bytes::<32>()));
     let sealed = st.vault.seal(&format!("client:{}:webhook", c.client_id), secret.as_bytes());
+    let mut tx = st.db.begin().await?;
     sqlx::query("UPDATE clients SET webhook_url = $2, webhook_secret = $3 WHERE id = $1")
         .bind(c.client_id)
         .bind(&url)
         .bind(sealed)
-        .execute(&st.db)
+        .execute(&mut *tx)
         .await?;
+    let host = crate::webhooks::host(&url);
+    crate::partner::audit(&mut tx, &c.actor(), None, Some(c.client_id), "webhook.set", host, json!({})).await?;
+    crate::audit::commit(tx, &st).await?;
     Ok(Json(json!({ "url": url, "secret": secret })))
 }
 
 async fn delete_webhook(State(st): State<AppState>, c: Caller) -> ApiResult<StatusCode> {
     c.require("webhooks:write")?;
+    let mut tx = st.db.begin().await?;
     sqlx::query("UPDATE clients SET webhook_url = NULL, webhook_secret = NULL WHERE id = $1")
         .bind(c.client_id)
-        .execute(&st.db)
+        .execute(&mut *tx)
         .await?;
+    crate::partner::audit(&mut tx, &c.actor(), None, Some(c.client_id), "webhook.delete", "", json!({})).await?;
+    crate::audit::commit(tx, &st).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

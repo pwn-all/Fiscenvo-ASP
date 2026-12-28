@@ -1345,6 +1345,9 @@ async fn a_validated_document_can_be_cancelled() {
     env.until("cancelled", async || env.doc(&key, id).await["clearance"]["state"] == "cancelled").await;
     let (code, v) = cancel(id, "again").await;
     assert_eq!(code, 409, "{v}");
+    let recorded = "SELECT count(*) FROM audit_log WHERE action = 'document.cancel'";
+    let recorded = format!("{recorded} AND target = '{id}' AND actor = 'key:{}'", &key[5..17]);
+    assert_eq!(env.count(&recorded).await, 2, "whose key asked, of those that were taken");
     assert_eq!(cancel(&Uuid::new_v4().to_string(), "r").await.0, 404);
     // Cancelled in the taxpayer's portal before we saw it valid: over, and no repeat sends it.
     irbm.lock().unwrap().script = ["Cancelled"].into();

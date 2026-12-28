@@ -728,7 +728,13 @@ async fn cancel(client: &Client<'_>, job: &Job, row: &Row, reason: &[u8]) -> Res
 
 /// The client's request to cancel a validated document. Whether it still can (72 hours, no notes against it) is
 /// MyInvois's answer, which comes as an event.
-pub async fn request_cancel(st: &AppState, client: Uuid, id: Uuid, reason: &str) -> crate::error::ApiResult<()> {
+pub async fn request_cancel(
+    st: &AppState,
+    client: Uuid,
+    id: Uuid,
+    reason: &str,
+    actor: &str,
+) -> crate::error::ApiResult<()> {
     use crate::error::ApiError;
     let mut tx = st.db.begin().await?;
     let state: Option<(Option<String>, bool, String)> = sqlx::query_as(
@@ -767,7 +773,9 @@ pub async fn request_cancel(st: &AppState, client: Uuid, id: Uuid, reason: &str)
         return Err(ApiError::conflict("the cancellation was already requested"));
     }
     pipeline::enqueue_in(&mut tx, pipeline::JOB_CLEAR, id, 0).await?;
-    tx.commit().await?;
+    let detail = serde_json::json!({ "authority": "MyInvois" });
+    crate::partner::audit(&mut tx, actor, None, Some(client), "document.cancel", &id.to_string(), detail).await?;
+    crate::audit::commit(tx, st).await?;
     st.wake.notify_one();
     Ok(())
 }

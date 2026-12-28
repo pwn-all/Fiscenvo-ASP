@@ -163,9 +163,7 @@ pub async fn refuse(st: &AppState, client: Uuid) -> ApiError {
         if first {
             let data = json!({ "quota": quota, "window_hours": 24 });
             crate::webhooks::emit_partner_in(&mut tx, st, client, "quota.reached", data).await?;
-        }
-        tx.commit().await?;
-        if first {
+            crate::audit::commit(tx, st).await?;
             st.wake.notify_one();
         }
         Ok::<_, sqlx::Error>(())

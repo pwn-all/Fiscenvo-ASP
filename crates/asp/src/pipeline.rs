@@ -295,12 +295,18 @@ struct RetryRow {
 }
 
 pub async fn retry(st: &AppState, id: Uuid) -> Result<Vec<&'static str>, RetryError> {
-    Ok(retry_with(st, id, false).await?.queued)
+    Ok(retry_with(st, id, false, "operator").await?.queued)
 }
 
 /// `confirm_c5_missing`: corner 5 never answered and has no such report. Not in Oman, where a report without an answer
-/// must not be sent again (SA 1.0.5 §5.6, §6.6): there the authority repeats its answer.
-pub async fn retry_with(st: &AppState, id: Uuid, confirm_c5_missing: bool) -> Result<RetryOutcome, RetryError> {
+/// must not be sent again (SA 1.0.5 §5.6, §6.6): there the authority repeats its answer. `actor`: who asks for it, as
+/// the audit log names them.
+pub async fn retry_with(
+    st: &AppState,
+    id: Uuid,
+    confirm_c5_missing: bool,
+    actor: &str,
+) -> Result<RetryOutcome, RetryError> {
     let mut tx = st.db.begin().await?;
     let mls_deadline_secs = st.cfg.cluster.mls_deadline.as_secs_f64();
     // Jobs before their document, as the workers lock them; not IRAS's, which `replace_refused_in` closes with the document
@@ -653,7 +659,11 @@ pub async fn retry_with(st: &AppState, id: Uuid, confirm_c5_missing: bool) -> Re
         event_in(&mut tx, st, id, "fta_pending", &now, Some(reason)).await?;
         queued.push(JOB_REPORT_WITHDRAW.0);
     }
-    tx.commit().await?;
+    if !queued.is_empty() {
+        let detail = json!({ "queued": queued, "confirm_c5_missing": confirm_c5_missing });
+        crate::partner::audit(&mut tx, actor, None, Some(client_id), "document.retry", &id.to_string(), detail).await?;
+    }
+    crate::audit::commit(tx, st).await?;
     st.wake.notify_one();
     Ok(RetryOutcome {
         needs_c5_confirmation: queued.is_empty() && overdue_needs_confirm,
@@ -1796,7 +1806,7 @@ struct Cancellable {
 /// The client gives up a document that has a report and did not reach its receiver: refused, with a report that stands; not
 /// delivered so far, or not for good; or, where the authority allows it, delivered without the receiver's status message in
 /// time (`Authority::cancels_unanswered`). It is not sent any more, and its report is taken back. False: no such document.
-pub async fn cancel(st: &AppState, client: Uuid, id: Uuid, reason: &str) -> ApiResult<bool> {
+pub async fn cancel(st: &AppState, client: Uuid, id: Uuid, reason: &str, actor: &str) -> ApiResult<bool> {
     let mut tx = st.db.begin().await?;
     // Its job before the document, as the workers lock them.
     let sending: Option<bool> = sqlx::query_scalar(
@@ -1870,7 +1880,9 @@ pub async fn cancel(st: &AppState, client: Uuid, id: Uuid, reason: &str) -> ApiR
     if !unreported {
         request_withdrawal_in(&mut tx, st, id).await?;
     }
-    tx.commit().await?;
+    // (The reason is the client's own words: sealed, in the document's events.)
+    crate::partner::audit(&mut tx, actor, None, Some(client), "document.cancel", &id.to_string(), json!({})).await?;
+    crate::audit::commit(tx, st).await?;
     st.wake.notify_one();
     Ok(true)
 }

@@ -284,6 +284,7 @@ pub fn config(ap_cert: &str, ap_key: &str, as4_endpoint: &str, directory_path: &
             transmission_deadline_days: 10_000,
             ..Default::default()
         },
+        operator: None,
     }
 }
 
@@ -662,7 +663,7 @@ pub const PARTNER_ALL: &[&str] = &["clients:read", "clients:write", "keys:write"
 /// An operator command (`fiscenvo-asp <cmd> <args>`, the partner and account ones); its output.
 pub async fn op(env: &Env, cmd: &str, args: &[&str]) -> String {
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    fiscenvo_asp::partner::cli(&env.st, cmd, &args).await.unwrap_or_else(|e| panic!("{cmd}: {e}"))
+    fiscenvo_asp::partner::cli(&env.st, cmd, &args, "operator").await.unwrap_or_else(|e| panic!("{cmd}: {e}"))
 }
 
 /// The fixture invoice to `receiver` (a participant id) with a fresh UUID and number `n`.

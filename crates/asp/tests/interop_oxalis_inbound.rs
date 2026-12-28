@@ -85,6 +85,7 @@ async fn oxalis_sends_to_our_access_point() {
         pint_versions: fiscenvo_asp::pint::VERSIONS.to_vec(),
         edelivery: vec![],
         cluster: Default::default(),
+        operator: None,
     };
     let st = AppState::with_pool(cfg, pool).unwrap();
     let client = Uuid::new_v4();
