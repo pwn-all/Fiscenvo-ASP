@@ -45,7 +45,7 @@ flowchart LR
 | Transport | Peppol AS4 Profile 2.0.3, 2024-04-22, on CEF eDelivery AS4 1.14 ([spec](https://docs.peppol.eu/edelivery/as4/specification/), [eDEC index](https://docs.peppol.eu/edelivery/)) | `peppol::as4`, `dsig`, `xenc`, `mime` |
 | Transport outside Peppol | European Commission [eDelivery AS4 1.15/1.16](https://ec.europa.eu/digital-building-blocks/sites/spaces/DIGITAL/pages/943227070/eDelivery+AS4+-+1.16), common profile with the four corner enhancement, one-way push, one payload ([CONFIGURATION.md](CONFIGURATION.md#edelivery-partners-outside-peppol)) | `peppol::as4::Pmode`, `asp::edelivery` |
 | Envelope | [Peppol Business Message Envelope (SBDH) 2.0.2](https://docs.peppol.eu/edelivery/) (2026-07-02), with `COUNTRY_C1`, `MLS_TO`, `MLS_TYPE` | `peppol::sbdh`, `asp::pipeline` |
-| Discovery | [Peppol SMP 1.4.0, SML 1.3.0, Policy for use of Identifiers 4.4.0, OpenPeppol SPIS 1.0.0](https://docs.peppol.eu/edelivery/) (BDXL U-NAPTR, SHA-256 + base32 names; PINT: `peppol-doctype-wildcard`), [eDEC Code Lists 9.8](https://docs.peppol.eu/edelivery/codelists/) (2026-11-26) | `peppol::smp`, `asp::transport`, `asp::ap` |
+| Discovery | [Peppol SMP 1.4.0, SML 1.3.0, Policy for use of Identifiers 4.4.0, OpenPeppol SPIS 1.0.0](https://docs.peppol.eu/edelivery/) (BDXL U-NAPTR, SHA-256 + base32 names; PINT: `peppol-doctype-wildcard`), [eDEC Code Lists 9.8](https://docs.peppol.eu/edelivery/codelists/) (2026-11-26); an SMP's redirect is followed once (SMP 1.4.0, §4.3) | `peppol::smp`, `asp::transport`, `asp::ap` |
 | PKI | Peppol PKI G3 (RSA-2048, SHA-256), chain to the AP or SMP CA; revocation by OCSP (RFC 6960) and CRL | `peppol::pki`, `peppol::ocsp`, `asp::revocation` |
 | Delivery status | [Peppol MLS 1.1.0, Peppol Network Policy 1.0.0, and SPOG on MLS 1.0.0](https://docs.peppol.eu/edelivery/) (2026-07-02) | `peppol::mls`, `asp::ap`, `asp::jobs` |
 | Network reporting | [Peppol TSR 1.0, EUSR 1.1, Peppol Reporting SPOG 1.0.2, and SPOG on MLS 1.0.0 §10](https://docs.peppol.eu/edelivery/) (to `9925:be0848934496`, monthly) | `peppol::reporting`, `asp::peppol_reporting` |
@@ -102,7 +102,9 @@ It implements no cryptographic primitive and no certificate arithmetic; those co
   eb:Messaging digests → `From` PartyId = signer's CN, `To` = us → decrypt → attachment digest → decompress. The same at
   `/edelivery/as4`, with the partner's configured certificate and party ids in place of the CA and the CN. A stranger's
   refusal is answered unsigned (no RSA work for unauthenticated callers). SMP answers: signer under the
-  Peppol SMP CA → SignatureValue → digest of the whole document, off the async runtime. The receipt must be signed by
+  Peppol SMP CA → SignatureValue → digest of the whole document, off the async runtime. A redirect too, before the
+  address in it is asked; there only the SMP whose certificate it names may answer, and not with another redirect.
+  The receipt must be signed by
   the certificate the receiver's SMP published; a signed ebMS error counts as final only when it refers to the
   message we sent.
 * **Resource limits.** Body size limits on every listener; concurrent requests and time per request limited per
@@ -129,10 +131,10 @@ It implements no cryptographic primitive and no certificate arithmetic; those co
   a process; at most 16 MIME parts, each with 64 KiB of headers; signed SMP answers cached ten minutes; archive exports
   streamed.
 * **No server-side request forgery.** Every outbound call to an address someone else chose (SMP and AS4 endpoints
-  from DNS and SMP answers, CRL distribution points, webhook URLs, the SML) uses one client whose resolver drops
+  from DNS and SMP answers, redirects among them, CRL distribution points, webhook URLs, the SML) uses one client whose resolver drops
   non-public addresses at connection time, and literal-IP URLs are checked before the call (IPv4 and IPv6, IPv6 as
   an allow-list of global unicast, including addresses embedded in NAT64 and 6to4); no credentials in URLs; no
-  redirects; never through a proxy from the environment (a proxy would resolve the target itself). A peer certificate's CRL URLs are
+  HTTP redirects; never through a proxy from the environment (a proxy would resolve the target itself). A peer certificate's CRL URLs are
   fetched only after the certificate chained to a Peppol CA, and the peer only learns "not trusted", never why.
 * **Revocation without self-inflicted outages.** OCSP first, the CRL as fallback (`PEPPOL_REVOCATION_METHODS`):
   the first method with an answer decides, and "revoked" is final whichever says it (nothing is sent to such a
@@ -691,7 +693,7 @@ row (an interrupted purge finishes on its next run); `fiscenvo-asp migrate` crea
 
 ### Caches
 
-Outbound SMP lookups (the receiver's signed answer, `SMP_LOOKUP_CACHE_SECS`), OCSP answers and CRLs (until their
+Outbound SMP lookups (the receiver's signed answer, with the redirect that led to it, `SMP_LOOKUP_CACHE_SECS`), OCSP answers and CRLs (until their
 `nextUpdate`), MyInvois's access tokens (sealed) and our own signed SMP answers are cached in two levels: each replica's memory with a time to live,
 in front of a table every replica shares. A missing or expired key is fetched once at a time per replica (single
 flight; when that fetch fails, those that waited for it get its failure), so a burst of messages to one receiver is one

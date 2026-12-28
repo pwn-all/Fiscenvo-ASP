@@ -1199,8 +1199,9 @@ paths:
 
         Answers come from caches of the receiver's SMP for `SMP_LOOKUP_CACHE_SECS` (also while that SMP cannot be
         reached); before answering "not reachable" the SMP is asked again. The verdict is signed by the receiver's
-        SMP and checked by the service; the other details are as that SMP lists them. In the sandbox the lookup is
-        simulated: every identifier is reachable except `0235:1999999901` (`sandbox` is `true`).
+        SMP, or by the one to which it redirects this document type, and checked by the service; the other details are
+        as the receiver's SMP lists them. In the sandbox the lookup is simulated: every identifier is reachable except
+        `0235:1999999901` (`sandbox` is `true`).
       security:
         - clientKey: [participants:read]
         - sandboxKey: [participants:read]
@@ -3597,7 +3598,7 @@ components:
           description: The document type identifier looked up.
         smp:
           type: string
-          description: Through the Peppol SML only; the SMP the SML names.
+          description: Through the Peppol SML only; the SMP the SML names. It may redirect to another for the `endpoint`.
         document_types:
           type: array
           description: Through the Peppol SML only; every document type the receiver registered there.

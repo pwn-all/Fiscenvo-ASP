@@ -404,6 +404,11 @@ fn sbdh_smp_and_mls_readers_never_panic() {
     );
     let proc_ = Id::new("cenbii-procid-ubl", "urn:peppol:bis:billing");
     let group = smp::service_group_xml("https://smp.example", &p, std::slice::from_ref(&d));
+    let redirect = format!(
+        "<ServiceMetadata xmlns=\"{}\"><Redirect href=\"https://there\"><CertificateUID>CN=x</CertificateUID></Redirect></ServiceMetadata>",
+        smp::SMP_NS
+    );
+    let redirect = smp::sign(&f.peer, &redirect);
     runner(400)
         .run(&edits(), |e| {
             let sbd = String::from_utf8_lossy(&mutate(f.sbd.as_bytes(), &e)).into_owned();
@@ -414,6 +419,11 @@ fn sbdh_smp_and_mls_readers_never_panic() {
             });
             if let Ok(ep) = r {
                 assert_eq!(ep.url, "https://ap", "only the signed endpoint is ever returned");
+            }
+            let elsewhere = String::from_utf8_lossy(&mutate(redirect.as_bytes(), &e)).into_owned();
+            let r = bounded("redirect", elsewhere.len(), || smp::read_redirect(&elsewhere, &|_| Ok(())));
+            if let Ok(Some(to)) = r {
+                assert_eq!((&*to.href, &*to.certificate_uid), ("https://there", "CN=x"), "only what was signed");
             }
             let g = String::from_utf8_lossy(&mutate(group.as_bytes(), &e)).into_owned();
             let _ = bounded("service group", g.len(), || smp::service_group_doctypes(&g));

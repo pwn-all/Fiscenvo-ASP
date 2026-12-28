@@ -111,6 +111,11 @@ fn main() {
         &f.receiver.cert,
     );
     put("smp", "signed", signed.as_bytes());
+    let redirect = format!(
+        "<ServiceMetadata xmlns=\"{}\"><Redirect href=\"https://other.test/x\"><CertificateUID>CN=x</CertificateUID></Redirect></ServiceMetadata>",
+        peppol::smp::SMP_NS
+    );
+    put("smp", "redirect", peppol::smp::sign(&f.receiver, &redirect).as_bytes());
     put("smp", "naptr", b"!^.*$!https://smp.test/!");
     put("xml", "smp-signed", signed.as_bytes());
     // Certificates and OCSP.

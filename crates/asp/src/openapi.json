@@ -3006,7 +3006,7 @@
             "type": "boolean"
           },
           "smp": {
-            "description": "Through the Peppol SML only; the SMP the SML names.",
+            "description": "Through the Peppol SML only; the SMP the SML names. It may redirect to another for the `endpoint`.",
             "type": "string"
           }
         },
@@ -5168,7 +5168,7 @@
     },
     "/v1/lookup": {
       "get": {
-        "description": "The verdict a sending job would reach: the receiver's endpoint for this document type, and its\ncertificate valid, issued by the Peppol CA and not revoked. Through the Peppol SML the answer adds `smp`\n(the SMP the SML names) and `document_types` (every document type the receiver registered there). It says\nnothing of the operator's eDelivery partners: a document for one of their participants goes to the partner.\n\nAnswers come from caches of the receiver's SMP for `SMP_LOOKUP_CACHE_SECS` (also while that SMP cannot be\nreached); before answering \"not reachable\" the SMP is asked again. The verdict is signed by the receiver's\nSMP and checked by the service; the other details are as that SMP lists them. In the sandbox the lookup is\nsimulated: every identifier is reachable except `0235:1999999901` (`sandbox` is `true`).\n",
+        "description": "The verdict a sending job would reach: the receiver's endpoint for this document type, and its\ncertificate valid, issued by the Peppol CA and not revoked. Through the Peppol SML the answer adds `smp`\n(the SMP the SML names) and `document_types` (every document type the receiver registered there). It says\nnothing of the operator's eDelivery partners: a document for one of their participants goes to the partner.\n\nAnswers come from caches of the receiver's SMP for `SMP_LOOKUP_CACHE_SECS` (also while that SMP cannot be\nreached); before answering \"not reachable\" the SMP is asked again. The verdict is signed by the receiver's\nSMP, or by the one to which it redirects this document type, and checked by the service; the other details are\nas the receiver's SMP lists them. In the sandbox the lookup is simulated: every identifier is reachable except\n`0235:1999999901` (`sandbox` is `true`).\n",
         "operationId": "lookupParticipant",
         "parameters": [
           {
