@@ -170,7 +170,7 @@ own certificate and key with a partner, where it is not the access point's.
 
 ```sh
 ASP_PROD_ENV_FILE=/etc/fiscenvo-asp/asp.env ASP_SECRETS_DIR=/etc/fiscenvo-asp/secrets \
-  ASP_IMAGE=registry/fiscenvo-asp:2.0.0 docker compose --profile prod up -d
+  ASP_IMAGE=registry/fiscenvo-asp:2.0.1 docker compose --profile prod up -d
 ```
 
 ## Kubernetes
