@@ -159,6 +159,29 @@ pub async fn schedule_in(tx: &mut sqlx::PgConnection, receiver: &str) -> Result<
     Ok(fresh)
 }
 
+/// The envelope of a report to `receiver`, by the name of its root element; None when that is neither of the two.
+pub(crate) fn envelope(st: &AppState, root: &str, receiver: &str, instance_id: String) -> Option<Header> {
+    let (document_type, standard, type_version) = match root {
+        "TransactionStatisticsReport" => (reporting::tsr_document_type(), reporting::TSR_NS, "1.0"),
+        "EndUserStatisticsReport" => (reporting::eusr_document_type(), reporting::EUSR_NS, "1.1"),
+        _ => return None,
+    };
+    Some(Header {
+        sender: Id::participant(&format!("0242:{}", st.spid)),
+        receiver: Id::participant(receiver),
+        document_type,
+        process: reporting::process(),
+        instance_id,
+        standard: standard.into(),
+        type_version: type_version.into(),
+        doc_type: root.into(),
+        created: crate::rfc3339(time::OffsetDateTime::now_utc()),
+        country_c1: Some(st.cfg.country.clone()),
+        mls_to: None,
+        mls_type: None,
+    })
+}
+
 /// Builds and sends both reports for a queued period. A database that does not answer is a retry, never "sent";
 /// each report's delivery is recorded under the job's lease alongside the reporting receiver so a retry after
 /// EUSR fails transiently does not re-send an already delivered TSR and cannot split the pair across receivers if
@@ -187,26 +210,10 @@ pub async fn send(st: &AppState, job: &crate::jobs::Job) -> Outcome {
         Ok(v) => v,
         Err(e) => return Outcome::Retry(e),
     };
-    let sender = Id::participant(&format!("0242:{}", st.spid));
     let receiver_str = saved_receiver.as_deref().unwrap_or(&st.cfg.peppol_reporting_receiver);
-    let receiver = Id::participant(receiver_str);
-    for (xml, doctype, ns, root, already_sent, col) in [
-        (
-            tsr,
-            reporting::tsr_document_type(),
-            reporting::TSR_NS,
-            "TransactionStatisticsReport",
-            tsr_sent_at.is_some(),
-            "tsr_sent_at",
-        ),
-        (
-            eusr,
-            reporting::eusr_document_type(),
-            reporting::EUSR_NS,
-            "EndUserStatisticsReport",
-            eusr_sent_at.is_some(),
-            "eusr_sent_at",
-        ),
+    for (xml, root, already_sent, col) in [
+        (tsr, "TransactionStatisticsReport", tsr_sent_at.is_some(), "tsr_sent_at"),
+        (eusr, "EndUserStatisticsReport", eusr_sent_at.is_some(), "eusr_sent_at"),
     ] {
         if already_sent {
             continue;
@@ -221,22 +228,10 @@ pub async fn send(st: &AppState, job: &crate::jobs::Job) -> Outcome {
             }
         };
         if !already_accepted {
-            let h = Header {
-                sender: sender.clone(),
-                receiver: receiver.clone(),
-                document_type: doctype.clone(),
-                process: reporting::process(),
-                // Stable per period and report, so a retry after a lost receipt is recognisable.
-                instance_id: Uuid::new_v5(&id, root.as_bytes()).to_string(),
-                standard: ns.into(),
-                type_version: if root.starts_with("End") { "1.1" } else { "1.0" }.into(),
-                doc_type: root.into(),
-                created: crate::rfc3339(time::OffsetDateTime::now_utc()),
-                country_c1: Some(st.cfg.country.clone()),
-                mls_to: None,
-                mls_type: None,
-            };
-            let ep = match transport::resolve(st, &receiver, &doctype, &reporting::process()).await {
+            // Stable per period and report, so a retry after a lost receipt is recognisable.
+            let instance = Uuid::new_v5(&id, root.as_bytes()).to_string();
+            let h = envelope(st, root, receiver_str, instance).expect("both reports have one");
+            let ep = match transport::resolve(st, &h.receiver, &h.document_type, &h.process).await {
                 Ok(ep) => ep,
                 Err(e) => return crate::jobs::unfound(e),
             };
@@ -244,10 +239,10 @@ pub async fn send(st: &AppState, job: &crate::jobs::Job) -> Outcome {
                 st,
                 (id, root),
                 &ep,
-                &sender,
-                &receiver,
-                &doctype,
-                &reporting::process(),
+                &h.sender,
+                &h.receiver,
+                &h.document_type,
+                &h.process,
                 sbdh::wrap(&h, &xml).into_bytes(),
             )
             .await;

@@ -26,10 +26,10 @@ authority asks for. Made for the UAE first.**
 > [!IMPORTANT]
 > **Fiscenvo ASP is not an accredited service provider yet.** The software runs end to end against test peers,
 > the official validation artefacts and a simulated network. Production use needs OpenPeppol membership and the
-> Service Provider Agreement, Peppol PKI certificates for the access point and the SMP, the SMP's registration in
-> the SML, and what the country asks for: in the UAE accreditation by the Ministry of Finance and access to the FTA's
-> corner 5 ([what is covered and what is not](docs/ACCREDITATION.md)), elsewhere what
-> [COUNTRIES.md](docs/COUNTRIES.md) lists.
+> Service Provider Agreement, a pass in the Peppol Testbed ([how](docs/TESTBED.md)), Peppol PKI certificates for
+> the access point and the SMP, the SMP's registration in the SML, and what the country asks for: in the UAE
+> accreditation by the Ministry of Finance and access to the FTA's corner 5
+> ([what is covered and what is not](docs/ACCREDITATION.md)), elsewhere what [COUNTRIES.md](docs/COUNTRIES.md) lists.
 
 ## What it is
 

@@ -681,10 +681,10 @@ async fn oversized_and_deeply_nested_documents_are_refused_quickly() {
     );
     let wide = body.replacen(
         "<cbc:DocumentCurrencyCode>",
-        &format!("{}<cbc:DocumentCurrencyCode>", "<a/>".repeat(600_000)),
+        &format!("{}<cbc:DocumentCurrencyCode>", "<a/>".repeat(peppol::xml::MAX_NODES)),
         1,
     );
-    for (what, xml) in [("nested 200 deep", deep), ("600 000 elements", wide)] {
+    for (what, xml) in [("nested 200 deep", deep), ("too many elements", wide)] {
         let t = Instant::now();
         let (code, v) = env.submit(&ka, &xml, None).await;
         assert_eq!((code, v["errors"][0]["rule"].as_str()), (422, Some("asp-xml")), "{what}");

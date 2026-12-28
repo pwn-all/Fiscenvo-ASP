@@ -27,7 +27,7 @@ pub struct Country {
 
 const ALWAYS: &str = "ALWAYS_SEND";
 /// What every operator on the Peppol network needs, whatever the country.
-const EVERYWHERE: &str = "OpenPeppol membership, a service provider agreement with the country's Peppol authority, the OpenPeppol testbed, production certificates, ISO/IEC 27001 or a recognised equivalent (from 2027-01-01 before the first production certificate, for everyone by 2027-10-01), and a checked record of every company you serve, checked again every year (docs/OPERATIONS.md, \"Who your end users are\")";
+const EVERYWHERE: &str = "OpenPeppol membership, a service provider agreement with the country's Peppol authority, the OpenPeppol testbed (docs/TESTBED.md), production certificates, ISO/IEC 27001 or a recognised equivalent (from 2027-01-01 before the first production certificate, for everyone by 2027-10-01), and a checked record of every company you serve, checked again every year (docs/OPERATIONS.md, \"Who your end users are\")";
 
 /// A country whose operators exchange BIS Billing 3.0 and have no tax reporting to do.
 const fn bis(code: &'static str, name: &'static str, schemes: &'static [&'static str]) -> Country {
@@ -240,7 +240,7 @@ mod tests {
 
     fn document() -> String {
         let mut out = format!(
-            "# Countries\n\nWhat `COUNTRY` presets, what the operator has to obtain, and what this release does not do. Written from\n`asp::country`; `fiscenvo-asp country <code>` prints the same. The plan for the rest is [ROADMAP.md](ROADMAP.md), the\nsettings are in [CONFIGURATION.md](CONFIGURATION.md#country).\n\nEverywhere: {EVERYWHERE}.\n"
+            "# Countries\n\nWhat `COUNTRY` presets, what the operator has to obtain, and what this release does not do. Written from\n`asp::country`; `fiscenvo-asp country <code>` prints the same. The plan for the rest is [ROADMAP.md](ROADMAP.md), the\nsettings are in [CONFIGURATION.md](CONFIGURATION.md#country), the way through the Testbed is [TESTBED.md](TESTBED.md).\n\nEverywhere: {EVERYWHERE}.\n"
         );
         for c in &COUNTRIES {
             let code = |l: &[&str]| l.iter().map(|x| format!("`{x}`")).collect::<Vec<_>>().join(", ");

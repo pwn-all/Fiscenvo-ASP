@@ -42,11 +42,13 @@ pub mod server;
 pub mod sml;
 pub mod spec;
 pub mod tdd;
+pub mod testbed;
 pub mod trace;
 pub mod transport;
 pub mod ubl;
 pub mod validator;
 pub mod webhooks;
+pub mod zip;
 
 use std::sync::Arc;
 

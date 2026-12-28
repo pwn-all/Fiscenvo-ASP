@@ -98,6 +98,18 @@ fn a_document_for_myinvois_is_read_once_not_once_for_each_tax_of_a_line() {
     assert_eq!(build(&format!("{}{lines}{}", &good[..i], &good[j..])).unwrap_err().len(), 100);
 }
 
+#[test]
+fn a_report_reads_its_document_once() {
+    let line = "<cbc:Note>one more of many</cbc:Note>";
+    let after = "</cbc:InvoiceTypeCode>";
+    let xml = common::invoice(1).replacen(after, &format!("{after}{}", line.repeat(20_000)), 1);
+    let (read, once) = allocated_by(|| ubl::parse(&xml).is_ok());
+    let (reported, taken) = allocated_by(|| ubl::for_report(&xml).unwrap().0.is_some());
+    assert!(read && reported && taken < once + once / 10, "{taken} bytes, where reading it takes {once}");
+    // One that is no invoice is reported as it is.
+    assert!(matches!(ubl::for_report("<other/>"), Ok((None, doc)) if doc.nodes.len() == 1));
+}
+
 /// The fixture invoice with `content` as the content of its one extension.
 fn with_extension(content: &str) -> String {
     let ext = "urn:oasis:names:specification:ubl:schema:xsd:CommonExtensionComponents-2";
@@ -352,6 +364,29 @@ async fn checks_that_nobody_waits_for_any_more_take_no_more_threads_than_there_a
     check().await.unwrap();
     assert_eq!(counts.1.load(Ordering::SeqCst), processors);
     assert!(counts.2.load(Ordering::SeqCst) <= processors + 1, "those that gave up while they waited never ran");
+}
+
+/// A large document takes many times its size while it is read: the access point and the worker read theirs in the same
+/// turns as the checks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_access_point_and_the_worker_read_documents_in_turns() {
+    let env = need_db!(common::setup("rb_turns").await);
+    let ((_, key), _) = env.seller_and_buyer().await;
+    assert_eq!(env.submit(&key, &common::invoice(1), None).await.0, 202);
+    let reported = "SELECT count(*) FROM documents WHERE tdd IS NOT NULL";
+    let processors = std::thread::available_parallelism().unwrap().get() as u32;
+    let turns = env.st.processors.acquire_many(processors).await.unwrap();
+    // The invoice's jobs, and a message without an envelope, which is refused as soon as it is read.
+    let (peer, h) = (env.st.ap_creds().unwrap(), common::invoice_header(common::SELLER, common::BUYER, "none"));
+    let (jobs, message) = (env.run_jobs(), env.as4_send_sbd(&peer, &h, b"<none/>", "none@peer.test"));
+    tokio::pin!(jobs, message);
+    let either = futures_util::future::select(&mut jobs, &mut message);
+    assert!(tokio::time::timeout(std::time::Duration::from_secs(1), either).await.is_err(), "answered out of turn");
+    assert_eq!(env.count(reported).await, 0, "reported out of turn");
+    drop(turns);
+    let ((), (code, answer)) = tokio::join!(jobs, message);
+    assert_eq!((code, common::ebms_code(&answer).as_deref()), (200, Some("EBMS:0003")), "{answer}");
+    assert_eq!(env.count(reported).await, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

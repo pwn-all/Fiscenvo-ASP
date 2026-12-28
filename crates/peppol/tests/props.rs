@@ -7,7 +7,7 @@
 //! 85 for a flood of empty elements (`<a/>`: 4 bytes of input, a 168-byte node, its name, a child slot, and the
 //! node vector's growth), 49 for empty comments, 39 for entity runs, 37 for attribute runs; SBDH, MLS and SMP readers
 //! about 19, AS4 receiving 15 (a 10 KB message peaks at 140 KB), C14N 15, receipts 8, MIME 3. The node caps bound
-//! the absolute size: about 170 MB peak for a document at the 500 000-node cap, 3.4 MB for an envelope (10 000),
+//! the absolute size: about 340 MB peak for a document at the 1 000 000-node cap, 3.4 MB for an envelope (10 000),
 //! 17 MB for an SMP answer (50 000). Slowest single case: 0.24 s (800 KB of `<a/>`, debug).
 
 use std::alloc::{GlobalAlloc, Layout, System};

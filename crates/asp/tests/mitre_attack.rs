@@ -667,7 +667,7 @@ async fn t1499_004_xml_bombs_are_refused_before_any_expansion() {
 fn t1499_004_nesting_node_and_namespace_floods_are_refused_quickly() {
     use peppol::xml::Document;
     let deep = format!("{}{}", "<a>".repeat(100_000), "</a>".repeat(100_000));
-    let nodes = format!("<r>{}</r>", "<a/>".repeat(600_000));
+    let nodes = format!("<r>{}</r>", "<a/>".repeat(peppol::xml::MAX_NODES));
     let names: String = (0..300).map(|i| format!("<e xmlns:p{i}='urn:p'/>")).collect();
     let long_uri = format!("<r xmlns:p='urn:{}'/>", "x".repeat(1000));
     let attrs = format!("<r {}/>", (0..300).map(|i| format!("a{i}='1'")).collect::<Vec<_>>().join(" "));

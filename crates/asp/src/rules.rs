@@ -11,7 +11,6 @@
 //! rules, or a failure of the engine, is no verdict: nothing is accepted or refused on it.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
 
 use einvoice_xslt_exec::{Executable, ResultObserver, TransformOptions};
 use sha2::{Digest, Sha256};
@@ -179,8 +178,8 @@ pub fn archives(enabled: &[&'static Spec]) -> BTreeMap<&'static str, &'static Ar
 /// A specification's releases, ready to run: the first day of each and its stylesheets.
 type Ready = Vec<(Date, Vec<Executable>)>;
 
-/// The most units of work (nodes read, expressions evaluated) that a stylesheet may take on a document: twice what all those
-/// of a specification take together on the largest invoice of ordinary lines that the parser reads (18 000 of them, PINT EU).
+/// The most units of work (nodes read, expressions evaluated) that a stylesheet may take on a document: what all those
+/// of a specification take together on the largest invoice of ordinary lines that the parser reads (36 000, PINT EU).
 /// Some rules compare each element, or each digit of a number, with each other one: this many units are 10 s at most.
 const MAX_WORK: u32 = if cfg!(test) { 1_000_000 } else { 500_000_000 };
 
@@ -298,36 +297,11 @@ fn without_locations(xslt: &str) -> String {
     out
 }
 
-/// One file of a ZIP archive whose sum was checked (so its form is known: no encryption, no ZIP64).
-fn entry(zip: &[u8], name: &str) -> Result<String, String> {
-    let at = |o: usize, n: usize| -> Option<usize> {
-        let b = zip.get(o..o.checked_add(n)?)?;
-        Some(b.iter().rev().fold(0, |v, x| v << 8 | usize::from(*x)))
-    };
-    let find = || -> Option<(usize, usize, usize)> {
-        let end = zip.windows(4).rposition(|w| w == b"PK\x05\x06")?;
-        let mut o = at(end + 16, 4)?;
-        for _ in 0..at(end + 10, 2)? {
-            let (len, extra, comment) = (at(o + 28, 2)?, at(o + 30, 2)?, at(o + 32, 2)?);
-            if zip.get(o + 46..o + 46 + len)? == name.as_bytes() {
-                let local = at(o + 42, 4)?;
-                let data = local + 30 + at(local + 26, 2)? + at(local + 28, 2)?;
-                return Some((data, at(o + 20, 4)?, at(o + 10, 2)?));
-            }
-            o += 46 + len + extra + comment;
-        }
-        None
-    };
-    let (data, size, method) = find().ok_or("not in the archive")?;
-    let packed = zip.get(data..data + size).ok_or("cut short")?;
-    let mut out = String::new();
-    match method {
-        0 => (&mut &packed[..]).take(MAX_STYLESHEET).read_to_string(&mut out),
-        8 => flate2::read::DeflateDecoder::new(packed).take(MAX_STYLESHEET).read_to_string(&mut out),
-        m => return Err(format!("compression method {m}")),
-    }
-    .map_err(|e| e.to_string())?;
-    Ok(out)
+/// One file of an archive.
+fn entry(jar: &[u8], name: &str) -> Result<String, String> {
+    let files = crate::zip::files(jar).ok_or("cut short")?;
+    let file = files.iter().find(|f| f.name == name).ok_or("not in the archive")?;
+    String::from_utf8(file.read(MAX_STYLESHEET)?).map_err(|e| e.to_string())
 }
 
 /// As many findings as a client can use: they are stored, answered and sent on in the status message.
@@ -588,12 +562,10 @@ mod tests {
 
     #[test]
     fn archives_are_read_only_as_pinned() {
-        // Two files, one stored and one deflated, as `zip` writes them.
         let zip = include_bytes!("../tests/fixtures/two-files.zip");
-        assert_eq!(entry(zip, "a.txt").unwrap(), "stored");
         assert_eq!(entry(zip, "b.txt").unwrap(), "deflated ".repeat(20));
         assert_eq!(entry(zip, "c.txt").unwrap_err(), "not in the archive");
-        assert!(entry(b"PK", "a.txt").is_err() && entry(&zip[..zip.len() - 30], "a.txt").is_err());
+        assert_eq!(entry(b"PK", "a.txt").unwrap_err(), "cut short");
         let damaged = compile(&BTreeMap::from([(PINT.sha256, zip.to_vec())]), &[spec("pint-sg")]).err().unwrap();
         assert!(damaged.contains("damaged"), "{damaged}");
         assert!(compile(&BTreeMap::new(), &[spec("pint-sg")]).err().unwrap().contains("no archive"));

@@ -283,11 +283,10 @@ map to this API one to one (docs/API.md).
    makes the SML name our SMP for it. Without that nobody can send us one, corner 5 included.
 5. Register a test participant through the API, verify it (`fiscenvo-asp participant-verify`) and check: `dig NAPTR <bdxl name>` resolves to your SMP; `GET
    /v1/lookup?participant=…` finds your own endpoint.
-6. **Peppol Testbed** ([testbed.peppol.org](https://www.testbed.peppol.org)): import the test AP certificate in the
-   browser as a client certificate; run the "Accreditation (eDelivery)" suite. Receiving tests post to your
-   `AP_PUBLIC_URL`; for sending tests, look up the Testbed participant through the SML yourself (the service does
-   that for every send). Also run the "Reporting Specification Conformance" self-assessment:
-   `fiscenvo-asp report-preview YYYY-MM` shows the TSR and EUSR the service will send.
+6. **Peppol Testbed** ([testbed.peppol.org](https://www.testbed.peppol.org)): pass its eDelivery suite with the test
+   certificate. [TESTBED.md](TESTBED.md) has the settings, each test case with its command and its evidence
+   (`fiscenvo-asp testbed-send` sends the files that the Testbed hands out), the reporting suite, and the MLS suite, which is
+   due by 28 February 2027.
 7. Submit the Testbed report to OpenPeppol for the **production** certificates; switch `PEPPOL_STAGE=production`
    and the CA files to the production CAs; register the SMP in the production SML.
 8. In the UAE, MoF accreditation testing (MD 168/2026 Art. 12): PINT AE interoperability, TDD reporting tests with the FTA

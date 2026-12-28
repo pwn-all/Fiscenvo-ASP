@@ -304,6 +304,15 @@ pub fn read(xml: &str) -> Result<(Ubl, Document), Vec<Violation>> {
     Ok((u, d))
 }
 
+/// A document for its report: what [`parse`] makes of it (None: it is no valid one), and the document itself. One tree
+/// of it, not two: that of a large one takes hundreds of megabytes.
+pub fn for_report(xml: &str) -> Result<(Option<Ubl>, Document), peppol::xml::XmlError> {
+    match parse(xml) {
+        Ok((ubl, doc)) => Ok((Some(ubl), doc)),
+        Err(_) => Ok((None, Document::parse(xml)?)),
+    }
+}
+
 /// Parse safely and check UBL structure before collecting all business rule violations.
 pub fn parse(xml: &str) -> Result<(Ubl, Document), Vec<Violation>> {
     let doc = Document::parse(xml).map_err(|e| vec![fatal("asp-xml", e.0)])?;

@@ -805,7 +805,7 @@ pub async fn international() -> impl FnOnce(&mut Config) {
             if body.contains("ACCEPTED") { axum::http::StatusCode::ACCEPTED } else { axum::http::StatusCode::OK };
         (status, axum::Json(json!({ "errors": errors, "customization": named })))
     };
-    serve(l, Router::new().route("/validate", post(validate)));
+    serve(l, Router::new().route("/validate", post(validate)).layer(axum::extract::DefaultBodyLimit::disable()));
     move |cfg| {
         cfg.validator_url = Some(format!("{url}/validate"));
         cfg.specifications = fiscenvo_asp::spec::parse_list(["pint-ae", "bis-billing-3"].into_iter()).unwrap();

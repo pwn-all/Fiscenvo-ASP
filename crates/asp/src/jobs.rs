@@ -17,7 +17,6 @@ use std::time::{Duration, Instant};
 
 use peppol::mls::{self, Code, Issue, Mls};
 use peppol::sbdh::{self, Header, Id};
-use peppol::xml::Document;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -1741,12 +1740,11 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                     let reporter = if outbound { d.sender.clone() } else { d.receiver.clone() };
                     let (payload, sbdh_id, spid, c5) =
                         (d.payload.clone(), d.sbdh_instance_id.clone(), st.spid.clone(), c5_spid.clone());
-                    // Parsing and copying a large invoice is CPU work: off the async runtime.
-                    let built = tokio::task::spawn_blocking(move || {
-                        let source = Document::parse(&payload).map_err(|_| {
+                    // Reading and copying a large invoice is CPU work, and takes many times its size: in turns.
+                    let built = st.compute(move || {
+                        let (ubl, source) = ubl::for_report(&payload).map_err(|_| {
                             "the received document is not XML; no Tax Data Document can carry it".to_string()
                         })?;
-                        let ubl = ubl::parse(&payload).ok().map(|(u, _)| u);
                         if type_code == "R" && a.country == "AE" {
                             let Some(u) = ubl.as_ref() else {
                                 return Err(
@@ -2275,10 +2273,9 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
                         st.spid.clone(),
                         c5_spid.clone(),
                     );
-                    let built = tokio::task::spawn_blocking(move || {
-                        let source = Document::parse(&payload)
+                    let build = move || {
+                        let (ubl, source) = ubl::for_report(&payload)
                             .map_err(|_| "the document is not XML; no Withdraw TDD can carry it".to_string())?;
-                        let ubl = ubl::parse(&payload).ok().map(|(u, _)| u);
                         let r = tdd::Reporting {
                             role: tdd::Role::Sender,
                             type_code: "W",
@@ -2291,9 +2288,8 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
                             time: &time,
                         };
                         a.report(&r, uuid, (&received_on, &received_at), ubl.as_ref(), &source)
-                    })
-                    .await;
-                    let xml = match built {
+                    };
+                    let xml = match st.compute(build).await {
                         Ok(Ok(xml)) => xml,
                         Ok(Err(msg)) => return Outcome::Fail(msg),
                         Err(e) => {

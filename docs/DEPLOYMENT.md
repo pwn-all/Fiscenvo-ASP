@@ -32,6 +32,10 @@ holds one table while it waits for another (`tests/partitions.rs` checks every n
 take strong locks while they build. A service drains on SIGTERM (readiness fails, requests still served for
 `SHUTDOWN_DELAY_SECS`, then up to `SHUTDOWN_DRAIN_SECS` to finish); workers hand unfinished jobs back.
 
+Upgrading from 2.0 with clients whose invoices have more than 500 000 XML nodes (some 7 MB of lines): roll every
+`asp-worker` first. This release takes such an invoice, but a worker of 2.0 cannot report it to the tax authority: the
+report is then `failed`, and `fiscenvo-asp document-retry <id>` sends it once the workers run this release.
+
 Upgrading to partners and the sandbox (migrations 0009–0017): roll **every** worker to this release before you
 create the first partner or sandbox account. An older worker knows neither: it would run a sandbox account's jobs
 on the real network and deliver a partner's events to the client's webhook. Migrations 0010, 0012, 0015, 0016, 0018, 0026, 0028,

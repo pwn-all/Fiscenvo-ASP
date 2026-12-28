@@ -519,10 +519,9 @@ async fn build_tdd(st: &AppState, id: Uuid, d: &Doc) -> Result<(), Outcome> {
     let now = time::OffsetDateTime::now_utc();
     let date = now.date().to_string();
     let time = format!("{:02}:{:02}:{:02}Z", now.hour(), now.minute(), now.second());
-    let xml = tokio::task::spawn_blocking(move || {
-        let source = peppol::xml::Document::parse(&payload)
+    let build = move || {
+        let (u, source) = ubl::for_report(&payload)
             .map_err(|_| "the document is not XML; no Tax Data Document can carry it".to_string())?;
-        let u = ubl::parse(&payload).ok().map(|(u, _)| u);
         let r = crate::tdd::Reporting {
             role: if outbound { crate::tdd::Role::Sender } else { crate::tdd::Role::Receiver },
             type_code: if failed { "F" } else { "S" },
@@ -535,10 +534,8 @@ async fn build_tdd(st: &AppState, id: Uuid, d: &Doc) -> Result<(), Outcome> {
             time: &time,
         };
         a.report(&r, id, (&date, &time), u.as_ref(), &source)
-    })
-    .await
-    .map_err(|e| Outcome::Retry(e.to_string()))?
-    .map_err(Outcome::Fail)?;
+    };
+    let xml = st.compute(build).await.map_err(Outcome::Retry)?.map_err(Outcome::Fail)?;
     let sealed = st
         .blobs
         .put(&st.vault, &format!("doc:{id}:tdd"), xml.as_bytes())

@@ -107,8 +107,8 @@ It implements no cryptographic primitive and no certificate arithmetic; those co
   receipt must be signed by the certificate the receiver's SMP published; a signed ebMS error counts as final only when it
   refers to the message we sent.
 * **Resource limits.** Body size limits on every listener; concurrent requests and time per request limited per
-  listener; the SOAP envelope at most 1 MiB and 10 000 nodes, SMP answers 1 MiB and 50 000 nodes, documents 500 000
-  nodes, each with as many attributes in all; a document's codes and identifiers 4 096 bytes; XML depth 128, 256
+  listener; the SOAP envelope at most 1 MiB and 10 000 nodes, SMP answers 1 MiB and 50 000 nodes, documents 1 000 000
+  nodes, an attribute being one too; a document's codes and identifiers 4 096 bytes; XML depth 128, 256
   attributes per element, 256 namespace declarations per document, namespace URIs at most
   512 bytes (shared, not copied per element); canonicalisation linear in the document; at most 18 references and 32
   PrefixList entries per signature; the signature value is checked *before* any referenced content is digested;
@@ -214,9 +214,9 @@ and the threat-by-threat map in [SECURITY-TESTS.md](SECURITY-TESTS.md). Beyond t
   mutual TLS, DNS): see "Open questions" 6.
 
 Not covered yet, needed before production (see "Open questions"): the Peppol Testbed suites with a Peppol test
-certificate; the SML client against the live SMK/SML (needs the operator's Peppol SMP certificate); the tax authorities
-themselves (corner 5, MyInvois, IRAS, Oman's SMP), for which the tests have stand-ins
-([ROADMAP.md](ROADMAP.md#open-questions)).
+certificate ([TESTBED.md](TESTBED.md) says how to run them); the SML client against the live SMK/SML (needs the
+operator's Peppol SMP certificate); the tax authorities themselves (corner 5, MyInvois, IRAS, Oman's SMP), for which the
+tests have stand-ins ([ROADMAP.md](ROADMAP.md#open-questions)).
 
 ## PINT AE versions
 

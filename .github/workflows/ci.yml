@@ -231,7 +231,7 @@ jobs:
           docker run -d -e POSTGRES_USER=asp -e POSTGRES_PASSWORD=asp -e POSTGRES_DB=asp_test_official -p 127.0.0.1:5432:5432 \
             "$(scripts/pull.sh public.ecr.aws/docker/library/postgres:18-alpine)"
           export DATABASE_URL_TEST=postgres://asp:asp@127.0.0.1:5432/asp_test_official
-          cargo test -p fiscenvo-asp --locked --test official --test official_real_world --test json_documents --test official_rules -- --ignored
+          cargo test -p fiscenvo-asp --locked --test official --test official_real_world --test json_documents --test official_rules --test testbed -- --ignored
       - run: make pint-diff
         if: github.event_name == 'schedule'
   client:

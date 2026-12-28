@@ -618,12 +618,12 @@ pub(crate) fn outside_validity(cert: &Cert) -> Option<String> {
 /// How long a message of so many bytes may take: HTTP_TIMEOUT_SECS, and what 100 KB/s need for its size (a line across
 /// the world that loses 1 % of its packets). A hung receiver of a big one holds its slot that much longer.
 /// With the default settings 20 MiB fit into the time that `jobs::run_one` gives a job.
-fn allowed(st: &AppState, bytes: usize) -> std::time::Duration {
+pub(crate) fn allowed(st: &AppState, bytes: usize) -> std::time::Duration {
     st.cfg.http_timeout + std::time::Duration::from_micros(10 * bytes as u64)
 }
 
 /// Largest answer read from a receiving access point (a signal message is a few kilobytes).
-const MAX_AS4_ANSWER: usize = as4::MAX_ENVELOPE + 64 * 1024;
+pub(crate) const MAX_AS4_ANSWER: usize = as4::MAX_ENVELOPE + 64 * 1024;
 
 /// Sends an SBD to a resolved endpoint over AS4 and checks the signed receipt. `key` names the transmission (a
 /// document id and what is sent): retries reuse the same ebMS MessageId, so a receiver that already got the

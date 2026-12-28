@@ -295,6 +295,36 @@ async fn the_operator_commands_manage_clients_keys_participants_and_report_previ
     assert_eq!((code, err.lines().last()), (1, Some("period is YYYY-MM")));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_operator_sends_a_file_of_the_testbed_and_sees_the_refusal_or_the_receipt() {
+    let Some(db) = schema_url("st_testbed").await else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let there = common::setup("st_testbed_there").await.unwrap();
+    let f = Files::new();
+    let directory = serde_json::json!({ "*": { "url": there.as4, "cert_pem": there.ap_cert_pem } });
+    std::fs::write(f.path("directory.json"), directory.to_string()).unwrap();
+    let header = common::invoice_header(common::SELLER, common::BUYER, "PGD000001-151");
+    std::fs::write(f.path("sbd.xml"), peppol::sbdh::wrap(&header, &common::invoice(1))).unwrap();
+    let env = test_stage(&f, &db);
+    assert_eq!(run(&env, &["migrate"]).0, 0);
+    let send = || {
+        let out = cmd(&env, &["testbed-send", &f.path("sbd.xml"), &f.path("evidence")]).output().unwrap();
+        (out.status.code(), String::from_utf8(out.stdout).unwrap())
+    };
+    // Nobody has registered that number there.
+    let (code, shown) = send();
+    assert_eq!(code, Some(1), "{shown}");
+    assert!(shown.contains("refused: EBMS:0004 PEPPOL:NOT_SERVICED"), "{shown}");
+    for fact in ["sha256 ", "message id ", "sent at ", "access point ", "certificate ", &f.path("evidence")] {
+        assert!(shown.contains(fact), "{fact}: {shown}");
+    }
+    there.seller_and_buyer().await;
+    let (code, shown) = send();
+    assert!(code == Some(0) && shown.contains("result         receipt"), "{code:?} {shown}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn serve_answers_until_sigterm_then_drains_and_exits_cleanly() {
     let Some(db) = schema_url("st_serve").await else {
