@@ -278,8 +278,8 @@ A participant's `end_user_status` says what is still `missing`, by name: in prod
 empty (in the sandbox nothing waits for it). The items and a complete example are in the reference (`EndUser`).
 
 When something of it changes, say so with the same call. The operator then checks it again, as it does every year (`check_due`); the
-participant sends and receives meanwhile. `GET /v1/participants/{id}/end-user` is the whole record with its history: every version,
-and what the operator compared it with. It is kept sealed.
+participant sends and receives meanwhile. `GET /v1/participants/{id}/end-user` is the whole record with the last 100 entries of its
+history: each version, and what the operator compared it with. It is kept sealed.
 
 ## Webhooks
 

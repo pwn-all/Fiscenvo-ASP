@@ -12,10 +12,11 @@ ALTER TABLE participants
 
 CREATE TABLE end_user_history (
     id             uuid PRIMARY KEY,
+    n              bigserial,       -- the order they were stored in: after a failover the clock may be behind
     participant_id uuid NOT NULL REFERENCES participants (id),
     at             timestamptz NOT NULL DEFAULT clock_timestamp(),
     actor          text NOT NULL,   -- as in audit_log
     event          text NOT NULL CHECK (event IN ('record', 'check')),
     content        bytea NOT NULL
 );
-CREATE INDEX end_user_history_participant ON end_user_history (participant_id, at);
+CREATE INDEX end_user_history_participant ON end_user_history (participant_id, n);

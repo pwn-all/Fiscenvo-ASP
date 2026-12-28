@@ -526,7 +526,7 @@ async fn changes_at_the_same_moment_lose_nothing_and_a_day_has_a_hundred() {
     assert_eq!((&u["record"], &u["missing"]), (&record, &json!([])), "{u}");
 
     let more = "INSERT INTO end_user_history (id, participant_id, at, actor, event, content)
-                SELECT gen_random_uuid(), $1, now() - interval '1 hour', 'key:x', 'record', ''
+                SELECT gen_random_uuid(), $1, now() - interval '1 hour', 'key:x', 'check', ''
                   FROM generate_series(1, 90)";
     sqlx::query(more).bind(Uuid::parse_str(&id).unwrap()).execute(&env.st.db).await.unwrap();
     assert_eq!(change(&env, &key, &id, json!({ "legal_name": "The hundredth" })).await.0, 200);
@@ -543,6 +543,35 @@ async fn changes_at_the_same_moment_lose_nothing_and_a_day_has_a_hundred() {
         .await
         .unwrap();
     assert_eq!(change(&env, &key, &id, json!({ "legal_name": "The next day" })).await.0, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_version_stored_last_is_the_record_whatever_the_clock_says_and_however_many_checks_follow() {
+    let env = need_db!(production("eu_order").await);
+    let (client, key) = env.client("Falcon Trading", ALL).await;
+    let id = env.registered(client, SELLER).await.to_string();
+    change(&env, &key, &id, complete()).await;
+    // A failover to a host whose clock is behind.
+    sqlx::query("UPDATE end_user_history SET at = at + interval '1 minute'").execute(&env.st.db).await.unwrap();
+    assert_eq!(change(&env, &key, &id, json!({ "legal_name": "Falcon Group" })).await.0, 200);
+    let mut expected = complete();
+    expected["legal_name"] = json!("Falcon Group");
+    let own = async || env.get(&key, &format!("/v1/participants/{id}/end-user")).await.1;
+    let u = own().await;
+    assert_eq!((&u["record"], &u["history"][1]["record"]), (&expected, &expected));
+    // Compared every night for months: the client's answer stays small, the authority gets everything.
+    for n in 1..=100 {
+        let checked = said(&env, "participant-checked", &[&id, "--against", &format!("register, night {n}")]).await;
+        let version = format!("the record of {} checked against", u["history"][1]["at"].as_str().unwrap());
+        assert!(checked.as_ref().unwrap().starts_with(&version), "{checked:?}");
+    }
+    let u = own().await;
+    let history = u["history"].as_array().unwrap();
+    assert_eq!((history.len(), &history[0]["against"]), (100, &json!("register, night 1")));
+    assert_eq!((&history[99]["against"], &u["record"]), (&json!("register, night 100"), &expected));
+    let printed = said(&env, "end-user-evidence", &[&id]).await.unwrap();
+    assert_eq!((printed.matches("  record: ").count(), printed.matches("  check: against register").count()), (2, 100));
+    assert!(printed.contains("2. Legal name: Falcon Group\n"), "{printed}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -576,4 +605,31 @@ async fn what_is_known_of_somebody_who_left_goes_when_the_documents_do() {
     let left = "SELECT count(*) FROM participants p WHERE evidence IS NULL AND end_user_items = '{}'
                    AND NOT EXISTS (SELECT 1 FROM end_user_history WHERE participant_id = p.id)";
     assert_eq!(env.count(left).await, 1, "nothing of the one who left long ago but the identifier");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_sandbox_company_tried_out_goes_when_its_documents_do() {
+    let env = need_db!(setup("eu_sandbox").await);
+    let (_, pkey) = env.partner("Desert ERP", false).await;
+    let (client, live) = env.client("Falcon Trading", ALL).await;
+    env.registered(client, SELLER).await;
+    let (_, idle) = env.sandbox_client(&pkey, "Falcon (test)").await;
+    let (_, busy) = env.sandbox_client(&pkey, "Oasis (test)").await;
+    let one =
+        async |key: &str| env.get(key, "/v1/participants").await.1["items"][0]["id"].as_str().unwrap().to_string();
+    for key in [&live, &idle, &busy] {
+        assert_eq!(change(&env, key, &one(key).await, json!({ "legal_name": "Falcon" })).await.0, 200);
+    }
+    // SANDBOX_RETENTION_DAYS is 30.
+    sqlx::query("UPDATE end_user_history SET at = at - interval '31 days'").execute(&env.st.db).await.unwrap();
+    change(&env, &busy, &one(&busy).await, json!({ "agreement_date": "2026-12-01" })).await;
+    op(&env, "sandbox-cleanup", &[]).await;
+    let known = async |key: &str| {
+        let (_, u) = env.get(key, &format!("/v1/participants/{}/end-user", one(key).await)).await;
+        let missing = u["missing"].as_array().unwrap().len();
+        (u["record"].clone(), u["history"].as_array().unwrap().len(), missing)
+    };
+    assert_eq!(known(&live).await, (json!({ "legal_name": "Falcon" }), 1, 8), "nobody's record but a sandbox's");
+    assert_eq!(known(&idle).await, (json!({}), 0, 9));
+    assert_eq!(known(&busy).await, (json!({ "legal_name": "Falcon", "agreement_date": "2026-12-01" }), 1, 7));
 }

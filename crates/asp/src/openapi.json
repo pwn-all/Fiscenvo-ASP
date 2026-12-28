@@ -1939,7 +1939,7 @@
             ]
           },
           "history": {
-            "description": "Every version of the record and every check of it, oldest first.",
+            "description": "The versions of the record and the checks of it, oldest first; the last 100 when there are more.",
             "items": {
               "properties": {
                 "against": {
@@ -6078,7 +6078,7 @@
     },
     "/v1/participants/{id}/end-user": {
       "get": {
-        "description": "What the operator knows of the company, what its record still lacks, and its history: every version with who gave it (the company, its partner, or the operator), and what the operator checked it against and when.",
+        "description": "What the operator knows of the company, what its record still lacks, and the last 100 entries of its history: each version with who gave it (the company, its partner, or the operator), and what the operator checked it against and when.",
         "operationId": "getEndUser",
         "parameters": [
           {

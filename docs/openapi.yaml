@@ -1204,8 +1204,8 @@ paths:
       operationId: getEndUser
       summary: The record of the company behind a participant
       description: >-
-        What the operator knows of the company, what its record still lacks, and its history: every version with who gave it
-        (the company, its partner, or the operator), and what the operator checked it against and when.
+        What the operator knows of the company, what its record still lacks, and the last 100 entries of its history: each
+        version with who gave it (the company, its partner, or the operator), and what the operator checked it against and when.
       security:
         - clientKey: [participants:read]
         - sandboxKey: [participants:read]
@@ -3877,7 +3877,7 @@ components:
           format: date-time
         history:
           type: array
-          description: Every version of the record and every check of it, oldest first.
+          description: The versions of the record and the checks of it, oldest first; the last 100 when there are more.
           items:
             type: object
             required: [at, by, event]

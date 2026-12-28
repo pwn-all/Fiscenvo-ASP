@@ -109,6 +109,8 @@ const MAX_TEXT: usize = 1000;
 const MAX_INTERMEDIARIES: usize = 10;
 /// Versions of one record in 24 hours by keys: each is a row that stays.
 const MAX_CHANGES: i64 = 100;
+/// The last entries of a history that one answer holds (`end-user-evidence` has them all).
+const MAX_ANSWERED: i64 = 100;
 
 /// Taken on by the operator and not removed (one whose registration failed is registered again, or removed).
 const TAKEN_ON: &str = "p.status IN ('pending', 'registered', 'failed')";
@@ -221,21 +223,25 @@ async fn add_in(
     Ok(())
 }
 
-/// What happened to a participant's record, oldest first; `last`: only its last version.
+/// What happened to a participant's record, oldest first: its `last` so many entries (None: all), of one kind or both.
 async fn history(
     conn: &mut sqlx::PgConnection,
     st: &AppState,
     participant: Uuid,
-    last: bool,
+    event: Option<&str>,
+    last: Option<i64>,
 ) -> Result<Vec<Entry>, sqlx::Error> {
-    let which = if last { "AND event = 'record' ORDER BY at DESC LIMIT 1" } else { "ORDER BY at" };
-    let rows: Vec<(Uuid, OffsetDateTime, String, String, Vec<u8>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT id, at, actor, event, content FROM end_user_history WHERE participant_id = $1 {which}"
-    )))
+    let rows: Vec<(Uuid, OffsetDateTime, String, String, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, at, actor, event, content FROM end_user_history
+          WHERE participant_id = $1 AND ($2::text IS NULL OR event = $2) ORDER BY n DESC LIMIT $3",
+    )
     .bind(participant)
+    .bind(event)
+    .bind(last)
     .fetch_all(conn)
     .await?;
     rows.into_iter()
+        .rev()
         .map(|(id, at, actor, event, sealed)| {
             // Never an empty record in place of one that cannot be read.
             let plain =
@@ -273,7 +279,7 @@ pub(crate) async fn change_in(
     let (account, country, partner) = row.ok_or_else(ApiError::not_found)?;
     let given = given.items(&country, partner.is_some())?;
     // (Statements of their own: they see what somebody who held the lock before has stored.)
-    let before = record(&history(conn, st, participant, true).await?);
+    let before = record(&history(conn, st, participant, Some("record"), Some(1)).await?);
     let changed: Vec<String> =
         given.iter().filter(|(k, v)| before.get(*k) != Some(*v)).map(|(k, _)| k.clone()).collect();
     if changed.is_empty() {
@@ -323,10 +329,12 @@ pub(crate) async fn view(st: &AppState, client: Uuid, participant: Uuid) -> ApiR
     .fetch_optional(&st.db)
     .await?;
     let (items, checked, due) = row.ok_or_else(ApiError::not_found)?;
-    let history = history(&mut *st.db.acquire().await?, st, participant, false).await?;
     let mut v = status(&items, checked, due);
-    v["record"] = record(&history).into();
-    v["history"] = history
+    let conn = &mut *st.db.acquire().await?;
+    // (On its own: the last version may be older than all of those entries.)
+    v["record"] = record(&history(conn, st, participant, Some("record"), Some(1)).await?).into();
+    v["history"] = history(conn, st, participant, None, Some(MAX_ANSWERED))
+        .await?
         .into_iter()
         .map(|e| {
             let by = match e.actor.split(':').next() {
@@ -414,7 +422,8 @@ pub(crate) async fn check_in(
         "UPDATE participants p SET checked_at = now(), check_due = now() + interval '1 year'
            FROM clients c WHERE p.id = $1 AND c.id = p.client_id
          RETURNING c.id, c.partner_id, p.check_due,
-                   (SELECT max(at) FROM end_user_history WHERE participant_id = $1 AND event = 'record')",
+                   (SELECT at FROM end_user_history WHERE participant_id = $1 AND event = 'record'
+                     ORDER BY n DESC LIMIT 1)",
     )
     .bind(participant)
     .fetch_one(&mut *conn)
@@ -454,6 +463,23 @@ pub(crate) async fn purge(st: &AppState) -> Result<(), sqlx::Error> {
           WHERE id IN (SELECT id FROM gone) AND (end_user_items <> '{}' OR evidence IS NOT NULL)",
     )
     .bind(366 * st.cfg.retention_years as i32)
+    .execute(&st.db)
+    .await?;
+    Ok(())
+}
+
+/// Deletes what sandbox accounts tried out longer ago than their documents are kept (`sandbox::cleanup`).
+pub(crate) async fn purge_sandbox(st: &AppState) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "WITH old AS (DELETE FROM end_user_history h USING participants p JOIN clients c ON c.id = p.client_id
+                       WHERE h.participant_id = p.id AND c.sandbox AND h.at < now() - make_interval(days => $1)
+                      RETURNING h.participant_id)
+         UPDATE participants p SET end_user_items = '{}'
+          WHERE id IN (SELECT participant_id FROM old)
+            AND NOT EXISTS (SELECT 1 FROM end_user_history h
+                             WHERE h.participant_id = p.id AND h.at >= now() - make_interval(days => $1))",
+    )
+    .bind(st.cfg.cluster.sandbox_retention_days as i32)
     .execute(&st.db)
     .await?;
     Ok(())
@@ -598,7 +624,7 @@ async fn evidence(conn: &mut sqlx::PgConnection, st: &AppState, participant: Uui
             .fetch_all(&mut *conn)
             .await
             .map_err(e)?;
-    let history = history(conn, st, participant, false).await.map_err(e)?;
+    let history = history(conn, st, participant, None, None).await.map_err(e)?;
     let record = record(&history);
     let mut out = vec![
         format!(

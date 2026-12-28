@@ -88,7 +88,7 @@ against the source, not against the partner's word, before verifying: the partne
 then `participant.registered` ([PARTNERS.md](PARTNERS.md)). Sandbox participants never come here: they are never
 verified or published.
 
-A participant in Malaysia also names its TIN at the tax authority (`tax id` at the end of its line): check that it is the
+A participant in Malaysia also names its TIN at the tax authority (`tax id` in its line): check that it is the
 claimant's too, and that the company has appointed you as its intermediary in the MyInvois portal. The documents of whoever
 is verified with a TIN are submitted in that taxpayer's name. `fiscenvo-asp participant-tax-id <participant-id>
 <TIN[:registration number]|exempt>` corrects it for the documents still to come. The same holds in Singapore for the GST
@@ -389,7 +389,8 @@ In two rolling restarts: first append the new key (`k1:<old>,k2:<new>`), so that
 put it first (`k2:<new>,k1:<old>`). New data is sealed with `k2`, old data still opens with `k1`. Prepended at once, the
 services that were not restarted yet meet data that they cannot open: workers leave it to the others ("sealed with a key
 that ARCHIVE_KEYS does not have here"), and the API shows a document's errors and events empty until then.
-Keep every key as long as data sealed with it is retained (7+ years per UAE PASR Annexure Item 5). Re-sealing old rows with the new key is not
+Keep every key as long as data sealed with it is retained (7+ years per UAE PASR Annexure Item 5; the record of an
+[end user](#who-your-end-users-are) for as long as you serve it, and `RETENTION_YEARS` more). Re-sealing old rows with the new key is not
 automated yet. `API_KEY_PEPPER` cannot rotate without reissuing every API key.
 
 ## Backups and restore
@@ -417,7 +418,8 @@ settled.
 
 Sandbox documents are no tax records: they are kept `SANDBOX_RETENTION_DAYS` (default 30) and the leader removes
 them every hour with their objects and events, whatever `PURGE_EXPIRED` says (`fiscenvo-asp sandbox-cleanup` runs it
-at once and prints how many it removed). Production documents are never touched by it.
+at once and prints how many it removed). What sandbox companies said of themselves (`end_user`) goes after as many days. Production
+documents and records are never touched by it.
 
 The append-only tables are monthly partitions (docs/ARCHITECTURE.md, "Database"). The leader creates three months
 ahead every hour (and `fiscenvo-asp migrate` does on every release); `SELECT * FROM asp_partitions` lists them with
