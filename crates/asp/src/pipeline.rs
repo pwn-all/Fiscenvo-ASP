@@ -870,10 +870,14 @@ async fn hurry_withdrawal_in(conn: &mut Conn, id: Uuid) -> Result<(), sqlx::Erro
 /// withdrawal or may get it: also one that a worker has in hand goes out. True when the report itself is still to go out.
 async fn keep_report_in(conn: &mut Conn, st: &AppState, id: Uuid) -> Result<bool, sqlx::Error> {
     let report: Option<(String, Option<String>, bool, bool)> = sqlx::query_as(
+        // (As `ap::on_mls` takes the answers: that it has any attempt, or refused the one that an unsent one repeats.)
         "SELECT d.fta_state,
                 CASE WHEN EXISTS (SELECT 1 FROM tdd_attempts a WHERE a.document_id = d.id AND a.report_no = d.tdd_report_no
                                                                  AND a.kind <> 'W' AND a.mls_code IN ('AP', 'AB'))
-                     THEN 'AP' ELSE r.mls_code END,
+                     THEN 'AP'
+                     WHEN d.tdd_peer_ap IS NULL AND EXISTS (SELECT 1 FROM tdd_attempts a WHERE a.document_id = d.id
+                                                               AND a.report_no = d.tdd_report_no AND a.kind = d.tdd_kind AND a.mls_code = 'RE')
+                     THEN 'RE' ELSE r.mls_code END,
                 d.tdd_receipt IS NOT NULL, d.fta_mls_rejected
            FROM documents d LEFT JOIN tdd_attempts r ON r.document_id = d.id AND r.kind <> 'W' AND r.attempt_no = d.tdd_attempt
           WHERE d.id = $1 AND d.undelivered AND d.fta_state NOT IN ('withdrawn', 'not_required')
@@ -1682,15 +1686,17 @@ async fn not_on_peppol(
     let (doctype, process) = (Id::parse(doctype)?, Id::parse(process)?);
     let receiver = Id::participant(receiver);
     let asked = async {
+        let Err(SendError::Permanent(why) | SendError::Unregistered(why)) =
+            resolve(st, &receiver, &doctype, &process).await
+        else {
+            return None;
+        };
+        // (As the lookup has just found it. Its SMP answers otherwise by now, or not at all: that is no word on who is listed.)
         let listed = match registrations(st, &receiver).await {
             Ok((_, types)) => peppol::smp::best_match(&doctype, &types).is_some(),
-            Err(e) if e.is_passing() => return None,
-            Err(_) => false,
+            Err(e) => e.is_passing(),
         };
-        match resolve(st, &receiver, &doctype, &process).await {
-            Err(SendError::Permanent(why) | SendError::Unregistered(why)) => Some((why, listed)),
-            _ => None,
-        }
+        Some((why, listed))
     };
     tokio::time::timeout(LOOKUP_PATIENCE, asked).await.ok().flatten()
 }
@@ -1833,17 +1839,26 @@ async fn replace_refused_in(
     Ok(Ok(stands.then(|| tdd_uuid.unwrap_or(old))))
 }
 
-/// Whether corner 5 may still have a document's latest report before it: sent, however that ended here (but for a refusal by
-/// its access point), and neither answered nor overdue. The architectures of Oman (§9.1.2) and Slovakia (§7.4.2): a report processed after the one that
+/// Corner 5's access point has refused the attempt `a` at a report of the document `d`, and that was the only time it went out:
+/// after a first time without an answer it may be there all the same.
+macro_rules! refused_at_the_door {
+    () => {
+        "(a.receipt IS NULL AND a.attempt_no = d.tdd_attempt AND a.dispatched_at = d.tdd_dispatched_at
+          AND EXISTS (SELECT 1 FROM peer_refusals WHERE ref_id = d.id AND transmission = a.transmission_key))"
+    };
+}
+pub(crate) use refused_at_the_door;
+
+/// Whether corner 5 may still have a document's latest report before it: sent, however that ended here, and neither
+/// answered nor overdue. The architectures of Oman (§9.1.2) and Slovakia (§7.4.2): a report processed after the one that
 /// replaces it or takes it back stands.
 pub async fn report_unanswered(conn: &mut Conn, st: &AppState, id: Uuid) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM tdd_attempts t JOIN documents d ON d.id = t.document_id
-                         WHERE d.id = $1 AND t.kind <> 'W' AND t.attempt_no = d.tdd_attempt AND t.mls_code IS NULL
-                           AND (t.receipt IS NOT NULL OR NOT EXISTS (SELECT 1 FROM peer_refusals
-                                                                      WHERE ref_id = d.id AND transmission = t.transmission_key))
-                           AND coalesce(t.sent_at, t.dispatched_at) > now() - make_interval(secs => $2))",
-    )
+    sqlx::query_scalar(concat!(
+        "SELECT EXISTS (SELECT 1 FROM tdd_attempts a JOIN documents d ON d.id = a.document_id
+                         WHERE d.id = $1 AND a.kind <> 'W' AND a.attempt_no = d.tdd_attempt AND a.mls_code IS NULL AND NOT ",
+        refused_at_the_door!(),
+        " AND coalesce(a.sent_at, a.dispatched_at) > now() - make_interval(secs => $2))"
+    ))
     .bind(id)
     .bind(st.cfg.cluster.mls_deadline.as_secs_f64())
     .fetch_one(conn)

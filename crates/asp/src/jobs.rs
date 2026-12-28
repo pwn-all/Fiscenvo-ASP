@@ -24,7 +24,7 @@ use uuid::Uuid;
 use crate::corner5::{self, Authority};
 use crate::iras::Verdict;
 use crate::national_smp::{self, Trouble};
-use crate::pipeline::{self, Conn, correction, transition_in};
+use crate::pipeline::{self, Conn, correction, refused_at_the_door, transition_in};
 use crate::tdd;
 use crate::transport::{self, SendError};
 use crate::ubl;
@@ -1315,8 +1315,9 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
             };
             let ep = match ep {
                 Ok(ep) => ep,
+                // (Not one that has gone out before: its receiver may have it.)
                 Err(SendError::Unregistered(why))
-                    if !matches!(d.state.as_str(), "delivered" | "failed")
+                    if d.peer_ap.is_none()
                         && d.fta_state != "not_required"
                         && corner5::of(&d.sender).is_some_and(|a| a.country == "SK") =>
                 {
@@ -1581,17 +1582,9 @@ async fn reported_only(st: &AppState, job: &Job, why: &str) -> Outcome {
     let done = async {
         let mut tx = st.db.begin().await?;
         fence_done(&mut tx, job).await?;
-        // (Not one that its receiver has had meanwhile.)
-        let only = sqlx::query(
-            "UPDATE documents SET report_only = true WHERE id = $1 AND state NOT IN ('delivered', 'failed')",
-        )
-        .bind(job.ref_id)
-        .execute(&mut *tx)
-        .await?;
-        if only.rows_affected() == 1 {
-            let note = format!("{why}: only reported; the invoice has to reach the buyer another way");
-            pipeline::transition_in(&mut tx, st, job.ref_id, None, None, Some(&note)).await?;
-        }
+        sqlx::query("UPDATE documents SET report_only = true WHERE id = $1").bind(job.ref_id).execute(&mut *tx).await?;
+        let note = format!("{why}: only reported; the invoice has to reach the buyer another way");
+        pipeline::transition_in(&mut tx, st, job.ref_id, None, None, Some(&note)).await?;
         tx.commit().await
     };
     match done.await {
@@ -2095,7 +2088,7 @@ struct AtCorner5 {
     /// The report may have arrived, also when its receipt was lost.
     sent: bool,
     /// It has refused each attempt at it, by a status message where that is the end of it (`Authority::withdraws_refused`), or
-    /// its access point did not take it.
+    /// at the door.
     refused: bool,
     /// The withdrawal in progress has gone out.
     withdrawing: bool,
@@ -2142,9 +2135,9 @@ async fn at_corner_5(conn: &mut Conn, id: Uuid) -> Result<AtCorner5, sqlx::Error
                             AND (a.receipt IS NOT NULL OR a.dispatched_at IS NOT NULL OR a.mls_code IS NOT NULL)) AS sent,
                 NOT ",
         correction!(),
-        " AND coalesce((SELECT bool_and($2 AND a.mls_code IS NOT DISTINCT FROM 'RE'
-                                                OR a.mls_code IS NULL AND a.receipt IS NULL
-                                                   AND EXISTS (SELECT 1 FROM peer_refusals WHERE ref_id = d.id AND transmission = a.transmission_key))
+        " AND coalesce((SELECT bool_and($2 AND a.mls_code IS NOT DISTINCT FROM 'RE' OR a.mls_code IS NULL AND ",
+        refused_at_the_door!(),
+        ")
                                   FROM tdd_attempts a WHERE a.document_id = d.id AND a.report_no = d.tdd_report_no AND a.kind <> 'W'
                                    AND (a.dispatched_at IS NOT NULL OR a.mls_code IS NOT NULL)), false) AS refused,
                 tdd_withdraw_peer_ap IS NOT NULL OR tdd_withdraw_dispatched_at IS NOT NULL AS withdrawing,

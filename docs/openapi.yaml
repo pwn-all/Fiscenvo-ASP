@@ -88,8 +88,8 @@ info:
     same key with another body or other query parameters is `409`. (The simulated inbound call answers `200` to every
     repeat.)
     Repeat a request after a timeout, a broken connection, a `408`, a `503` or a `502`/`504` from a load balancer with
-    the same key and body. Other `4xx` answers are final, but for `429` and the `409` of a correction that comes too early
-    (its message says what it waits for).
+    the same key and body. Other `4xx` answers are final, but for `429` and the `409` of a correction or a cancellation that
+    comes too early (its message says what it waits for).
 
     ## Pages
 

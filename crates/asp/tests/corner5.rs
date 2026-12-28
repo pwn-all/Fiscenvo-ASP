@@ -590,8 +590,9 @@ async fn a_slovak_report_is_never_abandoned() {
     w.reaches(&second, "failed", "accepted").await;
     assert_eq!(w.story("SK", &uuid), "SR");
 
-    // It has answered the correction's report; the receipt was lost, and the repeat is refused: the report is there.
-    for (n, answers_first) in [(9, true), (10, false)] {
+    // It has answered the correction's report; the receipt was lost, and the repeat is refused: the report is there. Also when
+    // the issuer has cancelled the correction before the answer comes.
+    for (n, answers_first, cancelled) in [(9, true, false), (10, false, false), (11, false, true)] {
         let xml = SLOVAK.document(Kind::Invoice, n).unwrap();
         let first = w.accepted(&xml).await;
         w.reaches(&first, "sent", "accepted").await;
@@ -614,6 +615,18 @@ async fn a_slovak_report_is_never_abandoned() {
         let unsure =
             "SELECT count(*) FROM documents WHERE tdd_uuid IS NOT NULL AND tdd_receipt IS NULL AND state = 'sent'";
         assert_eq!(w.env.count(unsure).await, 1, "no receipt came");
+        if cancelled {
+            w.refuse(&second).await;
+            assert_eq!(w.cancel(&second).await.0, 202);
+            let open = "SELECT count(*) FROM jobs WHERE done_at IS NULL AND kind = 'report_withdraw'";
+            w.env.until("nothing to take back, it seems", async || w.env.count(open).await == 0).await;
+            assert_eq!(w.story("SK", &uuid), "SR");
+            w.answered(&second, "0242:000773").await;
+            w.verdict(Some(Code::Accepted));
+            w.reaches(&second, "failed", "withdrawn").await;
+            assert_eq!(w.story("SK", &uuid), "SRD");
+            continue;
+        }
         if !answers_first {
             w.answered(&second, "0242:000773").await;
             w.verdict(Some(Code::Accepted));
