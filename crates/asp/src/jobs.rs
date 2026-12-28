@@ -572,7 +572,8 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
             crate::metrics::inc(&st.metrics.jobs_deferred);
             sqlx::query(concat!(
                 "UPDATE jobs SET run_at = now() + make_interval(secs => $3), locked_until = NULL,
-                        wake_from = 'infinity', attempts = $4
+                        wake_from = 'infinity', attempts = $4,
+                        first_attempt_at = CASE WHEN $4 + woken > 0 THEN first_attempt_at END
                   WHERE ",
                 held!()
             ))
@@ -2109,19 +2110,22 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
     {
         return Outcome::Done;
     }
-    // Wait for any in-flight `report` job to complete before deciding whether a Withdraw TDD is needed.
-    let report_open: bool = match sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM jobs WHERE kind = 'report' AND ref_id = $1 AND done_at IS NULL)",
-    )
+    // Wait for any in-flight `report` job to complete before deciding whether a Withdraw TDD is needed. (Corner 5 may
+    // be away for days: a report that waits for it is looked at once a minute.)
+    let report_open: Option<f64> = match sqlx::query_scalar(concat!(
+        "SELECT least(greatest(extract(epoch FROM run_at - now()), 2), 60)::float8 FROM jobs
+          WHERE kind = 'report' AND ref_id = $1 AND ",
+        open_job!()
+    ))
     .bind(id)
-    .fetch_one(&st.db)
+    .fetch_optional(&st.db)
     .await
     {
         Ok(v) => v,
         Err(e) => return db(e),
     };
-    if report_open {
-        return Outcome::Defer(Duration::from_secs(2));
+    if let Some(look_again) = report_open {
+        return Outcome::Defer(Duration::from_secs_f64(look_again));
     }
     if corner5::of(&d.sender).is_some_and(|a| a.country != "AE") {
         // As it is now: `d` was read before the report job was seen to be over.

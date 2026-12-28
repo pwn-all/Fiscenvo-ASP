@@ -750,6 +750,17 @@ async fn early_withdraw_ap_reconciles_receipt_and_ambiguous_dispatch_never_skips
     // C3 sends RE -> report must NOT skip (tdd_peer_ap is set), and report_withdraw MUST send TDD(W)!
     let (mh, mx) = mls_message("000333", &sbdh1, Code::Rejected);
     assert_eq!(env.as4_send(&c3_creds, &mh, &mx, &new_message_id()).await.0, 200);
+    // As long as the report waits, for days perhaps, the withdrawal looks once a minute, and that is no attempt.
+    fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+    let (tried, first, again): (i32, Option<time::OffsetDateTime>, f64) = sqlx::query_as(
+        "SELECT attempts, first_attempt_at, extract(epoch FROM run_at - now())::float8 FROM jobs
+          WHERE kind = 'report_withdraw' AND ref_id = $1",
+    )
+    .bind(u1)
+    .fetch_one(&env.st.db)
+    .await
+    .unwrap();
+    assert!(tried == 0 && first.is_none() && (20.0..=60.0).contains(&again), "{tried} {first:?} {again}");
     sqlx::query("UPDATE jobs SET run_at = now() WHERE ref_id = $1 AND done_at IS NULL")
         .bind(u1)
         .execute(&env.st.db)

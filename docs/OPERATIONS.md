@@ -462,9 +462,9 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
 * **A document or its report waits for more than a day** (`asp_documents_oldest_open_seconds`): `SELECT kind, ref_id, attempts,
   first_attempt_at, run_at, last_error FROM jobs WHERE done_at IS NULL AND created_at < now() - interval '1 day' AND kind IN
   ('send', 'clear', 'report', 'report_withdraw', 'iras')`. With attempts, its receiver is down (a report: "A tax authority's
-  corner 5 unreachable"). Without, something waits without end: MyInvois still says "Submitted" (ask IRBM), the document's
-  eDelivery partner is not in `EDELIVERY_PARTNERS_PATH` any more or its certificate has expired (the document has an event that
-  says so), or no worker has the connection or the corner 5 it needs.
+  corner 5 unreachable"). Without, something waits without end: a withdrawal for its report, which has not arrived itself,
+  MyInvois still says "Submitted" (ask IRBM), the document's eDelivery partner is not in `EDELIVERY_PARTNERS_PATH` any more or its
+  certificate has expired (the document has an event that says so), or no worker has the connection or the corner 5 it needs.
 * **Our status message does not reach the access point** that sent us the document (MLS; `asp_mls_overdue`, after a day
   `asp_mls_oldest_open_seconds`): it is tried until it arrives, again after 3 minutes, then at longer intervals up to 6 hours, and
   at once when that access point answers something else. Until 28 February 2027 it may not have an address for them yet (Peppol
