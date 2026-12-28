@@ -60,6 +60,7 @@ spec:
             - { name: PEPPOL_SPID, valueFrom: { secretKeyRef: { name: asp-peppol, key: spid } } }
             - { name: PEPPOL_AP_KEY_PATH, value: /run/secrets/asp/ap/tls.key }
             - { name: AP_ADDR, value: "0.0.0.0:8081" }
+            - { name: HEADER_READ_TIMEOUT_SECS, value: "120" }
           ports:
             - { name: as4, containerPort: 8081 }
             - { name: ops, containerPort: 9090 }
@@ -69,7 +70,7 @@ spec:
             capabilities: { drop: ["ALL"] }
           resources:
             requests: { cpu: 250m, memory: 128Mi }
-            limits: { cpu: "2", memory: 1Gi }
+            limits: { cpu: "2", memory: 2Gi }
           startupProbe:
             httpGet: { path: /healthz, port: ops }
             periodSeconds: 2

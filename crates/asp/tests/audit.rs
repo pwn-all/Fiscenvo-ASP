@@ -72,6 +72,7 @@ async fn in_production_every_command_that_changes_something_wants_a_name() {
         "migrate",
         "report-preview",
         "testbed-send",
+        "service-report",
         "sml-smp-read",
         "partner-list",
         "partner-show",

@@ -1387,6 +1387,34 @@
             "format": "date-time",
             "type": "string"
           },
+          "delay": {
+            "description": "`GET /v1/documents/{id}` only: a document that has no receipt from its receiver's access point ten minutes after its sending began, as long as that lasts; the client was told with the event `delayed`. Nothing is asked of the client: the document is tried for three days, then it is `failed`.",
+            "properties": {
+              "next_attempt_at": {
+                "description": "At the latest then; `null` while an attempt is under way.",
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reason": {
+                "description": "Why it has not arrived yet, in words for people.",
+                "type": "string"
+              },
+              "since": {
+                "description": "When its sending began.",
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": [
+              "since",
+              "reason",
+              "next_attempt_at"
+            ],
+            "type": "object"
+          },
           "direction": {
             "enum": [
               "outbound",
@@ -1528,7 +1556,7 @@
             ]
           },
           "event": {
-            "description": "The new state (`received`, `validated`, `rejected`, `sent`, `delivered`, `failed`), `fta_` and the new `fta_state` (`fta_reported`, `fta_accepted`, `fta_rejected`, `fta_failed`, `fta_pending`, `fta_not_required`, `fta_withdrawn`), `fta_withdraw_reported` (corner 5 was asked to take the report back), or `note` (a detail without a change of state).",
+            "description": "The new state (`received`, `validated`, `rejected`, `sent`, `delivered`, `failed`), `fta_` and the new `fta_state` (`fta_reported`, `fta_accepted`, `fta_rejected`, `fta_failed`, `fta_pending`, `fta_not_required`, `fta_withdrawn`), `fta_withdraw_reported` (corner 5 was asked to take the report back), `delayed` (not delivered ten minutes after its sending began: the detail says why, and when it is tried next; once, without a change of state), or `note` (a detail without a change of state).",
             "type": "string"
           }
         },
@@ -8392,7 +8420,7 @@
     },
     "document.updated": {
       "post": {
-        "description": "Every event of one of the company's documents, sent or received (a change of state, or a `note`).",
+        "description": "Every event of one of the company's documents, sent or received: a change of state, a `note`, or `delayed` (no receipt ten minutes after its sending began).",
         "operationId": "onDocumentUpdated",
         "parameters": [
           {

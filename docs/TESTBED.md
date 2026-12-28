@@ -235,7 +235,7 @@ A document may have a million XML nodes, whatever its size: elements, their attr
 indent it. An invoice of 10 MB has up to 870 000.
 
 For larger files raise both settings of `asp-ap`: `MAX_BODY_BYTES_IN_FLIGHT` must be at least 2 × `MAX_DOCUMENT_BYTES` +
-1 MiB (`MAX_DOCUMENT_BYTES=62914560` and `MAX_BODY_BYTES_IN_FLIGHT=126877696` take 60 MiB). The command sends up to
+1 MiB (`MAX_DOCUMENT_BYTES=62914560` and `MAX_BODY_BYTES_IN_FLIGHT=126877696` take 60 MiB; what 100 MB take: [DEPLOYMENT.md](DEPLOYMENT.md#what-peppol-asks-for)). The command sends up to
 100 MiB whatever they say.
 
 ## What only the Testbed sees

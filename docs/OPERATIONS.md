@@ -836,7 +836,7 @@ was written, or not that old by the clock of the service.
   shutdown) for load balancers and Kubernetes. It answers within 5 s, and while the database is busy not much sooner: give
   probes a longer timeout than that (`deploy/k8s` has 6 s). `/metrics`
   for Prometheus on every service (`asp_service_info{service=…}`): submitted, rejected, received, AS4 sent and
-  failed, inbound refused, inbound for the second certificate of a renewal
+  failed, inbound refused, receipts that took more than 2 s (`asp_as4_receipts_late_total`), inbound for the second certificate of a renewal
   (`asp_as4_inbound_second_certificate_total`), TDDs reported, MLS sent, webhooks delivered and failed; jobs done, failed, retried,
   deferred; lease expiries (`asp_job_lease_expiries_total`: a worker died), leases lost and handed back; rate-limit
   and quota refusals, requests shed by a listener at its limits (`asp_requests_shed_total`); leadership (`asp_leader`, `asp_leader_terms_total`, `asp_singleton_runs_total`); revocation by
@@ -844,10 +844,12 @@ was written, or not that old by the clock of the service.
   `asp_as4_send_seconds`, `asp_as4_receive_seconds`, `asp_job_seconds{kind}`). Workers add the cluster-wide queue:
   `asp_jobs_due`, `asp_jobs_ready`, `asp_jobs_running`, `asp_jobs_oldest_ready_seconds`, `asp_jobs_dead`,
   `asp_documents_oldest_open_seconds` (the oldest document or report still to be sent, cleared or reported, also while it only
-  waits), `asp_mls_oldest_open_seconds` (the same of status messages), `asp_partitions_ahead_days`, `asp_fta_reports_overdue`,
-  `asp_fta_reports_refused`, `asp_mls_overdue`, `asp_participants_unpublished`, `asp_participants_removal_overdue`, `asp_end_users_incomplete`,
-  `asp_end_users_due` (take the max across workers, not the sum). `asp_jobs_dead` counts what was given up in the last seven days, also
-  what has been sent again since: `fiscenvo-asp status` names what is still open. Every listener
+  waits), `asp_mls_oldest_open_seconds` (the same of status messages), `asp_documents_delayed` (documents without a receipt ten
+  minutes after their sending began, but for Slovak ones whose buyer is not on Peppol), `asp_partitions_ahead_days`,
+  `asp_fta_reports_overdue`, `asp_fta_reports_refused`, `asp_mls_overdue`, `asp_participants_unpublished`,
+  `asp_participants_removal_overdue`, `asp_end_users_incomplete`, `asp_end_users_due` (take the max across workers, not the sum).
+  `asp_jobs_dead` counts what was given up in the last seven days, also what has been sent again since: `fiscenvo-asp status` names
+  what is still open. Every listener
   counts `asp_connections_refused_total` and `asp_slow_clients_cut_total`; `asp_documents_late_total` counts
   UAE submissions after the 14-Business-Day transmission deadline. Sandbox documents count in none of the document
   counters (`asp_documents_*_total`): they are no tax records.
@@ -859,7 +861,8 @@ was written, or not that old by the clock of the service.
   `AspNotReady` matches scrape jobs named `asp-*` or, for pods found by their annotations, the pod label
   `app_kubernetes_io_name` (keep the usual `labelmap` of `__meta_kubernetes_pod_label_(.+)`).
 * Alert on: `asp_jobs_dead > 0`; `asp_jobs_oldest_ready_seconds > 300` (workers too few or stuck);
-  `asp_documents_oldest_open_seconds > 86400` (Incidents, "A document or its report waits for more than a day");
+  `asp_documents_delayed > 0` (Incidents, "A receiving access point down for hours"); `asp_as4_receipts_late_total` rising
+  ("Service levels"); `asp_documents_oldest_open_seconds > 86400` (Incidents, "A document or its report waits for more than a day");
   `asp_mls_oldest_open_seconds > 86400` (Incidents, "Our status message does not reach the access point"); `sum(asp_leader)
   != 1` for 5 minutes; `asp_job_lease_expiries_total` rising (workers dying); `asp_as4_send_failed_total` rising;
   `asp_revocation_soft_failed_total > 0` in production (should be impossible); `fta_state = failed` documents;
@@ -882,6 +885,53 @@ was written, or not that old by the clock of the service.
   contents, keys or API keys. Every API answer carries `X-Request-Id` (the trace id) and `traceparent`; quote it
   when a client reports a problem. With `OTEL_EXPORTER_OTLP_ENDPOINT` set, spans go to your OpenTelemetry
   collector and one trace shows a document's request, its jobs and the AS4 exchange.
+
+## Service levels
+
+What Peppol and some authorities ask of an access point by the clock is measured for every document and kept with it.
+
+```sh
+fiscenvo-asp service-report 2027-01            # that month (UTC, by the day a document was stored); --json for a program
+```
+
+It prints for each level how many messages it applied to, how many kept it, their share, whether that is enough, and each one that
+did not: document id, access point, and from when to when it took (`to` is `-` as long as it is not over). With that you can answer an
+authority that asks, or the operator at the other end. In JSON a level has `messages`, `kept`, `share_percent`, `met` and
+`breaches`, each of those with `document_id`, `access_point`, `from`, `first_attempt_at`, `to` and `seconds`. A month that is not over
+can be asked for too.
+
+| Level | From | To | Within | Of all messages |
+| ----- | ---- | -- | ------ | --------------- |
+| `mls-sent` | a received document's AS4 timestamp | our **first** attempt to send its status message (MLS) | 20 min | 99.5 % |
+| `mls-received` | our AS4 timestamp of a document or report | the arrival of the status message of its receiver or of corner 5 | 25 min | 99.5 % |
+| `receipt` | the last byte of a received document | our receipt | 2 s | all |
+| `client-told` | our first attempt to send a document that then has no receipt | its client is told ([API.md](API.md#a-document-that-is-delayed)) | 10 min | all |
+| `ae-mls-sent`, `ae-mls-received` | as above, UAE | the arrival of the status message, ours and theirs | 10 min | all |
+| `ae-report` | the validation of a document that a UAE participant sends | corner 5's receipt for its report, or its status message where that came first | 15 min | all |
+| `om-report`, `om-report-consumer`, `om-report-received` | the validation (or arrival) of an Omani participant's document | the same | 15 min, to a consumer 30 | all |
+| `sk-mls-sent`, `sk-report` | the arrival, and the submission, of a Slovak participant's document | our first attempt to send its status message, and the same as above | 10 and 15 min | all |
+
+The first two are the service levels MLS-1 and MLS-2 of the Peppol Network Policy 1.0.0 (4.3), for documents below 10 MB: they are
+judged monthly, and M2 is "the first sending attempt" (Service Provider Operational Guideline on MLS 1.0.0, 5.4), so that a sender whose
+access point is down does not count against you. (An attempt counts whatever it failed of, a certificate of yours that had expired
+too.) The next two are from the Peppol Service Level Requirements 1.0.1 (6 and 7). Then
+those of the authorities: the UAE's requirements 2025.06.10 (annexure, 1 to 4), Oman's (annex A), and the times of Slovakia's testbed
+(solution architecture 1.2.2, appendix C), as its law names none. They give no percentage, so every message counts; they are
+left out in a month without such a message.
+
+* **Two clocks.** An AS4 timestamp is taken from the clock of the access point that sent the message. Keep yours right with NTP.
+* **Not measured:** your own availability (99.5 % of a month, where 10 s without an answer are an outage; Service Level Requirements
+  1.0.1, 3 and 4). A service does not notice its own absence: have the access point and the SMP asked from outside, every few seconds.
+  The report names this, and what else it cannot know, at its end.
+* **Not in it:** documents of sandbox accounts, and those of eDelivery partners, except in the number of documents. What a release
+  before 2.1 stored has no times: the report says how many documents that are.
+* **What it costs.** It reads the month's documents once, day by day through an index, from the read replica where
+  `DATABASE_READ_URL` is set, over one connection. A month of 1.6 million documents took 26 s, and 96 s when PostgreSQL had to read
+  all of it from the disk first (measured with PostgreSQL 18 on a busy machine of 8 processors).
+
+`asp_as4_receipts_late_total` (alert `AspReceiptsLate`) tells of a receipt that took longer than 2 s while there is still something to
+be done about it: look at the time to the database and the object store, and at the processors of `asp-ap`; documents of tens of
+megabytes take that long by themselves ([DEPLOYMENT.md](DEPLOYMENT.md#what-peppol-asks-for)).
 
 ## Incidents
 
@@ -915,12 +965,18 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   through PgBouncer `idle_transaction_timeout` does it), and another worker takes the work over. If it was adding to the
   [audit log](#who-did-what) at that moment, what is recorded there is refused until then (`503`; a command says "lock
   timeout"): changes of clients, partners and participants, archive exports, cancellations. Documents go on.
-* **A receiving access point down for hours:** its documents stay `submitted`/`accepted`, `status` has the reason (the document's
-  events only once the attempts have run out); they are sent soon after its first successful answer, to an old document or a
+* **A receiving access point down for hours:** its documents stay `submitted`/`accepted`, `status` has the reason; they are sent
+  soon after its first successful answer, to an old document or a
   new one. They are retried for three days (22 attempts), longer than a weekend, before they fail; so are those to a receiver
   whose certificate has expired, was revoked or is of a CA no longer trusted, or whose SMP's certificate has expired or was
   revoked: nothing is sent meanwhile. Once it answers again, `fiscenvo-asp document-retry --failed-since 2026-12-27 --receiver
-  POP000333` sends again what was given up meanwhile (below).
+  POP000333` sends again what was given up meanwhile (below). The client is told within ten minutes, in words without addresses (the
+  event `delayed`; the event `failed` has the reason once the attempts have run out), and `asp_documents_delayed` counts these
+  documents: Peppol asks you to look into it at once (Service Level Requirements 1.0.1, 7). What they wait for is `who` under
+  "Waiting" in `status`: `ap:<name>` is an access point that does not answer: tell its operator (the receiver's entry in the SMP has a
+  `TechnicalContactUrl`). `certificate`: a certificate of the receiver's provider is not valid. `registration`: the SML does not know
+  the receiver. `smp:<host>` or `sml`: the receiver's SMP or the SML's DNS does not answer. Nothing: a problem of this service, or
+  that access point is busy with our other messages; the `reason` says which.
 * **Our access point certificate expired:** nothing is sent (jobs wait with "our access point certificate …
   expired"); put the new one in at once, as in step 2 [above](#the-access-point-certificate) but without a second pair (an
   expired one is not used); the waiting jobs go out on their next attempt. The `asp_certificate_expiry_seconds`

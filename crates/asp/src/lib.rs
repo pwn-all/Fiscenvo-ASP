@@ -15,6 +15,7 @@ pub mod corner5;
 pub mod country;
 pub mod crypto;
 pub mod deadlines;
+pub mod delay;
 pub mod directory;
 pub mod edelivery;
 pub mod end_user;
@@ -25,6 +26,7 @@ pub mod iras;
 pub mod jobs;
 pub mod json_doc;
 pub mod leader;
+pub mod levels;
 pub mod limits;
 pub mod metrics;
 pub mod myinvois;
@@ -107,6 +109,10 @@ pub struct AppState {
     pub wake: Arc<tokio::sync::Notify>,
     /// Turns for [`AppState::compute`].
     pub processors: Arc<tokio::sync::Semaphore>,
+    /// Bytes of [`AppState::room`], and of [`AppState::wait_to_unpack`]: apart, as a worker in the same process may have a
+    /// document in hand while it waits for the access point to answer that very one.
+    pub room: Arc<tokio::sync::Semaphore>,
+    pub unpacked: Arc<tokio::sync::Semaphore>,
     /// Set on a shutdown signal: readiness fails so load balancers stop sending requests.
     pub draining: Arc<std::sync::atomic::AtomicBool>,
     /// Our SPID (scheme 0242 value): MLS sender/receiver and TDD reporter's representative.
@@ -193,8 +199,12 @@ fn options(cfg: &config::Cluster, writes: bool) -> sqlx::postgres::PgPoolOptions
         .before_acquire(move |conn, meta| {
             Box::pin(async move { Ok(meta.idle_for < POOL_IDLE_CHECK || usable(conn, writes).await?) })
         })
-        // sqlx pings what comes back to the pool, however long that takes: a dead connection would keep its place.
-        .after_release(move |conn, _| Box::pin(usable(conn, writes)))
+        // sqlx pings what comes back to the pool, however long that takes: a dead connection would keep its place. And
+        // each would keep the buffers of its largest statement: with the documents in the database three times one.
+        .after_release(move |conn, _| {
+            sqlx::Connection::shrink_buffers(conn);
+            Box::pin(usable(conn, writes))
+        })
         .after_connect(move |conn, _| {
             let told = told.clone();
             Box::pin(async move {
@@ -643,6 +653,34 @@ impl AppState {
         task.await.map_err(|e| format!("validation task: {e}"))
     }
 
+    /// Room for a stored document of `bytes` (None: unknown), which takes several times that while it is opened, sent, reported
+    /// or handed out: a process has so many of them in hand at once (`Config::documents_in_hand`), small ones not counted.
+    /// None: not now.
+    pub fn room(&self, bytes: Option<i32>) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.room.clone().try_acquire_many_owned(self.share(bytes.unwrap_or(0) as usize)).ok()
+    }
+
+    /// The same, once there is some.
+    pub async fn wait_for_room(&self, bytes: Option<i32>) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.room.clone().acquire_many_owned(self.share(bytes.unwrap_or(0) as usize)).await.ok()
+    }
+
+    /// The same for a received document, which is about to be unpacked.
+    async fn wait_to_unpack(&self, bytes: usize) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.unpacked.clone().acquire_many_owned(self.share(bytes)).await.ok()
+    }
+
+    /// (One that is larger than all of it, from before the setting was lowered, has it alone.)
+    fn share(&self, bytes: usize) -> u32 {
+        if bytes <= server::ANSWER_PIECE { 0 } else { bytes.min(self.cfg.documents_in_hand()) as u32 }
+    }
+
+    /// The message is built and goes out: from here on it takes about its size, no longer several times that. A
+    /// receiver that hangs keeps it for minutes, and the documents for others must not have to wait for that.
+    fn on_its_way(room: &mut tokio::sync::OwnedSemaphorePermit) {
+        drop(room.split(room.num_permits() / 4 * 3));
+    }
+
     /// Connects for `service`. The all-in-one process and `fiscenvo-asp migrate` apply the migrations (sqlx
     /// takes a lock, so concurrent starts are safe; through PgBouncer run `migrate` against the database
     /// directly); the scaled services and the other operator commands only check the schema is current.
@@ -803,6 +841,8 @@ impl AppState {
             processors: Arc::new(tokio::sync::Semaphore::new(
                 std::thread::available_parallelism().map_or(2, std::num::NonZero::get),
             )),
+            room: Arc::new(tokio::sync::Semaphore::new(cfg.documents_in_hand())),
+            unpacked: Arc::new(tokio::sync::Semaphore::new(cfg.documents_in_hand())),
             vault: crypto::Vault::new(cfg.archive_keys.clone()),
             blobs: blob::Blobs::new(&cfg.cluster.blob_store, cfg.http_timeout),
             http: net::Peppol::new(net::client(cfg.allow_private_network, cfg.http_timeout)),
@@ -1089,6 +1129,11 @@ pub async fn run_until(
     let mut set = tokio::task::JoinSet::new();
     let s = st.service;
     let cfg = st.cfg.clone();
+    if cfg.stage == config::Stage::Production {
+        for setting in cfg.below_peppol(s) {
+            tracing::warn!("{setting} (docs/DEPLOYMENT.md, \"What Peppol asks for\")");
+        }
+    }
     if matches!(s, Service::All | Service::Api) {
         set.spawn(listen(cfg.api_addr, api_app(st.clone()), "client API", st.clone(), http_stopped.clone()));
     }

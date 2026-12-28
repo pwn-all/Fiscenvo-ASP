@@ -35,6 +35,7 @@ pub const USAGE: &str = "usage: (and the partner and account commands below; one
   fiscenvo-asp participant-migrate-finish <participant-id> <new-smp-url>   (old SMP after DNS cutover)
   fiscenvo-asp report-preview <YYYY-MM>   (prints that month's Peppol TSR and EUSR without sending them)
   fiscenvo-asp testbed-send <file> [evidence directory] [instance identifier]   (test stage only: sends an envelope of the Peppol Testbed, or a ZIP of them, byte for byte, or a TSR or EUSR in the monthly job's envelope, and keeps the evidence, docs/TESTBED.md)
+  fiscenvo-asp service-report <YYYY-MM> [--json]   (that month's service levels: how many messages kept each, and which did not)
   fiscenvo-asp document-retry <document-id> [--confirm-c5-missing]   (retries a failed send/report/withdraw, resubmits a C5-rejected TDD as TDT-006=R, reconciles a pending receipt, or with --confirm-c5-missing retries an overdue missing-C5-MLS TDD after status reconciliation)
   fiscenvo-asp audit-log client|partner|participant|document|person <id or name> [count]   (who did what, the newest first)
   fiscenvo-asp audit-verify [head]   (whether anybody has touched the audit log; with the head that it printed before, also whether its end is there)
@@ -50,7 +51,7 @@ pub fn usage() -> String {
 }
 
 /// The commands that [`command`] runs itself.
-const COMMANDS: [&str; 20] = [
+const COMMANDS: [&str; 21] = [
     "serve",
     "migrate",
     "participant-verify",
@@ -59,6 +60,7 @@ const COMMANDS: [&str; 20] = [
     "participants-republish",
     "report-preview",
     "testbed-send",
+    "service-report",
     "rules-import",
     "document-retry",
     "sml-smp-register",
@@ -81,11 +83,12 @@ pub fn commands() -> impl Iterator<Item = &'static str> {
 
 /// The commands that change nothing, and the two that a deployment runs and no person: `serve`, and `migrate`, whose
 /// changes are in `_sqlx_migrations`. Any other needs a name.
-const NAMELESS: [&str; 21] = [
+const NAMELESS: [&str; 22] = [
     "serve",
     "migrate",
     "report-preview",
     "testbed-send",
+    "service-report",
     "sml-smp-read",
     "partner-list",
     "partner-show",
@@ -225,6 +228,10 @@ pub async fn command(st: &AppState, cmd: &str, args: &[String]) -> Result<(), St
         ("testbed-send", [file, rest @ ..]) if rest.len() < 3 => {
             let dir = rest.first().map_or("testbed-evidence", String::as_str);
             crate::testbed::send(st, file, dir, rest.get(1).map(String::as_str)).await
+        }
+        ("service-report", args) => {
+            println!("{}", crate::levels::cli(st, args).await?);
+            Ok(())
         }
         ("document-retry", [_]) | ("document-retry", [_, _]) => {
             let (id_str, confirm_c5_missing) = match args {

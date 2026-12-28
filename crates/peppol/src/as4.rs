@@ -186,22 +186,36 @@ pub struct UserMessage {
 }
 
 /// Limits for inbound messages.
-#[derive(Debug, Clone, Copy)]
-pub struct Limits {
+#[derive(Clone, Copy)]
+pub struct Limits<'a> {
     pub max_payload: usize,
     pub max_ratio: usize,
+    /// Called before a payload is unpacked, with the size that it will have: returns once there is room for it.
+    pub room: &'a dyn Fn(usize),
 }
 
-impl Default for Limits {
+impl Default for Limits<'_> {
     fn default() -> Self {
-        Limits { max_payload: 100 * 1024 * 1024, max_ratio: 1000 }
+        Limits { max_payload: 100 * 1024 * 1024, max_ratio: 1000, room: &|_| () }
     }
 }
 
 pub fn now() -> String {
-    let t = time::OffsetDateTime::now_utc();
+    timestamp(time::OffsetDateTime::now_utc())
+}
+
+/// A UTC time as `MessageInfo/Timestamp` has it.
+pub fn timestamp(t: time::OffsetDateTime) -> String {
     let f = time::macros::format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z");
     t.format(&f).expect("formatting a UTC timestamp")
+}
+
+/// The time that a `MessageInfo/Timestamp` names: an xsd:dateTime, in UTC (ebMS 3.0 §5.2.2.1) also where it does not say so.
+/// None for anything else, or outside the years 0 to 9999: a sender's clock is no reason to refuse its message.
+pub fn read_timestamp(s: &str) -> Option<time::OffsetDateTime> {
+    let read = |s: &str| time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok();
+    let t = read(s.trim()).or_else(|| read(&format!("{}Z", s.trim())))?;
+    t.checked_to_offset(time::UtcOffset::UTC).filter(|t| t.year() >= 0)
 }
 
 pub fn new_id(domain: &str) -> String {
@@ -385,6 +399,8 @@ pub fn build_user_message_in(
         Part { content_type: payload_type.into(), content_id: Some(cid.clone()), body: payload.clone() }
     };
     let signed = if compress { dsig::sha256(&payload) } else { signed_digest(mime_type, &payload)? };
+    // Of a large one there are two copies more below.
+    drop(payload);
     let soap =
         sign_envelope(creds, &security_inner, &messaging, (&body_id, &messaging_id, &sig_bst), &[(&cid, signed)]);
     let digests = signed_digests(&soap)?;
@@ -839,13 +855,20 @@ fn user_message(doc: &Document, messaging: NodeId, pmode: &Pmode) -> Result<(Use
 
 fn gunzip(data: &[u8], limits: Limits) -> Result<Vec<u8>, EbmsError> {
     let cap = limits.max_payload.min(data.len().saturating_mul(limits.max_ratio)).max(1024);
-    let mut out = Vec::new();
+    // How long it is stands at its end (RFC 1952, ISIZE); the decoder compares that too, once it is through.
+    let stated = data.last_chunk().map_or(0, |size| u32::from_le_bytes(*size) as usize);
+    let beyond = |what: &str| EbmsError::decompress(format!("the payload expands beyond the {what} size"));
+    if stated > cap {
+        return Err(beyond("allowed"));
+    }
+    (limits.room)(stated);
+    let mut out = Vec::with_capacity(stated);
     flate2::read::GzDecoder::new(data)
-        .take(cap as u64 + 1)
+        .take(stated as u64 + 1)
         .read_to_end(&mut out)
         .map_err(|e| EbmsError::decompress(e.to_string()))?;
-    if out.len() > cap {
-        return Err(EbmsError::decompress("the payload expands beyond the allowed size"));
+    if out.len() > stated {
+        return Err(beyond("stated"));
     }
     Ok(out)
 }
@@ -1037,6 +1060,7 @@ pub fn receive_in(
             if data.len() > limits.max_payload {
                 return Err(fail(EbmsError::policy("payload too large")));
             }
+            (limits.room)(data.len());
             data
         }
         _ => return Err(fail(EbmsError::decompress("unsupported CompressionType"))),
@@ -1251,6 +1275,52 @@ mod tests {
         let ids = (format!("id-body-{u}"), format!("id-messaging-{u}"), format!("X509-sig-{u}"));
         let messaging = edit(error_messaging(&ids.1, Some(ref_to), e, "b.test"));
         sign_envelope(creds, &bst(&ids.2, &creds.cert), &messaging, (&ids.0, &ids.1, &ids.2), &[])
+    }
+
+    /// So that a megabyte of a message does not become a hundred before anybody has looked.
+    #[test]
+    fn a_payload_is_unpacked_once_there_is_room_and_no_further_than_it_states() {
+        let pack = |data: &[u8], states: Option<u32>| {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            gz.write_all(data).unwrap();
+            let mut gz = gz.finish().unwrap();
+            if let Some(size) = states {
+                let at = gz.len() - 4;
+                gz[at..].copy_from_slice(&size.to_le_bytes());
+            }
+            gz
+        };
+        let asked = std::cell::RefCell::new(Vec::new());
+        let room = |bytes: usize| asked.borrow_mut().push(bytes);
+        let limits = Limits { max_payload: 4096, room: &room, ..Limits::default() };
+        let refused = |gz: &[u8]| gunzip(gz, limits).unwrap_err().detail;
+        assert_eq!(gunzip(&pack(&[7; 4096], None), limits).unwrap(), [7; 4096]);
+        assert_eq!(asked.take(), [4096]);
+        assert!(refused(&pack(&[7; 4097], None)).contains("beyond the allowed size"));
+        assert!(refused(&pack(b"x", Some(4097))).contains("beyond the allowed size"));
+        assert!(asked.take().is_empty(), "what is refused takes no room");
+        assert!(refused(&pack(&[7; 4096], Some(2000))).contains("beyond the stated size"));
+        assert!(gunzip(&pack(b"x", Some(2000)), limits).is_err(), "nor may it have less");
+    }
+
+    #[test]
+    fn timestamps_of_other_access_points_are_read_as_utc() {
+        let at = time::macros::datetime!(2026-12-16 10:00:00.125 UTC);
+        assert_eq!(timestamp(at), "2026-12-16T10:00:00.125Z");
+        for same in [
+            "2026-12-16T10:00:00.125Z",
+            " 2026-12-16T12:00:00.125000000+02:00\n",
+            "2026-12-16T04:30:00.125-05:30",
+            "2026-12-16T10:00:00.125",
+        ] {
+            assert_eq!(read_timestamp(same), Some(at), "{same}");
+        }
+        for none in ["", "yesterday", "2026-12-16", "2026-13-16T10:00:00Z", "+12026-12-16T10:00:00Z"] {
+            assert_eq!(read_timestamp(none), None, "{none}");
+        }
+        for beyond in ["9999-12-31T23:59:59-00:01", "0000-01-01T00:00:00+00:01"] {
+            assert_eq!(read_timestamp(beyond), None, "{beyond}");
+        }
     }
 
     #[test]

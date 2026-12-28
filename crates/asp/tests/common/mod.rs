@@ -615,9 +615,21 @@ impl Env {
     }
 
     pub async fn as4_send_sbd(&self, from: &Credentials, h: &Header, sbd: &[u8], message_id: &str) -> (u16, String) {
+        self.as4_send_at(from, h, sbd, message_id, as4::now()).await
+    }
+
+    /// The same by a clock that says `timestamp`.
+    pub async fn as4_send_at(
+        &self,
+        from: &Credentials,
+        h: &Header,
+        sbd: &[u8],
+        message_id: &str,
+        timestamp: String,
+    ) -> (u16, String) {
         let meta = UserMessage {
             message_id: message_id.to_string(),
-            timestamp: as4::now(),
+            timestamp,
             conversation_id: Uuid::new_v4().to_string(),
             from_party: String::new(),
             to_party: String::new(),

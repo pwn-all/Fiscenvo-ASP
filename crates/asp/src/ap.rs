@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use crate::AppState;
 use crate::corner5;
 use crate::edelivery::{self, Partner};
-use crate::pipeline::{self, Received};
+use crate::pipeline::{self, By, Received};
 
 /// The largest AS4 message: the document, encrypted and in MIME, plus the SOAP envelope.
 pub fn max_as4_body(st: &AppState) -> usize {
@@ -123,18 +123,48 @@ fn content_type(headers: &HeaderMap) -> String {
     headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string()
 }
 
+/// "After having received the last byte" (Peppol Service Level Requirements 1.0.1, 6 and note 1).
+const RECEIPT_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A receipt took longer than that: counted, and kept with the document (a status message has none). Written after the
+/// answer, and only then, so that the others cost nothing.
+fn receipt_was_late(st: &AppState, peer: String, message_id: String, took: std::time::Duration) {
+    crate::metrics::inc(&st.metrics.as4_receipts_late);
+    tracing::warn!(peer, message_id, secs = took.as_secs_f64(), "a receipt took longer than Peppol allows");
+    let db = st.db.clone();
+    tokio::spawn(async move {
+        let kept = sqlx::query(
+            "UPDATE documents SET receipt_ms = greatest(receipt_ms, $3)
+              WHERE id = (SELECT document_id FROM as4_received WHERE peer_ap = $1 AND message_id = $2)",
+        )
+        .bind(peer)
+        .bind(message_id)
+        .bind(took.as_millis() as i32)
+        .execute(&db);
+        if let Err(e) = crate::answered(std::time::Duration::from_secs(60), kept).await {
+            tracing::warn!(error = %e, "keeping the time of a late receipt");
+        }
+    });
+}
+
 async fn receive(st: AppState, partner: Option<Arc<Partner>>, ct: String, body: Bytes) -> Response {
+    // The body is complete: its last byte has just arrived.
+    let arrived = std::time::Instant::now();
     let Ok((our, second)) = creds(&st, partner.as_deref(), &ct, &body).await else {
         return unavailable("access point key");
     };
     let (our2, partner2) = (our.clone(), partner.clone());
     let st2 = st.clone();
     let rt = tokio::runtime::Handle::current();
-    let limits = Limits { max_payload: st.cfg.max_document_bytes, max_ratio: 1000 };
+    let max_payload = st.cfg.max_document_bytes;
     let started = std::time::Instant::now();
     // Verification and decryption are CPU work; the trust check may fetch a CRL (blocking on the runtime from this
     // blocking thread is allowed).
     let received = tokio::task::spawn_blocking(move || {
+        // A message of one megabyte may unpack to a hundred: they take turns, and have theirs until they are answered.
+        let turn = std::cell::Cell::new(None);
+        let wait = |bytes: usize| turn.set(rt.block_on(st2.wait_to_unpack(bytes)));
+        let limits = Limits { max_payload, max_ratio: 1000, room: &wait };
         let crl_unavailable = std::cell::Cell::new(false);
         // The reason stays in our log; the sender only learns that the certificate is not trusted.
         let trust = |c: &Cert| {
@@ -155,13 +185,14 @@ async fn receive(st: AppState, partner: Option<Arc<Partner>>, ct: String, body: 
             Some(p) => as4::receive_in(&p.pmode, &ct, &body, &our2, &pinned, limits),
             None => as4::receive(&ct, &body, &our2, &trust, limits),
         }
+        .map(|inbound| (inbound, turn.take()))
         .map_err(|r| (r, crl_unavailable.get()))
     })
     .await;
     let from_partner = partner.is_some();
     let result = match received {
         // Read in turns, as it is checked: a large document takes many times its size meanwhile.
-        Ok(Ok(mut inbound)) => {
+        Ok(Ok((mut inbound, turn))) => {
             let read = move || {
                 let sbd = std::mem::take(&mut inbound.sbd);
                 let parsed = std::str::from_utf8(&sbd)
@@ -170,7 +201,7 @@ async fn receive(st: AppState, partner: Option<Arc<Partner>>, ct: String, body: 
                         true => edelivery::unwrap(&inbound.meta, sbd),
                         false => sbdh::parse(sbd).map_err(|e| e.0),
                     });
-                (inbound, parsed)
+                (inbound, sbd.len(), parsed, turn)
             };
             st.compute(read).await.map(Ok)
         }
@@ -187,7 +218,7 @@ async fn receive(st: AppState, partner: Option<Arc<Partner>>, ct: String, body: 
     if second && authenticated {
         crate::metrics::inc(&st.metrics.as4_inbound_second);
     }
-    let (inbound, parsed) = match result {
+    let (inbound, bytes, parsed, _turn) = match result {
         Ok(Ok(v)) => v,
         Ok(Err((_, true))) => return unavailable("certificate revocation status"),
         Ok(Err((r, false))) if partner.is_some() && !r.authenticated => return not_a_partner(&st, r.error).await,
@@ -203,15 +234,19 @@ async fn receive(st: AppState, partner: Option<Arc<Partner>>, ct: String, body: 
     let test = (inbound.meta.service.as_str(), inbound.meta.action.as_str()) == (as4::TEST_SERVICE, as4::TEST_ACTION);
     let outcome = match parsed {
         _ if partner.is_some() && test => Ok(None),
-        Ok((h, payload)) => handle(&st, partner.as_deref(), &inbound, &h, &payload).await,
+        Ok((h, payload)) => handle(&st, partner.as_deref(), &inbound, &h, &payload, bytes).await,
         Err(e) => Err(Answer::Refuse(EbmsError::value_inconsistent(e))),
     };
     match outcome {
         Ok(release_mls_for) => {
-            let refs = inbound.signed_references.clone();
+            let (refs, id) = (inbound.signed_references.clone(), msg_id.clone());
             let domain = st.cfg.message_domain.clone();
-            match tokio::task::spawn_blocking(move || as4::build_receipt(&our, &msg_id, &refs, &domain)).await {
+            match tokio::task::spawn_blocking(move || as4::build_receipt(&our, &id, &refs, &domain)).await {
                 Ok(xml) => {
+                    let took = arrived.elapsed();
+                    if took > RECEIPT_WITHIN && partner.is_none() {
+                        receipt_was_late(&st, inbound.sender_cert.common_name().unwrap_or_default(), msg_id, took);
+                    }
                     if let Some(doc_id) = release_mls_for {
                         // Release the held negative MLS (RE) only AFTER the signed AS4 Receipt is built, with a
                         // short flush cushion so the HTTP 200 receipt is on the wire first (SPOG MLS §6.1).
@@ -251,13 +286,14 @@ async fn receive(st: AppState, partner: Option<Arc<Partner>>, ct: String, body: 
 
 /// Business checks after the AS4 layer: envelope consistency, duplicates, routing. Returns `Some(doc_id)`
 /// when a newly stored rejected inbound business document's negative MLS should be released after the AS4
-/// Receipt is built.
+/// Receipt is built. `bytes`: the size of the envelope, which is not kept once it has been read.
 async fn handle(
     st: &AppState,
     partner: Option<&Partner>,
     inbound: &as4::Inbound,
     h: &sbdh::Header,
     payload: &str,
+    bytes: usize,
 ) -> Result<Option<uuid::Uuid>, Answer> {
     let m = &inbound.meta;
     // No access point's are this long, and the database's indexes take little more: refused for good, not "later".
@@ -291,7 +327,13 @@ async fn handle(
         None => inbound.sender_cert.common_name().unwrap_or_default(),
     };
     let refs = pipeline::envelope_digest(h, payload);
-    let msg = pipeline::As4Message { message_id: &m.message_id, peer: &peer, refs_sha256: &refs };
+    let msg = pipeline::As4Message {
+        message_id: &m.message_id,
+        peer: &peer,
+        refs_sha256: &refs,
+        sent: as4::read_timestamp(&m.timestamp),
+        bytes,
+    };
     // Duplicate elimination per sending access point and MessageId: the same message again gets the receipt
     // again and is processed once; the same id for other content is refused.
     let db = |e: sqlx::Error| {
@@ -590,7 +632,9 @@ async fn on_mls(
                             mls::Code::Accepted | mls::Code::AcknowledgedOnly => Some("delivered"),
                             mls::Code::Rejected => Some("failed"),
                         };
-                        pipeline::transition_in(&mut tx, st, id, state, None, Some(&detail)).await.map_err(db)?;
+                        pipeline::transition_in_by(&mut tx, st, id, state, None, Some(&detail), By::Receiver)
+                            .await
+                            .map_err(db)?;
                         // (`rejected`: another document has taken its place since it was cancelled or refused.)
                         if m.code != mls::Code::Rejected && matches!(cur_state.as_str(), "failed" | "rejected") {
                             let (delivered, owed): (bool, bool) = sqlx::query_as(
@@ -677,14 +721,14 @@ async fn on_mls(
                                                 .map_err(db)?;
                                         }
                                     } else {
-                                        pipeline::transition_in_with(
+                                        pipeline::transition_in_by(
                                             &mut tx,
                                             st,
                                             id,
                                             None,
                                             Some("rejected"),
                                             Some(&detail),
-                                            true,
+                                            By::WithdrawalRefused,
                                         )
                                         .await
                                         .map_err(db)?;

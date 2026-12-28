@@ -2486,7 +2486,9 @@ webhooks:
       operationId: onDocumentUpdated
       security: []
       summary: A document changed state
-      description: Every event of one of the company's documents, sent or received (a change of state, or a `note`).
+      description: >-
+        Every event of one of the company's documents, sent or received: a change of state, a `note`, or `delayed` (no receipt
+        ten minutes after its sending began).
       parameters:
         - $ref: '#/components/parameters/X-ASP-Event'
         - $ref: '#/components/parameters/X-ASP-Delivery'
@@ -3643,6 +3645,25 @@ components:
             validated_at:
               type: [string, 'null']
               format: date-time
+        delay:
+          type: object
+          description: >-
+            `GET /v1/documents/{id}` only: a document that has no receipt from its receiver's access point ten minutes after
+            its sending began, as long as that lasts; the client was told with the event `delayed`. Nothing is asked of the
+            client: the document is tried for three days, then it is `failed`.
+          required: [since, reason, next_attempt_at]
+          properties:
+            since:
+              type: string
+              format: date-time
+              description: When its sending began.
+            reason:
+              type: string
+              description: Why it has not arrived yet, in words for people.
+            next_attempt_at:
+              type: [string, 'null']
+              format: date-time
+              description: At the latest then; `null` while an attempt is under way.
     DocumentEvent:
       type: object
       required: [event, detail, at]
@@ -3653,7 +3674,8 @@ components:
             The new state (`received`, `validated`, `rejected`, `sent`, `delivered`, `failed`), `fta_` and the new
             `fta_state` (`fta_reported`, `fta_accepted`, `fta_rejected`, `fta_failed`, `fta_pending`,
             `fta_not_required`, `fta_withdrawn`), `fta_withdraw_reported` (corner 5 was asked to take the report back),
-            or `note` (a detail without a change of state).
+            `delayed` (not delivered ten minutes after its sending began: the detail says why, and when it is tried next;
+            once, without a change of state), or `note` (a detail without a change of state).
         detail:
           type: [string, 'null']
         at:

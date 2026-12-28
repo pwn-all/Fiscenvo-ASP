@@ -55,6 +55,7 @@ pub struct Metrics {
     pub as4_send_failed: AtomicU64,
     pub as4_inbound_refused: AtomicU64,
     pub as4_inbound_second: AtomicU64,
+    pub as4_receipts_late: AtomicU64,
     pub tdd_reported: AtomicU64,
     pub mls_sent: AtomicU64,
     pub webhooks_delivered: AtomicU64,
@@ -150,6 +151,9 @@ pub struct Queue {
     pub oldest_document_secs: f64,
     /// The same of status messages (MLS): apart, as one may wait for weeks until its access point can be found.
     pub oldest_mls_secs: f64,
+    /// Documents whose sending began more than ten minutes ago and is not over (their clients know: `delay`). Not those whose
+    /// receiver is not on Peppol, so far or ever (`jobs::reported_only`): nothing is wrong with them.
+    pub documents_delayed: i64,
     pub dead_7d: i64,
     /// Days until the first partitioned table runs out of partitions.
     pub partitions_ahead_days: f64,
@@ -165,7 +169,7 @@ pub struct Queue {
 
 pub async fn queue(db: &PgPool, fta_deadline: std::time::Duration, mls_deadline: std::time::Duration) -> Option<Queue> {
     #[allow(clippy::type_complexity)]
-    let r: Result<(i64, i64, i64, f64, f64, f64, i64, f64, i64, i64, i64, i64), _> = sqlx::query_as(
+    let r: Result<(i64, i64, i64, f64, f64, f64, i64, i64, f64, i64, i64, i64, i64), _> = sqlx::query_as(
         "SELECT count(*),
                 count(*) FILTER (WHERE run_at <= now() AND attempts < max_attempts AND (locked_until IS NULL OR locked_until < now())),
                 count(*) FILTER (WHERE locked_until >= now()),
@@ -174,6 +178,8 @@ pub async fn queue(db: &PgPool, fta_deadline: std::time::Duration, mls_deadline:
                 coalesce(extract(epoch FROM now() - min(created_at)
                     FILTER (WHERE kind IN ('send', 'clear', 'report', 'report_withdraw', 'iras')))::float8, 0),
                 coalesce(extract(epoch FROM now() - min(created_at) FILTER (WHERE kind = 'mls'))::float8, 0),
+                count(*) FILTER (WHERE kind = 'send' AND created_at < now() - interval '10 minutes'
+                    AND waits_for IS DISTINCT FROM 'registration'),
                 (SELECT count(*) FROM jobs WHERE done_at > now() - interval '7 days' AND last_error IS NOT NULL),
                 (SELECT coalesce(min(extract(epoch FROM upper - now()) / 86400), 0)::float8
                  FROM (SELECT max(upper_bound) AS upper FROM asp_partitions GROUP BY parent) t),
@@ -227,6 +233,7 @@ pub async fn queue(db: &PgPool, fta_deadline: std::time::Duration, mls_deadline:
         oldest_ready_secs,
         oldest_document_secs,
         oldest_mls_secs,
+        documents_delayed,
         dead_7d,
         partitions_ahead_days,
         fta_overdue,
@@ -241,6 +248,7 @@ pub async fn queue(db: &PgPool, fta_deadline: std::time::Duration, mls_deadline:
         oldest_ready_secs,
         oldest_document_secs,
         oldest_mls_secs,
+        documents_delayed,
         dead_7d,
         partitions_ahead_days,
         fta_overdue,
@@ -271,6 +279,11 @@ impl Metrics {
                 "Inbound AS4 messages encrypted to PEPPOL_AP_SECOND_CERT_PATH, from access points that signed them",
                 &self.as4_inbound_second,
             ),
+            (
+                "asp_as4_receipts_late_total",
+                "Receipts for inbound Peppol messages that took more than two seconds after their last byte",
+                &self.as4_receipts_late,
+            ),
             ("asp_tdd_reported_total", "Tax Data Documents delivered to the FTA's corner 5", &self.tdd_reported),
             ("asp_mls_sent_total", "Message Level Status messages sent", &self.mls_sent),
             ("asp_webhooks_delivered_total", "Webhook deliveries answered with 2xx", &self.webhooks_delivered),
@@ -280,7 +293,7 @@ impl Metrics {
             ("asp_jobs_retried_total", "Job attempts that failed and will be retried", &self.jobs_retried),
             (
                 "asp_jobs_deferred_total",
-                "Jobs put back without a failure: a full concurrency quota, or an answer that says not yet",
+                "Jobs put back without a failure: a full quota, no room for a large document, an answer that says not yet",
                 &self.jobs_deferred,
             ),
             (
@@ -294,7 +307,7 @@ impl Metrics {
             ("asp_quota_refused_total", "Requests refused by a cluster-wide concurrency quota", &self.quota_refused),
             (
                 "asp_requests_shed_total",
-                "Requests answered 503 at once because MAX_CONCURRENT_REQUESTS were in progress",
+                "Requests answered 503 at once: MAX_CONCURRENT_REQUESTS in progress, or no room for their data",
                 &self.requests_shed,
             ),
             ("asp_leader_terms_total", "Times this process became the leader", &self.leader_terms),
@@ -359,6 +372,11 @@ impl Metrics {
                     "asp_mls_oldest_open_seconds",
                     "Age of the oldest status message (MLS) still to be sent (waiting ones too)",
                     q.oldest_mls_secs,
+                ),
+                (
+                    "asp_documents_delayed",
+                    "Documents without a receipt ten minutes after their sending began (their clients have been told)",
+                    q.documents_delayed as f64,
                 ),
                 ("asp_jobs_dead", "Jobs that ran out of attempts in the last 7 days", q.dead_7d as f64),
                 (

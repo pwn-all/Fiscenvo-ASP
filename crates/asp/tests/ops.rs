@@ -179,6 +179,13 @@ async fn status_names_what_needs_somebody_until_it_is_settled() {
     assert_eq!((&waiting["waiting"], &waiting["what"]), (&json!(2), &json!("send")), "{waiting}");
     assert!(waiting["who"] == "ap:POP000333" && waiting["reason"].as_str().unwrap().contains("503"), "{waiting}");
 
+    // Peppol wants somebody to look into a document that has no receipt after ten minutes; not into one whose receiver is not
+    // on Peppol.
+    exec(&w.env, "UPDATE jobs SET created_at = now() - interval '11 minutes' WHERE kind = 'send'").await;
+    let (all, needs) = status(st).await;
+    assert!(needs == ["waiting"] && all["waiting"]["says"].as_str().unwrap().ends_with("ten minutes"), "{all:#}");
+    exec(&w.env, "UPDATE jobs SET waits_for = 'registration' WHERE kind = 'send'").await;
+    quiet("a Slovak buyer who is not on Peppol").await;
     exec(&w.env, "UPDATE jobs SET created_at = now() - interval '2 days' WHERE kind = 'send'").await;
     assert_eq!(status(st).await.1, ["waiting"], "a day is too long");
     let said = cli::command(st, "status", &[]).await.unwrap_err();

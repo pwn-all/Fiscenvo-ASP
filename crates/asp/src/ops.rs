@@ -341,7 +341,8 @@ async fn queue(st: &AppState) -> Result<Part, String> {
 }
 
 /// Who does not answer, and what else keeps a document, a report or a status message waiting. Those that have waited for a
-/// day are somebody's to see to (`asp_documents_oldest_open_seconds`, `asp_mls_oldest_open_seconds`).
+/// day are somebody's to see to (`asp_documents_oldest_open_seconds`, `asp_mls_oldest_open_seconds`), and documents that have no
+/// receipt after ten minutes (`asp_documents_delayed`).
 async fn waiting(st: &AppState) -> Result<Part, String> {
     let rows: Vec<Value> = sqlx::query_scalar(concat!(
         "SELECT to_jsonb(t) || jsonb_build_object('example', ids[1]) FROM (
@@ -351,8 +352,9 @@ async fn waiting(st: &AppState) -> Result<Part, String> {
         utc!("min(run_at)"),
         " AS next_attempt, (array_agg(ref_id ORDER BY created_at) FILTER (WHERE of_a_document))[1:100] AS ids,
                   (array_agg(why ORDER BY run_at DESC))[1] AS reason,
-                  bool_or(of_a_document AND created_at < now() - interval '1 day') AS for_a_day
-             FROM (SELECT *, kind IN ('send', 'clear', 'report', 'report_withdraw', 'iras', 'mls') AS of_a_document,
+                  bool_or(of_a_document AND created_at < now() - interval '1 day') AS for_a_day, bool_or(delayed) AS delayed
+             FROM (SELECT *, kind = 'send' AND created_at < now() - interval '10 minutes' AND waits_for IS DISTINCT FROM 'registration' AS delayed,
+                          kind IN ('send', 'clear', 'report', 'report_withdraw', 'iras', 'mls') AS of_a_document,
                           coalesce(last_error, CASE kind
                                  WHEN 'report_withdraw' THEN 'the report that it takes back has not arrived yet'
                                  WHEN 'clear' THEN 'MyInvois has not decided yet, or no worker has its connection'
@@ -361,22 +363,25 @@ async fn waiting(st: &AppState) -> Result<Part, String> {
                                  ELSE 'not tried yet' END) AS why
                      FROM jobs j
                     WHERE done_at IS NULL AND kind NOT IN ('smp_register', 'smp_delete', 'peppol_report')
-                      AND (last_error IS NOT NULL OR created_at < now() - interval '1 day')
+                      AND (last_error IS NOT NULL OR created_at < now() - CASE kind WHEN 'send' THEN interval '10 minutes' ELSE interval '1 day' END)
                       AND NOT EXISTS (SELECT 1 FROM clients c WHERE c.id = j.client_id AND c.sandbox)) j
             GROUP BY waits_for, CASE WHEN waits_for IS NULL THEN why END
-            ORDER BY for_a_day DESC, bool_or(of_a_document) DESC, waiting DESC, since) t"
+            ORDER BY for_a_day DESC, delayed DESC, bool_or(of_a_document) DESC, waiting DESC, since) t"
     ))
     .fetch_all(&st.db)
     .await
     .map_err(text)?;
-    let long = rows.iter().filter(|r| r["for_a_day"] == true).count();
-    let says = match (rows.len(), long) {
-        (0, _) => "Everybody answers, and no document waits for anybody".into(),
-        (_, 0) => format!("Waiting for somebody, for less than a day: {}", count(&rows, "waiting")),
-        _ => format!("Waiting for somebody: {}, some of them for more than a day", count(&rows, "waiting")),
+    let any = |what: &str| rows.iter().any(|r| r[what] == true);
+    let n = count(&rows, "waiting");
+    let says = match (rows.len(), any("for_a_day"), any("delayed")) {
+        (0, ..) => "Everybody answers, and no document waits for anybody".into(),
+        (_, true, _) => format!("Waiting for somebody: {n}, some of them for more than a day"),
+        (_, _, true) => format!("Waiting for somebody: {n}, documents among them for more than ten minutes"),
+        _ => format!("Waiting for somebody, not for long yet: {n}"),
     };
     let columns = "waiting what who since next_attempt example reason";
-    Ok(Part { name: "waiting", needs_somebody: long > 0, says, rows, columns })
+    let needs_somebody = any("for_a_day") || any("delayed");
+    Ok(Part { name: "waiting", needs_somebody, says, rows, columns })
 }
 
 /// Why nobody has to see to a job `j` any more that was given up, whose document is `d`; NULL: somebody has to.

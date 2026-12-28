@@ -65,9 +65,10 @@ Upgrading from a pre-PASR release (migration `0026` or earlier): raise `RETENTIO
 `fiscenvo-asp document-retry` for any withdrawals requested during cutover), or roll **all** `asp-worker` replicas
 strictly before rolling `asp-ap` ([RELEASES.md](RELEASES.md), [OPERATIONS.md](OPERATIONS.md)).
 
-Going back from a release with the Peppol Directory (migration `0055`) to an older one: its workers leave `directory`
-jobs alone, and one that stays open counts as work that nobody takes (`asp_jobs_oldest_ready_seconds`, the autoscaler).
-Wait until none is open, or end them: `UPDATE jobs SET done_at = now() WHERE kind = 'directory' AND done_at IS NULL`.
+Going back from a release with the service levels and the Peppol Directory (migrations `0049` and `0055`) to an older one: its
+workers leave `delay` and `directory` jobs alone, and one that stays open counts as work that nobody takes
+(`asp_jobs_oldest_ready_seconds`, the autoscaler). Wait until none is open, or end them: `UPDATE jobs SET done_at = now() WHERE kind
+IN ('delay', 'directory') AND done_at IS NULL`.
 
 ### Specifications and tax authorities: on, off and back
 
@@ -141,6 +142,64 @@ participant outside the sandbox, no service starts without `pint-ae`. Before tha
 does not say which rules ran, so nothing here notices others. A worker without `pint-ae` leaves the FTA reports to the
 others.
 
+## What Peppol asks for
+
+The Peppol Service Level Requirements 1.0.1 (1 and 2; [ACCREDITATION.md](ACCREDITATION.md), requirement 34) ask an access point to
+take documents of 100 MB and not to end a connection for 120 s because nothing moves on it, an SMP for 20 s. The defaults are lower,
+so that a small installation needs little memory: a production service says at its start which of them are below that, and goes on.
+`deploy/k8s` and the Compose profile `prod` are set to it (`deploy/peppol.env`, where your own settings win, and
+`HEADER_READ_TIMEOUT_SECS` of `asp-ap` and `asp-smp` in `docker-compose.yml` itself):
+
+| Setting | Default | Peppol asks for | `deploy/k8s`, profile `prod` |
+| ------- | ------: | --------------: | ---------------------------: |
+| `MAX_DOCUMENT_BYTES` | 20 MiB | 100 MB | 100 MiB |
+| `MAX_BODY_BYTES_IN_FLIGHT` | 64 MiB | – | 201 MiB: 2 × `MAX_DOCUMENT_BYTES` + 1 MiB, the least that goes with it |
+| `HEADER_READ_TIMEOUT_SECS` | 10 | 120 (`asp-ap`), 20 (`asp-smp`) | the same; `asp-api` keeps the 10 |
+| `REQUEST_TIMEOUT_SECS` | 120 | 120 | 300 |
+| `HTTP_TIMEOUT_SECS` | 60 | 120 | 120 |
+
+**It takes 2 GiB of memory for each of `asp-ap` and `asp-worker` and 3 GiB for `asp-api`**, only while large documents are there
+(`deploy/k8s` requests far less and has these as the limits: the nodes need the difference to spare). Handling one takes several times
+its size, so a process has no more of them in hand at once than `MAX_BODY_BYTES_IN_FLIGHT` bytes (one on its way to its receiver takes
+a quarter of its size): other jobs of the worker come back some seconds later, received messages wait before they are unpacked, and
+whoever sends, submits or reads one too many gets `503` with `Retry-After`. Documents up to 64 KiB do not count and go on meanwhile.
+Measured with the release binaries and invoices that carry a scan, in an object store and in the database (`BLOB_STORE`; the larger
+figure), the most memory that a process had:
+
+| At once | `asp-api` | `asp-ap` | `asp-worker` |
+| ------- | --------: | -------: | -----------: |
+| nothing | 21 MiB | 20 MiB | 22 MiB |
+| 1 document of 100 MB | 590 MiB | 560 MiB | 590 MiB |
+| 2 of them | 1 150 MiB (as JSON 1 330) | 1 110 MiB | 790 MiB |
+| 8 of them; delivered and reported after a minute | 1 150 MiB | 1 080 MiB | 800 MiB |
+| 24 of 30 MB; after half a minute | 1 610 MiB | 1 280 MiB | 1 200 MiB |
+| 12 of 100 MB that a worker finds when it starts | – | – | 810 MiB |
+| 16 received ones of 100 MB that were 1 MB on their way | – | 1 060 MiB | – |
+| 2 of 100 MB submitted, 8 read, and 4 archives of such documents exported | 2 040 MiB | – | – |
+
+Before there was this bound, eight of 100 MB ended a worker of 2 GiB, and eight that were 1 MB on their way an access point. With
+other settings give `asp-ap` and `asp-worker` about ten times `MAX_BODY_BYTES_IN_FLIGHT` and `asp-api` fifteen times; with the defaults
+1 GiB is enough for each. An archive export has up to two documents more in memory for as long as it runs, and a client may run two:
+where many export documents of that size at once, `asp-api` needs more. More replicas take more documents at once, and one process for
+everything needs the sum. A host with less memory is better off with the defaults: a larger document is
+refused then, with `413` or `EBMS:0303`.
+
+**Not every document of 100 MB is taken.** Whatever the settings say, a document has at most a million XML nodes. An invoice of
+nothing but lines has that many at about 11 MB; what is larger than that has to be so by its attachments.
+
+**100 MB take their time.** Our receipt for them took 2.3 to 3 s after the last byte, where Peppol allows 2: the
+[service report](OPERATIONS.md#service-levels) will list it. To send them, a worker needs a line of more than 1 Mbit/s (a job has five
+times `HTTP_TIMEOUT_SECS`).
+
+**Patience has a price.** Somebody who sends the head of a request and then nothing holds one of the `MAX_CONCURRENT_REQUESTS` (64) of
+`asp-ap` for two minutes instead of ten seconds. So let what stands in front take the whole request before it passes it on, and limit
+the connections of each address there. The patience with the sender is then its own:
+
+* ingress-nginx takes the whole request by default. Set `client-body-timeout: "120"` in the controller's ConfigMap (it has 60);
+  `deploy/k8s/ingress.yaml` has the rest.
+* nginx the same: `client_max_body_size 201m; client_body_timeout 120s; proxy_read_timeout 310s;`.
+* Caddy with `request_buffers 201MiB` in `reverse_proxy`.
+
 ## docker compose: the `cluster` profile
 
 On one machine, for testing the scaled setup and for the benchmark: PostgreSQL, MinIO, 2× `asp-api`, 2× `asp-ap`,
@@ -208,9 +267,9 @@ docker compose run --rm prod-cli status   # with the same three variables
   every user can read, and Kubernetes' default (`0644`) is that. No `replicas` in the Deployments: the
   autoscalers own them;
 * Services, an Ingress for the `nginx` class (TLS ends there: a public CA, TLS 1.2+, short header timeouts; the
-  AS4 host (`/as4`, and `/edelivery/as4` for eDelivery partners) must allow bodies of 2 × `MAX_DOCUMENT_BYTES` + 1 MiB; proxy timeouts 130 s, above
-  `REQUEST_TIMEOUT_SECS`); behind it every connection comes from the ingress pods, so `MAX_CONNECTIONS_PER_IP` is
-  raised to 4096;
+  AS4 host (`/as4`, and `/edelivery/as4` for eDelivery partners) must allow bodies of 2 × `MAX_DOCUMENT_BYTES` + 1 MiB; proxy timeouts 310 s, above
+  `REQUEST_TIMEOUT_SECS`; [what else it has to be told](#what-peppol-asks-for)); behind it every connection comes from the ingress
+  pods, so `MAX_CONNECTIONS_PER_IP` is raised to 4096;
 * PodDisruptionBudgets (`minAvailable: 1`);
 * HorizontalPodAutoscalers: CPU for all; for the workers also the queue (`asp_jobs_ready` per worker, and
   `asp_jobs_oldest_ready_seconds`, one worker per minute of waiting, both `AverageValue`) as External metrics — this needs an external metrics adapter, e.g.
@@ -312,8 +371,8 @@ to PostgreSQL itself (`fiscenvo-asp migrate` with the direct URL, or `DATABASE_D
 
 ## Database
 
-* One PostgreSQL primary (managed; for the UAE in a UAE region), optionally a streaming replica for `DATABASE_READ_URL` (only `asp-api` and
-  `asp-smp` read from it; they are not ready without it).
+* One PostgreSQL primary (managed; for the UAE in a UAE region), optionally a streaming replica for `DATABASE_READ_URL` (only `asp-api`,
+  `asp-smp`, which are not ready without it, and `fiscenvo-asp service-report` read from it).
 * **Replication for production has to be synchronous.** PostgreSQL's standbys are asynchronous by default: a failover then loses
   the last transactions that the primary had confirmed. A client holds a `202` for an invoice that no longer exists, another
   access point our signed receipt for one that its buyer never sees, and neither sends it again. Set

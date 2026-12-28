@@ -20,6 +20,7 @@ use peppol::sbdh::{self, Header, Id};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::blob::unless_large;
 use crate::corner5::{self, Authority};
 use crate::iras::Verdict;
 use crate::national_smp::{self, Trouble};
@@ -63,8 +64,11 @@ impl From<crate::crypto::VaultError> for Outcome {
 impl From<SendError> for Outcome {
     fn from(e: SendError) -> Self {
         match e {
-            SendError::Transient(m) | SendError::Lapsed(m) => Outcome::Retry(m),
+            SendError::Transient(m) => Outcome::Retry(m),
             SendError::Silent { who, why } => Outcome::Unanswered { who, why, after: Duration::ZERO },
+            SendError::Lapsed(why) => {
+                Outcome::Unanswered { who: transport::CERTIFICATE.into(), why, after: Duration::ZERO }
+            }
             SendError::Permanent(m) | SendError::Unregistered(m) => Outcome::Fail(m),
             // Another worker's message to the same access point will be done in a moment.
             SendError::Busy => {
@@ -73,6 +77,12 @@ impl From<SendError> for Outcome {
             SendError::Duplicate(_) => Outcome::Fail(e.to_string()),
         }
     }
+}
+
+/// This worker has as many large documents in hand as it has room for ([`AppState::room`]): in some seconds, on any worker.
+/// shortcut: every waiting job is taken up in vain each 5 to 10 s, have the claim look at the size when thousands wait at once.
+pub(crate) fn no_room() -> Outcome {
+    Outcome::Defer(Duration::from_millis(5000 + 20 * u64::from(crate::crypto::random_bytes::<1>()[0])))
 }
 
 /// The lookup of a tax authority's corner 5 or of OpenPeppol, which exist: what the network does not show, or names wrongly,
@@ -187,6 +197,8 @@ pub struct Job {
     pub traceparent: Option<String>,
     /// Who did not answer its last attempt ([`answers`]).
     pub waits_for: Option<String>,
+    /// When it was first tried; now, when this is the first attempt.
+    pub first_attempt: time::OffsetDateTime,
     /// The job's client is a sandbox account: it runs on the simulated network (`sandbox::run`), out of reach of
     /// the real one (`net::sandboxed`).
     pub sandbox: bool,
@@ -242,6 +254,7 @@ pub async fn fence_done(conn: &mut Conn, job: &Job) -> Result<(), sqlx::Error> {
 /// during a rolling upgrade never claims or dead-letters a job kind introduced by a newer release.
 pub const KNOWN_JOB_KINDS: &[&str] = &[
     "send",
+    "delay",
     "clear",
     "report",
     "iras",
@@ -273,7 +286,19 @@ fn job_kinds(st: &AppState) -> Vec<&'static str> {
 /// whose lease expired (its worker died) is due again and counted in `reclaims`.
 pub async fn claim(st: &AppState, n: i64) -> Result<Vec<Job>, sqlx::Error> {
     let mut tx = st.db.begin_with(IN_INDEX_ORDER).await?;
-    let rows: Vec<(i64, String, Uuid, i32, i32, Uuid, Option<String>, Option<String>, bool, bool)> = sqlx::query_as(
+    let rows: Vec<(
+        i64,
+        String,
+        Uuid,
+        i32,
+        i32,
+        Uuid,
+        Option<String>,
+        Option<String>,
+        time::OffsetDateTime,
+        bool,
+        bool,
+    )> = sqlx::query_as(
         "WITH RECURSIVE lanes(priority, client_id) AS (
              (SELECT priority, client_id FROM jobs WHERE done_at IS NULL AND kind = ANY($3) ORDER BY priority, client_id LIMIT 1)
            UNION ALL
@@ -303,7 +328,8 @@ pub async fn claim(st: &AppState, n: i64) -> Result<Vec<Job>, sqlx::Error> {
                 attempts = attempts + 1, reclaims = reclaims + picked.expired::int,
                 first_attempt_at = coalesce(first_attempt_at, now())
          FROM picked WHERE jobs.id = picked.id
-         RETURNING jobs.id, jobs.kind, jobs.ref_id, jobs.attempts, jobs.max_attempts, jobs.lease, jobs.traceparent, jobs.waits_for, picked.expired,
+         RETURNING jobs.id, jobs.kind, jobs.ref_id, jobs.attempts, jobs.max_attempts, jobs.lease, jobs.traceparent, jobs.waits_for,
+                   jobs.first_attempt_at, picked.expired,
                    coalesce((SELECT c.sandbox FROM clients c WHERE c.id = jobs.client_id), false)",
     )
     .bind(n)
@@ -314,12 +340,12 @@ pub async fn claim(st: &AppState, n: i64) -> Result<Vec<Job>, sqlx::Error> {
     tx.commit().await?;
     Ok(rows
         .into_iter()
-        .map(|(id, kind, ref_id, attempts, max, lease, traceparent, waits_for, expired, sandbox)| {
+        .map(|(id, kind, ref_id, attempts, max, lease, traceparent, waits_for, first_attempt, expired, sandbox)| {
             if expired {
                 crate::metrics::inc(&st.metrics.lease_expiries);
                 tracing::warn!(job = id, kind, "lease expired (its worker stopped); taken over");
             }
-            Job { id, kind, ref_id, attempts, max, lease, traceparent, waits_for, sandbox }
+            Job { id, kind, ref_id, attempts, max, lease, traceparent, waits_for, first_attempt, sandbox }
         })
         .collect())
 }
@@ -382,14 +408,15 @@ async fn abandoned(st: &AppState) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// Between the claims: ends what [`abandoned`] finds, and asks whether any job waits for somebody, so that [`answers`] looks
-/// for them only then.
+/// Between the claims: ends what [`abandoned`] finds, and asks whether any job waits for somebody who may answer, so that
+/// [`answers`] looks for them only then.
 async fn housekeeping(st: &AppState) -> Result<(), sqlx::Error> {
     abandoned(st).await?;
-    let waiting: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM jobs WHERE done_at IS NULL AND waits_for IS NOT NULL)")
-            .fetch_one(&st.db)
-            .await?;
+    let waiting: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM jobs WHERE done_at IS NULL AND waits_for NOT IN ('certificate', 'registration'))",
+    )
+    .fetch_one(&st.db)
+    .await?;
     st.metrics.nobody_waits.store(!waiting, Ordering::Relaxed);
     Ok(())
 }
@@ -445,7 +472,7 @@ pub async fn run_one(st: &AppState, job: Job) {
                 .bind(lease.as_secs_f64())
                 .execute(&st.db);
                 match answered(lease / 3, renewal).await {
-                    Ok(r) if r.rows_affected() == 1 => {}
+                    Ok(r) if r.rows_affected() == 1 => crate::delay::watch(st, &job, false).await,
                     Ok(_) => {
                         task.abort();
                         break Outcome::LeaseLost;
@@ -578,21 +605,26 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
             crate::metrics::inc(&st.metrics.jobs_deferred);
             let not_yet = matches!(outcome, Outcome::NotYet(_));
             // After "not yet" the earlier failures are no reason any more why it waits (`ops` shows it).
-            sqlx::query(concat!(
+            let long: Option<bool> = sqlx::query_scalar(concat!(
                 "UPDATE jobs SET run_at = now() + make_interval(secs => $3), locked_until = NULL,
                         wake_from = 'infinity', attempts = $4,
                         first_attempt_at = CASE WHEN $4 + woken > 0 THEN first_attempt_at END,
                         last_error = CASE WHEN NOT $5 THEN last_error END, waits_for = CASE WHEN NOT $5 THEN waits_for END
                   WHERE ",
-                held!()
+                held!(),
+                " RETURNING run_at > created_at + make_interval(secs => $6)"
             ))
             .bind(id)
             .bind(job.lease)
             .bind(after.as_secs_f64())
             .bind(if not_yet { 0 } else { (job.attempts - 1).max(0) })
             .bind(not_yet)
-            .execute(&st.db)
+            .bind(crate::delay::WATCHED_FROM.as_secs_f64())
+            .fetch_optional(&st.db)
             .await?;
+            if long == Some(true) {
+                crate::delay::watch(st, job, false).await;
+            }
         }
         Outcome::Retry(msg) | Outcome::Unanswered { why: msg, .. } if job.attempts < job.max => {
             crate::metrics::inc(&st.metrics.jobs_failed);
@@ -620,6 +652,7 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
             }
             if let Some(tried) = tried {
                 not_arrived(st, job, tried, true, &msg).await;
+                crate::delay::watch(st, job, true).await;
             }
         }
         Outcome::Retry(msg) | Outcome::Unanswered { why: msg, .. } | Outcome::Fail(msg) => {
@@ -992,6 +1025,15 @@ async fn give_up(
                 return Ok(true);
             }
             transition_in(conn, st, ref_id, None, None, Some(&format!("MLS could not be sent: {msg}"))).await?;
+            // As long as the job was open it knew.
+            sqlx::query(
+                "UPDATE documents SET mls_tried_at = coalesce(mls_tried_at, (SELECT first_attempt_at FROM jobs WHERE id = $2))
+                  WHERE id = $1",
+            )
+            .bind(ref_id)
+            .bind(job_id)
+            .execute(&mut *conn)
+            .await?;
             Ok(false)
         }
         "smp_register" | "smp_delete" => {
@@ -1023,6 +1065,7 @@ async fn run(st: &AppState, job: &Job) -> Outcome {
     let ref_id = job.ref_id;
     match job.kind.as_str() {
         "send" => send(st, job).await,
+        "delay" => crate::delay::run(st, job).await,
         "clear" => crate::myinvois::run(st, job).await,
         "report" => report(st, job).await,
         "report_withdraw" => report_withdraw(st, job).await,
@@ -1049,8 +1092,11 @@ struct Doc {
     doctype: String,
     process: String,
     sbdh_instance_id: String,
-    payload: String,
-    tdd: Option<String>,
+    /// The document and its reports as they are stored, without the large ones (`blob::unless_large`): opened (`blob`)
+    /// by the job that needs one, which takes `st.room(envelope_bytes)` for as long as it works on it.
+    payload: Vec<u8>,
+    envelope_bytes: Option<i32>,
+    tdd: Option<Vec<u8>>,
     tdd_instance_id: Option<String>,
     tdd_attempt: i32,
     tdd_kind: Option<String>,
@@ -1058,7 +1104,7 @@ struct Doc {
     tdd_report_no: i32,
     tdd_peer_ap: Option<String>,
     tdd_dispatched_at: Option<time::OffsetDateTime>,
-    tdd_withdraw: Option<String>,
+    tdd_withdraw: Option<Vec<u8>>,
     tdd_withdraw_instance_id: Option<String>,
     tdd_withdraw_attempt: i32,
     /// When it was stored (received, for an inbound document) and when its receiver acknowledged it: the times
@@ -1107,6 +1153,7 @@ struct Row {
     process: String,
     sbdh_instance_id: String,
     payload: Vec<u8>,
+    envelope_bytes: Option<i32>,
     tdd: Option<Vec<u8>>,
     tdd_instance_id: Option<String>,
     tdd_attempt: i32,
@@ -1136,17 +1183,23 @@ struct Row {
 }
 
 async fn load(st: &AppState, id: Uuid) -> Result<Doc, Outcome> {
-    let row: Option<Row> = sqlx::query_as(
+    let row: Option<Row> = sqlx::query_as(concat!(
         "SELECT direction, state, report_only, mls_rejected, kind, sender, sender_country, receiver, doctype, process,
-                sbdh_instance_id, payload, tdd, tdd_instance_id, tdd_attempt, tdd_kind, tdd_uuid, tdd_report_no, tdd_peer_ap, tdd_dispatched_at,
-                tdd_withdraw, tdd_withdraw_instance_id, tdd_withdraw_attempt, acknowledged_at, created_at, peer_ap, mls_type,
+                sbdh_instance_id, envelope_bytes, ",
+        unless_large!("payload"),
+        ", ",
+        unless_large!("tdd"),
+        ", ",
+        unless_large!("tdd_withdraw"),
+        ", tdd_instance_id, tdd_attempt, tdd_kind, tdd_uuid, tdd_report_no, tdd_peer_ap, tdd_dispatched_at,
+                tdd_withdraw_instance_id, tdd_withdraw_attempt, acknowledged_at, created_at, peer_ap, mls_type,
                 mls_to, mls_sent_at, mls_outcome, mls_target, mls_instance_id, errors, fta_state,
                 receipt IS NOT NULL AS has_receipt,
                 tdd_receipt IS NOT NULL AS has_tdd_receipt,
                 tdd_withdraw_receipt IS NOT NULL AS has_tdd_withdraw_receipt,
                 EXISTS (SELECT 1 FROM clearances WHERE document_id = $1 AND state = 'cancelled') AS cancelled
-         FROM documents WHERE id = $1",
-    )
+         FROM documents WHERE id = $1"
+    ))
     .bind(id)
     .fetch_optional(&st.db)
     .await
@@ -1155,15 +1208,6 @@ async fn load(st: &AppState, id: Uuid) -> Result<Doc, Outcome> {
         return Err(Outcome::Fail("document no longer exists".into()));
     };
     let open = |field: &str, b: &[u8]| st.vault.open_string(&format!("doc:{id}:{field}"), b).map_err(Outcome::from);
-    let payload = blob(st, id, "payload", &r.payload).await?;
-    let tdd = match &r.tdd {
-        Some(t) => Some(blob(st, id, "tdd", t).await?),
-        None => None,
-    };
-    let tdd_withdraw = match &r.tdd_withdraw {
-        Some(t) => Some(blob(st, id, "tdd_withdraw", t).await?),
-        None => None,
-    };
     Ok(Doc {
         errors: match &r.errors {
             Some(e) => serde_json::from_str(&open("errors", e)?).unwrap_or(Value::Null),
@@ -1181,8 +1225,9 @@ async fn load(st: &AppState, id: Uuid) -> Result<Doc, Outcome> {
         doctype: r.doctype,
         process: r.process,
         sbdh_instance_id: r.sbdh_instance_id,
-        payload,
-        tdd,
+        payload: r.payload,
+        envelope_bytes: r.envelope_bytes,
+        tdd: r.tdd,
         tdd_instance_id: r.tdd_instance_id,
         tdd_attempt: r.tdd_attempt,
         tdd_kind: r.tdd_kind,
@@ -1190,7 +1235,7 @@ async fn load(st: &AppState, id: Uuid) -> Result<Doc, Outcome> {
         tdd_report_no: r.tdd_report_no,
         tdd_peer_ap: r.tdd_peer_ap,
         tdd_dispatched_at: r.tdd_dispatched_at,
-        tdd_withdraw,
+        tdd_withdraw: r.tdd_withdraw,
         tdd_withdraw_instance_id: r.tdd_withdraw_instance_id,
         tdd_withdraw_attempt: r.tdd_withdraw_attempt,
         created_at: r.created_at,
@@ -1212,7 +1257,8 @@ async fn load(st: &AppState, id: Uuid) -> Result<Doc, Outcome> {
 /// A document's payload, TDD or receipt from wherever it is kept: a store without an answer or without the object and a key
 /// this worker does not have yet are retried, damaged data is final.
 async fn blob(st: &AppState, id: Uuid, field: &str, column: &[u8]) -> Result<String, Outcome> {
-    st.blobs.get_string(&st.vault, &format!("doc:{id}:{field}"), column).await.map_err(|e| match e {
+    let column = crate::blob::whole(&st.db, id, field, column).await.map_err(db)?;
+    st.blobs.get_string(&st.vault, &format!("doc:{id}:{field}"), &column).await.map_err(|e| match e {
         crate::blob::BlobError::Unavailable(m) => Outcome::Retry(m),
         crate::blob::BlobError::Corrupt(m) => Outcome::Fail(m),
     })
@@ -1353,7 +1399,12 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
                 return Outcome::Fail("the receiver has moved to another access point".into());
             }
             let bare = ep.partner.as_ref().is_some_and(|p| p.bare);
-            let sbd = if bare { d.payload.clone() } else { sbdh::wrap(&h, &d.payload) }.into_bytes();
+            let Some(room) = &mut st.room(d.envelope_bytes) else { return no_room() };
+            let sbd = match blob(st, id, "payload", &d.payload).await {
+                Ok(text) => if bare { text } else { sbdh::wrap(&h, &text) }.into_bytes(),
+                Err(o) => return o,
+            };
+            let bytes = sbd.len();
             // Recorded after preflight and quota admission, right before HTTP POST: the receiver's MLS may
             // arrive before this job has recorded the receipt, and only that access point may answer.
             let sent = match transport::post_with_preflight(
@@ -1365,8 +1416,9 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
                 &doctype,
                 &process,
                 sbd,
-                |peer| async move {
-                    match record_dispatch(st, job, &peer).await {
+                |going| async move {
+                    AppState::on_its_way(room);
+                    match record_dispatch(st, job, &going, bytes).await {
                         Ok(true) => Ok(()),
                         Ok(false) => Err(transport::PostError::Aborted),
                         Err(sqlx::Error::RowNotFound) => Err(transport::PostError::LeaseLost),
@@ -1552,7 +1604,12 @@ async fn report_to_iras(st: &AppState, job: &Job) -> Outcome {
         Err(e) => return db(e),
     }
     let h = document_header(st, &d, &doctype, &process, d.sender_country.as_deref().unwrap_or("SG"));
-    let envelope = sbdh::wrap(&h, &d.payload);
+    let Some(room) = &mut st.room(d.envelope_bytes) else { return no_room() };
+    let envelope = match blob(st, id, "payload", &d.payload).await {
+        Ok(text) => sbdh::wrap(&h, &text),
+        Err(o) => return o,
+    };
+    AppState::on_its_way(room);
     let (fta, detail) = match crate::iras::submit(st, to, &d.sender, &d.sbdh_instance_id, envelope).await {
         Ok(Verdict::Accepted(acknowledgement)) => ("accepted", format!("acknowledged by IRAS: {acknowledgement}")),
         Ok(Verdict::Rejected(why)) => ("rejected", format!("refused by IRAS: {why}")),
@@ -1584,7 +1641,8 @@ async fn reported_only(st: &AppState, job: &Job, why: &str) -> Outcome {
     if looks < LOOKS {
         // Nothing has failed: the job looks again. (All of it at once: whoever takes over from this worker waits too.)
         let counted = sqlx::query(concat!(
-            "UPDATE jobs SET last_error = $3, run_at = now() + make_interval(secs => $4), wake_from = 'infinity', attempts = attempts - 1
+            "UPDATE jobs SET last_error = $3, run_at = now() + make_interval(secs => $4), wake_from = 'infinity', attempts = attempts - 1,
+                    waits_for = $5
               WHERE ",
             held!()
         ))
@@ -1592,6 +1650,7 @@ async fn reported_only(st: &AppState, job: &Job, why: &str) -> Outcome {
         .bind(job.lease)
         .bind(look(looks))
         .bind(BETWEEN_LOOKS.as_secs_f64())
+        .bind(transport::REGISTRATION)
         .execute(&st.db);
         return match counted.await {
             Ok(_) => Outcome::Defer(BETWEEN_LOOKS),
@@ -1619,16 +1678,27 @@ const BETWEEN_LOOKS: Duration = Duration::from_secs(20 * 60);
 /// Records the access point a document goes to, only while this claim holds the job: a worker that lost its lease
 /// (stalled, partitioned) must not overwrite what the current holder recorded, or the MLS from the access point that has
 /// the document would be ignored. False, and nothing is recorded, when its cancellation at the tax authority was asked
-/// for (`myinvois::request_cancel` holds the same row).
-async fn record_dispatch(st: &AppState, job: &Job, peer: &str) -> Result<bool, sqlx::Error> {
+/// for (`myinvois::request_cancel` holds the same row). With the times that the service levels are measured from (`levels`):
+/// a receiver answers the last transmission before its answer, and of a repeat after that it takes no notice.
+async fn record_dispatch(
+    st: &AppState,
+    job: &Job,
+    going: &transport::Dispatch,
+    bytes: usize,
+) -> Result<bool, sqlx::Error> {
     let mut tx = st.db.begin().await?;
     fence(&mut tx, job).await?;
     // Confirmed or refused by another one since this job looked for the receiver: `send` looks again.
     let recorded = sqlx::query(
-        "UPDATE documents SET peer_ap = $2 WHERE id = $1 AND (state NOT IN ('delivered', 'failed') OR peer_ap = $2)",
+        "UPDATE documents SET peer_ap = $2, send_tried_at = $3, envelope_bytes = $5,
+                as4_timestamp = CASE WHEN mls_received_at IS NULL THEN $4 ELSE as4_timestamp END
+          WHERE id = $1 AND (state NOT IN ('delivered', 'failed') OR peer_ap = $2)",
     )
     .bind(job.ref_id)
-    .bind(peer)
+    .bind(&going.peer)
+    .bind(job.first_attempt)
+    .bind(going.timestamp)
+    .bind(bytes as i32)
     .execute(&mut *tx)
     .await?;
     if recorded.rows_affected() == 0 {
@@ -1767,9 +1837,13 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                 Ok(v) => v,
                 Err(o) => return o,
             };
+            let Some(room) = &mut st.room(d.envelope_bytes) else { return no_room() };
             // Build once per attempt; retries resend the same report (same SBDH instance id, so C5 can drop duplicates).
-            let (xml, instance) = match (d.tdd.clone(), d.tdd_instance_id.clone()) {
-                (Some(x), Some(i)) => (x, i),
+            let (xml, instance) = match (&d.tdd, d.tdd_instance_id.clone()) {
+                (Some(stored), Some(i)) => match blob(st, id, "tdd", stored).await {
+                    Ok(x) => (x, i),
+                    Err(o) => return o,
+                },
                 _ => {
                     let failed = !outbound && d.state == "rejected";
                     let type_code = pipeline::report_kind(d.tdd_kind.as_deref(), d.tdd_attempt, failed);
@@ -1779,8 +1853,11 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                     let (_, received_on, received_at) = parts(d.created_at);
                     let uuid = d.tdd_uuid.unwrap_or(id);
                     let reporter = if outbound { d.sender.clone() } else { d.receiver.clone() };
-                    let (payload, sbdh_id, spid, c5) =
-                        (d.payload.clone(), d.sbdh_instance_id.clone(), st.spid.clone(), c5_spid.clone());
+                    let (sbdh_id, spid, c5) = (d.sbdh_instance_id.clone(), st.spid.clone(), c5_spid.clone());
+                    let payload = match blob(st, id, "payload", &d.payload).await {
+                        Ok(text) => text,
+                        Err(o) => return o,
+                    };
                     // Reading and copying a large invoice is CPU work, and takes many times its size: in turns.
                     let built = st.compute(move || {
                         let (ubl, source) = ubl::for_report(&payload).map_err(|_| {
@@ -1924,7 +2001,8 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                 &doctype,
                 &process,
                 sbd,
-                |peer| async move {
+                |transport::Dispatch { peer, .. }| async move {
+                    AppState::on_its_way(room);
                     let mut tx = match st.db.begin().await {
                         Ok(t) => t,
                         Err(e) => {
@@ -2338,21 +2416,24 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
                 Ok(v) => v,
                 Err(o) => return o,
             };
-            let (xml, instance) = match (d.tdd_withdraw.clone(), d.tdd_withdraw_instance_id.clone()) {
-                (Some(x), Some(i)) => (x, i),
+            let Some(room) = &mut st.room(d.envelope_bytes) else { return no_room() };
+            let (xml, instance) = match (&d.tdd_withdraw, d.tdd_withdraw_instance_id.clone()) {
+                (Some(stored), Some(i)) => match blob(st, id, "tdd_withdraw", stored).await {
+                    Ok(x) => (x, i),
+                    Err(o) => return o,
+                },
                 _ => {
                     let (partner, bare) = of_partner(st, &d);
                     let scope = a.scope(true, d.report_only, partner, &d.receiver);
                     let (_, date, time) = now_parts();
                     let (_, received_on, received_at) = parts(d.created_at);
                     let uuid = d.tdd_uuid.unwrap_or(id);
-                    let (reporter_owned, payload, sbdh_id, spid, c5) = (
-                        d.sender.clone(),
-                        d.payload.clone(),
-                        d.sbdh_instance_id.clone(),
-                        st.spid.clone(),
-                        c5_spid.clone(),
-                    );
+                    let (reporter_owned, sbdh_id, spid, c5) =
+                        (d.sender.clone(), d.sbdh_instance_id.clone(), st.spid.clone(), c5_spid.clone());
+                    let payload = match blob(st, id, "payload", &d.payload).await {
+                        Ok(text) => text,
+                        Err(o) => return o,
+                    };
                     let build = move || {
                         let (ubl, source) = ubl::for_report(&payload)
                             .map_err(|_| "the document is not XML; no Withdraw TDD can carry it".to_string())?;
@@ -2456,7 +2537,8 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
                 &doctype,
                 &process,
                 sbd,
-                |peer| async move {
+                |transport::Dispatch { peer, .. }| async move {
+                    AppState::on_its_way(room);
                     let marked = async {
                         let mut tx = st.db.begin().await?;
                         fence(&mut tx, job).await?;
@@ -2819,6 +2901,7 @@ async fn send_mls(st: &AppState, job: &Job) -> Outcome {
         sqlx::query(
             "UPDATE documents
                 SET mls_sent_at = coalesce(mls_sent_at, $3, now()),
+                    mls_tried_at = coalesce(mls_tried_at, $4),
                     mls_outcome = coalesce(mls_outcome, $2),
                     updated_at = now()
               WHERE id = $1",
@@ -2826,6 +2909,7 @@ async fn send_mls(st: &AppState, job: &Job) -> Outcome {
         .bind(id)
         .bind(code.as_str())
         .bind(delivered.accepted_at)
+        .bind(job.first_attempt)
         .execute(&mut *tx)
         .await?;
         crate::peppol_reporting::record_tx_in(
@@ -3039,7 +3123,7 @@ mod tests {
         use super::{Outcome, SendError, unfound};
         for e in [SendError::Permanent("x".into()), SendError::Unregistered("x".into()), SendError::Lapsed("x".into())]
         {
-            assert!(matches!(unfound(e), Outcome::Retry(_)));
+            assert!(matches!(unfound(e), Outcome::Retry(_) | Outcome::Unanswered { .. }));
         }
     }
 

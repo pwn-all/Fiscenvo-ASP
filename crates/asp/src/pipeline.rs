@@ -21,6 +21,8 @@ pub const INBOUND: &str = "inbound";
 /// Job kinds and their attempt budgets (backoff doubles from 30 s, for an MLS from 3 minutes, up to 6 h between
 /// attempts): 22 last three days, longer than a receiver is down over a weekend.
 pub const JOB_SEND: (&str, i32) = ("send", 22);
+/// Tells the client of a document whose sending takes longer than it should (`delay`).
+pub const JOB_DELAY: (&str, i32) = ("delay", 12);
 /// The tax authority's validation before the sending, and its cancellation (`myinvois`).
 pub const JOB_CLEAR: (&str, i32) = ("clear", 40);
 /// More than a year, for what has to be tried until it arrives: a status message (Service Provider Operational
@@ -58,11 +60,11 @@ pub async fn enqueue(st: &AppState, job: (&str, i32), ref_id: Uuid, delay_secs: 
     Ok(())
 }
 
-/// Lower runs first: delivery-status messages have a 20-minute SLA, sending comes before reporting, then
-/// notifications and registrations, then the monthly statistics.
+/// Lower runs first: delivery-status messages have a 20-minute SLA and a client hears of a delay within ten, sending comes
+/// before reporting, then notifications and registrations, then the monthly statistics.
 pub fn priority(kind: &str) -> i16 {
     match kind {
-        "mls" | "sim_mls" => 0,
+        "mls" | "sim_mls" | "delay" => 0,
         "send" | "clear" => 1,
         "report" | "report_withdraw" | "iras" | "sim_fta" => 2,
         "webhook" | "smp_register" | "smp_delete" | "directory" => 3,
@@ -154,19 +156,29 @@ pub async fn transition_in(
     fta_state: Option<&str>,
     detail: Option<&str>,
 ) -> Result<(), sqlx::Error> {
-    transition_in_with(conn, st, id, state, fta_state, detail, false).await
+    transition_in_by(conn, st, id, state, fta_state, detail, By::Service).await
 }
 
-/// [`transition_in`] with optional `allow_withdraw_reject_override`: when true, an authenticated corner-5 MLS
-/// `RE` about a Withdraw TDD (`TDT-006=W`) overrides `accepted`, `reported`, and `failed` (never `withdrawn`).
-pub async fn transition_in_with(
+/// What brings a change of state about, where that makes a difference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum By {
+    Service,
+    /// The status message of the document's receiver: the time of the first one is kept, whether it changes the state or not.
+    Receiver,
+    /// Corner 5's authenticated MLS `RE` about a Withdraw TDD (`TDT-006=W`): it overrides `accepted`, `reported`, and
+    /// `failed` (never `withdrawn`).
+    WithdrawalRefused,
+}
+
+/// [`transition_in`], brought about by a status message.
+pub async fn transition_in_by(
     conn: &mut Conn,
     st: &AppState,
     id: Uuid,
     state: Option<&str>,
     fta_state: Option<&str>,
     detail: Option<&str>,
-    allow_withdraw_reject_override: bool,
+    by: By,
 ) -> Result<(), sqlx::Error> {
     let row: Option<(Uuid, String, String, bool, bool)> = sqlx::query_as(
         "SELECT client_id, state, fta_state, report_only, (mls_rejected OR report_stands) AND NOT undelivered FROM documents WHERE id = $1 FOR UPDATE",
@@ -188,7 +200,7 @@ pub async fn transition_in_with(
                 && ((*n == "rejected"
                     && (cur == "failed"
                         || (receipt_accepts && cur == "accepted")
-                        || (allow_withdraw_reject_override
+                        || (by == By::WithdrawalRefused
                             && matches!(cur, "pending" | "reported" | "accepted" | "failed"))))
                     || (*n == "accepted" && cur == "failed")
                     || (*n == "withdrawn" && cur != "withdrawn")
@@ -203,14 +215,24 @@ pub async fn transition_in_with(
     let new_fta = keep(fta_state, &cur_fta, true).unwrap_or_else(|| cur_fta.clone());
     if (state.is_some() || fta_state.is_some()) && new_state == cur_state && new_fta == cur_fta {
         tracing::debug!(%id, ?state, ?fta_state, "no state change");
+        if by == By::Receiver {
+            sqlx::query("UPDATE documents SET mls_received_at = now() WHERE id = $1 AND mls_received_at IS NULL")
+                .bind(id)
+                .execute(&mut *conn)
+                .await?;
+        }
         return Ok(());
     }
-    sqlx::query("UPDATE documents SET state = $2, fta_state = $3, updated_at = now() WHERE id = $1")
-        .bind(id)
-        .bind(&new_state)
-        .bind(&new_fta)
-        .execute(&mut *conn)
-        .await?;
+    sqlx::query(
+        "UPDATE documents SET state = $2, fta_state = $3, updated_at = now(),
+                mls_received_at = coalesce(mls_received_at, CASE WHEN $4 THEN now() END) WHERE id = $1",
+    )
+    .bind(id)
+    .bind(&new_state)
+    .bind(&new_fta)
+    .bind(by == By::Receiver)
+    .execute(&mut *conn)
+    .await?;
     let label = match (state, fta_state) {
         (Some(s), _) => s.to_string(),
         (None, Some(f)) => format!("fta_{f}"),
@@ -478,7 +500,9 @@ pub async fn retry_with(
             send_failed,
             send_reconcile,
             "validated",
-            "UPDATE documents SET state = 'validated', updated_at = now() WHERE id = $1 RETURNING state, fta_state",
+            // (Another sending, with a delay of its own to tell of.)
+            "UPDATE documents SET state = 'validated', send_tried_at = NULL, delayed_at = NULL, updated_at = now() WHERE id = $1
+             RETURNING state, fta_state",
         ),
         (
             if iras { JOB_IRAS } else { JOB_REPORT },
@@ -1169,7 +1193,7 @@ pub async fn view(st: &AppState, client: Uuid, id: Uuid, with_events: bool) -> A
 #[macro_export]
 macro_rules! view_columns {
     () => {
-        "id, direction, state, fta_state, kind, number, doc_uuid, issue_date, sender, receiver, doctype, errors, acknowledged_at, created_at, updated_at, report_only, pint_version"
+        "id, direction, state, fta_state, kind, number, doc_uuid, issue_date, sender, receiver, doctype, errors, acknowledged_at, created_at, updated_at, report_only, pint_version, delayed_at"
     };
 }
 
@@ -1193,6 +1217,7 @@ pub struct ViewRow {
     updated_at: time::OffsetDateTime,
     report_only: bool,
     pint_version: Option<String>,
+    delayed_at: Option<time::OffsetDateTime>,
 }
 
 /// [`view`] on a chosen pool (the read replica for lists).
@@ -1206,7 +1231,11 @@ pub async fn view_on(st: &AppState, db: &sqlx::PgPool, client: Uuid, id: Uuid, w
     let row = row.ok_or_else(ApiError::not_found)?;
     let created = row.created_at;
     let malaysian = row.doctype.contains("@my-");
+    let delayed = row.delayed_at.is_some() && row.state == "validated" && !row.report_only;
     let mut v = view_json(st, row)?;
+    if delayed && let Some(delay) = crate::delay::view(st, id).await? {
+        v["delay"] = delay;
+    }
     if malaysian && let Some(clearance) = crate::myinvois::view(st, id).await? {
         v["clearance"] = clearance;
     }
@@ -1253,6 +1282,7 @@ pub fn view_json(st: &AppState, r: ViewRow) -> ApiResult<Value> {
         updated_at: updated,
         report_only,
         pint_version,
+        delayed_at: _,
     } = r;
     let errors: Value = match errors {
         Some(e) => match st.vault.open(&format!("doc:{id}:errors"), &e) {
@@ -1589,8 +1619,8 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
         && corner5::of(&sender).is_some_and(|a| a.country != "SK" && a.has(&receiver))
         && st.cfg.mls_type.eq_ignore_ascii_case("ALWAYS_SEND");
     let inserted = sqlx::query(
-        "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, number, doc_uuid, issue_date, sender, receiver, doctype, process, idempotency_key, request_sha256, payload, sbdh_instance_id, retain_until, report_only, pint_version, sandbox, positive_mls_expected, sender_country, mls_type, peer_ap)
-         VALUES ($1, $2, 'outbound', 'received', $20, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $21, $22, $23)",
+        "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, number, doc_uuid, issue_date, sender, receiver, doctype, process, idempotency_key, request_sha256, payload, sbdh_instance_id, retain_until, report_only, pint_version, sandbox, positive_mls_expected, sender_country, mls_type, peer_ap, envelope_bytes)
+         VALUES ($1, $2, 'outbound', 'received', $20, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $21, $22, $23, $24)",
     )
     .bind(id)
     .bind(client)
@@ -1619,6 +1649,7 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
     .bind(sender_country)
     .bind(&st.cfg.mls_type)
     .bind(partner.map(|p| p.peer()))
+    .bind(xml.len() as i32)
     .execute(&mut *tx)
     .await;
     if let Err(e) = &inserted
@@ -2217,6 +2248,10 @@ pub struct As4Message<'a> {
     pub peer: &'a str,
     /// [`envelope_digest`]: the same transmission sent again has the same value.
     pub refs_sha256: &'a [u8],
+    /// When it was sent, by its sender's clock (its AS4 timestamp), where that can be read.
+    pub sent: Option<time::OffsetDateTime>,
+    /// The size of its envelope, uncompressed (Peppol Network Policy 1.0.0, rule PT-1).
+    pub bytes: usize,
 }
 
 /// What identifies a transmission across resends: the envelope's instance id, parties, document type and
@@ -2392,8 +2427,8 @@ async fn store_inbound(
     let positive_mls = peppol && should_send_positive_mls(&h.document_type, h.mls_type.as_deref());
     let mls_required = positive_mls || peppol && checked.is_err();
     let inserted = sqlx::query(
-        "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, number, doc_uuid, issue_date, sender, receiver, doctype, process, request_sha256, payload, sbdh_instance_id, as4_message_id, retain_until, peer_ap, mls_to, pint_version, sandbox, mls_required)
-         VALUES ($1, $2, 'inbound', 'received', $21, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+        "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, number, doc_uuid, issue_date, sender, receiver, doctype, process, request_sha256, payload, sbdh_instance_id, as4_message_id, retain_until, peer_ap, mls_to, pint_version, sandbox, mls_required, as4_timestamp, envelope_bytes)
+         VALUES ($1, $2, 'inbound', 'received', $21, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $22, $23)
          ON CONFLICT (peer_ap, sbdh_instance_id) WHERE direction = 'inbound' DO NOTHING",
     )
     .bind(id)
@@ -2417,6 +2452,8 @@ async fn store_inbound(
     .bind(sandbox)
     .bind(mls_required)
     .bind(fta_state)
+    .bind(m.sent)
+    .bind(m.bytes as i32)
     .execute(&mut *tx)
     .await?
     .rows_affected();

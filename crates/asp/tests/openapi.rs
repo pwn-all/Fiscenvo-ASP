@@ -637,6 +637,21 @@ async fn real_answers_and_webhooks_match_the_document() {
     assert_eq!(a.call(&env, M::POST, "/v1/sandbox/inbound", Some(&ka), xml(inbound_xml)).await.0, 403);
     let (code, l) = a.call(&env, M::GET, &format!("/v1/lookup?participant={BUYER}"), Some(&sk), Body::None).await;
     assert_eq!((code, &l["sandbox"]), (200, &json!(true)));
+    // A document that is delayed says so, and so does an event.
+    assert_eq!(a.call(&env, M::PUT, "/v1/webhook", Some(&sk), Body::Json(hook.clone())).await.0, 200);
+    let late = invoice_between(8, "1001234567", "1999999904");
+    let (code, d) = a.call(&env, M::POST, "/v1/documents", Some(&sk), xml(late)).await;
+    assert_eq!(code, 202, "{d}");
+    let late = format!("/v1/documents/{}", d["id"].as_str().unwrap());
+    for _ in 0..400 {
+        fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+        if env.get(&sk, &late).await.1["delay"].is_object() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let (code, d) = a.call(&env, M::GET, &late, Some(&sk), Body::None).await;
+    assert_eq!((code, d["delay"]["next_attempt_at"].is_string()), (200, true), "{d}");
 
     // Every webhook delivered, then removed; a registered participant deregistered.
     env.until("webhooks delivered", async || {
@@ -659,6 +674,8 @@ async fn real_answers_and_webhooks_match_the_document() {
     // Every delivery: its signature header and its body as the document's `webhooks` describe them.
     let deliveries = env.hooks.lock().unwrap().clone();
     let mut types = BTreeSet::new();
+    let event = |body: &[u8]| serde_json::from_slice::<Value>(body).unwrap()["data"]["event"].clone();
+    assert!(deliveries.iter().any(|(_, body)| event(body) == "delayed"), "the event of the delayed document");
     for (signature, body) in &deliveries {
         let body: Value = serde_json::from_slice(body).unwrap();
         let kind = body["type"].as_str().unwrap().to_string();
