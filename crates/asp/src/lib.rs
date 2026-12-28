@@ -332,8 +332,8 @@ async fn backfill_pasr_batched(conn: &mut sqlx::PgConnection) -> Result<(), Stri
               WHERE d.id = batch.id",
         ),
         (
-            // Stored by a release before 0030 (its last node is gone after a month). An operator may have ended the
-            // status message of a later document: docs/OPERATIONS.md, "Incidents".
+            // Stored before 0030 brought the column. A later release fills it itself, and an operator may have ended
+            // the status message since: docs/OPERATIONS.md, "Incidents".
             "inbound mls_required",
             "WITH batch AS (
                  SELECT d.id FROM documents d
@@ -342,8 +342,7 @@ async fn backfill_pasr_batched(conn: &mut sqlx::PgConnection) -> Result<(), Stri
                     AND NOT d.mls_required
                     AND d.mls_sent_at IS NULL
                     AND NOT starts_with(coalesce(d.peer_ap, ''), 'edelivery:')
-                    AND d.created_at <
-                        (SELECT installed_on + interval '30 days' FROM _sqlx_migrations WHERE version = 30)
+                    AND d.created_at < (SELECT installed_on FROM _sqlx_migrations WHERE version = 30)
                     AND (d.state = 'rejected'
                          OR EXISTS (SELECT 1 FROM jobs j WHERE j.kind = 'mls' AND j.ref_id = d.id AND j.done_at IS NULL))
                   LIMIT 5000

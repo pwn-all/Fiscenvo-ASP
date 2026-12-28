@@ -572,7 +572,8 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
             crate::metrics::inc(&st.metrics.jobs_deferred);
             sqlx::query(concat!(
                 "UPDATE jobs SET run_at = now() + make_interval(secs => $3), locked_until = NULL,
-                        wake_from = 'infinity', attempts = $4
+                        wake_from = 'infinity', attempts = $4,
+                        first_attempt_at = CASE WHEN $4 + woken > 0 THEN first_attempt_at END
                   WHERE ",
                 held!()
             ))
@@ -606,21 +607,24 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
             if waits {
                 st.metrics.nobody_waits.store(false, Ordering::Relaxed);
             }
-            if let Some((first, attempts)) = tried
-                && matches!(kind, "mls" | "report" | "report_withdraw" | "iras")
-            {
-                not_arrived(st, job, first, attempts, &msg).await;
+            if let Some(tried) = tried {
+                not_arrived(st, job, tried, true, &msg).await;
             }
         }
         Outcome::Retry(msg) | Outcome::Unanswered { why: msg, .. } | Outcome::Fail(msg) => {
             crate::metrics::inc(&st.metrics.jobs_failed);
             let mut tx = st.db.begin().await?;
-            let held: Option<(i64,)> = sqlx::query_as(concat!("SELECT id FROM jobs WHERE ", held!(), " FOR UPDATE"))
-                .bind(id)
-                .bind(job.lease)
-                .fetch_optional(&mut *tx)
-                .await?;
-            if held.is_some() {
+            let held: Option<(time::OffsetDateTime, i32)> = sqlx::query_as(concat!(
+                "SELECT coalesce(first_attempt_at, now()), attempts + woken FROM jobs WHERE ",
+                held!(),
+                " FOR UPDATE"
+            ))
+            .bind(id)
+            .bind(job.lease)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let mut given_up = None;
+            if let Some(tried) = held {
                 if needs_acceptance_reconciliation(&mut tx, kind, job.ref_id).await? {
                     crate::metrics::inc(&st.metrics.jobs_retried);
                     tracing::warn!(
@@ -657,11 +661,15 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
                     .bind(&msg)
                     .execute(&mut *tx)
                     .await?;
-                    give_up(&mut tx, st, id, kind, job.ref_id, &msg).await?;
+                    let reopened = give_up(&mut tx, st, id, kind, job.ref_id, &msg).await?;
+                    given_up = (!reopened).then_some(tried);
                 }
             }
             tx.commit().await?;
             st.wake.notify_one();
+            if let Some(tried) = given_up {
+                not_arrived(st, job, tried, false, &msg).await;
+            }
         }
     }
     if let Some(who) = past {
@@ -671,8 +679,12 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
 }
 
 /// The log's record of a failed attempt to deliver a status message or a report, with what the Service Provider
-/// Operational Guideline on MLS 1.0.0 (5.5, 8) asks for. After a day the operator has to talk to the other side's.
-async fn not_arrived(st: &AppState, job: &Job, first: time::OffsetDateTime, attempts: i32, why: &str) {
+/// Operational Guideline on MLS 1.0.0 (5.5, 8) asks for. After a day the operator has to talk to the other side's,
+/// and at once when there will be no other attempt (`again`).
+async fn not_arrived(st: &AppState, job: &Job, (first, attempts): (time::OffsetDateTime, i32), again: bool, why: &str) {
+    if !matches!(job.kind.as_str(), "mls" | "report" | "report_withdraw" | "iras") {
+        return;
+    }
     // (An MLS has no id yet as long as its receiver was not found.)
     let ids: Result<(String, Option<String>, Option<String>), sqlx::Error> = sqlx::query_as(
         "SELECT sbdh_instance_id,
@@ -699,7 +711,9 @@ async fn not_arrived(st: &AppState, job: &Job, first: time::OffsetDateTime, atte
         attempts,
         error = why,
         "{}",
-        if now - first < time::Duration::DAY {
+        if !again {
+            "not delivered, and not tried again: docs/OPERATIONS.md, Incidents"
+        } else if now - first < time::Duration::DAY {
             "not delivered yet"
         } else {
             "not delivered for more than a day: whom to call is in docs/OPERATIONS.md, Incidents"
@@ -2070,19 +2084,22 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
     {
         return Outcome::Done;
     }
-    // Wait for any in-flight `report` job to complete before deciding whether a Withdraw TDD is needed.
-    let report_open: bool = match sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM jobs WHERE kind = 'report' AND ref_id = $1 AND done_at IS NULL)",
-    )
+    // Wait for any in-flight `report` job to complete before deciding whether a Withdraw TDD is needed. (Corner 5 may
+    // be away for days: a report that waits for it is looked at once a minute.)
+    let report_open: Option<f64> = match sqlx::query_scalar(concat!(
+        "SELECT least(greatest(extract(epoch FROM run_at - now()), 2), 60)::float8 FROM jobs
+          WHERE kind = 'report' AND ref_id = $1 AND ",
+        open_job!()
+    ))
     .bind(id)
-    .fetch_one(&st.db)
+    .fetch_optional(&st.db)
     .await
     {
         Ok(v) => v,
         Err(e) => return db(e),
     };
-    if report_open {
-        return Outcome::Defer(Duration::from_secs(2));
+    if let Some(look_again) = report_open {
+        return Outcome::Defer(Duration::from_secs_f64(look_again));
     }
     if corner5::of(&d.sender).is_some_and(|a| a.country != "AE") {
         // As it is now: `d` was read before the report job was seen to be over.

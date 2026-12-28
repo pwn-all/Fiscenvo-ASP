@@ -755,6 +755,17 @@ async fn early_withdraw_ap_reconciles_receipt_and_ambiguous_dispatch_never_skips
     // C3 sends RE -> report must NOT skip (tdd_peer_ap is set), and report_withdraw MUST send TDD(W)!
     let (mh, mx) = mls_message("000333", &sbdh1, Code::Rejected);
     assert_eq!(env.as4_send(&c3_creds, &mh, &mx, &new_message_id()).await.0, 200);
+    // As long as the report waits, for days perhaps, the withdrawal looks once a minute, and that is no attempt.
+    fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
+    let (tried, first, again): (i32, Option<time::OffsetDateTime>, f64) = sqlx::query_as(
+        "SELECT attempts, first_attempt_at, extract(epoch FROM run_at - now())::float8 FROM jobs
+          WHERE kind = 'report_withdraw' AND ref_id = $1",
+    )
+    .bind(u1)
+    .fetch_one(&env.st.db)
+    .await
+    .unwrap();
+    assert!(tried == 0 && first.is_none() && (20.0..=60.0).contains(&again), "{tried} {first:?} {again}");
     sqlx::query("UPDATE jobs SET run_at = now() WHERE ref_id = $1 AND done_at IS NULL")
         .bind(u1)
         .execute(&env.st.db)
@@ -1563,27 +1574,38 @@ async fn pasr_backfill_withdraw_give_up_duplicate_digests_and_withdraw_gate() {
     .await
     .unwrap();
 
-    // (e) Rejected inbound doc of a later month, whose sender's access point is gone for good: the operator has ended
-    // its MLS as docs/OPERATIONS.md says.
-    let doc_e = mk_hist_inbound("rejected").await;
-    for sql in [
-        "INSERT INTO jobs (kind, ref_id, max_attempts, last_error) VALUES ('mls', $1, 1500, 'gone')",
-        "UPDATE documents SET mls_required = true, created_at = now() + interval '31 days' WHERE id = $1",
-        "WITH ended AS (DELETE FROM jobs WHERE kind = 'mls' AND ref_id = $1 AND done_at IS NULL RETURNING ref_id)
-         UPDATE documents SET mls_required = false FROM ended WHERE id = ref_id",
-    ] {
-        assert_eq!(sqlx::query(sql).bind(doc_e).execute(&env.st.db).await.unwrap().rows_affected(), 1, "{sql}");
+    // (e) Rejected inbound docs of this release, whose sender's access point is gone for good or has refused the MLS: the
+    // operator has ended it as docs/OPERATIONS.md says.
+    let doc_e = [mk_hist_inbound("rejected").await, mk_hist_inbound("rejected").await];
+    for (doc, refused) in doc_e.iter().zip([false, true]) {
+        sqlx::query(
+            "INSERT INTO jobs (kind, ref_id, max_attempts, last_error, done_at)
+             VALUES ('mls', $1, 1500, 'gone', CASE WHEN $2 THEN now() END)",
+        )
+        .bind(doc)
+        .bind(refused)
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+        for sql in [
+            "UPDATE documents SET mls_required = true, created_at = now() WHERE id = $1",
+            "WITH ended AS (DELETE FROM jobs WHERE kind = 'mls' AND ref_id = $1 AND done_at IS NULL)
+             UPDATE documents SET mls_required = false WHERE id = $1",
+        ] {
+            assert_eq!(sqlx::query(sql).bind(doc).execute(&env.st.db).await.unwrap().rows_affected(), 1, "{sql}");
+        }
     }
 
     common::migrate("pasr_backfill_guards", None).await;
 
-    let ended: (bool, Option<time::OffsetDateTime>) =
-        sqlx::query_as("SELECT mls_required, mls_sent_at FROM documents WHERE id = $1")
-            .bind(doc_e)
-            .fetch_one(&env.st.db)
-            .await
-            .unwrap();
-    assert_eq!(ended, (false, None), "doc_e: ended stays ended, and is not taken for sent");
+    let ended: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM documents WHERE id = ANY($1) AND NOT mls_required AND mls_sent_at IS NULL",
+    )
+    .bind(doc_e)
+    .fetch_one(&env.st.db)
+    .await
+    .unwrap();
+    assert_eq!(ended, 2, "doc_e: ended stays ended, and is not taken for sent");
     let (a_req, a_sent, a_out): (bool, Option<time::OffsetDateTime>, Option<String>) =
         sqlx::query_as("SELECT mls_required, mls_sent_at, mls_outcome FROM documents WHERE id = $1")
             .bind(doc_a)

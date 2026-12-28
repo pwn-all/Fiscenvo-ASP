@@ -487,6 +487,8 @@ async fn record_refusal(st: &AppState, key: (uuid::Uuid, &str)) -> Result<(), sq
 
 /// [`record_refusal`], until the database has taken it: were the message sent again before, the receiver's duplicate
 /// notice would count as delivery. In a task of its own, as an outage may outlast the job's attempt.
+/// shortcut: after an outage longer than the lease another worker may be faster, and this process may have ended;
+/// record before each attempt that one is under way if that ever shows.
 async fn keep_refusal(st: &AppState, key: (uuid::Uuid, &str)) {
     use std::time::Duration;
     let (st, id, transmission) = (st.clone(), key.0, key.1.to_string());

@@ -140,7 +140,7 @@ once; one that waits logs "waiting for another process's migrations" every 10 s 
 still starts on the newer schema (a rolling upgrade, a rollback; once there were participants of other countries only as
 [DEPLOYMENT.md](DEPLOYMENT.md#specifications-and-tax-authorities-on-off-and-back) says). Migrations 0010, 0012, 0015, 0016, 0018, 0026, 0028, 0029, 0031, 0033, 0040 to 0042 and 0044 build indexes (on `documents`, `clients`, `participants`, `jobs`) with
 `CREATE INDEX CONCURRENTLY`: writes go on, and the build waits for transactions older than itself (a long report
-query delays it). After applying schema migrations, `fiscenvo-asp migrate` runs idempotent bounded 5 000-row per-transaction online backfills for the PASR columns, and for the attempts of the status messages and reports that release 2.0.0 queued, without holding any `ALTER TABLE` lock. 0011 and 0017 then swap indexes and check a foreign key with `lock_timeout` set (a lock they wait
+query delays it). After applying schema migrations, `fiscenvo-asp migrate` runs idempotent bounded 5 000-row per-transaction online backfills for the PASR columns, and for the attempts of the status messages and reports that release 2.0.0 queued (run it once more when the last of its nodes is gone, for those that it queued in the meantime), without holding any `ALTER TABLE` lock. 0011 and 0017 then swap indexes and check a foreign key with `lock_timeout` set (a lock they wait
 for longer than 5 s fails them; run `migrate` again). 0017 locks several tables in one transaction, so on a live
 database it can also meet a worker locking them the other way round: PostgreSQL then cancels one of the two
 (`deadlock detected`); the migration rolls back whole, run `migrate` again. Migrations from 0019 on lock one
@@ -373,9 +373,9 @@ the region per client in the contract.
   OCSP, by CRL, soft-failed; latency histograms (`asp_validate_seconds`, `asp_as4_build_seconds`,
   `asp_as4_send_seconds`, `asp_as4_receive_seconds`, `asp_job_seconds{kind}`). Workers add the cluster-wide queue:
   `asp_jobs_due`, `asp_jobs_ready`, `asp_jobs_running`, `asp_jobs_oldest_ready_seconds`, `asp_jobs_dead`,
-  `asp_documents_oldest_open_seconds` (the oldest document, report or status message still to be sent, cleared or reported, also
-  while it only waits), `asp_partitions_ahead_days`, `asp_fta_reports_overdue`, `asp_mls_overdue`, `asp_participants_unpublished` (take the
-  max across workers, not the sum). Every listener
+  `asp_documents_oldest_open_seconds` (the oldest document or report still to be sent, cleared or reported, also while it only
+  waits), `asp_mls_oldest_open_seconds` (the same of status messages), `asp_partitions_ahead_days`, `asp_fta_reports_overdue`,
+  `asp_mls_overdue`, `asp_participants_unpublished` (take the max across workers, not the sum). Every listener
   counts `asp_connections_refused_total` and `asp_slow_clients_cut_total`; `asp_documents_late_total` counts
   UAE submissions after the 14-Business-Day transmission deadline. Sandbox documents count in none of the document
   counters (`asp_documents_*_total`): they are no tax records.
@@ -387,7 +387,8 @@ the region per client in the contract.
   `AspNotReady` matches scrape jobs named `asp-*` or, for pods found by their annotations, the pod label
   `app_kubernetes_io_name` (keep the usual `labelmap` of `__meta_kubernetes_pod_label_(.+)`).
 * Alert on: `asp_jobs_dead > 0`; `asp_jobs_oldest_ready_seconds > 300` (workers too few or stuck);
-  `asp_documents_oldest_open_seconds > 86400` (Incidents, "A document, its report or its status message waits for more than a day"); `sum(asp_leader)
+  `asp_documents_oldest_open_seconds > 86400` (Incidents, "A document or its report waits for more than a day");
+  `asp_mls_oldest_open_seconds > 86400` (Incidents, "Our status message does not reach the access point"); `sum(asp_leader)
   != 1` for 5 minutes; `asp_job_lease_expiries_total` rising (workers dying); `asp_as4_send_failed_total` rising;
   `asp_revocation_soft_failed_total > 0` in production (should be impossible); `fta_state = failed` documents;
   `asp_fta_reports_overdue > 0` (pending TDD submissions or withdrawals not delivered to corner 5, or Singaporean sales not taken by IRAS after their delivery, within `FTA_REPORTING_DEADLINE_MINUTES`, default 15 min per
@@ -458,32 +459,37 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   last twelve months is queued again each day, to `PEPPOL_REPORTING_RECEIVER` as it is set by then. Not one that OpenPeppol
   refused (`last_error` of its job in `jobs`, later `job_history`): once that is settled, `INSERT INTO jobs (kind, ref_id,
   max_attempts) SELECT 'peppol_report', id, 30 FROM peppol_reports WHERE period = '2026-12'` sends it.
-* **A document, its report or its status message waits for more than a day** (`asp_documents_oldest_open_seconds`): `SELECT kind,
-  ref_id, attempts, first_attempt_at, run_at, last_error FROM jobs WHERE done_at IS NULL AND created_at < now() - interval '1 day'
-  AND kind IN ('send', 'clear', 'report', 'report_withdraw', 'iras', 'mls')`. With attempts, its receiver is down (a status
-  message: below; a report: "A tax authority's corner 5 unreachable"). Without, something waits without end: MyInvois still says
-  "Submitted" (ask IRBM), the document's eDelivery partner is not in `EDELIVERY_PARTNERS_PATH` any more or its certificate has
-  expired (the document has an event that says so), or no worker has the connection or the corner 5 it needs.
-* **Our status message (MLS) does not reach the access point that sent us the document** (`asp_mls_overdue`): it is tried until
-  it arrives, again after 3 minutes, then at longer intervals up to 6 hours, and at once when that access point answers
-  something else. When it has not arrived 24 hours after the first attempt, tell that access point's operator (Service Provider
-  Operational Guideline on MLS 1.0.0, 5.5). What both of you need is in the workers' log, at each attempt ("not delivered yet",
-  later "not delivered for more than a day"), and here:
+* **A document or its report waits for more than a day** (`asp_documents_oldest_open_seconds`): `SELECT kind, ref_id, attempts,
+  first_attempt_at, run_at, last_error FROM jobs WHERE done_at IS NULL AND created_at < now() - interval '1 day' AND kind IN
+  ('send', 'clear', 'report', 'report_withdraw', 'iras')`. With attempts, its receiver is down (a report: "A tax authority's
+  corner 5 unreachable"). Without, something waits without end: a withdrawal for its report, which has not arrived itself,
+  MyInvois still says "Submitted" (ask IRBM), the document's eDelivery partner is not in `EDELIVERY_PARTNERS_PATH` any more or its
+  certificate has expired (the document has an event that says so), or no worker has the connection or the corner 5 it needs.
+* **Our status message does not reach the access point** that sent us the document (MLS; `asp_mls_overdue`, after a day
+  `asp_mls_oldest_open_seconds`): it is tried until it arrives, again after 3 minutes, then at longer intervals up to 6 hours, and
+  at once when that access point answers something else. Until 28 February 2027 it may not have an address for them yet (Peppol
+  MLS Phase-in 1.0.0, 4; `last_error`: "unavailable in SMP"); they go out once it has. When one has not arrived 24 hours after the
+  first attempt, tell that access point's operator (Service Provider Operational Guideline on MLS 1.0.0, 5.5). What both of you
+  need is in the workers' log, at each attempt ("not delivered yet", later "not delivered for more than a day"; "not delivered, and
+  not tried again" when that access point has refused it for good), and here:
 
   ```sql
-  SELECT d.id, d.peer_ap, d.sbdh_instance_id, d.mls_instance_id, j.first_attempt_at, j.attempts + j.woken AS attempts, j.run_at, j.last_error
-    FROM jobs j JOIN documents d ON d.id = j.ref_id WHERE j.kind = 'mls' AND j.done_at IS NULL AND j.last_error IS NOT NULL;
+  SELECT d.id, d.peer_ap, d.sbdh_instance_id, d.mls_instance_id, j.first_attempt_at, j.attempts + j.woken AS attempts, j.run_at,
+         j.done_at, j.last_error
+    FROM documents d LEFT JOIN jobs j ON j.kind = 'mls' AND j.ref_id = d.id
+   WHERE d.direction = 'inbound' AND d.mls_required AND d.mls_sent_at IS NULL AND NOT d.sandbox ORDER BY d.created_at;
   ```
 
-  `peer_ap` is the access point; the six digits are its SPID. Whom to call: `GET /v1/lookup?participant=0242:<SPID>` names its
-  `smp`, and the entry of that participant there has a `TechnicalContactUrl`; without one, the list of service providers on
-  peppol.org. Once they say that it works again, `UPDATE jobs SET run_at = now() WHERE kind = 'mls' AND ref_id = '<document id>'
-  AND done_at IS NULL` sends it at once. When they say that the access point is gone for good, or do not want the message any
-  more, end it, and the alert with it:
+  `peer_ap` is the access point; the six digits are its SPID. A message with a `done_at` was refused for good. Whom to call:
+  `GET /v1/lookup?participant=0242:<SPID>` names its `smp`, and the entry of that participant there has a `TechnicalContactUrl`;
+  without one, the list of service providers on peppol.org. Once they say that it works again, `UPDATE jobs SET run_at = now()
+  WHERE kind = 'mls' AND ref_id = '<document id>' AND done_at IS NULL` sends the message at once; one that was refused goes out
+  again with `fiscenvo-asp document-retry <document id>`. When they say that the access point is gone for good, or do not want the
+  message, end it, and the alerts with it:
 
   ```sql
-  WITH ended AS (DELETE FROM jobs WHERE kind = 'mls' AND ref_id = '<document id>' AND done_at IS NULL RETURNING ref_id)
-  UPDATE documents SET mls_required = false FROM ended WHERE id = ref_id;
+  WITH ended AS (DELETE FROM jobs WHERE kind = 'mls' AND ref_id = '<document id>' AND done_at IS NULL)
+  UPDATE documents SET mls_required = false WHERE id = '<document id>';
   ```
 * **Malaysian documents wait although MyInvois answers:** it allows 12 logins, 12 searches and 100 submissions a minute for your
   client id, whichever taxpayer they are for. A document whose submission had no answer is searched for before it is submitted
