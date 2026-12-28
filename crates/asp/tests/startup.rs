@@ -372,9 +372,12 @@ async fn serve_answers_until_sigterm_then_drains_and_exits_cleanly() {
     let mut child = cmd(&env, &["serve"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let pid = child.id().to_string();
     let http = reqwest::Client::new();
+    // Each listener begins in a task of its own: on a busy machine one may answer before another is there.
+    let smp = format!("127.0.0.1:{smp_port}");
+    let listening = || [&api, &ap, &ops, &smp].iter().all(|at| std::net::TcpStream::connect(at).is_ok());
     let mut up = false;
     for _ in 0..200 {
-        if http.get(format!("http://{api}/healthz")).send().await.is_ok_and(|r| r.status() == 200) {
+        if listening() && http.get(format!("http://{api}/healthz")).send().await.is_ok_and(|r| r.status() == 200) {
             up = true;
             break;
         }
