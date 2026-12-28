@@ -66,7 +66,7 @@ async fn exec(env: &Env, sql: &str) {
 /// What `fiscenvo-asp <cmd> <args>` prints.
 async fn say(env: &Env, cmd: &str, args: &[&str]) -> Result<String, String> {
     let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-    ops::cli(&env.st, cmd, &args).await
+    ops::cli(&env.st, cmd, &args, "operator").await
 }
 
 /// The same with `--json`.
@@ -928,7 +928,7 @@ async fn the_commands_read_the_documents_by_their_indexes() {
         let mut words = command.split(' ').map(str::to_string);
         let (cmd, args) = (words.next().unwrap(), words.collect::<Vec<_>>());
         // (There is one connection: a command that asked for a second one while it reads would wait for ever.)
-        let answer = ops::cli(&st, &cmd, &args);
+        let answer = ops::cli(&st, &cmd, &args, "operator");
         tokio::time::timeout(Duration::from_secs(60), answer)
             .await
             .unwrap()

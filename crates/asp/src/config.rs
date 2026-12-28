@@ -434,6 +434,8 @@ pub struct Config {
     /// Access points outside Peppol (`EDELIVERY_PARTNERS_PATH`); empty: none, and no path for them.
     pub edelivery: Vec<std::sync::Arc<crate::edelivery::Partner>>,
     pub cluster: Cluster,
+    /// Who runs the operator's commands (`OPERATOR`), where `--by` does not say it (`cli::actor`).
+    pub operator: Option<String>,
 }
 
 impl std::fmt::Debug for Config {
@@ -712,6 +714,9 @@ impl Config {
                 None => Vec::new(),
             },
             cluster: cluster(&env, stage, service, flag("PEPPOL_REVOCATION_SOFT_FAIL")?)?,
+            operator: var("OPERATOR")
+                .map(|name| crate::partner::text(&name, "OPERATOR", 300).map_err(|e| ConfigError(e.message)))
+                .transpose()?,
         };
         if let Some(url) = &cfg.validator_url {
             crate::net::check_target(url, true).map_err(|e| ConfigError(format!("VALIDATOR_URL: {e}")))?;

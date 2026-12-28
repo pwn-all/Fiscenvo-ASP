@@ -683,7 +683,8 @@ async fn oman_gets_each_report_once_and_under_the_right_uuid() {
     let id = w.accepted(&xml).await;
     w.reaches(&id, "sent", "reported").await;
     w.sql("UPDATE documents SET tdd_sent_at = now() - interval '1 hour' WHERE id = $1", &id).await;
-    let retried = fiscenvo_asp::pipeline::retry_with(&w.env.st, Uuid::parse_str(&id).unwrap(), true).await.unwrap();
+    let document = Uuid::parse_str(&id).unwrap();
+    let retried = fiscenvo_asp::pipeline::retry_with(&w.env.st, document, true, "operator").await.unwrap();
     assert!(retried.queued.is_empty() && !retried.needs_c5_confirmation);
     // Another address below the authority's SPID is not its corner 5.
     w.answered(&id, "0242:000773-OTHER").await;

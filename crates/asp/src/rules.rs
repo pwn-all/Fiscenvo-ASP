@@ -216,7 +216,7 @@ pub async fn fetch(db: &PgPool, http: &reqwest::Client, enabled: &[&'static Spec
 }
 
 /// Stores one archive of the list, known by its sum; its name.
-pub async fn import(db: &PgPool, jar: &[u8]) -> Result<String, String> {
+pub async fn import(db: impl sqlx::PgExecutor<'_>, jar: &[u8]) -> Result<String, String> {
     let sum = hex_sum(jar);
     let a = ARCHIVES.iter().find(|a| a.sha256 == sum).ok_or_else(|| {
         let names = ARCHIVES.map(Archive::file).join(", ");

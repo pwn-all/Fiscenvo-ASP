@@ -1606,7 +1606,9 @@ async fn pasr_backfill_withdraw_give_up_duplicate_digests_and_withdraw_gate() {
         .execute(&env.st.db)
         .await
         .unwrap();
-        fiscenvo_asp::ops::cli(&operator, "mls-end", &[doc.to_string(), "gone for good".into()]).await.unwrap();
+        fiscenvo_asp::ops::cli(&operator, "mls-end", &[doc.to_string(), "gone for good".into()], "operator")
+            .await
+            .unwrap();
     }
 
     common::migrate("pasr_backfill_guards", None).await;

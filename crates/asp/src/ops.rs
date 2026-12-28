@@ -13,7 +13,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::jobs::open_job;
-use crate::partner::{OPERATOR, audit, partner_of};
+use crate::partner::audit;
 use crate::pipeline::{self, JOB_MLS};
 use crate::{AppState, deadlines, end_user, metrics, national_smp, peppol_reporting, transport};
 
@@ -25,7 +25,7 @@ pub const CLI_USAGE: &str = "
   fiscenvo-asp document-retry --failed-since <YYYY-MM-DD | RFC 3339 time> [--receiver <participant | access point>] [--yes]   (counts what was given up; with --yes sends it again)
   fiscenvo-asp document-retry --reports-unanswered [--confirm-c5-missing] [--yes]   (the same with reports that corner 5 has not answered, once it says that it does not have them)
   fiscenvo-asp mls-list [access point]   (our status messages that their access point does not take)
-  fiscenvo-asp mls-send <document-id | access point>  |  mls-end <document-id | access point> <reason>   (now  |  never; the client can read the reason)
+  fiscenvo-asp mls-send <document-id | access point>  |  mls-end <document-id | access point> <reason>   (now, or never; the client can read the reason)
   fiscenvo-asp client-list  |  client-show <client-id>
   fiscenvo-asp participant-list [--client <client-id>] [--status <status>] [--unpublished]
   fiscenvo-asp participant-remove <participant-id> <reason>   (deregisters it, whatever its client's keys may do; the client can read the reason)
@@ -53,8 +53,8 @@ pub fn retries(cmd: &str, args: &[String]) -> bool {
         && args.iter().any(|a| matches!(a.as_str(), "--failed-since" | "--reports-unanswered" | "--json"))
 }
 
-/// Runs one of [`CLI_COMMANDS`], or [`retries`]; Ok is what to print.
-pub async fn cli(st: &AppState, cmd: &str, args: &[String]) -> Result<String, String> {
+/// Runs one of [`CLI_COMMANDS`], or [`retries`], for `actor` ([`crate::cli::actor`]); Ok is what to print.
+pub async fn cli(st: &AppState, cmd: &str, args: &[String], actor: &str) -> Result<String, String> {
     let mut args = args.to_vec();
     let json = flag(&mut args, "--json");
     let usage = || format!("usage:{CLI_USAGE}");
@@ -84,19 +84,19 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String]) -> Result<String, St
             let shown = show(st, id(document, "document")?).await?;
             Ok(if json { pretty(&shown) } else { document_text(&shown) })
         }
-        ("document-retry", _) => retry(st, args, json).await?.ok_or_else(usage),
+        ("document-retry", _) => retry(st, args, json, actor).await?.ok_or_else(usage),
         ("mls-list", of @ ([] | [_])) => {
             let columns = "document access_point sbdh_id mls_id attempts first_attempt next_attempt given_up reason";
             Ok(listing(json, unsent_mls(st, of.first().map(String::as_str)).await?, columns))
         }
         ("mls-send", [of]) => {
-            let queued = mls_send(st, of).await?;
+            let queued = mls_send(st, of, actor).await?;
             let text =
                 format!("Status messages that go out now: {} (mls-list shows what becomes of them)", queued.len());
             Ok(if json { pretty(&json!({ "queued": queued })) } else { text })
         }
         ("mls-end", [of, reason @ ..]) if !reason.is_empty() => {
-            let ended = mls_end(st, of, &reason.join(" ")).await?;
+            let ended = mls_end(st, of, &reason.join(" "), actor).await?;
             let text = format!("Status messages ended: {}", ended.len());
             Ok(if json { pretty(&json!({ "ended": ended })) } else { text })
         }
@@ -117,7 +117,7 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String]) -> Result<String, St
             Ok(listing(json, participants(st, client, status.as_deref(), unpublished).await?, columns))
         }
         ("participant-remove", [participant, reason @ ..]) if !reason.is_empty() => {
-            let removed = participant_remove(st, id(participant, "participant")?, &reason.join(" ")).await?;
+            let removed = participant_remove(st, id(participant, "participant")?, &reason.join(" "), actor).await?;
             let (identifier, last_day) = (cell(&removed["identifier"]), cell(&removed["last_day"]));
             let text = match removed["status"] == "deleted" {
                 true => format!("{identifier} is removed: it was never published"),
@@ -128,7 +128,7 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String]) -> Result<String, St
             Ok(if json { pretty(&removed) } else { text })
         }
         ("directory-retry", all @ ([] | [_])) if all.iter().all(|a| a == "--all") => {
-            let told = directory_retry(st, !all.is_empty()).await?;
+            let told = directory_retry(st, !all.is_empty(), actor).await?;
             let text = format!("Participants that the Peppol Directory hears of again: {}", told.len());
             Ok(if json { pretty(&json!({ "queued": told })) } else { text })
         }
@@ -137,7 +137,7 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String]) -> Result<String, St
             Ok(listing(json, peppol_reports(st).await?, columns))
         }
         ("peppol-reports", [option, period]) if option == "--resend" => {
-            resend_report(st, period).await?;
+            resend_report(st, period, actor).await?;
             let text = format!("the reports for {period} go out now: peppol-reports shows what becomes of them");
             Ok(if json { pretty(&json!({ "queued": period })) } else { text })
         }
@@ -183,18 +183,16 @@ fn text(e: sqlx::Error) -> String {
 
 /// Commits what the operator has changed, with its entry in the audit log.
 async fn commit(
+    st: &AppState,
     mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    actor: &str,
     client: Option<Uuid>,
     action: &str,
     target: &str,
     detail: Value,
 ) -> Result<(), String> {
-    let partner = match client {
-        Some(client) => partner_of(&mut tx, client).await.map_err(text)?,
-        None => None,
-    };
-    audit(&mut tx, OPERATOR, partner, client, action, target, detail).await.map_err(text)?;
-    tx.commit().await.map_err(text)
+    audit(&mut tx, actor, None, client, action, target, detail).await.map_err(text)?;
+    crate::audit::commit(tx, st).await.map_err(text)
 }
 
 fn pretty(v: &Value) -> String {
@@ -806,7 +804,7 @@ const NOT_AGAIN: &str = "nothing to send again: it is on its way already, has ar
 
 /// `document-retry` for a selection: what there is and, with `--yes`, each of them as if by itself. Whoever stops it in the
 /// middle repeats the command: what is queued is no longer in the selection. For one document that is named: at once.
-async fn retry(st: &AppState, mut args: Vec<String>, json: bool) -> Result<Option<String>, String> {
+async fn retry(st: &AppState, mut args: Vec<String>, json: bool, actor: &str) -> Result<Option<String>, String> {
     let (since, receiver) = (option(&mut args, "--failed-since")?, option(&mut args, "--receiver")?);
     let (unanswered, confirmed) = (flag(&mut args, "--reports-unanswered"), flag(&mut args, "--confirm-c5-missing"));
     let yes = flag(&mut args, "--yes");
@@ -855,14 +853,18 @@ async fn retry(st: &AppState, mut args: Vec<String>, json: bool) -> Result<Optio
         let rows = table(&rows, "documents what who reason left_out");
         return Ok(Some(format!("{} documents, {selection}\n{rows}\n{next}", candidates.len())));
     }
-    let tx = st.db.begin().await.map_err(text)?;
-    commit(tx, None, "document.retry", &selection, json!({ "documents": candidates.len() })).await?;
+    // (Each document has an entry of its own as well.)
+    if args.is_empty() {
+        let tx = st.db.begin().await.map_err(text)?;
+        let detail = json!({ "documents": candidates.len() });
+        commit(st, tx, actor, None, "document.retry", &selection, detail).await?;
+    }
     let (mut queued, mut left_out) = (vec![], vec![]);
     for batch in candidates.chunks(500) {
         for c in batch {
             let why = match &c.left_out {
                 Some(why) => why.clone(),
-                None => match pipeline::retry_with(st, c.id, confirmed).await {
+                None => match pipeline::retry_with(st, c.id, confirmed, actor).await {
                     Ok(done) if !done.queued.is_empty() => {
                         queued.push(json!({ "document": c.id, "jobs": done.queued }));
                         continue;
@@ -983,7 +985,7 @@ async fn chosen_mls(st: &AppState, of: &str) -> Result<Vec<Uuid>, String> {
 }
 
 /// Now, whatever its next attempt was; also one that its access point has refused.
-async fn mls_send(st: &AppState, of: &str) -> Result<Vec<Uuid>, String> {
+async fn mls_send(st: &AppState, of: &str, actor: &str) -> Result<Vec<Uuid>, String> {
     let chosen = chosen_mls(st, of).await?;
     for id in &chosen {
         let mut tx = st.db.begin().await.map_err(text)?;
@@ -993,14 +995,14 @@ async fn mls_send(st: &AppState, of: &str) -> Result<Vec<Uuid>, String> {
             let note = "status message (MLS) queued again by the operator";
             pipeline::record_event_in(&mut tx, st, *id, "note", Some(note)).await.map_err(text)?;
         }
-        commit(tx, None, "mls.send", &id.to_string(), json!({ "given": of })).await?;
+        commit(st, tx, actor, None, "mls.send", &id.to_string(), json!({ "given": of })).await?;
     }
     Ok(chosen)
 }
 
 /// Never: the access point is gone for good, or does not want the message (Service Provider Operational Guideline on MLS
 /// 1.0.0, 5.5). Its job is deleted: ended without an error it would count as sent (`migrate`), and with one as given up.
-async fn mls_end(st: &AppState, of: &str, reason: &str) -> Result<Vec<Uuid>, String> {
+async fn mls_end(st: &AppState, of: &str, reason: &str, actor: &str) -> Result<Vec<Uuid>, String> {
     let mut ended = vec![];
     for id in chosen_mls(st, of).await? {
         let mut tx = st.db.begin().await.map_err(text)?;
@@ -1013,7 +1015,7 @@ async fn mls_end(st: &AppState, of: &str, reason: &str) -> Result<Vec<Uuid>, Str
         }
         let note = format!("status message (MLS) ended by the operator: {reason}");
         pipeline::record_event_in(&mut tx, st, id, "note", Some(&note)).await.map_err(text)?;
-        commit(tx, None, "mls.end", &id.to_string(), json!({ "given": of, "reason": reason })).await?;
+        commit(st, tx, actor, None, "mls.end", &id.to_string(), json!({ "given": of, "reason": reason })).await?;
         ended.push(id);
     }
     Ok(ended)
@@ -1115,7 +1117,7 @@ async fn participants(
 }
 
 /// Takes a participant off the network, whatever its client's keys may do.
-async fn participant_remove(st: &AppState, id: Uuid, reason: &str) -> Result<Value, String> {
+async fn participant_remove(st: &AppState, id: Uuid, reason: &str, actor: &str) -> Result<Value, String> {
     let mut tx = st.db.begin().await.map_err(text)?;
     let removed = crate::api::remove_participant_in(&mut tx, None, id).await.map_err(text)?;
     let (client, value, answer) = removed.ok_or("no participant with this id, or its removal is under way already")?;
@@ -1126,7 +1128,7 @@ async fn participant_remove(st: &AppState, id: Uuid, reason: &str) -> Result<Val
         .await
         .map_err(text)?;
     let detail = json!({ "identifier": value, "reason": reason });
-    commit(tx, Some(client), "participant.remove", &id.to_string(), detail).await?;
+    commit(st, tx, actor, Some(client), "participant.remove", &id.to_string(), detail).await?;
     let leaving = moving(st, &["deleting"]).await.map_err(text)?;
     let last_day = leaving.iter().find(|p| p.id == id).and_then(|p| p.last_day(st));
     let status = if answer == axum::http::StatusCode::NO_CONTENT { "deleted" } else { "deleting" };
@@ -1137,7 +1139,7 @@ async fn participant_remove(st: &AppState, id: Uuid, reason: &str) -> Result<Val
 
 /// Tells the Peppol Directory of the participants of which it was not told until the attempts ran out, whatever is the case with
 /// each by now; of `all` that are published there too.
-async fn directory_retry(st: &AppState, all: bool) -> Result<Vec<Uuid>, String> {
+async fn directory_retry(st: &AppState, all: bool, actor: &str) -> Result<Vec<Uuid>, String> {
     let mut tx = st.db.begin().await.map_err(text)?;
     let untold: Vec<Uuid> = sqlx::query_scalar(concat!(
         "SELECT j.ref_id FROM jobs j WHERE j.kind = 'directory' AND j.done_at IS NOT NULL AND j.last_error IS NOT NULL AND NOT ",
@@ -1151,7 +1153,7 @@ async fn directory_retry(st: &AppState, all: bool) -> Result<Vec<Uuid>, String> 
     for id in &untold {
         pipeline::tell_directory_in(&mut tx, *id).await.map_err(text)?;
     }
-    commit(tx, None, "directory.retry", "", json!({ "participants": untold.len(), "all": all })).await?;
+    commit(st, tx, actor, None, "directory.retry", "", json!({ "participants": untold.len(), "all": all })).await?;
     Ok(untold)
 }
 
@@ -1183,7 +1185,7 @@ async fn peppol_reports(st: &AppState) -> Result<Vec<Value>, String> {
     .map_err(text)
 }
 
-async fn resend_report(st: &AppState, period: &str) -> Result<(), String> {
+async fn resend_report(st: &AppState, period: &str, actor: &str) -> Result<(), String> {
     let mut tx = st.db.begin().await.map_err(text)?;
     // The job before its report, as the workers lock them.
     let due = sqlx::query(
@@ -1211,5 +1213,5 @@ async fn resend_report(st: &AppState, period: &str) -> Result<(), String> {
         let receiver = &st.cfg.peppol_reporting_receiver;
         peppol_reporting::queue_unsent_in(&mut tx, receiver, Some(period)).await.map_err(text)?;
     }
-    commit(tx, None, "peppol_report.resend", period, json!({})).await
+    commit(st, tx, actor, None, "peppol_report.resend", period, json!({})).await
 }

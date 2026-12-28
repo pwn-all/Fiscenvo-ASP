@@ -101,7 +101,7 @@ async fn run_task_in(st: &AppState, task: &Task, token: i64, now: u64, recorded:
                 crate::cache::Cache::purge_expired(&st.db).await?;
                 crate::limits::purge_expired(st).await?;
                 sqlx::query("DELETE FROM singleton_runs WHERE at < now() - interval '90 days'").execute(&st.db).await?;
-                Ok(())
+                crate::audit::seal(st).await
             }
             .await
         }

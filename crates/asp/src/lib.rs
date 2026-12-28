@@ -5,6 +5,7 @@
 pub mod ap;
 pub mod api;
 pub mod archive;
+pub mod audit;
 pub mod auth;
 pub mod blob;
 pub mod cache;

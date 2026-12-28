@@ -77,7 +77,8 @@ sandbox company's `fasp_test_`, a partner's `fasp_partner_`; each kind works onl
 created by the operator (`fiscenvo-asp key-create`) or by the company's partner, shown once and stored only as a
 keyed hash. A key has scopes (`documents:write`, `documents:read`, `participants:write`, `participants:read`,
 `webhooks:write`, `archive:read`); the reference names the one each operation needs. Give each installation its
-own key with the scopes it uses.
+own key with the scopes it uses: the operator's log says which key has changed a participant or the webhook, cancelled a document or
+exported the archive.
 
 ## A document's life
 
