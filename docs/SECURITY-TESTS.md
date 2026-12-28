@@ -403,7 +403,7 @@ metrics an alert reads, readiness where it applies, and delivery once the fault 
 | Object store answering 200 with other bytes | Never trusted, retried (`blob::Blobs::get`) | `security_breadth::api10_an_object_store_answering_with_wrong_bytes_is_never_trusted_and_is_retried` |
 | Object store really full (MinIO on a 96 MiB tmpfs), then freed | `503 storage_unavailable`, then accepted | `chaos_docker::an_object_store_whose_disk_fills_up_…` |
 | Slow object store | Slower, no retry | `chaos::a_slow_object_store_only_slows_things_down` |
-| SMP down, hung, 500, half an answer, HTML with 200 | Retried; an unusable answer is reported as "unusable SMP answer: …", naming the SMP | `discovery::an_smp_that_is_down_hung_failing_or_cut_off_delays_sending_and_never_fails_it` |
+| SMP down, hung, 500, half an answer, HTML with 200, also the SMP that a redirect leads to | Retried; an unusable answer is reported as "unusable SMP answer: …", naming the SMP | `discovery::an_smp_that_is_down_hung_failing_or_cut_off_delays_sending_and_never_fails_it`, `discovery::trouble_at_the_smp_behind_a_redirect_delays_sending_and_never_fails_it` |
 | SMP down with a cached signed answer | Invoices keep flowing, no SMP call | `discovery::while_the_receivers_smp_is_down_its_cached_signed_answer_keeps_invoices_flowing` |
 | SML DNS SERVFAIL or silent | Retried, bounded time | `discovery::a_failing_or_silent_sml_dns_delays_sending_and_never_fails_it` |
 | OCSP responder hung or half-answering; OCSP and CRL point both hung | The CRL decides within the OCSP timeout; both hung: a retry (hard-fail), bounded | `revocation::hung_or_half_answering_responders_cost_bounded_time_then_the_crl_or_a_retry` |

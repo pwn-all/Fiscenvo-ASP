@@ -335,10 +335,12 @@ async fn signed_metadata(st: &AppState, receiver: &Id, doctype: &Id, process: &I
         let signed = get_text(st, url).await?;
         let signed = signed
             .ok_or_else(|| SendError::Permanent(format!("{} cannot receive {}", receiver.value, doctype.value)))?;
-        // (Not a maintenance page; whether it is what it says is seen with every use.)
-        if signed.contains("SignedServiceMetadata") {
-            crate::jobs::answers(st, &smp_at(url)).await;
+        // A maintenance page that says 200. (Whether it is what it says is seen with every use.)
+        if !signed.contains("SignedServiceMetadata") {
+            let why = "unusable SMP answer: not a SignedServiceMetadata".into();
+            return Err(SendError::Silent { who: smp_at(url), why });
         }
+        crate::jobs::answers(st, &smp_at(url)).await;
         Ok(signed)
     };
     let fetch = async || -> Result<String, SendError> {

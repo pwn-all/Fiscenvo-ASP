@@ -995,7 +995,7 @@ async fn two_smps(schema: &str) -> Option<(Net, TestCa, OtherSmp)> {
 /// A receiver may have some of its document types at another SMP, and a sender has to go there (SMP 1.4.0, §4.3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_document_type_at_another_smp_is_found_through_the_redirect() {
-    use common::fault::{Fault, Proxy};
+    use common::fault::{Fault, Proxy, http};
     let (net, _, first) = need_db!(two_smps("dsc_redirect").await);
     let env = &net.env;
     let ((_, ka), _) = env.seller_and_buyer().await;
@@ -1014,12 +1014,13 @@ async fn a_document_type_at_another_smp_is_found_through_the_redirect() {
     down(&to_second, true);
     let (id, ..) = one_send(env, &ka, 1).await;
     env.until("sent", async || env.doc(&ka, &id).await["state"] == "sent").await;
-    // The first one is back, the second is not: its last answer serves on.
+    // The first one is back, the second has a maintenance page that says 200: its last answer serves on.
     let h = common::invoice_header(SELLER, BUYER, "x");
     let find = async || transport::lookup(&env.st, &h.receiver, &h.document_type, &h.process).await;
     let cached = "SELECT key, value FROM shared_cache WHERE key LIKE 'smp:%'";
     let (key, kept): (String, Vec<u8>) = sqlx::query_as(cached).fetch_one(&env.st.db).await.unwrap();
     down(&to_first, false);
+    to_second.set(http("200 OK", "text/html", "<html>maintenance</html>"));
     env.st.cache.stale(&env.st.db, &key).await;
     assert_eq!((find().await.unwrap().url, asked()), (env.as4.clone(), 2));
     down(&to_second, false);
@@ -1109,6 +1110,32 @@ async fn a_redirect_leads_to_the_smp_it_names_and_no_further() {
     assert!(v["reason"].as_str().unwrap().contains("SMP signature"), "{v}");
     assert_eq!(ours.accepted.load(Ordering::Relaxed), 0, "nobody went where these two lead");
     assert_eq!(env.count("SELECT count(*) FROM documents WHERE direction = 'inbound'").await, 0, "nothing was sent");
+}
+
+/// The SMP that a redirect leads to has its bad days like the one that the SML names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trouble_at_the_smp_behind_a_redirect_delays_sending_and_never_fails_it() {
+    use common::fault::{Fault, Proxy, http};
+    let (net, _, first) = need_db!(two_smps("dsc_redirect_down").await);
+    let env = &net.env;
+    let ((_, ka), _) = env.seller_and_buyer().await;
+    let second = Proxy::to(&net.smp_url).await;
+    first.redirects(&second.url(), OUR_SMP);
+    let troubles = [
+        ("down", Fault::Down),
+        ("500", http("500 Internal Server Error", "text/plain", "error")),
+        ("half an answer", Fault::Truncate(200)),
+        ("an HTML maintenance page with 200", http("200 OK", "text/html", "<html>maintenance</html>")),
+    ];
+    let documents = troubles.len() as i64;
+    for (n, (what, fault)) in troubles.into_iter().enumerate() {
+        second.set(fault);
+        let (_, attempts, next, err, done) = one_send(env, &ka, n as u32 + 1).await;
+        assert!(!done && attempts == 1 && next > 25.0 && err.contains("SMP"), "{what}: {err}");
+    }
+    second.set(Fault::None);
+    let sent = "SELECT count(*) FROM documents WHERE direction = 'outbound' AND state = 'sent'";
+    env.until("sent", async || env.count(sent).await == documents).await;
 }
 
 /// https in front of a server of ours, for the name `host`: its port, and the certificate that a client has to trust.
