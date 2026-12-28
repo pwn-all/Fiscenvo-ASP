@@ -623,7 +623,7 @@ async fn acknowledge(State(st): State<AppState>, c: Caller, Path(id): Path<Strin
     // Send the pending MLS now rather than at its grace deadline (only if not yet dispatched).
     sqlx::query(concat!(
         "UPDATE jobs SET run_at = now()
-          WHERE kind = 'mls' AND ref_id = $1 AND attempts = 0
+          WHERE kind = 'mls' AND ref_id = $1 AND attempts = 0 AND woken = 0
             AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = $1 AND d.mls_outcome IS NOT NULL) AND ",
         crate::jobs::open_job!()
     ))

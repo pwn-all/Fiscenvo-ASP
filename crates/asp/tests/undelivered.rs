@@ -124,6 +124,15 @@ impl World {
         self.say(&self.instance(id, column).await, peer, code).await;
     }
 
+    /// The document's report or its withdrawal is the one with this SBDH id, and has its receipt.
+    async fn has_evidence(&self, id: &str, part: &'static str, instance: &str) {
+        let column = if part == "tdd" { "tdd_instance_id" } else { "tdd_withdraw_instance_id" };
+        assert_eq!(self.instance(id, column).await, instance);
+        let get = self.env.http.get(format!("{}/v1/documents/{id}/evidence?part={part}", self.env.api));
+        let receipt = get.bearer_auth(&self.key).send().await.unwrap();
+        assert_eq!(receipt.status().as_u16(), 200, "{}", receipt.text().await.unwrap());
+    }
+
     /// One round of the workers beside the test, which does not wait for it.
     fn worker(&self) -> tokio::task::JoinHandle<usize> {
         let st = self.env.st.clone();
@@ -787,6 +796,7 @@ async fn a_late_confirmation_of_the_first_withdrawal_counts() {
             w.reaches(&id, "failed", "withdrawn").await;
             w.rounds().await;
             assert_eq!(w.reported(&id).await.0, "SW");
+            w.has_evidence(&id, "tdd_withdraw", &first).await;
         }
     }
 }
@@ -835,6 +845,9 @@ async fn whichever_attempt_corner_5_accepts_the_report_stands() {
         w.reaches(&id, if code == Code::Rejected { "failed" } else { "sent" }, state).await;
         w.rounds().await;
         assert_eq!(w.reported(&id).await.0, "S");
+        if code == Code::Accepted {
+            w.has_evidence(&id, "tdd", &first).await;
+        }
     }
     // It accepts the first one while the document is given up, and its receiver has it after all.
     let id = {
@@ -852,6 +865,19 @@ async fn whichever_attempt_corner_5_accepts_the_report_stands() {
     w.reaches(&id, "delivered", "accepted").await;
     w.rounds().await;
     assert_eq!(w.reported(&id).await.0, "SS");
+    // Or refuses it then, while the second one has not gone out.
+    let id = w.accepted(&document("AE", 6)).await;
+    w.reaches(&id, "validated", "reported").await;
+    let first = w.instance(&id, "tdd_instance_id").await;
+    w.c5_busy(true).await;
+    w.retry_unanswered(&id).await.unwrap();
+    w.last_attempt(&id).await;
+    w.say(&first, &w.env.c5, Code::Rejected).await;
+    w.receiver_says(&id, Code::Accepted).await;
+    w.c5_busy(false).await;
+    w.reaches(&id, "delivered", "rejected").await;
+    w.rounds().await;
+    assert_eq!(w.reported(&id).await.0, "S");
 }
 
 /// Two withdrawals, and corner 5 refuses both, the first one last: the report counts again for the document that has arrived.
@@ -900,6 +926,22 @@ async fn a_withdrawal_stops_when_there_is_nothing_at_corner_5() {
     w.reaches(&id, "failed", "not_required").await;
     w.rounds().await;
     assert_eq!(w.reported(&id).await.0, "S");
+    // The receipt of the first time was lost, and the repeat refused: it may be there.
+    w.verdict(Some(Code::Accepted));
+    let w = need_db!(world_with("und_perhaps", |c| c.http_timeout = Duration::from_millis(900)).await);
+    w.verdict(None);
+    w.env.c5.delay_ms.store(1300, Relaxed);
+    let id = w.accepted(&document("AE", 1)).await;
+    fiscenvo_asp::jobs::run_due(&w.env.st).await.unwrap();
+    assert_eq!(w.reported(&id).await.0, "S");
+    w.env.c5.delay_ms.store(0, Relaxed);
+    w.env.c5.refuse.store(true, Relaxed);
+    w.reaches(&id, "sent", "failed").await;
+    w.env.c5.refuse.store(false, Relaxed);
+    w.receiver_says(&id, Code::Rejected).await;
+    w.verdict(Some(Code::Accepted));
+    w.reaches(&id, "failed", "withdrawn").await;
+    assert_eq!(w.reported(&id).await.0, "SW");
 }
 
 /// Corner 5 refuses the report while a worker prepares its withdrawal.
@@ -972,6 +1014,14 @@ async fn a_refused_document_is_not_sent_anew_for_a_receipt() {
         );
         assert_eq!(w.cancel(&id).await.0, if n == 1 { 409 } else { 202 });
     }
+    // Not refused, and on nobody's list since it went out: given up like any other, and its issuer decides.
+    w.c3.delay_ms.store(1300, Relaxed);
+    let id = w.accepted(&document("SK", 4)).await;
+    fiscenvo_asp::jobs::run_due(&w.env.st).await.unwrap();
+    w.sql("UPDATE documents SET receiver = '0245:2020317090' WHERE id = $1", &id).await;
+    w.reaches(&id, "failed", "accepted").await;
+    assert_eq!(w.cancel(&id).await.0, 202);
+    w.reaches(&id, "failed", "withdrawn").await;
 }
 
 /// The operator has it sent again at the same moment: the issuer's cancellation waits, and does not end the new job.
