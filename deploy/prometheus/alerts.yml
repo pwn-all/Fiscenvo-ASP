@@ -25,7 +25,12 @@ groups:
         expr: max(asp_documents_oldest_open_seconds) > 86400
         for: 15m
         labels: { severity: warn }
-        annotations: { summary: "a document, its report or its status message (MLS) has waited for more than a day (docs/OPERATIONS.md, Incidents)" }
+        annotations: { summary: "a document or its report has waited for more than a day (docs/OPERATIONS.md, Incidents)" }
+      - alert: AspMlsWaiting
+        expr: max(asp_mls_oldest_open_seconds) > 86400
+        for: 15m
+        labels: { severity: warn }
+        annotations: { summary: "a status message (MLS) has not reached its access point for more than a day: tell its operator (docs/OPERATIONS.md, Incidents)" }
       - alert: AspNoLeader
         expr: sum(asp_leader) != 1
         for: 5m
