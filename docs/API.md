@@ -119,7 +119,7 @@ sale that the buyer never got:
 
 * **The buyer is not on Peppol.** In the UAE and Oman you hear it at once: `422 receiver_not_on_peppol`. Nothing is stored or
   reported, and no number is taken. Submit the document with the endpoint that the authority has for such a buyer (the message
-  names it): then the sale is only reported, and you give the buyer the document yourself. `GET /v1/lookup` asks beforehand.
+  names it, if your service provider takes it): then the sale is only reported, and you give the buyer the document yourself. `GET /v1/lookup` asks beforehand.
   `422 receiver_unreachable` is another matter: the buyer is registered for the document, but with an entry that cannot be used.
   Their provider has to mend it; submit the document again then. In
   Slovakia the buyer's own identifier stays, and the document is only reported ([below](#oman-and-slovakia-reports-and-corrections)).

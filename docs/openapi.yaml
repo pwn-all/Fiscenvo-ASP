@@ -298,7 +298,7 @@ paths:
         * In the UAE and Oman the sale is reported while the document is on its way. So a receiver of whom the network says
           that he cannot get it over Peppol is `422 receiver_not_on_peppol` before anything is stored; the message names the
           endpoint that the authority has for such a buyer (or, for a self-billed import in Oman, seller), with which the sale is
-          only reported. A receiver whose entry on Peppol cannot be used is `422 receiver_unreachable`. When the network does
+          only reported, where this service takes it. A receiver whose entry on Peppol cannot be used is `422 receiver_unreachable`. When the network does
           not answer within seconds the document is accepted, and sent once it does.
         * A refused document is stored as `rejected` and answered `422` with its `errors`. It is kept 30 days for
           troubleshooting; it is no tax record.
@@ -826,7 +826,7 @@ paths:
         is `failed`,
         its report is withdrawn, and `fta_state` becomes `withdrawn`, or `not_required` when the authority has no report of it.
         The receiver may have it all the same: tell them. `409` while it is being sent at that moment, or its receiver's receipt
-        is not recorded yet: ask again in a minute.
+        is not recorded yet: ask again in a minute. In the sandbox it is always `409`: a cancellation is not simulated.
       security:
         - clientKey: [documents:write]
         - sandboxKey: [documents:write]

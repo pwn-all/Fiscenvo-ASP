@@ -429,8 +429,9 @@ document (`tdd_report_no`): what corner 5 says about the one before has no beari
 withdrawal is over. When C5
 rejects a TDD (`fta_state=rejected`), `fiscenvo-asp document-retry` queues a Resubmit TDD (`TDT-006=R`) with a fresh
 SBDH `InstanceIdentifier` and a distinct transmission key; one that C5 never answers it sends again as what it was
-(§3.2.2, §7.2.2). That C5 has either of the two counts for both; that it refuses one counts when it is the last that went out.
-The same goes for a withdrawal, of which a refusal of the earlier one never counts.
+(§3.2.2, §7.2.2). One answer counts for all attempts at a report (`pipeline::answer_in`): that C5 has one of them, or else that it
+refuses the last that it may have; a repeat that its access point refused each time is not there. Of a withdrawal, a refusal of an
+earlier attempt never counts.
 
 Oman and Slovakia (`asp::corner5`) use the same jobs, columns and states with a report of their own and these differences:
 what is exempt (`Authority::exempt`), the code that takes a report back (`D`), and what a refusal by C3 means. In Oman the report is
