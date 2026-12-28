@@ -44,7 +44,7 @@ audit log until the last of them is gone is named by `audit-verify` afterwards
 Upgrading to partners and the sandbox (migrations 0009–0017): roll **every** worker to this release before you
 create the first partner or sandbox account. An older worker knows neither: it would run a sandbox account's jobs
 on the real network and deliver a partner's events to the client's webhook. Migrations 0010, 0012, 0015, 0016, 0018, 0026, 0028,
-0029, 0031, 0033, 0040 to 0042 and 0044 build indexes with `CREATE INDEX CONCURRENTLY` (writes go on meanwhile; each waits for transactions older than
+0029, 0031, 0033, 0040 to 0042, 0044 and 0056 build indexes with `CREATE INDEX CONCURRENTLY` (writes go on meanwhile; each waits for transactions older than
 itself). `migrate` and
 `serve` run them under an advisory lock that they poll, so two processes starting at once take turns (`asp::migrate`); the
 services only check the schema.

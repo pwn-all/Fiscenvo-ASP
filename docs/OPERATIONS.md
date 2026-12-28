@@ -235,7 +235,7 @@ docker compose --env-file secrets/.env.dev --profile dev up --build
 once; one that waits logs "waiting for another process's migrations" every 10 s and gives up after 15 minutes
 (start it again once the other is done). Migrations of a later release are left alone, so the previous release
 still starts on the newer schema (a rolling upgrade, a rollback; once there were participants of other countries only as
-[DEPLOYMENT.md](DEPLOYMENT.md#specifications-and-tax-authorities-on-off-and-back) says). Migrations 0010, 0012, 0015, 0016, 0018, 0026, 0028, 0029, 0031, 0033, 0040 to 0042 and 0044 build indexes (on `documents`, `clients`, `participants`, `jobs`) with
+[DEPLOYMENT.md](DEPLOYMENT.md#specifications-and-tax-authorities-on-off-and-back) says). Migrations 0010, 0012, 0015, 0016, 0018, 0026, 0028, 0029, 0031, 0033, 0040 to 0042, 0044 and 0056 build indexes (on `documents`, `clients`, `participants`, `jobs`) with
 `CREATE INDEX CONCURRENTLY`: writes go on, and the build waits for transactions older than itself (a long report
 query delays it). After applying schema migrations, `fiscenvo-asp migrate` runs idempotent bounded 5 000-row per-transaction online backfills for the PASR columns, and for the attempts of the status messages and reports that release 2.0.0 queued (run it once more when the last of its nodes is gone, for those that it queued in the meantime), without holding any `ALTER TABLE` lock. 0011 and 0017 then swap indexes and check a foreign key with `lock_timeout` set (a lock they wait
 for longer than 5 s fails them; run `migrate` again). 0017 locks several tables in one transaction, so on a live

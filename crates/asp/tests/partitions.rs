@@ -590,12 +590,14 @@ async fn backlog_after_a_quiet_time(schema: &str, kind: &str, priority: &str) {
             webhooks::emit_in(&mut conn, &st, client, "document.updated", json!({})).await.unwrap();
         }
         if backlog {
-            // Half of it is due, of ten clients, and the other half waits for the endpoint to answer.
+            // A third of it is due, of ten clients, a third waits for the endpoint to answer, and a third has been woken by
+            // an answer and is due before that.
             let backlog = format!(
                 "INSERT INTO jobs (kind, ref_id, client_id, priority, max_attempts, run_at, waits_for, wake_from)
                  SELECT 'webhook', gen_random_uuid(), md5((g % 10)::text)::uuid, 5, 15,
-                        now() + (g % 2) * interval '1 hour', 'client:{client}:webhook', now()
-                   FROM generate_series(1, 20000) g"
+                        now() + (g % 3) * interval '1 hour', 'client:{client}:webhook',
+                        CASE g % 3 WHEN 1 THEN 'infinity' ELSE now() END
+                   FROM generate_series(1, 30000) g"
             );
             exec(&db, &backlog).await;
         }
