@@ -57,8 +57,7 @@ async fn a_refusal_says_what_is_wrong_and_where() {
     assert_eq!((&v["errors"][0]["rule"], &v["errors"][0]["line"]), (&json!("asp-xml"), &json!(39)), "{v}");
 
     // JSON: the client's own field, not a place in the UBL that it has not written.
-    let path = format!("{}/tests/json/standard-invoice.json", env!("CARGO_MANIFEST_DIR"));
-    let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let mut doc: Value = serde_json::from_str(&fixture("../json/standard-invoice.json")).unwrap();
     doc["seller"]["trn"] = json!("100123456700004");
     let (code, d) = post(&env, &key, "/v1/documents", doc.to_string()).await;
     let e = &d["errors"][0];
@@ -94,6 +93,17 @@ async fn a_document_of_the_legacy_release_is_taken_with_a_warning() {
     assert_eq!((&v["valid"], &v["warnings"]), (&json!(true), &d["warnings"]), "{v}");
     let (_, v) = post(&env, &key, "/v1/validate", invoice(1)).await;
     assert_eq!((&v["valid"], &v["warnings"]), (&json!(true), &json!([])), "{v}");
+    // As JSON: the same, at the client's own field.
+    let mut doc: Value = serde_json::from_str(&fixture("../json/credit-note.json")).unwrap();
+    doc["number"] = json!("CN-JSON-1");
+    doc["uuid"] = json!(Uuid::new_v4());
+    doc["credit_note_reasons"] = json!(["DL8.61.1.E", "DL8.61.1.A"]);
+    let (_, v) = post(&env, &key, "/v1/validate", doc.to_string()).await;
+    let (code, d) = post(&env, &key, "/v1/documents", doc.to_string()).await;
+    assert_eq!((code, &d["errors"], &v["warnings"]), (202, &json!([]), &d["warnings"]), "{d}");
+    let warning = json!({ "rule": "ibr-198-ae", "severity": "warning", "message": w["message"], "link": w["link"],
+                          "mandatory_from": from, "path": "credit_note_reasons" });
+    assert_eq!(d["warnings"], json!([warning]), "{d}");
 }
 
 /// Rules on the name of an item: the id and the severity of each, and the word that it finds.

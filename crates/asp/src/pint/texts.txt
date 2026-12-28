@@ -236,14 +236,14 @@ ibr-cl-01 /InvoiceTypeCode|CreditNoteTypeCode The type (IBT-003) does not fit th
 ibr-cl-03 . The currency of the amount, its attribute currencyID, is not an ISO 4217 code: write three capital letters, like AED
 ibr-cl-04 . The currency of the document, cbc:DocumentCurrencyCode (IBT-005), is not an ISO 4217 code: write three capital letters, like AED
 ibr-cl-05 . The accounting currency, cbc:TaxCurrencyCode (IBT-006), is not an ISO 4217 code: write AED
-ibr-cl-07 . The scheme of the invoiced object, the attribute schemeID of cbc:ID (IBT-018-1, on a line IBT-128-1), is not in the code list UNTDID 1153: write a code of it, like CT for a contract, or leave the attribute out
+ibr-cl-07 . The scheme of the invoiced object, the attribute schemeID of cbc:ID (IBT-018-1, on a line IBT-128-1), is not one that PINT takes from the code list UNTDID 1153: write one of those, like CT for a contract, or leave the attribute out
 ibr-cl-10 . The scheme of the party's identifier, the attribute schemeID of cbc:ID (IBT-029-1, IBT-046-1 or IBT-060-1), is not in the ISO 6523 list: write its four digits, like 0088 for a GLN, or leave the attribute out
 ibr-cl-11 . The scheme of the registration number, the attribute schemeID of cbc:CompanyID (IBT-030-1, IBT-047-1 or IBT-061-1), is not in the ISO 6523 list: write its four digits, like 0060 for a DUNS number, or leave the attribute out
 ibr-cl-13 . The scheme of the classification, the attribute listID of cbc:ItemClassificationCode (IBT-158-1), is not in the code list UNTDID 7143: write HS for the Harmonized System
 ibr-cl-14 . The country, cbc:IdentificationCode (IBT-040, IBT-055, IBT-069, IBT-080 or IBT-175), is not an ISO 3166-1 code: write two capital letters, like AE
 ibr-cl-15 . The country of origin, cbc:IdentificationCode (IBT-159), is not an ISO 3166-1 code: write two capital letters, like AE
 ibr-cl-16 . The means of payment, cbc:PaymentMeansCode (IBT-081), is not in the code list UNCL4461: write 10 for cash, 30 for a credit transfer, 55 for a debit card or another code of it
-ibr-cl-19 AllowanceChargeReasonCode The reason of the allowance, cbc:AllowanceChargeReasonCode (IBT-098, on a line IBT-140), is not in the code list UNCL5189: write a code of it, like 95 for a discount
+ibr-cl-19 AllowanceChargeReasonCode The reason of the allowance, cbc:AllowanceChargeReasonCode (IBT-098, on a line IBT-140), is not one of the 19 that Peppol takes from the code list UNCL5189: write one of those, like 95 for a discount
 ibr-cl-20 AllowanceChargeReasonCode The reason of the charge, cbc:AllowanceChargeReasonCode (IBT-105, on a line IBT-145), is not in the code list UNCL7161: write a code of it, like FC for freight
 ibr-cl-21 . The scheme of the item's standard identifier, the attribute schemeID of cbc:ID (IBT-157-1), is not in the ISO 6523 list: write 0160 for a GTIN
 ibr-cl-23 . The unit, the attribute unitCode (IBT-130 or IBT-150), is not in the code lists UN/ECE 20 and 21: write a code of them, like H87 for pieces, HUR for hours or KGM for kilograms

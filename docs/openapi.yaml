@@ -300,8 +300,8 @@ paths:
           endpoint that the authority has for such a buyer (or, for a self-billed import in Oman, seller), with which the sale is
           only reported. A receiver whose entry on Peppol cannot be used is `422 receiver_unreachable`. When the network does
           not answer within seconds the document is accepted, and sent once it does.
-        * A refused document is stored as `rejected` and answered `422` with its `errors`: what is wrong, and where. It is kept
-          30 days for troubleshooting; it is no tax record.
+        * A refused document is stored as `rejected` and answered `422` with its `errors`. It is kept 30 days for
+          troubleshooting; it is no tax record.
         * `warnings` in the answer refuse nothing: what the rules only advise, and what the next release of them will refuse, with
           its day. They are not stored: a repeat of the request and `GET /v1/documents/{id}` do not have them.
         * A JSON document (`application/json`) is read strictly, its amounts and totals are calculated as PINT AE

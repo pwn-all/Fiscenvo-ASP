@@ -484,11 +484,8 @@ impl Rules {
             let why = format!(
                 "The document is too large to be checked against release {version} too, which is mandatory from {from}: POST /v1/validate?on={from} does it"
             );
-            warnings.push(Violation {
-                severity: "warning",
-                mandatory_from: Some(from),
-                ..fatal("asp-next-release", why)
-            });
+            // (Without the day as a field: nothing says that the release refuses it.)
+            warnings.push(Violation { severity: "warning", ..fatal("asp-next-release", why) });
         }
         warnings
     }
@@ -704,8 +701,8 @@ mod tests {
         let xml = format!("<a><x id=\"F\" flag=\"fatal\">1</x>{}</a>", "<y/>".repeat(200));
         let limited = r.ahead(spec("pint-sg"), false, day_before, &xml);
         assert_eq!(
-            limited.iter().map(|v| (&*v.rule, v.severity)).collect::<Vec<_>>(),
-            [("asp-next-release", "warning")]
+            limited.iter().map(|v| (&*v.rule, v.severity, v.mandatory_from)).collect::<Vec<_>>(),
+            [("asp-next-release", "warning", None)]
         );
         assert!(limited[0].message.ends_with("POST /v1/validate?on=2027-03-08 does it"), "{limited:?}");
         assert_eq!(r.check(spec("pint-sg"), false, Q4_PINT, &xml).unwrap().errors[0].rule, "F");

@@ -136,10 +136,11 @@ A refused document has `errors`, one for each rule that it breaks:
 * with a day in `mandatory_from`: what another release of the rules refuses than the one that the document satisfies.
   OpenPeppol makes a new release mandatory on a fixed day (Peppol BIS Billing 3.1.0 on 22 February 2027). A document that
   passes is tried with the next release at once, so you hear weeks before that day what to change. One of more than about
-  a thousand lines is not: a warning says so, and how to ask. A PINT AE document that satisfies only the release before
-  the current one hears why the current one refuses it.
+  a thousand lines is not: the warning `asp-next-release` says so, without `mandatory_from`, and how to ask. A PINT AE
+  document that satisfies only the release before the current one hears why the current one refuses it.
 
-To try a document with rules that are not in force yet, name a day: `POST /v1/validate?on=2027-02-22`.
+To try a document with rules that are not in force yet, name a day: `POST /v1/validate?on=2027-02-22`. The service has the
+releases that were published before its own version; by the last of them it checks every later day.
 
 ### A document that does not arrive
 
