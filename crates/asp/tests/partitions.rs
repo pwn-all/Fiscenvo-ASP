@@ -443,6 +443,11 @@ async fn hot_queries_use_indexes_and_touch_only_their_months() {
                   ORDER BY run_at LIMIT 2 FOR UPDATE SKIP LOCKED";
     let plan = explain(&db, sqlx::query(waits).bind("ap:1")).await;
     assert!(plan.iter().all(|(n, _)| n == "Index Scan"), "{plan:?}");
+    // Whether anybody does (jobs::housekeeping), also when the answer is no.
+    exec(&db, "UPDATE jobs SET wake_from = 'infinity'").await;
+    let anybody = format!("EXPLAIN (FORMAT JSON) {}", fiscenvo_asp::jobs::SOMEBODY_WAITS);
+    let plan: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(anybody)).fetch_one(&db).await.unwrap();
+    assert!(plan.to_string().contains("jobs_to_wake"), "{plan:#}");
 
     // A job's history by its object.
     let plan = explain(

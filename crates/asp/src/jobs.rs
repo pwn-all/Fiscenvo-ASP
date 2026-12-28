@@ -439,16 +439,19 @@ async fn abandoned(st: &AppState) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
+/// Somebody whom a job waits for and who may answer, if there is one: among the jobs that [`answers`] would wake, and
+/// in the order of their index (`jobs_to_wake`), or PostgreSQL would read every open job to find that there is none.
+pub const SOMEBODY_WAITS: &str = "SELECT waits_for FROM jobs WHERE done_at IS NULL AND run_at > wake_from
+    AND waits_for NOT IN ('certificate', 'registration') ORDER BY waits_for, run_at LIMIT 1";
+
 /// Between the claims: ends what [`abandoned`] finds, and asks whether any job waits for somebody who may answer, so that
 /// [`answers`] looks for them only then.
 async fn housekeeping(st: &AppState) -> Result<(), sqlx::Error> {
     abandoned(st).await?;
-    let waiting: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM jobs WHERE done_at IS NULL AND waits_for NOT IN ('certificate', 'registration'))",
-    )
-    .fetch_one(&st.db)
-    .await?;
-    st.metrics.nobody_waits.store(!waiting, Ordering::Relaxed);
+    let mut tx = st.db.begin_with(IN_INDEX_ORDER).await?;
+    let somebody = sqlx::query(SOMEBODY_WAITS).fetch_optional(&mut *tx).await?;
+    tx.commit().await?;
+    st.metrics.nobody_waits.store(somebody.is_none(), Ordering::Relaxed);
     Ok(())
 }
 
