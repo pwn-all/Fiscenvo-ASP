@@ -89,12 +89,8 @@ spec:
             - { name: trust, mountPath: /run/secrets/asp/trust, readOnly: true }
       volumes:
         - name: ap-cert
-          secret:
-            secretName: asp-peppol-ap
-            defaultMode: 288   # 0440
-            items:
-              - { key: tls.crt, path: tls.crt }
-              - { key: tls.key, path: tls.key }
+          # All of it: while the certificate is renewed there is a second pair (docs/OPERATIONS.md, "Certificate rotation").
+          secret: { secretName: asp-peppol-ap, defaultMode: 288 }   # 0440
         - name: trust
           secret: { secretName: asp-peppol-trust, defaultMode: 288 }
 ---

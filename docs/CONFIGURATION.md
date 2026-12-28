@@ -69,6 +69,7 @@ Paths are paths inside the container. "Test" and "production" refer to `PEPPOL_S
 | `PEPPOL_STAGE` | Network | `test` or `production`; **required** (a forgotten variable must not mean "test stage") | Production enforces: CA files set, revocation on, reports on and the corner 5 of each tax authority set (with `pint-ae`, `pint-om` and `COUNTRY=SK`), https AP URL, no static directory, SML registration configured (worker; see `SML_SMP_ID`), private keys not world-readable, no test-stage flags. | Start-up refuses inconsistent settings with a message naming the variable. |
 | `PEPPOL_AP_CERT_PATH` | Our AP certificate, then its chain | PEM; the certificate's CN is our seat ID and the AS4 PartyId | Test certificate from the Peppol test CA; production from the production CA. | `openssl x509 -in FILE -noout -subject -issuer -dates`; CN must match `P[A-Z]{2}[0-9]{6}`. |
 | `PEPPOL_AP_KEY_PATH` | Its private key | unencrypted PKCS#8 PEM. From a `.p12`: `openssl pkcs12 -in ap.p12 -nocerts -nodes \| openssl pkcs8 -topk8 -nocrypt -out ap.key` | Mount read-only, owner-only: production refuses to start when every user can read it. | Start-up checks the key matches the certificate. |
+| `PEPPOL_AP_SECOND_CERT_PATH`, `PEPPOL_AP_SECOND_KEY_PATH` | A second pair while the first is being renewed ([the steps](OPERATIONS.md#the-access-point-certificate)): it opens messages encrypted to its certificate and signs the answers to them, nothing else. Not used once it has expired, and not watched by `asp_certificate_expiry_seconds`. Read by `asp-ap` and `serve` | as the two above; both or neither; default none | – | `asp-ap` logs at its start whether it is used; `asp_as4_inbound_second_certificate_total` counts the messages that still come for it. |
 | `AP_PUBLIC_URL` | Our AS4 endpoint as published in our SMP | `https://ap.example.ae/as4` (port 443); no credentials, query or fragment | Must be https in production. | It appears in our SignedServiceMetadata; the Testbed's receiving tests post to it. |
 | `AP_MESSAGE_DOMAIN` | Right-hand side of ebMS message ids | default: lowercased host of `AP_PUBLIC_URL` (an IPv6 address in brackets); when upgrading with in-flight jobs from a mixed-case `AP_PUBLIC_URL` host, set `AP_MESSAGE_DOMAIN` explicitly to the previous spelling until those jobs drain so retry MessageIds do not change | – | – |
 | `PEPPOL_SPID` | Our Service Provider ID (scheme `0242`) for MLS and the TDD representative | default: the digits of the certificate CN (`PAE000123` → `000123`) | – | `GET $SMP_PUBLIC_URL/iso6523-actorid-upis%3A%3A0242%3A<spid>` lists the MLS document type. |
@@ -93,7 +94,7 @@ Paths are paths inside the container. "Test" and "production" refer to `PEPPOL_S
 | Variable | Meaning | Format and default | Test vs production | How to verify |
 | -------- | ------- | ------------------ | ------------------ | ------------- |
 | `SMP_PUBLIC_URL` | Base URL of our SMP, the target of our participants' NAPTR records | `https://smp.example.ae`; no credentials, query or fragment | https on 443 (plain http is refused in production). | `curl` a ServiceGroup (see `SMP_ADDR`). |
-| `SMP_CERT_PATH`, `SMP_KEY_PATH` | Peppol SMP certificate and key (PEM, PKCS#8). Both are read by `asp-smp` (signs its answers), `asp-worker`, `serve` and the operator commands (SML client) only; `asp-smp` refuses to start without `SMP_PUBLIC_URL`, the certificate and the key | as for the AP | Test vs production SMP CA. | Our SignedServiceMetadata verifies in any Peppol AP (and in our own `GET /v1/lookup`). |
+| `SMP_CERT_PATH`, `SMP_KEY_PATH` | Peppol SMP certificate and key (PEM, PKCS#8). Both are read by `asp-smp` (signs its answers), `asp-worker`, `serve` and the operator commands (SML client) only; `asp-smp` refuses to start without `SMP_PUBLIC_URL`, the certificate and the key. The SML has to hear of a new certificate before it goes in ([the steps](OPERATIONS.md#the-smp-certificate)) | as for the AP | Test vs production SMP CA. | Our SignedServiceMetadata verifies in any Peppol AP (and in our own `GET /v1/lookup`). |
 | `SML_API_URL` | SML management endpoint | default `https://api.sml.test.tech.peppol.org/edelivery-sml` / `https://api.sml.prod.tech.peppol.org/edelivery-sml` | – | A participant registered by the client (`POST /v1/participants`) and verified by the operator (`fiscenvo-asp participant-verify`) ends `registered` with detail "registered in the SML". |
 | `SML_TEST_CA_PATH` | Extra TLS trust anchor for the SML server only | One PEM certificate, unset by default | Local emulator only, refused in production. Leave unset for the live SMK and SML. | Use `sml-smp-read` against the emulator. |
 | `SML_SMP_ID` | Our SMP's ID in the SML | chosen when the SMP is registered in the SML; unset = participants are only recorded locally (test stage only) | Production: required, with `SMP_CERT_PATH` and `SMP_KEY_PATH`, for `asp-worker` and `serve`, except with a `COUNTRY` that has an SMP of its own (MY, OM, SG, SK) and without `pint-ae`. | `dig NAPTR` for a new participant returns our `SMP_PUBLIC_URL`. |
@@ -101,9 +102,10 @@ Paths are paths inside the container. "Test" and "production" refer to `PEPPOL_S
 
 The SML client uses SOAP 1.1 and the SMP certificate for mutual TLS. The base URL has no credentials, query
 or fragment. Use HTTPS. Plain HTTP is permitted only with `ALLOW_PRIVATE_NETWORK=true` in development.
-The client appends `/manageservicemetadata` for SMP registration and `/manageparticipantidentifier` for
-participant jobs and migration. Configure the same identity and public URL on the CLI and worker. If
-`SML_SMP_ID` is set, missing credentials fail the job. See [SML management](OPERATIONS.md#sml-management).
+The client appends `/manageservicemetadata` for SMP registration, `/manageparticipantidentifier` for
+participant jobs and migration, and `/bdmslservice` to announce the next SMP certificate. Configure the same identity and
+public URL on the CLI and worker. If `SML_SMP_ID` is set, missing credentials fail the job. See
+[SML management](OPERATIONS.md#sml-management).
 
 The client validates the SOAP envelope and the namespace of the fault detail. A participant Delete returning
 `NotFoundFault` is complete. On Create, `BadRequestFault` counts as a duplicate for this SMP only when the
@@ -115,6 +117,9 @@ with the v1.2.0 [participant WSDL](https://docs.peppol.eu/edelivery/sml/peppol-s
 [SML types](https://docs.peppol.eu/edelivery/sml/peppol-sml-types-v1.xsd) and
 [identifier types](https://docs.peppol.eu/edelivery/sml/peppol-identifiers-v1.xsd), accessed 2026-12-16.
 Every participant SOAPAction includes nine spaces before the colon. The SMP actions have none.
+A certificate is announced with `PrepareChangeCertificate` of the SML's software, the European Commission's
+[DomiSML](https://docs.edelivery.tech.ec.europa.eu/domisml/latest/#sml_uc12), as OpenPeppol
+[asks for](https://openpeppol.atlassian.net/wiki/spaces/OPMA/pages/693796875/Peppol+PKI+2025+-+Dedicated+Migration+Guideline).
 
 ### Reports to the tax authority (corner 5)
 
@@ -242,7 +247,7 @@ and restart them after a change; a mistake in it stops the start.
 | `name` | Your name for it; `edelivery:<name>` in events and metrics. Documents are bound to it: keep it for this party, whatever else changes, and never give it to another | required |
 | `url`, `cert_path` | Its AS4 address, https in production, and the one certificate that signs its messages and gets ours encrypted | required |
 | `party`, `own_party` | Its and your `PartyId`, each with its `type`, if any. Messages are told apart by it: no two partners have the same | required |
-| `own_cert_path`, `own_key_path` | Your certificate and key with it | the Peppol access point's |
+| `own_cert_path`, `own_key_path` | Your certificate and key with it | the Peppol access point's (set them before [that one is renewed](OPERATIONS.md#the-access-point-certificate)) |
 | `agreement` | `AgreementRef` with its `type`; sent, and required from it | none sent, none taken |
 | `initiator_role`, `responder_role` | The roles of the sending and the receiving side | those of ebMS 3.0 |
 | `service` (`value`, `type`), `action` | What stands there for every document | the process and the document type, as in Peppol |
@@ -287,6 +292,7 @@ that is set but not used is never read, so give each service only its own):
 | `API_KEY_PEPPER` | yes | – | – | – | – | yes |
 | `S3_*` (with `BLOB_STORE=s3`) | yes | yes | – | yes | yes (the bucket) | yes |
 | `PEPPOL_AP_KEY_PATH` | – | yes | – | yes | – | `serve`, `participants-republish` |
+| `PEPPOL_AP_SECOND_KEY_PATH`, `PEPPOL_AP_SECOND_CERT_PATH` | – | yes | – | – | – | `serve` |
 | `SMP_KEY_PATH`, `SMP_CERT_PATH` | – | – | yes | yes | – | yes |
 | `MYINVOIS_CLIENT_SECRET`, `MYINVOIS_KEY_PATH`, `MYINVOIS_CERT_PATH`, `IRAS_API_KEY` | – | – | – | yes | – | `serve`, `participants-republish` |
 | `own_key_path`, `own_cert_path` of an eDelivery partner | – | yes | – | yes | – | `serve`, `participants-republish` |

@@ -50,6 +50,7 @@ async fn oxalis_sends_to_our_access_point() {
         rate_limit_per_minute: 1000,
         ap_cert_pem: std::fs::read_to_string(&env["OUR_CERT"]).unwrap(),
         ap_key_pem: Some(std::fs::read_to_string(&env["OUR_KEY"]).unwrap()),
+        ap_second_pem: None,
         ap_public_url: "http://host.docker.internal:18091/as4".into(),
         ap_trust_roots_pem: None,
         smp_trust_roots_pem: None,

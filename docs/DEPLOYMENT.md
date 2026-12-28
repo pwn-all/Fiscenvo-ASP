@@ -9,7 +9,7 @@ in [CONFIGURATION.md](CONFIGURATION.md); day-to-day operation in [OPERATIONS.md]
 | Binary | Listens on | Needs | Replicas |
 | ------ | ---------- | ----- | -------- |
 | `asp-api` | `API_ADDR` (client API), `OPS_ADDR` | database, object store, archive keys, API key pepper; the AP certificate (not its key) | 2 or more behind a load balancer |
-| `asp-ap` | `AP_ADDR` (`POST /as4`; for eDelivery partners `POST /edelivery/as4`), `OPS_ADDR` | database, object store, archive keys, the AP certificate and key | 2 or more behind TLS on 443 (`AP_PUBLIC_URL`) |
+| `asp-ap` | `AP_ADDR` (`POST /as4`; for eDelivery partners `POST /edelivery/as4`), `OPS_ADDR` | database, object store, archive keys, the AP certificate and key (two pairs while they are renewed) | 2 or more behind TLS on 443 (`AP_PUBLIC_URL`) |
 | `asp-smp` | `SMP_ADDR`, `OPS_ADDR` | database, the SMP certificate and key, the AP certificate; no archive keys, pepper or object store | 2 behind TLS on 443 (`SMP_PUBLIC_URL`); none when national SMPs publish all your participants (Malaysia, Oman, Singapore, Slovakia) |
 | `asp-worker` | `OPS_ADDR` only | database, object store, archive keys, the AP and SMP certificates and keys; for MyInvois its client secret and signing certificate and key, for IRAS its API key | 2 or more; scale on queue depth |
 | `fiscenvo-asp migrate` | – | the database directly (not through PgBouncer), the object store, the AP certificate; for other specifications than PINT AE `repo1.maven.org` on 443 | once per release, before the services |
@@ -161,7 +161,7 @@ archive key and no access point key. Three things are named, none has a default:
 | ------- | --------------- | ----- |
 | `migrate` | `DATABASE_URL` (PostgreSQL itself: `prod-migrate` runs with `DATABASE_PGBOUNCER=off` whatever the shared settings say), `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | `ap.pem`, the trust roots |
 | `api` | `DATABASE_URL`, `ARCHIVE_KEYS`, `API_KEY_PEPPER`, `S3_*` keys | `ap.pem`, the trust roots |
-| `ap` | `DATABASE_URL`, `ARCHIVE_KEYS`, `S3_*` keys | `ap.pem`, `ap.key`, the trust roots |
+| `ap` | `DATABASE_URL`, `ARCHIVE_KEYS`, `S3_*` keys | `ap.pem`, `ap.key` ([a second pair](OPERATIONS.md#the-access-point-certificate) while they are renewed), the trust roots |
 | `smp` | `DATABASE_URL` | `ap.pem`, `smp.pem`, `smp.key`, the trust roots |
 | `worker` | `DATABASE_URL`, `ARCHIVE_KEYS`, `S3_*` keys; for MyInvois `MYINVOIS_CLIENT_SECRET`, for IRAS `IRAS_API_KEY` | `ap.pem`, `ap.key`, `smp.pem`, `smp.key`, the trust roots; for MyInvois its signing certificate and key |
 

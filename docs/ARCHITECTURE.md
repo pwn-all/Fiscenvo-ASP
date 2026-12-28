@@ -100,11 +100,12 @@ It implements no cryptographic primitive and no certificate arithmetic; those co
   `rsa` 0.10, which is not affected by the Marvin attack.
 * **Trust before work.** Order inbound: certificate (Peppol AP CA, OCSP or CRL) → SignatureValue over SignedInfo → Body and
   eb:Messaging digests → `From` PartyId = signer's CN, `To` = us → decrypt → attachment digest → decompress. The same at
-  `/edelivery/as4`, with the partner's configured certificate and party ids in place of the CA and the CN. A stranger's
-  refusal is answered unsigned (no RSA work for unauthenticated callers). SMP answers: signer under the
-  Peppol SMP CA → SignatureValue → digest of the whole document, off the async runtime. The receipt must be signed by
-  the certificate the receiver's SMP published; a signed ebMS error counts as final only when it refers to the
-  message we sent.
+  `/edelivery/as4`, with the partner's configured certificate and party ids in place of the CA and the CN. While our
+  certificate is being renewed we hold two pairs: the certificate that a message names, not verified yet, decides only which of
+  them is tried and signs the answer. A stranger's refusal is answered unsigned (no RSA work for unauthenticated callers).
+  SMP answers: signer under the Peppol SMP CA → SignatureValue → digest of the whole document, off the async runtime. The
+  receipt must be signed by the certificate the receiver's SMP published; a signed ebMS error counts as final only when it
+  refers to the message we sent.
 * **Resource limits.** Body size limits on every listener; concurrent requests and time per request limited per
   listener; the SOAP envelope at most 1 MiB and 10 000 nodes, SMP answers 1 MiB and 50 000 nodes, documents 500 000
   nodes, each with as many attributes in all; a document's codes and identifiers 4 096 bytes; XML depth 128, 256
@@ -799,7 +800,9 @@ Those of Peppol and the UAE; the other countries' are in [ROADMAP.md](ROADMAP.md
    outbound MLS), and excluded from EUSR because MLS is an SP-to-SP exchange with no end-user participation. TDDs are
    counted in TSR and (with the reporting taxable person as end user) in EUSR.
 6. **SML client.** Tested against a loopback emulator of the official SML 1.3.0 management WSDLs and
-   schemas (v1.2.0), including mutual TLS, SMP records, participant jobs, migration and BDXL DNS.
+   schemas (v1.2.0), including mutual TLS, SMP records, participant jobs, migration and BDXL DNS, and of the change of the SMP's
+   certificate as the SML's own software (DomiSML 4.3 to 5.1) does it. The registration of an SMP and of an address, and that
+   change with its nightly job, also ran against DomiSML 5.0.1 and 5.1.0.4 themselves, the European Commission's builds.
    With a Peppol test SMP certificate, verify the live SMK server certificate chain, certificate-to-SMP
    mapping, Read input, fault responses and DNS propagation delays. Production SML onboarding and checks
    with the production SMP certificate remain separate. See [SML management](OPERATIONS.md#sml-management).

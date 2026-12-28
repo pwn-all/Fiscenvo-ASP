@@ -84,6 +84,9 @@ pub struct AppState {
     pub ap_cert: Cert,
     /// The access point's key: only in services that sign or decrypt AS4 messages.
     pub ap: Option<Arc<Credentials>>,
+    /// Opens, and signs the answer to, what is encrypted to its certificate and nothing else (docs/OPERATIONS.md,
+    /// "Certificate rotation").
+    pub ap_second: Option<Arc<Credentials>>,
     pub smp: Option<Arc<Credentials>>,
     pub ap_trust: Option<TrustStore>,
     pub smp_trust: Option<TrustStore>,
@@ -698,6 +701,12 @@ impl AppState {
         if ap.is_none() && service.needs_ap_key() {
             return Err("PEPPOL_AP_KEY_PATH is required".into());
         }
+        let ap_second = cfg
+            .ap_second_pem
+            .as_ref()
+            .map(|(c, k)| Credentials::from_pem(c, k).map(Arc::new))
+            .transpose()
+            .map_err(|e| format!("second AP certificate: {e}"))?;
         let smp = match (&cfg.smp_cert_pem, &cfg.smp_key_pem) {
             (Some(c), Some(k)) => {
                 Some(Arc::new(Credentials::from_pem(c, k).map_err(|e| format!("SMP certificate: {e}"))?))
@@ -737,6 +746,18 @@ impl AppState {
         if ap_trust.is_none() {
             tracing::warn!("PEPPOL_TRUST_ANY: any access point certificate is trusted (test stage only)");
         }
+        // The second pair of a renewal is the other one, and of the same CA. Outside its validity it is not used.
+        let second = ap_second.as_ref().map(|s| &s.cert);
+        if second == Some(&ap_cert) {
+            return Err("PEPPOL_AP_SECOND_CERT_PATH holds the certificate of PEPPOL_AP_CERT_PATH: during a renewal one is the old, the other the new one (docs/OPERATIONS.md, \"Certificate rotation\")".into());
+        }
+        let unused = second.and_then(transport::outside_validity);
+        if let Some(why) = &unused {
+            tracing::warn!("PEPPOL_AP_SECOND_CERT_PATH is not used: {why}");
+        } else if let Some(cert) = second {
+            // The runbook waits for this line before it goes on: a misspelt setting would say nothing.
+            tracing::info!(serial = cert.serial_decimal(), "PEPPOL_AP_SECOND_CERT_PATH is used");
+        }
         // Production refuses development certificates: ours must chain to the configured Peppol CAs.
         if cfg.stage == config::Stage::Production {
             let now = now_secs();
@@ -744,6 +765,11 @@ impl AppState {
                 t.verify(&ap_cert, now, None).map_err(|e| {
                     format!("PEPPOL_AP_CERT_PATH does not chain to PEPPOL_AP_TRUST_ROOTS_PATH (a development or expired certificate?): {e}")
                 })?;
+                if let Some(second) = second.filter(|_| unused.is_none()) {
+                    t.verify(second, now, None).map_err(|e| {
+                        format!("PEPPOL_AP_SECOND_CERT_PATH does not chain to PEPPOL_AP_TRUST_ROOTS_PATH: {e}")
+                    })?;
+                }
             }
             if let (Some(t), Some(s)) = (&smp_trust, &smp) {
                 t.verify(&s.cert, now, None).map_err(|e| {
@@ -775,6 +801,7 @@ impl AppState {
             sml_http,
             ap_cert,
             ap,
+            ap_second,
             smp,
             ap_trust,
             smp_trust,
@@ -837,6 +864,7 @@ async fn metrics_text(State(st): State<AppState>) -> impl IntoResponse {
         None
     };
     let mut out = st.metrics.render(st.service.name(), queue);
+    // Not the second one of the access point: it ends without anybody having to act.
     let mut certs = vec![("ap", &st.ap_cert)];
     if let Some(s) = &st.smp {
         certs.push(("smp", &s.cert));

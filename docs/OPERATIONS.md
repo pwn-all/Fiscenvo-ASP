@@ -244,6 +244,7 @@ trusted HTTPS certificate.
 4. For a permanent removal, the client calls `DELETE /v1/participants/{id}`. Wait for `deleted`.
    Inspect `delete_failed` before retrying. Only run `fiscenvo-asp sml-smp-delete` when retiring an empty SMP;
    `fiscenvo-asp sml-address-delete` takes our own address (`0242:<SPID>`) out of it first.
+5. A new SMP certificate has to be announced to the SML before you use it: [Certificate rotation](#the-smp-certificate).
 
 The CLI reports errors immediately. The worker retries transport failures, invalid success responses,
 any other answer without a recognized SOAP fault (a proxy's page), `InternalErrorFault`, and a `BadRequestFault`
@@ -286,25 +287,209 @@ still unverified, confirm the new NAPTR target and use `participant-verify` to r
 
 ## Certificate rotation
 
-Peppol AP and SMP certificates are valid for a limited time and must be renewed before expiry.
+`asp_certificate_expiry_seconds` alerts 30 days before a certificate expires. Then get the new Peppol certificates (same seat
+ID) from the Peppol PKI. The SMP's and the access point's are renewed independently of each other: not both in one night. Keep
+the old files until you are done.
 
-1. Get the new certificate (same seat ID) from the Peppol PKI.
-2. **SMP first**: our SMP answers embed the AP certificate (`Endpoint/Certificate`) and are signed with the SMP
-   certificate. Senders encrypt to whatever our SMP publishes, so the AP certificate in the SMP and the key that
-   decrypts must change at the same moment: replace `PEPPOL_AP_CERT_PATH` and `PEPPOL_AP_KEY_PATH` together and
-   restart all replicas in one rolling restart (minutes). Senders that looked us up shortly before may still
-   encrypt to the old certificate for the lifetime of their SMP cache; keep the window short (rolling restart at
-   a quiet hour). shortcut: the service holds one AP key at a time; accepting the old key for a grace period
-   would need a key list in `Credentials`, add it if senders' caches cause failures.
-3. SMP certificate: replace `SMP_CERT_PATH`/`SMP_KEY_PATH`; it also authenticates us to the SML.
-4. CA rollovers (a new Peppol CA generation): put old and new issuing CAs in the trust files during the overlap.
-5. Check: `openssl x509 -noout -dates` on the new files; `GET /v1/lookup` for one of our participants shows the
-   new certificate's CN; send a test document.
-6. With participants of Malaysia, Oman, Singapore or Slovakia: their national SMPs publish the old certificate until they are told.
-   `fiscenvo-asp participants-republish` tells Oman's in the same minutes; in the others you enter it yourself.
-7. The other certificates that `asp_certificate_expiry_seconds` watches: for MyInvois replace `MYINVOIS_CERT_PATH` and
-   `MYINVOIS_KEY_PATH` together and restart `asp-worker`; for an eDelivery partner replace the files that
-   `EDELIVERY_PARTNERS_PATH` names, on the day agreed on with it, and restart `asp-api`, `asp-ap` and `asp-worker`.
+Every pair is a PEM file with the certificate, then its chain, and one with the key ([CONFIGURATION.md](CONFIGURATION.md)).
+Look at a new one before you begin:
+
+```sh
+openssl x509 -in new.pem -noout -subject -issuer -dates   # your seat ID; the AP CA or the SMP CA, of your stage; valid already
+cmp <(openssl x509 -in new.pem -noout -pubkey) <(openssl pkey -in new.key -pubout) && echo "one pair"
+```
+
+The commands that change the files and restart the services are at the end: [on hosts](#on-hosts) (systemd, or the `prod` profile of
+Compose) and [on Kubernetes](#on-kubernetes). The all-in-one process (`fiscenvo-asp serve`) stands for every service that is named;
+its files are in `/etc/fiscenvo-asp/secrets/`, its settings in `asp.env`.
+
+### The SMP certificate
+
+The SML knows your SMP by this certificate, and hears of the next one only from the present one, while that is valid. If it has
+not heard of it, it refuses every registration and removal once you change the files. (Without an SMP of your own, `SML_SMP_ID`,
+nothing of this concerns you.)
+
+1. **Announce it**, at least some days before the present one expires, on the operator host, where `SMP_CERT_PATH` and
+   `SMP_KEY_PATH` still name the present files. Choose the day of the change: one on which somebody is at work, before the
+   present certificate expires.
+
+   ```sh
+   fiscenvo-asp sml-smp-certificate smp-new.pem 2027-02-10
+   ```
+
+   `Announced for 2027-02-10` is the answer. After any other, mend what it says and run it again: a repeat does no harm, and with
+   another day it moves the change. A certificate that would not go on (another seat ID or CA, not valid yet, or not any more on
+   that day) is refused before the SML hears of it.
+2. **Until that day leave the files alone**, on Kubernetes the Secret too (a pod started meanwhile would read it): the SML takes
+   the present certificate only.
+3. **On that day** the SML changes at about one or two o'clock at night, Brussels time. See that it has, with the new files:
+
+   ```sh
+   SMP_CERT_PATH=smp-new.pem SMP_KEY_PATH=smp-new.key fiscenvo-asp sml-smp-read "$SMP_IP"
+   ```
+
+   prints the URL and the address of your SMP. `UnauthorizedFault` means that it has not changed yet: leave everything as it is
+   and try again later; if it still has not by noon, ask OpenPeppol's service desk.
+4. **Put the new files in the place of the present ones** for `asp-worker`, `asp-smp` and the operator host, and restart
+   `asp-worker`, then `asp-smp`.
+5. **Repeat what the SML has refused** between its change and that restart:
+
+   ```sql
+   SELECT id, value, status FROM participants
+    WHERE status IN ('failed', 'delete_failed') AND status_detail LIKE '%UnauthorizedFault%';
+   ```
+
+   `fiscenvo-asp participant-verify <id>` for each that is `failed`; for one that is `delete_failed` the client repeats its
+   `DELETE`.
+6. Check: `asp_certificate_expiry_seconds{certificate="smp"}` has gone up on every `asp-smp` and `asp-worker`, and
+   `GET /v1/lookup` still finds one of your participants.
+
+Were the files changed without an announcement? While the old certificate is valid, put the old files back and begin with step 1.
+Once it has expired, only OpenPeppol can help: ask its service desk to put the new certificate in for your `SML_SMP_ID`, then go
+on with step 3.
+
+### The access point certificate
+
+Senders encrypt to the certificate that our SMP named when they last asked, minutes or hours ago, and take a receipt only when it
+is signed with that same one. So `asp-ap` holds two pairs for some days. `PEPPOL_AP_CERT_PATH` and `PEPPOL_AP_KEY_PATH` are the
+current one: we send with it, and our SMP publishes it. `PEPPOL_AP_SECOND_CERT_PATH` and `PEPPOL_AP_SECOND_KEY_PATH` only open
+what is encrypted to them, and sign the answer to that. Three steps; let each restart finish before you begin the next step:
+
+| Step | Current pair | Second pair | Restart |
+| ---- | ------------ | ----------- | ------- |
+| 1 | the old one | the new one | `asp-ap` |
+| 2 | the new one | the old one | `asp-ap`, `asp-smp`, `asp-worker`, `asp-api`, in any order |
+| 3 | the new one | none (remove both settings) | `asp-ap` |
+
+After step 1 every replica of `asp-ap` opens messages for either certificate. That is why it does not matter in step 2 which
+replica has restarted already and which certificate an SMP names. (With one all-in-one process and no other replica begin with
+step 2.)
+
+* **Before step 1, eDelivery partners** without an `own_cert_path`: they know the access point's certificate. Give each of them
+  the old files as `own_cert_path` and `own_key_path` in `EDELIVERY_PARTNERS_PATH`, restart `asp-api`, `asp-ap` and `asp-worker`,
+  and change them later, on the day agreed on with the partner.
+* **After step 1**, every `asp-ap` is ready and has logged `PEPPOL_AP_SECOND_CERT_PATH is used` (`RUST_LOG` is `info`, the default).
+  If one says `… is not used`, the new certificate is not valid yet: wait until it is. If one says neither, it holds no second pair,
+  and after step 2 it would refuse every sender that still has the old certificate: a setting is misspelt, or it runs 2.0.0 or
+  older, which knows none. A replica that refuses to start names the reason; the ones before it go on meanwhile.
+* **After step 2**, `GET /v1/lookup` for one of your participants shows the new certificate (`certificate.not_after`; an answer is
+  kept for ten minutes, `SMP_LOOKUP_CACHE_SECS`), `asp_certificate_expiry_seconds{certificate="ap"}` has gone up everywhere, and
+  a test document that you send arrives. If anything is wrong, go back to the settings of step 1: they open both as well.
+  The operator host and `migrate` have copies of the certificate, the operator host for Oman's SMP also of the key: replace them
+  too. Then tell the national SMPs, which publish the old one until they hear of the new: `fiscenvo-asp participants-republish`
+  tells Oman's, in Malaysia, Singapore and Slovakia you enter it yourself.
+* **Step 3 when nobody uses the old one any more**: `sum(increase(asp_as4_inbound_second_certificate_total[1d]))` has been 0 for
+  a day or two. It counts what other access points encrypted to the second certificate. While it rises, somebody still has the
+  old one: a national SMP, or a sender that keeps our SMP's answer for long. After step 3 such a sender gets `EBMS:0102` and has
+  to look us up again.
+
+An expired second certificate is not used, as if you had taken it away, and stops nothing: `asp_certificate_expiry_seconds` does
+not watch it.
+
+### On hosts
+
+The files are named as in [DEPLOYMENT.md](DEPLOYMENT.md#docker-compose-the-prod-profile). Do a step on one host after the other:
+on the next one when `/readyz` of what you have restarted says `ready`. With systemd, as root:
+
+```sh
+put() { install -o root -g "asp-$1" -m 0440 "$2" "/etc/fiscenvo-asp/secrets/$1/$3"; }   # put <service> <file> <its name there>
+restart() { systemctl restart "${@/#/asp-}"; }
+```
+
+With Compose, as root and with the variables exported that you start it with (`ASP_PROD_ENV_FILE`, `ASP_SECRETS_DIR`, `ASP_IMAGE`):
+
+```sh
+put() { install -o root -g 65532 -m 0440 "$2" "$ASP_SECRETS_DIR/$1/$3"; }
+restart() { docker compose --profile prod up -d --no-deps --force-recreate "${@/#/prod-}"; }
+```
+
+The SMP's in step 4:
+
+```sh
+for s in worker smp; do put $s smp-new.pem smp.pem; put $s smp-new.key smp.key; restart $s; done
+```
+
+The access point's, step 1. Before it add the two settings to `/etc/fiscenvo-asp/ap.env`, or with Compose to
+`$ASP_SECRETS_DIR/ap.env`, where the files are in `/run/secrets/asp/`:
+
+```sh
+# PEPPOL_AP_SECOND_CERT_PATH=/etc/fiscenvo-asp/secrets/ap/ap-second.pem
+# PEPPOL_AP_SECOND_KEY_PATH=/etc/fiscenvo-asp/secrets/ap/ap-second.key
+put ap ap-new.pem ap-second.pem; put ap ap-new.key ap-second.key
+restart ap
+```
+
+Step 2, when every `asp-ap` holds both pairs:
+
+```sh
+put ap ap-old.pem ap-second.pem; put ap ap-old.key ap-second.key
+for s in ap worker; do put $s ap-new.pem ap.pem; put $s ap-new.key ap.key; done   # only these two have the key
+for s in smp api; do put $s ap-new.pem ap.pem; done
+restart ap smp worker api
+```
+
+Step 3, days later, when nobody uses the old one any more: take the two settings out again, `restart ap`, and remove
+`ap-second.pem` and `ap-second.key`.
+
+### On Kubernetes
+
+The SMP's Secret in step 4, then the restart:
+
+```sh
+kubectl -n fiscenvo-asp create secret tls asp-peppol-smp --cert=smp-new.pem --key=smp-new.key --dry-run=client -o yaml \
+  | kubectl -n fiscenvo-asp replace -f -
+kubectl -n fiscenvo-asp rollout restart deployment/asp-worker deployment/asp-smp
+```
+
+The access point's Secret holds both pairs, so that a pod which starts at any moment finds the two that belong together:
+
+```sh
+ap_secret() {
+  kubectl -n fiscenvo-asp create secret generic asp-peppol-ap --type=kubernetes.io/tls "$@" --dry-run=client -o yaml \
+    | kubectl -n fiscenvo-asp replace -f -
+}
+finished() {
+  for d in "$@"; do kubectl -n fiscenvo-asp rollout status "deployment/$d" || return; done
+  while kubectl -n fiscenvo-asp get pods | grep Terminating; do sleep 5; done   # the old pods still answer
+}
+```
+
+Step 1, which ends with a line from each pod:
+
+```sh
+ap_secret --from-file=tls.crt=ap-old.pem --from-file=tls.key=ap-old.key \
+  --from-file=second.crt=ap-new.pem --from-file=second.key=ap-new.key
+kubectl -n fiscenvo-asp set env deployment/asp-ap \
+  PEPPOL_AP_SECOND_CERT_PATH=/run/secrets/asp/ap/second.crt PEPPOL_AP_SECOND_KEY_PATH=/run/secrets/asp/ap/second.key
+finished asp-ap
+kubectl -n fiscenvo-asp logs -l app.kubernetes.io/name=asp-ap --prefix --tail=-1 | grep 'PEPPOL_AP_SECOND_CERT_PATH is used'
+```
+
+Step 2:
+
+```sh
+ap_secret --from-file=tls.crt=ap-new.pem --from-file=tls.key=ap-new.key \
+  --from-file=second.crt=ap-old.pem --from-file=second.key=ap-old.key
+kubectl -n fiscenvo-asp rollout restart deployment/asp-ap deployment/asp-smp deployment/asp-worker deployment/asp-api
+finished asp-ap asp-smp asp-worker asp-api
+```
+
+Step 3, days later, when nobody uses the old one any more:
+
+```sh
+kubectl -n fiscenvo-asp set env deployment/asp-ap PEPPOL_AP_SECOND_CERT_PATH- PEPPOL_AP_SECOND_KEY_PATH-
+finished asp-ap
+ap_secret --from-file=tls.crt=ap-new.pem --from-file=tls.key=ap-new.key
+```
+
+Where a controller keeps the cluster as it is in git, set the two variables of `asp-ap` in your overlay instead of with `set env`.
+
+### Other certificates
+
+* **A new generation of the Peppol CA:** put the old and the new issuing CAs in the trust files during the overlap.
+* **MyInvois:** replace `MYINVOIS_CERT_PATH` and `MYINVOIS_KEY_PATH` together and restart `asp-worker`.
+* **An eDelivery partner:** replace the files that `EDELIVERY_PARTNERS_PATH` names, on the day agreed on with it, and restart
+  `asp-api`, `asp-ap` and `asp-worker`.
 
 ## Encryption key rotation (`ARCHIVE_KEYS`)
 
@@ -367,7 +552,8 @@ the region per client in the contract.
   shutdown) for load balancers and Kubernetes. It answers within 5 s, and while the database is busy not much sooner: give
   probes a longer timeout than that (`deploy/k8s` has 6 s). `/metrics`
   for Prometheus on every service (`asp_service_info{service=…}`): submitted, rejected, received, AS4 sent and
-  failed, inbound refused, TDDs reported, MLS sent, webhooks delivered and failed; jobs done, failed, retried,
+  failed, inbound refused, inbound for the second certificate of a renewal
+  (`asp_as4_inbound_second_certificate_total`), TDDs reported, MLS sent, webhooks delivered and failed; jobs done, failed, retried,
   deferred; lease expiries (`asp_job_lease_expiries_total`: a worker died), leases lost and handed back; rate-limit
   and quota refusals, requests shed by a listener at its limits (`asp_requests_shed_total`); leadership (`asp_leader`, `asp_leader_terms_total`, `asp_singleton_runs_total`); revocation by
   OCSP, by CRL, soft-failed; latency histograms (`asp_validate_seconds`, `asp_as4_build_seconds`,
@@ -441,7 +627,8 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   revoked: nothing is sent meanwhile. Once it answers again, `fiscenvo-asp document-retry <document-id>` sends a failed document
   again (below).
 * **Our access point certificate expired:** nothing is sent (jobs wait with "our access point certificate …
-  expired"); renew it (above); the waiting jobs go out on their next attempt. The `asp_certificate_expiry_seconds`
+  expired"); put the new one in at once, as in step 2 [above](#the-access-point-certificate) but without a second pair (an
+  expired one is not used); the waiting jobs go out on their next attempt. The `asp_certificate_expiry_seconds`
   alert should have fired 30 days before.
 * **Log disk full:** the service keeps working and counts the lost lines (`asp_log_lines_dropped_total`); free
   the disk.
@@ -536,7 +723,10 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   `/readyz` fails; nothing is half-stored. An object that the store does not have (it failed over to a copy that lags
   behind, or was restored to an earlier time) is waited for like the store itself; when the attempts run out, the document
   is `failed` with "object … is missing" in its events: bring the object back and run `document-retry`.
-* **Key compromise (AP or SMP):** revoke at the Peppol PKI, get a new certificate, rotate as above.
+* **Key compromise (AP or SMP):** revoke at the Peppol PKI and get a new certificate. The access point's takes the place of the
+  old one at once, everywhere, without a second pair: a revoked certificate opens and signs nothing any more, and senders look us
+  up again. For the SMP's ask OpenPeppol's service desk to put the new one in: the SML takes no announcement from a revoked
+  certificate, and would change on the next day at the earliest.
 * **API key leak:** `fiscenvo-asp key-revoke <key-id>`; issue a new one.
 
 ## Across hosts, zones and regions

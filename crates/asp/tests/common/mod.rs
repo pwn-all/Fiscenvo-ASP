@@ -243,6 +243,7 @@ pub fn config(ap_cert: &str, ap_key: &str, as4_endpoint: &str, directory_path: &
         rate_limit_per_minute: 10_000,
         ap_cert_pem: ap_cert.into(),
         ap_key_pem: Some(ap_key.into()),
+        ap_second_pem: None,
         ap_public_url: as4_endpoint.into(),
         ap_trust_roots_pem: None,
         smp_trust_roots_pem: None,

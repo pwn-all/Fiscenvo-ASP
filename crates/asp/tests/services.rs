@@ -19,9 +19,8 @@ use fiscenvo_asp::config::{Secret, Service};
 use fiscenvo_asp::{AppState, run_until};
 use serde_json::Value;
 
-async fn free_addr() -> std::net::SocketAddr {
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    l.local_addr().unwrap()
+fn free_addr() -> std::net::SocketAddr {
+    ([127, 0, 0, 1], free_port()).into()
 }
 
 async fn status(url: &str) -> Option<(u16, String)> {
@@ -32,7 +31,7 @@ async fn status(url: &str) -> Option<(u16, String)> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn each_service_runs_its_own_listeners_and_drains_on_a_signal() {
     let env = need_db!(setup("svc_run").await);
-    let (api, ops, ap) = (free_addr().await, free_addr().await, free_addr().await);
+    let (api, ops, ap) = (free_addr(), free_addr(), free_addr());
     let mut cfg = (*env.st.cfg).clone();
     (cfg.api_addr, cfg.ops_addr, cfg.ap_addr) = (api, ops, ap);
     cfg.cluster.shutdown_delay = Duration::from_secs(2);
@@ -65,7 +64,7 @@ async fn each_service_runs_its_own_listeners_and_drains_on_a_signal() {
 
     // A worker: only the ops listener; it reports the queue, takes the leader lease and hands it back.
     let mut wcfg = cfg.clone();
-    wcfg.ops_addr = free_addr().await;
+    wcfg.ops_addr = free_addr();
     wcfg.cluster.shutdown_delay = Duration::from_secs(30);
     let wops = wcfg.ops_addr;
     let st = AppState::build(wcfg, Service::Worker, env.st.db.clone(), env.st.db.clone()).unwrap();
@@ -267,6 +266,24 @@ async fn services_start_only_on_a_current_schema_and_production_refuses_developm
     prod.smp_trust_roots_pem = Some(peppol::testpki::TestCa::new("Peppol SMP CA test").pem);
     let e = AppState::build(prod, Service::Smp, env.st.db.clone(), env.st.db.clone()).err().unwrap();
     assert!(e.contains("SMP_CERT_PATH does not chain"), "{e}");
+    // The second access point certificate of a renewal: the other one, and of the same CA, unless it has expired by now.
+    let ca = peppol::testpki::TestCa::new("Peppol AP CA test");
+    let now = fiscenvo_asp::now_secs() as i64;
+    let mut prod = cfg.clone();
+    prod.stage = fiscenvo_asp::config::Stage::Production;
+    prod.ap_trust_roots_pem = Some(ca.pem.clone());
+    let current = ca.issue("POP000001", 1);
+    (prod.ap_cert_pem, prod.ap_key_pem) = (current.0.clone(), Some(current.1.clone()));
+    let started = |second: (String, String)| {
+        let mut cfg = prod.clone();
+        cfg.ap_second_pem = Some(second);
+        AppState::build(cfg, Service::Ap, env.st.db.clone(), env.st.db.clone()).map(|_| ())
+    };
+    started(ca.issue("POP000001", 2)).unwrap();
+    started(ca.issue_with("POP000001", 3, None, Some((now - 2 * 86_400, now - 86_400)))).unwrap();
+    assert!(started(current).unwrap_err().contains("holds the certificate of PEPPOL_AP_CERT_PATH"));
+    let e = started(peppol::testpki::self_signed("POP000001")).unwrap_err();
+    assert!(e.contains("PEPPOL_AP_SECOND_CERT_PATH does not chain"), "{e}");
     // A service that signs needs the key; one that does not, does not.
     let mut keyless = cfg.clone();
     keyless.ap_key_pem = None;

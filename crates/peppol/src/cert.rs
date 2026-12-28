@@ -1,7 +1,7 @@
 //! X.509 certificates and RSA keys as the AS4 and SMP code needs them. Parsing is x509-cert/der, keys are the
 //! RustCrypto `rsa` crate; nothing here does certificate or RSA arithmetic itself.
 
-use der::{Decode, DecodePem, Encode};
+use der::{Decode, DecodePem, Encode, EncodePem};
 use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey};
 use rsa::{PrivateKey, PublicKey};
 use x509_cert::Certificate;
@@ -71,6 +71,10 @@ impl Cert {
 
     pub fn base64(&self) -> String {
         crate::b64::encode(&self.der)
+    }
+
+    pub fn pem(&self) -> Result<String, CertError> {
+        self.parsed.to_pem(der::pem::LineEnding::LF).map_err(e)
     }
 
     pub fn subject(&self) -> String {
@@ -204,6 +208,7 @@ mod tests {
         assert!(c.subject().contains("POP000001") && c.issuer().contains("POP000001"));
         assert_eq!(Cert::from_base64(&c.base64()).unwrap(), c);
         assert_eq!(Cert::from_der(&c.der).unwrap(), c);
+        assert_eq!(c.pem().unwrap(), pem);
         let (from, to) = c.validity();
         assert!(from < to);
         assert!(!c.serial_decimal().is_empty());

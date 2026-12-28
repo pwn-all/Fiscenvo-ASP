@@ -197,6 +197,10 @@ fn every_key_reference_packaging_and_agreement() {
             let named = edit(&sent, |x| reference(x, form, &aps().a.cert, &aps().b.cert));
             assert!(!soap(&named).contains("BinarySecurityToken"));
             assert_eq!(receive(&receiver, &named).unwrap().sbd, DOC, "{form:?} {encrypt} {compress}");
+            for of in [&sent, &named] {
+                let to = |cert: &Cert| as4::encrypted_to(&of.content_type, &of.body, cert);
+                assert_eq!((to(&aps().b.cert), to(&aps().c.cert)), (encrypt, false), "{form:?}");
+            }
             // Names somebody else's key: the signer's, or the one the payload is encrypted to.
             let stranger = edit(&sent, |x| reference(x, form, &aps().c.cert, &aps().b.cert));
             assert!(why(receive(&receiver, &stranger)).contains("another certificate than the partner's"));
@@ -258,6 +262,7 @@ fn what_was_not_agreed_on_is_refused() {
         "EBMS:0009",
         "not even a message: nobody to hold it to"
     );
+    assert!(!as4::encrypted_to("text/plain", b"x", &aps().b.cert));
 }
 
 /// Nothing a partner may do reaches the Peppol endpoint, whoever signed it.
