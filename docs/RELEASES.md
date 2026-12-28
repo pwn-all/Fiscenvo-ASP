@@ -141,8 +141,8 @@ Upgrading from 2.0.1:
 5. Run `migrate` (migrations `0049` to `0057`), and right after it `fiscenvo-asp end-users-deadline <day>`: by then everybody whom you
    serve already has to be checked ([OPERATIONS.md](OPERATIONS.md#who-your-end-users-are)). Without it they are due at once.
 6. Roll `asp-worker` first if your clients send invoices of more than 500 000 XML nodes (some 7 MB of lines), the others in any order.
-7. When the last node of 2.0 is gone: `fiscenvo-asp audit-verify`. It names what those wrote into the audit log during the upgrade;
-   look at it, and keep the head that it prints somewhere else.
+7. When the last node of 2.0 has been gone for an hour, and everything it wrote is sealed: `fiscenvo-asp audit-verify`. It names each
+   entry that those wrote into the audit log during the upgrade; look at them, and keep the head that it prints somewhere else.
 
 What is new:
 
@@ -160,7 +160,8 @@ What is new:
 - **Who did what.** The audit log has an entry, with a name, for every command that changes something, every change with a partner key and
   what a client changes with its own (participants, webhook, archive export, cancellation). It shows when somebody with access to the
   database has changed, removed or put in an entry, or cut off its end: run `audit-verify` every day. `audit-log` lists it, `audit-export`
-  writes it for your SIEM. Keep old `ARCHIVE_KEYS` as long as the entries: with `PURGE_EXPIRED` these go after `RETENTION_YEARS`.
+  writes it for your SIEM. `migrate` takes out of the entries of earlier releases what a partner's webhook address had after the host, as
+  that may be a secret. Keep old `ARCHIVE_KEYS` as long as the entries: with `PURGE_EXPIRED` these go after `RETENTION_YEARS`.
 - **Service levels.** `fiscenvo-asp service-report <YYYY-MM>` says how a month kept those of Peppol, the UAE, Oman and Slovakia, with every
   message that did not. Documents of earlier releases are not measured.
 - **A delay is told.** A client hears within ten minutes that a document has not reached its receiver yet: the event `delayed`, and `delay` in

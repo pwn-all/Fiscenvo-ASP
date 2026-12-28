@@ -108,14 +108,16 @@ passes `OPERATOR` on.
       | jq '.spec.template.spec.containers[0] |= (.args = $ARGS.positional | .env += [{name: "OPERATOR", value: $by}])' \
           --arg by "${OPERATOR:-}" --args -- "$@" | k create -f - >&2 || exit
     until k get job "$job" -o jsonpath='{.status.conditions[*].type}' | grep -Eq 'Complete|Failed'; do sleep 1; done
-    k logs "job/$job"
+    k logs "job/$job" || exit
     [ "$(k get job "$job" -o jsonpath='{.status.succeeded}')" = 1 ]
   )
   ```
 
-  What it prints is in the pod's log, and so wherever you collect logs. `key-create` and `partner-key-create` print a key, which does
-  not belong there: run them in a pod of `asp-api`, which has the secrets for it:
-  `kubectl -n fiscenvo-asp exec -i deployment/asp-api -- /usr/local/bin/fiscenvo-asp key-create …`. A file that a command reads goes
+  What it prints is in the pod's log, and so wherever you collect logs. `key-create`, `partner-key-create` and `keygen` print a key,
+  which does not belong there; and of an `audit-export` of more than 10 MiB `kubectl logs` has
+  [only the end](https://kubernetes.io/docs/concepts/cluster-administration/logging/#log-rotation). Run these in a pod of `asp-api`,
+  which has the secrets for it: `kubectl -n fiscenvo-asp exec -i deployment/asp-api -- /usr/local/bin/fiscenvo-asp key-create …`
+  (`keygen` needs none: as long as there is no such pod, `docker run --rm <image> keygen`). A file that a command reads goes
   into the Secret `asp-operator-files` first, also the key for `participant-migrate-out`, which prints one when it gets none:
 
   ```sh
@@ -753,10 +755,25 @@ the region per client in the contract.
 Peppol wants every account to belong to one person, and everything that is done on its systems logged, protected against
 changes and reviewed frequently: §6.6.2.6 and §6.6.2.7 of OpenPeppol's
 [Internal Regulations Part II 5.0.0](https://openpeppol.atlassian.net/wiki/spaces/AF/pages/3963191334), read on
-28 December 2026. The audit log has an entry for every change made with an operator command, with a partner key, or by a
-client with its key: its participants and the records of the companies behind them, its webhook, an export of its
-archive, a cancellation. (What becomes of a document is in the events of that document.) What somebody changes with SQL
-is not in it: write that down yourselves, and give the database's password to nobody who can do without.
+28 December 2026. The audit log covers what is changed through the service: every operator command that changes something, every
+change with a partner key, and of what a client does with its own key the participants, the records of the companies behind
+them, its webhook, an export of its archive and a cancellation. That a document was submitted or acknowledged is with that
+document (its event `received`, its `acknowledged_at`), without the key that did it.
+
+The rest is yours to log, to protect and to review, on the host where the commands run:
+
+* **Who has read something.** A command that only reads, such as `end-user-evidence` or `audit-export`, asks for no name and leaves
+  no entry. Keep who ran which command, and when: the log of the bastion, of `sudo` or of `auditd`; on Kubernetes the
+  [API server's audit log](https://kubernetes.io/docs/tasks/debug/debug-cluster/audit/) of Jobs and `exec`, at the level `Request`.
+* **What is changed past the service:** with SQL, in the settings and secrets, in the deployment. Give the database's password to
+  nobody who can do without.
+
+**Whoever may run commands has a privileged account** in the sense of §6.6.2.7, like whoever reaches the certificates and private keys.
+The regulation wants it given only to those who need it, and only while they do: somebody approves the access, and it ends after a set
+time. The account is separate from the person's ordinary one, its credentials are kept in a vault, rotated and never shared, and its
+second factor is phishing-resistant: a security key or passkey (FIDO2) or a smart card, not a code that one types
+([NIST SP 800-63B-4](https://pages.nist.gov/800-63-4/sp800-63b.html), 3.2.5). None of that is in the service: your identity
+provider and your bastion have to do it.
 
 ### Say who you are
 
@@ -769,8 +786,8 @@ sudo --preserve-env=OPERATOR -u fiscenvo-asp …           # sudo drops it other
 kubectl -n fiscenvo-asp exec deploy/asp-api -- /usr/local/bin/fiscenvo-asp client-suspend <client-id> --by "Jane Doe"
 ```
 
-The service takes the name as you write it. That it is true has to come from the host: an account and a second factor
-for each person, and nobody else who can run commands there. Commands that only read want no name, and neither do
+The service takes the name as you write it. That it is true has to come from the host: a privileged account for each person, as
+above, and nobody else who can run commands there. Commands that only read want no name, and neither do
 `serve` and `migrate`, which your deployment runs (`SELECT * FROM _sqlx_migrations` says which migration was applied
 when).
 
@@ -798,17 +815,18 @@ fiscenvo-asp audit-export "$(date -u -d yesterday +%F)" "$(date -u +%F)"
 The database refuses to change or delete an entry. Whoever owns the database can get past that, but not unseen: every
 entry is sealed over itself and the entry before it, with a key derived from `ARCHIVE_KEYS`, which the database does not
 have. That protects what the log holds: somebody who changes its tables or triggers can still have the entries that come
-after that written wrong, or not at all. `\d audit_log` in `psql` shows the triggers: `audit_log_chained`,
+after that written wrong, or not at all. `\d audit_log` in `psql` shows the triggers: `audit_log_chained`, `audit_log_host`,
 `audit_log_stays` and `audit_log_stays_whole`, and no other.
 
 ```sh
-fiscenvo-asp audit-verify "$(cat head)" > said && sed -n 's/^head //p' said > head       # (the first time without a head)
+fiscenvo-asp audit-verify "$(cat head)" > said && sed -n 's/^head //p' said | grep . > next && mv next head   # (the first time without a head)
 ```
 
 It reads the whole log and ends with `head <number>:<seal>`, the last entry. Keep that outside the database and give it
 the next time: an end that was cut off shows nowhere else. (The leader writes the head into the workers' log too, every
 hour: "the audit log ends here". Wherever you send that log, there is one. So is there in every line of an export: `n`
-and `mac`.) Run it from cron once a day; it exits with 1 and says what it has found:
+and `mac`.) The command above puts the new head in the place of the one that you have only when nothing was found, and never an empty
+one. Run it from cron once a day; it exits with 1 and says what it has found:
 
 | | |
 | - | - |
@@ -816,12 +834,12 @@ and `mac`.) Run it from cron once a day; it exits with 1 and says what it has fo
 | `removed: …` | These are gone, and not by the retention. |
 | `the end was cut off: …` | So are the last ones, those before the head that you have kept. |
 | `… the log was written anew` | So are the last ones, and the service has written others in their place since then; or somebody who has `ARCHIVE_KEYS` too has written all of it. |
-| `not sealed by who wrote it: …` | No node of this release has written it. A node of 2.0 has, during the upgrade, or somebody put it into the database by hand. Look at each; the head that is printed with them stands for your having done so, and with it they are not named again. |
+| `not sealed by who wrote it: …` | No node of this release has written it. A node of 2.0 has, during the upgrade, or somebody put it into the database by hand. Every one of them is named, however many they are. Look at each; the head that is printed with them stands for your having done so, and with it they are not named again. |
 | `cannot be checked without the key …` | Put this key back into `ARCHIVE_KEYS`. |
 
-After the database was restored to an earlier time, or failed over to a copy that lagged behind, its log ends earlier
-too: note that, and go on with the new head. Else everything but the last two is a security incident: copy the database
-as it is, and compare the log with what your SIEM has.
+Of the others it names fifty, and counts the rest. After the database was restored to an earlier time, or failed over to a copy that
+lagged behind, its log ends earlier too: note that, and go on with the new head. Else everything but the last two is a security
+incident: copy the database as it is, and compare the log with what your SIEM has.
 
 **Upgrading from 2.0:** the entries from before the upgrade have no seal; `audit-verify` says how many they are. Nodes
 that still run 2.0 go on writing such entries, and the next node of 2.1 seals them where it finds them, within an hour

@@ -21,7 +21,7 @@ const BATCH: i64 = 1000;
 /// those who wait must not keep every connection of the pool, for one of which the others wait 10 s. PostgreSQL gives up,
 /// not we, so that what this transaction has locked is free again.
 const LOCK_WAIT: &str = "SET LOCAL lock_timeout = '5s'";
-/// The findings that `audit-verify` names; it counts the others.
+/// What is broken, `audit-verify` names so many times; it counts the rest.
 const NAMED: usize = 50;
 /// As what the purge seals the last entry that it has deleted.
 const PURGED: &str = "audit log purged up to";
@@ -220,6 +220,8 @@ struct Walk {
     /// When the youngest was written.
     youngest: OffsetDateTime,
     found: Vec<String>,
+    /// Those that another transaction than their own has sealed.
+    late: Vec<String>,
 }
 
 /// Follows the chain from its beginning up to the place `to`. `known`: where the log had ended before; whoever has kept
@@ -243,7 +245,8 @@ async fn walk(
         Some((n.parse().ok()?, unhex(mac)?)).filter(|p: &(i64, _)| p.0 > 0)
     };
     let (gone, mut mac) = purges.iter().flatten().filter_map(said).max().unwrap_or_else(|| (0, head.beginning()));
-    let (mut last, mut entries, mut youngest, mut found) = (gone, 0, OffsetDateTime::UNIX_EPOCH, vec![]);
+    let (mut last, mut entries, mut youngest) = (gone, 0, OffsetDateTime::UNIX_EPOCH);
+    let (mut found, mut late) = (vec![], vec![]);
     let mut rows = sqlx::query_as::<_, Sealed>(
         "SELECT c.n, c.key, c.mac, a.id IS NULL AS removed, c.entry AS id, coalesce(a.at, 'epoch') AS at,
                 coalesce(a.actor, '') AS actor, a.partner_id, a.client_id, coalesce(a.action, '') AS action, a.target,
@@ -272,7 +275,7 @@ async fn walk(
             }
         }
         if entry.late && known.is_none_or(|k| n > k.0) {
-            found.push(format!("not sealed by who wrote it: {}", entry.named(Some(n))));
+            late.push(entry.named(Some(n)));
         }
         if known.is_some_and(|k| n == k.0 && hex(&sealed) != k.1) {
             found.push(format!("entry {n} is not the one that was there: the log was written anew"));
@@ -280,7 +283,7 @@ async fn walk(
         (last, mac, youngest) = (n, sealed, youngest.max(entry.at));
         entries += 1;
     }
-    Ok(Walk { first: gone + 1, last, mac, entries, youngest, found })
+    Ok(Walk { first: gone + 1, last, mac, entries, youngest, found, late })
 }
 
 fn unhex(s: &str) -> Option<Vec<u8>> {
@@ -302,7 +305,7 @@ async fn verify(st: &AppState, known: Option<&str>) -> Result<String, String> {
     let head: Head =
         sqlx::query_as("SELECT after, since, n, mac FROM audit_head").fetch_one(&mut *tx).await.map_err(e)?;
     let walk = walk(&mut tx, st, &head, i64::MAX, known).await.map_err(e)?;
-    let Walk { first, last, mac, entries, mut found, .. } = walk;
+    let Walk { first, last, mac, entries, mut found, mut late, .. } = walk;
     let end = if head.n == 0 { head.beginning() } else { head.mac };
     if head.n > last {
         found.push(format!("the end was cut off: the log ends with entry {last}, there was an entry {}", head.n));
@@ -331,7 +334,7 @@ async fn verify(st: &AppState, known: Option<&str>) -> Result<String, String> {
     .fetch_all(&mut *tx)
     .await
     .map_err(e)?;
-    found.extend(outside.iter().map(|entry| format!("not sealed by who wrote it: {}", entry.named(None))));
+    late.extend(outside.iter().map(|entry| entry.named(None)));
     let before: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_log a
           WHERE id <= $1 AND NOT EXISTS (SELECT 1 FROM audit_chain c WHERE c.entry = a.id)",
@@ -351,7 +354,7 @@ async fn verify(st: &AppState, known: Option<&str>) -> Result<String, String> {
         said.push(format!("entries 1 to {} are gone after their time (RETENTION_YEARS)", first - 1));
     }
     let end = format!("head {last}:{}", hex(&mac));
-    if found.is_empty() {
+    if found.is_empty() && late.is_empty() {
         said.push(format!("{entries} entries, every one there and as it was written"));
         said.push(end);
         return Ok(said.join("\n"));
@@ -361,6 +364,8 @@ async fn verify(st: &AppState, known: Option<&str>) -> Result<String, String> {
     if more > 0 {
         said.push(format!("and {more} more"));
     }
+    // Every one: whoever goes on with the head below says that somebody has looked at each of them.
+    said.extend(late.iter().map(|entry| format!("not sealed by who wrote it: {entry}")));
     said.push(end);
     Err(said.join("\n"))
 }

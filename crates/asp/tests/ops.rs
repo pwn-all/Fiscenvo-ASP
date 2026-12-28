@@ -686,6 +686,8 @@ async fn a_status_message_is_listed_sent_at_once_or_ended() {
             .await
             .unwrap();
     assert_eq!(audited, [("document.retry".into(), 3), ("mls.end".into(), 1), ("mls.send".into(), 3)]);
+    let of_client = format!("SELECT count(*) FROM audit_log WHERE action LIKE 'mls.%' AND client_id = '{}'", w.client);
+    assert_eq!(w.env.count(&of_client).await, 4, "whose document it was");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

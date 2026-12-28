@@ -1053,6 +1053,12 @@ async fn chosen_mls(st: &AppState, of: &str) -> Result<Vec<Uuid>, String> {
     }
 }
 
+/// Whose document it is.
+async fn client_of(conn: &mut pipeline::Conn, document: Uuid) -> Result<Option<Uuid>, String> {
+    let client = sqlx::query_scalar("SELECT client_id FROM documents WHERE id = $1").bind(document);
+    client.fetch_optional(conn).await.map_err(text)
+}
+
 /// Now, whatever its next attempt was; also one that its access point has refused.
 async fn mls_send(st: &AppState, of: &str, actor: &str) -> Result<Vec<Uuid>, String> {
     let chosen = chosen_mls(st, of).await?;
@@ -1064,7 +1070,8 @@ async fn mls_send(st: &AppState, of: &str, actor: &str) -> Result<Vec<Uuid>, Str
             let note = "status message (MLS) queued again by the operator";
             pipeline::record_event_in(&mut tx, st, *id, "note", Some(note)).await.map_err(text)?;
         }
-        commit(st, tx, actor, None, "mls.send", &id.to_string(), json!({ "given": of })).await?;
+        let client = client_of(&mut tx, *id).await?;
+        commit(st, tx, actor, client, "mls.send", &id.to_string(), json!({ "given": of })).await?;
     }
     Ok(chosen)
 }
@@ -1084,7 +1091,8 @@ async fn mls_end(st: &AppState, of: &str, reason: &str, actor: &str) -> Result<V
         }
         let note = format!("status message (MLS) ended by the operator: {reason}");
         pipeline::record_event_in(&mut tx, st, id, "note", Some(&note)).await.map_err(text)?;
-        commit(st, tx, actor, None, "mls.end", &id.to_string(), json!({ "given": of, "reason": reason })).await?;
+        let client = client_of(&mut tx, id).await?;
+        commit(st, tx, actor, client, "mls.end", &id.to_string(), json!({ "given": of, "reason": reason })).await?;
         ended.push(id);
     }
     Ok(ended)

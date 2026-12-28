@@ -1106,7 +1106,7 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String], actor: &str) -> Resu
             format!(
                 "{name}\tproduction={prod}\tdisabled={disabled}\tgrants={}\twebhook={}",
                 scopes.join(","),
-                hook.unwrap_or_default()
+                hook.as_deref().map(crate::webhooks::host).unwrap_or_default()
             )
         }
         ("partner-set", [id, what, value]) => {
