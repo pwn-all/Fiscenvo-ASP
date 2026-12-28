@@ -102,7 +102,7 @@ Ordered by duty in force, public specification, and what can be proven without a
 | Date | What |
 | ---- | ---- |
 | 2027-02-22 | BIS Billing 3.1.0 and NLCIUS 2.0.3.14 mandatory |
-| 2027-02-28 | Message Level Status: every access point receives it |
+| 2027-02-28 | Message Level Status: every access point receives it, and every provider has passed the Testbed's MLS suite ([TESTBED.md](TESTBED.md#the-mls-suite-due-by-28-february-2027)) |
 | 2027-03-08 | PINT A-NZ 1.1.4, PINT EU 1.1.2, PINT JP 1.2.0, PINT MY 1.3.2, PINT SG 1.5.0 mandatory |
 | 2027-03-31 | Message Level Status: sending mandatory; Message Level Response ends 2027-05-01 |
 | 2027-07-31 | XRechnung 3.0 stays in force at least until then; 4.0 is a draft |

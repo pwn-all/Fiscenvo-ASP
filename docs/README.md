@@ -50,6 +50,7 @@ quick start; the API reference is [openapi.yaml](openapi.yaml).
 | [RELEASES.md](RELEASES.md) | Published images and Linux archives, verifying `SHA256SUMS` and container signatures with `cosign`, version policy, release notes |
 | [DEPLOYMENT.md](DEPLOYMENT.md) | The services and how each scales, docker compose profiles, Kubernetes, KEDA, PgBouncer, the database, CI checks |
 | [OPERATIONS.md](OPERATIONS.md) | The runbook: first start, participant verification, Peppol onboarding, certificate and key rotation, backups, retention, monitoring, incidents |
+| [TESTBED.md](TESTBED.md) | Passing the Peppol Testbed: certificate, settings, each test case with its command and its evidence, the reporting and MLS suites, large files, what only the Testbed sees |
 | [CONFIGURATION.md](CONFIGURATION.md) | Every environment variable: meaning, format, who issues it (OpenPeppol, the tax authorities) and how to verify it; the countries and the eDelivery partner file |
 
 ## Security

@@ -23,6 +23,7 @@ pub const USAGE: &str = "usage: (and the partner and account commands below)
   fiscenvo-asp participant-migrate-in <participant-id> <key-file>   (after verifying the TIN)
   fiscenvo-asp participant-migrate-finish <participant-id> <new-smp-url>   (old SMP after DNS cutover)
   fiscenvo-asp report-preview <YYYY-MM>   (prints that month's Peppol TSR and EUSR without sending them)
+  fiscenvo-asp testbed-send <file> [evidence directory] [instance identifier]   (test stage only: sends an envelope of the Peppol Testbed, or a ZIP of them, byte for byte, or a TSR or EUSR in the monthly job's envelope, and keeps the evidence, docs/TESTBED.md)
   fiscenvo-asp document-retry <document-id> [--confirm-c5-missing]   (retries a failed send/report/withdraw, resubmits a C5-rejected TDD as TDT-006=R, reconciles a pending receipt, or with --confirm-c5-missing retries an overdue missing-C5-MLS TDD after status reconciliation)
   fiscenvo-asp country [code]    (what COUNTRY=<code> sets, what you have to obtain, what this release does not do)
   fiscenvo-asp rules-import <file.jar>   (validation rules from a file, for `migrate` without internet access)
@@ -64,6 +65,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
                 | "participant-tax-id"
                 | "participants-republish"
                 | "report-preview"
+                | "testbed-send"
                 | "rules-import"
                 | "document-retry"
                 | "sml-smp-register"
@@ -79,13 +81,13 @@ pub async fn run(args: &[String]) -> Result<(), String> {
     {
         return Err(format!("{USAGE}{}", crate::partner::CLI_USAGE));
     }
-    // Operator commands never need the access point's private key; `serve` runs everything; only `migrate` (and
-    // `serve`) change the schema.
+    // Two operator commands need the access point's private key; `serve` runs everything; only `migrate` (and `serve`)
+    // change the schema.
     let service = match cmd {
         "serve" => Service::All,
         "migrate" => Service::Migrate,
-        // Oman's SMP knows us by the access point's certificate.
-        "participants-republish" => Service::Worker,
+        // Oman's SMP knows us by the access point's certificate, and its key signs what is sent.
+        "participants-republish" | "testbed-send" => Service::Worker,
         _ => Service::Cli,
     };
     let cfg = Config::from_env_for(service).map_err(|e| e.to_string())?;
@@ -122,6 +124,10 @@ pub async fn command(st: &AppState, cmd: &str, args: &[String]) -> Result<(), St
             let (tsr, eusr) = crate::peppol_reporting::build(st, period).await?;
             println!("{tsr}\n{eusr}");
             Ok(())
+        }
+        ("testbed-send", [file, rest @ ..]) if rest.len() < 3 => {
+            let dir = rest.first().map_or("testbed-evidence", String::as_str);
+            crate::testbed::send(st, file, dir, rest.get(1).map(String::as_str)).await
         }
         ("document-retry", [_]) | ("document-retry", [_, _]) => {
             let (id_str, confirm_c5_missing) = match args {

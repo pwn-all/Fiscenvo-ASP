@@ -213,9 +213,9 @@ and the threat-by-threat map in [SECURITY-TESTS.md](SECURITY-TESTS.md). Beyond t
   mutual TLS, DNS): see "Open questions" 6.
 
 Not covered yet, needed before production (see "Open questions"): the Peppol Testbed suites with a Peppol test
-certificate; the SML client against the live SMK/SML (needs the operator's Peppol SMP certificate); the tax authorities
-themselves (corner 5, MyInvois, IRAS, Oman's SMP), for which the tests have stand-ins
-([ROADMAP.md](ROADMAP.md#open-questions)).
+certificate ([TESTBED.md](TESTBED.md) says how to run them); the SML client against the live SMK/SML (needs the
+operator's Peppol SMP certificate); the tax authorities themselves (corner 5, MyInvois, IRAS, Oman's SMP), for which the
+tests have stand-ins ([ROADMAP.md](ROADMAP.md#open-questions)).
 
 ## PINT AE versions
 

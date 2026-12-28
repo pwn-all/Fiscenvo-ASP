@@ -2,9 +2,9 @@
 
 What `COUNTRY` presets, what the operator has to obtain, and what this release does not do. Written from
 `asp::country`; `fiscenvo-asp country <code>` prints the same. The plan for the rest is [ROADMAP.md](ROADMAP.md), the
-settings are in [CONFIGURATION.md](CONFIGURATION.md#country).
+settings are in [CONFIGURATION.md](CONFIGURATION.md#country), the way through the Testbed is [TESTBED.md](TESTBED.md).
 
-Everywhere: OpenPeppol membership, a service provider agreement with the country's Peppol authority, the OpenPeppol testbed, production certificates, and ISO/IEC 27001 or a recognised equivalent (from 2027-01-01 before the first production certificate, for everyone by 2027-10-01).
+Everywhere: OpenPeppol membership, a service provider agreement with the country's Peppol authority, the OpenPeppol testbed (docs/TESTBED.md), production certificates, and ISO/IEC 27001 or a recognised equivalent (from 2027-01-01 before the first production certificate, for everyone by 2027-10-01).
 
 ## United Arab Emirates (`AE`)
 

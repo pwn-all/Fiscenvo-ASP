@@ -69,7 +69,7 @@ Paths are paths inside the container. "Test" and "production" refer to `PEPPOL_S
 | `PEPPOL_STAGE` | Network | `test` or `production`; **required** (a forgotten variable must not mean "test stage") | Production enforces: CA files set, revocation on, reports on and the corner 5 of each tax authority set (with `pint-ae`, `pint-om` and `COUNTRY=SK`), https AP URL, no static directory, SML registration configured (worker; see `SML_SMP_ID`), private keys not world-readable, no test-stage flags. | Start-up refuses inconsistent settings with a message naming the variable. |
 | `PEPPOL_AP_CERT_PATH` | Our AP certificate, then its chain | PEM; the certificate's CN is our seat ID and the AS4 PartyId | Test certificate from the Peppol test CA; production from the production CA. | `openssl x509 -in FILE -noout -subject -issuer -dates`; CN must match `P[A-Z]{2}[0-9]{6}`. |
 | `PEPPOL_AP_KEY_PATH` | Its private key | unencrypted PKCS#8 PEM. From a `.p12`: `openssl pkcs12 -in ap.p12 -nocerts -nodes \| openssl pkcs8 -topk8 -nocrypt -out ap.key` | Mount read-only, owner-only: production refuses to start when every user can read it. | Start-up checks the key matches the certificate. |
-| `AP_PUBLIC_URL` | Our AS4 endpoint as published in our SMP | `https://ap.example.ae/as4` (port 443); no credentials, query or fragment | Must be https in production. | It appears in our SignedServiceMetadata; the Testbed's receiving tests post to it. |
+| `AP_PUBLIC_URL` | Our AS4 endpoint as published in our SMP | `https://ap.example.ae/as4` (port 443); no credentials, query or fragment | Must be https in production. | It appears in our SignedServiceMetadata; the Testbed's receiving tests post to it ([TESTBED.md](TESTBED.md)). |
 | `AP_MESSAGE_DOMAIN` | Right-hand side of ebMS message ids | default: lowercased host of `AP_PUBLIC_URL` (an IPv6 address in brackets); when upgrading with in-flight jobs from a mixed-case `AP_PUBLIC_URL` host, set `AP_MESSAGE_DOMAIN` explicitly to the previous spelling until those jobs drain so retry MessageIds do not change | – | – |
 | `PEPPOL_SPID` | Our Service Provider ID (scheme `0242`) for MLS and the TDD representative | default: the digits of the certificate CN (`PAE000123` → `000123`) | – | `GET $SMP_PUBLIC_URL/iso6523-actorid-upis%3A%3A0242%3A<spid>` lists the MLS document type. |
 | `PEPPOL_AP_TRUST_ROOTS_PATH` | The Peppol **Access Point CA** certificate(s) other APs' certificates must chain to | PEM. Put the AP CA (G3) here, **not** the root, so that SMP certificates are not accepted as AP certificates. | Test AP CA vs production AP CA. Required in production; in the test stage required unless `PEPPOL_TRUST_ANY=true`. | `fiscenvo-asp migrate`; a message signed by a non-Peppol certificate is refused with `EBMS:0101`. |
@@ -139,7 +139,7 @@ the FTA provides them.
 
 | Variable | Meaning | Format and default | How to verify |
 | -------- | ------- | ------------------ | ------------- |
-| `PEPPOL_REPORTING_RECEIVER` | Where the monthly TSR and EUSR go | default `9925:be0848934496` (OpenPeppol) | `fiscenvo-asp report-preview YYYY-MM`; `peppol_reports.sent_at`. |
+| `PEPPOL_REPORTING_RECEIVER` | Where the monthly TSR and EUSR go, and those that `testbed-send` sends ([TESTBED.md](TESTBED.md#the-reporting-suite)) | default `9925:be0848934496` (OpenPeppol) | `fiscenvo-asp report-preview YYYY-MM`; `peppol_reports.sent_at`. |
 | `VALIDATOR_URL` | Optional second validation stage for PINT AE with the official XSD and Schematron (docs/ARCHITECTURE.md, "Validation"); for every other specification it takes the place of the rules in the process ("Country" below). The operator's own service, so it may be on a private network | an http(s) URL without credentials (checked at start); `POST` XML with `?pint=<PINT AE release>` → `{"errors":[{"rule","severity","message"}]}` (answer at most 4 MiB). When it cannot answer, submissions get `503` and inbound messages HTTP 503 (the sender retries): an outage never rejects a document. | A known-bad document is rejected with the official rule id. |
 | `ALLOW_PRIVATE_NETWORK` | Let outbound calls (AS4, SMP, CRL, SML, webhooks) reach loopback and private addresses, and webhooks use http | `true` only in the test stage (refused in production); default `false`: every outbound call to an address someone else chose must resolve to public addresses only (checked at connection time, so DNS rebinding does not help). With `true`, SML NAPTR records may also point at plain-http SMPs. For development stacks where peers run on a private network. | `GET /v1/lookup` for an SMP that publishes a private endpoint answers "not a public address". |
 
@@ -286,10 +286,10 @@ that is set but not used is never read, so give each service only its own):
 | `ARCHIVE_KEYS` | yes | yes | – | yes | – | yes |
 | `API_KEY_PEPPER` | yes | – | – | – | – | yes |
 | `S3_*` (with `BLOB_STORE=s3`) | yes | yes | – | yes | yes (the bucket) | yes |
-| `PEPPOL_AP_KEY_PATH` | – | yes | – | yes | – | `serve`, `participants-republish` |
+| `PEPPOL_AP_KEY_PATH` | – | yes | – | yes | – | `serve`, `participants-republish`, `testbed-send` |
 | `SMP_KEY_PATH`, `SMP_CERT_PATH` | – | – | yes | yes | – | yes |
-| `MYINVOIS_CLIENT_SECRET`, `MYINVOIS_KEY_PATH`, `MYINVOIS_CERT_PATH`, `IRAS_API_KEY` | – | – | – | yes | – | `serve`, `participants-republish` |
-| `own_key_path`, `own_cert_path` of an eDelivery partner | – | yes | – | yes | – | `serve`, `participants-republish` |
+| `MYINVOIS_CLIENT_SECRET`, `MYINVOIS_KEY_PATH`, `MYINVOIS_CERT_PATH`, `IRAS_API_KEY` | – | – | – | yes | – | `serve`, `participants-republish`, `testbed-send` |
+| `own_key_path`, `own_cert_path` of an eDelivery partner | – | yes | – | yes | – | `serve`, `participants-republish`, `testbed-send` |
 
 Outbound HTTP never uses a proxy from `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` (a proxy resolves host names itself,
 past the public-address check); give the services direct egress (Kubernetes: the network policies).
