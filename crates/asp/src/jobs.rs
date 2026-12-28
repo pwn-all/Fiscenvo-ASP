@@ -692,13 +692,15 @@ async fn not_arrived(st: &AppState, job: &Job, (first, attempts): (time::OffsetD
     if !matches!(job.kind.as_str(), "mls" | "report" | "report_withdraw" | "iras") {
         return;
     }
-    // (An MLS has no id yet as long as its receiver was not found.)
+    // (An MLS has no id yet as long as its receiver was not found. The document may be back at an earlier attempt by now:
+    // `pipeline::settled_in`.)
     let ids: Result<(String, Option<String>, Option<String>), sqlx::Error> = sqlx::query_as(
         "SELECT sbdh_instance_id,
-                CASE $2 WHEN 'mls' THEN mls_instance_id WHEN 'report' THEN tdd_instance_id
-                        WHEN 'report_withdraw' THEN tdd_withdraw_instance_id END,
+                CASE $2 WHEN 'mls' THEN mls_instance_id
+                        ELSE (SELECT instance_id FROM tdd_attempts a WHERE a.document_id = d.id AND (a.kind = 'W') = ($2 = 'report_withdraw')
+                               ORDER BY attempt_no DESC LIMIT 1) END,
                 CASE $2 WHEN 'mls' THEN peer_ap END
-           FROM documents WHERE id = $1",
+           FROM documents d WHERE id = $1",
     )
     .bind(job.ref_id)
     .bind(&job.kind)
@@ -1695,7 +1697,8 @@ async fn not_repeated(st: &AppState, job: &Job) -> Outcome {
         let mut tx = st.db.begin().await?;
         fence_done(&mut tx, job).await?;
         let open: bool = sqlx::query_scalar(
-            "SELECT fta_state = 'pending' AND NOT mls_rejected AND state <> 'rejected' FROM documents WHERE id = $1 FOR UPDATE",
+            "SELECT fta_state = 'pending' AND NOT mls_rejected AND NOT (direction = 'outbound' AND state = 'rejected')
+               FROM documents WHERE id = $1 FOR UPDATE",
         )
         .bind(job.ref_id)
         .fetch_one(&mut *tx)
@@ -2135,6 +2138,8 @@ struct AtCorner5 {
     withdrawing: bool,
     /// Corner 5's access point has signed for it, and that is still to be recorded with the document.
     signed_for: bool,
+    /// Corner 5 has accepted another attempt at the withdrawal than the present one.
+    taken_back: bool,
     withdrawn: bool,
     report_open: bool,
 }
@@ -2143,9 +2148,9 @@ impl AtCorner5 {
     /// Why the withdrawal in progress is not sent, if there is nothing for it to take back. Not a report that corner 5 has
     /// refused (UAE SA 1.0.5, table 16.3 row 6), unless it stands for an earlier document's as well (Slovakia).
     fn nothing_to_withdraw(&self) -> Option<&'static str> {
-        if self.signed_for || self.withdrawn && self.withdrawing {
+        if self.signed_for || self.withdrawn && self.withdrawing && !self.taken_back {
             None
-        } else if self.withdrawn {
+        } else if self.withdrawn || self.taken_back {
             Some("corner 5 has taken it back already")
         } else if self.refused {
             Some(
@@ -2184,6 +2189,8 @@ async fn at_corner_5(conn: &mut Conn, id: Uuid) -> Result<AtCorner5, sqlx::Error
                 tdd_withdraw_peer_ap IS NOT NULL OR tdd_withdraw_dispatched_at IS NOT NULL AS withdrawing,
                 EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = d.id AND transmission =
                             CASE tdd_withdraw_attempt WHEN 0 THEN 'tdd-w' ELSE 'tdd-w-' || tdd_withdraw_attempt END) AS signed_for,
+                EXISTS (SELECT 1 FROM tdd_attempts a WHERE a.document_id = d.id AND a.report_no = d.tdd_report_no AND a.kind = 'W'
+                            AND a.mls_code <> 'RE' AND a.instance_id IS DISTINCT FROM d.tdd_withdraw_instance_id) AS taken_back,
                 fta_state = 'withdrawn' AS withdrawn,
                 EXISTS (SELECT 1 FROM jobs WHERE kind = 'report' AND ref_id = d.id AND done_at IS NULL) AS report_open
            FROM documents d WHERE id = $1"
@@ -2274,8 +2281,12 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
         }
         let Some(why) = c5.nothing_to_withdraw() else { return Ok(None) };
         fence_done(&mut tx, job).await?;
-        // (Withdrawn: corner 5 has answered an earlier attempt at it after all.)
-        if !c5.withdrawn {
+        if c5.withdrawn || c5.taken_back {
+            // Corner 5 has accepted an earlier attempt at it after all. (`ap::on_mls` writes that down, release 2.0.0 did not when
+            // corner 5 had refused a later one before.)
+            pipeline::withdrawal_settled_in(&mut tx, id).await?;
+            pipeline::transition_in(&mut tx, st, id, None, Some("withdrawn"), Some(why)).await?;
+        } else {
             sqlx::query("UPDATE documents SET tdd_withdraw_requested_at = NULL WHERE id = $1")
                 .bind(id)
                 .execute(&mut *tx)

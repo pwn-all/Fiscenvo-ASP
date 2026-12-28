@@ -121,7 +121,8 @@ sale that the buyer never got:
   reported, and no number is taken. Submit the document with the endpoint that the authority has for such a buyer (the message
   names it, if your service provider takes it): then the sale is only reported, and you give the buyer the document yourself. `GET /v1/lookup` asks beforehand.
   `422 receiver_unreachable` is another matter: the buyer is registered for the document, but with an entry that cannot be used.
-  Their provider has to mend it; submit the document again then. In
+  Their provider has to mend it; submit the document again then. (A certificate in that entry that has expired or was revoked is no
+  reason to refuse the document: it waits for the new one.) In
   Slovakia the buyer's own identifier stays, and the document is only reported ([below](#oman-and-slovakia-reports-and-corrections)).
 * **The buyer's access point does not answer.** The document is tried for three days (`state` `validated`, `fta_state` as the
   authority has answered), then it is `failed` and its report is withdrawn (`fta_state` `withdrawn`, or `not_required` when the

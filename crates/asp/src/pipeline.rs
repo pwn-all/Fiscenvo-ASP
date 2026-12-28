@@ -884,7 +884,7 @@ pub(crate) async fn answer_in(conn: &mut Conn, id: Uuid) -> Result<Option<(Strin
 }
 
 /// [`answer_in`]. The evidence of the report is then that of the attempt which the answer is about, unless the present one has a
-/// receipt of its own or a worker is about to get it.
+/// receipt of its own, perhaps still to be recorded, or a worker is about to get it.
 pub(crate) async fn settled_in(conn: &mut Conn, id: Uuid) -> Result<Option<String>, sqlx::Error> {
     let Some((code, about)) = answer_in(conn, id).await? else { return Ok(None) };
     sqlx::query(
@@ -894,7 +894,9 @@ pub(crate) async fn settled_in(conn: &mut Conn, id: Uuid) -> Result<Option<Strin
            FROM tdd_attempts a
           WHERE d.id = $1 AND a.document_id = d.id AND a.instance_id = $2 AND a.receipt IS NOT NULL
             AND (d.tdd_peer_ap IS NULL OR d.tdd_receipt IS NULL
-                 AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'report' AND ref_id = d.id AND done_at IS NULL AND locked_until IS NOT NULL))",
+                 AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'report' AND ref_id = d.id AND done_at IS NULL AND locked_until IS NOT NULL)
+                 AND NOT EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = d.id AND transmission =
+                                     CASE d.tdd_attempt WHEN 0 THEN 'tdd' ELSE 'tdd-r-' || d.tdd_attempt END))",
     )
     .bind(id)
     .bind(about)
@@ -911,7 +913,9 @@ pub(crate) async fn withdrawal_settled_in(conn: &mut Conn, id: Uuid) -> Result<(
               WHERE d.id = $1 AND a.kind = 'W' AND a.mls_code <> 'RE' AND a.receipt IS NOT NULL
                 AND (d.tdd_withdraw_peer_ap IS NULL OR d.tdd_withdraw_receipt IS NULL
                      AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'report_withdraw' AND ref_id = d.id AND done_at IS NULL
-                                                          AND locked_until IS NOT NULL))
+                                                          AND locked_until IS NOT NULL)
+                     AND NOT EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = d.id AND transmission =
+                                         CASE d.tdd_withdraw_attempt WHEN 0 THEN 'tdd-w' ELSE 'tdd-w-' || d.tdd_withdraw_attempt END))
               ORDER BY a.attempt_no DESC LIMIT 1
          )
          UPDATE documents SET tdd_withdraw = a.xml, tdd_withdraw_instance_id = a.instance_id, tdd_withdraw_receipt = a.receipt,
@@ -960,7 +964,8 @@ pub(crate) async fn answered_in(
 
 /// The report about a document that had been given up (`undelivered`, its row locked) counts again, as corner 5 has answered
 /// it by now: its withdrawal has not gone out or was refused, or it stood anyway. Nothing changes while corner 5 has the
-/// withdrawal or may get it: also one that a worker has in hand goes out. True when the report itself is still to go out.
+/// withdrawal or may get it: also one that a worker has in hand goes out; nor while its receipt is still to be recorded. True when
+/// the report itself is still to go out.
 async fn keep_report_in(conn: &mut Conn, st: &AppState, id: Uuid) -> Result<bool, sqlx::Error> {
     let report: Option<(String, bool, bool)> = sqlx::query_as(concat!(
         "SELECT d.fta_state, d.tdd_receipt IS NOT NULL, d.fta_mls_rejected FROM documents d
@@ -969,7 +974,10 @@ async fn keep_report_in(conn: &mut Conn, st: &AppState, id: Uuid) -> Result<bool
                              WHERE a.document_id = d.id AND a.kind = 'W' AND a.report_no = d.tdd_report_no
                                AND a.dispatched_at IS NOT NULL AND a.mls_code IS DISTINCT FROM 'RE' AND NOT ",
         refused_at_the_door!(),
-        ")"
+        ")
+            AND (d.tdd_withdraw_receipt IS NOT NULL
+                 OR NOT EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = d.id AND transmission =
+                                    CASE d.tdd_withdraw_attempt WHEN 0 THEN 'tdd-w' ELSE 'tdd-w-' || d.tdd_withdraw_attempt END))"
     ))
     .bind(id)
     .fetch_optional(&mut *conn)

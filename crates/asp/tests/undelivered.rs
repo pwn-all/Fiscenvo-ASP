@@ -1171,6 +1171,78 @@ async fn an_answer_that_the_release_before_left_aside_counts() {
     w.reaches(&id, "sent", "accepted").await;
     w.has_evidence(&id, "tdd", &first).await;
     assert_eq!(w.reported(&id).await.0, "SS");
+
+    // The same of a withdrawal.
+    w.verdict(Some(Code::Accepted));
+    let id = w.given_up("AE", 2, "accepted").await;
+    w.verdict(None);
+    w.reaches(&id, "failed", "reported").await;
+    let first = w.instance(&id, "tdd_withdraw_instance_id").await;
+    w.retry_unanswered(&id).await.unwrap();
+    w.reaches(&id, "failed", "reported").await;
+    w.answer(&id, "tdd_withdraw_instance_id", &w.env.c5, Code::Rejected).await;
+    w.sql("UPDATE tdd_attempts SET mls_code = 'AP' WHERE document_id = $1 AND kind = 'W' AND attempt_no = 0", &id)
+        .await;
+    assert_eq!(w.env.doc(&w.key, &id).await["fta_state"], "rejected");
+    w.retry(&id).await.unwrap();
+    w.reaches(&id, "failed", "withdrawn").await;
+    w.has_evidence(&id, "tdd_withdraw", &first).await;
+    assert_eq!(w.reported(&id).await.0, "SWW");
+}
+
+/// Corner 5's access point has signed for a repeat, and a worker still has to write that down (the object store was away) when
+/// corner 5 answers the attempt before, or refuses a withdrawal: nothing of it is lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_receipt_that_is_still_to_be_recorded_is_kept() {
+    let w = need_db!(world("und_unrecorded").await);
+    let unrecorded = async |id: &str| {
+        for statement in [
+            "UPDATE documents SET tdd_receipt = NULL, tdd_sent_at = NULL WHERE id = $1 AND NOT mls_rejected",
+            "UPDATE documents SET tdd_withdraw_receipt = NULL, tdd_withdraw_sent_at = NULL WHERE id = $1 AND mls_rejected",
+            "UPDATE tdd_attempts SET receipt = NULL, sent_at = NULL
+              WHERE id = (SELECT id FROM tdd_attempts WHERE document_id = $1 ORDER BY created_at DESC LIMIT 1)",
+            "UPDATE jobs SET done_at = NULL, attempts = 1, run_at = now() + interval '1 hour'
+              WHERE id = (SELECT max(id) FROM jobs WHERE ref_id = $1 AND kind IN ('report', 'report_withdraw'))",
+        ] {
+            w.sql(statement, id).await;
+        }
+    };
+    let receipts = async |id: &str| {
+        let sql = "SELECT count(receipt) FROM tdd_attempts WHERE document_id = $1::uuid";
+        sqlx::query_scalar::<_, i64>(sql).bind(id).fetch_one(&w.env.st.db).await.unwrap()
+    };
+    for (n, back) in [(1, false), (2, true)] {
+        w.verdict(Some(Code::Accepted));
+        let (id, state, column) = if back {
+            (w.given_up("AE", n, "accepted").await, "failed", "tdd_withdraw_instance_id")
+        } else {
+            w.verdict(None);
+            (w.accepted(&document("AE", n)).await, "sent", "tdd_instance_id")
+        };
+        w.verdict(None);
+        w.reaches(&id, state, "reported").await;
+        let first = w.instance(&id, column).await;
+        w.retry_unanswered(&id).await.unwrap();
+        w.reaches(&id, state, "reported").await;
+        unrecorded(&id).await;
+        w.say(&first, &w.env.c5, Code::Accepted).await;
+        w.rounds().await;
+        assert_eq!(receipts(&id).await, if back { 3 } else { 2 }, "{n}");
+        w.reaches(&id, state, if back { "withdrawn" } else { "accepted" }).await;
+    }
+    // Refused, and then the document goes out again: its first report counts.
+    w.verdict(Some(Code::Accepted));
+    let id = w.given_up("AE", 3, "accepted").await;
+    w.verdict(None);
+    w.reaches(&id, "failed", "reported").await;
+    unrecorded(&id).await;
+    w.answer(&id, "tdd_withdraw_instance_id", &w.env.c5, Code::Rejected).await;
+    w.down(false);
+    w.retry(&id).await.unwrap();
+    w.rounds().await;
+    w.retry(&id).await.unwrap();
+    w.reaches(&id, "sent", "accepted").await;
+    assert_eq!((receipts(&id).await, w.reported(&id).await.0.as_str(), w.arrived(&id).await), (2, "SW", 1));
 }
 
 /// A Slovak document that did not get through, no more than its report, and that a corrected one has replaced.
@@ -1405,6 +1477,17 @@ async fn whatever_happens_the_reports_match_what_has_arrived() {
                CREATE TRIGGER few BEFORE INSERT ON jobs FOR EACH ROW
                    WHEN (NEW.kind IN ('send', 'report', 'report_withdraw')) EXECUTE FUNCTION few()";
     sqlx::raw_sql(few).execute(&w.env.st.db).await.unwrap();
+    // Now and then a receipt cannot be recorded, as when the object store is away.
+    let away = "CREATE TABLE store (away boolean NOT NULL);
+                INSERT INTO store VALUES (false);
+                CREATE FUNCTION away() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN IF (SELECT s.away FROM store s) THEN RAISE 'the store is away'; END IF; RETURN NEW; END $$;
+                CREATE TRIGGER away BEFORE UPDATE OF receipt ON tdd_attempts FOR EACH ROW WHEN (NEW.receipt IS NOT NULL)
+                    EXECUTE FUNCTION away()";
+    sqlx::raw_sql(away).execute(&w.env.st.db).await.unwrap();
+    let store = async |away: bool| {
+        sqlx::query("UPDATE store SET away = $1").bind(away).execute(&w.env.st.db).await.unwrap();
+    };
     /// The latest document of a number: what its receiver has said, and how often it had arrived when it was cancelled.
     struct Sent {
         id: String,
@@ -1472,6 +1555,7 @@ async fn whatever_happens_the_reports_match_what_has_arrived() {
             // Its status message is here before its receipt.
             w.env.c5.delay_ms.store(if roll(4) == 0 { 500 } else { 0 }, Relaxed);
             w.c5_busy(roll(3) == 0).await;
+            store(roll(5) == 0).await;
             w.verdict(match roll(8) {
                 0 => Some(Code::Rejected),
                 1..=4 => None,
@@ -1521,6 +1605,7 @@ async fn whatever_happens_the_reports_match_what_has_arrived() {
     w.env.c5.refuse.store(false, Relaxed);
     w.env.c5.delay_ms.store(0, Relaxed);
     w.c5_busy(false).await;
+    store(false).await;
     w.verdict(Some(Code::Accepted));
     let open = "SELECT count(*) FROM jobs WHERE done_at IS NULL AND kind NOT IN ('mls', 'webhook')";
     let refused = "SELECT id FROM documents WHERE fta_state IN ('rejected', 'failed')

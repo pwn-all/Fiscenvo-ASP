@@ -998,6 +998,13 @@ async fn an_unanswered_report_goes_again_as_it_was_and_either_answer_counts() {
         assert_eq!(env.as4_send(&env.c5.creds, &h, &mls, &new_message_id()).await.0, 200);
         assert_eq!(env.doc(key, id).await["fta_state"], "accepted", "{kind}");
         assert_eq!(env.count(&format!("SELECT count(*) FROM tdd_attempts WHERE document_id = '{id}'")).await, 3);
+        // Release 2.0.0 left it aside when corner 5 had refused a later one: the retry finds it, and sends nothing.
+        let left = "UPDATE documents SET fta_state = 'rejected', fta_mls_rejected = true WHERE id = $1::uuid";
+        sqlx::query(left).bind(id).execute(&env.st.db).await.unwrap();
+        fiscenvo_asp::cli::command(&env.st, "document-retry", std::slice::from_ref(id)).await.unwrap();
+        env.until("accepted", async || env.doc(key, id).await["fta_state"] == "accepted").await;
+        let sent = "SELECT count(*) FROM tdd_attempts WHERE dispatched_at IS NOT NULL AND document_id =";
+        assert_eq!(env.count(&format!("{sent} '{id}'")).await, 3, "{kind}");
     }
 }
 

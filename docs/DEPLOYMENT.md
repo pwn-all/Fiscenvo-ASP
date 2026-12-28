@@ -23,7 +23,8 @@ and on any inconsistent setting.
 ## Upgrades
 
 A rolling upgrade: run `migrate` (migrations only add; the previous release keeps working on the new schema), then
-roll the services in any order (CI does it under load from the last release, and back: `make upgrade-test`). Migrations from 0009 on apply to a live database without long strong locks: one that
+roll the services in any order (CI does it under load from the last release, and back: `make upgrade-test`), unless the release says
+otherwise in [RELEASES.md](RELEASES.md): 2.0.1 wants the workers of 2.0.0 stopped first, and `migrate` once more in the end. Migrations from 0009 on apply to a live database without long strong locks: one that
 runs in a transaction sets `lock_timeout` (a migration that would queue behind a long transaction fails and is run again,
 instead of blocking every query) and adds foreign keys `NOT VALID` first; indexes on existing tables are built `CONCURRENTLY`,
 in files of their own without a transaction;
