@@ -107,7 +107,7 @@ It implements no cryptographic primitive and no certificate arithmetic; those co
   message we sent.
 * **Resource limits.** Body size limits on every listener; concurrent requests and time per request limited per
   listener; the SOAP envelope at most 1 MiB and 10 000 nodes, SMP answers 1 MiB and 50 000 nodes, documents 1 000 000
-  nodes, each with as many attributes in all; a document's codes and identifiers 4 096 bytes; XML depth 128, 256
+  nodes, an attribute being one too; a document's codes and identifiers 4 096 bytes; XML depth 128, 256
   attributes per element, 256 namespace declarations per document, namespace URIs at most
   512 bytes (shared, not copied per element); canonicalisation linear in the document; at most 18 references and 32
   PrefixList entries per signature; the signature value is checked *before* any referenced content is digested;

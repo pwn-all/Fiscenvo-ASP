@@ -121,9 +121,9 @@ async fn receive(st: AppState, partner: Option<Arc<Partner>>, ct: String, body: 
     let rt = tokio::runtime::Handle::current();
     let limits = Limits { max_payload: st.cfg.max_document_bytes, max_ratio: 1000 };
     let started = std::time::Instant::now();
-    // Verification, decryption and parsing are CPU work; the trust check may fetch a CRL (blocking on the
-    // runtime from this blocking thread is allowed).
-    let result = tokio::task::spawn_blocking(move || {
+    // Verification and decryption are CPU work; the trust check may fetch a CRL (blocking on the runtime from this
+    // blocking thread is allowed).
+    let received = tokio::task::spawn_blocking(move || {
         let crl_unavailable = std::cell::Cell::new(false);
         // The reason stays in our log; the sender only learns that the certificate is not trusted.
         let trust = |c: &Cert| {
@@ -140,20 +140,32 @@ async fn receive(st: AppState, partner: Option<Arc<Partner>>, ct: String, body: 
             }
             None => Ok(()),
         };
-        let inbound = match &partner2 {
+        match &partner2 {
             Some(p) => as4::receive_in(&p.pmode, &ct, &body, &our2, &pinned, limits),
             None => as4::receive(&ct, &body, &our2, &trust, limits),
         }
-        .map_err(|r| (r, crl_unavailable.get()))?;
-        let parsed = std::str::from_utf8(&inbound.sbd)
-            .map_err(|_| "the payload is not UTF-8 XML".to_string())
-            .and_then(|sbd| match &partner2 {
-                Some(_) => edelivery::unwrap(&inbound.meta, sbd),
-                None => sbdh::parse(sbd).map_err(|e| e.0),
-            });
-        Ok((inbound, parsed))
+        .map_err(|r| (r, crl_unavailable.get()))
     })
     .await;
+    let from_partner = partner.is_some();
+    let result = match received {
+        // Read in turns, as it is checked: a large document takes many times its size meanwhile.
+        Ok(Ok(mut inbound)) => {
+            let read = move || {
+                let sbd = std::mem::take(&mut inbound.sbd);
+                let parsed = std::str::from_utf8(&sbd)
+                    .map_err(|_| "the payload is not UTF-8 XML".to_string())
+                    .and_then(|sbd| match from_partner {
+                        true => edelivery::unwrap(&inbound.meta, sbd),
+                        false => sbdh::parse(sbd).map_err(|e| e.0),
+                    });
+                (inbound, parsed)
+            };
+            st.compute(read).await.map(Ok)
+        }
+        Ok(Err(refused)) => Ok(Err(refused)),
+        Err(e) => Err(e.to_string()),
+    };
     st.metrics.as4_receive_latency.observe(started.elapsed().as_secs_f64());
     let (inbound, parsed) = match result {
         Ok(Ok(v)) => v,

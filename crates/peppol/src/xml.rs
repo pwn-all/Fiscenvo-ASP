@@ -6,7 +6,7 @@
 //!
 //! Refused outright: DOCTYPE (so no external entities and no entity expansion), processing instructions after
 //! the XML declaration, any encoding but UTF-8, undeclared prefixes, duplicate attributes, characters outside
-//! the XML `Char` production, nesting deeper than [`MAX_DEPTH`] and more than [`MAX_NODES`] nodes or attributes.
+//! the XML `Char` production, nesting deeper than [`MAX_DEPTH`] and more than [`MAX_NODES`] nodes.
 
 use std::sync::Arc;
 
@@ -22,10 +22,10 @@ const MAX_ATTRS: usize = 256;
 /// handful of short URIs).
 pub const MAX_NS_DECLS: usize = 256;
 pub const MAX_NS_LEN: usize = 512;
-/// Nodes (elements and text runs) per document. A node costs about 200 bytes against 4 bytes of input
+/// Nodes (elements, their attributes and text runs) per document. Each costs about 200 bytes against 4 bytes of input
 /// (`<a/>`), so the count, not the input size, bounds memory. A million covers an invoice of 10 MB, as the Peppol
-/// Testbed sends and hands out one, also when it is indented (the blanks between two elements are a node: 500 000 to
-/// 810 000 of them); envelopes and SMP answers use far lower limits ([`Document::parse_limited`]).
+/// Testbed sends and hands out one, also when it is indented (the blanks between two elements are a node: up to
+/// 870 000 in all); envelopes and SMP answers use far lower limits ([`Document::parse_limited`]).
 pub const MAX_NODES: usize = 1_000_000;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -188,7 +188,7 @@ impl Document {
     }
 
     /// [`Document::parse`] with a lower node limit, for inputs whose shape is known to be small.
-    pub fn parse_limited(input: &str, max_nodes: usize) -> Result<Document, XmlError> {
+    pub fn parse_limited(input: &str, mut max_nodes: usize) -> Result<Document, XmlError> {
         // More start tags than the node budget are refused after one scan of the text, before any node is built
         // (a flood of empty elements would otherwise cost max_nodes allocations first).
         if start_tags(input) > max_nodes {
@@ -211,7 +211,6 @@ impl Document {
         let mut root = None;
         let mut seen_markup = false;
         let mut decls_total = 0usize;
-        let mut attrs_total = 0usize;
         loop {
             let start = reader.buffer_position() as usize + offset;
             let ev = reader.read_event().map_err(|e| capped(format!("{e} at byte {}", reader.error_position())))?;
@@ -278,11 +277,8 @@ impl Document {
                     if decls_total > MAX_NS_DECLS {
                         return err("too many namespace declarations");
                     }
-                    // An attribute costs as much as a node.
-                    attrs_total += raw_attrs.len();
-                    if attrs_total > max_nodes {
-                        return err("too many attributes");
-                    }
+                    // An attribute costs as much as a node, and takes the room of one.
+                    max_nodes = max_nodes.saturating_sub(raw_attrs.len());
                     let id = nodes.len();
                     room(&nodes, max_nodes)?;
                     nodes.push(Node {
@@ -732,10 +728,10 @@ mod tests {
         // Refused by the scan before any node is built; end tags are no nodes and do not count.
         assert!(Document::parse_limited("<r><a></a><a></a></r>", 3).is_ok());
         assert!(Document::parse_limited("<r><a/><a/><a/></r>", 3).is_err());
-        // The attributes of all elements have a budget of their own, as large.
-        assert!(Document::parse_limited("<r><a b='1' c='2'/><a b='1'/></r>", 3).is_ok());
-        let err = Document::parse_limited("<r><a b='1' c='2'/><a b='1' c='2'/></r>", 3).unwrap_err();
-        assert!(err.0.contains("too many attributes"), "{err}");
+        // An attribute costs as much as a node: three elements and three attributes are six.
+        let six = "<r><a b='1' c='2'/><a b='1'/></r>";
+        assert!(Document::parse_limited(six, 6).is_ok());
+        assert!(Document::parse_limited(six, 5).unwrap_err().0.contains("too many nodes"));
     }
 
     #[test]
