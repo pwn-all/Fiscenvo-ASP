@@ -469,11 +469,12 @@ pub(crate) async fn is_accepted(st: &AppState, key: (uuid::Uuid, &str)) -> Resul
         .await
 }
 
-/// Remembers a receiver's signed refusal of the transmission `key` (see migrations 0021 and 0024). Skips
-/// inserting when `peer_acceptances` already holds a verified signed Receipt for `key`.
-async fn record_refusal(st: &AppState, key: (uuid::Uuid, &str)) -> Result<(), sqlx::Error> {
+/// Remembers a receiver's signed refusal of the transmission `key` (see migrations 0021 and 0024), and that this time it was
+/// answered (0048). Skips inserting when `peer_acceptances` already holds a verified signed Receipt for `key`.
+pub(crate) async fn record_refusal(st: &AppState, key: (uuid::Uuid, &str)) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO peer_refusals (ref_id, transmission)
+        "WITH answered AS (UPDATE tdd_attempts SET unanswered = unanswered - 1 WHERE document_id = $1 AND transmission_key = $2)
+         INSERT INTO peer_refusals (ref_id, transmission)
          SELECT $1, $2
           WHERE NOT EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = $1 AND transmission = $2)
          ON CONFLICT (ref_id, transmission) DO NOTHING",

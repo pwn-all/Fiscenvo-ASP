@@ -499,9 +499,12 @@ async fn on_mls(
                     st.wake.notify_one();
                     return Ok(Received::Stored);
                 };
-                let attempt_row: Option<(uuid::Uuid, String, Option<String>, Option<String>, i32)> = sqlx::query_as(
-                    "SELECT id, kind, peer_ap, mls_code, report_no
-                       FROM tdd_attempts
+                #[allow(clippy::type_complexity)]
+                let attempt_row: Option<(uuid::Uuid, String, Option<String>, Option<String>, i32, bool)> = sqlx::query_as(
+                    "SELECT id, kind, peer_ap, mls_code, report_no,
+                            NOT EXISTS (SELECT 1 FROM tdd_attempts b WHERE b.document_id = a.document_id AND b.kind <> 'W'
+                                                                       AND b.attempt_no > a.attempt_no AND b.dispatched_at IS NOT NULL)
+                       FROM tdd_attempts a
                       WHERE document_id = $1 AND instance_id = $2
                       FOR UPDATE",
                 )
@@ -518,14 +521,14 @@ async fn on_mls(
                     !about_document && !about_withdraw && !about_current_tdd && attempt_row.is_some();
                 // An earlier attempt at the present report, or at its withdrawal, that corner 5 had not answered, so that another
                 // one followed. That it has this one settles both. That it has refused it does not: the later one has an answer
-                // of its own to come, unless it repeats this one and has not gone out yet.
+                // of its own to come, unless this one is the last that went out.
                 let accepted = m.code != mls::Code::Rejected;
                 let mut earlier_withdrawal = false;
-                let unanswered = |a: &&(_, _, _, Option<String>, i32)| a.4 == tdd_report_no && a.3.is_none();
-                if about_superseded_tdd && let Some((_, kind, ..)) = attempt_row.as_ref().filter(unanswered) {
+                let unanswered = |a: &&(_, _, _, Option<String>, i32, _)| a.4 == tdd_report_no && a.3.is_none();
+                if about_superseded_tdd && let Some((_, kind, .., last)) = attempt_row.as_ref().filter(unanswered) {
                     if kind == "W" {
                         earlier_withdrawal = true;
-                    } else if accepted || tdd_kind.as_ref() == Some(kind) && tdd_peer_ap.is_none() {
+                    } else if accepted || tdd_kind.is_some() && *last {
                         (about_current_tdd, about_superseded_tdd) = (true, false);
                     }
                 }
@@ -567,7 +570,7 @@ async fn on_mls(
                     );
                     // First authenticated verdict wins per attempt: record any prior verdict before updating.
                     let prior_attempt_mls = attempt_row.as_ref().and_then(|r| r.3.clone());
-                    if let Some((attempt_id, _, _, existing_mls, _)) = &attempt_row
+                    if let Some((attempt_id, _, _, existing_mls, ..)) = &attempt_row
                         && existing_mls.is_none()
                     {
                         let sealed_detail = st.vault.seal(&format!("doc:{id}:tdd_attempt_mls"), detail.as_bytes());
@@ -588,7 +591,8 @@ async fn on_mls(
                             mls::Code::Rejected => Some("failed"),
                         };
                         pipeline::transition_in(&mut tx, st, id, state, None, Some(&detail)).await.map_err(db)?;
-                        if m.code != mls::Code::Rejected && cur_state == "failed" {
+                        // (`rejected`: another document has taken its place since it was cancelled or refused.)
+                        if m.code != mls::Code::Rejected && matches!(cur_state.as_str(), "failed" | "rejected") {
                             let (delivered, owed): (bool, bool) = sqlx::query_as(
                                 "SELECT state = 'delivered', receipt IS NULL
                                         AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'send' AND ref_id = $1 AND done_at IS NULL)
@@ -627,15 +631,7 @@ async fn on_mls(
                         pipeline::record_event_in(&mut tx, st, id, "note", Some(&note)).await.map_err(db)?;
                     } else if earlier_withdrawal {
                         if accepted && cur_fta != "withdrawn" {
-                            if let Some((attempt, ..)) = &attempt_row {
-                                let settled = "UPDATE documents d SET tdd_withdraw = a.xml, tdd_withdraw_instance_id = a.instance_id,
-                                                      tdd_withdraw_receipt = a.receipt, tdd_withdraw_as4_message_id = a.as4_message_id,
-                                                      tdd_withdraw_ref_digests = a.ref_digests, tdd_withdraw_peer_ap = a.peer_ap,
-                                                      tdd_withdraw_dispatched_at = a.dispatched_at, tdd_withdraw_sent_at = a.sent_at
-                                                 FROM tdd_attempts a
-                                                WHERE d.id = $1 AND a.id = $2 AND a.receipt IS NOT NULL AND d.tdd_withdraw_peer_ap IS NULL";
-                                sqlx::query(settled).bind(id).bind(attempt).execute(&mut *tx).await.map_err(db)?;
-                            }
+                            pipeline::settled_in(&mut tx, id).await.map_err(db)?;
                             pipeline::transition_in(&mut tx, st, id, None, Some("withdrawn"), Some(&detail))
                                 .await
                                 .map_err(db)?;
@@ -742,8 +738,8 @@ async fn on_mls(
                                 );
                                 pipeline::record_event_in(&mut tx, st, id, "note", Some(&note)).await.map_err(db)?;
                                 if accepted && about_current_tdd {
-                                    // It has a correction whose repeat was refused at the door (`jobs::still_owed`), and whose
-                                    // withdrawal had ended for that reason.
+                                    // It has a correction (an earlier attempt, while the present one had not gone out), whose
+                                    // withdrawal had ended for want of it.
                                     let there = sqlx::query(concat!(
                                         "UPDATE documents SET tdd_dispatched_at = now() WHERE id = $1 AND tdd_dispatched_at IS NULL AND ",
                                         pipeline::correction!()
@@ -775,16 +771,8 @@ async fn on_mls(
                             pipeline::transition_in(&mut tx, st, id, None, Some(fta), Some(&detail))
                                 .await
                                 .map_err(db)?;
-                            if accepted && let Some((attempt, ..)) = &attempt_row {
-                                // The one that was to repeat it does not go out any more: the evidence is this one's.
-                                let settled = "UPDATE documents d SET tdd = a.xml, tdd_instance_id = a.instance_id, tdd_receipt = a.receipt,
-                                                      tdd_as4_message_id = a.as4_message_id, tdd_ref_digests = a.ref_digests,
-                                                      tdd_peer_ap = a.peer_ap, tdd_dispatched_at = a.dispatched_at, tdd_sent_at = a.sent_at
-                                                 FROM tdd_attempts a
-                                                WHERE d.id = $1 AND a.id = $2 AND a.receipt IS NOT NULL AND d.tdd_peer_ap IS NULL";
-                                sqlx::query(settled).bind(id).bind(attempt).execute(&mut *tx).await.map_err(db)?;
-                            }
-                            // It has the report, also when a repeat was refused before this answer (`jobs::still_owed`).
+                            pipeline::settled_in(&mut tx, id).await.map_err(db)?;
+                            // It has the report: an earlier attempt, when the present one has not gone out.
                             sqlx::query("UPDATE documents SET tdd_dispatched_at = coalesce(tdd_dispatched_at, now()) WHERE id = $1")
                                 .bind(id)
                                 .execute(&mut *tx)

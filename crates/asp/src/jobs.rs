@@ -126,9 +126,15 @@ pub(crate) async fn duplicate(
                     }
                     Ok(*d)
                 }
-                Ok(true) => Err(SendError::Permanent(
-                    "the receiving access point refused our earlier attempt and now refuses the repeat as a duplicate (EBMS:4001): it does not have the document; ask its operator".into(),
-                )),
+                Ok(true) => match transport::record_refusal(st, key).await {
+                    Ok(()) => Err(SendError::Permanent(
+                        "the receiving access point refused our earlier attempt and now refuses the repeat as a duplicate (EBMS:4001): it does not have the document; ask its operator".into(),
+                    )),
+                    Err(e) => {
+                        tracing::error!(error = %e, "job database error");
+                        Err(SendError::Transient("database unavailable".into()))
+                    }
+                },
                 Err(e) => {
                     tracing::error!(error = %e, "job database error");
                     Err(SendError::Transient("database unavailable".into()))
@@ -1658,13 +1664,11 @@ async fn still_owed(st: &AppState, job: &Job, transmission: &str) -> Result<(), 
         let mut tx = st.db.begin().await?;
         fence(&mut tx, job).await?;
         sqlx::query(concat!(
-            "WITH owed AS (UPDATE documents SET tdd_dispatched_at = NULL
-                            WHERE id = $1 AND ",
+            "UPDATE documents d SET tdd_dispatched_at = NULL FROM tdd_attempts a
+              WHERE d.id = $1 AND a.document_id = d.id AND a.transmission_key = $2 AND ",
             correction!(),
-            " AND tdd_receipt IS NULL
-                              AND fta_state NOT IN ('accepted', 'rejected') RETURNING id)
-             UPDATE tdd_attempts a SET dispatched_at = NULL FROM owed
-              WHERE a.document_id = owed.id AND a.transmission_key = $2 AND a.receipt IS NULL"
+            " AND ",
+            refused_at_the_door!()
         ))
         .bind(job.ref_id)
         .bind(transmission)
@@ -1872,7 +1876,7 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                 Err(e) => return unfound(e),
             };
             let sbd = sbdh::wrap(&h, &xml).into_bytes();
-            let tx_key_ref = transmission.as_str();
+            let (tx_key_ref, instance_ref) = (transmission.as_str(), instance.as_str());
             // Persist dispatch intent AFTER preflight and quota admission, immediately before HTTP POST,
             // with a final locked rejection check so a busy quota deferral never creates a false marker.
             let sent = match transport::post_with_preflight(
@@ -1900,14 +1904,17 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                             transport::PostError::Send(SendError::Transient("database unavailable".into()))
                         });
                     }
-                    // `rejected` after it was sent: a corrected document has taken its place.
+                    // `rejected` after it was sent: a corrected document has taken its place. Another instance: corner 5 has
+                    // answered the attempt that this one repeats (`pipeline::settled_in`).
                     let unwanted: Result<bool, sqlx::Error> = sqlx::query_scalar(concat!(
-                        "SELECT tdd_peer_ap IS NULL AND (fta_state IN ('accepted', 'rejected') OR direction = 'outbound'
+                        "SELECT tdd_receipt IS NOT NULL OR tdd_instance_id IS DISTINCT FROM $2
+                             OR tdd_peer_ap IS NULL AND (fta_state IN ('accepted', 'rejected') OR direction = 'outbound'
                                 AND tdd_dispatched_at IS NULL AND (state = 'rejected' OR mls_rejected AND NOT ",
                         correction!(),
                         ")) FROM documents WHERE id = $1 FOR UPDATE"
                     ))
                     .bind(id)
+                    .bind(instance_ref)
                     .fetch_one(&mut *tx)
                     .await;
                     match unwanted {
@@ -1929,7 +1936,8 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                         .await?;
                         // The last time it may have reached corner 5: `report_unanswered` counts from there.
                         sqlx::query(
-                            "UPDATE tdd_attempts SET peer_ap = $2, dispatched_at = now()
+                            "UPDATE tdd_attempts SET peer_ap = $2, dispatched_at = now(),
+                                    unanswered = coalesce(unanswered, (dispatched_at IS NOT NULL)::int) + 1
                               WHERE document_id = $1 AND transmission_key = $3",
                         )
                         .bind(id)
@@ -2376,7 +2384,7 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
                 Err(e) => return unfound(e),
             };
             let sbd = sbdh::wrap(&h, &xml).into_bytes();
-            let w_tx_ref = w_transmission.as_str();
+            let (w_tx_ref, instance_ref) = (w_transmission.as_str(), instance.as_str());
             let sent = match transport::post_with_preflight(
                 st,
                 (id, w_tx_ref),
@@ -2390,8 +2398,17 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
                     let marked = async {
                         let mut tx = st.db.begin().await?;
                         fence(&mut tx, job).await?;
-                        // Answered since that was looked at.
-                        if at_corner_5(&mut tx, id).await?.nothing_to_withdraw().is_some() {
+                        // Answered since that was looked at, or the attempt that this one repeats.
+                        let nothing = at_corner_5(&mut tx, id).await?.nothing_to_withdraw().is_some();
+                        let settled: bool = sqlx::query_scalar(
+                            "SELECT tdd_withdraw_receipt IS NOT NULL OR tdd_withdraw_instance_id IS DISTINCT FROM $2
+                               FROM documents WHERE id = $1",
+                        )
+                        .bind(id)
+                        .bind(instance_ref)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                        if nothing || settled {
                             return Ok(false);
                         }
                         sqlx::query(
@@ -2405,7 +2422,8 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
                         .execute(&mut *tx)
                         .await?;
                         sqlx::query(
-                            "UPDATE tdd_attempts SET peer_ap = $2, dispatched_at = coalesce(dispatched_at, now())
+                            "UPDATE tdd_attempts SET peer_ap = $2, dispatched_at = coalesce(dispatched_at, now()),
+                                    unanswered = coalesce(unanswered, (dispatched_at IS NOT NULL)::int) + 1
                               WHERE document_id = $1 AND transmission_key = $3",
                         )
                         .bind(id)

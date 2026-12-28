@@ -152,8 +152,7 @@ impl World {
 
     /// Waits until somebody waits for what `tx` has locked.
     async fn waited_for(&self, tx: &mut sqlx::PgConnection) {
-        let waits = "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND locktype = 'transactionid'
-                                      AND transactionid::text = pg_current_xact_id()::xid::text)";
+        let waits = "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))";
         for _ in 0..500 {
             if sqlx::query_scalar(waits).fetch_one(&mut *tx).await.unwrap() {
                 return;
@@ -845,26 +844,38 @@ async fn whichever_attempt_corner_5_accepts_the_report_stands() {
         w.reaches(&id, if code == Code::Rejected { "failed" } else { "sent" }, state).await;
         w.rounds().await;
         assert_eq!(w.reported(&id).await.0, "S");
-        if code == Code::Accepted {
+        w.has_evidence(&id, "tdd", &first).await;
+    }
+    // Of two without an answer it refuses the first, and the third is on its way: that one is no answer to the second.
+    let (id, first) = twice(7, false).await;
+    w.c5_busy(true).await;
+    w.retry_unanswered(&id).await.unwrap();
+    w.say(&first, &w.env.c5, Code::Rejected).await;
+    w.c5_busy(false).await;
+    w.reaches(&id, "sent", "reported").await;
+    assert_eq!(w.reported(&id).await.0, "SSS");
+    // It accepts the first one while the document is given up, and its receiver has it after all.
+    w.down(true);
+    for (n, gone_out) in [(5, true), (8, false)] {
+        let id = w.accepted(&document("AE", n)).await;
+        w.reaches(&id, "validated", "reported").await;
+        let first = w.instance(&id, "tdd_instance_id").await;
+        w.c5_busy(!gone_out).await;
+        w.retry_unanswered(&id).await.unwrap();
+        if gone_out {
+            w.reaches(&id, "validated", "reported").await;
+        }
+        w.last_attempt(&id).await;
+        w.say(&first, &w.env.c5, Code::Accepted).await;
+        w.receiver_says(&id, Code::Accepted).await;
+        w.c5_busy(false).await;
+        w.reaches(&id, "delivered", "accepted").await;
+        w.rounds().await;
+        assert_eq!(w.reported(&id).await.0, if gone_out { "SS" } else { "S" });
+        if !gone_out {
             w.has_evidence(&id, "tdd", &first).await;
         }
     }
-    // It accepts the first one while the document is given up, and its receiver has it after all.
-    let id = {
-        w.down(true);
-        let id = w.accepted(&document("AE", 5)).await;
-        w.reaches(&id, "validated", "reported").await;
-        let first = w.instance(&id, "tdd_instance_id").await;
-        w.retry_unanswered(&id).await.unwrap();
-        w.reaches(&id, "validated", "reported").await;
-        w.last_attempt(&id).await;
-        w.say(&first, &w.env.c5, Code::Accepted).await;
-        id
-    };
-    w.receiver_says(&id, Code::Accepted).await;
-    w.reaches(&id, "delivered", "accepted").await;
-    w.rounds().await;
-    assert_eq!(w.reported(&id).await.0, "SS");
     // Or refuses it then, while the second one has not gone out.
     let id = w.accepted(&document("AE", 6)).await;
     w.reaches(&id, "validated", "reported").await;
@@ -908,6 +919,9 @@ async fn a_withdrawal_stops_when_there_is_nothing_at_corner_5() {
         w.env.c5.refuse.store(true, Relaxed);
         let id = w.accepted(&document(country, n)).await;
         w.reaches(&id, "sent", "failed").await;
+        // The operator tries it once more, and it is refused once more.
+        w.retry(&id).await.unwrap();
+        w.reaches(&id, "sent", "failed").await;
         w.env.c5.refuse.store(false, Relaxed);
         w.receiver_says(&id, Code::Rejected).await;
         if country == "SK" {
@@ -942,6 +956,86 @@ async fn a_withdrawal_stops_when_there_is_nothing_at_corner_5() {
     w.verdict(Some(Code::Accepted));
     w.reaches(&id, "failed", "withdrawn").await;
     assert_eq!(w.reported(&id).await.0, "SW");
+}
+
+/// Corner 5 answers the first one when the worker has built the second and is about to send it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_stops_the_repeat_at_the_last_moment() {
+    let w = need_db!(world("und_last_moment").await);
+    for (n, back) in [(1, false), (2, true)] {
+        let (column, part) =
+            if back { ("tdd_withdraw_instance_id", "tdd_withdraw") } else { ("tdd_instance_id", "tdd") };
+        let id = if back {
+            w.verdict(Some(Code::Accepted));
+            let id = w.given_up("AE", n, "accepted").await;
+            w.verdict(None);
+            w.reaches(&id, "failed", "reported").await;
+            id
+        } else {
+            w.verdict(None);
+            let id = w.accepted(&document("AE", n)).await;
+            w.reaches(&id, "sent", "reported").await;
+            id
+        };
+        let first = w.instance(&id, column).await;
+        w.retry_unanswered(&id).await.unwrap();
+        // The worker waits for its turn at corner 5: somebody is about to take every one, and then does not.
+        let taken = "SELECT count(*) FROM quota_slots WHERE key LIKE 'send:%'";
+        w.env.until("no turn taken", async || w.env.count(taken).await == 0).await;
+        let mut turn = w.env.st.db.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO quota_slots (key, slot, holder, expires_at)
+             SELECT 'send:' || $1, s, gen_random_uuid(), now() FROM generate_series(0, $2 - 1) s",
+        )
+        .bind(w.env.c5.creds.cert.common_name().unwrap())
+        .bind(w.env.st.cfg.cluster.peer_send_max_concurrent as i32)
+        .execute(&mut *turn)
+        .await
+        .unwrap();
+        let worker = w.worker();
+        w.waited_for(&mut turn).await;
+        assert_ne!(w.instance(&id, column).await, first, "the second one is built");
+        w.say(&first, &w.env.c5, Code::Accepted).await;
+        turn.rollback().await.unwrap();
+        worker.await.unwrap();
+        w.reaches(&id, if back { "failed" } else { "sent" }, if back { "withdrawn" } else { "accepted" }).await;
+        w.rounds().await;
+        assert_eq!(w.reported(&id).await.0, if back { "SW" } else { "S" });
+        w.has_evidence(&id, part, &first).await;
+    }
+}
+
+/// An Omani issuer has cancelled the document and sent another one under its number, and then its receiver confirms it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_confirmation_of_a_replaced_document_is_told() {
+    let w = need_db!(world("und_replaced").await);
+    let id = w.given_up("OM", 1, "accepted").await;
+    assert_eq!(w.cancel(&id).await.0, 202);
+    w.reaches(&id, "failed", "withdrawn").await;
+    w.down(false);
+    let new = w.accepted(&document("OM", 1).replace("Street 1", "Street 2")).await;
+    w.reaches(&new, "sent", "accepted").await;
+    assert_eq!(w.env.doc(&w.key, &id).await["state"], "rejected");
+    w.receiver_says(&id, Code::Accepted).await;
+    assert_eq!(w.env.doc(&w.key, &id).await["state"], "rejected");
+    let told = w.events(&id).await;
+    assert!(told.contains("MLS AP: the receiver has this document, though it was cancelled"), "{told}");
+}
+
+/// Corner 5's access point refuses the withdrawal itself: the report stands, and the document can go out again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_withdrawal_refused_at_the_door_holds_nothing_up() {
+    let w = need_db!(world("und_door").await);
+    let id = w.given_up("AE", 1, "accepted").await;
+    w.env.c5.refuse.store(true, Relaxed);
+    let open = "SELECT count(*) FROM jobs WHERE kind = 'report_withdraw' AND done_at IS NULL";
+    w.env.until("refused", async || w.env.count(open).await == 0).await;
+    w.env.c5.refuse.store(false, Relaxed);
+    w.down(false);
+    w.retry(&id).await.unwrap();
+    w.reaches(&id, "sent", "accepted").await;
+    w.rounds().await;
+    assert_eq!((w.reported(&id).await.0.as_str(), w.arrived(&id).await), ("S", 1));
 }
 
 /// Corner 5 refuses the report while a worker prepares its withdrawal.
@@ -1311,6 +1405,16 @@ async fn whatever_happens_the_reports_match_what_has_arrived() {
             wrong.push(format!("{country} said={said:?} cancelled={cancelled:?} corner 5: {story:?}\n{d:#}"));
         }
     }
+    // Whatever corner 5 has signed for has its receipt with the attempt, and what it has accepted shows one.
+    let unsigned = "SELECT p.ref_id::text || ' ' || p.transmission FROM peer_acceptances p
+                     WHERE p.transmission LIKE 'tdd%' AND NOT EXISTS (SELECT 1 FROM tdd_attempts a WHERE a.document_id = p.ref_id
+                                                                         AND a.transmission_key = p.transmission AND a.receipt IS NOT NULL)
+                    UNION ALL
+                    SELECT d.id::text || ' accepted' FROM documents d
+                     WHERE d.fta_state = 'accepted' AND d.tdd_receipt IS NULL
+                       AND EXISTS (SELECT 1 FROM tdd_attempts a WHERE a.document_id = d.id AND a.report_no = d.tdd_report_no
+                                      AND a.kind <> 'W' AND a.mls_code <> 'RE' AND a.receipt IS NOT NULL)";
+    wrong.extend(sqlx::query_scalar::<_, String>(unsigned).fetch_all(&w.env.st.db).await.unwrap());
     assert!(
         wrong.is_empty() && w.env.count(open).await == 0,
         "STORM_SEED={seed}: {} wrong\n{}",
