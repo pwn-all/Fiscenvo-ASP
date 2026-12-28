@@ -253,7 +253,7 @@ fn no_job_of_a_release_publishes_before_ci_has_passed_for_its_commit() {
     let (head, jobs) = release_workflow();
     assert!(!head.contains(": write"), "a job that may publish says so itself");
     let gate = &jobs.iter().find(|(name, _)| name == "identity").unwrap().1;
-    let step = gate.split("\n      - ").find(|s| s.contains("run: scripts/ci-passed.sh \"$GITHUB_SHA\"")).unwrap();
+    let step = gate.split("\n      - ").find(|s| s.contains("scripts/ci-passed.sh \"$GITHUB_SHA\"")).unwrap();
     assert!(step.contains("\n        if: github.event_name == 'push'\n") && !gate.contains("continue-on-error"));
     assert!(gate.contains("actions: read"), "may read the runs of ci");
     assert!(gate.find("ci-passed.sh") < gate.find("date -u"), "an image's date is that of its build, not of the wait");
@@ -359,7 +359,8 @@ fn a_release_is_signed_attested_and_verified_before_it_is_public() {
     ];
     let files =
         ["sign-blob ", "verify-blob ", "uses: actions/attest@", "gh attestation verify ", still, "gh release create "];
-    for (job, steps) in [("image-publish", &image[..]), ("release", &files[..])] {
+    let gate = ["scripts/ci-passed.sh ", still];
+    for (job, steps) in [("identity", &gate[..]), ("image-publish", &image[..]), ("release", &files[..])] {
         let body = &jobs.iter().find(|(name, _)| name == job).unwrap().1;
         let at: Vec<_> = steps.iter().map(|s| body.find(s).unwrap_or_else(|| panic!("{job}: no {s}"))).collect();
         assert!(at.is_sorted(), "{job}: {steps:?} in this order, not {at:?}");

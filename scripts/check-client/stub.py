@@ -44,14 +44,16 @@ class Stub(BaseHTTPRequestHandler):
     def do_GET(self):
         url = urlsplit(self.path)
         query = dict(parse_qsl(url.query))
+        if self.headers["Authorization"] != "Bearer fasp_test_key":
+            return self.refuse(f"{self.path}, {self.headers['Authorization']}")
         cursor = {"next_before": DOCUMENT["created_at"], "next_before_id": DOCUMENT["id"]}
         if url.path == f"/v1/documents/{DOCUMENT['id']}/xml":
             self.answer(200, UBL, "application/xml; charset=UTF-8")
         elif url.path == f"/v1/documents/{DOCUMENT['id']}/evidence":
             self.answer(200, b"<Envelope/>", "application/soap+xml; charset=UTF-8")
-        elif url.path == "/v1/archive/export":
+        elif url.path == "/v1/archive/export" and query == {"from": "2026-12-01", "to": "2027-01-01"}:
             self.answer(200, b'{"number": "1"}\n{"number": "2"}\n', "application/x-ndjson")
-        elif url.path == "/v1/lookup":
+        elif url.path == "/v1/lookup" and query == {"participant": DOCUMENT["receiver"]}:
             self.answer(200, {**query, "reachable": True, "document_type": "invoice", "sandbox": True})
         elif url.path != "/v1/documents":
             self.refuse(self.path)

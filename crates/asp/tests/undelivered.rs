@@ -791,6 +791,117 @@ async fn a_late_confirmation_of_the_first_withdrawal_counts() {
     }
 }
 
+/// A report that went twice, as corner 5 did not answer the first one: that it has either of them settles the report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whichever_attempt_corner_5_accepts_the_report_stands() {
+    let w = need_db!(world("und_either").await);
+    w.verdict(None);
+    // Sent, and not answered; then again, on its way or (`waits`) not yet.
+    let twice = async |n: u32, waits: bool| {
+        let id = w.accepted(&document("AE", n)).await;
+        w.reaches(&id, "sent", "reported").await;
+        let first = w.instance(&id, "tdd_instance_id").await;
+        w.c5_busy(waits).await;
+        w.retry_unanswered(&id).await.unwrap();
+        w.rounds().await;
+        assert_eq!(w.reported(&id).await.0, if waits { "S" } else { "SS" });
+        (id, first)
+    };
+    // It takes the second one for a duplicate of the first, and says so before or after it accepts that one.
+    for (n, first_word) in [(1, Code::Rejected), (2, Code::Accepted)] {
+        let (id, first) = twice(n, false).await;
+        let second = w.instance(&id, "tdd_instance_id").await;
+        for code in [first_word, if first_word == Code::Accepted { Code::Rejected } else { Code::Accepted }] {
+            w.say(if code == Code::Accepted { &first } else { &second }, &w.env.c5, code).await;
+        }
+        assert_eq!(w.env.doc(&w.key, &id).await["fta_state"], "accepted");
+        // A refusal by the receiver: there is something to take back.
+        w.receiver_says(&id, Code::Rejected).await;
+        w.verdict(Some(Code::Accepted));
+        w.reaches(&id, "failed", "withdrawn").await;
+        assert_eq!(w.reported(&id).await.0, "SSW");
+        w.verdict(None);
+    }
+    // The answer to the first one is here before the second one goes out: it stays here, also when the receiver refuses the
+    // document meanwhile.
+    for (n, code, state) in [(3, Code::Accepted, "accepted"), (4, Code::Rejected, "not_required")] {
+        let (id, first) = twice(n, true).await;
+        w.say(&first, &w.env.c5, code).await;
+        if code == Code::Rejected {
+            assert_eq!(w.env.doc(&w.key, &id).await["fta_state"], "rejected");
+            w.receiver_says(&id, Code::Rejected).await;
+        }
+        w.c5_busy(false).await;
+        w.reaches(&id, if code == Code::Rejected { "failed" } else { "sent" }, state).await;
+        w.rounds().await;
+        assert_eq!(w.reported(&id).await.0, "S");
+    }
+    // It accepts the first one while the document is given up, and its receiver has it after all.
+    let id = {
+        w.down(true);
+        let id = w.accepted(&document("AE", 5)).await;
+        w.reaches(&id, "validated", "reported").await;
+        let first = w.instance(&id, "tdd_instance_id").await;
+        w.retry_unanswered(&id).await.unwrap();
+        w.reaches(&id, "validated", "reported").await;
+        w.last_attempt(&id).await;
+        w.say(&first, &w.env.c5, Code::Accepted).await;
+        id
+    };
+    w.receiver_says(&id, Code::Accepted).await;
+    w.reaches(&id, "delivered", "accepted").await;
+    w.rounds().await;
+    assert_eq!(w.reported(&id).await.0, "SS");
+}
+
+/// Two withdrawals, and corner 5 refuses both, the first one last: the report counts again for the document that has arrived.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_last_refusal_of_a_withdrawal_brings_the_report_back() {
+    let w = need_db!(world("und_last_word").await);
+    let id = w.given_up("AE", 1, "accepted").await;
+    w.verdict(None);
+    w.reaches(&id, "failed", "reported").await;
+    let first = w.instance(&id, "tdd_withdraw_instance_id").await;
+    w.retry_unanswered(&id).await.unwrap();
+    w.receiver_says(&id, Code::Accepted).await;
+    w.reaches(&id, "delivered", "reported").await;
+    w.answer(&id, "tdd_withdraw_instance_id", &w.env.c5, Code::Rejected).await;
+    assert_eq!(w.env.doc(&w.key, &id).await["fta_state"], "rejected");
+    w.say(&first, &w.env.c5, Code::Rejected).await;
+    w.reaches(&id, "delivered", "accepted").await;
+    w.rounds().await;
+    assert_eq!(w.reported(&id).await.0, "SWW");
+}
+
+/// Its access point has refused the report (a signed ebMS error), or corner 5 itself while the withdrawal did not get through:
+/// it has nothing that could be taken back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_withdrawal_stops_when_there_is_nothing_at_corner_5() {
+    let w = need_db!(world("und_nothing").await);
+    for (n, country) in [(1, "AE"), (1, "OM"), (1, "SK")] {
+        w.env.c5.refuse.store(true, Relaxed);
+        let id = w.accepted(&document(country, n)).await;
+        w.reaches(&id, "sent", "failed").await;
+        w.env.c5.refuse.store(false, Relaxed);
+        w.receiver_says(&id, Code::Rejected).await;
+        if country == "SK" {
+            assert_eq!(w.cancel(&id).await.0, 202);
+        }
+        w.reaches(&id, "failed", "not_required").await;
+        w.rounds().await;
+        assert_eq!(w.reported(&id).await.0, "", "{country}");
+    }
+    w.verdict(None);
+    let id = w.given_up("AE", 2, "reported").await;
+    w.env.c5.down.store(true, Relaxed);
+    w.rounds().await;
+    w.answer(&id, "tdd_instance_id", &w.env.c5, Code::Rejected).await;
+    w.env.c5.down.store(false, Relaxed);
+    w.reaches(&id, "failed", "not_required").await;
+    w.rounds().await;
+    assert_eq!(w.reported(&id).await.0, "S");
+}
+
 /// Corner 5 refuses the report while a worker prepares its withdrawal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_withdrawal_is_not_sent_once_corner_5_has_refused_the_report() {
@@ -827,7 +938,7 @@ async fn a_refusal_after_a_document_was_given_up_is_told() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_document_is_not_sent_anew_for_a_receipt() {
     let w = need_db!(world_with("und_receipt_only", |c| c.http_timeout = Duration::from_millis(900)).await);
-    for n in [1, 2] {
+    for n in [1, 2, 3] {
         w.c3.delay_ms.store(1300, Relaxed);
         let id = w.accepted(&document("SK", n)).await;
         fiscenvo_asp::jobs::run_due(&w.env.st).await.unwrap();
@@ -846,9 +957,12 @@ async fn a_refused_document_is_not_sent_anew_for_a_receipt() {
             w.sql("UPDATE jobs SET locked_until = NULL WHERE ref_id = $1 AND kind = 'send'", &id).await;
             assert_eq!(w.cancel(&id).await.0, 202);
             w.reaches(&id, "failed", "withdrawn").await;
-        } else {
+        } else if n == 2 {
             // Its receiver has moved since.
             w.sql("UPDATE documents SET peer_ap = 'POP000999' WHERE id = $1", &id).await;
+        } else {
+            // Or is on nobody's list: the document was sent, and is not one that is only reported.
+            w.sql("UPDATE documents SET receiver = '0245:2020317090' WHERE id = $1", &id).await;
         }
         w.rounds().await;
         let sent_again = w.c3.duplicates.load(Relaxed) - before;
@@ -856,6 +970,7 @@ async fn a_refused_document_is_not_sent_anew_for_a_receipt() {
             (sent_again, w.arrived(&id).await, w.env.doc(&w.key, &id).await["state"].as_str()),
             (0, 1, Some("failed"))
         );
+        assert_eq!(w.cancel(&id).await.0, if n == 1 { 409 } else { 202 });
     }
 }
 
@@ -915,7 +1030,7 @@ async fn during_an_upgrade_the_operator_can_mend_what_an_old_node_leaves() {
     w.reaches(&id, "failed", "reported").await;
     w.receiver_says(&id, Code::Accepted).await;
     let (code, v) = w.cancel(&id).await;
-    assert!(code == 409 && !v.contains("did not reach its receiver"), "{code} {v}");
+    assert!(code == 409 && !v.contains("nothing is left to cancel"), "{code} {v}");
     // Corner 5's answer comes to an access point that does not know what is to follow.
     w.sql("UPDATE documents SET fta_state = 'withdrawn' WHERE id = $1", &id).await;
     w.verdict(Some(Code::Accepted));
@@ -1014,14 +1129,22 @@ async fn whatever_happens_the_reports_match_what_has_arrived() {
     // No waiting for hours: whatever nobody holds is due.
     let hurry = "UPDATE jobs SET run_at = now() WHERE done_at IS NULL AND run_at > now() + interval '300 ms'
                     AND locked_until IS NULL AND kind <> 'mls'";
-    // Corner 5's answers to the reports that it has got and not answered (of one document).
+    // Corner 5 answers what it has got and not decided yet (of one document), and says what it has said before once more.
     let answers = async |only: Option<&str>, code: Code| {
-        let open = "SELECT document_id::text, instance_id FROM tdd_attempts WHERE mls_code IS NULL AND dispatched_at IS NOT NULL";
-        let open: Vec<(String, String)> = sqlx::query_as(open).fetch_all(&w.env.st.db).await.unwrap();
+        let marks = match only {
+            Some(id) => w.marks(id).await.to_vec(),
+            None => vec![],
+        };
         let got = w.env.c5.received.lock().unwrap().clone();
-        for (id, instance) in open {
-            if only.is_none_or(|o| o == id) && got.iter().any(|sbd| sbd.contains(&instance)) {
-                let (h, mls) = mls_message("000773", &instance, code);
+        for sbd in got.iter().filter(|sbd| marks.iter().all(|m| sbd.contains(m))) {
+            let instance = sbdh::parse(sbd).unwrap().0.instance_id;
+            let decided = w.env.c5.verdicts.lock().unwrap().get(&instance).copied();
+            let code = decided.unwrap_or(code);
+            let (h, mls) = mls_message("000773", &instance, code);
+            // (A busy access point takes it another time.)
+            if decided.is_none() && w.env.as4_send(&w.env.c5.creds, &h, &mls, &new_message_id()).await.0 == 200 {
+                w.env.c5.verdicts.lock().unwrap().insert(instance, code);
+            } else if decided.is_some() && only.is_some() {
                 w.env.as4_send(&w.env.c5.creds, &h, &mls, &new_message_id()).await;
             }
         }
@@ -1068,16 +1191,6 @@ async fn whatever_happens_the_reports_match_what_has_arrived() {
                 }
             }
             9 | 10 => answers(Some(&id), if roll(4) == 0 { Code::Rejected } else { Code::Accepted }).await,
-            11 => {
-                // Corner 5 repeats what it has said before.
-                let said = "SELECT instance_id, mls_code FROM tdd_attempts WHERE document_id = $1::uuid AND mls_code IS NOT NULL";
-                let said: Vec<(String, String)> = sqlx::query_as(said).bind(&id).fetch_all(&w.env.st.db).await.unwrap();
-                for (instance, code) in said {
-                    let code = if code == "RE" { Code::Rejected } else { Code::Accepted };
-                    let (h, mls) = mls_message("000773", &instance, code);
-                    w.env.as4_send(&w.env.c5.creds, &h, &mls, &new_message_id()).await;
-                }
-            }
             _ => {}
         }
         tokio::time::sleep(Duration::from_millis(roll(20))).await;
@@ -1114,18 +1227,14 @@ async fn whatever_happens_the_reports_match_what_has_arrived() {
         let d = w.env.doc(&w.key, id).await;
         let (state, fta) = (d["state"].as_str().unwrap(), d["fta_state"].as_str().unwrap());
         // Corner 5's own books: a report that it accepted stands under its UUID until it accepts the withdrawal of that one.
-        let accepted = "SELECT instance_id FROM tdd_attempts WHERE document_id = $1::uuid AND mls_code IN ('AP', 'AB')";
-        let accepted: Vec<String> = sqlx::query_scalar(accepted).bind(id).fetch_all(&w.env.st.db).await.unwrap();
+        let verdicts = w.env.c5.verdicts.lock().unwrap().clone();
+        let accepted = |sbd: &str| verdicts.get(&sbdh::parse(sbd).unwrap().0.instance_id) == Some(&Code::Accepted);
         let this = w.marks(id).await;
         let got = w.env.c5.received.lock().unwrap().clone();
         let got = got.iter().filter(|sbd| this.iter().all(|m| sbd.contains(m)));
         let (letters, uuids) = w.reported(id).await;
-        let story: Vec<(char, String, bool)> = letters
-            .chars()
-            .zip(uuids)
-            .zip(got)
-            .map(|((letter, uuid), sbd)| (letter, uuid, accepted.iter().any(|i| sbd.contains(i))))
-            .collect();
+        let story: Vec<(char, String, bool)> =
+            letters.chars().zip(uuids).zip(got).map(|((letter, uuid), sbd)| (letter, uuid, accepted(sbd))).collect();
         let mut standing = std::collections::BTreeSet::new();
         for (letter, uuid, _) in story.iter().filter(|(_, _, accepted)| *accepted) {
             if "SR".contains(*letter) {
@@ -1136,7 +1245,9 @@ async fn whatever_happens_the_reports_match_what_has_arrived() {
         }
         let stands = *country == "SK" && cancelled.is_none();
         let right = match state {
-            "sent" | "delivered" => standing.len() == 1 && fta == "accepted" && cancelled.is_none(),
+            "sent" | "delivered" => {
+                standing.len() == 1 && fta == "accepted" && cancelled.is_none() && *said != Some(Code::Rejected)
+            }
             "failed" if stands => standing.len() == usize::from(fta == "accepted"),
             "failed" => {
                 standing.is_empty()

@@ -1488,7 +1488,11 @@ async fn pasr_backfill_withdraw_give_up_duplicate_digests_and_withdraw_gate() {
 
     // 1. Cross-border 0211:0 must be rejected at submission (strict 11-digit Italian VAT check).
     let (bad_code, bad_resp) = env.submit(&ka, &invoice_to(10, "0211:0"), None).await;
-    assert_eq!(bad_code, 422, "0211:0 must be rejected as invalid Italian VAT endpoint: {bad_resp}");
+    assert_eq!(
+        (bad_code, bad_resp["status"].as_str()),
+        (422, Some("rejected")),
+        "an invalid Italian VAT endpoint: {bad_resp}"
+    );
 
     // 2. Inbound mls_sent_at backfilled before inbound mls_required so historical sent MLS rows do not page.
     let mk_hist_inbound = |state: &str| {

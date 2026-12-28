@@ -1316,7 +1316,7 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
             let ep = match ep {
                 Ok(ep) => ep,
                 Err(SendError::Unregistered(why))
-                    if d.state != "delivered"
+                    if !matches!(d.state.as_str(), "delivered" | "failed")
                         && d.fta_state != "not_required"
                         && corner5::of(&d.sender).is_some_and(|a| a.country == "SK") =>
                 {
@@ -1581,9 +1581,17 @@ async fn reported_only(st: &AppState, job: &Job, why: &str) -> Outcome {
     let done = async {
         let mut tx = st.db.begin().await?;
         fence_done(&mut tx, job).await?;
-        sqlx::query("UPDATE documents SET report_only = true WHERE id = $1").bind(job.ref_id).execute(&mut *tx).await?;
-        let note = format!("{why}: only reported; the invoice has to reach the buyer another way");
-        pipeline::transition_in(&mut tx, st, job.ref_id, None, None, Some(&note)).await?;
+        // (Not one that its receiver has had meanwhile.)
+        let only = sqlx::query(
+            "UPDATE documents SET report_only = true WHERE id = $1 AND state NOT IN ('delivered', 'failed')",
+        )
+        .bind(job.ref_id)
+        .execute(&mut *tx)
+        .await?;
+        if only.rows_affected() == 1 {
+            let note = format!("{why}: only reported; the invoice has to reach the buyer another way");
+            pipeline::transition_in(&mut tx, st, job.ref_id, None, None, Some(&note)).await?;
+        }
         tx.commit().await
     };
     match done.await {
@@ -1714,13 +1722,11 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
             // tdd_dispatched_at is already set, C5 may already hold this TDD (lost-receipt crash window):
             // finish/reconcile with C5 (receipt or signed EBMS:4001) so report_withdraw runs reliably.
             // A correction's report goes out all the same: it stands for the refused document's, which corner 5 has, and
-            // its withdrawal follows.
-            if outbound
-                && d.mls_rejected
-                && !d.is_correction()
-                && d.tdd_peer_ap.is_none()
-                && d.tdd_dispatched_at.is_none()
-            {
+            // its withdrawal follows. (`tdd_peer_ap`: where this attempt went. Corner 5 may have answered the one that it repeats
+            // before it goes out.)
+            let answered = matches!(d.fta_state.as_str(), "accepted" | "rejected");
+            let dropped = outbound && d.mls_rejected && !d.is_correction() && d.tdd_dispatched_at.is_none();
+            if d.tdd_peer_ap.is_none() && (answered || dropped) {
                 return Outcome::Done;
             }
             let (c5_participant, c5_spid) = match c5(st, a) {
@@ -1902,24 +1908,22 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                         });
                     }
                     // `rejected` after it was sent: a corrected document has taken its place.
-                    let state_row: Result<(bool, Option<String>, Option<time::OffsetDateTime>), sqlx::Error> =
-                        sqlx::query_as(concat!(
-                            "SELECT mls_rejected AND NOT ",
-                            correction!(),
-                            " OR state = 'rejected', tdd_peer_ap, tdd_dispatched_at FROM documents WHERE id = $1 FOR UPDATE"
-                        ))
-                        .bind(id)
-                        .fetch_one(&mut *tx)
-                        .await;
-                    let (dropped, cur_peer_ap, cur_dispatched) = match state_row {
-                        Ok(r) => r,
+                    let unwanted: Result<bool, sqlx::Error> = sqlx::query_scalar(concat!(
+                        "SELECT tdd_peer_ap IS NULL AND (fta_state IN ('accepted', 'rejected') OR direction = 'outbound'
+                                AND tdd_dispatched_at IS NULL AND (state = 'rejected' OR mls_rejected AND NOT ",
+                        correction!(),
+                        ")) FROM documents WHERE id = $1 FOR UPDATE"
+                    ))
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await;
+                    match unwanted {
+                        Ok(false) => {}
+                        Ok(true) => return Err(transport::PostError::Aborted),
                         Err(e) => {
                             tracing::error!(error = %e, "job database error");
                             return Err(transport::PostError::Send(SendError::Transient("database unavailable".into())));
                         }
-                    };
-                    if outbound && dropped && cur_peer_ap.is_none() && cur_dispatched.is_none() {
-                        return Err(transport::PostError::Aborted);
                     }
                     let marked = async {
                         sqlx::query(
@@ -2090,10 +2094,13 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
 struct AtCorner5 {
     /// The report may have arrived, also when its receipt was lost.
     sent: bool,
-    /// It has refused each attempt at it, and that is the end of it (`Authority::withdraws_refused`).
+    /// It has refused each attempt at it, by a status message where that is the end of it (`Authority::withdraws_refused`), or
+    /// its access point did not take it.
     refused: bool,
     /// The withdrawal in progress has gone out.
     withdrawing: bool,
+    /// Corner 5's access point has signed for it, and that is still to be recorded with the document.
+    signed_for: bool,
     withdrawn: bool,
     report_open: bool,
 }
@@ -2102,7 +2109,7 @@ impl AtCorner5 {
     /// Why the withdrawal in progress is not sent, if there is nothing for it to take back. Not a report that corner 5 has
     /// refused (UAE SA 1.0.5, table 16.3 row 6), unless it stands for an earlier document's as well (Slovakia).
     fn nothing_to_withdraw(&self) -> Option<&'static str> {
-        if self.withdrawing {
+        if self.signed_for || self.withdrawn && self.withdrawing {
             None
         } else if self.withdrawn {
             Some("corner 5 has taken it back already")
@@ -2133,10 +2140,16 @@ async fn at_corner_5(conn: &mut Conn, id: Uuid) -> Result<AtCorner5, sqlx::Error
                             AND (transmission = 'tdd' OR transmission LIKE 'tdd-r-%'))
                 OR EXISTS (SELECT 1 FROM tdd_attempts a WHERE a.document_id = d.id AND a.report_no = d.tdd_report_no AND a.kind <> 'W'
                             AND (a.receipt IS NOT NULL OR a.dispatched_at IS NOT NULL OR a.mls_code IS NOT NULL)) AS sent,
-                $2 AND coalesce((SELECT bool_and(coalesce(a.mls_code, '') = 'RE') FROM tdd_attempts a
-                                  WHERE a.document_id = d.id AND a.report_no = d.tdd_report_no AND a.kind <> 'W'
-                                    AND (a.dispatched_at IS NOT NULL OR a.mls_code IS NOT NULL)), false) AS refused,
+                NOT ",
+        correction!(),
+        " AND coalesce((SELECT bool_and($2 AND a.mls_code IS NOT DISTINCT FROM 'RE'
+                                                OR a.mls_code IS NULL AND a.receipt IS NULL
+                                                   AND EXISTS (SELECT 1 FROM peer_refusals WHERE ref_id = d.id AND transmission = a.transmission_key))
+                                  FROM tdd_attempts a WHERE a.document_id = d.id AND a.report_no = d.tdd_report_no AND a.kind <> 'W'
+                                   AND (a.dispatched_at IS NOT NULL OR a.mls_code IS NOT NULL)), false) AS refused,
                 tdd_withdraw_peer_ap IS NOT NULL OR tdd_withdraw_dispatched_at IS NOT NULL AS withdrawing,
+                EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = d.id AND transmission =
+                            CASE tdd_withdraw_attempt WHEN 0 THEN 'tdd-w' ELSE 'tdd-w-' || tdd_withdraw_attempt END) AS signed_for,
                 fta_state = 'withdrawn' AS withdrawn,
                 EXISTS (SELECT 1 FROM jobs WHERE kind = 'report' AND ref_id = d.id AND done_at IS NULL) AS report_open
            FROM documents d WHERE id = $1"

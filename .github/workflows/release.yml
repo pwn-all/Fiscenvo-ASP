@@ -124,7 +124,10 @@ jobs:
         if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: scripts/ci-passed.sh "$GITHUB_SHA"
+        run: |
+          scripts/ci-passed.sh "$GITHUB_SHA"
+          # (It may have been moved or deleted meanwhile.)
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF" --jq .sha)" = "$GITHUB_SHA"
       - id: built
         run: echo "at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
 

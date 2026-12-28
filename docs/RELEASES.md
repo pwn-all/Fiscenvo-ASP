@@ -130,11 +130,14 @@ Clients need no change, but tell those of the UAE and Oman about `422 receiver_n
 Upgrading from 2.0.0:
 
 1. Take over `deploy/k8s/ap.yaml` (it mounts both certificate pairs) and `deploy/prometheus/alerts.yml` (new: `AspMlsWaiting`).
-2. Run `migrate` (migrations `0046` and `0047`). It also gives status messages and reports that are queued their new number of
-   attempts: run it once more when the last service of 2.0.0 is gone.
-3. Roll `asp-ap` and `asp-api`, then replace the workers all at once: stop every `asp-worker` (or `serve`) of 2.0.0 before the first
-   new one starts. What is queued waits meanwhile. Beside new workers, old ones would send a new report as a correction, or leave a
-   late receipt without its report.
+2. Stop every worker of 2.0.0 (`asp-worker`, or `serve`). What is queued waits. Beside this release a worker of 2.0.0 would send a new
+   report as a correction, and withdraw one that the tax authority has refused. Kubernetes: `kubectl -n fiscenvo-asp scale
+   deployment/asp-worker --replicas=0`, then `kubectl -n fiscenvo-asp wait --for=delete pod -l app.kubernetes.io/name=asp-worker`;
+   Compose: `docker compose --profile prod stop prod-worker`.
+3. Run `migrate` (migrations `0046` to `0048`), roll `asp-ap`, `asp-api` and `asp-smp`, and then start the workers of this release
+   (Kubernetes: `kubectl -n fiscenvo-asp scale deployment/asp-worker --replicas=2`; the autoscaler goes on from there). `migrate` also
+   gives status messages and reports that are queued their new number of attempts: run it once more now, for those that 2.0.0 queued
+   in the meantime.
 4. The reports of documents that 2.0.0 gave up still stand. Have each document sent again (`fiscenvo-asp document-retry <id>`) or
    cancelled by its client. This finds them: `SELECT id, client_id, sender, number, fta_state FROM documents
    WHERE direction = 'outbound' AND state = 'failed' AND NOT (mls_rejected OR report_stands OR undelivered OR sandbox)

@@ -870,7 +870,11 @@ async fn hurry_withdrawal_in(conn: &mut Conn, id: Uuid) -> Result<(), sqlx::Erro
 /// withdrawal or may get it: also one that a worker has in hand goes out. True when the report itself is still to go out.
 async fn keep_report_in(conn: &mut Conn, st: &AppState, id: Uuid) -> Result<bool, sqlx::Error> {
     let report: Option<(String, Option<String>, bool, bool)> = sqlx::query_as(
-        "SELECT d.fta_state, r.mls_code, d.tdd_receipt IS NOT NULL, d.fta_mls_rejected
+        "SELECT d.fta_state,
+                CASE WHEN EXISTS (SELECT 1 FROM tdd_attempts a WHERE a.document_id = d.id AND a.report_no = d.tdd_report_no
+                                                                 AND a.kind <> 'W' AND a.mls_code IN ('AP', 'AB'))
+                     THEN 'AP' ELSE r.mls_code END,
+                d.tdd_receipt IS NOT NULL, d.fta_mls_rejected
            FROM documents d LEFT JOIN tdd_attempts r ON r.document_id = d.id AND r.kind <> 'W' AND r.attempt_no = d.tdd_attempt
           WHERE d.id = $1 AND d.undelivered AND d.fta_state NOT IN ('withdrawn', 'not_required')
             AND NOT EXISTS (SELECT 1 FROM tdd_attempts w
@@ -1378,6 +1382,10 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
     if let Some(a) = authority.filter(|a| reported && a.withdraws_refused && !report_only && partner.is_none())
         && let Some((why, registered)) = not_on_peppol(st, sandbox, &receiver, &doctype, &process).await
     {
+        // The network may have said nothing to a concurrent request with the same Idempotency-Key, and it is stored.
+        if let Some(v) = idempotent_repeat(st, client, idempotency_key, &digest).await? {
+            return Ok((false, v));
+        }
         let instead = if u.is_some_and(|u| u.self_billed) { a.instead_self_billed } else { a.instead };
         return Err(if registered {
             ApiError::new(
@@ -1674,12 +1682,13 @@ async fn not_on_peppol(
     let (doctype, process) = (Id::parse(doctype)?, Id::parse(process)?);
     let receiver = Id::participant(receiver);
     let asked = async {
+        let listed = match registrations(st, &receiver).await {
+            Ok((_, types)) => peppol::smp::best_match(&doctype, &types).is_some(),
+            Err(e) if e.is_passing() => return None,
+            Err(_) => false,
+        };
         match resolve(st, &receiver, &doctype, &process).await {
-            Err(SendError::Unregistered(why)) => Some((why, false)),
-            Err(SendError::Permanent(why)) => {
-                let listed = registrations(st, &receiver).await;
-                Some((why, listed.is_ok_and(|(_, types)| peppol::smp::best_match(&doctype, &types).is_some())))
-            }
+            Err(SendError::Permanent(why) | SendError::Unregistered(why)) => Some((why, listed)),
             _ => None,
         }
     };
@@ -1824,13 +1833,15 @@ async fn replace_refused_in(
     Ok(Ok(stands.then(|| tdd_uuid.unwrap_or(old))))
 }
 
-/// Whether corner 5 may still have a document's latest report before it: sent, however that ended here, and neither
-/// answered nor overdue. The architectures of Oman (§9.1.2) and Slovakia (§7.4.2): a report processed after the one that
+/// Whether corner 5 may still have a document's latest report before it: sent, however that ended here (but for a refusal by
+/// its access point), and neither answered nor overdue. The architectures of Oman (§9.1.2) and Slovakia (§7.4.2): a report processed after the one that
 /// replaces it or takes it back stands.
 pub async fn report_unanswered(conn: &mut Conn, st: &AppState, id: Uuid) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM tdd_attempts t JOIN documents d ON d.id = t.document_id
                          WHERE d.id = $1 AND t.kind <> 'W' AND t.attempt_no = d.tdd_attempt AND t.mls_code IS NULL
+                           AND (t.receipt IS NOT NULL OR NOT EXISTS (SELECT 1 FROM peer_refusals
+                                                                      WHERE ref_id = d.id AND transmission = t.transmission_key))
                            AND coalesce(t.sent_at, t.dispatched_at) > now() - make_interval(secs => $2))",
     )
     .bind(id)
