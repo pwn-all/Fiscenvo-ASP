@@ -125,9 +125,9 @@ impl World {
     }
 
     /// One round of the workers beside the test, which does not wait for it.
-    fn worker(&self) -> tokio::task::JoinHandle<()> {
+    fn worker(&self) -> tokio::task::JoinHandle<usize> {
         let st = self.env.st.clone();
-        tokio::spawn(async move { drop(fiscenvo_asp::jobs::run_due(&st).await.unwrap()) })
+        tokio::spawn(async move { fiscenvo_asp::jobs::run_due(&st).await.unwrap() })
     }
 
     /// Without running anything.
