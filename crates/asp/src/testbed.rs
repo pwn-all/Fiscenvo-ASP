@@ -12,8 +12,8 @@ use sha2::{Digest, Sha256};
 use crate::config::Stage;
 use crate::{AppState, net, transport};
 
-/// A file of an archive: the largest that MAX_DOCUMENT_BYTES can allow.
-const MAX_FILE: u64 = 100 * 1024 * 1024;
+/// All files of an archive: as much as the largest document that MAX_DOCUMENT_BYTES can allow.
+const MAX_ARCHIVE: u64 = 100 * 1024 * 1024;
 
 /// Sends `file`, or the files of a ZIP one after the other in the order of their names, each with a folder of evidence
 /// in `dir`. `instance`: the instance identifier that the Testbed expects of a report.
@@ -22,17 +22,11 @@ pub async fn send(st: &AppState, file: &str, dir: &str, instance: Option<&str>) 
         return Err("testbed-send is for the Peppol Testbed: PEPPOL_STAGE=test only".into());
     }
     let content = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
-    let mut files = Vec::new();
-    if content.starts_with(b"PK") {
-        for f in crate::zip::files(&content).ok_or_else(|| format!("{file}: the archive is cut short"))? {
-            if !f.name.ends_with('/') {
-                files.push((f.name.clone(), f.read(MAX_FILE).map_err(|e| format!("{file}: {}: {e}", f.name))?));
-            }
-        }
-        files.sort();
-    } else {
-        files.push((file.to_string(), content));
-    }
+    let mut files = match content.starts_with(b"PK") {
+        true => crate::zip::unpack(&content, MAX_ARCHIVE).map_err(|e| format!("{file}: {e}"))?,
+        false => vec![(file.to_string(), content)],
+    };
+    files.sort();
     if files.is_empty() {
         return Err(format!("{file}: no file in it"));
     }
@@ -58,7 +52,8 @@ struct Evidence {
 
 impl Evidence {
     fn say(&mut self, what: &str, value: &str) {
-        let line = format!("{what:<14} {value}\n");
+        // A file's name and the other side's words may hold line breaks, or what a terminal obeys.
+        let line = format!("{what:<14} {}\n", value.replace(char::is_control, " "));
         print!("{line}");
         self.summary += &line;
     }

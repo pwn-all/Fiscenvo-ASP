@@ -46,13 +46,12 @@ this service (`crates/asp/tests/testbed.rs`). What stays open is under
    PEPPOL_SPECIFICATIONS=pint-ae,bis-billing-3
    ```
 
-   The Testbed sends and hands out BIS Billing 3.0 invoices, which an installation with `COUNTRY` `AE`, `AU`, `JP`,
-   `MY`, `NZ`, `OM` or `SG` refuses until `bis-billing-3` is listed after the specifications of the country
-   (`fiscenvo-asp country` prints them). Then run `fiscenvo-asp migrate`, which stores the rules of BIS Billing, and
-   restart.
+   The Testbed sends BIS Billing 3.0 invoices, which an installation with `COUNTRY` `AE`, `AU`, `JP`, `MY`, `NZ`, `OM`
+   or `SG` refuses until `bis-billing-3` is listed after the specifications of the country (`fiscenvo-asp country`
+   prints them). Then run `fiscenvo-asp migrate`, which stores the rules of BIS Billing, and restart.
 
-   Leave `PEPPOL_TRUST_ANY`, `PEPPOL_REVOCATION_CHECK` and `PEPPOL_REVOCATION_SOFT_FAIL` unset: with them the service
-   may send to the revoked certificate of TC2A.4, which fails the case. OCSP responder and CRL of the CA must be
+   Leave `PEPPOL_TRUST_ANY` and `PEPPOL_REVOCATION_SOFT_FAIL` unset and `PEPPOL_REVOCATION_CHECK` `on`: otherwise the
+   service may send to the revoked certificate of TC2A.4, which fails the case. OCSP responder and CRL of the CA must be
    reachable. Leave `PEPPOL_DIRECTORY` and `PEPPOL_SML_ZONE` unset too: the SML that the [Guide] names is the old one,
    the Testbed has moved to OpenPeppol's (2.24.0 [News]), and so has this service.
 4. **The address.** `AP_PUBLIC_URL` on port 443 with a certificate of a public CA and grade A at
@@ -65,7 +64,7 @@ this service (`crates/asp/tests/testbed.rs`). What stays open is under
    (`0060`), and name a `country` other than that of the installation:
 
    ```sh
-   fiscenvo-asp client-create "Peppol Testbed"       # prints the client's id
+   fiscenvo-asp client-create "Peppol Testbed"       # prints the client's id (container: docker exec asp-test …)
    fiscenvo-asp key-create <client-id>               # prints its API key
    curl https://<api host>/v1/participants -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
      -d '{"identifier":"0088:<GLN>","name":"<your company>","country":"BE","specifications":["bis-billing-3"]}'
@@ -76,7 +75,8 @@ this service (`crates/asp/tests/testbed.rs`). What stays open is under
    SML [Guide], so for it alone a participant that is "recorded locally only" (no `SML_SMP_ID`) does; for the MLS suite
    and those of the countries it does not.
 6. **Enrol** at the Testbed, in the eDelivery suite: scheme and participant id (`0088`, `<GLN>`), the endpoint URL
-   (`AP_PUBLIC_URL`), name and version of the software (`fiscenvo-asp --version`).
+   (`AP_PUBLIC_URL`), name and version of the software (`fiscenvo-asp --version`). Some suites offer to publish the
+   participant to the test SML for you [News]: leave that off, your SMP has done it.
 
 The cases can be run in any order, one at a time [Guide].
 
@@ -161,7 +161,8 @@ envelope that the monthly job writes:
 
 ```sh
 fiscenvo-asp report-preview 2026-11 | awk '/^<\?xml/ { n++ } { print > ("report-" n ".xml") }'
-export PEPPOL_REPORTING_RECEIVER=<the receiver of the case>
+# In the settings of these two: PEPPOL_REPORTING_RECEIVER=<the receiver of the case>
+# (systemd-run: -p Environment=PEPPOL_REPORTING_RECEIVER=…, docker run: -e PEPPOL_REPORTING_RECEIVER=…)
 fiscenvo-asp testbed-send report-1.xml evidence/TSR  <instance identifier of the TSR case>
 fiscenvo-asp testbed-send report-2.xml evidence/EUSR <instance identifier of the EUSR case>
 ```
@@ -226,15 +227,16 @@ it:
 | Document | `asp-ap`, at its peak | `testbed-send`, at its peak |
 | -------- | --------------------- | --------------------------- |
 | none | 60 MB | – |
-| 10 MB, 15 000 lines | 235 MB | 200 MB |
-| 10 MB, one scanned attachment | 140 MB | 85 MB |
-| 50 MB, one scanned attachment (with the settings below) | 355 MB | 260 MB |
+| 10 MB, 15 000 lines | 220 MB | 195 MB |
+| 10 MB, one scanned attachment | 155 MB | 80 MB |
+| 50 MB, one scanned attachment (with the settings below) | 310 MB | 260 MB |
 
-A document may have a million XML nodes, whatever its size: elements, texts, and the blanks that indent it. An invoice
-of 10 MB has up to 810 000.
+A document may have a million XML nodes, whatever its size: elements, their attributes, texts, and the blanks that
+indent it. An invoice of 10 MB has up to 870 000.
 
-For larger files raise both settings, for `asp-ap` and for the command: `MAX_BODY_BYTES_IN_FLIGHT` must be at least 2 ×
-`MAX_DOCUMENT_BYTES` + 1 MiB (`MAX_DOCUMENT_BYTES=62914560` and `MAX_BODY_BYTES_IN_FLIGHT=126877696` take 60 MiB).
+For larger files raise both settings of `asp-ap`: `MAX_BODY_BYTES_IN_FLIGHT` must be at least 2 × `MAX_DOCUMENT_BYTES` +
+1 MiB (`MAX_DOCUMENT_BYTES=62914560` and `MAX_BODY_BYTES_IN_FLIGHT=126877696` take 60 MiB). The command sends up to
+100 MiB whatever they say.
 
 ## What only the Testbed sees
 
@@ -262,6 +264,6 @@ The log of the case at the Testbed says what it missed. On your side:
 | `refused: EBMS:…` | The reason of the other side follows; `refusal.xml` has it whole |
 | `no answer: …` | The way out, port 443 to the `access point` that is printed above |
 | A reception case fails and the log has no line of it | The way in: DNS, firewall, the terminator's route to `AP_ADDR`. `413` in the terminator's log is its limit for bodies |
-| `AS4 message refused` with `PEPPOL:NOT_SERVICED` | The enrolled participant is not `registered` here, or not with `bis-billing-3` |
+| `AS4 message refused` with `PEPPOL:NOT_SERVICED` | The enrolled participant is not `registered` here, or not with `bis-billing-3`; or the document is neither an invoice nor a credit note, which is all that this service takes |
 | `AS4 message refused` with `EBMS:0303` | The document is larger than `MAX_DOCUMENT_BYTES` |
 | The Testbed gets HTTP 503 | Neither OCSP nor the CRL answers `asp-ap`: nothing is taken from a signer whose certificate it cannot check |

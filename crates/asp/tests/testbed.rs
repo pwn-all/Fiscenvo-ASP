@@ -225,12 +225,12 @@ async fn the_testbeds_envelope_arrives_byte_for_byte_and_the_evidence_is_kept() 
 }
 
 /// The Testbed's case TC2A.4: three files, "in the same sequence as their naming suggests", the second for an access
-/// point with a revoked certificate. (The name of the last one leads out of the evidence directory.)
+/// point with a revoked certificate. (The name of the last one leads out of the evidence directory, and has two lines.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_zip_goes_in_the_order_of_its_names_and_nothing_to_a_revoked_certificate() {
     let t = need_db!(two("tb_zip").await);
     let sbd = [envelope(1, TESTBED), envelope(2, REVOKED), envelope(3, TESTBED)];
-    let names = ["TestFile_001__BISv3_Invoice.xml", "TestFile_002__BISv3_Invoice.xml", "a/../../../TestFile_003.xml"];
+    let names = ["TestFile_001__BISv3_Invoice.xml", "TestFile_002__BISv3_Invoice.xml", "a/../../../TestFile_003\n.xml"];
     let file = |n: usize| (names[n], &sbd[n][..]);
     let zip = zip(&[file(2), ("folder/", b""), file(0), file(1)]);
     let ended = t.send(&[&t.file("files.zip", &zip), &t.evidence_dir()]).await;
@@ -244,7 +244,7 @@ async fn a_zip_goes_in_the_order_of_its_names_and_nothing_to_a_revoked_certifica
     assert_eq!((&second["envelope.xml"], &second["access-point.cer"]), (&sbd[1], &t.revoked.der));
     let result = said(second, "result");
     assert!(result.starts_with("not sent: the access point's certificate: ") && result.contains("revoked"), "{result}");
-    assert_eq!((said(second, "file"), said(third, "file")), (names[1].into(), names[2].into()));
+    assert_eq!((said(second, "file"), said(third, "file")), (names[1].into(), names[2].replace('\n', " ")));
 
     // The SMP of the first receiver names that certificate too now: what it said a moment ago does not count.
     sqlx::query("DELETE FROM shared_cache WHERE key LIKE 'smpserve:%'").execute(&t.there.st.db).await.unwrap();

@@ -34,6 +34,19 @@ pub fn files(zip: &[u8]) -> Option<Vec<File<'_>>> {
     Some(out)
 }
 
+/// What is in an archive: name and content of each file, of `max` bytes at most all together. (Folders are left out.)
+pub fn unpack(zip: &[u8], mut max: u64) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut out = Vec::new();
+    for f in files(zip).ok_or("the archive is cut short")? {
+        if !f.name.ends_with('/') {
+            let content = f.read(max).map_err(|e| format!("{}: {e}", f.name))?;
+            max -= content.len() as u64;
+            out.push((f.name, content));
+        }
+    }
+    Ok(out)
+}
+
 impl File<'_> {
     /// Its content, of `max` bytes at most, byte for byte as it was packed.
     pub fn read(&self, max: u64) -> Result<Vec<u8>, String> {
@@ -70,6 +83,9 @@ mod tests {
         let whole = [("a.txt".into(), Ok(b"stored".to_vec())), ("b.txt".into(), Ok(b"deflated ".repeat(20)))];
         assert_eq!(read(zip), whole);
         assert_eq!(files(zip).unwrap()[1].read(179).unwrap_err(), "larger than 179 bytes");
+        // Both together.
+        assert_eq!(unpack(zip, 186).unwrap(), whole.map(|(name, content)| (name, content.unwrap())));
+        assert_eq!(unpack(zip, 185).unwrap_err(), "b.txt: larger than 179 bytes");
         assert!(files(b"PK").is_none() && files(&zip[..zip.len() - 30]).is_none());
         // One byte of the stored file.
         let mut other = zip.to_vec();
