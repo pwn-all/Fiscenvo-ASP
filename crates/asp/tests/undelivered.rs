@@ -181,6 +181,15 @@ impl World {
         fiscenvo_asp::cli::command(&self.env.st, "document-retry", &[id.to_string()]).await
     }
 
+    /// The same for a selection: which documents it has queued, and which of their jobs.
+    async fn bulk(&self, selection: &[&str]) -> Vec<(String, Value)> {
+        let args: Vec<String> = [selection, &["--yes", "--json"]].concat().iter().map(|a| a.to_string()).collect();
+        let done = fiscenvo_asp::ops::cli(&self.env.st, "document-retry", &args, "operator").await.unwrap();
+        let done: Value = serde_json::from_str(&done).unwrap();
+        let queued = done["queued"].as_array().unwrap().iter();
+        queued.map(|q| (q["document"].as_str().unwrap().to_string(), q["jobs"].clone())).collect()
+    }
+
     /// The reports corner 5 has about this document, in their order: the letters of their type codes, and their UUIDs (the
     /// UAE's have none of their own: the first one in them is the invoice's).
     async fn reported(&self, id: &str) -> (String, Vec<String>) {
@@ -386,6 +395,84 @@ async fn a_slovak_report_stands_while_its_document_waits_for_somebody_to_decide(
     assert_eq!(w.env.doc(&w.key, corrected).await["state"], "rejected");
     let (story, uuids) = w.reported(&new).await;
     assert_eq!((story.as_str(), &uuids[0]), ("SR", &uuids[1]));
+}
+
+/// `document-retry` for many: a report goes again without its document, a document without the report that corner 5 has
+/// refused, and a withdrawal by itself. (For the one document that a person names it is all of it: the tests around
+/// this.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bulk_retry_repeats_what_its_selection_says_and_nothing_else() {
+    let w = need_db!(world("und_bulk").await);
+    w.verdict(None);
+    let unanswered = w.given_up("SK", 1, "reported").await;
+    w.verdict(Some(Code::Rejected));
+    let refused = w.given_up("SK", 2, "rejected").await;
+    w.verdict(Some(Code::Accepted));
+    w.down(false);
+
+    // Corner 5 says that it does not have the first one's report. Nobody has said anything about its buyer.
+    w.sql("UPDATE documents SET tdd_sent_at = now() - interval '1 hour' WHERE id = $1", &unanswered).await;
+    let counted = time::OffsetDateTime::now_utc() - time::Duration::MINUTE;
+    let counted = counted.format(&time::format_description::well_known::Rfc3339).unwrap();
+    let done = w.bulk(&["--reports-unanswered", "--until", &counted, "--confirm-c5-missing"]).await;
+    assert_eq!(done, [(unanswered.clone(), json!(["report"]))]);
+    w.reaches(&unanswered, "failed", "accepted").await;
+    w.rounds().await;
+    assert_eq!((w.reported(&unanswered).await.0.as_str(), w.arrived(&unanswered).await), ("SS", 0));
+
+    // Both could not be delivered; what corner 5 has refused is still to be looked at.
+    let mut done = w.bulk(&["--failed-since", "2026-01-01"]).await;
+    done.sort_by_key(|(id, _)| *id == refused);
+    assert_eq!(done, [&unanswered, &refused].map(|id| (id.clone(), json!(["send"]))));
+    w.reaches(&unanswered, "sent", "accepted").await;
+    w.reaches(&refused, "sent", "rejected").await;
+    w.rounds().await;
+    assert_eq!((w.reported(&refused).await.0.as_str(), w.arrived(&refused).await), ("S", 1));
+    w.retry(&refused).await.unwrap();
+    w.reaches(&refused, "sent", "accepted").await;
+    assert_eq!(w.reported(&refused).await.0, "SR");
+
+    // Its sending was given up long ago, the withdrawal of its report just now.
+    let id = w.given_up("AE", 3, "accepted").await;
+    w.env.c5.refuse.store(true, Relaxed);
+    let open = "SELECT count(*) FROM jobs WHERE kind = 'report_withdraw' AND done_at IS NULL";
+    w.env.until("the withdrawal is given up", async || w.env.count(open).await == 0).await;
+    w.sql("UPDATE jobs SET done_at = now() - interval '2 days' WHERE ref_id = $1 AND kind = 'send'", &id).await;
+    w.env.c5.refuse.store(false, Relaxed);
+    w.down(false);
+    let yesterday = (time::OffsetDateTime::now_utc() - time::Duration::DAY).date().to_string();
+    assert_eq!(w.bulk(&["--failed-since", &yesterday]).await, [(id.clone(), json!(["report_withdraw"]))]);
+    w.reaches(&id, "failed", "withdrawn").await;
+    assert_eq!((w.reported(&id).await.0.as_str(), w.arrived(&id).await), ("SW", 0));
+}
+
+/// Corner 5 has the withdrawal, or may have it, and does not answer. The operator is too early, and all that the
+/// command does is that the next attempt is now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_withdrawal_that_the_operator_hurries_is_in_the_audit_log() {
+    let w = need_db!(world("und_hurried").await);
+    let id = w.given_up("AE", 1, "accepted").await;
+    w.env.c5.down.store(true, Relaxed);
+    fiscenvo_asp::jobs::run_due(&w.env.st).await.unwrap();
+    let waits =
+        "SELECT count(*) FROM jobs WHERE kind = 'report_withdraw' AND done_at IS NULL AND last_error IS NOT NULL
+                    AND run_at > now()";
+    assert_eq!(w.env.count(waits).await, 1);
+    let audited = async || -> Vec<Value> {
+        let sql = "SELECT detail FROM audit_log WHERE action = 'document.retry' AND target = $1 ORDER BY id";
+        sqlx::query_scalar(sql).bind(&id).fetch_all(&w.env.st.db).await.unwrap()
+    };
+    // For many it only says so.
+    assert_eq!(w.bulk(&["--failed-since", "2026-01-01"]).await, []);
+    assert_eq!((w.env.count(waits).await, audited().await), (1, vec![]));
+    assert!(w.retry(&id).await.unwrap_err().contains("being taken back"));
+    let hurried = json!({ "queued": [], "changed": ["report_withdraw"], "confirm_c5_missing": false });
+    assert_eq!((w.env.count(waits).await, audited().await), (0, vec![hurried.clone()]));
+    // It is due already.
+    assert!(w.retry(&id).await.unwrap_err().contains("being taken back"));
+    assert_eq!(audited().await, [hurried], "nothing was changed");
+    w.env.c5.down.store(false, Relaxed);
+    w.reaches(&id, "failed", "withdrawn").await;
 }
 
 /// The receiver had it all the time, and only its answers were lost.

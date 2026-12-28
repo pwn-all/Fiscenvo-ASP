@@ -1048,23 +1048,33 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   fiscenvo-asp document-retry --failed-since 2026-12-27T14:00:00Z --receiver POP000333 --yes   # to one access point, or 0235:…
   ```
 
-  It names what it leaves out, and why: a document that has arrived since, that its receiver has refused, that its client has
-  cancelled, or whose report is still being taken back. Stopped in the middle, it goes on where it was when you repeat it. A report that
-  corner 5 has rejected is not among them: it needs a look first, and its own `document-retry <document-id>`.
+  Of each document it sends again what was given up since then, and nothing else: a report without its document, a document with the
+  report that it needs. It names what it leaves out, and why: a document that has arrived since, that its receiver has refused, that its
+  client has cancelled, or whose report is still being taken back. Stopped in the middle, it goes on where it was when you repeat it. A
+  report that corner 5 has rejected is not among them: it needs a look first, and its own `document-retry <document-id>`.
 
   For an overdue `fta_state = 'reported'` document awaiting a
   missing C5 MLS past `MLS_DEADLINE_MINUTES` (UAE DCTCE SA §§3.2.2/4.2.2/5.2.2/7.2.2), reconcile status with corner 5
   first and then pass `--confirm-c5-missing` (`fiscenvo-asp document-retry <document-id> --confirm-c5-missing`), which
   records an audited operator confirmation note and sends the same report again as what it was (`TDT-006=S`, or `F` for a
-  received document that failed validation). `document-retry --reports-unanswered` counts all of these, and sends them again with
-  `--confirm-c5-missing --yes`. Not for an Omani report: the architecture forbids
+  received document that failed validation). For all of them:
+
+  ```sh
+  fiscenvo-asp document-retry --reports-unanswered     # counts them, and prints the second command with the time of this count (--json: `until`)
+  fiscenvo-asp document-retry --reports-unanswered --until 2026-12-28T14:05:00Z --confirm-c5-missing --yes
+  ```
+
+  Ask corner 5 between the two. The second one takes what was overdue at that time and still has no answer, and leaves alone what has
+  become overdue while you asked. It sends the reports, or their withdrawals, and never a document to its buyer. Not for an Omani
+  report: the architecture forbids
   to send it again without an answer (SA 1.0.5 §5.6, §6.6), the authority has to repeat its answer. When C3 rejects an outbound document
   via MLS `RE`, or it cannot be delivered for good (its receiver has not answered for three days, or refuses the message),
   after its TDD was already submitted or dispatched, a Withdraw TDD (`TDT-006=W`; in Oman `D`) is queued automatically
   (`fta_state = withdrawn` once C5 confirms); none when C5 has refused the TDD, and so has nothing to withdraw (`not_required`). One
   that was only not delivered can be sent again with `document-retry`: at once while the withdrawal has not gone out, which is then
-  dropped and the first report stands, or with a new report once the withdrawal is over; the command says so when it is too early,
-  and nobody can send the document after its issuer has cancelled it. When C5 has refused the withdrawal of such a document, the
+  dropped and the first report stands, or with a new report once the withdrawal is over; the command says so when it is too early, and
+  only has the withdrawal tried again at once. Nobody can send the document after its issuer has cancelled it. When C5 has refused the
+  withdrawal of such a document, the
   command sends the document too, as its first report still stands; is it to be given up instead, let its issuer cancel it first, and
   the command sends the withdrawal again. A Slovak report stands until the client corrects or cancels the
   document, or you send it again

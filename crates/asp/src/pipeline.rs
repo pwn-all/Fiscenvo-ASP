@@ -351,6 +351,33 @@ pub async fn retry_with(
     confirm_c5_missing: bool,
     actor: &str,
 ) -> Result<RetryOutcome, RetryError> {
+    retry_only(st, id, confirm_c5_missing, None, actor).await
+}
+
+/// What [`retry_only`] may repeat: what was selected of a document that nobody has looked at by itself. Never a report
+/// or a withdrawal that corner 5 has refused, as somebody has to see why first.
+#[derive(Clone, Copy)]
+pub enum Only<'a> {
+    /// Its jobs of these kinds, which were given up. (With the sending goes its report, where that was taken back or
+    /// never went out.)
+    GivenUp(&'a [&'a str]),
+    /// The report, or its withdrawal, that corner 5 should have answered by this time, and does not have, as it says.
+    Unanswered(time::OffsetDateTime),
+}
+
+/// [`retry_with`], of a document from a selection `only` what was selected.
+pub async fn retry_only(
+    st: &AppState,
+    id: Uuid,
+    confirm_c5_missing: bool,
+    only: Option<Only<'_>>,
+    actor: &str,
+) -> Result<RetryOutcome, RetryError> {
+    let may = |kind: &str| match only {
+        None => true,
+        Some(Only::GivenUp(kinds)) => kinds.contains(&kind),
+        Some(Only::Unanswered(_)) => false,
+    };
     let mut tx = st.db.begin().await?;
     let mls_deadline_secs = st.cfg.cluster.mls_deadline.as_secs_f64();
     // Jobs before their document, as the workers lock them; not IRAS's, which `replace_refused_in` closes with the document
@@ -363,7 +390,7 @@ pub async fn retry_with(
     let mut queued = vec![];
     // Given up a moment ago, or while its corner 5 was down as well: as if its report had never been asked back. One that has
     // arrived since got its new report, unless a worker of 2.0.0 ended the withdrawal.
-    if arrived_after_all_in(&mut tx, st, id).await? || keep_report_in(&mut tx, st, id).await? {
+    if may(JOB_SEND.0) && (arrived_after_all_in(&mut tx, st, id).await? || keep_report_in(&mut tx, st, id).await?) {
         queued.push(JOB_REPORT.0);
     }
     let row: Option<RetryRow> = sqlx::query_as(concat!(
@@ -392,7 +419,7 @@ pub async fn retry_with(
                   )) AS report_reconcile,
                 (((fta_state = 'rejected' AND fta_mls_rejected)
                   OR ($3 AND may.again AND fta_state = 'reported' AND tdd_receipt IS NOT NULL
-                      AND coalesce(tdd_sent_at, created_at) < now() - make_interval(secs => $2)))
+                      AND coalesce(tdd_sent_at, created_at) < coalesce($4, now()) - make_interval(secs => $2)))
                   AND NOT mls_rejected
                   AND NOT (direction = 'outbound' AND state = 'rejected')
                   AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'report' AND ref_id = d.id AND done_at IS NULL)) AS report_resubmit,
@@ -414,7 +441,7 @@ pub async fn retry_with(
                 (direction = 'outbound' AND mls_rejected
                   AND (tdd_withdraw_mls_rejected
                        OR ($3 AND may.again AND fta_state = 'reported' AND tdd_withdraw_receipt IS NOT NULL
-                           AND coalesce(tdd_withdraw_sent_at, created_at) < now() - make_interval(secs => $2)))
+                           AND coalesce(tdd_withdraw_sent_at, created_at) < coalesce($4, now()) - make_interval(secs => $2)))
                   AND fta_state NOT IN ('not_required', 'withdrawn')
                   AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'report_withdraw' AND ref_id = d.id AND done_at IS NULL)) AS withdraw_resubmit,
                 (NOT $3 AND may.again AND fta_state = 'reported' AND (
@@ -444,6 +471,10 @@ pub async fn retry_with(
     .bind(id)
     .bind(mls_deadline_secs)
     .bind(confirm_c5_missing)
+    .bind(match only {
+        Some(Only::Unanswered(by)) => Some(by),
+        _ => None,
+    })
     .fetch_optional(&mut *tx)
     .await?;
     let Some(RetryRow {
@@ -494,6 +525,14 @@ pub async fn retry_with(
         [report_failed, report_reconcile, report_resubmit, withdraw_failed, withdraw_reconcile, withdraw_resubmit]
             .map(|due| due && reports);
     let overdue_needs_confirm = overdue_needs_confirm && reports;
+    // Another attempt at what corner 5 has, or should have: it has refused that one, or not answered it.
+    let another = |refused: bool| match only {
+        None => true,
+        Some(Only::GivenUp(_)) => false,
+        Some(Only::Unanswered(_)) => !refused,
+    };
+    let report_resubmit = report_resubmit && another(fta_mls_rejected);
+    let withdraw_resubmit = withdraw_resubmit && another(tdd_withdraw_mls_rejected);
     for (job, failed, reconcile, label, reset_sql) in [
         (
             if uncleared { JOB_CLEAR } else { JOB_SEND },
@@ -519,7 +558,7 @@ pub async fn retry_with(
             "UPDATE documents SET fta_state = 'pending', tdd_withdraw_requested_at = coalesce(tdd_withdraw_requested_at, now()), updated_at = now() WHERE id = $1 RETURNING state, fta_state",
         ),
     ] {
-        if !failed && !reconcile {
+        if !failed && !reconcile || !may(job.0) {
             continue;
         }
         let need_reset = (matches!(job.0, "send" | "clear") && (failed || (state == "failed" && !refused)))
@@ -559,12 +598,12 @@ pub async fn retry_with(
         }
     }
     // Also where this process does not know its authority: the report waits for a worker that does.
-    if send_failed && taken_back {
+    if send_failed && taken_back && may(JOB_SEND.0) {
         report_anew_in(&mut tx, st, id).await?;
         fta = "pending".into();
         queued.push(JOB_REPORT.0);
     }
-    if mls_failed {
+    if mls_failed && may(JOB_MLS.0) {
         enqueue_in(&mut tx, JOB_MLS, id, 0).await?;
         let now = Current { client_id, state: &state, fta_state: &fta, report_only };
         event_in(&mut tx, st, id, "note", &now, Some("status message (MLS) queued again by the operator")).await?;
@@ -713,11 +752,21 @@ pub async fn retry_with(
         queued.push(JOB_REPORT_WITHDRAW.0);
     }
     let withdrawing = queued.is_empty() && withdrawing;
-    if withdrawing {
+    if withdrawing && only.is_none() {
         hurry_withdrawal_in(&mut tx, id).await?;
     }
-    if !queued.is_empty() {
-        let detail = json!({ "queued": queued, "confirm_c5_missing": confirm_c5_missing });
+    // By the rows themselves, as a withdrawal may have been brought forward, or ended, and nothing queued.
+    let mut changed: Vec<String> =
+        sqlx::query_scalar("SELECT kind FROM jobs WHERE ref_id = $1 AND xmin = pg_current_xact_id()::xid ORDER BY id")
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await?;
+    changed.retain(|kind| !queued.contains(&kind.as_str()));
+    if !(queued.is_empty() && changed.is_empty()) {
+        let mut detail = json!({ "queued": queued, "confirm_c5_missing": confirm_c5_missing });
+        if !changed.is_empty() {
+            detail["changed"] = json!(changed);
+        }
         crate::partner::audit(&mut tx, actor, None, Some(client_id), "document.retry", &id.to_string(), detail).await?;
     }
     crate::audit::commit(tx, st).await?;

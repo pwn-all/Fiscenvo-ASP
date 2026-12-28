@@ -473,7 +473,8 @@ async fn iras_gets_nothing_that_was_not_delivered_and_the_correction_of_what_was
         .unwrap();
     w.reaches(&late, "sent", "failed").await;
     refuse(&w, &late).await;
-    fiscenvo_asp::cli::command(&w.env.st, "document-retry", std::slice::from_ref(&late)).await.unwrap();
+    let all = ["--failed-since", "2026-01-01", "--yes"].map(str::to_string);
+    fiscenvo_asp::cli::command(&w.env.st, "document-retry", &all).await.unwrap();
     w.reaches(&late, "failed", "accepted").await;
 
     // The seller knows which sales IRAS wants.

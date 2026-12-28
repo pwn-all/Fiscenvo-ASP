@@ -549,6 +549,7 @@ async fn what_was_given_up_goes_out_again_together() {
         &["--failed-since", &yesterday, "--reports-unanswered"],
         &["--failed-since", &yesterday, "--confirm-c5-missing"],
         &["--reports-unanswered", "--receiver", BUYER],
+        &["--failed-since", &yesterday, "--until", &tomorrow],
         &["--failed-since", &yesterday, &fifth],
     ] {
         say(&w.env, "document-retry", wrong).await.unwrap_err();
@@ -570,19 +571,48 @@ async fn reports_without_an_answer_go_again_once_corner_5_says_that_it_has_none(
     // One of them is an Omani one: only the authority can repeat its answer.
     let omani = format!("UPDATE documents SET sender = '0248:1' WHERE id = '{}'", ids[1]);
     exec(&w.env, &omani).await;
-    for more in [&[][..], &["--yes"], &["--confirm-c5-missing"]] {
+    for more in [&[][..], &["--yes"]] {
         let rows = unanswered(more).await;
         assert_eq!(all(&rows, "documents"), ["1", "1"], "{rows:#}");
         assert!(rows[0]["left_out"].is_null() && rows[1]["left_out"].as_str().unwrap().contains("the OTA"), "{rows:#}");
     }
+    // The command to repeat it with has the time of what it has counted.
     let text = say(&w.env, "document-retry", &["--reports-unanswered", "--yes"]).await.unwrap();
+    let repeat = text.lines().last().unwrap().trim().strip_prefix("fiscenvo-asp document-retry ").unwrap();
+    let [_, "--until", counted, "--confirm-c5-missing", "--yes"] = repeat.split(' ').collect::<Vec<_>>()[..] else {
+        panic!("{text}")
+    };
     assert!(text.contains("Ask corner 5 first"), "{text}");
-    assert_eq!(w.env.count("SELECT count(*) FROM jobs WHERE done_at IS NULL").await, 0, "nothing without both");
+    assert_eq!(unanswered(&["--until", counted]).await[0]["until"], counted);
+    // One more has become overdue while corner 5 was asked about the others.
+    let third = w.submit(&invoice(3)).await;
+    w.reaches(&third, "sent", "reported").await;
+    exec(&w.env, &format!("UPDATE documents SET tdd_sent_at = now() - interval '12 minutes' WHERE id = '{third}'"))
+        .await;
+    assert_eq!(all(&unanswered(&[]).await, "documents"), ["2", "1"]);
+    let ago = |minutes| {
+        let at = time::OffsetDateTime::now_utc() - time::Duration::minutes(minutes);
+        at.format(&time::format_description::well_known::Rfc3339).unwrap()
+    };
+    let (asked, to_come) = (ago(5), ago(-5));
+    for without in [&[][..], &["--until", "at noon"], &["--until", &to_come], &["--until"]] {
+        let args = [&["--reports-unanswered", "--confirm-c5-missing", "--yes"], without].concat();
+        let refused = say(&w.env, "document-retry", &args).await.unwrap_err();
+        assert!(refused.contains("--until"), "{refused}");
+    }
+    assert_eq!(w.env.count("SELECT count(*) FROM jobs WHERE done_at IS NULL").await, 0, "nothing without all of it");
     *w.env.c5.verdict.lock().unwrap() = Some(peppol::mls::Code::Accepted);
-    let done = unanswered(&["--confirm-c5-missing", "--yes"]).await;
+    let done = unanswered(&["--until", &asked, "--confirm-c5-missing", "--yes"]).await;
     assert_eq!((&done["queued"][0]["document"], &done["queued"][0]["jobs"]), (&json!(ids[0]), &json!(["report"])));
-    assert_eq!(all(&done["left_out"], "document"), [ids[1].as_str()]);
+    assert_eq!((all(&done["queued"], "document").len(), all(&done["left_out"], "document")), (1, vec![ids[1].clone()]));
     w.reaches(&ids[0], "sent", "accepted").await;
+    // Whatever the selection was, the document itself is asked, once it is locked: somebody may have sent its report
+    // again since.
+    let only = pipeline::Only::Unanswered(time::OffsetDateTime::now_utc() - time::Duration::minutes(5));
+    let again = pipeline::retry_only(&w.env.st, third.parse().unwrap(), true, Some(only), "operator").await.unwrap();
+    assert!(again.queued.is_empty(), "{:?}", again.queued);
+    let shown = ask(&w.env, "document-show", &[&third]).await;
+    assert_eq!((&shown["fta_state"], shown.to_string().contains("--confirm-c5-missing")), (&json!("reported"), false));
 }
 
 /// docs/OPERATIONS.md, "Our status message does not reach the access point".
@@ -627,6 +657,10 @@ async fn a_status_message_is_listed_sent_at_once_or_ended() {
     assert_eq!(status(&w.env.st).await.1, ["given_up", "overdue"]);
     w.peers[0].refuse.store(false, Relaxed);
     assert_eq!(ask(&w.env, "mls-send", &["POP000333"]).await["queued"].as_array().unwrap().len(), 2);
+    // (`document-retry` for all that was given up has the same.)
+    exec(&w.env, "DELETE FROM jobs WHERE kind = 'mls' AND done_at IS NULL").await;
+    let given_up = ask(&w.env, "document-retry", &["--failed-since", "2026-01-01", "--yes"]).await;
+    assert_eq!(all(&given_up["queued"], "jobs"), ["[\"mls\"]", "[\"mls\"]"], "{given_up:#}");
     jobs::run_due(&w.env.st).await.unwrap();
     assert_eq!((answers(), list(&[]).await), (3, json!([])));
     for id in [&second, &third] {
@@ -651,7 +685,7 @@ async fn a_status_message_is_listed_sent_at_once_or_ended() {
             .fetch_all(&w.env.st.db)
             .await
             .unwrap();
-    assert_eq!(audited, [("mls.end".into(), 1), ("mls.send".into(), 3)]);
+    assert_eq!(audited, [("document.retry".into(), 3), ("mls.end".into(), 1), ("mls.send".into(), 3)]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

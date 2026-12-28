@@ -148,8 +148,8 @@ What is new:
 - **The person on call needs no SQL.** `fiscenvo-asp status` says on one screen what needs somebody and why (exit code 1 when anything
   does), also which reports a tax authority has refused (new alert `AspFtaReportsRefused`). `document-find` and `document-show` follow a
   document by any id that the other side quotes, and `document-retry --failed-since <time>` counts what an outage has left behind and
-  sends it again with `--yes`. Further commands deal with status messages, clients, participants, the Peppol Directory and the monthly
-  reports. All answer in JSON too (`--json`), and each deployment has a place for them
+  sends it again with `--yes`: of each document what was given up, and nothing else. Further commands deal with status messages, clients,
+  participants, the Peppol Directory and the monthly reports. All answer in JSON too (`--json`), and each deployment has a place for them
   ([OPERATIONS.md](OPERATIONS.md#operator-commands)).
 - **Whom you serve, on record.** Every participant has a sealed record of the company behind it, with the items that Peppol's Internal
   Regulations ask for, its consent and the date of its contract. Clients and partners send it (`end_user`, or `PATCH …/end-user`), or you
