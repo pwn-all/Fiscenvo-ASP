@@ -212,6 +212,10 @@ fn mutations() -> Vec<Mutation> {
             v["exchange_rate"] = json!("3.67");
             "currency".into()
         }),
+        ("number too long to be stored", |v| {
+            v["number"] = json!("N".repeat(600));
+            "number".into()
+        }),
         ("unknown category", |v| {
             v["lines"][0]["vat"]["category"] = json!("X");
             "lines[0].vat.category".into()
@@ -857,6 +861,25 @@ fn a_field_of_another_specification_is_refused_by_its_name() {
     let (path, message) = problems(&doc).remove(0);
     assert_eq!(path, "specification");
     assert!(message.contains("must be one of pint-ae, bis-billing-3, xrechnung, nlcius"), "{message}");
+}
+
+/// A service that does not exchange the specification names those that a JSON document can have instead.
+#[test]
+fn a_specification_that_is_not_exchanged_is_refused_with_those_that_are() {
+    let refused = |enabled: &[&'static str]| {
+        let enabled = fiscenvo_asp::spec::parse_list(enabled.iter().copied()).unwrap();
+        let body = serde_json::to_vec(&example("standard-invoice")).unwrap();
+        match json_doc::prepare_in(&enabled, &body, usize::MAX) {
+            Err(Refusal::Invalid(p)) => p.into_iter().map(|p| (p.rule, p.path, p.message)).collect::<Vec<_>>(),
+            other => panic!("{:?}", other.map(|p| p.xml)),
+        }
+    };
+    for (enabled, instead) in
+        [(&["pint-my", "bis-billing-3", "nlcius"][..], "only bis-billing-3, nlcius"), (&["pint-my"], "send UBL")]
+    {
+        let message = format!("specification pint-ae is not exchanged by this service: {instead}");
+        assert_eq!(refused(enabled), [("asp-specification", "specification".to_string(), message)]);
+    }
 }
 
 /// The schema's description of the field at `path`.

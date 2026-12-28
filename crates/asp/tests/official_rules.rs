@@ -865,6 +865,18 @@ fn defects() -> (Vec<Defect>, Vec<Defect>) {
             v["lines"][i]["unit_code"] = json!("QQQQ");
             format!("lines[{i}].unit_code")
         }),
+        ("unit code of a line whose reason another one gives", |v| {
+            if v["seller"].get("vat_id").is_none() {
+                return String::new();
+            }
+            without(v, "", &["allowances", "charges"]);
+            let mut line = v["lines"][0].clone();
+            line["vat"] = json!({ "category": "E" });
+            v["lines"] = json!([line, line, line]);
+            v["lines"][0]["vat"]["exemption_reason"] = json!("Education");
+            v["lines"][2]["unit_code"] = json!("QQQQ");
+            "lines[2].unit_code".into()
+        }),
         ("line period outside the invoice's", |v| {
             let i = last(v);
             v["billing_period"] = json!({ "start_date": "2026-11-01", "end_date": "2026-11-30" });
@@ -1038,12 +1050,14 @@ fn the_fields_of_a_large_json_document_are_found_within_the_budget() {
     let errors = json_doc::errors(doc.to_string().as_bytes(), &found, judge);
     // (Two stylesheets, each within what was left.)
     assert!((100_000_000..200_000_000).contains(&work.used()), "{} units", work.used());
-    let paths: BTreeSet<_> = errors.as_array().unwrap().iter().map(|e| e["path"].as_str().unwrap()).collect();
+    let paths: BTreeSet<_> = errors.as_array().unwrap().iter().filter_map(|e| e["path"].as_str()).collect();
     // (One mistake in every line shows in the first.)
     for found in ["buyer.identifiers[0].scheme", "buyer.endpoint", "lines[0].item.standard_id.scheme"] {
         assert!(paths.contains(found), "{found}: {errors}");
     }
     assert!(paths.iter().any(|p| p.starts_with("lines[1")) && paths.iter().any(|p| p.contains("[*]")), "{errors}");
+    // (What the search did not come to is not blamed on the document's own allowance.)
+    assert!(!paths.iter().any(|p| p.starts_with("allowances") || p.starts_with("charges")), "{errors}");
 }
 
 /// The fatal rules that no document we write can break: what the model requires or has once, codes and identifiers of

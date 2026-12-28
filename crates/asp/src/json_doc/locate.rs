@@ -35,6 +35,7 @@ const CANDIDATES: &[(&str, &[&str])] = &[
     ("asp-issuer", &["specification"]),
     ("asp-sk-specification", &["specification"]),
     // Header and references.
+    ("asp-id-length", &["number"]),
     ("ibr-005", &["currency"]),
     ("ibr-cl-03", &["currency"]),
     ("ibr-cl-04", &["currency"]),
@@ -283,14 +284,21 @@ struct Finder<'a, 'b> {
 }
 
 impl Finder<'_, '_> {
-    /// Does the variant raise the rule? (Its totals are not checked: they do not fit a cut-down document.)
+    /// Nothing is left to try a variant with: making one of a large document takes time too.
+    fn spent(&self) -> bool {
+        self.budget.variants == 0 || self.budget.ubl == 0 || self.budget.work == 0
+    }
+
+    /// Does the variant raise the rule? (Its totals are not checked, which do not fit a cut-down document, nor is what
+    /// the document has passed: one line may give the reason why another one is exempt.)
     fn fires(&mut self, v: &Value) -> bool {
-        if self.budget.variants == 0 || self.budget.ubl == 0 || self.budget.work == 0 {
+        if self.spent() {
             return false;
         }
         self.budget.variants -= 1;
         let Ok(bytes) = serde_json::to_vec(v) else { return false };
-        let p = match super::prepare(&bytes, self.budget.ubl) {
+        let Ok(doc) = super::parse(&bytes) else { return false };
+        let p = match super::written(&doc, vec![], self.budget.ubl) {
             Ok(p) => p,
             Err(super::Refusal::TooLarge(_)) => {
                 self.budget.ubl = 0;
@@ -318,6 +326,9 @@ impl Finder<'_, '_> {
 
     /// The same with only `part` of the array at `steps`.
     fn fires_with(&mut self, v: &Value, steps: &[Step], part: &[Value]) -> Option<bool> {
+        if self.spent() {
+            return Some(false);
+        }
         let mut cut = v.clone();
         *at(&mut cut, steps)? = Value::Array(part.to_vec());
         Some(self.fires(&cut))
@@ -413,6 +424,15 @@ fn of_lines(rule: &str) -> bool {
     candidates(rule).iter().any(|c| c.starts_with("lines"))
 }
 
+/// Whether `v` has the object or the array element that the field `segs` is one of.
+fn has_place(v: &Value, segs: &[Seg<'_>]) -> bool {
+    match segs {
+        [] | [Seg::Key(_)] => true,
+        [Seg::Key(k), rest @ ..] => v.get(*k).is_some_and(|child| !child.is_null() && has_place(child, rest)),
+        [Seg::Each, rest @ ..] => v.as_array().is_some_and(|all| all.iter().any(|e| has_place(e, rest))),
+    }
+}
+
 /// The field that `rule` is about in the document that raises it (`short`: the same with fewer lines).
 fn field(
     rule: &str,
@@ -424,16 +444,25 @@ fn field(
 ) -> Option<String> {
     // Whether the rule wants the field left out, and the field.
     let template = |c: &'static str| c.strip_prefix('-').map_or((false, c), |t| (true, t));
-    let cands: Vec<(bool, &str)> = candidates(rule).iter().map(|c| template(c)).collect();
+    let mut cands: Vec<(bool, &str)> = candidates(rule).iter().map(|c| template(c)).collect();
+    // What the document has a place for, unless it has none for any: no charge's reason is wrong without charges.
+    let possible = |(_, t): &(bool, &str)| doc.is_none_or(|v| has_place(v, &segments(t)));
+    let any = cands.iter().any(possible);
+    cands.retain(|c| !any || possible(c));
     let (_, first) = cands.first()?;
-    let fallback = first.replace("[]", "[*]");
-    let Some(v) = doc else { return Some(fallback) };
+    // When the search does not decide between several: the likeliest of PINT AE's, but none of the official rules'.
+    let decided = cands.len() == 1 || !any || CANDIDATES.iter().any(|(r, _)| *r == rule);
+    let fallback = decided.then(|| first.replace("[]", "[*]"));
+    let Some(v) = doc else { return fallback };
     if cands.len() == 1 && !first.contains("[]") {
-        return Some(first.to_string());
+        return fallback;
     }
     let mut f = Finder { judge, rule, budget };
     let v = short.filter(|short| !of_lines(rule) && f.fires(short)).unwrap_or(v);
     for (i, (_, template)) in cands.iter().enumerate() {
+        if f.spent() {
+            break;
+        }
         let mut variant = v.clone();
         for (j, (unwanted, other)) in cands.iter().enumerate() {
             if i != j {
@@ -449,7 +478,7 @@ fn field(
             return found;
         }
     }
-    Some(fallback)
+    fallback
 }
 
 #[cfg(test)]
@@ -479,6 +508,27 @@ mod tests {
         assert!(validated <= UBL_BUDGET / ubl + 1, "{validated} variants of {} KiB each", ubl >> 10);
         // Every violation still gets a field: the rule's first candidate when the search could not decide.
         assert!(paths.iter().all(|p| p.as_deref() == Some("seller.endpoint")), "{paths:?}");
+    }
+
+    /// Where a validation service of the operator refused the document there are no rules here to decide with.
+    #[test]
+    fn a_field_that_nothing_decides_is_not_guessed() {
+        let mut doc: Value = serde_json::from_str(include_str!("../../tests/json/bis-intra-community.json")).unwrap();
+        let official = Default::default();
+        let judge = Judge::today(crate::pint::CURRENT, &official);
+        let located = |doc: &Value, rule: &str| {
+            locate(doc.to_string().as_bytes(), &[crate::ubl::fatal(rule, "")], judge).remove(0)
+        };
+        assert_eq!(located(&doc, "BR-CO-09"), None, "the seller's or the buyer's");
+        assert_eq!(located(&doc, "BR-CL-20").as_deref(), Some("charges[*].reason_code"), "no line has a charge");
+        let charges = doc.as_object_mut().unwrap().remove("charges").unwrap();
+        doc["lines"][0]["charges"] = charges;
+        assert_eq!(located(&doc, "BR-CL-20").as_deref(), Some("lines[*].charges[*].reason_code"));
+        doc["delivery"] = Value::Null;
+        assert_eq!(located(&doc, "BR-IC-12").as_deref(), Some("delivery.address"), "what is missing");
+        doc["note"] = Value::from("x".repeat(MAX_SEARCHED));
+        assert_eq!(located(&doc, "BR-CO-09"), None, "too large to be searched");
+        assert_eq!(located(&doc, "BR-CL-23").as_deref(), Some("lines[*].unit_code"));
     }
 
     #[test]

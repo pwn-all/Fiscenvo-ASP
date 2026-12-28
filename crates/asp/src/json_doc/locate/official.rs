@@ -1,6 +1,6 @@
 //! The JSON fields that the official rules of BIS Billing 3.0, XRechnung and NLCIUS are about. Every fatal rule of the
 //! releases in `rules` is here or among those that no document we write can break
-//! (`every_official_rule_has_its_fields`, tests/official_rules.rs).
+//! (`every_official_rule_has_its_json_field`, tests/official_rules.rs).
 
 const TAX_IDS: &[&str] = &["seller.vat_id", "buyer.vat_id", "tax_representative.vat_id"];
 /// Whichever of them carries the scheme; an identifier goes with its scheme.

@@ -110,6 +110,31 @@ fn a_report_reads_its_document_once() {
     assert!(matches!(ubl::for_report("<other/>"), Ok((None, doc)) if doc.nodes.len() == 1));
 }
 
+#[test]
+fn a_search_for_fields_that_has_spent_its_budget_copies_the_document_no_more() {
+    // Rules that may be about several fields each, on a document with 5 000 identifiers. (Its unknown field ends the
+    // reading of each variant at once: the copies are what is counted.)
+    let mut doc: serde_json::Value = serde_json::from_str(&common::fixture("../json/bis-billing-3.json")).unwrap();
+    doc["a"] = true.into();
+    doc["seller"]["identifiers"] = vec![serde_json::json!({ "id": "1" }); 5000].into();
+    doc["charges"] = doc["allowances"].clone();
+    let body = doc.to_string();
+    let search = |rules: &[String]| {
+        let found = rules.iter().map(|r| ubl::Violation { rule: r.clone(), severity: "fatal", message: String::new() });
+        let (found, official) = (found.collect::<Vec<_>>(), Default::default());
+        let judge = fiscenvo_asp::json_doc::Judge::today(fiscenvo_asp::pint::CURRENT, &official);
+        allocated_by(|| fiscenvo_asp::json_doc::errors(body.as_bytes(), &found, judge)).1
+    };
+    let mut rules: Vec<String> = (40..58).map(|n| format!("PEPPOL-COMMON-R0{n}")).collect();
+    let others = "PEPPOL-COMMON-R056-1 PEPPOL-COMMON-R056-2 PEPPOL-EN16931-CL008 BR-CO-09 BR-CL-14 BR-CL-25 BR-AE-02 \
+                  BR-AE-03 BR-AE-04 BR-IC-02 BR-IC-03 BR-IC-04 BR-O-02 BR-O-03 BR-O-04 BR-CO-17 SE-R-006 BR-CL-19 BR-CL-20";
+    rules.extend(others.split_whitespace().map(String::from));
+    let spent = search(&rules);
+    rules.extend((104..112).map(|n| format!("PEPPOL-EN16931-P0{n}")));
+    let more = search(&rules);
+    assert!(more < spent + spent / 10, "{more} bytes allocated, where spending the budget takes {spent}");
+}
+
 /// The fixture invoice with `content` as the content of its one extension.
 fn with_extension(content: &str) -> String {
     let ext = "urn:oasis:names:specification:ubl:schema:xsd:CommonExtensionComponents-2";
@@ -387,6 +412,50 @@ async fn the_access_point_and_the_worker_read_documents_in_turns() {
     let ((), (code, answer)) = tokio::join!(jobs, message);
     assert_eq!((code, common::ebms_code(&answer).as_deref()), (200, Some("EBMS:0003")), "{answer}");
     assert_eq!(env.count(reported).await, 1);
+}
+
+/// Finding the fields of a refused JSON document runs the rules on its variants: that waits for its turn as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_fields_of_a_refused_json_document_are_found_in_turns() {
+    use std::sync::{Arc, Mutex, OnceLock};
+    // A validation service that refuses the document and has taken every turn by then.
+    let processors = std::thread::available_parallelism().unwrap().get() as u32;
+    let (turns, taken) = (Arc::new(OnceLock::<Arc<tokio::sync::Semaphore>>::new()), Arc::new(Mutex::new(None)));
+    let (all, kept) = (turns.clone(), taken.clone());
+    let refuse = move |axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| {
+        let (all, kept) = (all.clone(), kept.clone());
+        async move {
+            let all = all.get().unwrap().clone().acquire_many_owned(processors).await.unwrap();
+            *kept.lock().unwrap() = Some(all);
+            let errors = serde_json::json!([{ "rule": "BR-CL-23", "message": "m" }]);
+            axum::Json(serde_json::json!({ "errors": errors, "customization": q["customization"] }))
+        }
+    };
+    let (l, url) = common::bind().await;
+    common::serve(l, axum::Router::new().route("/validate", axum::routing::post(refuse)));
+    let env = common::setup_with("rb_fields", |c| {
+        c.validator_url = Some(format!("{url}/validate"));
+        c.specifications = fiscenvo_asp::spec::parse_list(["bis-billing-3"].into_iter()).unwrap();
+        c.country = "BE".into();
+    });
+    let env = need_db!(env.await);
+    turns.set(env.st.processors.clone()).unwrap();
+    let (_, key) = env.client("Erp", common::ALL).await;
+    let doc = serde_json::from_str(&common::fixture("../json/bis-billing-3.json")).unwrap();
+    let answer = env.pcall(&key, reqwest::Method::POST, "/v1/validate", doc);
+    tokio::pin!(answer);
+    let refused = async {
+        while taken.lock().unwrap().is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    };
+    tokio::select! {
+        early = &mut answer => panic!("found out of turn: {early:?}"),
+        () = refused => drop(taken.lock().unwrap().take()),
+    }
+    let (code, v) = answer.await;
+    assert_eq!((code, v["errors"][0]["path"].as_str()), (200, Some("lines[*].unit_code")), "{v}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

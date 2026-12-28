@@ -384,9 +384,10 @@ is a front end to the existing pipeline, not a second one:
    several, or the field is in an array, the rule is reproduced on variants of the client's document (other candidates
    swapped for known-good values from `json_doc/fields.json` or `fields.en16931.json`, arrays halved down to the first
    element that still raises it), at most 120 validations and 32 MiB of UBL written per request (so the search never costs
-   more than checking one and a half of the largest documents, however long it runs on a blocking thread), for bodies up to
-   512 KiB. The official rules get 100 million units of work for it, a fifth of what one of their stylesheets may take on a
-   document (`rules::MAX_WORK`).
+   more than checking one and a half of the largest documents), for bodies up to 512 KiB. The official rules get 100
+   million units of work for it, a fifth of what one of their stylesheets may take on a document (`rules::MAX_WORK`), in
+   one of the turns that every check waits for (`AppState::compute`). Which of several fields an official rule is about is
+   not guessed when the search does not decide it: the error then has no `path`.
 
 Proof: golden UBL for the guide's examples; 800 generated documents (every document type, VAT category,
 allowances and charges at both levels, foreign currency, special transaction types, self-billing) accepted by our
@@ -397,7 +398,7 @@ the serde model and the guide's field reference kept equal by a test; an end-to-
 corner-5 report. For EN 16931 (`tests/official_rules.rs`, `make official`): the guide's examples and 900 generated documents
 (every category, allowances and charges at both levels, foreign currency, exemptions, credit notes, self-billing, negative
 invoices, half cents) accepted by the UBL 2.1 XSD and by every release of their specification's rules, BIS Billing 3.1.0
-among them, their amounts calculated once more in the test; 57 defects refused at their field under each release;
+among them, their amounts calculated once more in the test; 58 defects refused at their field under each release;
 every fatal rule of the releases either in the table or on a list of those that our UBL cannot break; the examples sent as
 JSON and delivered.
 

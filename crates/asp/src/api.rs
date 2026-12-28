@@ -182,13 +182,13 @@ fn refused(st: &AppState, refusal: json_doc::Refusal) -> Response {
     res
 }
 
-/// The errors of a refused JSON submission with the field of each (off the async runtime: finding a field can
-/// validate variants of the document).
+/// The errors of a refused JSON submission with the field of each. Finding a field can validate variants of the
+/// document, which takes the official rules seconds.
 async fn json_errors(st: &AppState, body: Bytes, violations: Vec<ubl::Violation>) -> Value {
     let version = crate::pint::order(&st.cfg.pint_versions).next().unwrap_or(crate::pint::CURRENT);
     let (fallback, official) = (json!(violations), st.rules.clone());
     let find = move || json_doc::errors(&body, &violations, json_doc::Judge::today(version, &official));
-    tokio::task::spawn_blocking(find).await.unwrap_or(fallback)
+    st.compute(find).await.unwrap_or(fallback)
 }
 
 /// The Idempotency-Key of a request. One that cannot be used is refused: a client whose key was ignored would learn it only

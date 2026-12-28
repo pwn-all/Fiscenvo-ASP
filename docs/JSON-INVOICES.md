@@ -130,8 +130,9 @@ A document whose UBL the rules of its specification refuse is stored as rejected
 `path` names the field the rule is about: the first element of an array that raises it (`lines[21].unit_code`),
 or the object when the fix is to add something to it (`seller.address`). `[*]` means some element we could not
 single out: two that do not go together, or a document over 512 KiB, which is not searched (on a large document the
-search may stop early). A rule that concerns no field of the JSON has no `path`. `POST /v1/validate` answers `200` with
-the same `errors`, `valid: false`, and the UBL when there is one.
+search may stop early, and where the operator has a validation service of its own there is none for EN 16931). There is
+no `path` when the rule concerns no field of the JSON, or could be about several and nothing told which.
+`POST /v1/validate` answers `200` with the same `errors`, `valid: false`, and the UBL when there is one.
 
 | `rule` | Meaning | Fix |
 | ------ | ------- | --- |
@@ -139,7 +140,7 @@ the same `errors`, `valid: false`, and the UBL when there is one.
 | `json-schema` | Unknown, missing or duplicate field, one of another specification, wrong type, blank text, a decimal with an exponent, a comma or too many decimals, a date that does not exist, a field that does not go with another (`percent` without `base_amount`, both `uri` and `content` on an attachment), something that the specification requires, more than 250 000 values in the document. | See the [fields](#fields); the message names the specification's rule where there is one. |
 | `json-value` | A value of the right form but impossible: `base_quantity` or `exchange_rate` 0, a negative price, a `gross_price` below the price, an endpoint without its scheme, `self_billing` where the specification has none, amounts too large to calculate with. | Correct the value. |
 | `json-total` | A figure you stated differs from ours. `expected` is ours. | Use our value, or fix your calculation (see above). |
-| `asp-specification` | This service does not exchange the `specification`. | One of those that the message names. |
+| `asp-specification` | This service does not exchange the `specification`. | One of those that the message names, or UBL. |
 | `asp-uae-issuer`, `asp-issuer`, `asp-sk-specification` | The issuer's country has a specification of its own, or a sale within Slovakia is not in BIS Billing 3.0. | `specification`. |
 | `asp-ibt-034`, `asp-ibt-049` | The sender's or the receiver's address cannot be one: PINT AE wants a UAE `0235:` sender, and a `0235:` receiver, one of the MoF's predefined endpoints (`0235:9900000097`/`98`/`99`) or a receiver abroad (none for a self-billed document); the others a scheme of the Peppol list. | `seller.endpoint`, `buyer.endpoint`. |
 
@@ -283,7 +284,8 @@ quantities (prices are never negative). `preceding_invoices` names what it corre
 | `L`, `M` | IGIC (Canary Islands), IPSI (Ceuta and Melilla) | the rate | `seller.vat_id` |
 
 A rate of 0 is filled in when you leave it out. Instead of its `vat_id` a seller may have a `tax_registration_id` (not
-for `K` and `G`) or a `tax_representative`.
+for `K` and `G`) or a `tax_representative`; it then needs its `legal_registration` or one of `identifiers` too
+(BR-CO-26).
 
 **Why there is no VAT** stands once for each category, in the VAT breakdown. Give the reason with any of its lines,
 allowances or charges: `exemption_reason_code`, `exemption_reason`, or both. Two different reasons in one category do not

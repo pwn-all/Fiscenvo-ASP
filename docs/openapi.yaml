@@ -305,8 +305,9 @@ paths:
           troubleshooting; it is no tax record.
         * A JSON document (`application/json`) is read strictly, its amounts and totals are calculated as its
           `specification` defines them (PINT AE when it names none; `bis-billing-3`, `xrechnung` or `nlcius`), and the UBL
-          written from it goes through the same steps. One that cannot become UBL, or not one that this service exchanges,
-          is `422 invalid_document` and nothing is stored. Its stored errors also name the JSON field (`path`).
+          written from it goes through the same steps. One that cannot become UBL, or whose specification this service
+          does not exchange, is `422 invalid_document` and nothing is stored. Its stored errors also name the JSON field
+          (`path`).
           The body and the UBL written from it are each limited to `MAX_DOCUMENT_BYTES`.
       security:
         - clientKey: [documents:write]
@@ -3563,7 +3564,8 @@ components:
           type: string
           description: >-
             JSON documents only: the field the rule is about (`lines[2].vat.category`; `[*]` for an element that
-            could not be singled out; empty for the document as a whole). Absent when the rule concerns no field.
+            could not be singled out; empty for the document as a whole). Absent when the rule concerns no field, or one
+            of several and nothing told which.
         expected:
           type: string
           description: '`json-total` only: the value we calculated.'
@@ -3663,7 +3665,9 @@ components:
           description: The currency of the document (IBT-005, ISO 4217).
         amount_due:
           type: [string, 'null']
-          description: The total to pay (IBT-115), a decimal number; below zero when money goes back.
+          description: >-
+            The total to pay (IBT-115), a decimal number; of a credit note the total credited. Below zero in a document
+            that takes more back than it asks for.
         due_date:
           type: [string, 'null']
           format: date

@@ -75,15 +75,21 @@ pub fn prepare_in(enabled: &[&'static Spec], body: &[u8], limit: usize) -> Resul
     let doc = parse(body).map_err(|p| Refusal::Invalid(vec![p]))?;
     let mut problems = check(&doc);
     if !enabled.contains(&doc.specification) {
-        let names = enabled.iter().map(|s| s.name).collect::<Vec<_>>().join(", ");
-        let message = format!("{} is not exchanged by this service, only {names}", doc.specification.name);
+        let names: Vec<_> = enabled.iter().map(|s| s.name).filter(|n| model::SPECIFICATIONS.contains(n)).collect();
+        let instead = if names.is_empty() { "send UBL".into() } else { format!("only {}", names.join(", ")) };
+        let message = format!("{} is not exchanged by this service: {instead}", doc.specification.name);
         problems.insert(0, Problem::new("specification", "asp-specification", message));
     }
+    written(&doc, problems, limit)
+}
+
+/// The UBL of a document that has no `problems`, nor any in its amounts.
+fn written(doc: &Document, mut problems: Vec<Problem>, limit: usize) -> Result<Prepared, Refusal> {
     // Stated totals that follow exact rounding where PINT AE 1.0.4's artefacts round a half cent down are the
     // client's choice (calc::legacy_round).
-    let computed = match calc::compute(&doc, true) {
+    let computed = match calc::compute(doc, true) {
         Err(p) if doc.totals.is_some() && p.iter().all(|x| x.rule == "json-total") => {
-            calc::compute(&doc, false).map_err(|_| p)
+            calc::compute(doc, false).map_err(|_| p)
         }
         other => other,
     };
@@ -95,8 +101,8 @@ pub fn prepare_in(enabled: &[&'static Spec], body: &[u8], limit: usize) -> Resul
             return Err(Refusal::Invalid(problems));
         }
     };
-    let uuid = doc.specification.is_uae().then(|| uuid_for(&doc));
-    let xml = write::ubl(&doc, &computed, uuid.as_deref(), limit).map_err(Refusal::TooLarge)?;
+    let uuid = doc.specification.is_uae().then(|| uuid_for(doc));
+    let xml = write::ubl(doc, &computed, uuid.as_deref(), limit).map_err(Refusal::TooLarge)?;
     Ok(Prepared { xml, totals: computed.totals(), half_cents: computed.half_cents })
 }
 

@@ -189,7 +189,8 @@ participants of several countries. Give every service the same values.
   `{"customization":"<the same CustomizationID>","errors":[…]}`. Any other status, or an answer without the same
   `customization`, counts as an outage (`503`, the sender retries): rules that were not run accept nothing. An error
   refuses the document unless its `severity` is `warning`, `warn`, `information` or `info`. It checks PINT AE documents
-  too (`?pint=…`, above).
+  too (`?pint=…`, above). Without the rules in the process an error of a JSON document names its field (`path`) only
+  where the rule can be about no other.
 * **Participants.** `POST /v1/participants` takes an identifier of any scheme participants register under (Peppol
   code list 9.8), with `country` and `specifications` where they differ from your country and its preset. A number that
   breaks its scheme's rule (length, check digits) is refused; whether it is the claimant's, the operator verifies as for
