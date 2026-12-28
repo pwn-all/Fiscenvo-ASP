@@ -641,6 +641,18 @@ mod tests {
             let v = parse(&xml).unwrap_err().remove(0);
             assert_eq!((&*v.rule, v.xpath.as_deref(), v.line), (rule, Some(xpath), Some(line)), "{v:?}");
         }
+        // What the field wants, when its value has another form.
+        for (right, wrong, said) in [
+            (">2026-12-15<", ">15/12/2026<", "IssueDate must be a date like 2026-12-31, without spaces"),
+            (">10:30:00+04:00<", ">9:00<", "IssueTime must be a time like 10:30:00, without spaces"),
+            (
+                ">4</cbc:InvoicedQuantity>",
+                ">4,5</cbc:InvoicedQuantity>",
+                "InvoicedQuantity must be a number like 1050.00",
+            ),
+        ] {
+            assert_eq!(parse(&INVOICE.replace(right, wrong)).unwrap_err()[0].message, said);
+        }
         // No element to name, but a line.
         let v =
             parse(&INVOICE.replace("Corniche Road</cbc:StreetName>", "Corniche & Road</cbc:StreetName>")).unwrap_err();

@@ -214,19 +214,19 @@ fn leaf(doc: &Document, n: NodeId, leaf: &Leaf) -> Result<(), Wrong> {
         return wrong(format!("{name} requires the attribute {missing}"));
     }
     let text = doc.text(n);
-    let valid = match leaf.lexical {
-        "date" => date(&text),
-        "time" => clock_time(&text),
-        "boolean" => matches!(text.trim_matches(WS), "true" | "false" | "1" | "0"),
-        "decimal" => decimal(&text).is_some(),
-        "base64Binary" => base64(&text),
+    let wanted = match leaf.lexical {
+        "date" if !date(&text) => "a date like 2026-12-31, without spaces",
+        "time" if !clock_time(&text) => "a time like 10:30:00, without spaces",
+        "boolean" if !matches!(text.trim_matches(WS), "true" | "false" | "1" | "0") => "true or false",
+        "decimal" if decimal(&text).is_none() => "a number like 1050.00",
+        "base64Binary" if !base64(&text) => "a file in base64",
         // Codes and identifiers; free text is a "string".
         "normalizedString" if text.len() > MAX_CODE_BYTES => {
             return wrong(format!("{name} is longer than {MAX_CODE_BYTES} bytes"));
         }
-        _ => true,
+        _ => return Ok(()),
     };
-    if valid { Ok(()) } else { wrong(format!("Invalid UBL {name}")) }
+    wrong(format!("{name} must be {wanted}"))
 }
 
 /// Element-only content: no attributes, no text (white space aside).
