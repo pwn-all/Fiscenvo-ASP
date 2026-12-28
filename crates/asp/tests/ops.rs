@@ -252,6 +252,29 @@ async fn status_watches_the_workers_the_certificates_and_the_end_users_too() {
     assert!(needs == ["given_up"] && row["what"] == "webhook" && row["reason"] == "HTTP 410", "{all:#}");
     assert!(row["ids"].is_null() && row["example"].is_null(), "{row}");
     exec(&w.env, "DELETE FROM jobs").await;
+    // What a tax authority has refused, without what a corrected document has replaced.
+    let insert = "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, sender, receiver, doctype, process, request_sha256,
+                                         payload, sbdh_instance_id, retain_until, tdd_withdraw_mls_rejected)
+                  SELECT gen_random_uuid(), (SELECT id FROM clients WHERE NOT sandbox LIMIT 1), direction, state, 'rejected', 'invoice', sender,
+                         '0235:1001234567', 'd', 'p', '', '', gen_random_uuid(), now(), back
+                    FROM (VALUES ('outbound', 'sent', '0248:OM1100003554', false), ('outbound', 'failed', '0245:2020317068', true),
+                                 ('outbound', 'rejected', '0245:2020317068', false), ('inbound', 'rejected', '0235:1009999999', false))
+                         v(direction, state, sender, back)";
+    exec(&w.env, insert).await;
+    let (all, needs) = status(st).await;
+    let rows = all["refused"]["rows"].as_array().unwrap();
+    let mut said: Vec<_> = rows.iter().map(|r| format!("{} {} {}", r["refused"], r["what"], r["who"])).collect();
+    said.sort();
+    let expected = [
+        "1 \"report\" \"FTA\"",
+        "1 \"report\" \"OTA\"",
+        "1 \"withdrawal of a report\" \"Slovak Financial Administration\"",
+    ];
+    assert_eq!((needs.join(" ").as_str(), said), ("refused", expected.map(str::to_string).into()), "{all:#}");
+    let queue =
+        fiscenvo_asp::metrics::queue(&w.env.st.db, Duration::from_secs(60), Duration::from_secs(60)).await.unwrap();
+    assert_eq!(queue.fta_refused, 3);
+    exec(&w.env, "DELETE FROM documents").await;
     // A job that could run and does not.
     exec(
         &w.env,

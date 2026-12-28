@@ -75,6 +75,10 @@ groups:
         expr: max(asp_fta_reports_overdue) > 0
         labels: { severity: page }
         annotations: { summary: "reports to a tax authority not delivered within FTA_REPORTING_DEADLINE_MINUTES: check its corner 5 (Singapore: IRAS)" }
+      - alert: AspFtaReportsRefused
+        expr: max(asp_fta_reports_refused) > 0
+        labels: { severity: warn }
+        annotations: { summary: "a tax authority has refused reports: fiscenvo-asp status names them" }
       - alert: AspMlsOverdue
         expr: max(asp_mls_overdue) > 0
         labels: { severity: page }

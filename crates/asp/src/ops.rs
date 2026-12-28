@@ -265,6 +265,7 @@ pub async fn status(st: &AppState, json: bool) -> Result<(String, usize), String
         waiting(st).await?,
         given_up(st).await?,
         overdue(st).await?,
+        refused(st).await?,
         on_the_move(st).await?,
         unsent_reports(st).await?,
         certificates(st),
@@ -490,6 +491,34 @@ async fn overdue(st: &AppState) -> Result<Part, String> {
         rows,
         columns: "overdue what who since example",
     })
+}
+
+/// Reports and withdrawals that a tax authority has refused, and nobody has mended (`asp_fta_reports_refused`). Of one that a
+/// corrected document has replaced nobody has to think any more.
+async fn refused(st: &AppState) -> Result<Part, String> {
+    let rows: Vec<Value> = sqlx::query_scalar(concat!(
+        "SELECT to_jsonb(t) || jsonb_build_object('example', ids[1]) FROM (
+           SELECT count(*) AS refused, CASE WHEN tdd_withdraw_mls_rejected THEN 'withdrawal of a report' ELSE 'report' END AS what,
+                  CASE split_part(CASE direction WHEN 'outbound' THEN sender ELSE receiver END, ':', 1)
+                       WHEN '0235' THEN 'FTA' WHEN '0248' THEN 'OTA' WHEN '0195' THEN 'IRAS'
+                       WHEN '0245' THEN 'Slovak Financial Administration' END AS who, ",
+        utc!("min(updated_at)"),
+        " AS since, (array_agg(id ORDER BY created_at))[1:100] AS ids
+             FROM documents
+            WHERE fta_state = 'rejected' AND NOT sandbox AND NOT (direction = 'outbound' AND state = 'rejected')
+            GROUP BY 2, 3 ORDER BY refused DESC, what, who) t"
+    ))
+    .fetch_all(&st.db)
+    .await
+    .map_err(text)?;
+    let says = match count(&rows, "refused") {
+        0 => "No tax authority has refused a report that nobody has mended".into(),
+        n => {
+            format!("Refused by a tax authority: {n} (document-show has the reason, document-retry sends the next one)")
+        }
+    };
+    let columns = "refused what who since example";
+    Ok(Part { name: "refused", needs_somebody: !rows.is_empty(), says, rows, columns })
 }
 
 /// A participant that is being registered or removed, or could not be.

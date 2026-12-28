@@ -155,6 +155,8 @@ pub struct Queue {
     pub partitions_ahead_days: f64,
     /// Documents whose FTA report is not confirmed within FTA_REPORTING_DEADLINE_MINUTES.
     pub fta_overdue: i64,
+    /// Documents whose report or its withdrawal a tax authority has refused, and not mended since.
+    pub fta_refused: i64,
     /// Documents awaiting or missing an MLS response past MLS_DEADLINE_MINUTES.
     pub mls_overdue: i64,
     /// Registered participants that the SML's DNS did not show at our SMP (`sml::check`).
@@ -162,7 +164,8 @@ pub struct Queue {
 }
 
 pub async fn queue(db: &PgPool, fta_deadline: std::time::Duration, mls_deadline: std::time::Duration) -> Option<Queue> {
-    let r: Result<(i64, i64, i64, f64, f64, f64, i64, f64, i64, i64, i64), _> = sqlx::query_as(
+    #[allow(clippy::type_complexity)]
+    let r: Result<(i64, i64, i64, f64, f64, f64, i64, f64, i64, i64, i64, i64), _> = sqlx::query_as(
         "SELECT count(*),
                 count(*) FILTER (WHERE run_at <= now() AND attempts < max_attempts AND (locked_until IS NULL OR locked_until < now())),
                 count(*) FILTER (WHERE locked_until >= now()),
@@ -188,6 +191,8 @@ pub async fn queue(db: &PgPool, fta_deadline: std::time::Duration, mls_deadline:
                        AND NOT sandbox
                        AND tdd_withdraw_requested_at < now() - make_interval(secs => $1)
                  ) fta_overdue),
+                (SELECT count(*) FROM documents
+                  WHERE fta_state = 'rejected' AND NOT sandbox AND NOT (direction = 'outbound' AND state = 'rejected')),
                 (SELECT count(*) FROM (
                     SELECT id FROM documents
                      WHERE direction = 'outbound' AND NOT report_only AND state = 'sent'
@@ -225,6 +230,7 @@ pub async fn queue(db: &PgPool, fta_deadline: std::time::Duration, mls_deadline:
         dead_7d,
         partitions_ahead_days,
         fta_overdue,
+        fta_refused,
         mls_overdue,
         unpublished,
     ) = r.ok()?;
@@ -238,6 +244,7 @@ pub async fn queue(db: &PgPool, fta_deadline: std::time::Duration, mls_deadline:
         dead_7d,
         partitions_ahead_days,
         fta_overdue,
+        fta_refused,
         mls_overdue,
         unpublished,
     })
@@ -363,6 +370,11 @@ impl Metrics {
                     "asp_fta_reports_overdue",
                     "Documents whose pending FTA report was not delivered within FTA_REPORTING_DEADLINE_MINUTES",
                     q.fta_overdue as f64,
+                ),
+                (
+                    "asp_fta_reports_refused",
+                    "Documents whose report to a tax authority, or its withdrawal, the authority refused, and nobody mended",
+                    q.fta_refused as f64,
                 ),
                 (
                     "asp_mls_overdue",

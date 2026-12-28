@@ -57,7 +57,7 @@ prints them all; the chapters below use those that they need. What the person on
 
 | Command | |
 | ------- | - |
-| `status` | What needs somebody now, on one screen: the queue and its workers, who does not answer, what was given up, overdue reports and status messages, participants, the monthly Peppol reports, certificates, end users. The exit code is 1 when anything does |
+| `status` | What needs somebody now, on one screen: the queue and its workers, who does not answer, what was given up, overdue and refused reports, overdue status messages, participants, the monthly Peppol reports, certificates, end users. The exit code is 1 when anything does |
 | `document-find <what>` | The documents with this number, UUID, SBDH instance id or AS4 message id (theirs or ours, also that of a report or a status message), or of this participant: those in its own account, and in the other accounts those of the last 30 days; the newest 100 |
 | `document-show <document-id>` | Its way in time order, its messages with the ids that the other side sees, its jobs with the attempts, the last error and the next attempt |
 | `document-retry <document-id>`, or `--failed-since <time>`, or `--reports-unanswered` | Sends again what was given up, one document or all of them ([Incidents](#incidents)) |
@@ -327,7 +327,7 @@ docker compose --env-file secrets/.env.dev --profile dev up --build
 once; one that waits logs "waiting for another process's migrations" every 10 s and gives up after 15 minutes
 (start it again once the other is done). Migrations of a later release are left alone, so the previous release
 still starts on the newer schema (a rolling upgrade, a rollback; once there were participants of other countries only as
-[DEPLOYMENT.md](DEPLOYMENT.md#specifications-and-tax-authorities-on-off-and-back) says). Migrations 0010, 0012, 0015, 0016, 0018, 0026, 0028, 0029, 0031, 0033, 0040 to 0042, 0044 and 0056 build indexes (on `documents`, `clients`, `participants`, `jobs`) with
+[DEPLOYMENT.md](DEPLOYMENT.md#specifications-and-tax-authorities-on-off-and-back) says). Migrations 0010, 0012, 0015, 0016, 0018, 0026, 0028, 0029, 0031, 0033, 0040 to 0042, 0044, 0051 and 0056 build indexes (on `documents`, `clients`, `participants`, `jobs`) with
 `CREATE INDEX CONCURRENTLY`: writes go on, and the build waits for transactions older than itself (a long report
 query delays it). After applying schema migrations, `fiscenvo-asp migrate` runs idempotent bounded 5 000-row per-transaction online backfills for the PASR columns, and for the attempts of the status messages and reports that release 2.0.0 queued (run it once more when the last of its nodes is gone, for those that it queued in the meantime), without holding any `ALTER TABLE` lock. 0011 and 0017 then swap indexes and check a foreign key with `lock_timeout` set (a lock they wait
 for longer than 5 s fails them; run `migrate` again). 0017 locks several tables in one transaction, so on a live
@@ -845,7 +845,7 @@ was written, or not that old by the clock of the service.
   `asp_jobs_due`, `asp_jobs_ready`, `asp_jobs_running`, `asp_jobs_oldest_ready_seconds`, `asp_jobs_dead`,
   `asp_documents_oldest_open_seconds` (the oldest document or report still to be sent, cleared or reported, also while it only
   waits), `asp_mls_oldest_open_seconds` (the same of status messages), `asp_partitions_ahead_days`, `asp_fta_reports_overdue`,
-  `asp_mls_overdue`, `asp_participants_unpublished`, `asp_participants_removal_overdue`, `asp_end_users_incomplete`,
+  `asp_fta_reports_refused`, `asp_mls_overdue`, `asp_participants_unpublished`, `asp_participants_removal_overdue`, `asp_end_users_incomplete`,
   `asp_end_users_due` (take the max across workers, not the sum). `asp_jobs_dead` counts what was given up in the last seven days, also
   what has been sent again since: `fiscenvo-asp status` names what is still open. Every listener
   counts `asp_connections_refused_total` and `asp_slow_clients_cut_total`; `asp_documents_late_total` counts
@@ -864,7 +864,8 @@ was written, or not that old by the clock of the service.
   != 1` for 5 minutes; `asp_job_lease_expiries_total` rising (workers dying); `asp_as4_send_failed_total` rising;
   `asp_revocation_soft_failed_total > 0` in production (should be impossible); `fta_state = failed` documents;
   `asp_fta_reports_overdue > 0` (pending TDD submissions or withdrawals not delivered to corner 5, or Singaporean sales not taken by IRAS after their delivery, within `FTA_REPORTING_DEADLINE_MINUTES`, default 15 min per
-  UAE PASR Annexure Items 2–4); `asp_mls_overdue > 0` (documents awaiting or missing an MLS past
+  UAE PASR Annexure Items 2–4); `asp_fta_reports_refused > 0` (Incidents, "A document whose attempts ran out or whose TDD was
+  rejected by corner 5"); `asp_mls_overdue > 0` (documents awaiting or missing an MLS past
   `MLS_DEADLINE_MINUTES`, default 10 min per UAE PASR Annexure Item 1);
   `asp_partitions_ahead_days < 31` (the leader has not created partitions ahead);
   `asp_participants_unpublished > 0` (below, "Registered, and not in the SML's DNS"); `asp_participants_removal_overdue > 0`
