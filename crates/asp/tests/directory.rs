@@ -77,7 +77,7 @@ async fn the_directory_hears_of_who_agreed_to_it_once_registered_and_until_remov
     let shown = async |id: &str| env.get(&key, &format!("/v1/participants/{id}")).await.1["directory"].clone();
     assert_eq!((shown(&silent).await, shown(&id).await), (json!(false), json!(true)));
     let pending = op(&env, "participant-pending", &[]).await;
-    let public: Vec<bool> = pending.lines().map(|l| l.ends_with("\tPeppol Directory")).collect();
+    let public: Vec<bool> = pending.lines().map(|l| l.contains("\tPeppol Directory\t")).collect();
     assert_eq!(public, [false, true], "the operator sees what a verification publishes: {pending}");
     registered(&env, &key, &silent).await;
     assert_eq!(env.count("SELECT count(*) FROM jobs WHERE kind = 'directory'").await, 0);
