@@ -6,6 +6,7 @@
 name: ci
 on:
   push:
+    branches: ["**"] # not again for a tag: its release waits for the run of the commit (scripts/ci-passed.sh)
   pull_request:
   schedule:
     - cron: "17 3 * * *"   # nightly: new advisories (also for the newest release), longer fuzzing
