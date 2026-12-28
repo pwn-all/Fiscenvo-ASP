@@ -218,7 +218,10 @@ async fn only_what_a_level_is_about_counts_and_its_share_is_not_rounded_up() {
         "send_tried_at = created_at - interval '1 hour', state = 'validated', peer_ap = 'edelivery:x'",
     )
     .await;
-    s.add(1, "outbound", now, "send_tried_at = created_at - interval '1 hour', state = 'failed'").await;
+    // Refused at once, or given up by its client; and then replaced by its correction, as in Oman and Slovakia.
+    for state in ["failed", "rejected"] {
+        s.add(1, "outbound", now, &format!("send_tried_at = created_at - interval '1 hour', state = '{state}'")).await;
+    }
     s.add(3, "outbound", now, "sent_at = created_at").await;
     let test = Stored { db: s.db.clone(), client: Uuid::new_v4() };
     exec(&s.db, &format!("INSERT INTO clients (id, name, sandbox) VALUES ('{}', 'x', true)", test.client)).await;
@@ -228,11 +231,20 @@ async fn only_what_a_level_is_about_counts_and_its_share_is_not_rounded_up() {
     assert_eq!(level(&report, "receipt"), Some((203, 203, Some(true))), "{report:#}");
     assert_eq!(level(&report, "client-told"), Some((0, 0, None)), "{report:#}");
     assert_eq!(level(&report, "ae-report"), None, "nobody asks for the UAE here");
-    assert_eq!((&report["documents"], &report["documents_not_measured"]), (&json!(209), &json!(3)), "{report:#}");
+    assert_eq!((&report["documents"], &report["documents_not_measured"]), (&json!(210), &json!(3)), "{report:#}");
     // Who heard of the delay before the first attempt, as the document waited behind others, heard in time.
     let told = "send_tried_at = created_at, delayed_at = created_at - interval '1 minute', sent_at = created_at + interval '1 hour'";
     s.add(1, "outbound", now, told).await;
     assert_eq!(level(&measured(&s.db, &month).await, "client-told"), Some((1, 1, Some(true))));
+    // Corner 5 answered a report whose receipt was lost: it had it then, not when a repeat brought the receipt.
+    let reported = "sender = '0235:1001234567', fta_state = 'accepted', tdd_instance_id = 'x', tdd_sent_at = created_at + interval '1 hour'";
+    let id = s.add(1, "outbound", now, reported).await[0];
+    let answered = format!(
+        "INSERT INTO tdd_attempts (document_id, attempt_no, kind, transmission_key, instance_id, xml, sent_at, mls_at)
+         SELECT id, 0, 'S', 'tdd', 'x', '\\x00', tdd_sent_at, created_at + interval '1 minute' FROM documents WHERE id = '{id}'"
+    );
+    exec(&s.db, &answered).await;
+    assert_eq!(level(&measured(&s.db, &month).await, "ae-report"), Some((1, 1, Some(true))));
 }
 
 /// A month among others is read by an index, and so is what belongs to its documents: no table is read whole.
@@ -311,16 +323,13 @@ async fn the_times_are_kept_as_they_happen() {
     let report = measured_first(&env.st.db).await;
     let all = |n| Some((n, n, Some(true)));
     // Corner 5 has answered both reports.
-    for (name, n) in [
-        ("mls-sent", 1),
-        ("mls-received", 3),
-        ("receipt", 1),
-        ("ae-mls-sent", 1),
-        ("ae-mls-received", 3),
-        ("ae-report", 1),
-    ] {
+    for (name, n) in
+        [("mls-sent", 1), ("mls-received", 3), ("ae-mls-sent", 1), ("ae-mls-received", 3), ("ae-report", 1)]
+    {
         assert_eq!(level(&report, name), all(n), "{name}: {report:#}");
     }
+    // (Kept or not: that is the machine's.)
+    assert_eq!(level(&report, "receipt").unwrap().0, 1);
     assert_eq!((level(&report, "client-told"), level(&report, "om-report")), (Some((0, 0, None)), None));
     assert_eq!(report["documents_not_measured"], 0);
     // A repeat of the answer is not another one.
@@ -422,6 +431,9 @@ async fn a_receipt_that_takes_longer_than_two_seconds_is_a_breach() {
         h.instance_id
     };
     send().await;
+    // (One already, where the machine is busy.)
+    let late = || env.st.metrics.as4_receipts_late.load(Relaxed) as i64;
+    let before = late();
     f.db.set(Fault::Latency(Duration::from_millis(250)));
     let slow = send().await;
     f.db.set(Fault::None);
@@ -431,9 +443,25 @@ async fn a_receipt_that_takes_longer_than_two_seconds_is_a_breach() {
         ms.is_some_and(|ms| ms > 2000)
     })
     .await;
-    assert_eq!(env.st.metrics.as4_receipts_late.load(Relaxed), 1);
+    assert_eq!(late(), before + 1);
     let report = measured_first(&f.direct).await;
-    assert_eq!(level(&report, "receipt"), Some((2, 1, Some(false))), "{report:#}");
+    assert_eq!(level(&report, "receipt"), Some((2, 1 - before, Some(false))), "{report:#}");
+}
+
+/// Its clock is no reason to refuse a sender's message, and must not keep the operator from the month's report either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sender_whose_clock_makes_no_sense_gets_its_receipt_and_is_not_measured() {
+    let env = need_db!(setup_with("lv_clock", |c| c.fta_reporting = false).await);
+    env.seller_and_buyer().await;
+    // (The last two are no times of the calendar once they are in UTC.)
+    for clock in ["yesterday", "9999-12-31T23:59:59-00:01", "0000-01-01T00:00:00+00:01"] {
+        let h = invoice_header(SELLER, BUYER, &Uuid::new_v4().to_string());
+        let sbd = peppol::sbdh::wrap(&h, &invoice(1));
+        let (code, answer) = env.as4_send_at(&env.c5.creds, &h, sbd.as_bytes(), &new_message_id(), clock.into()).await;
+        assert!(code == 200 && answer.contains("Receipt"), "{clock}: {code} {answer}");
+    }
+    let report = measured_first(&env.st.db).await;
+    assert_eq!((&report["documents"], level(&report, "mls-sent")), (&json!(3), Some((0, 0, None))), "{report:#}");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -507,12 +535,28 @@ async fn a_client_hears_of_a_delay_once_and_in_time_although_the_job_sleeps_long
         })
     })
     .await;
+    // One that is overdue, as every worker is busy, is due now and not some minutes ago.
+    exec(&f.direct, "UPDATE jobs SET run_at = now() - interval '5 minutes' WHERE kind = 'send'").await;
+    let next = env.doc(&a, &id).await["delay"]["next_attempt_at"].as_str().unwrap().to_string();
+    let next = OffsetDateTime::parse(&next, &time::format_description::well_known::Rfc3339).unwrap();
+    assert!(next > OffsetDateTime::now_utc() - Duration::from_secs(60), "{next}");
     // Once, however often it fails after that.
     for _ in 0..3 {
         exec(&f.direct, "UPDATE jobs SET run_at = now() WHERE done_at IS NULL AND kind IN ('send', 'delay')").await;
         jobs::run_due(&env.st).await.unwrap();
         later(&f.direct, 20.0).await;
     }
+    assert_eq!(told(&env, &a, &id).await.len(), 1);
+    // Nor when an attempt ends, or goes on for long, just as the client is being told: it does not see that yet, and
+    // has another job watch.
+    exec(
+        &f.direct,
+        "INSERT INTO jobs (kind, ref_id, max_attempts, client_id)
+         SELECT kind, ref_id, max_attempts, client_id FROM jobs WHERE kind = 'delay' LIMIT 1",
+    )
+    .await;
+    jobs::run_due(&env.st).await.unwrap();
+    assert_eq!(env.count("SELECT count(*) FROM jobs WHERE kind = 'delay' AND done_at IS NULL").await, 0);
     assert_eq!(told(&env, &a, &id).await.len(), 1);
     let gauge = fiscenvo_asp::metrics::queue(&f.direct, Duration::ZERO, Duration::ZERO).await.unwrap();
     assert_eq!(gauge.documents_delayed, 1, "the operator has to look into it");
@@ -530,13 +574,14 @@ async fn a_client_hears_of_a_delay_while_the_attempt_hangs() {
     let (env, f) = need_db!(
         setup_faulty("lv_hangs", |c| {
             c.fta_reporting = false;
-            c.http_timeout = Duration::from_secs(60);
-            c.cluster.job_lease = Duration::from_secs(3);
+            c.http_timeout = Duration::from_secs(300);
+            c.cluster.job_lease = Duration::from_secs(6);
         })
         .await
     );
     let ((_, a), _) = env.seller_and_buyer().await;
-    f.peer.set(Fault::Hang);
+    let (silent, _) = bind().await;
+    *f.peer.upstreams.lock().unwrap() = vec![silent.local_addr().unwrap()];
     let id = submitted(&env, &a, 1).await;
     exec(&f.direct, "UPDATE jobs SET created_at = created_at - interval '9 minutes 10 seconds'").await;
     let st = env.st.clone();

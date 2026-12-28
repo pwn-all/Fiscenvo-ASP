@@ -67,8 +67,8 @@ impl Sending {
     async fn of(conn: &mut Conn, document: Uuid) -> Result<Option<Sending>, sqlx::Error> {
         sqlx::query_as(concat!(
             "SELECT created_at, extract(epoch FROM now() - created_at)::float8 AS age_secs, first_attempt_at,
-                    CASE WHEN locked_until > now() THEN NULL ELSE run_at END AS next_attempt_at, waits_for,
-                    last_error IS NOT NULL AS failed
+                    CASE WHEN locked_until > now() THEN NULL ELSE greatest(run_at, now()) END AS next_attempt_at,
+                    waits_for, last_error IS NOT NULL AS failed
                FROM jobs WHERE kind = 'send' AND ref_id = $1 AND ",
             open_job!()
         ))
@@ -106,10 +106,11 @@ pub(crate) async fn run(st: &AppState, job: &Job) -> Outcome {
             if early > 0.0 && !job.sandbox {
                 return Ok(Outcome::NotYet(Duration::from_secs_f64(early)));
             }
-            // Not one whose receipt is only not recorded yet, nor one whose cancellation its client waits for.
+            // Not one whose receipt is only not recorded yet, nor one whose cancellation its client waits for. (Nor one
+            // told already: a `watch` beside the job before this one could not see that yet.)
             let waits = sqlx::query(
                 "UPDATE documents d SET delayed_at = now(), send_tried_at = coalesce($2, send_tried_at), updated_at = now()
-                  WHERE id = $1 AND state = 'validated' AND NOT report_only AND receipt IS NULL
+                  WHERE id = $1 AND delayed_at IS NULL AND state = 'validated' AND NOT report_only AND receipt IS NULL
                     AND NOT EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = d.id AND transmission = 'document')
                     AND NOT EXISTS (SELECT 1 FROM clearances WHERE document_id = d.id AND cancel_reason IS NOT NULL)",
             )

@@ -662,7 +662,7 @@ the region per client in the contract.
   `asp_jobs_due`, `asp_jobs_ready`, `asp_jobs_running`, `asp_jobs_oldest_ready_seconds`, `asp_jobs_dead`,
   `asp_documents_oldest_open_seconds` (the oldest document or report still to be sent, cleared or reported, also while it only
   waits), `asp_mls_oldest_open_seconds` (the same of status messages), `asp_documents_delayed` (documents without a receipt ten
-  minutes after their sending began), `asp_partitions_ahead_days`, `asp_fta_reports_overdue`,
+  minutes after their sending began, but for Slovak ones whose buyer is not on Peppol), `asp_partitions_ahead_days`, `asp_fta_reports_overdue`,
   `asp_mls_overdue`, `asp_participants_unpublished`, `asp_end_users_incomplete`, `asp_end_users_due` (take the max across workers,
   not the sum). Every listener
   counts `asp_connections_refused_total` and `asp_slow_clients_cut_total`; `asp_documents_late_total` counts
@@ -720,13 +720,14 @@ can be asked for too.
 | `receipt` | the last byte of a received document | our receipt | 2 s | all |
 | `client-told` | our first attempt to send a document that then has no receipt | its client is told ([API.md](API.md#a-document-that-is-delayed)) | 10 min | all |
 | `ae-mls-sent`, `ae-mls-received` | as above, UAE | the arrival of the status message, ours and theirs | 10 min | all |
-| `ae-report` | the validation of a document that a UAE participant sends | corner 5's receipt for its report | 15 min | all |
-| `om-report`, `om-report-consumer`, `om-report-received` | the validation (or arrival) of an Omani participant's document | corner 5's receipt for its report | 15 min, to a consumer 30 | all |
-| `sk-mls-sent`, `sk-report` | the arrival, and the submission, of a Slovak participant's document | our first attempt to send its status message, and corner 5's receipt | 10 and 15 min | all |
+| `ae-report` | the validation of a document that a UAE participant sends | corner 5's receipt for its report, or its status message where that came first | 15 min | all |
+| `om-report`, `om-report-consumer`, `om-report-received` | the validation (or arrival) of an Omani participant's document | the same | 15 min, to a consumer 30 | all |
+| `sk-mls-sent`, `sk-report` | the arrival, and the submission, of a Slovak participant's document | our first attempt to send its status message, and the same as above | 10 and 15 min | all |
 
 The first two are the service levels MLS-1 and MLS-2 of the Peppol Network Policy 1.0.0 (4.3), for documents below 10 MB: they are
 judged monthly, and M2 is "the first sending attempt" (Service Provider Operational Guideline on MLS 1.0.0, 5.4), so that a sender whose
-access point is down does not count against you. The next two are from the Peppol Service Level Requirements 1.0.1 (6 and 7). Then
+access point is down does not count against you. (An attempt counts whatever it failed of, a certificate of yours that had expired
+too.) The next two are from the Peppol Service Level Requirements 1.0.1 (6 and 7). Then
 those of the authorities: the UAE's requirements 2025.06.10 (annexure, 1 to 4), Oman's (annex A), and the times of Slovakia's testbed
 (solution architecture 1.2.2, appendix C), as its law names none. They give no percentage, so every message counts; they are
 left out in a month without such a message.

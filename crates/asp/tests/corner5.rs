@@ -328,11 +328,17 @@ async fn a_moment_without_the_buyer_in_the_dns_makes_no_slovak_invoice_only_repo
         "SELECT count(*) FROM jobs WHERE kind = 'send' AND done_at IS NULL AND attempts = 0 AND waits_for = 'registration'
                     AND run_at > now() + interval '15 minutes'";
     assert_eq!(w.env.count(waits).await, 1);
-    w.sql("UPDATE jobs SET created_at = created_at - interval '9 minutes' WHERE ref_id = $1", &second).await;
+    w.sql("UPDATE jobs SET created_at = created_at - interval '11 minutes' WHERE ref_id = $1", &second).await;
     sqlx::query("UPDATE jobs SET run_at = now() WHERE kind = 'delay'").execute(&w.env.st.db).await.unwrap();
     fiscenvo_asp::jobs::run_due(&asks).await.unwrap();
     let delay = w.env.doc(&w.key, &second).await["delay"].to_string();
     assert!(delay.contains("the Peppol directory does not know the receiver"), "{delay}");
+    // Many Slovak buyers are not on Peppol: nothing that the operator has to look into.
+    let zero = std::time::Duration::ZERO;
+    let queue = fiscenvo_asp::metrics::queue(&w.env.st.db, zero, zero).await.unwrap();
+    assert_eq!(queue.documents_delayed, 0);
+    // Nor does each document that arrives somewhere ask whether this one waited for that.
+    assert!(asks.metrics.nobody_waits.load(std::sync::atomic::Ordering::Relaxed));
     attempts(&[true]).await;
     assert!(told(&second).await && w.env.doc(&w.key, &second).await["delay"].is_null());
     assert_eq!((w.reports("SK").len(), w.c3.received.lock().unwrap().len()), (2, 1));

@@ -401,14 +401,15 @@ async fn abandoned(st: &AppState) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// Between the claims: ends what [`abandoned`] finds, and asks whether any job waits for somebody, so that [`answers`] looks
-/// for them only then.
+/// Between the claims: ends what [`abandoned`] finds, and asks whether any job waits for somebody who may answer, so that
+/// [`answers`] looks for them only then.
 async fn housekeeping(st: &AppState) -> Result<(), sqlx::Error> {
     abandoned(st).await?;
-    let waiting: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM jobs WHERE done_at IS NULL AND waits_for IS NOT NULL)")
-            .fetch_one(&st.db)
-            .await?;
+    let waiting: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM jobs WHERE done_at IS NULL AND waits_for NOT IN ('certificate', 'registration'))",
+    )
+    .fetch_one(&st.db)
+    .await?;
     st.metrics.nobody_waits.store(!waiting, Ordering::Relaxed);
     Ok(())
 }

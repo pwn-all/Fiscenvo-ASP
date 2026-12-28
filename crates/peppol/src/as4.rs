@@ -211,10 +211,11 @@ pub fn timestamp(t: time::OffsetDateTime) -> String {
 }
 
 /// The time that a `MessageInfo/Timestamp` names: an xsd:dateTime, in UTC (ebMS 3.0 §5.2.2.1) also where it does not say so.
-/// None for anything else: a sender's clock is no reason to refuse its message.
+/// None for anything else, or outside the years 0 to 9999: a sender's clock is no reason to refuse its message.
 pub fn read_timestamp(s: &str) -> Option<time::OffsetDateTime> {
     let read = |s: &str| time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok();
-    read(s.trim()).or_else(|| read(&format!("{}Z", s.trim())))
+    let t = read(s.trim()).or_else(|| read(&format!("{}Z", s.trim())))?;
+    t.checked_to_offset(time::UtcOffset::UTC).filter(|t| t.year() >= 0)
 }
 
 pub fn new_id(domain: &str) -> String {
@@ -1316,6 +1317,9 @@ mod tests {
         }
         for none in ["", "yesterday", "2026-12-16", "2026-13-16T10:00:00Z", "+12026-12-16T10:00:00Z"] {
             assert_eq!(read_timestamp(none), None, "{none}");
+        }
+        for beyond in ["9999-12-31T23:59:59-00:01", "0000-01-01T00:00:00+00:01"] {
+            assert_eq!(read_timestamp(beyond), None, "{beyond}");
         }
     }
 

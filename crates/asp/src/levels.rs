@@ -76,13 +76,16 @@ const C5_MLS: Leg = Leg {
     of_report: true,
     ..OUR_MLS
 };
-/// The first report about a document, from its validation (or arrival) to corner 5's receipt.
+/// The first report about a document, from its validation (or arrival) to corner 5's receipt, or its answer where that came
+/// before it: the receipt may have been lost, and only a repeat has brought one, or none.
 const REPORT: Leg = Leg {
     applies: "(d.fta_state <> 'not_required' OR d.tdd_sent_at IS NOT NULL)",
     from: "d.created_at",
     tried: "CASE WHEN d.tdd_attempt = 0 THEN d.tdd_dispatched_at END",
-    to: "CASE WHEN d.tdd_attempt = 0 THEN d.tdd_sent_at
-              ELSE (SELECT min(r.sent_at) FROM tdd_attempts r WHERE r.document_id = d.id AND r.kind <> 'W') END",
+    to: "CASE WHEN d.tdd_attempt = 0 AND d.tdd_sent_at < d.created_at + interval '15 minutes' THEN d.tdd_sent_at
+              ELSE least(CASE WHEN d.tdd_attempt = 0 THEN d.tdd_sent_at END,
+                         (SELECT min(least(r.sent_at, r.mls_at)) FROM tdd_attempts r
+                           WHERE r.document_id = d.id AND r.kind <> 'W')) END",
     access_point: "d.tdd_peer_ap",
     ..OUR_MLS
 };
@@ -133,10 +136,11 @@ pub static LEVELS: [Level; 12] = [
         within: 10 * 60,
         target: 1000,
         national: false,
-        // One that has failed without a delay was refused at once, or given up by its client.
+        // One that has failed without a delay was refused at once, or given up by its client (`rejected`: a correction
+        // has taken its place since).
         legs: &[Leg {
             applies: "NOT d.report_only AND NOT starts_with(coalesce(d.peer_ap, ''), 'edelivery:')
-                      AND (d.delayed_at IS NOT NULL OR d.state <> 'failed')
+                      AND (d.delayed_at IS NOT NULL OR d.state NOT IN ('failed', 'rejected'))
                       AND coalesce(least(d.sent_at, d.mls_received_at), 'infinity') > d.send_tried_at + interval '10 minutes'",
             from: "d.send_tried_at",
             to: "d.delayed_at",

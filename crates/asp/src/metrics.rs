@@ -144,7 +144,8 @@ pub struct Queue {
     pub oldest_document_secs: f64,
     /// The same of status messages (MLS): apart, as one may wait for weeks until its access point can be found.
     pub oldest_mls_secs: f64,
-    /// Documents whose sending began more than ten minutes ago and is not over (their clients know: `delay`).
+    /// Documents whose sending began more than ten minutes ago and is not over (their clients know: `delay`). Not those whose
+    /// receiver is not on Peppol, so far or ever (`jobs::reported_only`): nothing is wrong with them.
     pub documents_delayed: i64,
     pub dead_7d: i64,
     /// Days until the first partitioned table runs out of partitions.
@@ -167,7 +168,8 @@ pub async fn queue(db: &PgPool, fta_deadline: std::time::Duration, mls_deadline:
                 coalesce(extract(epoch FROM now() - min(created_at)
                     FILTER (WHERE kind IN ('send', 'clear', 'report', 'report_withdraw', 'iras')))::float8, 0),
                 coalesce(extract(epoch FROM now() - min(created_at) FILTER (WHERE kind = 'mls'))::float8, 0),
-                count(*) FILTER (WHERE kind = 'send' AND created_at < now() - interval '10 minutes'),
+                count(*) FILTER (WHERE kind = 'send' AND created_at < now() - interval '10 minutes'
+                    AND waits_for IS DISTINCT FROM 'registration'),
                 (SELECT count(*) FROM jobs WHERE done_at > now() - interval '7 days' AND last_error IS NOT NULL),
                 (SELECT coalesce(min(extract(epoch FROM upper - now()) / 86400), 0)::float8
                  FROM (SELECT max(upper_bound) AS upper FROM asp_partitions GROUP BY parent) t),
