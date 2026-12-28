@@ -8,6 +8,7 @@ mod dns;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
@@ -39,6 +40,8 @@ struct Two {
     there: Env,
     /// The envelopes that reached the other side, as they were in the messages.
     got: Arc<Mutex<Vec<Vec<u8>>>>,
+    /// Its answers come as a MIME message with one part, which AS4 allows as well.
+    in_mime: Arc<AtomicBool>,
     /// The way to the SMP of [`TESTBED`], that of [`REVOKED`], and the certificate that this one names.
     smp: Proxy,
     revoked_smp: String,
@@ -52,6 +55,7 @@ struct Door {
     creds: Arc<Credentials>,
     to: String,
     got: Arc<Mutex<Vec<Vec<u8>>>>,
+    in_mime: Arc<AtomicBool>,
 }
 
 async fn door(State(d): State<Door>, headers: HeaderMap, body: Bytes) -> impl IntoResponse {
@@ -59,7 +63,13 @@ async fn door(State(d): State<Door>, headers: HeaderMap, body: Bytes) -> impl In
     let inbound = as4::receive(&kind, &body, &d.creds, &|_| Ok(()), Limits::default()).unwrap();
     d.got.lock().unwrap().push(inbound.sbd);
     let res = reqwest::Client::new().post(&d.to).header("Content-Type", kind).body(body).send().await.unwrap();
-    (res.status(), [("content-type", res.headers()["content-type"].clone())], res.bytes().await.unwrap())
+    let (status, kind, answer) = (res.status(), res.headers()["content-type"].clone(), res.bytes().await.unwrap());
+    if !d.in_mime.load(Ordering::Relaxed) {
+        return (status, [("content-type", kind)], answer);
+    }
+    let head = format!("--part\r\nContent-Type: {}\r\n\r\n", kind.to_str().unwrap());
+    let kind = "multipart/related; type=\"application/soap+xml\"; boundary=part".parse().unwrap();
+    (status, [("content-type", kind)], [head.as_bytes(), &answer, b"\r\n--part--\r\n"].concat().into())
 }
 
 async fn two(schema: &str) -> Option<Two> {
@@ -95,8 +105,9 @@ async fn two(schema: &str) -> Option<Two> {
         there.registered(client, p).await;
     }
     sqlx::query("UPDATE participants SET specifications = '{bis-billing-3}'").execute(&there.st.db).await.unwrap();
-    let got: Arc<Mutex<Vec<Vec<u8>>>> = Default::default();
-    let d = Door { creds: there.st.ap_creds().unwrap(), to: there.as4.clone(), got: got.clone() };
+    let (got, in_mime): (Arc<Mutex<Vec<Vec<u8>>>>, Arc<AtomicBool>) = Default::default();
+    let creds = there.st.ap_creds().unwrap();
+    let d = Door { creds, to: there.as4.clone(), got: got.clone(), in_mime: in_mime.clone() };
     serve(door_l, Router::new().route("/as4", post(door)).layer(DefaultBodyLimit::disable()).with_state(d));
     serve(smp_l, fiscenvo_asp::ap::smp_router(there.st.clone()));
     let cfg = Config { ap_cert_pem: revoked.clone(), ap_key_pem: None, ..(*there.st.cfg).clone() };
@@ -121,7 +132,7 @@ async fn two(schema: &str) -> Option<Two> {
     let dir = std::env::temp_dir().join(format!("asp-testbed-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let revoked = peppol::cert::Cert::from_pem(&revoked).unwrap();
-    Some(Two { here, there, got, smp, revoked_smp: bad_url, revoked, dir })
+    Some(Two { here, there, got, in_mime, smp, revoked_smp: bad_url, revoked, dir })
 }
 
 impl Drop for Two {
@@ -288,6 +299,54 @@ async fn a_refusal_is_kept_and_what_is_no_envelope_is_not_sent() {
     let kept = t.evidence();
     assert_eq!(kept.len(), 3, "only the stranger's envelope could have been sent");
     assert!(said(&kept[2], "result").contains("not registered in the Peppol SML"));
+}
+
+/// An XML parser, or whoever checks the receipt, could do nothing with a MIME message of that name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_receipt_and_a_refusal_are_kept_as_xml_whatever_they_came_in() {
+    let t = need_db!(two("tb_mime").await);
+    t.in_mime.store(true, Ordering::Relaxed);
+    t.send(&[&t.file("first.xml", &envelope(1, TESTBED)), &t.evidence_dir()]).await.unwrap();
+    let again = String::from_utf8(envelope(1, TESTBED)).unwrap().replace(">NO-1<", ">NO-2<");
+    t.send(&[&t.file("second.xml", again.as_bytes()), &t.evidence_dir()]).await.unwrap_err();
+    let [taken, refused] = &t.evidence()[..] else { panic!("a folder for each") };
+    let text = |kept: &BTreeMap<String, Vec<u8>>, file: &str| String::from_utf8(kept[file].clone()).unwrap();
+    as4::verify_receipt_soap(&text(taken, "receipt.xml"), Some(&said(taken, "message id")), None, &t.there.st.ap_cert)
+        .unwrap();
+    for (kept, file) in [(taken, "receipt.xml"), (refused, "refusal.xml")] {
+        let soap = text(kept, file);
+        peppol::xml::Document::parse(&soap).unwrap_or_else(|e| panic!("{file}: {e}"));
+        let came = text(kept, "answer.txt");
+        assert!(came.starts_with("--part\r\n") && came.contains(&soap), "{file} and the answer as it came: {came}");
+    }
+    assert!(said(refused, "result").starts_with("refused: EBMS:0003"));
+}
+
+/// Neither a file nor an archive is read beyond what the command sends, whatever its size is, and a report that its
+/// envelope makes too large is not sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_too_large_is_not_read_to_its_end() {
+    const MOST: u64 = 100 * 1024 * 1024;
+    let env = need_db!(setup_with("tb_bound", |c| c.peppol_reporting_receiver = "0242:000773".into()).await);
+    let dir = std::env::temp_dir().join(format!("asp-testbed-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let send =
+        async |file: &str| cli::command(&env.st, "testbed-send", &[path(file), path("evidence")]).await.unwrap_err();
+    for (name, begins) in [("envelope.xml", "<"), ("files.zip", "PK")] {
+        // (Sparse: it takes no room.)
+        std::fs::write(path(name), begins).unwrap();
+        std::fs::File::options().write(true).open(path(name)).unwrap().set_len(MOST + 1).unwrap();
+        let refused = send(name).await;
+        assert_eq!(refused, format!("{}: larger than {MOST} bytes", path(name)));
+    }
+    let (_, eusr) = fiscenvo_asp::peppol_reporting::build(&env.st, "2026-11").await.unwrap();
+    let mut eusr = eusr.into_bytes();
+    eusr.resize(MOST as usize, b'\n');
+    std::fs::write(path("eusr.xml"), eusr).unwrap();
+    assert_eq!(send("eusr.xml").await, "1 of 1 files without a receipt");
+    assert!(env.c5.received.lock().unwrap().is_empty() && !dir.join("evidence").exists(), "it was not built");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
