@@ -511,8 +511,9 @@ webhooks, `webhook_events.partner_id`) tells it about keys, suspensions, partici
 behind a participant (OpenPeppol Internal Regulations Part II, §3.3.1). `end_user_history` has a sealed row for every version of the
 record and every check of it, the last version is the record; `participants` has in clear only the names of the items that are
 there, the last check and when the next is due, so lists and gauges open nothing. In production `end_user::check_in` stands in the
-transaction that takes somebody on (`participant-verify`, `participant-migrate-in`): it refuses an incomplete record, and a check
-that names no source. A change sets the check due and touches neither the status nor the network; those who were there before the
+transaction that takes somebody on (`participant-verify`, `participant-migrate-in`), with the participant locked: it refuses an
+incomplete record, a check that names no source, and one of another version of the record than the last (`end_user_history.n`), which
+nobody would have looked at. A change sets the check due and touches neither the status nor the network; those who were there before the
 register are due without ever having been checked.
 
 **The audit log** ([OPERATIONS.md](OPERATIONS.md#who-did-what), `asp::audit`) has an entry for each change by an

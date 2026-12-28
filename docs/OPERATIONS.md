@@ -151,16 +151,17 @@ trade licence, elsewhere its country's register; the person signing the contract
 invoices and tax reports under that identifier and receives its invoices. Then:
 
 ```sh
-fiscenvo-asp participant-pending                   # id, TIN, name, client, partner, when, the partner's evidence, country, specifications, what the record lacks
-fiscenvo-asp end-user-evidence <participant-id>    # the company's record, to compare with the register
-fiscenvo-asp participant-verify <participant-id> --against "EmaraTax, TRN certificate"
+fiscenvo-asp participant-pending                   # id, TIN, name, client, partner, when, the partner's evidence, country, specifications, the number of the record, what it lacks
+fiscenvo-asp end-user-evidence <participant-id>    # the company's record, to compare with the register, and its number ("record 12 complete")
+fiscenvo-asp participant-verify <participant-id> --against "EmaraTax, TRN certificate" --record 12
                                                    # pending -> registered in the SML by the job worker
 fiscenvo-asp participant-reject <participant-id> <reason>   # the claim is removed; the client and partner see why
 ```
 
 In production `participant-verify` refuses while [the company's record](#who-your-end-users-are) lacks something, and says what, and
-wants to know what you checked it against. In the test stage it asks for neither. A registration that failed is repeated with the
-same command, without `--against` as long as the check stands.
+wants to know what you checked it against, and which version of it: `--record` is the number that `end-user-evidence` printed with what
+you have compared. Has the client changed it since, the command refuses, and nobody is taken on whom nobody has looked at. In the test
+stage it asks for none of this. A registration that failed is repeated with the same command, without both as long as the check stands.
 
 Another client's unverified claim on the same TIN does not block a verified one; a TIN can be verified for one
 client only. A partner's submission carries its evidence (EmaraTax reference, trade licence, contact); check it
@@ -217,17 +218,18 @@ It is personal data in part: write what you have seen, no numbers of identity do
 
 ```sh
 fiscenvo-asp end-user-set <participant-id> record.json   # any of the items, as in the API; /dev/stdin reads from a pipe
-fiscenvo-asp participant-checked <participant-id> --against "brreg.no"   # compared again: due again in a year
+fiscenvo-asp participant-checked <participant-id> --against "brreg.no" --record 12   # compared again: due again in a year
 fiscenvo-asp end-users-due                         # whose record lacks something, or is to be checked within 30 days
-fiscenvo-asp end-user-evidence <participant-id>    # everything with its history, by the items above: for an authority
+fiscenvo-asp end-user-evidence <participant-id>    # everything with its history, by the items above: for you to compare, and for an authority
 ```
 
-A check is yours to make: compare the record with the register, then say so. The client reads what `--against` says, and not who
-of you it was. The answer names the time of the version that is now recorded as checked; if it is not the one you compared, the client
-has changed it in between. A change by anybody makes the participant due for a check at once, a year does too, and it stays on the
+A check is yours to make: print the record, compare it with the register, then say so, with the number that the record had. The client
+reads what `--against` says, and not who of you it was. When it has changed the record in between, the check is refused: look at the new
+version. A change by anybody makes the participant due for a check at once, a year does too, and it stays on the
 network meanwhile. Work through `end-users-due` every month: it lists who will be due within 30 days, and whose record lacks
 something. In production `asp_end_users_due` counts those who are due by now (`AspEndUsersDue` after a day) and
-`asp_end_users_incomplete` the incomplete records.
+`asp_end_users_incomplete` the incomplete records. Whoever is only being removed counts until it is `deleted`: a national SMP may name
+you for it for weeks, and until then you receive its invoices and have to know who it is.
 
 **Participants from before release 2.1** stay on the network. Their records are empty and nobody has checked them, so all of them
 are due as soon as `migrate` has run:
@@ -425,7 +427,7 @@ trusted HTTPS certificate.
    against the SMK during onboarding.
 2. Have the client create its claim with `POST /v1/participants`. Check the TIN as described under
    [Verifying participants](#verifying-participants). Run `fiscenvo-asp participant-verify "$ID"`
-   with the local participant UUID (in production also `--against`). Check `status` and `status_detail` with `GET /v1/participants/{id}`.
+   with the local participant UUID (in production also `--against` and `--record`). Check `status` and `status_detail` with `GET /v1/participants/{id}`.
    Expect `registered` and an SML confirmation. A local-only registration means the worker lacks SML
    configuration. Verify the NAPTR target and the signed SMP answer after DNS propagation.
 3. When the SMP moves, change `SMP_PUBLIC_URL` and `SMP_IP` as applicable. Run
@@ -462,7 +464,7 @@ Oman, Singapore and Slovakia are moved at their national SMP: these commands ref
    success. Keep it out of command arguments and logs. The participant leaves the Peppol Directory with this step, as the
    new SMP can enter it only then; `participant-directory "$OLD_ID" on` puts it back if the move is called off.
 2. On the new SMP, prepare the endpoint and create the claim via `POST /v1/participants`. After the
-   check, run `fiscenvo-asp participant-migrate-in "$NEW_ID" migration.key --against "EmaraTax"` in place of
+   check, run `fiscenvo-asp participant-migrate-in "$NEW_ID" migration.key --against "EmaraTax" --record 12` in place of
    `participant-verify`: in production it asks for the same complete record and check, whatever the old provider knew.
    An earlier failed registration can also be migrated. This command activates the
    local participant when Migrate succeeds. Check `registered`, the new SMP's signed answer and DNS.

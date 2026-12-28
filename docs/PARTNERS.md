@@ -270,7 +270,7 @@ fiscenvo-asp client-suspend <client-id> | client-reactivate <client-id>  # the o
 fiscenvo-asp key-create <client-id> [scope,...] [label] | key-revoke <key-id>
 fiscenvo-asp participant-pending                               # claims waiting, with the partner's evidence and what the record lacks
 fiscenvo-asp end-user-evidence <participant-id>                # who the company is, and its history
-fiscenvo-asp participant-verify <participant-id> --against <register or document>
+fiscenvo-asp participant-verify <participant-id> --against <register or document> --record <number of the record that was checked>
 fiscenvo-asp participant-reject <participant-id> <reason>
 fiscenvo-asp participant-list [--client <client-id>] [--status <status>] | participant-remove <participant-id> <reason>
 fiscenvo-asp participant-directory <participant-id> on|off     # its name and country in the Peppol Directory

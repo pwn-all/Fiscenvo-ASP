@@ -136,7 +136,8 @@ Upgrading from 2.0.1:
 3. Workers connect to `directory.peppol.eu` now (test stage: `test-directory.peppol.eu`), port 443. Open that, or set
    `DIRECTORY_API_URL=off`.
 4. In production every command that changes something wants to know who runs it: give your scripts `--by "<name>"`, or set `OPERATOR`.
-   `participant-verify` and `participant-migrate-in` also need `--against <register or document>` and a complete record of the company.
+   `participant-verify` and `participant-migrate-in` also need `--against <register or document>`, a complete record of the company, and
+   with `--record <n>` which version of it was checked.
 5. Run `migrate` (migrations `0049` to `0057`), and right after it `fiscenvo-asp end-users-deadline <day>`: by then everybody whom you
    serve already has to be checked ([OPERATIONS.md](OPERATIONS.md#who-your-end-users-are)). Without it they are due at once.
 6. Roll `asp-worker` first if your clients send invoices of more than 500 000 XML nodes (some 7 MB of lines), the others in any order.
@@ -153,9 +154,9 @@ What is new:
   ([OPERATIONS.md](OPERATIONS.md#operator-commands)).
 - **Whom you serve, on record.** Every participant has a sealed record of the company behind it, with the items that Peppol's Internal
   Regulations ask for, its consent and the date of its contract. Clients and partners send it (`end_user`, or `PATCH …/end-user`), or you
-  enter it. A change and a year make a check due again (`end-users-due`, alert `AspEndUsersDue`), and `end-user-evidence` prints everything
-  for an authority. Every participant in an answer carries `end_user_status`. With `PURGE_EXPIRED` it all goes `RETENTION_YEARS` after the
-  participant was removed.
+  enter it. A change and a year make a check due again (`end-users-due`, alert `AspEndUsersDue`), a check is of the version that you have
+  looked at and of no other, and `end-user-evidence` prints everything for an authority. Every participant in an answer carries
+  `end_user_status`. With `PURGE_EXPIRED` it all goes `RETENTION_YEARS` after the participant was removed.
 - **Who did what.** The audit log has an entry, with a name, for every command that changes something, every change with a partner key and
   what a client changes with its own (participants, webhook, archive export, cancellation). It shows when somebody with access to the
   database has changed, removed or put in an entry, or cut off its end: run `audit-verify` every day. `audit-log` lists it, `audit-export`

@@ -556,11 +556,13 @@ async fn in_production_a_participant_migrates_in_with_a_complete_and_checked_rec
     assert_eq!((code, &p["end_user_status"]["missing"]), (200, &json!([])), "{p}");
     let refused = command(&new, "participant-migrate-in", &[&to, path]).await.unwrap_err();
     assert!(refused.contains("--against <register or document>"), "{refused}");
+    let refused = command(&new, "participant-migrate-in", &[&to, path, "--against", "EmaraTax"]).await.unwrap_err();
+    assert!(refused.contains("--record <n>"), "{refused}");
     status(&new, &b, &to, "unverified", "").await;
     assert_eq!(server.state.lock().unwrap().owners[SELLER], "old", "the SML was not asked");
     // The SML refuses: nobody was taken on, and nothing was recorded.
     std::fs::write(&file, "AAaa99##").unwrap();
-    let checked = [&to, path, "--against", "EmaraTax", "--by", "Jane Doe"];
+    let checked = [&to, path, "--against", "EmaraTax", "--record", "1", "--by", "Jane Doe"];
     assert!(command(&new, "participant-migrate-in", &checked).await.unwrap_err().contains("BadRequestFault"));
     let checks = "SELECT count(*) FROM end_user_history WHERE event = 'check'";
     assert_eq!(new.count(checks).await, 0);
