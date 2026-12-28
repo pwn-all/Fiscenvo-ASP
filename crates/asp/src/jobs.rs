@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use crate::blob::unless_large;
 use crate::corner5::{self, Authority};
+use crate::directory::{self, untold};
 use crate::iras::Verdict;
 use crate::national_smp::{self, Trouble};
 use crate::pipeline::{self, Conn, correction, refused_at_the_door, transition_in};
@@ -3026,9 +3027,9 @@ async fn smp(st: &AppState, job: &Job, create: bool) -> Outcome {
             let recorded = async {
                 let mut tx = st.db.begin().await?;
                 fence_done(&mut tx, job).await?;
-                let changed: Option<(Uuid, String, bool)> = sqlx::query_as(
+                let changed: Option<(Uuid, String)> = sqlx::query_as(
                     "UPDATE participants SET status = $2, status_detail = $3, updated_at = now() WHERE id = $1 AND status = $4
-                     RETURNING client_id, value, directory",
+                     RETURNING client_id, value",
                 )
                 .bind(participant)
                 .bind(to)
@@ -3036,13 +3037,12 @@ async fn smp(st: &AppState, job: &Job, create: bool) -> Outcome {
                 .bind(from)
                 .fetch_optional(&mut *tx)
                 .await?;
-                if let Some((client, value, directory)) = changed.filter(|_| create) {
+                if let Some((client, value)) = changed.filter(|_| create) {
                     let event = "participant.registered";
                     crate::partner::participant_event_in(&mut tx, st, client, participant, &value, event, None).await?;
-                    if directory {
-                        pipeline::tell_directory_in(&mut tx, participant).await?;
-                    }
                 }
+                // (Of a removal too: one that a node of 2.0.1 was asked for.)
+                pipeline::tell_directory_in(&mut tx, participant).await?;
                 tx.commit().await
             };
             match recorded.await {
@@ -3058,14 +3058,17 @@ async fn smp(st: &AppState, job: &Job, create: bool) -> Outcome {
     }
 }
 
-/// The identifier of a participant, and whether its business card is there to be read, looked up by the identifier: when this
-/// one was removed, another claim on it may have been registered since.
+/// What the Peppol Directory has to hear about a participant now: its identifier, and whether its business card is
+/// there to be read, looked up by the identifier: when this one was removed, another claim on it may have been
+/// registered since. None: it has heard everything.
 async fn card(conn: &mut Conn, participant: Uuid) -> Result<Option<(String, bool)>, sqlx::Error> {
-    sqlx::query_as(
+    sqlx::query_as(concat!(
         "SELECT p.value, EXISTS (SELECT 1 FROM participants o
                                   WHERE lower(o.value) = lower(p.value) AND o.status = 'registered' AND o.directory)
-           FROM participants p WHERE p.id = $1",
-    )
+           FROM participants p WHERE p.id = $1 AND ",
+        untold!(),
+        " IS NOT NULL"
+    ))
     .bind(participant)
     .fetch_optional(conn)
     .await
@@ -3078,20 +3081,35 @@ async fn directory(st: &AppState, job: &Job) -> Outcome {
     if let Err((retry, m)) = crate::sandbox::sml_guard(st, &st.db, job.ref_id, false).await {
         return if retry { Outcome::Retry(m) } else { Outcome::Fail(m) };
     }
+    if !directory::is_on(&st.cfg) {
+        // (What it has not heard stays with the participant.)
+        tracing::info!(participant = %job.ref_id, "the Peppol Directory is not told: it or the SML is off");
+        return Outcome::Done;
+    }
     let now = async { card(&mut *st.db.acquire().await?, job.ref_id).await };
-    let (value, listed) = match now.await {
-        Ok(Some(found)) => found,
-        Ok(None) => return Outcome::Done,
+    let found = match now.await {
+        Ok(found) => found,
         Err(e) => return db(e),
     };
-    if let Err(why) = crate::directory::tell(st, &Id::participant(&value), listed).await {
+    if let Some((value, listed)) = &found
+        && let Err((perhaps, why)) = directory::tell(st, &Id::participant(value), *listed).await
+    {
+        let unsure = async { directory::unsure_in(&mut *st.db.acquire().await?, job.ref_id).await };
+        if perhaps && let Err(e) = unsure.await {
+            return db(e);
+        }
         return Outcome::Retry(format!("Peppol Directory: {why}"));
     }
     let recorded = async {
         let mut tx = st.db.begin().await?;
         // The lock in a statement of its own: the subquery of one that had to wait for a change sees what was before.
-        sqlx::query("SELECT 1 FROM participants WHERE id = $1 FOR UPDATE").bind(job.ref_id).execute(&mut *tx).await?;
-        let as_told = card(&mut tx, job.ref_id).await? == Some((value, listed));
+        directory::lock_in(&mut tx, job.ref_id).await?;
+        let as_told = card(&mut tx, job.ref_id).await? == found;
+        match &found {
+            Some((value, listed)) if as_told => directory::confirmed_in(&mut tx, value, *listed).await?,
+            Some(_) => directory::unsure_in(&mut tx, job.ref_id).await?,
+            None => {}
+        }
         if as_told {
             fence_done(&mut tx, job).await?;
         }

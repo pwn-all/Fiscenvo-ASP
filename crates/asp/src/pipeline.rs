@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::corner5;
+use crate::directory::untold;
 use crate::error::{ApiError, ApiResult};
 use crate::myinvois::document::Hints;
 use crate::ubl::{self, Ubl, Violation};
@@ -94,11 +95,14 @@ pub async fn enqueue_in(conn: &mut Conn, job: (&str, i32), ref_id: Uuid, delay_s
     Ok(())
 }
 
-/// Queues the job that tells the Peppol Directory of a change. One that waits for hours after a failure goes now, too.
+/// Queues the job that tells the Peppol Directory what it has not heard of a participant, if there is anything. One
+/// that waits for hours after a failure goes now, too.
 pub async fn tell_directory_in(conn: &mut Conn, participant: Uuid) -> Result<(), sqlx::Error> {
     let now = "UPDATE jobs SET run_at = now(), attempts = 0 WHERE kind = $1 AND ref_id = $2 AND done_at IS NULL";
     let open = sqlx::query(now).bind(JOB_DIRECTORY.0).bind(participant).execute(&mut *conn).await?;
-    if open.rows_affected() == 0 {
+    let untold =
+        concat!("SELECT EXISTS (SELECT 1 FROM participants p WHERE p.id = $1 AND ", untold!(), " IS NOT NULL)");
+    if open.rows_affected() == 0 && sqlx::query_scalar(untold).bind(participant).fetch_one(&mut *conn).await? {
         enqueue_in(conn, JOB_DIRECTORY, participant, 0).await?;
     }
     Ok(())

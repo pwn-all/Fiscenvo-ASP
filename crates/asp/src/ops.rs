@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::directory::{self, untold};
 use crate::jobs::open_job;
 use crate::partner::audit;
 use crate::pipeline::{self, JOB_MLS};
@@ -29,7 +30,7 @@ pub const CLI_USAGE: &str = "
   fiscenvo-asp client-list  |  client-show <client-id>
   fiscenvo-asp participant-list [--client <client-id>] [--status <status>] [--unpublished]
   fiscenvo-asp participant-remove <participant-id> <reason>   (deregisters it, whatever its client's keys may do; the client can read the reason)
-  fiscenvo-asp directory-retry [--all]   (tells the Peppol Directory again what was given up; --all: every participant that is published there)
+  fiscenvo-asp directory-retry [--all]   (tells the Peppol Directory what it has not heard yet, however long ago that was; --all: also of every participant that it has)
   fiscenvo-asp peppol-reports [--resend <YYYY-MM>]";
 
 pub const CLI_COMMANDS: [&str; 12] = [
@@ -113,7 +114,7 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String], actor: &str) -> Resu
             if !args.is_empty() {
                 return Err(usage());
             }
-            let columns = "participant identifier name client country specifications directory status detail";
+            let columns = "participant identifier name client country specifications directory untold status detail";
             Ok(listing(json, participants(st, client, status.as_deref(), unpublished).await?, columns))
         }
         ("participant-remove", [participant, reason @ ..]) if !reason.is_empty() => {
@@ -129,7 +130,7 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String], actor: &str) -> Resu
         }
         ("directory-retry", all @ ([] | [_])) if all.iter().all(|a| a == "--all") => {
             let told = directory_retry(st, !all.is_empty(), actor).await?;
-            let text = format!("Participants that the Peppol Directory hears of again: {}", told.len());
+            let text = format!("Participants that the Peppol Directory hears of now: {}", told.len());
             Ok(if json { pretty(&json!({ "queued": told })) } else { text })
         }
         ("peppol-reports", []) => {
@@ -421,7 +422,7 @@ async fn given_up(st: &AppState) -> Result<Part, String> {
         " AS last, (array_agg(d.id ORDER BY j.done_at DESC) FILTER (WHERE d.id IS NOT NULL))[1:100] AS ids, j.last_error AS reason
              FROM jobs j LEFT JOIN LATERAL (SELECT * FROM documents WHERE id = j.ref_id LIMIT 1) d ON true
             WHERE j.done_at > now() - interval '7 days' AND j.last_error IS NOT NULL
-              AND j.kind NOT IN ('smp_register', 'smp_delete', 'peppol_report')
+              AND j.kind NOT IN ('smp_register', 'smp_delete', 'directory', 'peppol_report')
               AND NOT ",
         repeated!(),
         " AND ",
@@ -576,7 +577,29 @@ pub(crate) async fn removals_overdue(st: &AppState) -> Result<usize, sqlx::Error
     Ok(moving(st, &["deleting", "delete_failed"]).await?.iter().filter(|p| p.overdue(st)).count())
 }
 
-/// Participants on their way in or out, and those that nobody finds.
+/// Of whom the Peppol Directory has not heard everything, with nobody about to tell it: it did not answer for days, was
+/// off, or a node of the release before has changed the participant. Where it is off nobody misses an entry.
+async fn untold(st: &AppState) -> Result<Vec<Value>, String> {
+    let missed: &[&str] = if directory::is_on(&st.cfg) { &["entry", "deletion"] } else { &["deletion"] };
+    sqlx::query_scalar(concat!(
+        "SELECT to_jsonb(t) - 'why' || jsonb_build_object(
+                    'detail', 'the Peppol Directory has not taken its ' || untold || coalesce(': ' || why, ''))
+           FROM (SELECT p.id AS participant, p.value AS identifier, p.status, ",
+        untold!(),
+        " AS untold, (SELECT replace(last_error, 'Peppol Directory: ', '') FROM ",
+        all_jobs!(),
+        " a WHERE a.kind = 'directory' AND a.ref_id = p.id ORDER BY a.id DESC LIMIT 1) AS why
+             FROM participants p
+            WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'directory' AND ref_id = p.id AND done_at IS NULL)) t
+          WHERE untold = ANY($1) ORDER BY identifier, participant"
+    ))
+    .bind(missed)
+    .fetch_all(&st.db)
+    .await
+    .map_err(text)
+}
+
+/// Participants on their way in or out, those that nobody finds, and those that the Peppol Directory has wrong.
 async fn on_the_move(st: &AppState) -> Result<Part, String> {
     let mut counts = BTreeMap::<&str, usize>::new();
     let mut rows = vec![];
@@ -606,6 +629,11 @@ async fn on_the_move(st: &AppState) -> Result<Part, String> {
         counts.insert("not in the SML's DNS", unpublished.len());
     }
     rows.extend(unpublished);
+    let untold = untold(st).await?;
+    if !untold.is_empty() {
+        counts.insert("of whom the Peppol Directory has to hear (directory-retry)", untold.len());
+    }
+    rows.extend(untold);
     let says = match counts.is_empty() {
         true => "Participants: nobody waits to be registered or removed, and the SML's DNS shows them all".into(),
         false => format!(
@@ -1117,7 +1145,8 @@ fn client_text(c: &Value) -> String {
     .join("\n\n")
 }
 
-/// Those with this status (none given: all that are not removed), of this client, not in the SML's DNS.
+/// Those with this status (none given: all that are not removed, for the Peppol Directory either), of this client, not
+/// in the SML's DNS.
 async fn participants(
     st: &AppState,
     client: Option<Uuid>,
@@ -1131,14 +1160,17 @@ async fn participants(
     }
     sqlx::query_scalar(concat!(
         "SELECT to_jsonb(t) FROM (
-           SELECT p.id AS participant, p.value AS identifier, p.name, c.name AS client, c.id AS client_id, p.country, p.specifications, p.directory,
-                  p.status, CASE WHEN p.unpublished AND p.status = 'registered' THEN 'the SML''s DNS does not name our SMP for it'
+           SELECT p.id AS participant, p.value AS identifier, p.name, c.name AS client, c.id AS client_id, p.country, p.specifications, p.directory, ",
+        untold!(),
+        " AS untold, p.status, CASE WHEN p.unpublished AND p.status = 'registered' THEN 'the SML''s DNS does not name our SMP for it'
                                  ELSE coalesce((SELECT last_error FROM jobs WHERE ref_id = p.id AND done_at IS NULL AND p.status IN ('pending', 'deleting')
                                                     AND kind = CASE p.status WHEN 'pending' THEN 'smp_register' ELSE 'smp_delete' END), p.status_detail) END AS detail, ",
         utc!("p.created_at"),
         " AS created
              FROM participants p JOIN clients c ON c.id = p.client_id
-            WHERE ($1::uuid IS NULL OR p.client_id = $1) AND CASE WHEN $2::text IS NULL THEN p.status <> 'deleted' ELSE p.status = $2 END
+            WHERE ($1::uuid IS NULL OR p.client_id = $1) AND CASE WHEN $2::text IS NULL THEN p.status <> 'deleted' OR ",
+        untold!(),
+        " IS NOT NULL ELSE p.status = $2 END
               AND (NOT $3 OR p.unpublished AND p.status = 'registered')
             ORDER BY p.value, p.created_at) t"
     ))
@@ -1171,19 +1203,23 @@ async fn participant_remove(st: &AppState, id: Uuid, reason: &str, actor: &str) 
     )
 }
 
-/// Tells the Peppol Directory of the participants of which it was not told until the attempts ran out, whatever is the case with
-/// each by now; of `all` that are published there too.
+/// Tells the Peppol Directory what it has not heard yet, whatever became of the job that was to tell it; of `all` that
+/// it has, once more.
 async fn directory_retry(st: &AppState, all: bool, actor: &str) -> Result<Vec<Uuid>, String> {
+    if !directory::is_on(&st.cfg) {
+        return Err(
+            "nobody tells the Peppol Directory anything here: DIRECTORY_API_URL is off, or SML_SMP_ID not set".into()
+        );
+    }
     let mut tx = st.db.begin().await.map_err(text)?;
-    let untold: Vec<Uuid> = sqlx::query_scalar(concat!(
-        "SELECT j.ref_id FROM jobs j WHERE j.kind = 'directory' AND j.done_at IS NOT NULL AND j.last_error IS NOT NULL AND NOT ",
-        repeated!(),
-        " UNION SELECT id FROM participants WHERE $1 AND directory AND status = 'registered'"
-    ))
-    .bind(all)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(text)?;
+    let again =
+        "UPDATE participants SET in_directory = NULL WHERE $1 AND in_directory AND directory AND status = 'registered'";
+    sqlx::query(again).bind(all).execute(&mut *tx).await.map_err(text)?;
+    let untold: Vec<Uuid> =
+        sqlx::query_scalar(concat!("SELECT p.id FROM participants p WHERE ", untold!(), " IS NOT NULL"))
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(text)?;
     for id in &untold {
         pipeline::tell_directory_in(&mut tx, *id).await.map_err(text)?;
     }

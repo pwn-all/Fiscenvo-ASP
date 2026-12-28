@@ -133,8 +133,8 @@ Upgrading from 2.0.1:
    use 2 GiB of memory each and `asp-api` 3 GiB, your ingress controller needs `client-body-timeout: "120"`, and a smaller
    `MAX_BODY_BYTES_IN_FLIGHT` of your own has to go up ([DEPLOYMENT.md](DEPLOYMENT.md#what-peppol-asks-for)).
 2. Set `AP_CONTACT_URL`, a page or `mailto:` address where other providers reach you: our SMP publishes it.
-3. Workers connect to `directory.peppol.eu` now (test stage: `test-directory.peppol.eu`), port 443. Open that, or set
-   `DIRECTORY_API_URL=off`.
+3. Workers and, for `participant-migrate-out`, the operator's commands connect to `directory.peppol.eu` now (test stage:
+   `test-directory.peppol.eu`), port 443. Open that, or set `DIRECTORY_API_URL=off`.
 4. In production every command that changes something wants to know who runs it: give your scripts `--by "<name>"`, or set `OPERATOR`.
    `participant-verify` and `participant-migrate-in` also need `--against <register or document>` and a complete record of the company.
 5. Run `migrate` (migrations `0049` to `0057`), and right after it `fiscenvo-asp end-users-deadline <day>`: by then everybody whom you
@@ -175,6 +175,8 @@ What is new:
 - **The Peppol Testbed:** `testbed-send` (test stage only) sends the files that the Testbed hands out as they are and keeps the evidence;
   [TESTBED.md](TESTBED.md) leads through every test case, and names the MLS suite that is due by 28 February 2027.
 - **Large documents.** An invoice of 10 MB is taken also when it is indented (a million XML nodes, attributes included; it was 500 000), and
+  What the Directory has not taken, `status` names until it has, however long ago that was (`directory-retry`). A participant that moves to
+  another provider leaves it first: `participant-migrate-out` prepares nothing before the Directory has deleted the entry.
   many at once no longer take down a service: each handles as many as it has memory for, the others wait or are answered `503`.
 - **Whom to call.** Our SMP's entries name `AP_CONTACT_URL`; it was the AS4 address.
 - A production service names at its start each setting that is below what Peppol asks for. The defaults have not changed.

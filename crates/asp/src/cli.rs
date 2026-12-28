@@ -8,8 +8,9 @@ use uuid::Uuid;
 
 use crate::config::{Config, Service, Stage};
 use crate::end_user::{self, Check};
+use crate::jobs::open_job;
 use crate::partner::audit;
-use crate::{AppState, crypto, ops, sml};
+use crate::{AppState, crypto, directory, ops, sml};
 
 pub const USAGE: &str = "usage: (and the partner and account commands below; one that changes something takes --by <name>, or OPERATOR from the environment: who runs it, in production not without)
   fiscenvo-asp serve             (every service in one process; scaled deployments run asp-api, asp-ap, asp-smp, asp-worker)
@@ -30,7 +31,7 @@ pub const USAGE: &str = "usage: (and the partner and account commands below; one
   fiscenvo-asp sml-smp-certificate <new-certificate.pem> [YYYY-MM-DD]   (announces the next SMP certificate and the day of the change, while the present one is valid: docs/OPERATIONS.md, \"Certificate rotation\")
   fiscenvo-asp sml-address-register      our own address (0242:<SPID>), for the status messages sent to us
   fiscenvo-asp sml-address-delete
-  fiscenvo-asp participant-migrate-out <participant-id> [key-file]   (prints a generated key if omitted)
+  fiscenvo-asp participant-migrate-out <participant-id> [key-file]   (takes it out of the Peppol Directory, then prepares the move; prints a generated key if omitted)
   fiscenvo-asp participant-migrate-in <participant-id> <key-file> --against <register or document>   (in place of participant-verify)
   fiscenvo-asp participant-migrate-finish <participant-id> <new-smp-url>   (old SMP after DNS cutover)
   fiscenvo-asp report-preview <YYYY-MM>   (prints that month's Peppol TSR and EUSR without sending them)
@@ -393,38 +394,47 @@ prints your SMP. Then put the new files in the place of the present ones and res
 /// when a worker has told it. Repeated, it tells the Directory again.
 async fn list_participant(st: &AppState, id: Uuid, listed: bool, actor: &str) -> Result<String, String> {
     let e = |e: sqlx::Error| e.to_string();
+    let on = directory::is_on(&st.cfg);
     let mut tx = st.db.begin().await.map_err(e)?;
-    let row: Option<(String, String, String, Uuid, Option<Uuid>)> = sqlx::query_as(
-        "UPDATE participants p SET directory = $2, updated_at = now() FROM clients c
+    let row: Option<(String, String, String, Uuid, Option<Uuid>, bool)> = sqlx::query_as(concat!(
+        "UPDATE participants p SET directory = $2, updated_at = now(),
+                in_directory = CASE WHEN $2 AND $3 AND p.in_directory THEN NULL ELSE p.in_directory END
+           FROM clients c
           WHERE p.id = $1 AND c.id = p.client_id AND p.status NOT IN ('deleting', 'deleted') AND NOT c.sandbox
-          RETURNING p.value, p.country, p.status, c.id, c.partner_id",
-    )
+          RETURNING p.value, p.country, p.status, c.id, c.partner_id, ",
+        directory::untold!(),
+        " IS NOT NULL"
+    ))
     .bind(id)
     .bind(listed)
+    .bind(on)
     .fetch_optional(&mut *tx)
     .await
     .map_err(e)?;
-    let (value, country, status, client, partner) = row.ok_or("no participant with this id (outside the sandbox)")?;
+    let (value, country, status, client, partner, untold) =
+        row.ok_or("no participant with this id (outside the sandbox)")?;
     if listed {
         crate::api::listed(&value, &country, Some(true)).map_err(|e| e.message)?;
     }
     let detail = json!({ "identifier": value, "listed": listed });
     audit(&mut tx, actor, partner, Some(client), "participant.directory", &id.to_string(), detail).await.map_err(e)?;
-    if status == "registered" {
-        crate::pipeline::tell_directory_in(&mut tx, id).await.map_err(e)?;
-    }
+    crate::pipeline::tell_directory_in(&mut tx, id).await.map_err(e)?;
     crate::audit::commit(tx, st).await.map_err(e)?;
     st.wake.notify_one();
-    Ok(match (listed, status.as_str()) {
-        (true, "registered") => format!("{value}: its name and country are published; the Peppol Directory is told"),
-        (true, _) => format!("{value}: its name and country will be published once it is registered"),
+    let card = match (listed, status.as_str()) {
+        (true, "registered") => "its name and country are published".to_string(),
+        (true, _) => "its name and country will be published once it is registered".to_string(),
         (false, _) if crate::country::wants_card(&country, &value) => {
-            format!(
-                "{value}: not published any more, although {country} wants it in the Peppol Directory (docs/COUNTRIES.md)"
-            )
+            format!("not published any more, although {country} wants it in the Peppol Directory (docs/COUNTRIES.md)")
         }
-        (false, _) => format!("{value}: its name and country are not published"),
-    })
+        (false, _) => "its name and country are not published".to_string(),
+    };
+    let told = match (untold, on) {
+        (false, _) => "",
+        (true, true) => "; the Peppol Directory is told",
+        (true, false) => "; the Peppol Directory is not told: it is off here (DIRECTORY_API_URL)",
+    };
+    Ok(format!("{value}: {card}{told}"))
 }
 
 fn read_key(path: &str) -> Result<String, String> {
@@ -465,14 +475,15 @@ async fn move_participant(
     key: &str,
     check: Option<&Check>,
 ) -> Result<String, String> {
-    let mut tx = st.db.begin().await.map_err(|e| e.to_string())?;
-    let directory: Option<bool> = sqlx::query_scalar("SELECT directory FROM participants WHERE id=$1 FOR UPDATE")
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
+    let e = |e: sqlx::Error| e.to_string();
+    let leaves = matches!(step, sml::Migration::Prepare);
+    if leaves {
+        // Not only when the SML is asked: by then the Peppol Directory has deleted the entry.
+        sml::check_key(key)?;
+    }
+    let left = leaves && leave_directory(st, id).await?;
+    let mut tx = st.db.begin().await.map_err(e)?;
     let value: Option<String> = match step {
-        // The Peppol Directory hears of it before the next SMP tells it about the participant (1.1.1, §6.4).
         sml::Migration::Prepare => {
             sqlx::query_scalar(
                 "UPDATE participants SET status_detail=$2, directory=false, updated_at=now()
@@ -491,27 +502,83 @@ async fn move_participant(
         .fetch_optional(&mut *tx)
         .await,
     }
-    .map_err(|e| e.to_string())?;
+    .map_err(e)?;
     let value = value.ok_or("participant missing or in the wrong state for migration")?;
     if crate::national_smp::has(&value) {
         return Err(format!("{value} is published by its country's SMP: the move is made there"));
     }
-    let registered = matches!(step, sml::Migration::Complete);
-    crate::sandbox::sml_guard(st, &mut *tx, id, registered).await.map_err(|(_, msg)| msg)?;
+    crate::sandbox::sml_guard(st, &mut *tx, id, !leaves).await.map_err(|(_, msg)| msg)?;
     let checked = match check {
         Some(check) => end_user::check_in(&mut tx, st, id, check).await?,
         None => String::new(),
     };
-    if directory == Some(true) {
-        crate::pipeline::tell_directory_in(&mut tx, id).await.map_err(|e| e.to_string())?;
+    if !leaves {
+        crate::pipeline::tell_directory_in(&mut tx, id).await.map_err(e)?;
     }
-    sml::migrate(st, &peppol::sbdh::Id::participant(&value), step, key).await.map_err(|(_, msg)| msg)?;
+    let moved = sml::migrate(st, &peppol::sbdh::Id::participant(&value), step, key).await;
+    moved.map_err(|(_, msg)| match left {
+        true => format!(
+            "{msg}. The Peppol Directory has deleted its entry already: run this again, or `directory-retry` to have it back"
+        ),
+        false => msg,
+    })?;
     let committed = crate::audit::commit(tx, st).await;
     committed.map_err(|e| format!("SML accepted migration but local commit failed: {e}"))?;
     Ok(checked)
 }
 
-/// Retire the old local record after DNS has switched. An SML Delete here would target the new owner.
+/// Has the Peppol Directory delete the entry of a participant that is about to move: the next SMP makes its own once it
+/// has the key, and a deletion of ours that came after that would take it out (1.1.1, §6.4). So nothing about it is
+/// left in the queue either. Whether there was an entry; an error: the move is not to be prepared.
+async fn leave_directory(st: &AppState, id: Uuid) -> Result<bool, String> {
+    let e = |e: sqlx::Error| e.to_string();
+    if !directory::is_on(&st.cfg) {
+        return Ok(false);
+    }
+    let mut tx = st.db.begin().await.map_err(e)?;
+    directory::lock_in(&mut tx, id).await.map_err(e)?;
+    let claims = "SELECT o.id, p.value, o.in_directory IS NOT FALSE
+                    FROM participants p JOIN participants o ON lower(o.value) = lower(p.value)
+                   WHERE p.id = $1 AND p.status = 'registered'";
+    let claims: Vec<(Uuid, String, bool)> = sqlx::query_as(claims).bind(id).fetch_all(&mut *tx).await.map_err(e)?;
+    let ids: Vec<Uuid> = claims.iter().map(|c| c.0).collect();
+    let end = concat!(
+        "UPDATE jobs SET done_at = now(), last_error = NULL WHERE kind = 'directory' AND ref_id = ANY($1) AND ",
+        open_job!(),
+        " AND (locked_until IS NULL OR locked_until < now())"
+    );
+    sqlx::query(end).bind(&ids).execute(&mut *tx).await.map_err(e)?;
+    // What a worker is telling now could be heard after us.
+    let telling = concat!(
+        "SELECT EXISTS (SELECT 1 FROM jobs WHERE kind = 'directory' AND ref_id = ANY($1) AND ",
+        open_job!(),
+        ")"
+    );
+    if sqlx::query_scalar(telling).bind(&ids).fetch_one(&mut *tx).await.map_err(e)? {
+        return Err(
+            "a worker is telling the Peppol Directory about it at this moment: run this again in a minute".into()
+        );
+    }
+    let entered = claims.iter().find(|c| c.2).map(|c| c.1.clone());
+    if let Some(value) = &entered {
+        if let Err((perhaps, why)) = directory::tell(st, &peppol::sbdh::Id::participant(value), false).await {
+            tx.rollback().await.map_err(e)?;
+            if perhaps {
+                let mut conn = st.db.acquire().await.map_err(e)?;
+                directory::unsure_in(&mut conn, id).await.map_err(e)?;
+            }
+            return Err(format!(
+                "the Peppol Directory has not deleted its entry: {why}. The move is not prepared: run this again once it answers (docs/OPERATIONS.md, \"Migrating a participant between SMPs\")"
+            ));
+        }
+        directory::confirmed_in(&mut tx, value, false).await.map_err(e)?;
+    }
+    tx.commit().await.map_err(e)?;
+    Ok(entered.is_some())
+}
+
+/// Retire the old local record after DNS has switched. An SML Delete here would target the new owner, and so would one
+/// in the Peppol Directory.
 async fn finish_migration(st: &AppState, id: &str, destination: &str, actor: &str) -> Result<(), String> {
     let id = Uuid::parse_str(id).map_err(|_| "participant id is a UUID")?;
     let ours = st.cfg.smp_public_url.as_deref().ok_or("SMP_PUBLIC_URL is required")?;
@@ -523,8 +590,9 @@ async fn finish_migration(st: &AppState, id: &str, destination: &str, actor: &st
     }
     let mut tx = st.db.begin().await.map_err(|e| e.to_string())?;
     let (value, client): (String, Uuid) = sqlx::query_as(
-        "UPDATE participants SET status='deleted', status_detail='migrated out through the SML', updated_at=now()
-         WHERE id=$1 AND status='registered' AND status_detail=$2 RETURNING value, client_id",
+        "UPDATE participants
+            SET status='deleted', status_detail='migrated out through the SML', in_directory=false, updated_at=now()
+          WHERE id=$1 AND status='registered' AND status_detail=$2 RETURNING value, client_id",
     )
     .bind(id)
     .bind(PREPARED)

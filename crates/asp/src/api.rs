@@ -1041,15 +1041,15 @@ pub(crate) async fn remove_participant_in(
     // A claim never verified (or a sandbox participant) was never in the SML: gone at once. Anything else is
     // deregistered once, its job queued in the same transaction (a participant left `deleting` without one would
     // never be deregistered).
-    let was: Option<(Uuid, String, String, bool)> = sqlx::query_as(
-        "SELECT client_id, value, status, directory FROM participants
+    let was: Option<(Uuid, String, String)> = sqlx::query_as(
+        "SELECT client_id, value, status FROM participants
           WHERE id = $1 AND ($2::uuid IS NULL OR client_id = $2) AND status NOT IN ('deleted', 'deleting') FOR UPDATE",
     )
     .bind(id)
     .bind(client)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((account, value, was, directory)) = was else { return Ok(None) };
+    let Some((account, value, was)) = was else { return Ok(None) };
     let (to, answer) = match was.as_str() {
         "unverified" | "sandbox" => ("deleted", StatusCode::NO_CONTENT),
         _ => ("deleting", StatusCode::ACCEPTED),
@@ -1062,10 +1062,7 @@ pub(crate) async fn remove_participant_in(
     if to == "deleting" {
         pipeline::enqueue_in(conn, pipeline::JOB_SMP_DELETE, id, 0).await?;
     }
-    // (One that was never registered here may be in the Directory all the same, for another SMP.)
-    if directory && was == "registered" {
-        pipeline::tell_directory_in(conn, id).await?;
-    }
+    pipeline::tell_directory_in(conn, id).await?;
     Ok(Some((account, value, answer)))
 }
 

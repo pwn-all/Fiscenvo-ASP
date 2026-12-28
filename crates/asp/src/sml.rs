@@ -187,6 +187,12 @@ fn our_smp(st: &AppState) -> Option<reqwest::Url> {
     st.cfg.smp_public_url.as_deref().and_then(|url| reqwest::Url::parse(url.trim_end_matches('/')).ok())
 }
 
+/// Whether the SML's DNS names another SMP than ours for a participant.
+pub(crate) async fn at_another_smp(st: &AppState, p: &Id) -> Result<bool, SendError> {
+    let named = transport::smp_of(st, p).await?.and_then(|url| reqwest::Url::parse(&url).ok());
+    Ok(named.is_some() && our_smp(st).is_some_and(|ours| named != Some(ours)))
+}
+
 /// Once a day: does the SML's DNS name our SMP for each participant that we registered there? From 17 November to 8 December
 /// 2026 it confirmed registrations and did not publish some of them: their senders were told "not registered", and nobody
 /// here heard of it. A DNS that does not answer says nothing about a participant: what the last look found stands.
@@ -428,6 +434,10 @@ fn valid_key(key: &str) -> bool {
         && key.chars().filter(|&c| "@#$%()[]{}*^-!~|+=".contains(c)).count() >= 2
 }
 
+pub(crate) fn check_key(key: &str) -> Result<(), String> {
+    if valid_key(key) { Ok(()) } else { Err("invalid SML migration key (see docs/OPERATIONS.md)".into()) }
+}
+
 pub fn migration_key() -> String {
     const ALPHABET: &[u8; 64] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-";
     loop {
@@ -445,9 +455,7 @@ pub enum Migration {
 }
 
 pub async fn migrate(st: &AppState, p: &Id, step: Migration, key: &str) -> Result<(), (bool, String)> {
-    if !valid_key(key) {
-        return Err((false, "invalid SML migration key (see docs/OPERATIONS.md)".into()));
-    }
+    check_key(key).map_err(|msg| (false, msg))?;
     let client = Client::new(st).map_err(|e| (false, e))?;
     let (op, action) = match step {
         Migration::Prepare => ("PrepareMigrationRecord", "prepareMigrateIn"),
