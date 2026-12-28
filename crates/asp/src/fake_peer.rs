@@ -25,7 +25,8 @@ pub struct FakePeer {
     pub message_ids: Arc<Mutex<std::collections::HashSet<String>>>,
     /// Repeats of a MessageId already received.
     pub duplicates: Arc<std::sync::atomic::AtomicU64>,
-    /// Wait this long (milliseconds) before answering (a slow receiver, to catch senders mid-transmission).
+    /// Wait this long (milliseconds) before answering (a slow receiver, to catch senders mid-transmission); less once this is
+    /// set lower.
     pub delay_ms: Arc<std::sync::atomic::AtomicU64>,
     /// Answer HTTP 500 to this many requests first (to exercise retries).
     pub fail_next: Arc<Mutex<u32>>,
@@ -174,10 +175,11 @@ async fn receive(State(p): State<FakePeer>, headers: HeaderMap, body: Bytes) -> 
             tokio::spawn(confirm(p.clone(), target, h, code));
         }
     }
-    // Slow after taking the message: a sender that gives up now has delivered it without knowing.
-    let delay = p.delay_ms.load(std::sync::atomic::Ordering::Relaxed);
-    if delay > 0 {
-        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+    // Slow after taking the message, until `delay_ms` says otherwise: a sender that gives up now has delivered it without
+    // knowing.
+    let taken = std::time::Instant::now();
+    while taken.elapsed().as_millis() < u128::from(p.delay_ms.load(std::sync::atomic::Ordering::Relaxed)) {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     (StatusCode::OK, [(header::CONTENT_TYPE, as4::SOAP_CT)], answer).into_response()
 }

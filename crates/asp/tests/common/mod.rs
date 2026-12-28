@@ -414,8 +414,9 @@ async fn setup_inner(schema: &str, faulty: bool, tweak: impl FnOnce(&mut Config)
             as4: as4_endpoint,
             hook_url,
             hooks,
-            // (A test beside this one may set a proxy in the environment for a moment.)
-            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            // (A test beside this one may set a proxy in the environment for a moment. The server hangs up on an idle
+            // connection after 10 s: none is used again near that.)
+            http: reqwest::Client::builder().no_proxy().pool_idle_timeout(Duration::from_secs(5)).build().unwrap(),
             c5,
             ap_cert_pem: ap_cert,
         },
@@ -500,8 +501,16 @@ impl Env {
         sqlx::query(later).execute(&self.st.db).await.unwrap();
     }
 
+    /// The document. A service that is too busy to answer in time is asked again, as the API guide says.
     pub async fn doc(&self, key: &str, id: &str) -> Value {
-        self.get(key, &format!("/v1/documents/{id}")).await.1
+        for _ in 0..50 {
+            let (code, v) = self.get(key, &format!("/v1/documents/{id}")).await;
+            if ![408, 503].contains(&code) {
+                return v;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("no answer about {id}");
     }
 
     /// A client company with one API key.

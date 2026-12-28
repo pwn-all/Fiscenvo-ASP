@@ -475,13 +475,12 @@ async fn on_mls(
                     Option<String>,
                     Option<String>,
                     Option<String>,
-                    Option<String>,
                     i32,
                 )> = sqlx::query_as(
                     "SELECT direction, CASE direction WHEN 'outbound' THEN sender ELSE receiver END, state, fta_state, undelivered,
                             mls_rejected, tdd_withdraw_mls_rejected, sbdh_instance_id, peer_ap,
                             tdd_instance_id, tdd_peer_ap,
-                            tdd_withdraw_instance_id, tdd_withdraw_peer_ap, tdd_kind, tdd_report_no
+                            tdd_withdraw_instance_id, tdd_withdraw_peer_ap, tdd_report_no
                        FROM documents WHERE id = $1 FOR UPDATE",
                 )
                 .bind(id)
@@ -502,7 +501,6 @@ async fn on_mls(
                     tdd_peer_ap,
                     tdd_withdraw_instance_id,
                     tdd_withdraw_peer_ap,
-                    tdd_kind,
                     tdd_report_no,
                 )) = doc_row
                 else {
@@ -524,31 +522,24 @@ async fn on_mls(
                 .map_err(db)?;
                 let about_document = direction == pipeline::OUTBOUND && sbdh_instance_id == m.reference;
                 let about_withdraw = tdd_withdraw_instance_id.as_deref() == Some(m.reference.as_str());
-                let mut about_current_tdd =
+                let about_current_tdd =
                     !about_document && !about_withdraw && tdd_instance_id.as_deref() == Some(m.reference.as_str());
-                let mut about_superseded_tdd =
+                let about_superseded_tdd =
                     !about_document && !about_withdraw && !about_current_tdd && attempt_row.is_some();
-                // An earlier attempt at the present report, or at its withdrawal, that corner 5 had not answered, so that another
-                // one followed. That it has this one settles both. That it has refused it does not: the later one has an answer
-                // of its own to come, unless it repeats this one and has not gone out yet.
                 let accepted = m.code != mls::Code::Rejected;
-                let mut earlier_withdrawal = false;
-                let unanswered = |a: &&(_, _, _, Option<String>, i32)| a.4 == tdd_report_no && a.3.is_none();
-                if about_superseded_tdd && let Some((_, kind, ..)) = attempt_row.as_ref().filter(unanswered) {
-                    if kind == "W" {
-                        earlier_withdrawal = true;
-                    } else if accepted || tdd_kind.as_ref() == Some(kind) && tdd_peer_ap.is_none() {
-                        (about_current_tdd, about_superseded_tdd) = (true, false);
-                    }
-                }
+                // An earlier attempt at the present report's withdrawal, that corner 5 had not answered, so that another one
+                // followed. That it has this one settles both. That it has refused it does not: the later one has an answer of its
+                // own to come.
+                let earlier_withdrawal = about_superseded_tdd
+                    && attempt_row.as_ref().is_some_and(|a| a.1 == "W" && a.4 == tdd_report_no && a.3.is_none());
                 let attempt_peer = attempt_row.as_ref().and_then(|r| r.2.as_deref());
                 let expected = if about_document {
                     peer_ap.as_deref()
                 } else if about_withdraw {
                     tdd_withdraw_peer_ap.as_deref().or(attempt_peer)
-                } else if about_current_tdd && tdd_instance_id.as_deref() == Some(m.reference.as_str()) {
+                } else if about_current_tdd {
                     tdd_peer_ap.as_deref().or(attempt_peer)
-                } else if about_current_tdd || about_superseded_tdd {
+                } else if about_superseded_tdd {
                     attempt_peer
                 } else {
                     None
@@ -600,7 +591,8 @@ async fn on_mls(
                             mls::Code::Rejected => Some("failed"),
                         };
                         pipeline::transition_in(&mut tx, st, id, state, None, Some(&detail)).await.map_err(db)?;
-                        if m.code != mls::Code::Rejected && cur_state == "failed" {
+                        // (`rejected`: another document has taken its place since it was cancelled or refused.)
+                        if m.code != mls::Code::Rejected && matches!(cur_state.as_str(), "failed" | "rejected") {
                             let (delivered, owed): (bool, bool) = sqlx::query_as(
                                 "SELECT state = 'delivered', receipt IS NULL
                                         AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'send' AND ref_id = $1 AND done_at IS NULL)
@@ -639,15 +631,7 @@ async fn on_mls(
                         pipeline::record_event_in(&mut tx, st, id, "note", Some(&note)).await.map_err(db)?;
                     } else if earlier_withdrawal {
                         if accepted && cur_fta != "withdrawn" {
-                            if let Some((attempt, ..)) = &attempt_row {
-                                let settled = "UPDATE documents d SET tdd_withdraw = a.xml, tdd_withdraw_instance_id = a.instance_id,
-                                                      tdd_withdraw_receipt = a.receipt, tdd_withdraw_as4_message_id = a.as4_message_id,
-                                                      tdd_withdraw_ref_digests = a.ref_digests, tdd_withdraw_peer_ap = a.peer_ap,
-                                                      tdd_withdraw_dispatched_at = a.dispatched_at, tdd_withdraw_sent_at = a.sent_at
-                                                 FROM tdd_attempts a
-                                                WHERE d.id = $1 AND a.id = $2 AND a.receipt IS NOT NULL AND d.tdd_withdraw_peer_ap IS NULL";
-                                sqlx::query(settled).bind(id).bind(attempt).execute(&mut *tx).await.map_err(db)?;
-                            }
+                            pipeline::withdrawal_settled_in(&mut tx, id).await.map_err(db)?;
                             pipeline::transition_in(&mut tx, st, id, None, Some("withdrawn"), Some(&detail))
                                 .await
                                 .map_err(db)?;
@@ -705,12 +689,18 @@ async fn on_mls(
                                         .await
                                         .map_err(db)?;
                                     }
+                                    crate::jobs::nothing_left_in(&mut tx, st, id).await.map_err(db)?;
                                     pipeline::arrived_after_all_in(&mut tx, st, id).await.map_err(db)?;
                                 }
                             }
                         }
                     } else {
-                        // C5 MLS for an S/F/R attempt (current or superseded).
+                        // C5 MLS for an S/F/R attempt (current or superseded): is it the answer to the present report?
+                        // (A document from before migration 0030 has no attempts.)
+                        let answer = pipeline::settled_in(&mut tx, id).await.map_err(db)?;
+                        let present = attempt_row.as_ref().is_none_or(|a| a.1 != "W" && a.4 == tdd_report_no);
+                        let counts =
+                            present && answer.as_deref().map_or(about_current_tdd, |code| (code != "RE") == accepted);
                         let withdraw_active =
                             tdd_withdraw_instance_id.is_some() || (direction == pipeline::OUTBOUND && cur_mls_rejected);
                         if withdraw_active {
@@ -740,11 +730,11 @@ async fn on_mls(
                                         .await
                                         .map_err(db)?;
                                     format!(
-                                        "Late C5 {detail} arrived after not_required; queueing Withdraw Tax Data Document (TDT-006=W)"
+                                        "Late C5 {detail} arrived after not_required; queueing Withdraw Tax Data Document"
                                     )
                                 } else {
                                     format!(
-                                        "Late C5 {detail} arrived after not_required; Withdraw Tax Data Document (TDT-006=W) deferred (ENABLE_TDD_WITHDRAW=false); run document-retry once enabled"
+                                        "Late C5 {detail} arrived after not_required; Withdraw Tax Data Document deferred (ENABLE_TDD_WITHDRAW=false); run document-retry once enabled"
                                     )
                                 };
                                 pipeline::record_event_in(&mut tx, st, id, "note", Some(&note)).await.map_err(db)?;
@@ -753,63 +743,37 @@ async fn on_mls(
                                     "Late C5 {detail} for superseded Tax Data Document ignored while withdrawal is active"
                                 );
                                 pipeline::record_event_in(&mut tx, st, id, "note", Some(&note)).await.map_err(db)?;
-                                if accepted && about_current_tdd {
-                                    // It has a correction whose repeat was refused at the door (`jobs::still_owed`), and whose
-                                    // withdrawal had ended for that reason.
+                                if counts && accepted {
+                                    // It has a correction, whose withdrawal may have ended for want of it.
                                     let there = sqlx::query(concat!(
-                                        "UPDATE documents SET tdd_dispatched_at = now() WHERE id = $1 AND tdd_dispatched_at IS NULL AND ",
+                                        "UPDATE documents SET tdd_dispatched_at = coalesce(tdd_dispatched_at, now()) WHERE id = $1 AND ",
                                         pipeline::correction!()
                                     ))
                                     .bind(id)
                                     .execute(&mut *tx)
                                     .await
                                     .map_err(db)?;
-                                    if there.rows_affected() == 1 && cur_mls_rejected {
+                                    if there.rows_affected() == 1
+                                        && cur_mls_rejected
+                                        && tdd_withdraw_instance_id.is_none()
+                                    {
                                         pipeline::request_withdrawal_in(&mut tx, st, id).await.map_err(db)?;
                                     }
+                                } else if counts {
+                                    crate::jobs::nothing_left_in(&mut tx, st, id).await.map_err(db)?;
+                                    pipeline::arrived_after_all_in(&mut tx, st, id).await.map_err(db)?;
                                 }
                             }
-                        } else if about_superseded_tdd {
+                        } else if counts {
+                            pipeline::answered_in(&mut tx, st, id, m.code.as_str(), &detail).await.map_err(db)?;
+                        } else {
                             let note = format!("Late C5 {detail} for superseded Tax Data Document attempt ignored");
                             pipeline::record_event_in(&mut tx, st, id, "note", Some(&note)).await.map_err(db)?;
-                        } else if about_current_tdd {
-                            let fta = if accepted { "accepted" } else { "rejected" };
-                            if accepted && cur_fta == "rejected" {
-                                // It has refused another attempt at the same report, as a duplicate of this one perhaps.
-                                sqlx::query(
-                                    "UPDATE documents SET fta_state = 'reported', fta_mls_rejected = false WHERE id = $1",
-                                )
-                                .bind(id)
-                                .execute(&mut *tx)
-                                .await
-                                .map_err(db)?;
-                            }
-                            pipeline::transition_in(&mut tx, st, id, None, Some(fta), Some(&detail))
-                                .await
-                                .map_err(db)?;
-                            if accepted && let Some((attempt, ..)) = &attempt_row {
-                                // The one that was to repeat it does not go out any more: the evidence is this one's.
-                                let settled = "UPDATE documents d SET tdd = a.xml, tdd_instance_id = a.instance_id, tdd_receipt = a.receipt,
-                                                      tdd_as4_message_id = a.as4_message_id, tdd_ref_digests = a.ref_digests,
-                                                      tdd_peer_ap = a.peer_ap, tdd_dispatched_at = a.dispatched_at, tdd_sent_at = a.sent_at
-                                                 FROM tdd_attempts a
-                                                WHERE d.id = $1 AND a.id = $2 AND a.receipt IS NOT NULL AND d.tdd_peer_ap IS NULL";
-                                sqlx::query(settled).bind(id).bind(attempt).execute(&mut *tx).await.map_err(db)?;
-                            }
-                            // It has the report, also when a repeat was refused before this answer (`jobs::still_owed`).
-                            sqlx::query("UPDATE documents SET tdd_dispatched_at = coalesce(tdd_dispatched_at, now()) WHERE id = $1")
-                                .bind(id)
-                                .execute(&mut *tx)
-                                .await
-                                .map_err(db)?;
-                            if !accepted {
-                                sqlx::query(
-                                    "UPDATE documents SET fta_mls_rejected = true WHERE id = $1 AND fta_state = 'rejected'",
-                                )
-                                .bind(id)
-                                .execute(&mut *tx)
-                                .await
-                                .map_err(db)?;
+                            // The one that counts may be from release 2.0.0, which left it aside.
+                            if let Some(code) = answer.filter(|_| present) {
+                                pipeline::answered_in(&mut tx, st, id, &code, crate::jobs::ANSWERED_BEFORE)
+                                    .await
+                                    .map_err(db)?;
                             }
                         }
                     }

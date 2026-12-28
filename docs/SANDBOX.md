@@ -155,7 +155,7 @@ curl -sS $ASP_API/v1/webhook/deliveries -H "Authorization: Bearer $KEY"
 | Participants | ready at once, any TIN, never published to the SMP or the SML; at most 100 per company. `end_user` can be tried out, nothing waits for it, and it goes like the documents | verified by the operator once `end_user_status.missing` is empty, then registered; at most 100 waiting for verification |
 | Companies | at most 100 per partner | as the operator allows the partner (at most 10 000 per partner in all) |
 | Sending | a simulated access point; no AS4 receipt | Peppol AS4; the signed receipt is kept |
-| Tax authority | a simulated corner 5; the Tax Data Document is built and kept, never sent, nor withdrawn when the receiver refuses the document. MyInvois and IRAS are not asked: no `clearance`, `fta_state` `not_required` | sent to the authority's corner 5 (in the UAE the FTA's); MyInvois and IRAS are asked for participants with a `tax_id` other than `exempt` |
+| Tax authority | a simulated corner 5; the Tax Data Document is built and kept, never sent, nor withdrawn when the receiver refuses the document. `POST /v1/documents/{id}/cancel` is always `409`. MyInvois and IRAS are not asked: no `clearance`, `fta_state` `not_required` | sent to the authority's corner 5 (in the UAE the FTA's); MyInvois and IRAS are asked for participants with a `tax_id` other than `exempt` |
 | Lookup | simulated (`"sandbox": true`) | the Peppol SML and the receiver's SMP |
 | Invoice numbers | unique per sandbox company | unique per issuer |
 | Peppol Reporting (TSR/EUSR) | not counted | counted |

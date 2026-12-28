@@ -618,9 +618,10 @@ async fn a_slovak_report_is_never_abandoned() {
         if cancelled {
             w.refuse(&second).await;
             assert_eq!(w.cancel(&second).await.0, 202);
-            let open = "SELECT count(*) FROM jobs WHERE done_at IS NULL AND kind = 'report_withdraw'";
-            w.env.until("nothing to take back, it seems", async || w.env.count(open).await == 0).await;
-            assert_eq!(w.story("SK", &uuid), "SR");
+            for _ in 0..3 {
+                w.env.run_jobs().await;
+            }
+            assert_eq!(w.story("SK", &uuid), "SR", "it is perhaps there: the withdrawal waits for the answer");
             w.answered(&second, "0242:000773").await;
             w.verdict(Some(Code::Accepted));
             w.reaches(&second, "failed", "withdrawn").await;
@@ -637,6 +638,29 @@ async fn a_slovak_report_is_never_abandoned() {
         w.reaches(&third, "sent", "accepted").await;
         assert_eq!(w.story("SK", &uuid), "SRR");
     }
+    // Cancelled and answered before the repeat is refused.
+    let xml = SLOVAK.document(Kind::Invoice, 12).unwrap();
+    let first = w.accepted(&xml).await;
+    w.reaches(&first, "sent", "accepted").await;
+    let uuid = w.reports("SK").pop().unwrap().2;
+    w.refuse(&first).await;
+    w.verdict(None);
+    let second = w.accepted(&xml).await;
+    w.reaches(&second, "sent", "reported").await;
+    w.sql("UPDATE documents SET tdd_receipt = NULL, tdd_sent_at = NULL WHERE id = $1", &second).await;
+    w.sql("UPDATE tdd_attempts SET receipt = NULL, sent_at = NULL WHERE document_id = $1", &second).await;
+    w.sql("DELETE FROM peer_acceptances WHERE ref_id = $1 AND transmission LIKE 'tdd%'", &second).await;
+    w.sql("UPDATE jobs SET done_at = NULL, attempts = 0 WHERE ref_id = $1 AND kind = 'report'", &second).await;
+    w.refuse(&second).await;
+    assert_eq!(w.cancel(&second).await.0, 202);
+    w.answered(&second, "0242:000773").await;
+    refuses(true);
+    let open = "SELECT count(*) FROM jobs WHERE kind = 'report' AND done_at IS NULL";
+    w.env.until("refused", async || w.env.count(open).await == 0).await;
+    refuses(false);
+    w.verdict(Some(Code::Accepted));
+    w.reaches(&second, "failed", "withdrawn").await;
+    assert_eq!(w.story("SK", &uuid), "SRD");
 
     // An Omani stand-in for a buyer is nobody in Slovakia.
     let nobody = SLOVAK.document(Kind::Invoice, 7).unwrap();

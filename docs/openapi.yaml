@@ -298,8 +298,9 @@ paths:
         * In the UAE and Oman the sale is reported while the document is on its way. So a receiver of whom the network says
           that he cannot get it over Peppol is `422 receiver_not_on_peppol` before anything is stored; the message names the
           endpoint that the authority has for such a buyer (or, for a self-billed import in Oman, seller), with which the sale is
-          only reported. A receiver whose entry on Peppol cannot be used is `422 receiver_unreachable`. When the network does
-          not answer within seconds the document is accepted, and sent once it does.
+          only reported, where this service takes it. A receiver whose entry on Peppol cannot be used is
+          `422 receiver_unreachable`. When the network does not answer within seconds, or when it is only the certificate in
+          that entry that has expired or was revoked, the document is accepted, and tried for three days.
         * A refused document is stored as `rejected` and answered `422` with its `errors`. It is kept 30 days for
           troubleshooting; it is no tax record.
         * A JSON document (`application/json`) is read strictly, its amounts and totals are calculated as PINT AE
@@ -771,7 +772,8 @@ paths:
       description: >-
         "We have it": for a received (`inbound`), `validated` document only (`409` for another state; `404` for a
         document this company sent, as for one it does not have). The sender then gets
-        the MLS `AP` at once (of another specification than PINT AE: if it asked for one). It is a statement to the sender, so it needs the write scope. No body.
+        the MLS `AP` at once (of another specification than PINT AE: if it asked for one), unless the `AB` that goes after
+        `MLS_GRACE_SECONDS` is out or on its way. It is a statement to the sender, so it needs the write scope. No body.
         Acknowledging twice is fine.
       security:
         - clientKey: [documents:write]
@@ -826,7 +828,7 @@ paths:
         is `failed`,
         its report is withdrawn, and `fta_state` becomes `withdrawn`, or `not_required` when the authority has no report of it.
         The receiver may have it all the same: tell them. `409` while it is being sent at that moment, or its receiver's receipt
-        is not recorded yet: ask again in a minute.
+        is not recorded yet: ask again in a minute. In the sandbox it is always `409`: a cancellation is not simulated.
       security:
         - clientKey: [documents:write]
         - sandboxKey: [documents:write]

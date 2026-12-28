@@ -125,14 +125,14 @@ Each command must exit 0. With `--format json --jq '.[0].verificationResult.sign
 ### 2.0.1
 
 Defects of 2.0.0, found by reading it against the specifications once more. Upgrade before the service carries invoices of the UAE.
-Clients need no change, but tell those of the UAE and Oman about `422 receiver_not_on_peppol` (below).
+Clients need no change, but tell those of the UAE and Oman about the two new answers to a submission (`422`, below).
 
 Upgrading from 2.0.0:
 
 1. Take over `deploy/k8s/ap.yaml` (it mounts both certificate pairs) and `deploy/prometheus/alerts.yml` (new: `AspMlsWaiting`).
 2. Stop every worker of 2.0.0 (`asp-worker`, or `serve`). What is queued waits. Beside this release a worker of 2.0.0 would send a new
    report as a correction, and withdraw one that the tax authority has refused. Kubernetes: `kubectl -n fiscenvo-asp scale
-   deployment/asp-worker --replicas=0`, then `kubectl -n fiscenvo-asp wait --for=delete pod -l app.kubernetes.io/name=asp-worker`
+   deployment/asp-worker --replicas=0`, then `kubectl -n fiscenvo-asp wait --timeout=120s --for=delete pod -l app.kubernetes.io/name=asp-worker`
    (with KEDA, which would start them again, `kubectl -n fiscenvo-asp annotate scaledobject/asp-worker
    autoscaling.keda.sh/paused-replicas=0` in place of the first one); Compose: `docker compose --profile prod stop prod-worker`.
 3. Run `migrate` (migrations `0046` to `0048`) and roll `asp-ap`, `asp-api` and `asp-smp`. Then start the workers with this release
@@ -153,8 +153,9 @@ What is mended:
   arrived can be cancelled (`POST /v1/documents/{id}/cancel`); in the UAE also one whose receiver never says what became of it
   ([API.md](API.md#a-document-that-does-not-arrive)). A report that the authority has refused is not withdrawn any more: there is nothing to
   withdraw, and in Oman its number stayed blocked.
-- **A buyer who is not on Peppol (UAE, Oman)** is refused at once, `422 receiver_not_on_peppol`: 2.0.0 took the number and reported the sale
-  before it found out. The sandbox does the same for `0235:1999999901`.
+- **A buyer who is not on Peppol (UAE, Oman)** is refused at once, `422 receiver_not_on_peppol` (`receiver_unreachable`: on Peppol, but with
+  an entry that cannot be used): 2.0.0 took the number and reported the sale before it found out. The sandbox does the same for
+  `0235:1999999901`.
 - **Status messages and reports are tried until they arrive**, for more than a year; it was three days and eight. A status message is tried
   again after 3 minutes at the earliest. The log has a record of each attempt, and after a day an alert tells of it: status messages have
   one of their own (`asp_mls_oldest_open_seconds`, `AspMlsWaiting`). Whom to call, and how to end a message that nobody will take, is in

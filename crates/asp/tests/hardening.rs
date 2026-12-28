@@ -54,8 +54,6 @@ fn every_container_of_ours_in_compose_is_read_only_without_capabilities_or_new_p
     let services = compose.split("\nservices:\n").nth(1).unwrap();
     let anchors: Vec<(String, String)> =
         blocks(&compose, 0).into_iter().filter(|(k, _)| k.starts_with("x-asp")).collect();
-    let anchor_text =
-        |name: &str| anchors.iter().find(|(k, _)| k.contains(name)).map(|(_, v)| v.clone()).unwrap_or_default();
     let mut ours = 0;
     for (name, body) in blocks(services, 2) {
         if name == "volumes" {
@@ -63,9 +61,10 @@ fn every_container_of_ours_in_compose_is_read_only_without_capabilities_or_new_p
         }
         // Anchored settings count as the service's own.
         let mut text = body.clone();
-        for a in ["*asp-prod", "*asp"] {
-            if body.contains(&format!("<<: {a}")) {
-                text.push_str(&anchor_text(&format!("&{}", &a[1..])));
+        for a in ["asp-prod", "asp"] {
+            if body.lines().any(|l| l.trim() == format!("<<: *{a}")) {
+                let anchor = anchors.iter().find(|(k, _)| k.ends_with(&format!("&{a}"))).expect(a);
+                text.push_str(&anchor.1);
             }
         }
         let image_ours = text.contains("fiscenvo-asp") || text.contains("ASP_IMAGE") || body.contains("<<: *asp");
@@ -226,7 +225,7 @@ fn compose_external_images_and_ci_rust_toolchains_are_pinned() {
         "release.yml pins musl builder by version and digest"
     );
     assert!(
-        rel.contains("BUILDKIT_IMAGE: moby/buildkit:") && rel.contains("@sha256:"),
+        rel.lines().any(|l| l.contains("BUILDKIT_IMAGE: moby/buildkit:") && l.contains("@sha256:")),
         "release.yml pins BuildKit image by digest"
     );
     assert!(rel.contains("needs: [identity, linux, image]"), "image-publish waits for linux archive builds");
