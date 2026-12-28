@@ -800,14 +800,17 @@ async fn a_change_that_cannot_be_sealed_is_not_made() {
     let mut gone = env.st.db.begin().await.unwrap();
     sqlx::query("SELECT 1 FROM audit_head FOR UPDATE").execute(&mut *gone).await.unwrap();
     let (hook, export) = (json!({ "url": env.hook_url }), format!("/v1/archive/export?{}", around_now()));
-    // Nor does an archive go out that nobody would know of.
-    let calls = tokio::join!(env.call(&key, M::PUT, "/v1/webhook", Some(hook.clone())), env.get(&key, &export));
-    for (code, v) in [calls.0, calls.1] {
+    let change = || env.call(&key, M::PUT, "/v1/webhook", Some(hook.clone()));
+    // Nor does an archive go out that nobody would know of. (One of the changes waits for what the other has locked.)
+    let reads = command(&env.st, "partner-list", &[]);
+    let calls = tokio::join!(change(), change(), env.get(&key, &export), reads);
+    for (code, v) in [calls.0, calls.1, calls.2] {
         assert_eq!((code, v["error"].as_str()), (503, Some("unavailable")), "{v}");
     }
+    assert_eq!(calls.3, Ok(()), "what only reads waits for nobody");
     assert_eq!(env.get(&key, "/v1/me").await.1["webhook_url"], Value::Null, "nothing was changed");
     drop(gone);
-    assert_eq!(env.call(&key, M::PUT, "/v1/webhook", Some(hook)).await.0, 200);
+    assert_eq!(change().await.0, 200);
     assert_eq!(entries(&env).await.len(), 1);
     verify(&env, None).await.unwrap();
 }

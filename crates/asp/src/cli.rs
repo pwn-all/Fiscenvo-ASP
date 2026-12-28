@@ -93,6 +93,10 @@ const NAMELESS: [&str; 13] = [
     "audit-export",
 ];
 
+pub(crate) fn changes(cmd: &str) -> bool {
+    !NAMELESS.contains(&cmd)
+}
+
 /// Who runs a command, as the audit log names them (`--by <name>`, else OPERATOR), and its other arguments. In
 /// production a command that changes something is not run without.
 pub fn actor(st: &AppState, cmd: &str, args: &[String]) -> Result<(String, Vec<String>), String> {
@@ -103,7 +107,7 @@ pub fn actor(st: &AppState, cmd: &str, args: &[String]) -> Result<(String, Vec<S
         name = Some(crate::partner::text(given, "--by", 300).map_err(|e| e.message)?);
         args.drain(at..at + 2);
     }
-    if name.is_none() && st.cfg.stage == Stage::Production && !NAMELESS.contains(&cmd) {
+    if name.is_none() && st.cfg.stage == Stage::Production && changes(cmd) {
         return Err(format!(
             "{cmd} goes into the audit log: say who you are with --by \"<your name>\", or set OPERATOR in your \
              environment"

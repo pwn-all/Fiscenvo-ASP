@@ -4,8 +4,6 @@
 //! does not have. So `audit-verify` finds an entry that somebody with access to the database has changed, removed or
 //! put in, and, told where the log had ended before, that its end was cut off (docs/OPERATIONS.md, "Who did what").
 
-use std::time::Duration;
-
 use futures_util::TryStreamExt;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
@@ -19,8 +17,10 @@ use crate::partner::audit;
 /// Entries that one transaction seals at most: its own first (none writes as many), then those of nodes of the release
 /// before.
 const BATCH: i64 = 1000;
-/// How long a change waits for the end of the chain. Whoever has it is about to commit, unless its host is gone.
-const LOCK_WAIT: Duration = Duration::from_secs(10);
+/// How long a change waits for the end of the chain. Whoever has it is about to commit, unless its host is gone: then
+/// those who wait must not keep every connection of the pool, for one of which the others wait 10 s. PostgreSQL gives up,
+/// not we, so that what this transaction has locked is free again.
+const LOCK_WAIT: &str = "SET LOCAL lock_timeout = '5s'";
 /// The findings that `audit-verify` names; it counts the others.
 const NAMED: usize = 50;
 /// As what the purge seals the last entry that it has deleted.
@@ -87,14 +87,16 @@ fn plain(s: &str) -> String {
 /// the end of the chain. The last thing that a transaction does: it has the end of the chain locked until it commits,
 /// and waits for nobody any more.
 async fn seal_in(conn: &mut PgConnection, st: &AppState) -> Result<(i64, i64, Vec<u8>), sqlx::Error> {
-    let head = sqlx::query_as("SELECT after, since, n, mac FROM audit_head FOR UPDATE").fetch_one(&mut *conn);
-    let head: Head = crate::answered(LOCK_WAIT, head).await?;
+    sqlx::query(LOCK_WAIT).execute(&mut *conn).await?;
+    let head: Head =
+        sqlx::query_as("SELECT after, since, n, mac FROM audit_head FOR UPDATE").fetch_one(&mut *conn).await?;
     // (A statement of its own: it sees what the holder before has committed. The trigger has written a chain row with
-    // its entry, so `xmin` tells whose it is.)
+    // its entry, so `xmin` tells whose it is. The limit is inside: with statistics from a time when many were open,
+    // PostgreSQL would else read the whole log here, while everybody waits.)
     let open: Vec<Entry> = sqlx::query_as(
-        "SELECT a.id, a.at, a.actor, a.partner_id, a.client_id, a.action, a.target, a.detail::text AS detail,
-                c.xmin <> pg_current_xact_id()::xid AS late
-           FROM audit_chain c JOIN audit_log a ON a.id = c.entry WHERE c.n IS NULL ORDER BY late, a.id LIMIT $1",
+        "SELECT a.id, a.at, a.actor, a.partner_id, a.client_id, a.action, a.target, a.detail::text AS detail, c.late
+           FROM (SELECT entry, xmin <> pg_current_xact_id()::xid AS late FROM audit_chain WHERE n IS NULL
+                  ORDER BY late, entry LIMIT $1) c JOIN audit_log a ON a.id = c.entry ORDER BY c.late, a.id",
     )
     .bind(BATCH)
     .fetch_all(&mut *conn)

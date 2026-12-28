@@ -669,7 +669,8 @@ fiscenvo-asp audit-export 2027-01-01 2027-02-01           # the days from the fi
 An entry has the time, who it was, the client and its partner, the action, its target and some details; never a secret,
 and not what the record of a company says. What is changed outside this database (the SML, a national SMP), or in many
 steps, has two: `"step":"begins"` before it, and `"done"`, or `"failed"` with the reason, after it. One that only begins
-was interrupted: see what has become of it. For your SIEM, run every night
+was interrupted: see what has become of it. For your SIEM, run every night, but not in the first minutes after midnight
+UTC (an entry has the time at which its change began)
 
 ```sh
 fiscenvo-asp audit-export "$(date -u -d yesterday +%F)" "$(date -u +%F)"
@@ -789,7 +790,9 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   after five times `HTTP_TIMEOUT_SECS` when that is longer, and go on with new connections: no restart is needed.
 * **The host of a service vanished** in the middle of a transaction: PostgreSQL ends it, and with it its locks, after two
   leases without a word (the services set `idle_in_transaction_session_timeout` and TCP keepalives for their sessions;
-  through PgBouncer `idle_transaction_timeout` does it), and another worker takes the work over.
+  through PgBouncer `idle_transaction_timeout` does it), and another worker takes the work over. If it was adding to the
+  [audit log](#who-did-what) at that moment, what is recorded there is refused until then (`503`; a command says "lock
+  timeout"): changes of clients, partners and participants, archive exports, cancellations. Documents go on.
 * **A receiving access point down for hours:** its documents stay `submitted`/`accepted` with the reason in
   `jobs.last_error` (in the document's events only once the attempts have run out); they are sent soon after its first successful answer, to an old document or a
   new one. They are retried for three days (22 attempts), longer than a weekend, before they fail; so are those to a receiver

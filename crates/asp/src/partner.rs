@@ -602,8 +602,7 @@ pub async fn issue_key_in(
         .bind(label)
         .execute(&mut *conn)
         .await?;
-    let partner = partner_of(conn, client).await?;
-    audit(conn, actor, partner, Some(client), "key.create", &key_id, json!({ "scopes": scopes })).await?;
+    audit(conn, actor, None, Some(client), "key.create", &key_id, json!({ "scopes": scopes })).await?;
     crate::webhooks::emit_partner_in(conn, st, client, "key.created", json!({ "key_id": key_id, "scopes": scopes }))
         .await?;
     Ok((key_id, key))
@@ -612,12 +611,6 @@ pub async fn issue_key_in(
 /// Client keys of a sandbox account are `fasp_test_…`, visibly not live ones.
 pub fn key_prefix(sandbox: bool) -> &'static str {
     if sandbox { crate::auth::SANDBOX_KEY_PREFIX } else { crate::auth::KEY_PREFIX }
-}
-
-async fn partner_of(conn: &mut sqlx::PgConnection, client: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
-    let r: Option<(Option<Uuid>,)> =
-        sqlx::query_as("SELECT partner_id FROM clients WHERE id = $1").bind(client).fetch_optional(conn).await?;
-    Ok(r.and_then(|r| r.0))
 }
 
 async fn list_keys(State(st): State<AppState>, p: Partner, Path(id): Path<String>) -> ApiResult<Json<Value>> {
@@ -686,9 +679,8 @@ pub async fn revoke_key_in(
     .fetch_optional(&mut *conn)
     .await?;
     let Some((client, at)) = row else { return Ok(None) };
-    let partner = partner_of(conn, client).await?;
     let detail = json!({ "key_id": key_id, "revoked_at": crate::rfc3339(at) });
-    audit(conn, actor, partner, Some(client), "key.revoke", key_id, detail.clone()).await?;
+    audit(conn, actor, None, Some(client), "key.revoke", key_id, detail.clone()).await?;
     crate::webhooks::emit_partner_in(conn, st, client, "key.revoked", detail).await?;
     Ok(Some(at))
 }
@@ -938,9 +930,8 @@ pub async fn participant_event_in(
     let data =
         json!({ "participant_id": participant, "identifier": identifier, "status": status, "status_detail": detail });
     if let Some(actor) = actor {
-        let partner = partner_of(conn, client).await?;
         let action = event.replace("participant.verified", "participant.verify");
-        audit(conn, actor, partner, Some(client), &action, &participant.to_string(), data.clone()).await?;
+        audit(conn, actor, None, Some(client), &action, &participant.to_string(), data.clone()).await?;
     }
     crate::webhooks::emit_partner_in(conn, st, client, event, data).await
 }
@@ -1215,9 +1206,8 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String], actor: &str) -> Resu
             .await
             .map_err(e)?;
             let (client, value) = row.ok_or("no unverified participant with this id")?;
-            let partner = partner_of(&mut tx, client).await.map_err(e)?;
             let detail = json!({ "participant_id": id, "identifier": value, "reason": reason });
-            audit(&mut tx, actor, partner, Some(client), "participant.reject", &id.to_string(), detail.clone())
+            audit(&mut tx, actor, None, Some(client), "participant.reject", &id.to_string(), detail.clone())
                 .await
                 .map_err(e)?;
             crate::webhooks::emit_partner_in(&mut tx, st, client, "participant.rejected", detail).await.map_err(e)?;
@@ -1231,7 +1221,10 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String], actor: &str) -> Resu
         }
         _ => return Err(format!("usage:{CLI_USAGE}")),
     };
-    crate::audit::commit(tx, st).await.map_err(e)?;
-    st.wake.notify_one();
+    // (One that only reads waits for nobody.)
+    if crate::cli::changes(cmd) {
+        crate::audit::commit(tx, st).await.map_err(e)?;
+        st.wake.notify_one();
+    }
     Ok(out)
 }
