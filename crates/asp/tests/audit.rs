@@ -221,7 +221,7 @@ async fn every_command_that_changes_something_leaves_its_entry() {
     assert_eq!(left, [("document.retry".into(), json!({ "queued": ["send"], "confirm_c5_missing": false }))]);
     let said = command(&env.st, "document-retry", &[&document.to_string()]).await.unwrap_err();
     assert!(said.contains("nothing to retry"), "{said}");
-    // (An archive of official rules is 5 MB from Maven Central; `rules.import` is written with it.)
+    // (Only the official archives are stored, which are not in this repository; `rules.import` is written with one.)
     let said = command(&env.st, "rules-import", &[&key_file]).await.unwrap_err();
     assert!(said.contains("is not that of an archive this release uses"), "{said}");
     walked.borrow_mut().insert("rules-import");
