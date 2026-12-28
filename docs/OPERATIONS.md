@@ -902,29 +902,35 @@ can be asked for too.
 
 | Level | From | To | Within | Of all messages |
 | ----- | ---- | -- | ------ | --------------- |
-| `mls-sent` | a received document's AS4 timestamp | our **first** attempt to send its status message (MLS) | 20 min | 99.5 % |
-| `mls-received` | our AS4 timestamp of a document or report | the arrival of the status message of its receiver or of corner 5 | 25 min | 99.5 % |
+| `mls-sent` | a received document's AS4 timestamp | that of our status message (MLS) about it, when it went out for the **first** time | 20 min | 99.5 % |
+| `mls-received` | our AS4 timestamp of a document or report, when it went out for the **first** time | the arrival of the status message of its receiver or of corner 5 | 25 min | 99.5 % |
 | `receipt` | the last byte of a received document | our receipt | 2 s | all |
 | `client-told` | our first attempt to send a document that then has no receipt | its client is told ([API.md](API.md#a-document-that-is-delayed)) | 10 min | all |
 | `ae-mls-sent`, `ae-mls-received` | as above, UAE | the arrival of the status message, ours and theirs | 10 min | all |
 | `ae-report` | the validation of a document that a UAE participant sends | corner 5's receipt for its report, or its status message where that came first | 15 min | all |
 | `om-report`, `om-report-consumer`, `om-report-received` | the validation (or arrival) of an Omani participant's document | the same | 15 min, to a consumer 30 | all |
-| `sk-mls-sent`, `sk-report` | the arrival, and the submission, of a Slovak participant's document | our first attempt to send its status message, and the same as above | 10 and 15 min | all |
+| `sk-mls-sent`, `sk-report` | the arrival, and the submission, of a Slovak participant's document | our status message went out for the first time, and the same as above | 10 and 15 min | all |
 
-The first two are the service levels MLS-1 and MLS-2 of the Peppol Network Policy 1.0.0 (4.3), for documents below 10 MB: they are
-judged monthly, and M2 is "the first sending attempt" (Service Provider Operational Guideline on MLS 1.0.0, 5.4), so that a sender whose
-access point is down does not count against you. (An attempt counts whatever it failed of, a certificate of yours that had expired
-too.) The next two are from the Peppol Service Level Requirements 1.0.1 (6 and 7). Then
-those of the authorities: the UAE's requirements 2025.06.10 (annexure, 1 to 4), Oman's (annex A), and the times of Slovakia's testbed
-(solution architecture 1.2.2, appendix C), as its law names none. They give no percentage, so every message counts; they are
-left out in a month without such a message.
+The first two are the service levels MLS-1 and MLS-2 of the Peppol Network Policy 1.0.0 (4.3), for documents and reports below 10 MB,
+each by its own size, and are judged monthly. M2 is "the first sending attempt" (Service Provider Operational Guideline on MLS 1.0.0,
+5.4), so that a sender whose access point is down does not count against you. Nothing has gone out, though, as long as that access
+point has no address for status messages, or a certificate of yours has expired. M1 is the first transmission as well: where only its
+receipt was lost the receiver counts from there (7.1), and a repeat starts no new clock. A receiver whose access point was away for hours is
+therefore in the list of `mls-received`, with the first attempt under `from`. What had failed for good and you send again with
+`document-retry` is another transmission, with a clock of its own.
+
+The next two are from the Peppol Service Level Requirements 1.0.1 (6 and 7). Then those of the authorities: the UAE's requirements
+2025.06.10 (annexure, 1 to 4), Oman's (annex A), and the times of Slovakia's testbed (solution architecture 1.2.2, appendix C), as its
+law names none. They give no percentage, so every message counts; they are left out in a month without such a message.
 
 * **Two clocks.** An AS4 timestamp is taken from the clock of the access point that sent the message. Keep yours right with NTP.
 * **Not measured:** your own availability (99.5 % of a month, where 10 s without an answer are an outage; Service Level Requirements
   1.0.1, 3 and 4). A service does not notice its own absence: have the access point and the SMP asked from outside, every few seconds.
   The report names this, and what else it cannot know, at its end.
+* **What you do afterwards changes nothing.** A status message that you have ended (`mls-end`) was due all the same, and stays in the
+  list. A document that you have sent again counts in `client-told` once for each sending that took so long.
 * **Not in it:** documents of sandbox accounts, and those of eDelivery partners, except in the number of documents. What a release
-  before 2.1 stored has no times: the report says how many documents that are.
+  before 2.1 has stored lacks some of the times, whoever sends or reports it since: the report says how many documents that are.
 * **What it costs.** It reads the month's documents once, day by day through an index, from the read replica where
   `DATABASE_READ_URL` is set, over one connection. A month of 1.6 million documents took 26 s, and 96 s when PostgreSQL had to read
   all of it from the disk first (measured with PostgreSQL 18 on a busy machine of 8 processors).
@@ -1022,7 +1028,7 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   digits of the access point are its SPID. Whom to call: `GET /v1/lookup?participant=0242:<SPID>` names its `smp`, and the entry of
   that participant there has a `TechnicalContactUrl`; without one, the list of service providers on peppol.org. What you end is not
   sent any more, and ends these two alerts (one that was refused stays in `asp_jobs_dead` for a week); the reason stays with the
-  document, where its client can read it.
+  document, where its client can read it. It stays in the [service report](#service-levels): it was due.
 * **Malaysian documents wait although MyInvois answers:** it allows 12 logins, 12 searches and 100 submissions a minute for your
   client id, whichever taxpayer they are for. A document whose submission had no answer is searched for before it is submitted
   again, and so is one that MyInvois calls a repeat (DV302): after an outage in the middle of the submissions, or when a taxpayer

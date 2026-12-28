@@ -500,9 +500,12 @@ pub async fn retry_with(
             send_failed,
             send_reconcile,
             "validated",
-            // (Another sending, with a delay of its own to tell of.)
-            "UPDATE documents SET state = 'validated', send_tried_at = NULL, delayed_at = NULL, updated_at = now() WHERE id = $1
-             RETURNING state, fta_state",
+            // (Another sending, with times of its own: what its client heard of the last one stays, for `levels`.)
+            "UPDATE documents
+                SET state = 'validated', send_tried_at = NULL, delayed_at = NULL, as4_timestamp = NULL, updated_at = now(),
+                    sendings = CASE WHEN delayed_at IS NULL THEN sendings
+                                    ELSE sendings || ARRAY[send_tried_at, delayed_at] END
+              WHERE id = $1 RETURNING state, fta_state",
         ),
         (
             if iras { JOB_IRAS } else { JOB_REPORT },
@@ -558,6 +561,18 @@ pub async fn retry_with(
             queued.push(job.0);
         }
     }
+    // A report that goes out again as it was: its answer is not late for what became of it before (`levels`).
+    sqlx::query(
+        "UPDATE tdd_attempts a SET as4_timestamp = NULL FROM documents d
+          WHERE d.id = $1 AND a.document_id = d.id AND a.receipt IS NULL AND a.mls_at IS NULL
+            AND a.instance_id IN (CASE WHEN 'report' = ANY($2) THEN d.tdd_instance_id END,
+                                  CASE WHEN 'report_withdraw' = ANY($2) THEN d.tdd_withdraw_instance_id END)
+            AND NOT EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = d.id AND transmission = a.transmission_key)",
+    )
+    .bind(id)
+    .bind(&queued)
+    .execute(&mut *tx)
+    .await?;
     // Also where this process does not know its authority: the report waits for a worker that does.
     if send_failed && taken_back {
         report_anew_in(&mut tx, st, id).await?;

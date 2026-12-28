@@ -1018,24 +1018,33 @@ async fn chosen_mls(st: &AppState, of: &str) -> Result<Vec<Uuid>, String> {
     }
 }
 
-/// Now, whatever its next attempt was; also one that its access point has refused.
+/// Now, whatever its next attempt was; also one that its access point has refused. Not one that has arrived, or that
+/// somebody has ended, since they were chosen.
 async fn mls_send(st: &AppState, of: &str, actor: &str) -> Result<Vec<Uuid>, String> {
-    let chosen = chosen_mls(st, of).await?;
-    for id in &chosen {
+    let mut queued = vec![];
+    for id in chosen_mls(st, of).await? {
         let mut tx = st.db.begin().await.map_err(text)?;
+        // The job before its document, as the workers lock them.
         let now = concat!("UPDATE jobs SET run_at = now() WHERE kind = 'mls' AND ref_id = $1 AND ", open_job!());
-        if sqlx::query(now).bind(id).execute(&mut *tx).await.map_err(text)?.rows_affected() == 0 {
-            pipeline::enqueue_in(&mut tx, JOB_MLS, *id, 0).await.map_err(text)?;
+        let open = sqlx::query(now).bind(id).execute(&mut *tx).await.map_err(text)?.rows_affected() > 0;
+        let wanted = "SELECT 1 FROM documents WHERE id = $1 AND mls_required AND mls_sent_at IS NULL FOR UPDATE";
+        if sqlx::query(wanted).bind(id).fetch_optional(&mut *tx).await.map_err(text)?.is_none() {
+            continue;
+        }
+        if !open {
+            pipeline::enqueue_in(&mut tx, JOB_MLS, id, 0).await.map_err(text)?;
             let note = "status message (MLS) queued again by the operator";
-            pipeline::record_event_in(&mut tx, st, *id, "note", Some(note)).await.map_err(text)?;
+            pipeline::record_event_in(&mut tx, st, id, "note", Some(note)).await.map_err(text)?;
         }
         commit(st, tx, actor, None, "mls.send", &id.to_string(), json!({ "given": of })).await?;
+        queued.push(id);
     }
-    Ok(chosen)
+    Ok(queued)
 }
 
 /// Never: the access point is gone for good, or does not want the message (Service Provider Operational Guideline on MLS
-/// 1.0.0, 5.5). Its job is deleted: ended without an error it would count as sent (`migrate`), and with one as given up.
+/// 1.0.0, 5.5). That it was due stays with the document (`levels`). Its job is deleted: with an error it would count as
+/// given up. Not one that has arrived, and whose receipt its job is about to record.
 async fn mls_end(st: &AppState, of: &str, reason: &str, actor: &str) -> Result<Vec<Uuid>, String> {
     let mut ended = vec![];
     for id in chosen_mls(st, of).await? {
@@ -1043,7 +1052,9 @@ async fn mls_end(st: &AppState, of: &str, reason: &str, actor: &str) -> Result<V
         // The job before its document, as the workers lock them.
         let job = concat!("DELETE FROM jobs WHERE kind = 'mls' AND ref_id = $1 AND ", open_job!());
         sqlx::query(job).bind(id).execute(&mut *tx).await.map_err(text)?;
-        let open = "UPDATE documents SET mls_required = false WHERE id = $1 AND mls_required AND mls_sent_at IS NULL";
+        let open = "UPDATE documents SET mls_required = false, mls_ended_at = now()
+                     WHERE id = $1 AND mls_required AND mls_sent_at IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = $1 AND transmission LIKE 'mls-%')";
         if sqlx::query(open).bind(id).execute(&mut *tx).await.map_err(text)?.rows_affected() == 0 {
             continue;
         }

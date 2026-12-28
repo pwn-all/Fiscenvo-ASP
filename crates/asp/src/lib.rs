@@ -267,7 +267,7 @@ pub async fn migrate_with(pool: &PgPool, target: Option<i64>, wait: std::time::D
         None => MIGRATOR.run(&mut *conn).await,
     };
     let ran = match ran {
-        Ok(()) if target.is_none_or(|v| v >= 46) => backfill_pasr_batched(&mut conn).await,
+        Ok(()) if target.is_none_or(|v| v >= 49) => backfill_pasr_batched(&mut conn).await,
         Ok(()) => Ok(()),
         Err(x) => Err(e(&x)),
     };
@@ -343,7 +343,8 @@ async fn backfill_pasr_batched(conn: &mut sqlx::PgConnection) -> Result<(), Stri
                     AND NOT d.sandbox
                     AND d.mls_sent_at IS NULL
                     AND NOT EXISTS (SELECT 1 FROM jobs oj WHERE oj.kind = 'mls' AND oj.ref_id = d.id AND oj.done_at IS NULL)
-                    AND coalesce(pa.accepted_at, j.done_at, jh.done_at) IS NOT NULL
+                    AND (pa.accepted_at IS NOT NULL
+                         OR d.mls_ended_at IS NULL AND coalesce(j.done_at, jh.done_at) IS NOT NULL)
                   LIMIT 5000
              )
              UPDATE documents d
