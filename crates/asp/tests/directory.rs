@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use common::fault::{Fault, Proxy};
 use common::*;
-use fiscenvo_asp::{AppState, cli, directory, jobs};
+use fiscenvo_asp::{AppState, cli, directory, jobs, ops};
 use peppol::sbdh::Id;
 use peppol::testpki::TestCa;
 use reqwest::Method as M;
@@ -212,7 +212,7 @@ async fn no_trouble_with_the_directory_touches_a_registration() {
     command(&env, "participant-directory", &[&id, "on"]).await.unwrap();
     jobs::run_due(&env.st).await.unwrap();
     assert_eq!(job().await.0, 1);
-    // Its attempts are used up: the operator hears of it from `asp_jobs_dead` and has it repeated (docs/OPERATIONS.md).
+    // Its attempts are used up: the operator hears of it from `status` and has it repeated (docs/OPERATIONS.md).
     sqlx::query("UPDATE jobs SET attempts = max_attempts - 1 WHERE kind = 'directory'")
         .execute(&env.st.db)
         .await
@@ -221,15 +221,18 @@ async fn no_trouble_with_the_directory_touches_a_registration() {
     assert!(job().await.2);
     assert_eq!(env.get(&key, &format!("/v1/participants/{id}")).await.1, before);
     server.state.lock().unwrap().indexer_says = None;
-    for all in [
-        "SELECT DISTINCT kind, ref_id, 22 FROM jobs WHERE kind = 'directory' AND last_error IS NOT NULL",
-        "SELECT 'directory', id, 22 FROM participants WHERE status = 'registered' AND directory",
-    ] {
-        let again = format!("INSERT INTO jobs (kind, ref_id, max_attempts) {all} ON CONFLICT DO NOTHING");
-        sqlx::query(sqlx::AssertSqlSafe(again)).execute(&env.st.db).await.unwrap();
+    let given_up = async || {
+        let all: Value = serde_json::from_str(&ops::status(&env.st, true).await.unwrap().0).unwrap();
+        all["given_up"]["rows"].as_array().unwrap().iter().map(|r| r["what"].clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(given_up().await, ["directory"]);
+    for (args, goes) in [(&[][..], true), (&[], false), (&["--all"], true)] {
+        command(&env, "directory-retry", args).await.unwrap();
         told(&env).await;
-        assert_eq!(since(&server), says("old", "PUT", FLEMISH), "{all}");
+        assert_eq!(since(&server), if goes { says("old", "PUT", FLEMISH) } else { vec![] }, "{args:?}");
+        assert!(given_up().await.is_empty());
     }
+    assert!(command(&env, "directory-retry", &["all"]).await.is_err());
 
     // Turned off, or without the SML, nobody is told, and no job is left behind.
     for no_sml in [false, true] {

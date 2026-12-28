@@ -761,9 +761,11 @@ async fn an_invoice_is_sent_once_myinvois_has_validated_it() {
         "taken: a row of failures is over"
     );
     // "Submitted", it says at the first look, after a row of failures: they are over.
-    sqlx::query("UPDATE jobs SET attempts = max_attempts - 1 WHERE kind = 'clear'").execute(&env.st.db).await.unwrap();
+    let failures = "UPDATE jobs SET attempts = max_attempts - 1, last_error = 'HTTP 503', waits_for = 'myinvois' WHERE kind = 'clear'";
+    sqlx::query(failures).execute(&env.st.db).await.unwrap();
     env.run_jobs().await;
-    assert_eq!(env.count("SELECT attempts::int8 FROM jobs WHERE kind = 'clear' AND done_at IS NULL").await, 0);
+    let over = "SELECT count(*) FROM jobs WHERE kind = 'clear' AND done_at IS NULL AND attempts = 0 AND last_error IS NULL AND waits_for IS NULL";
+    assert_eq!(env.count(over).await, 1);
     let (code, v) =
         env.call(&key, M::POST, &format!("/v1/documents/{id}/cancel"), Some(json!({ "reason": "r" }))).await;
     assert_eq!(code, 409, "{v}");

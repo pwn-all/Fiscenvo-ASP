@@ -153,6 +153,7 @@ pub fn router(st: AppState) -> Router {
         .route("/v1/partner/clients/{id}/keys/{key_id}", delete(revoke_key))
         .route("/v1/partner/clients/{id}/keys/{key_id}/rotate", post(rotate_key))
         .route("/v1/partner/clients/{id}/participants", post(add_participant).get(participants))
+        .route("/v1/partner/clients/{id}/participants/{participant_id}", delete(remove_participant))
         .route("/v1/partner/clients/{id}/participants/{participant_id}/end-user", patch(change_end_user))
         .route("/v1/partner/clients/{id}/usage", get(client_usage))
         .route("/v1/partner/usage", get(usage))
@@ -612,7 +613,7 @@ pub fn key_prefix(sandbox: bool) -> &'static str {
     if sandbox { crate::auth::SANDBOX_KEY_PREFIX } else { crate::auth::KEY_PREFIX }
 }
 
-async fn partner_of(conn: &mut sqlx::PgConnection, client: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
+pub(crate) async fn partner_of(conn: &mut sqlx::PgConnection, client: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
     let r: Option<(Option<Uuid>,)> =
         sqlx::query_as("SELECT partner_id FROM clients WHERE id = $1").bind(client).fetch_optional(conn).await?;
     Ok(r.and_then(|r| r.0))
@@ -806,6 +807,25 @@ async fn change_end_user(
     Ok(Json(crate::api::change_end_user_of(&st, c.0, participant, &u, &p.actor()).await?))
 }
 
+/// Takes a client's participant off the network, as the client can itself.
+async fn remove_participant(
+    State(st): State<AppState>,
+    p: Partner,
+    Path((id, participant)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    p.require("clients:write")?;
+    let c = owned(&st, &p, &id).await?;
+    let participant = Uuid::parse_str(&participant).map_err(|_| ApiError::not_found())?;
+    let mut tx = st.db.begin().await?;
+    let removed = crate::api::remove_participant_in(&mut tx, Some(c.0), participant).await?;
+    let (_, value, answer) = removed.ok_or_else(ApiError::not_found)?;
+    let (target, detail) = (participant.to_string(), json!({ "identifier": value }));
+    audit(&mut tx, &p.actor(), Some(p.partner_id), Some(c.0), "participant.remove", &target, detail).await?;
+    tx.commit().await?;
+    st.wake.notify_one();
+    Ok(answer)
+}
+
 /// Every participant of the client, the removed and refused ones too (`deleted`, with the reason).
 async fn participants(State(st): State<AppState>, p: Partner, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     p.require("clients:read")?;
@@ -979,7 +999,7 @@ pub const CLI_COMMANDS: [&str; 15] = [
     "partner-show",
 ];
 
-const OPERATOR: &str = "operator";
+pub(crate) const OPERATOR: &str = "operator";
 
 fn uuid(s: &str, what: &str) -> Result<Uuid, String> {
     Uuid::parse_str(s).map_err(|_| format!("{what} is a UUID"))

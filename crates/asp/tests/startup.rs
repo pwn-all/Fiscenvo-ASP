@@ -279,6 +279,28 @@ async fn the_operator_commands_manage_clients_keys_participants_and_report_previ
     assert_eq!((code, out.starts_with(&pid), out.contains("record lacks legal_id")), (0, true, true), "{out}");
     let (code, _, err) = run(&env, &["end-users-due", "all"]);
     assert_eq!((code, err.contains("usage:")), (1, true), "{err}");
+    // What the person on call asks: a script goes by the exit code, a program by the JSON and nothing beside it.
+    let (code, _, err) = run(&env, &["status"]);
+    assert_eq!((code, err.contains("1 of these need somebody")), (1, true), "no worker is running: {err}");
+    let (code, _, err) = run(&env, &["status", "--json"]);
+    assert_eq!((code, err.contains("need somebody")), (1, false), "{err}");
+    let out = cmd(&env, &["status", "--json"]).output().unwrap().stdout;
+    let all: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert!(all["needs_somebody"] == true && all["queue"]["needs_somebody"] == true, "{all:#}");
+    let (code, out, err) = run(&env, &["document-retry", "--failed-since", "2026-12-01"]);
+    assert_eq!((code, out.as_str()), (0, "none"), "{err}");
+    let (code, out, _) = run(&env, &["participant-list", "--status", "pending", "--json"]);
+    assert_eq!((code, out.as_str()), (0, "]"), "it is pending: {out}");
+    let (code, _, err) = run(&env, &["participant-remove", &pid]);
+    assert_eq!((code, err.contains("usage:")), (1, true), "without a reason: {err}");
+    // Nobody reads on, as before `| head`.
+    for args in [&["client-list"][..], &["status"]] {
+        let mut child = cmd(&env, args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        drop(child.stdout.take());
+        let out = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.code() == Some(1) && err.contains("could not be printed"), "{args:?}: {err}");
+    }
     // The same database, in production: nobody is taken on whose record is empty.
     let mut live = production(&f, &db);
     live.extend(database(&db).into_iter().skip(1));
@@ -350,9 +372,12 @@ async fn serve_answers_until_sigterm_then_drains_and_exits_cleanly() {
     let mut child = cmd(&env, &["serve"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let pid = child.id().to_string();
     let http = reqwest::Client::new();
+    // Each listener begins in a task of its own: on a busy machine one may answer before another is there.
+    let smp = format!("127.0.0.1:{smp_port}");
+    let listening = || [&api, &ap, &ops, &smp].iter().all(|at| std::net::TcpStream::connect(at).is_ok());
     let mut up = false;
     for _ in 0..200 {
-        if http.get(format!("http://{api}/healthz")).send().await.is_ok_and(|r| r.status() == 200) {
+        if listening() && http.get(format!("http://{api}/healthz")).send().await.is_ok_and(|r| r.status() == 200) {
             up = true;
             break;
         }

@@ -497,12 +497,12 @@ scoped by its id, so another partner's client is `404`, never `403`. Partner key
 reach partner routes and partner keys never reach client routes, and a partner has no route to documents. A
 partner issues client keys only with scopes the operator allowed it (`partners.grantable_scopes`), and creates
 production companies only when the operator allowed it (`partners.production_allowed`). It can submit
-participants, never verify them: verification stays the operator's (`participant-verify`), because whoever holds a
+and remove participants, never verify them: verification stays the operator's (`participant-verify`), because whoever holds a
 participant sends tax invoices and reports to the tax authority in that company's name, and the SML and SMP name us as its
 provider.
-Every change by a partner key, and by the operator's commands for partners, clients, keys and the verification of
-participants, is in `audit_log`, and so is every change and check of an end user's record; a partner webhook (the same signed
-delivery and retries as client webhooks, `webhook_events.partner_id`) tells it about keys, suspensions,
+Every change by a partner key, and by the operator's commands for partners, clients, keys, participants, documents sent again
+together and status messages, is in `audit_log`, and so is every change and check of an end user's record; a partner webhook
+(the same signed delivery and retries as client webhooks, `webhook_events.partner_id`) tells it about keys, suspensions,
 participant verification and SML outcomes, and quota use.
 
 **End users** ([OPERATIONS.md](OPERATIONS.md#who-your-end-users-are), `asp::end_user`): what the operator has to know of the company
@@ -767,7 +767,10 @@ queue depth and age from the database (`asp_jobs_ready`, `asp_jobs_oldest_ready_
 `asp_jobs_dead`; `asp_documents_oldest_open_seconds` and `asp_mls_oldest_open_seconds`, also while a document or an MLS only
 waits), overdue reports and status messages,
 lease expiries and losses, retries, deferrals, rate-limit and quota refusals, leadership, and
-latency histograms (validation, AS4 build, send, inbound verification, job duration per kind). Logs are JSON lines
+latency histograms (validation, AS4 build, send, inbound verification, job duration per kind). The person on call has commands
+([OPERATIONS.md](OPERATIONS.md#operator-commands), `asp::ops`): PostgreSQL answers in JSON, shown as a table to people, by its indexes
+and never through all documents (`tests/ops.rs` counts the scans), but for an AS4 message id that nobody has answered yet: ours are
+made from the document's id and stored with the answer. Logs are JSON lines
 on stderr with the `trace_id` and `span_id` of the request or job; the W3C `traceparent` is read from requests,
 stored with the jobs they queue, continued by the worker and sent on AS4 and webhook calls, so one trace follows a
 document through every service; with `OTEL_EXPORTER_OTLP_ENDPOINT` the spans are exported over OTLP/HTTP.

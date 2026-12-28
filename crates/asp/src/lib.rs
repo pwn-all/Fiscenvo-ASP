@@ -29,6 +29,7 @@ pub mod metrics;
 pub mod myinvois;
 pub mod national_smp;
 pub mod net;
+pub mod ops;
 pub mod partitions;
 pub mod partner;
 pub mod peppol_reporting;
@@ -870,6 +871,16 @@ async fn ready(st: &AppState) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The certificates that this process uses, by the names of their gauge. Not the second one of the access point: it ends
+/// without anybody having to act.
+pub(crate) fn certificates(st: &AppState) -> Vec<(String, &Cert)> {
+    let signer = st.cfg.myinvois.as_ref().and_then(|c| c.signer.as_ref());
+    let own =
+        [("ap", Some(&st.ap_cert)), ("smp", st.smp.as_ref().map(|s| &s.cert)), ("myinvois", signer.map(|s| &s.cert))];
+    let own = own.into_iter().filter_map(|(which, cert)| Some((which.to_string(), cert?)));
+    own.chain(st.cfg.edelivery.iter().flat_map(|p| p.certs())).collect()
+}
+
 async fn metrics_text(State(st): State<AppState>) -> impl IntoResponse {
     let queue = if st.service.runs_jobs() {
         metrics::queue(&st.db, st.cfg.cluster.fta_reporting_deadline, st.cfg.cluster.mls_deadline).await
@@ -879,19 +890,12 @@ async fn metrics_text(State(st): State<AppState>) -> impl IntoResponse {
     // (A database that does not answer is waited for once.)
     let answers = queue.is_some();
     let mut out = st.metrics.render(st.service.name(), queue);
-    // Not the second one of the access point: it ends without anybody having to act.
-    let mut certs = vec![("ap", &st.ap_cert)];
-    if let Some(s) = &st.smp {
-        certs.push(("smp", &s.cert));
-    }
-    if let Some(s) = st.cfg.myinvois.as_ref().and_then(|c| c.signer.as_ref()) {
-        certs.push(("myinvois", &s.cert));
-    }
-    let partners: Vec<(String, &Cert)> = st.cfg.edelivery.iter().flat_map(|p| p.certs()).collect();
-    certs.extend(partners.iter().map(|(which, cert)| (which.as_str(), *cert)));
-    metrics::render_certificates(&certs, &mut out);
+    metrics::render_certificates(&certificates(&st), &mut out);
     if answers && let Ok(end_users) = end_user::to_do(&st).await {
         metrics::render_end_users(end_users, &mut out);
+    }
+    if answers && let Ok(overdue) = ops::removals_overdue(&st).await {
+        metrics::render_removals(overdue, &mut out);
     }
     out.push_str(&format!(
         "# HELP asp_log_lines_dropped_total Log lines that could not be written (full disk, closed stderr)\n# TYPE asp_log_lines_dropped_total counter\nasp_log_lines_dropped_total {}\n",

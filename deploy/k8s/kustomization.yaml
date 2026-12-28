@@ -16,6 +16,7 @@ resources:
   - ap.yaml
   - smp.yaml
   - worker.yaml
+  - operator.yaml
   - ingress.yaml
   - network-policies.yaml
 images:

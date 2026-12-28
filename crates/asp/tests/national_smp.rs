@@ -426,6 +426,10 @@ async fn passing_errors_do_not_add_up_while_a_participant_waits_for_its_national
         env.run_jobs().await;
         assert_eq!((row(&env, id).await.0.as_str(), failures().await), ("pending", 0));
     }
+    // The operator reads what it waits for, not what went wrong before that answer.
+    let pending = ["--status".to_string(), "pending".to_string()];
+    let listed = fiscenvo_asp::ops::cli(&env.st, "participant-list", &pending).await.unwrap();
+    assert!(listed.contains("is https://another.example/as4"), "{listed}");
     smp.named.set(ours, &[]);
     env.until("registered", async || row(&env, id).await.0 == "registered").await;
 }

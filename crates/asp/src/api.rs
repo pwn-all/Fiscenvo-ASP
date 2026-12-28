@@ -991,19 +991,32 @@ pub(crate) async fn change_end_user_of(
 
 async fn remove_participant(State(st): State<AppState>, c: Caller, Path(id): Path<String>) -> ApiResult<StatusCode> {
     c.require("participants:write")?;
-    let id = parse_id(&id)?;
+    let mut tx = st.db.begin().await?;
+    let removed = remove_participant_in(&mut tx, Some(c.client_id), parse_id(&id)?).await?;
+    tx.commit().await?;
+    st.wake.notify_one();
+    Ok(removed.ok_or_else(ApiError::not_found)?.2)
+}
+
+/// Removes a participant for its client or that one's partner (None: the operator does it). Its account, its identifier
+/// and the answer: gone, or being deregistered. None when there is no such participant, or no longer.
+pub(crate) async fn remove_participant_in(
+    conn: &mut sqlx::PgConnection,
+    client: Option<Uuid>,
+    id: Uuid,
+) -> Result<Option<(Uuid, String, StatusCode)>, sqlx::Error> {
     // A claim never verified (or a sandbox participant) was never in the SML: gone at once. Anything else is
     // deregistered once, its job queued in the same transaction (a participant left `deleting` without one would
     // never be deregistered).
-    let mut tx = st.db.begin().await?;
-    let was: Option<(String, bool)> = sqlx::query_as(
-        "SELECT status, directory FROM participants WHERE id = $1 AND client_id = $2 AND status NOT IN ('deleted', 'deleting') FOR UPDATE",
+    let was: Option<(Uuid, String, String, bool)> = sqlx::query_as(
+        "SELECT client_id, value, status, directory FROM participants
+          WHERE id = $1 AND ($2::uuid IS NULL OR client_id = $2) AND status NOT IN ('deleted', 'deleting') FOR UPDATE",
     )
     .bind(id)
-    .bind(c.client_id)
-    .fetch_optional(&mut *tx)
+    .bind(client)
+    .fetch_optional(&mut *conn)
     .await?;
-    let (was, directory) = was.ok_or_else(ApiError::not_found)?;
+    let Some((account, value, was, directory)) = was else { return Ok(None) };
     let (to, answer) = match was.as_str() {
         "unverified" | "sandbox" => ("deleted", StatusCode::NO_CONTENT),
         _ => ("deleting", StatusCode::ACCEPTED),
@@ -1011,18 +1024,16 @@ async fn remove_participant(State(st): State<AppState>, c: Caller, Path(id): Pat
     sqlx::query("UPDATE participants SET status = $2, updated_at = now() WHERE id = $1")
         .bind(id)
         .bind(to)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
     if to == "deleting" {
-        pipeline::enqueue_in(&mut tx, pipeline::JOB_SMP_DELETE, id, 0).await?;
+        pipeline::enqueue_in(conn, pipeline::JOB_SMP_DELETE, id, 0).await?;
     }
     // (One that was never registered here may be in the Directory all the same, for another SMP.)
     if directory && was == "registered" {
-        pipeline::tell_directory_in(&mut tx, id).await?;
+        pipeline::tell_directory_in(conn, id).await?;
     }
-    tx.commit().await?;
-    st.wake.notify_one();
-    Ok(answer)
+    Ok(Some((account, value, answer)))
 }
 
 #[derive(Deserialize)]

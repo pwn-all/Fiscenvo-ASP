@@ -2,8 +2,8 @@
 # monitoring namespace, and the database / object store addresses (the base reaches no database until then), in
 # an overlay.
 #  - api, ap, smp: from the ingress controller on their port; ops (9090) from monitoring only.
-#  - api, ap, worker: out to the Internet on 80/443 except private ranges (other access points, SMPs, CRLs, OCSP
-#    responders, webhooks), the same rule the services enforce themselves against SSRF.
+#  - api, ap, worker, operator: out to the Internet on 80/443 except private ranges (other access points, SMPs, CRLs, OCSP
+#    responders, webhooks, the SML), the same rule the services enforce themselves against SSRF.
 #  - migrate: the object store's bucket and, for other specifications than PINT AE, their rules from repo1.maven.org
 #    (443, public addresses).
 #  - everyone: DNS and PostgreSQL (or PgBouncer); smp nothing else.
@@ -79,7 +79,7 @@ metadata:
 spec:
   podSelector:
     matchExpressions:
-      - { key: app.kubernetes.io/name, operator: In, values: [asp-api, asp-ap, asp-worker] }
+      - { key: app.kubernetes.io/name, operator: In, values: [asp-api, asp-ap, asp-worker, asp-operator] }
   policyTypes: [Egress]
   egress:
     - to:

@@ -50,6 +50,81 @@ once, the attempt not counted) and gives up the leader lease, then the process e
 kill is taken over when its lease expires (`JOB_LEASE_SECS`, 60 s; the lease is renewed while the job runs); on its
 last attempt it ends then, and its document or report is `failed`, unless the receiver's signed receipt is stored already.
 
+## Operator commands
+
+Everything that only the operator may do is a command, `fiscenvo-asp <command>`: nothing of it goes over HTTP. An unknown one
+prints them all; the chapters below use those that they need. What the person on call asks and does:
+
+| Command | |
+| ------- | - |
+| `status` | What needs somebody now, on one screen: the queue and its workers, who does not answer, what was given up, overdue reports and status messages, participants, the monthly Peppol reports, certificates, end users. The exit code is 1 when anything does |
+| `document-find <what>` | The documents with this number, UUID, SBDH instance id or AS4 message id (theirs or ours, also that of a report or a status message), or of this participant: those in its own account, and in the other accounts those of the last 30 days; the newest 100 |
+| `document-show <document-id>` | Its way in time order, its messages with the ids that the other side sees, its jobs with the attempts, the last error and the next attempt |
+| `document-retry <document-id>`, or `--failed-since <time>`, or `--reports-unanswered` | Sends again what was given up, one document or all of them ([Incidents](#incidents)) |
+| `mls-list`, `mls-send`, `mls-end` | Our status messages that an access point does not take: list them, send them now, end them ([Incidents](#incidents)) |
+| `client-list`, `client-show <client-id>` | The accounts; one of them with its keys (never the secret), its participants and what became of its documents |
+| `participant-list` | The participants, with `--client <client-id>`, `--status <status>` or `--unpublished` some of them |
+| `participant-remove <participant-id> <reason>` | [Takes one off the network](#removing-a-participant) |
+| `directory-retry` | Tells the Peppol Directory again what was given up ([Incidents](#incidents)) |
+| `peppol-reports` | The monthly reports to OpenPeppol, and with `--resend <YYYY-MM>` one of them again ([Incidents](#incidents)) |
+
+Each prints text for people, and with `--json` the same for a program. Neither says what is in a document, but both name companies
+and invoice numbers: treat them like the log. What they change is in the audit log (one document sent again: in its events). They
+answer within seconds with millions of documents too.
+
+A command needs the settings of the service and the secrets of `cli` in [DEPLOYMENT.md](DEPLOYMENT.md#docker-compose-the-prod-profile).
+Define the one of these that is yours in your shell, and type `asp` where this document says `fiscenvo-asp`: `asp status`.
+
+* On a host that [INSTALL.md](INSTALL.md) has set up, as root, with the all-in-one process:
+
+  ```sh
+  asp() { systemd-run --quiet --pipe --wait --collect -p User=fiscenvo-asp -p Group=fiscenvo-asp \
+    -p EnvironmentFile=/etc/fiscenvo-asp/asp.env /usr/local/bin/fiscenvo-asp "$@"; }
+  ```
+
+  and with scaled services:
+
+  ```sh
+  asp() { systemd-run --quiet --pipe --wait --collect -p User=asp-cli -p Group=asp-cli \
+    -p EnvironmentFile=/etc/fiscenvo-asp/asp.env -p EnvironmentFile=/etc/fiscenvo-asp/cli.env /usr/local/bin/fiscenvo-asp "$@"; }
+  ```
+
+  A file that a command reads needs its full path, and has to be readable for that user.
+* With Compose, and the variables exported that you start it with (`ASP_PROD_ENV_FILE`, `ASP_SECRETS_DIR`, `ASP_IMAGE`):
+
+  ```sh
+  asp() { docker compose run --rm -T prod-cli "$@"; }
+  ```
+
+  It reads a file from a pipe (`/dev/stdin`), or from `$ASP_SECRETS_DIR/cli/`, which is `/run/secrets/asp/` for it.
+* On Kubernetes each command is a Job, made from the suspended CronJob `asp-operator`; it needs `jq`:
+
+  ```sh
+  asp() (
+    k() { kubectl -n fiscenvo-asp "$@"; }
+    job="asp-operator-$(date +%s)"
+    k create job "$job" --from=cronjob/asp-operator --dry-run=client -o json \
+      | jq '.spec.template.spec.containers[0].args = $ARGS.positional' --args -- "$@" | k create -f - >&2 || exit
+    until k get job "$job" -o jsonpath='{.status.conditions[*].type}' | grep -Eq 'Complete|Failed'; do sleep 1; done
+    k logs "job/$job"
+    [ "$(k get job "$job" -o jsonpath='{.status.succeeded}')" = 1 ]
+  )
+  ```
+
+  What it prints is in the pod's log, and so wherever you collect logs. `key-create` and `partner-key-create` print a key, which does
+  not belong there: run them in a pod of `asp-api`, which has the secrets for it:
+  `kubectl -n fiscenvo-asp exec -i deployment/asp-api -- /usr/local/bin/fiscenvo-asp key-create …`. A file that a command reads goes
+  into the Secret `asp-operator-files` first, also the key for `participant-migrate-out`, which prints one when it gets none:
+
+  ```sh
+  kubectl -n fiscenvo-asp create secret generic asp-operator-files --from-file=smp-new.pem
+  asp sml-smp-certificate /run/secrets/asp/files/smp-new.pem 2027-02-10
+  kubectl -n fiscenvo-asp delete secret asp-operator-files
+  ```
+
+  Only the archives of `rules-import` are too large for that: run it like `key-create`, with `/dev/stdin` as the file. And
+  `participants-republish` (Oman) needs the access point's key: run it in a pod of `asp-worker`.
+
 ## First start
 
 ```sh
@@ -101,17 +176,10 @@ Directory](https://directory.peppol.eu). The client asked for it (`directory` in
 agreed), or its country's Peppol authority wants it (Belgium's `0208:`, Germany's public bodies `0204:`;
 [COUNTRIES.md](COUNTRIES.md)). `fiscenvo-asp participant-directory <participant-id> on|off` changes it at any time: the
 card is there, or gone, at once, and the Directory is told (`on` again repeats that at once). Participants registered
-before migration 0055 are off, since nobody asked them; the first statement finds those that Belgium and Germany want
-there. The second tells the Directory of every participant that has a card: after an upgrade during which a worker of the
-release before still registered some, or after a time with `DIRECTORY_API_URL=off`.
-
-```sql
-SELECT id, value, name FROM participants WHERE status = 'registered' AND NOT directory
-   AND (country, split_part(value, ':', 1)) IN (('BE', '0208'), ('DE', '0204'));
-
-INSERT INTO jobs (kind, ref_id, max_attempts) SELECT 'directory', id, 22 FROM participants
- WHERE status = 'registered' AND directory ON CONFLICT DO NOTHING;
-```
+before migration 0055 are off, since nobody asked them: `fiscenvo-asp participant-list --status registered` has `false` under
+`directory` for them, also for those that Belgium and Germany want there. `fiscenvo-asp directory-retry --all` tells the Directory
+of every participant that has a card: after an upgrade during which a worker of the release before still registered some, or after a
+time with `DIRECTORY_API_URL=off`.
 
 ### Who your end users are
 
@@ -163,8 +231,8 @@ are due as soon as `migrate` has run:
    until then. Nobody is taken off the network on that day;
 2. have the clients and partners complete the records (`end_user_status` of each participant shows them what is missing), or
    enter what your contracts say with `end-user-set`;
-3. check each with `participant-checked`, until `end-users-due` prints nothing. Whom you cannot identify you may not serve: have
-   its participant removed (`DELETE /v1/participants/{id}`), then suspend the client.
+3. check each with `participant-checked`, until `end-users-due` prints nothing. Whom you cannot identify you may not serve:
+   [remove its participant](#removing-a-participant) and suspend the client.
 
 Where to look a company up (where an authority points to a free automated service, you have to use it: §3.3.2):
 
@@ -189,13 +257,35 @@ Participants of Malaysia (`0230:`), Oman (`0248:`), Singapore (`0195:`) and Slov
 yours. After `participant-verify` the service registers an Omani one at the Oman Tax Authority's SMP; in the other countries you
 register it there, with the endpoint `AP_PUBLIC_URL` and your access point certificate. Until it is done the participant stays
 `pending` and its `status_detail` says what is missing: the registration, or in Oman the company's connection to you in the
-Fawtara portal. It is looked at every 10 minutes and never fails for waiting. A removal waits in the same way (`deleting`): in Oman
-until the company has disconnected you in the portal, elsewhere until you have removed it there. Invoice and credit note have to
-be there, self-billing need not.
+Fawtara portal. It is looked at every 10 minutes and never fails for waiting. A [removal](#removing-a-participant) waits in the same
+way (`deleting`): in Oman until the company has disconnected you in the portal, elsewhere until you have removed it there. Invoice
+and credit note have to be there, self-billing need not.
 
 Your own address, `0242:<SPID>` with the document type of the Message Level Status, has to be registered as well: the authority and
 the other access points look it up to answer you, and until then every participant of these countries stays `pending`. With an SMP of your own run
 `fiscenvo-asp sml-address-register`; without one the service registers it at Oman's SMP itself, and in the other countries you do.
+
+### Removing a participant
+
+A company that leaves you is taken off the network by itself (`DELETE /v1/participants/{id}`), by its partner
+([PARTNERS.md](PARTNERS.md#participants-and-verification)) or by you, also while its account is suspended:
+
+```sh
+fiscenvo-asp participant-list --client <client-id>
+fiscenvo-asp participant-remove <participant-id> "contract ended on 31 January"   # the client can read the reason
+fiscenvo-asp participant-list --status deleting    # its detail: what it waits for
+```
+
+Nothing new is sent for it from that moment; what was accepted before still goes out, but not to IRAS: in Singapore wait until the
+`fta_state` of none of its sales is `pending`. Until it is `deleted` no other provider can register the company, so the authorities
+give you a time from the day on which it was asked for: in Oman 1 working day, in Italy 2, in the UAE, Singapore, Slovakia, the
+Netherlands, Finland and Malaysia 3 (the authority requirements of each, §5, of Italy and Malaysia §4), which the service also takes
+for every other country. One that is later is in `status` and in `asp_participants_removal_overdue` (`AspRemovalsOverdue`). It counts
+Sunday to Thursday in Oman and Monday to Friday elsewhere, and knows no holidays but the UAE's (`BUSINESS_HOLIDAYS`). `delete_failed`
+is one that the SML has refused: its `detail` says why; remove it again once that is mended.
+
+To move a participant to another provider with its registration, without a gap, see
+[Migrating a participant between SMPs](#migrating-a-participant-between-smps).
 
 ### Partners
 
@@ -335,9 +425,8 @@ trusted HTTPS certificate.
    configuration. Verify the NAPTR target and the signed SMP answer after DNS propagation.
 3. When the SMP moves, change `SMP_PUBLIC_URL` and `SMP_IP` as applicable. Run
    `fiscenvo-asp sml-smp-update "$SMP_IP"`, then Read and check existing participants' NAPTR records.
-4. For a permanent removal, the client calls `DELETE /v1/participants/{id}`. Wait for `deleted`.
-   Inspect `delete_failed` before retrying. Only run `fiscenvo-asp sml-smp-delete` when retiring an empty SMP;
-   `fiscenvo-asp sml-address-delete` takes our own address (`0242:<SPID>`) out of it first.
+4. For a permanent removal see [Removing a participant](#removing-a-participant). Only run `fiscenvo-asp sml-smp-delete` when
+   retiring an empty SMP; `fiscenvo-asp sml-address-delete` takes our own address (`0242:<SPID>`) out of it first.
 5. A new SMP certificate has to be announced to the SML before you use it: [Certificate rotation](#the-smp-certificate).
 
 The CLI reports errors immediately. The worker retries transport failures, invalid success responses,
@@ -425,18 +514,18 @@ nothing of this concerns you.) The Peppol Directory knows it by the same certifi
    ```
 
    prints the URL and the address of your SMP. `UnauthorizedFault` means that it has not changed yet: leave everything as it is
-   and try again later; if it still has not by noon, ask OpenPeppol's service desk.
+   and try again later; if it still has not by noon, ask OpenPeppol's service desk. (The functions of
+   [Operator commands](#operator-commands) pass no settings on. There ask with the present files, `asp sml-smp-read "$SMP_IP"`: it
+   prints your SMP until the SML has changed, and `UnauthorizedFault` from then on.)
 4. **Put the new files in the place of the present ones** for `asp-worker`, `asp-smp` and the operator host, and restart
    `asp-worker`, then `asp-smp`.
-5. **Repeat what the SML has refused** between its change and that restart:
+5. **Repeat what the SML has refused** between its change and that restart, whose `detail` names `UnauthorizedFault`:
 
-   ```sql
-   SELECT id, value, status FROM participants
-    WHERE status IN ('failed', 'delete_failed') AND status_detail LIKE '%UnauthorizedFault%';
+   ```sh
+   fiscenvo-asp participant-list --status failed          # participant-verify <participant-id> for each
+   fiscenvo-asp participant-list --status delete_failed   # participant-remove <participant-id> <reason> for each
    ```
 
-   `fiscenvo-asp participant-verify <id>` for each that is `failed`; for one that is `delete_failed` the client repeats its
-   `DELETE`.
 6. Check: `asp_certificate_expiry_seconds{certificate="smp"}` has gone up on every `asp-smp` and `asp-worker`, and
    `GET /v1/lookup` still finds one of your participants.
 
@@ -507,6 +596,7 @@ The SMP's in step 4:
 
 ```sh
 for s in worker smp; do put $s smp-new.pem smp.pem; put $s smp-new.key smp.key; restart $s; done
+put cli smp-new.pem smp.pem; put cli smp-new.key smp.key   # the operator's commands, where they are run here
 ```
 
 The access point's, step 1. Before it add the two settings to `/etc/fiscenvo-asp/ap.env`, or with Compose to
@@ -524,7 +614,7 @@ Step 2, when every `asp-ap` holds both pairs:
 ```sh
 put ap ap-old.pem ap-second.pem; put ap ap-old.key ap-second.key
 for s in ap worker; do put $s ap-new.pem ap.pem; put $s ap-new.key ap.key; done   # only these two have the key
-for s in smp api; do put $s ap-new.pem ap.pem; done
+for s in smp api cli; do put $s ap-new.pem ap.pem; done
 restart ap smp worker api
 ```
 
@@ -665,8 +755,9 @@ the region per client in the contract.
   `asp_jobs_due`, `asp_jobs_ready`, `asp_jobs_running`, `asp_jobs_oldest_ready_seconds`, `asp_jobs_dead`,
   `asp_documents_oldest_open_seconds` (the oldest document or report still to be sent, cleared or reported, also while it only
   waits), `asp_mls_oldest_open_seconds` (the same of status messages), `asp_partitions_ahead_days`, `asp_fta_reports_overdue`,
-  `asp_mls_overdue`, `asp_participants_unpublished`, `asp_end_users_incomplete`, `asp_end_users_due` (take the max across workers,
-  not the sum). Every listener
+  `asp_mls_overdue`, `asp_participants_unpublished`, `asp_participants_removal_overdue`, `asp_end_users_incomplete`,
+  `asp_end_users_due` (take the max across workers, not the sum). `asp_jobs_dead` counts what was given up in the last seven days, also
+  what has been sent again since: `fiscenvo-asp status` names what is still open. Every listener
   counts `asp_connections_refused_total` and `asp_slow_clients_cut_total`; `asp_documents_late_total` counts
   UAE submissions after the 14-Business-Day transmission deadline. Sandbox documents count in none of the document
   counters (`asp_documents_*_total`): they are no tax records.
@@ -686,7 +777,8 @@ the region per client in the contract.
   UAE PASR Annexure Items 2–4); `asp_mls_overdue > 0` (documents awaiting or missing an MLS past
   `MLS_DEADLINE_MINUTES`, default 10 min per UAE PASR Annexure Item 1);
   `asp_partitions_ahead_days < 31` (the leader has not created partitions ahead);
-  `asp_participants_unpublished > 0` (below, "Registered, and not in the SML's DNS"); `asp_end_users_due > 0`
+  `asp_participants_unpublished > 0` (below, "Registered, and not in the SML's DNS"); `asp_participants_removal_overdue > 0`
+  ([above](#removing-a-participant)); `asp_end_users_due > 0`
   for a day ([above](#who-your-end-users-are): a company has changed, or nobody has checked it for a year); `asp_slow_clients_cut_total` or
   `asp_connections_refused_total` rising fast (a slow-client or connection flood);
   certificates expiring within 30 days.
@@ -701,6 +793,10 @@ the region per client in the contract.
   collector and one trace shows a document's request, its jobs and the AS4 exchange.
 
 ## Incidents
+
+Begin with `fiscenvo-asp status`: what needs somebody has `!!` in front, with who does not answer, since when and why, and a document
+as an example; `document-show` tells the rest of that one, `status --json` names up to a hundred of them.
+([Operator commands](#operator-commands): how to run one where you are.)
 
 What the service does by itself during each outage is tested (docs/SECURITY-TESTS.md, "Outages and failover"; `make test`
 runs the in-process faults, `scripts/chaos.sh` the ones with real PostgreSQL and MinIO containers and with lines that really lose
@@ -726,12 +822,12 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
 * **The host of a service vanished** in the middle of a transaction: PostgreSQL ends it, and with it its locks, after two
   leases without a word (the services set `idle_in_transaction_session_timeout` and TCP keepalives for their sessions;
   through PgBouncer `idle_transaction_timeout` does it), and another worker takes the work over.
-* **A receiving access point down for hours:** its documents stay `submitted`/`accepted` with the reason in
-  `jobs.last_error` (in the document's events only once the attempts have run out); they are sent soon after its first successful answer, to an old document or a
+* **A receiving access point down for hours:** its documents stay `submitted`/`accepted`, `status` has the reason (the document's
+  events only once the attempts have run out); they are sent soon after its first successful answer, to an old document or a
   new one. They are retried for three days (22 attempts), longer than a weekend, before they fail; so are those to a receiver
   whose certificate has expired, was revoked or is of a CA no longer trusted, or whose SMP's certificate has expired or was
-  revoked: nothing is sent meanwhile. Once it answers again, `fiscenvo-asp document-retry <document-id>` sends a failed document
-  again (below).
+  revoked: nothing is sent meanwhile. Once it answers again, `fiscenvo-asp document-retry --failed-since 2026-12-27 --receiver
+  POP000333` sends again what was given up meanwhile (below).
 * **Our access point certificate expired:** nothing is sent (jobs wait with "our access point certificate …
   expired"); put the new one in at once, as in step 2 [above](#the-access-point-certificate) but without a second pair (an
   expired one is not used); the waiting jobs go out on their next attempt. The `asp_certificate_expiry_seconds`
@@ -744,53 +840,40 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
 
 * **Registered, and not in the SML's DNS** (`asp_participants_unpublished`): once a day the leader looks up every participant
   registered in the SML and compares the SMP that DNS names with `SMP_PUBLIC_URL`. The workers' log names each one
-  ("registered here, and the SML's DNS does not name our SMP for it") and what DNS shows; `SELECT value FROM participants WHERE
-  unpublished AND status = 'registered'` lists them. Nobody can send to such a participant. `no SMP`: ask OpenPeppol's service desk (from 17 November to 8 December 2026 the SML confirmed
+  ("registered here, and the SML's DNS does not name our SMP for it") and what DNS shows; `fiscenvo-asp participant-list
+  --unpublished` lists them. Nobody can send to such a participant. `no SMP`: ask OpenPeppol's service desk (from 17 November to 8 December 2026 the SML confirmed
   registrations that it never published). Another SMP: it moved to another provider; finish the migration (above) or
   ask the client. The number is that of the last check, so it goes down the day after the repair.
-* **The Peppol Directory was not told** (`asp_jobs_dead`, a job of the kind `directory`; `last_error` says why): its
-  attempts last three days, and the participant's registration has nothing to do with it. `TLS alert UnknownCA`: the SMP
-  certificate is not one of this stage. Once that is settled, `INSERT INTO jobs (kind, ref_id, max_attempts) SELECT
-  DISTINCT kind, ref_id, 22 FROM jobs WHERE kind = 'directory' AND last_error IS NOT NULL ON CONFLICT DO NOTHING` tells it
-  again of all of them, whatever is the case with each by then.
-* **A monthly Peppol report not sent** (`SELECT period, receiver, sent_at FROM peppol_reports ORDER BY period`): a period of the
-  last twelve months is queued again each day, to `PEPPOL_REPORTING_RECEIVER` as it is set by then. Not one that OpenPeppol
-  refused (`last_error` of its job in `jobs`, later `job_history`): once that is settled, `INSERT INTO jobs (kind, ref_id,
-  max_attempts) SELECT 'peppol_report', id, 30 FROM peppol_reports WHERE period = '2026-12'` sends it.
-* **A document or its report waits for more than a day** (`asp_documents_oldest_open_seconds`): `SELECT kind, ref_id, attempts,
-  first_attempt_at, run_at, last_error FROM jobs WHERE done_at IS NULL AND created_at < now() - interval '1 day' AND kind IN
-  ('send', 'clear', 'report', 'report_withdraw', 'iras')`. With attempts, its receiver is down (a report: "A tax authority's
-  corner 5 unreachable"). Without, something waits without end: a withdrawal for its report, which has not arrived itself,
-  MyInvois still says "Submitted" (ask IRBM), the document's eDelivery partner is not in `EDELIVERY_PARTNERS_PATH` any more or its
-  certificate has expired (the document has an event that says so), or no worker has the connection or the corner 5 it needs.
+* **The Peppol Directory was not told** ("Given up" in `status`, `directory` with the reason): its attempts last three days, and the
+  participant's registration has nothing to do with it. `TLS alert UnknownCA`: the SMP certificate is not one of this stage. Once
+  that is settled, `fiscenvo-asp directory-retry` tells it again of all of them, whatever is the case with each by then.
+* **A monthly Peppol report not sent** (`fiscenvo-asp peppol-reports`): a period of the last twelve months is queued again each day,
+  to `PEPPOL_REPORTING_RECEIVER` as it is set by then. Not one that OpenPeppol refused (the list has its reason): once that is
+  settled, `fiscenvo-asp peppol-reports --resend 2026-12` sends it.
+* **A document or its report waits for more than a day** (`asp_documents_oldest_open_seconds`; "Waiting" in `status`). Where `who` names
+  somebody, that one does not answer (a report: "A tax authority's corner 5 unreachable"). Elsewhere it waits without end, and the
+  reason says for what: a withdrawal for its report, which has not arrived itself; for MyInvois, which still says "Submitted" (ask
+  IRBM); for an eDelivery partner that is not in `EDELIVERY_PARTNERS_PATH` any more, or whose certificate has expired; or for a worker
+  with the connection or the corner 5 that it needs.
 * **Our status message does not reach the access point** that sent us the document (MLS; `asp_mls_overdue`, after a day
   `asp_mls_oldest_open_seconds`): it is tried until it arrives, again after 3 minutes, then at longer intervals up to 7.5 hours, and
   at once when that access point answers something else. Until 28 February 2027 it may not have an address for them yet (Peppol
-  MLS Phase-in 1.0.0, 4; `last_error`: "unavailable in SMP"); they go out once it has. When one has not arrived 24 hours after the
+  MLS Phase-in 1.0.0, 4; the reason is then "unavailable in SMP"); they go out once it has. When one has not arrived 24 hours after the
   first attempt, tell that access point's operator (Service Provider Operational Guideline on MLS 1.0.0, 5.5). What both of you
   need is in the workers' log, at each attempt ("not delivered yet", later "not delivered for more than a day"; "not delivered, and
   not tried again" when that access point has refused it for good), and here:
 
-  ```sql
-  SELECT d.id, d.peer_ap, d.sbdh_instance_id, d.mls_instance_id, j.first_attempt_at, j.attempts + j.woken AS attempts, j.run_at,
-         j.done_at, j.last_error
-    FROM documents d LEFT JOIN LATERAL (SELECT * FROM jobs WHERE kind = 'mls' AND ref_id = d.id
-                                         ORDER BY done_at IS NULL DESC, id DESC LIMIT 1) j ON true
-   WHERE d.direction = 'inbound' AND d.mls_required AND d.mls_sent_at IS NULL AND NOT d.sandbox ORDER BY d.created_at;
+  ```sh
+  fiscenvo-asp mls-list                                  # all that are overdue; mls-list POP000333: those to one access point
+  fiscenvo-asp mls-send <document-id | access point>     # they say that it works again: now, also what they had refused
+  fiscenvo-asp mls-end <document-id | access point> <reason>   # never: it is gone for good, or they do not want them
   ```
 
-  `peer_ap` is the access point; the six digits are its SPID. A message with a `done_at` is not tried any more, and `last_error`
-  says why; of one that ended more than a week ago `job_history` has that, for `RETENTION_OPERATIONAL_DAYS`. Whom to call:
-  `GET /v1/lookup?participant=0242:<SPID>` names its `smp`, and the entry of that participant there has a `TechnicalContactUrl`;
-  without one, the list of service providers on peppol.org. Once they say that it works again, `UPDATE jobs SET run_at = now()
-  WHERE kind = 'mls' AND ref_id = '<document id>' AND done_at IS NULL` sends the message at once; one that was refused goes out
-  again with `fiscenvo-asp document-retry <document id>`. When they say that the access point is gone for good, or do not want the
-  message, end it, and these two alerts with it (one that was refused stays in `asp_jobs_dead` for a week):
-
-  ```sql
-  WITH ended AS (DELETE FROM jobs WHERE kind = 'mls' AND ref_id = '<document id>' AND done_at IS NULL)
-  UPDATE documents SET mls_required = false WHERE id = '<document id>';
-  ```
+  `sbdh id` is the id of their document, `mls id` that of our message about it; one that was `given up` was refused for good. The six
+  digits of the access point are its SPID. Whom to call: `GET /v1/lookup?participant=0242:<SPID>` names its `smp`, and the entry of
+  that participant there has a `TechnicalContactUrl`; without one, the list of service providers on peppol.org. What you end is not
+  sent any more, and ends these two alerts (one that was refused stays in `asp_jobs_dead` for a week); the reason stays with the
+  document, where its client can read it.
 * **Malaysian documents wait although MyInvois answers:** it allows 12 logins, 12 searches and 100 submissions a minute for your
   client id, whichever taxpayer they are for. A document whose submission had no answer is searched for before it is submitted
   again, and so is one that MyInvois calls a repeat (DV302): after an outage in the middle of the submissions, or when a taxpayer
@@ -798,9 +881,9 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
 * **A tax authority's corner 5 unreachable** (the FTA's, Oman's, Slovakia's) or not to be found (its SMP or the SML does not know
   it), or IRAS: reports, their withdrawals and the submissions to IRAS are tried until they arrive, at intervals up to 7.5 hours, and
   at once when it answers another one. The log has a record of each attempt with both SBDH ids, as for a status message. In the UAE, per the MoF guidelines (V2.1 §15.4), notify affected clients and the FTA (e-invoicingsupport@tax.gov.ae) of the disruption, and make sure delayed
-  documents are reported once service is restored (check `fta_state = pending` and the jobs table).
-* **Our AP down:** senders retry; after restore, check `jobs` for `send` jobs that ran out of attempts
-  (`last_error`, `done_at`).
+  documents are reported once service is restored ("Overdue" in `status` is empty then).
+* **Our AP down:** senders retry; after restore, `status` has under "Given up" what we could not send for so long that its attempts ran
+  out.
 * **A document whose attempts ran out or whose TDD was rejected by corner 5** (`state` or `fta_state` `failed`, or
   `fta_state = rejected`): once the receiver or corner 5 answers again, `fiscenvo-asp document-retry <document-id>`
   moves a sending that failed before delivery back to `validated`, moves a report to the tax authority that failed back to `pending`,
@@ -808,11 +891,24 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   or rejected Withdraw TDD, even if the synchronous AS4 receipt was lost) preserves the prior attempt immutably in
   `tdd_attempts`, increments `tdd_attempt`/`tdd_withdraw_attempt` and queues a fresh Resubmit TDD (`TDT-006=R`) or
   Withdraw TDD (`TDT-006=W`) with a new SBDH `InstanceIdentifier` (UAE DCTCE SA 1.0.5 §3.2.1/§4.2.1/§5.2.1/§7.2.1),
-  each with an event and a webhook in one transaction. For an overdue `fta_state = 'reported'` document awaiting a
+  each with an event and a webhook in one transaction. After an outage take all of them together, as far back as finished jobs are
+  kept (`RETENTION_OPERATIONAL_DAYS`):
+
+  ```sh
+  fiscenvo-asp document-retry --failed-since 2026-12-27         # only counts them, by whom they were for and why
+  fiscenvo-asp document-retry --failed-since 2026-12-27T14:00:00Z --receiver POP000333 --yes   # to one access point, or 0235:…
+  ```
+
+  It names what it leaves out, and why: a document that has arrived since, that its receiver has refused, that its client has
+  cancelled, or whose report is still being taken back. Stopped in the middle, it goes on where it was when you repeat it. A report that
+  corner 5 has rejected is not among them: it needs a look first, and its own `document-retry <document-id>`.
+
+  For an overdue `fta_state = 'reported'` document awaiting a
   missing C5 MLS past `MLS_DEADLINE_MINUTES` (UAE DCTCE SA §§3.2.2/4.2.2/5.2.2/7.2.2), reconcile status with corner 5
   first and then pass `--confirm-c5-missing` (`fiscenvo-asp document-retry <document-id> --confirm-c5-missing`), which
   records an audited operator confirmation note and sends the same report again as what it was (`TDT-006=S`, or `F` for a
-  received document that failed validation). Not for an Omani report: the architecture forbids
+  received document that failed validation). `document-retry --reports-unanswered` counts all of these, and sends them again with
+  `--confirm-c5-missing --yes`. Not for an Omani report: the architecture forbids
   to send it again without an answer (SA 1.0.5 §5.6, §6.6), the authority has to repeat its answer. When C3 rejects an outbound document
   via MLS `RE`, or it cannot be delivered for good (its receiver has not answered for three days, or refuses the message),
   after its TDD was already submitted or dispatched, a Withdraw TDD (`TDT-006=W`; in Oman `D`) is queued automatically
@@ -829,7 +925,7 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   A received document whose status message (MLS) the sender's access point refused for good (`asp_mls_overdue`) gets it sent
   again by the same command.
   A document already delivered, one rejected by its receiver's MLS after delivery (sending is not retried), or one
-  whose job is still running is left alone (the command says so). Inserting a job by hand does not leave `failed`.
+  whose job is still running is left alone (the command says so).
 * **A worker or node lost:** nothing to do; its jobs are taken over when their leases expire and the leader lease
   moves to another worker (`asp_leader_terms_total`). If every worker is down, the queue grows
   (`asp_jobs_oldest_ready_seconds`) and drains when they return.

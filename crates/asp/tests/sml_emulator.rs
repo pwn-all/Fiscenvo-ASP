@@ -333,8 +333,9 @@ async fn a_new_smp_certificate_goes_on_only_when_the_one_before_has_announced_it
     env.run_jobs().await;
     status(&env, &key, &id, "failed", "UnauthorizedFault").await;
     env.st = renewed;
-    let found = "SELECT count(*) FROM participants WHERE status IN ('failed', 'delete_failed') AND status_detail LIKE '%UnauthorizedFault%'";
-    assert_eq!(env.count(found).await, 1);
+    let refused =
+        fiscenvo_asp::ops::cli(&env.st, "participant-list", &["--status".into(), "failed".into()]).await.unwrap();
+    assert!(refused.contains(&id) && refused.contains("UnauthorizedFault"), "{refused}");
     command(&env, "participant-verify", &[&id]).await.unwrap();
     env.run_jobs().await;
     status(&env, &key, &id, "registered", "registered in the SML").await;

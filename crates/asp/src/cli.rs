@@ -1,12 +1,12 @@
 //! The operator's commands (`fiscenvo-asp <command>`): run the service, migrate, manage client accounts, API keys
-//! and participant verification, partners (`partner::cli`). There is deliberately no HTTP admin API for the
-//! operator; partners have their own, narrower one (docs/PARTNERS.md).
+//! and participant verification, partners (`partner::cli`), and see and mend what is wrong (`ops`). There is deliberately
+//! no HTTP admin API for the operator; partners have their own, narrower one (docs/PARTNERS.md).
 
 use uuid::Uuid;
 
 use crate::config::{Config, Service};
 use crate::end_user::{self, Check};
-use crate::{AppState, crypto, sml};
+use crate::{AppState, crypto, ops, sml};
 
 pub const USAGE: &str = "usage: (and the partner and account commands below)
   fiscenvo-asp serve             (every service in one process; scaled deployments run asp-api, asp-ap, asp-smp, asp-worker)
@@ -40,7 +40,7 @@ pub const USAGE: &str = "usage: (and the partner and account commands below)
   fiscenvo-asp fake-peer         (development only: a stand-in corner 5 / access point, see docs/OPERATIONS.md)";
 
 pub fn usage() -> String {
-    format!("{USAGE}{}", crate::partner::CLI_USAGE)
+    format!("{USAGE}{}{}", ops::CLI_USAGE, crate::partner::CLI_USAGE)
 }
 
 /// Runs one command; the configuration comes from the environment.
@@ -70,6 +70,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
     }
     if !crate::partner::CLI_COMMANDS.contains(&cmd)
         && !end_user::CLI_COMMANDS.contains(&cmd)
+        && !ops::CLI_COMMANDS.contains(&cmd)
         && !matches!(
             cmd,
             "serve"
@@ -110,20 +111,25 @@ pub async fn run(args: &[String]) -> Result<(), String> {
     command(&st, cmd, &args[1..]).await
 }
 
+/// Prints an answer. (`println!` panics when nobody reads on, as before `| head`.)
+pub(crate) fn print(answer: &str) -> Result<(), String> {
+    use std::io::Write;
+    writeln!(std::io::stdout(), "{answer}").map_err(|e| format!("the answer could not be printed: {e}"))
+}
+
 /// The commands that need the database.
 pub async fn command(st: &AppState, cmd: &str, args: &[String]) -> Result<(), String> {
     let answer = if crate::partner::CLI_COMMANDS.contains(&cmd) {
         Some(crate::partner::cli(st, cmd, args).await?)
     } else if end_user::CLI_COMMANDS.contains(&cmd) {
         Some(end_user::cli(st, cmd, args).await?)
+    } else if ops::CLI_COMMANDS.contains(&cmd) || ops::retries(cmd, args) {
+        Some(ops::cli(st, cmd, args).await?)
     } else {
         None
     };
     if let Some(out) = answer {
-        if !out.is_empty() {
-            println!("{out}");
-        }
-        return Ok(());
+        return if out.is_empty() { Ok(()) } else { print(&out) };
     }
     match (cmd, args) {
         // Everything in one process: the bucket too, like `migrate`.

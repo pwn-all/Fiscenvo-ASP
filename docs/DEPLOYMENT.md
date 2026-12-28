@@ -88,7 +88,7 @@ with `SK_C5_PARTICIPANT`, once there was an Omani or a Slovak participant). A pa
 3. take it out of `asp-smp` and wait until no more of its documents arrive (senders cache their lookups): a participant
    removed before that refuses them for good;
 4. remove or migrate the participants that have no other
-   (`SELECT id, value, specifications FROM participants WHERE status = 'registered'`): they would stay registered, but
+   (`fiscenvo-asp participant-list --status registered` names the specifications of each): they would stay registered, but
    senders would find no document type for them;
 5. take it out of `asp-ap` and `asp-worker`.
 
@@ -110,11 +110,11 @@ release, on this one:
    processes are gone (with the all-in-one process, have the clients stop instead), and verify or migrate in no participant
    of another country. A service that ran without `pint-ae` first adds it (below): the older release needs those settings
    too;
-2. wait until no `send`, `clear`, `iras` or `smp_register` job is open (`SELECT kind, count(*) FROM jobs WHERE done_at IS NULL GROUP BY kind`);
+2. wait until no `send`, `clear`, `iras` or `smp_register` job is open (`fiscenvo-asp status` counts the open ones by kind);
 3. set `PEPPOL_SPECIFICATIONS=pint-ae` on `asp-smp` too and wait until no more foreign documents arrive: a participant
    removed before that refuses those of senders with a cached lookup for good (as it does where `asp-smp` cannot be set
    apart);
-4. remove the participants of other countries (`DELETE /v1/participants/{id}`) and wait until each is `deleted`
+4. remove the participants of other countries (`fiscenvo-asp participant-remove <id> <reason>`) and wait until each is `deleted`
    (`delete_failed`: the SML has not confirmed it; look into the failure, [OPERATIONS.md](OPERATIONS.md), and remove it again),
    with `DATABASE_READ_URL` on the replica too;
 5. restart `asp-ap`, so that no document is still being received for them, and wait until no `mls` job is open.
@@ -173,6 +173,7 @@ archive key and no access point key. Three things are named, none has a default:
 | `ap` | `DATABASE_URL`, `ARCHIVE_KEYS`, `S3_*` keys | `ap.pem`, `ap.key` ([a second pair](OPERATIONS.md#the-access-point-certificate) while they are renewed), the trust roots |
 | `smp` | `DATABASE_URL` | `ap.pem`, `smp.pem`, `smp.key`, the trust roots |
 | `worker` | `DATABASE_URL`, `ARCHIVE_KEYS`, `S3_*` keys; for MyInvois `MYINVOIS_CLIENT_SECRET`, for IRAS `IRAS_API_KEY` | `ap.pem`, `ap.key`, `smp.pem`, `smp.key`, the trust roots; for MyInvois its signing certificate and key |
+| `cli` (`prod-cli`, the [operator's commands](OPERATIONS.md#operator-commands); `up` does not start it) | `DATABASE_URL`, `ARCHIVE_KEYS`, `API_KEY_PEPPER`, `S3_*` keys | `ap.pem`, `smp.pem`, `smp.key`, the trust roots; for `participants-republish` (Oman) also `ap.key` and the secrets of `worker` |
 
 With `EDELIVERY_PARTNERS_PATH` all of them but `smp` need that file and the partners' certificates, `ap` and `worker` also your
 own certificate and key with a partner, where it is not the access point's.
@@ -180,6 +181,7 @@ own certificate and key with a partner, where it is not the access point's.
 ```sh
 ASP_PROD_ENV_FILE=/etc/fiscenvo-asp/asp.env ASP_SECRETS_DIR=/etc/fiscenvo-asp/secrets \
   ASP_IMAGE=registry/fiscenvo-asp:2.0.1 docker compose --profile prod up -d
+docker compose run --rm prod-cli status   # with the same three variables
 ```
 
 ## Kubernetes
@@ -189,6 +191,8 @@ ASP_PROD_ENV_FILE=/etc/fiscenvo-asp/asp.env ASP_SECRETS_DIR=/etc/fiscenvo-asp/se
 * namespace `fiscenvo-asp` with the `restricted` Pod Security Standard;
 * `asp-config` (ConfigMap) with the non-secret settings — set the real public URLs, bucket and region in an overlay;
 * the `asp-migrate` Job (direct database URL, creates the bucket, stores the validation rules of other specifications);
+* the suspended CronJob `asp-operator`, from which each of the [operator's commands](OPERATIONS.md#operator-commands) is made as a
+  Job; it has the secrets of `asp-api`, the SMP's certificate and key, and the files of the Secret `asp-operator-files` if there is one;
 * Deployments `asp-api`, `asp-ap`, `asp-smp`, `asp-worker`: non-root, read-only root filesystem, no capabilities,
   seccomp `RuntimeDefault`, no service account token, startup/liveness (`/healthz`) and readiness (`/readyz`)
   probes on the ops port, requests and limits, spread over zones and nodes, `maxUnavailable: 0` rolling updates,
@@ -209,7 +213,7 @@ ASP_PROD_ENV_FILE=/etc/fiscenvo-asp/asp.env ASP_SECRETS_DIR=/etc/fiscenvo-asp/se
   reports the same cluster-wide value); without it the HPA scales on CPU. Or use KEDA ("Autoscaling" below);
 * NetworkPolicies: default deny; ingress only from the ingress controller (to 8080/8081/8082) and monitoring (to
   9090); egress to DNS and the database for all, to public addresses on 80/443 (other access points, SMPs,
-  OCSP/CRL, webhooks; private ranges excluded) for `asp-api`, `asp-ap`, `asp-worker`, and on 443 only for the
+  OCSP/CRL, webhooks; private ranges excluded) for `asp-api`, `asp-ap`, `asp-worker` and `asp-operator`, and on 443 only for the
   migrate Job (the bucket, and `repo1.maven.org` for the validation rules). `asp-smp` reaches nothing but DNS and the database. The database rule in the base is a
   placeholder that reaches nothing (`192.0.2.10/32`, a documentation address): replace it in an overlay with your
   database's address or namespace. That, and an object store on a private address (MinIO in the cluster), names
@@ -223,7 +227,7 @@ ASP_PROD_ENV_FILE=/etc/fiscenvo-asp/asp.env ASP_SECRETS_DIR=/etc/fiscenvo-asp/se
   spec:
     podSelector:
       matchExpressions:
-        - { key: app.kubernetes.io/name, operator: In, values: [asp-api, asp-ap, asp-worker, asp-migrate] }
+        - { key: app.kubernetes.io/name, operator: In, values: [asp-api, asp-ap, asp-worker, asp-operator, asp-migrate] }
     policyTypes: [Egress]
     egress:
       - to: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: minio } },

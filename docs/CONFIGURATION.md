@@ -168,11 +168,11 @@ participants of several countries. Give every service the same values.
 | -------- | ------- | ------------------ | ------------- |
 | `COUNTRY` | The country you are a service provider in. Presets `PEPPOL_SPECIFICATIONS` and `MLS_TYPE`; the country of a participant that names none (with `AE` it must name it); your own country in Peppol Reporting and MLS (`COUNTRY_C1`) | ISO 3166-1 alpha-2; default `AE`. A country without a preset needs `PEPPOL_SPECIFICATIONS` | `fiscenvo-asp country XX`; `fiscenvo-asp report-preview YYYY-MM` of a month in which an MLS came in since: its `ReceiverCountry` in the TSR. |
 | `MYINVOIS_CLIENT_ID` | Turns the MyInvois connection on (Malaysia); needs `pint-my` | the client id of your ERP in the MyInvois portal; in every service | `asp-api` takes a `tax_id`; a document's `clearance` in `GET /v1/documents/{id}` |
-| `MYINVOIS_CLIENT_SECRET` | Its secret; `asp-worker` and `serve` only | text | a wrong one: `last_error` of the `clear` job says `MyInvois login …` |
+| `MYINVOIS_CLIENT_SECRET` | Its secret; `asp-worker` and `serve` only | text | a wrong one: `fiscenvo-asp status` shows `MyInvois login …` as the reason of what waits |
 | `MYINVOIS_CERT_PATH`, `MYINVOIS_KEY_PATH` | The certificate and RSA key that sign what is submitted; `asp-worker` and `serve` only | PEM, PKCS#8; the key must not be readable by everyone in production | `asp_certificate_expiry_seconds{certificate="myinvois"}` |
 | `MYINVOIS_API_URL` | Another address of the API (a stand-in for tests) | URL; test stage only; default by `PEPPOL_STAGE` | – |
 | `IRAS_REPORTING` | Submits the sales of Singaporean participants with a `tax_id` to IRAS (GST InvoiceNow Requirement); needs `pint-sg` | `on` / `off` (default); in every service | `fta_state` of a document: `accepted`, with IRAS's acknowledgement id in the event |
-| `IRAS_API_KEY` | The `KeyId` that APEX issued for the API; `asp-worker` and `serve` only | text | a wrong one: `last_error` of the `iras` job |
+| `IRAS_API_KEY` | The `KeyId` that APEX issued for the API; `asp-worker` and `serve` only | text | a wrong one: `fiscenvo-asp status` shows why the `iras` jobs wait |
 | `IRAS_API_URL` | Another address of the API (a stand-in for tests) | URL; test stage only; default by `PEPPOL_STAGE`: IRAS's sandbox or production | – |
 | `PEPPOL_SPECIFICATIONS` | The specifications sent and received | comma-separated; default those of `COUNTRY`: `pint-ae`, `bis-billing-3`, `xrechnung`, `nlcius`, `pint-eu`, `pint-sg`, `pint-my`, `pint-om`, `pint-aunz`, `pint-jp`, `pint-jp-nontax` (identifiers of the OpenPeppol code list 9.8, `asp::spec`) | `GET /v1/lookup?participant=…&specification=bis-billing-3`; a participant's ServiceGroup at our SMP lists its own document types only. |
 

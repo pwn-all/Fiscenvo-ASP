@@ -66,7 +66,7 @@ Partner scopes:
 | Scope | Allows |
 | ----- | ------ |
 | `clients:read` | list and read clients, their keys' metadata, participants and usage |
-| `clients:write` | create, rename, suspend and reactivate clients; submit participants, and say who the companies are |
+| `clients:write` | create, rename, suspend and reactivate clients; submit and remove participants, and say who the companies are |
 | `keys:write` | issue, rotate and revoke client keys |
 | `webhooks:write` | set and remove the partner webhook |
 
@@ -134,16 +134,21 @@ revocation is in the audit log and goes to your webhook (`key.created`, `key.rev
 | ---- | ----- | - |
 | `POST /v1/partner/clients/{id}/participants` `{"identifier":"0235:<TIN>","name":"…","country":"AE","end_user":{…},"evidence":{…}}` | clients:write | `201`. A production client's participant is `unverified` until the operator verifies it; a sandbox client's is usable at once. `end_user` says who the company is (below). `evidence` is optional: a JSON object of at most 8 KiB, kept sealed, for the operator. A company outside the UAE: its own identifier, `country` and `specifications`, in Malaysia and Singapore also `tax_id` (or `exempt`). `"directory": true` when the client agreed that its name and country are published in the Peppol Directory ([API.md](API.md#participants)). |
 | `PATCH /v1/partner/clients/{id}/participants/{participant_id}/end-user` `{"contact":{…},…}` | clients:write | `200` with the participant. Completes or changes who the company is: each item given takes the place of the stored one. |
+| `DELETE /v1/partner/clients/{id}/participants/{participant_id}` | clients:write | `202`: it is taken off the network (`deleting`, then `deleted`, or `delete_failed`); `204` when it was never published; `404` when it is removed already. Also while the client is suspended. Nothing new is sent for it from then on; what was accepted before still goes out. |
 | `GET /v1/partner/clients/{id}/participants` | clients:read | Every participant with its `status` and `status_detail`, removed and refused ones too, and in `end_user_status` what the company's record lacks. |
 
 Statuses: `unverified` (waiting for the operator) → `pending` (verified; its registration is under way, `status_detail` says what it waits for) →
-`registered` (in our SMP and the Peppol SML, in Malaysia, Oman, Singapore and Slovakia at the national SMP; it sends and receives) or `failed`; `deleted` with the reason when the
+`registered` (in our SMP and the Peppol SML, in Malaysia, Oman, Singapore and Slovakia at the national SMP; it sends and receives) or `failed`; `deleting` and `deleted` when it was removed, or `deleted` at once with the reason when the
 operator refused it. A sandbox participant shows `registered` at once, with the `status_detail` "sandbox: usable at
 once, never published to the SMP or the SML".
 
 ```sh
 curl -sS $ASP_API/v1/partner/clients/$SANDBOX_CLIENT_ID/participants -H "Authorization: Bearer $PARTNER_KEY"
 ```
+
+**When a company leaves you,** remove its participant on that day, or have it do so with its own key: until it is `deleted` the next
+provider cannot register it, and the authorities give the operator 1 working day (Oman), 2 (Italy) or 3 for it. In Oman the company
+also has to disconnect the operator in the Fawtara portal.
 
 **Who the company is.** Peppol has the operator know every company it serves: legal identifier, name and address, a contact, the
 person who signed and why they may, consent, the date of the contract ([API.md](API.md#who-the-company-is); the items and an example
@@ -256,12 +261,14 @@ fiscenvo-asp partner-set <partner-id> scopes documents:write,documents:read,part
 fiscenvo-asp partner-set <partner-id> disabled on|off         # its keys and webhook stop; its clients keep working
 fiscenvo-asp partner-list | partner-show <partner-id> | partner-audit <partner-id> [count]
 fiscenvo-asp client-create <name> [sandbox|production] [partner-id]
+fiscenvo-asp client-list | client-show <client-id>            # with its partner, keys and participants
 fiscenvo-asp client-suspend <client-id> | client-reactivate <client-id>  # the operator's own suspension
 fiscenvo-asp key-create <client-id> [scope,...] [label] | key-revoke <key-id>
 fiscenvo-asp participant-pending                               # claims waiting, with the partner's evidence and what the record lacks
 fiscenvo-asp end-user-evidence <participant-id>                # who the company is, and its history
 fiscenvo-asp participant-verify <participant-id> --against <register or document> [--by <name>]
 fiscenvo-asp participant-reject <participant-id> <reason>
+fiscenvo-asp participant-list [--client <client-id>] [--status <status>] | participant-remove <participant-id> <reason>
 fiscenvo-asp participant-directory <participant-id> on|off     # its name and country in the Peppol Directory
 fiscenvo-asp sandbox-cleanup
 ```

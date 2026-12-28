@@ -1,0 +1,74 @@
+# The operator's commands: nothing runs by itself (suspended), each command is a Job made from this one with its arguments
+# (docs/OPERATIONS.md, "Operator commands"). What it prints is in the pod's log: not for the commands that print a key.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: asp-operator
+  labels: { app.kubernetes.io/name: asp-operator }
+spec:
+  suspend: true
+  schedule: "0 0 1 1 *"
+  # Several people may run one at a time: with the default of one, a failed command would take the answer of the one before.
+  successfulJobsHistoryLimit: 20
+  failedJobsHistoryLimit: 20
+  jobTemplate:
+    spec:
+      # A command is not repeated by itself.
+      backoffLimit: 0
+      activeDeadlineSeconds: 14400
+      ttlSecondsAfterFinished: 3600
+      template:
+        metadata:
+          labels: { app.kubernetes.io/name: asp-operator }
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            # Secret files are mounted root:65532 0440 (defaultMode below): readable by the service, not by other
+            # users, as production requires of private keys.
+            fsGroup: 65532
+            seccompProfile: { type: RuntimeDefault }
+          containers:
+            - name: operator
+              image: fiscenvo-asp
+              command: ["/usr/local/bin/fiscenvo-asp"]
+              args: ["status"]
+              envFrom: [{ configMapRef: { name: asp-config } }]
+              env:
+                - { name: DATABASE_URL, valueFrom: { secretKeyRef: { name: asp-db, key: url } } }
+                - { name: ARCHIVE_KEYS, valueFrom: { secretKeyRef: { name: asp-keys, key: archive-keys } } }
+                - { name: API_KEY_PEPPER, valueFrom: { secretKeyRef: { name: asp-keys, key: api-key-pepper } } }
+                - { name: FTA_C5_PARTICIPANT, valueFrom: { secretKeyRef: { name: asp-peppol, key: fta-c5-participant } } }
+                - { name: S3_ACCESS_KEY_ID, valueFrom: { secretKeyRef: { name: asp-s3, key: access-key-id } } }
+                - { name: S3_SECRET_ACCESS_KEY, valueFrom: { secretKeyRef: { name: asp-s3, key: secret-access-key } } }
+                - { name: PEPPOL_SPID, valueFrom: { secretKeyRef: { name: asp-peppol, key: spid } } }
+                - { name: SML_SMP_ID, valueFrom: { secretKeyRef: { name: asp-peppol, key: sml-smp-id } } }
+                - { name: SMP_CERT_PATH, value: /run/secrets/asp/smp/tls.crt }
+                - { name: SMP_KEY_PATH, value: /run/secrets/asp/smp/tls.key }
+                # The answer and the log are one stream here (`--json`).
+                - { name: RUST_LOG, value: error }
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: { drop: ["ALL"] }
+              resources:
+                requests: { cpu: 50m, memory: 64Mi }
+                limits: { cpu: "1", memory: 256Mi }
+              volumeMounts:
+                - { name: ap-cert, mountPath: /run/secrets/asp/ap, readOnly: true }
+                - { name: trust, mountPath: /run/secrets/asp/trust, readOnly: true }
+                - { name: smp-cert, mountPath: /run/secrets/asp/smp, readOnly: true }
+                - { name: files, mountPath: /run/secrets/asp/files, readOnly: true }
+          volumes:
+            - name: ap-cert
+              secret: { secretName: asp-peppol-ap, defaultMode: 288, items: [{ key: tls.crt, path: tls.crt }] }
+            - name: trust
+              secret: { secretName: asp-peppol-trust, defaultMode: 288 }
+            - name: smp-cert
+              secret: { secretName: asp-peppol-smp, defaultMode: 288 }
+            # What a command reads from a file, as long as it is needed (docs/OPERATIONS.md, "Operator commands").
+            - name: files
+              secret: { secretName: asp-operator-files, defaultMode: 288, optional: true }

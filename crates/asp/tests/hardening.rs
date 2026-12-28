@@ -88,7 +88,7 @@ fn each_production_compose_service_gets_only_its_own_secrets() {
     assert!(!anchor.contains("env_file:") && !anchor.contains("ASP_SECRETS_DIR"), "no secret shared by every service");
     let services = compose.split("\nservices:\n").nth(1).unwrap();
     let prod: Vec<_> = blocks(services, 2).into_iter().filter(|(k, _)| k.starts_with("prod-")).collect();
-    assert_eq!(prod.len(), 5, "migrate, api, ap, smp, worker");
+    assert_eq!(prod.len(), 6, "migrate, api, ap, smp, worker, cli");
     for (name, body) in prod {
         let own = name.trim_start_matches("prod-");
         assert!(body.contains(&format!("ASP_SECRETS_DIR}}/{own}.env\"")), "{name}: its own secret values");
@@ -101,6 +101,9 @@ fn each_production_compose_service_gets_only_its_own_secrets() {
         assert!(!body.contains("environment:") || body.contains("PEPPOL_STAGE: production"), "{name}");
         // The migration's session lock needs PostgreSQL itself, whatever the shared settings say about PgBouncer.
         assert_eq!(name == "prod-migrate", body.contains("DATABASE_PGBOUNCER: \"off\""), "{name}");
+        // The operator's commands print keys; and `up` does not run them.
+        assert_eq!(name == "prod-cli", body.contains("logging: { driver: none }"), "{name}");
+        assert_eq!(name == "prod-cli", body.contains("profiles: [\"prod-cli\"]"), "{name}");
     }
     // Compose interpolates all services before applying `--profile prod`, so dev-only services must not use `:?`.
     assert!(
@@ -128,10 +131,12 @@ fn every_kubernetes_workload_meets_the_restricted_pod_security_standard() {
         let p = e.unwrap().path();
         let text = std::fs::read_to_string(&p).unwrap();
         for doc in text.split("\n---") {
-            if !doc
-                .lines()
-                .any(|l| matches!(l, "kind: Deployment" | "kind: Job" | "kind: StatefulSet" | "kind: DaemonSet"))
-            {
+            if !doc.lines().any(|l| {
+                matches!(
+                    l,
+                    "kind: Deployment" | "kind: Job" | "kind: CronJob" | "kind: StatefulSet" | "kind: DaemonSet"
+                )
+            }) {
                 continue;
             }
             workloads += 1;
@@ -150,12 +155,12 @@ fn every_kubernetes_workload_meets_the_restricted_pod_security_standard() {
                 assert!(!doc.contains(never), "{f}: {never}");
             }
             assert!(doc.contains("resources:") && doc.contains("limits:"), "{f}: resource limits");
-            if doc.lines().any(|l| l == "kind: Job") {
+            if doc.lines().any(|l| matches!(l, "kind: Job" | "kind: CronJob")) {
                 assert!(doc.contains("activeDeadlineSeconds:"), "{f}: Job sets activeDeadlineSeconds");
             }
         }
     }
-    assert!(workloads >= 5, "found the workloads ({workloads})");
+    assert!(workloads >= 6, "found the workloads ({workloads})");
 }
 
 #[test]

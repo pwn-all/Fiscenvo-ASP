@@ -133,30 +133,44 @@ pub async fn schedule_in(tx: &mut sqlx::PgConnection, receiver: &str) -> Result<
     if fresh {
         crate::pipeline::enqueue_in(tx, JOB, id, BUILD_DELAY_SECS).await?;
     }
-    // A period of the last twelve months whose job ended without sending it gets another one each day. Not one that OpenPeppol
-    // has refused, for the operator to see to: a signed error is recorded, a passing one too, and only after those does the job
-    // go on until its attempts run out. As long as nothing of it is there it goes where the setting says today.
+    queue_unsent_in(tx, receiver, None).await?;
+    Ok(fresh)
+}
+
+/// Gives the reports whose job ended without sending them another one: those of the last twelve months, each day, or that of
+/// one `period` for the operator.
+pub(crate) async fn queue_unsent_in(
+    tx: &mut sqlx::PgConnection,
+    receiver: &str,
+    period: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    // Not each day one that OpenPeppol has refused, for the operator to see to: a signed error is recorded, a passing one
+    // too, and only after those does the job go on until its attempts run out. As long as nothing of it is there it goes
+    // where the setting says today.
     let unsent: Vec<Uuid> = sqlx::query_scalar(
         "UPDATE peppol_reports r
             SET receiver = CASE WHEN tsr_sent_at IS NULL AND eusr_sent_at IS NULL
                                      AND NOT EXISTS (SELECT 1 FROM peer_acceptances a WHERE a.ref_id = r.id)
                                 THEN $1 ELSE receiver END
-          WHERE sent_at IS NULL AND period >= to_char((now() AT TIME ZONE 'UTC') - interval '12 months', 'YYYY-MM')
+          WHERE sent_at IS NULL
             AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.ref_id = r.id AND j.done_at IS NULL)
-            AND (NOT EXISTS (SELECT 1 FROM peer_refusals p WHERE p.ref_id = r.id)
-                 OR (SELECT attempts >= max_attempts
-                       FROM (SELECT id, attempts, max_attempts FROM jobs WHERE ref_id = r.id
-                             UNION ALL SELECT id, attempts, max_attempts FROM job_history WHERE ref_id = r.id) ended
-                      ORDER BY id DESC LIMIT 1))
+            AND (period = $2 OR $2 IS NULL
+                 AND period >= to_char((now() AT TIME ZONE 'UTC') - interval '12 months', 'YYYY-MM')
+                 AND (NOT EXISTS (SELECT 1 FROM peer_refusals p WHERE p.ref_id = r.id)
+                      OR (SELECT attempts >= max_attempts
+                            FROM (SELECT id, attempts, max_attempts FROM jobs WHERE ref_id = r.id
+                                  UNION ALL SELECT id, attempts, max_attempts FROM job_history WHERE ref_id = r.id) ended
+                           ORDER BY id DESC LIMIT 1)))
           RETURNING id",
     )
     .bind(receiver)
+    .bind(period)
     .fetch_all(&mut *tx)
     .await?;
     for id in unsent {
         crate::pipeline::enqueue_in(tx, JOB, id, 0).await?;
     }
-    Ok(fresh)
+    Ok(())
 }
 
 /// The envelope of a report to `receiver`, by the name of its root element; None when that is neither of the two.
