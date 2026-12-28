@@ -419,6 +419,8 @@ async fn submit_until_accepted(env: &Env, key: &str, xml: &str, idem: &str) -> (
                 assert!(v["error"].is_string(), "{v}");
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
+            // It took longer than REQUEST_TIMEOUT_SECS: its connection led to a database host that is gone.
+            408 => {}
             other => panic!("unexpected answer {other} during a database outage: {v}"),
         }
     }
