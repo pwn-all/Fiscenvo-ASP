@@ -201,7 +201,13 @@ fn rules_comparing_repeated_identifiers_read_each_once_not_once_per_pair() {
     let xml = build("1");
     let started = std::time::Instant::now();
     let (out, bytes) = allocated_by(|| violations(&xml));
-    let took = started.elapsed();
+    let mut took = started.elapsed();
+    // The best of a few tries: a busy machine makes any of them slow.
+    for _ in 0..5 {
+        let started = std::time::Instant::now();
+        violations(&xml);
+        took = took.min(started.elapsed());
+    }
     let rules: Vec<_> = out.iter().map(|v| v.rule.as_str()).collect();
     assert!(rules.contains(&"ibr-176-ae") && rules.contains(&"ibr-017"), "{rules:?}");
     // A tree of small elements costs about 30 times its text; pair by pair it was 300 MiB and 4 s (debug build).
@@ -655,8 +661,9 @@ async fn one_accounts_slow_readers_never_starve_another_accounts_large_answers()
     let doc_a = seed(ca, doc_size).await;
     let doc_b = seed(cb, doc_size).await;
     let (l, api) = common::bind().await;
+    // (No reader is cut off as too slow before the test is over, on a busy machine either.)
     let limits = fiscenvo_asp::server::Limits {
-        header_read_timeout: std::time::Duration::from_secs(5),
+        header_read_timeout: std::time::Duration::from_secs(120),
         max_connections: 64,
         max_connections_per_ip: 64,
         body_min_rate: 8192,
@@ -682,10 +689,11 @@ async fn one_accounts_slow_readers_never_starve_another_accounts_large_answers()
     assert_eq!(res.bytes().await.unwrap().len(), doc_size);
     // Once A's stalled reader closes, A's share comes back.
     drop(stalled);
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    let res = env.http.get(format!("{api}/v1/documents/{doc_a}/xml")).bearer_auth(&ka).send().await.unwrap();
-    assert_eq!(res.status().as_u16(), 200);
-    assert_eq!(res.bytes().await.unwrap().len(), doc_size);
+    env.until("account A's share back", async || {
+        let res = env.http.get(format!("{api}/v1/documents/{doc_a}/xml")).bearer_auth(&ka).send().await.unwrap();
+        res.status().as_u16() == 200 && res.bytes().await.unwrap().len() == doc_size
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

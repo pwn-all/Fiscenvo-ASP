@@ -820,7 +820,7 @@ async fn early_withdraw_ap_reconciles_receipt_and_ambiguous_dispatch_never_skips
     let (mh3, mx3) = mls_message("000333", &sbdh3, Code::Rejected);
     assert_eq!(env.as4_send(&c3_creds, &mh3, &mx3, &new_message_id()).await.0, 200);
     // Mark fta_state = 'withdrawn' prematurely (as if early C5 MLS AP arrived before receipt commit).
-    sqlx::query("UPDATE documents SET fta_state = 'withdrawn' WHERE id = $1")
+    sqlx::query("UPDATE documents SET fta_state = 'withdrawn', tdd_withdraw_dispatched_at = now() WHERE id = $1")
         .bind(u3)
         .execute(&env.st.db)
         .await

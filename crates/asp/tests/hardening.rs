@@ -348,15 +348,17 @@ fn only_a_ci_run_that_passed_lets_a_release_go_on() {
 #[test]
 fn a_release_is_signed_attested_and_verified_before_it_is_public() {
     let (_, jobs) = release_workflow();
+    let still = "test \"$(gh api \"repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF\" --jq .sha)\" = \"$GITHUB_SHA\"";
     let image = [
         "cosign sign ",
         "uses: actions/attest@",
         "cosign verify ",
         "gh attestation verify ",
-        "run: test \"$(gh api \"repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF\" --jq .sha)\" = \"$GITHUB_SHA\"",
+        still,
         "-t \"$IMAGE:$VERSION\"",
     ];
-    let files = ["sign-blob ", "verify-blob ", "uses: actions/attest@", "gh attestation verify ", "gh release create "];
+    let files =
+        ["sign-blob ", "verify-blob ", "uses: actions/attest@", "gh attestation verify ", still, "gh release create "];
     for (job, steps) in [("image-publish", &image[..]), ("release", &files[..])] {
         let body = &jobs.iter().find(|(name, _)| name == job).unwrap().1;
         let at: Vec<_> = steps.iter().map(|s| body.find(s).unwrap_or_else(|| panic!("{job}: no {s}"))).collect();
@@ -421,5 +423,5 @@ fn systemd_scaled_units_isolate_users_and_install_docs_never_source_env_through_
         assert!(text.contains("systemd-run --pipe --wait"), "{doc}: migrate uses systemd-run EnvironmentFile");
     }
     let kustomize = read("deploy/k8s/kustomization.yaml");
-    assert!(kustomize.contains("newTag: \"2.0.0\""), "kustomization.yaml matches the published tag");
+    assert!(kustomize.contains("newTag: \"2.0.1\""), "kustomization.yaml matches the published tag");
 }

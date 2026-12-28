@@ -424,10 +424,13 @@ Withdraw TDD (`TDT-006=W`) with a fresh SBDH `InstanceIdentifier` (`pipeline::un
 client (`pipeline::cancel`). A report that never went out or that C5 refused is not withdrawn (row 6; `not_required`,
 `jobs::report_withdraw`). A document that was only not delivered (`undelivered`) can be sent again until it is cancelled, and gets
 a new `S` (`tdd_kind`); so does one that its receiver confirms after all. Its first report counts again as long as no withdrawal of
-it has gone out (`pipeline::keep_report_in`; `tdd_attempts` knows). When C5
+it has gone out (`pipeline::keep_report_in`; `tdd_attempts` knows). Each `S` after a withdrawal begins another report of the
+document (`tdd_report_no`): what corner 5 says about the one before has no bearing on it, and it begins only when the job of the
+withdrawal is over. When C5
 rejects a TDD (`fta_state=rejected`), `fiscenvo-asp document-retry` queues a Resubmit TDD (`TDT-006=R`) with a fresh
 SBDH `InstanceIdentifier` and a distinct transmission key; one that C5 never answers it sends again as what it was
-(§3.2.2, §7.2.2), and an answer to either counts.
+(§3.2.2, §7.2.2), and an answer to either counts. The same goes for a withdrawal, of which only a confirmation of the earlier one
+counts.
 
 Oman and Slovakia (`asp::corner5`) use the same jobs, columns and states with a report of their own and these differences:
 what is exempt (`Authority::exempt`), the code that takes a report back (`D`), and what a refusal by C3 means. In Oman the report is
@@ -502,8 +505,8 @@ when created (a trigger refuses a change). Their keys start `fasp_test_` and mus
 documents (`documents.sandbox`) take the real path through the API, validation, the sealed store, events, webhooks
 and the job queue; the worker sends their jobs (`Job.sandbox`, from the job's client at claim time) to the
 simulated network instead: delivery, then the receiver's MLS (`sim_mls`), the Tax Data Document built and kept,
-then corner 5's verdict (`sim_fta`), each a job like the real ones. Three receiver ids force a delivery failure, a
-rejection by the receiver and a refusal by the FTA. `POST /v1/sandbox/inbound` stores a document through the same
+then corner 5's verdict (`sim_fta`), each a job like the real ones. Three receiver ids stand for a receiver who is not on
+Peppol (refused at once in the UAE and Oman, elsewhere a failed delivery), a rejection by the receiver and a refusal by the FTA. `POST /v1/sandbox/inbound` stores a document through the same
 code as a received AS4 message (`pipeline::receive_for`), without a Peppol Reporting record. Sandbox participants
 have the status `sandbox` (shown as `registered`): the SMP read API, inbound routing and the uniqueness of verified
 participants leave them out, so they are never published and hold no TIN. Production invoice numbers

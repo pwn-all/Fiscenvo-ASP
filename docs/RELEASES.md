@@ -15,7 +15,7 @@ service binaries in `/usr/local/bin/`, `LICENSE` and `THIRD-PARTY-LICENSES` in `
 
 | Tag | Updated for |
 | --- | ----------- |
-| `ghcr.io/pwn-all/fiscenvo-asp:<version>` (e.g. `2.0.0`) | Every release and pre-release |
+| `ghcr.io/pwn-all/fiscenvo-asp:<version>` (e.g. `2.0.1`) | Every release and pre-release |
 | `ghcr.io/pwn-all/fiscenvo-asp:latest` | Highest stable release only (never pre-releases or older patch lines) |
 
 ### Linux archives
@@ -27,7 +27,7 @@ Linux distributions), attached to each GitHub Release:
 | ---- | ------- |
 | `fiscenvo-asp-<version>-linux-x86_64.tar.gz` | `x86_64` static binaries (`fiscenvo-asp`, `asp-api`, `asp-ap`, `asp-smp`, `asp-worker`), `deploy/systemd/*.service`, `.env.example`, `INSTALL.txt`, `README.md`, `LICENSE`, `THIRD-PARTY-LICENSES` |
 | `fiscenvo-asp-<version>-linux-aarch64.tar.gz` | Same contents for 64-bit ARM (`aarch64`) |
-| `fiscenvo-asp-<version>-linux-<arch>.cdx.json` | What is in the archive's binaries: every crate with its version and licence (CycloneDX 1.6) |
+| `fiscenvo-asp-<version>-linux-<arch>.cdx.json` | What is in the archive's binaries: every crate they depend on, with its version and licence (CycloneDX 1.6) |
 | `fiscenvo-asp-<version>-image-<arch>.cdx.json` | The same for the container image (`amd64`, `arm64`), with the Debian packages of its base |
 | `SHA256SUMS` | SHA-256 checksums of the files above |
 | `SHA256SUMS.sigstore.json` | Keyless Sigstore signature bundle for `SHA256SUMS` |
@@ -54,7 +54,7 @@ before publishing.
 Download the archive, `SHA256SUMS` and `SHA256SUMS.sigstore.json` into an empty directory, then:
 
 ```sh
-V=v2.0.0
+V=v2.0.1
 
 # 1. Verify that SHA256SUMS was signed by the release workflow for this tag.
 cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
@@ -70,7 +70,7 @@ Both commands must succeed (`Verified OK` and `OK` for the archive).
 ### Container image
 
 ```sh
-V=v2.0.0
+V=v2.0.1
 
 cosign verify "ghcr.io/pwn-all/fiscenvo-asp:${V#v}" \
   --certificate-identity "https://github.com/pwn-all/Fiscenvo-ASP/.github/workflows/release.yml@refs/tags/$V" \
@@ -89,7 +89,7 @@ SLSA provenance) says from which commit and in which run of the workflow each fi
 GitHub's [`gh`](https://cli.github.com), signed in to any account:
 
 ```sh
-V=...   # a release after v2.0.0
+V=v2.0.1
 ID="https://github.com/pwn-all/Fiscenvo-ASP/.github/workflows/release.yml@refs/tags/$V"
 
 gh attestation verify "fiscenvo-asp-${V#v}-linux-x86_64.tar.gz" --repo pwn-all/Fiscenvo-ASP --cert-identity "$ID"
@@ -105,7 +105,7 @@ Each command must exit 0. With `--format json --jq '.[0].verificationResult.sign
   `0.1.0-rc.1`).
 - `[workspace.package].version` in [`Cargo.toml`](../Cargo.toml) is the single source of truth; every crate
   inherits it via `version.workspace = true`, and every binary prints it on `--version`.
-- Release tags are `v<version>` (for example `v2.0.0`). The release workflow refuses to publish if the tag
+- Release tags are `v<version>` (for example `v2.0.1`). The release workflow refuses to publish if the tag
   does not match `Cargo.toml`, if this file has no matching section under **Release notes**, if `ci.yml` has not passed
   for the tag's commit within an hour, or if the tag was moved or deleted meanwhile.
 - Pre-releases (versions containing `-`) are marked as GitHub Pre-releases and publish only the versioned image
@@ -121,6 +121,58 @@ Each command must exit 0. With `--format json --jq '.[0].verificationResult.sign
 - Any `/v1` API change is recorded in [`openapi.yaml`](openapi.yaml) and the release notes below.
 
 ## Release notes
+
+### 2.0.1
+
+Defects of 2.0.0, found by reading it against the specifications once more. Upgrade before the service carries invoices of the UAE.
+Clients need no change, but tell those of the UAE and Oman about `422 receiver_not_on_peppol` (below).
+
+Upgrading from 2.0.0:
+
+1. Take over `deploy/k8s/ap.yaml` (it mounts both certificate pairs) and `deploy/prometheus/alerts.yml` (new: `AspMlsWaiting`).
+2. Run `migrate` (migrations `0046` and `0047`). It also gives status messages and reports that are queued their new number of
+   attempts: run it once more when the last service of 2.0.0 is gone.
+3. Roll `asp-ap` and `asp-api`, then replace the workers all at once: stop every `asp-worker` (or `serve`) of 2.0.0 before the first
+   new one starts. What is queued waits meanwhile. Beside new workers, old ones would send a new report as a correction, or leave a
+   late receipt without its report.
+4. The reports of documents that 2.0.0 gave up still stand. Have each document sent again (`fiscenvo-asp document-retry <id>`) or
+   cancelled by its client. This finds them: `SELECT id, client_id, sender, number, fta_state FROM documents
+   WHERE direction = 'outbound' AND state = 'failed' AND NOT (mls_rejected OR report_stands OR undelivered OR sandbox)
+   AND fta_state IN ('pending', 'reported', 'accepted', 'failed') AND sender ~ '^(0235|0245|0248):'`
+
+What is mended:
+
+- **Reports of documents that never arrive (UAE, Oman, Slovakia).** The report to the tax authority stood when the document could not be
+  delivered, and nobody could take it back. In the UAE and Oman it is now withdrawn, and comes anew when the document is sent again or its
+  receiver confirms it after all. In Slovakia it stands until the document is sent again, corrected or cancelled. A document that has not
+  arrived can be cancelled (`POST /v1/documents/{id}/cancel`); in the UAE also one whose receiver never says what became of it
+  ([API.md](API.md#a-document-that-does-not-arrive)). A report that the authority has refused is not withdrawn any more: there is nothing to
+  withdraw, and in Oman its number stayed blocked.
+- **A buyer who is not on Peppol (UAE, Oman)** is refused at once, `422 receiver_not_on_peppol`: 2.0.0 took the number and reported the sale
+  before it found out. The sandbox does the same for `0235:1999999901`.
+- **Status messages and reports are tried until they arrive**, for more than a year; it was three days and eight. A status message is tried
+  again after 3 minutes at the earliest. The log has a record of each attempt, and after a day an alert tells of it: status messages have
+  one of their own (`asp_mls_oldest_open_seconds`, `AspMlsWaiting`). Whom to call, and how to end a message that nobody will take, is in
+  [OPERATIONS.md](OPERATIONS.md#incidents). A report that corner 5 never answers is sent again as what it was (`TDT-006=S`); it went as a
+  correction (`R`).
+- **A backlog after a quiet time** is worked off at full speed: with the statistics of an empty queue PostgreSQL read all that waited for each
+  document, and a worker did a few in a second.
+- **A receiver's refusal is not lost** when the database was away at that moment; the receiver's notice of a repeat then counted as delivery.
+- **Renewing the SMP certificate:** `fiscenvo-asp sml-smp-certificate <new-certificate.pem> [YYYY-MM-DD]` announces it to the SML while the
+  present one is valid. Without that the SML refuses every registration once the files are changed.
+- **Renewing the access point certificate** refuses no message: `asp-ap` takes a second pair (`PEPPOL_AP_SECOND_CERT_PATH`,
+  `PEPPOL_AP_SECOND_KEY_PATH`), and `asp_as4_inbound_second_certificate_total` shows when the old one can go. Have every `asp-ap` on this
+  release first: 2.0.0 ignores the settings. [Certificate rotation](OPERATIONS.md#certificate-rotation) has the steps for both, with the
+  commands for systemd, Compose and Kubernetes.
+- **Clients generated from the API description** are complete and compile ([API.md](API.md#a-generated-client)); CI tries them in TypeScript
+  and Python. `GET /v1/openapi.json` is one file, with the schema of the JSON document in it. Some types have other names in a client
+  generated anew (`ErrorResponse`, `JsonDocument`). Pass `next_before` on exactly as it came: a client that makes a date with milliseconds of
+  it, as a TypeScript client generated from 2.0.0 does, skips documents.
+- **The issue date** of an XRechnung or NLCIUS invoice is a day in answers and filters, also where its sender wrote a time zone behind it.
+- **Releases:** nothing is published before all tests have passed for its commit. Every archive and image has `THIRD-PARTY-LICENSES`, the
+  release a list of what is in each (SBOM, CycloneDX), and GitHub's signed statement of where it was built
+  ([RELEASES.md](RELEASES.md#what-is-inside)). The tests also run on PostgreSQL 16, the oldest supported version. Security fixes come
+  out for the newest release only (`SECURITY.md`).
 
 ### 2.0.0
 

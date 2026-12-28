@@ -220,9 +220,12 @@ async fn a_status_message_is_tried_until_it_arrives_and_its_operator_hears_when_
         sqlx::query(before).execute(&f.direct).await.unwrap();
         sqlx::query("UPDATE jobs SET run_at = now()").execute(&f.direct).await.unwrap();
         fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
-        let job = "SELECT attempts, (extract(epoch FROM run_at - now()) / 60)::float8 FROM jobs WHERE done_at IS NULL";
-        let (made, next): (i32, f64) = sqlx::query_as(job).fetch_one(&f.direct).await.unwrap();
+        let job = "SELECT attempts, (extract(epoch FROM run_at - now()) / 60)::float8,
+                          (extract(epoch FROM wake_from - now()) / 60)::float8 FROM jobs WHERE done_at IS NULL";
+        let (made, next, woken): (i32, f64, f64) = sqlx::query_as(job).fetch_one(&f.direct).await.unwrap();
         assert!(made == attempts && next > minutes - 0.2, "attempt {made}, the next one in {next} minutes");
+        // Nor sooner when that access point answers something else (`jobs::answers`).
+        assert!(woken > 2.8, "in {woken} minutes at the earliest");
     }
     let q = fiscenvo_asp::metrics::queue(&f.direct, Duration::ZERO, Duration::ZERO).await.unwrap();
     let (mls, documents) = (q.oldest_mls_secs, q.oldest_document_secs);

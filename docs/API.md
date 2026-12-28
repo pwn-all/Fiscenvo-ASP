@@ -119,16 +119,18 @@ sale that the buyer never got:
 
 * **The buyer is not on Peppol.** In the UAE and Oman you hear it at once: `422 receiver_not_on_peppol`. Nothing is stored or
   reported, and no number is taken. Submit the document with the endpoint that the authority has for such a buyer (the message
-  names it): then the sale is only reported, and you give the buyer the document yourself. `GET /v1/lookup` asks beforehand. In
+  names it): then the sale is only reported, and you give the buyer the document yourself. `GET /v1/lookup` asks beforehand.
+  `422 receiver_unreachable` is another matter: the buyer is registered for the document, but with an entry that cannot be used.
+  Their provider has to mend it; submit the document again then. In
   Slovakia the buyer's own identifier stays, and the document is only reported ([below](#oman-and-slovakia-reports-and-corrections)).
 * **The buyer's access point does not answer.** The document is tried for three days (`state` `validated`, `fta_state` as the
   authority has answered), then it is `failed` and its report is withdrawn (`fta_state` `withdrawn`, or `not_required` when the
   authority has none; in Slovakia it stands until you decide). The operator can send it again: with a new report, under the same
   number.
 * **You do not want to wait, or not have it sent any more:** `POST /v1/documents/{id}/cancel` with a `reason`, also when it is
-  `failed` already. Nobody can send it again then, and its report is withdrawn: do that before you invoice the same sale anew. In the
-  UAE that also goes for a document whose receiver signed for it and has not said what became of it by `MLS_DEADLINE_MINUTES`
-  (10). The receiver may have a cancelled document all the same: tell them. An event says so when their access point confirms it
+  `failed` already. Nobody can send it again then, and its report is withdrawn: do that before you invoice the same sale anew.
+  Between two companies in the UAE that also goes for a document whose receiver signed for it and has not said what became of it by
+  `MLS_DEADLINE_MINUTES` (10). The receiver may have a cancelled document all the same: tell them. An event says so when their access point confirms it
   later. The number of a document cancelled in the UAE stays taken.
 
 ### Why JSON uses the same calls
