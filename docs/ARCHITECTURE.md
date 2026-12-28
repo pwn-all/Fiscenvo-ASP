@@ -568,9 +568,10 @@ None of this depends on PostgreSQL's statistics, which say after a quiet time th
 session keeps from then. By those every index of the open jobs is equally good, also one that has to be read to its end,
 for each lane or for each job. So the claim runs in a transaction that forbids PostgreSQL to sort (`jobs::IN_INDEX_ORDER`;
 only the lanes' index has the order that it asks for), and a statement about one job names it in a form that only the
-primary key, or the index by kind and object, can serve (`jobs::open_job`). A new statement about a job has to do
-the same; `partitions::a_backlog_after_a_quiet_time_…` counts the blocks that they read. (A table of a few pages is read
-whole instead, until it has grown and autovacuum has analyzed it: about a minute.)
+primary key, or the index by kind and object, can serve (`jobs::open_job`). A new statement that runs for every job has to do
+the same; `partitions::a_backlog_after_a_quiet_time_…` counts the blocks that they read. (Those of a single request, such as a
+retry or a cancellation, ask for `done_at IS NULL` plainly: some milliseconds with 20 000 open jobs. A table of a few pages is
+read whole instead, until it has grown and autovacuum has analyzed it: about a minute.)
 
 A running job's lease is renewed every third of `JOB_LEASE_SECS`; when the renewal finds the lease gone (another
 worker took the job after it expired), the job is cancelled; so is one that runs for five leases (or five `HTTP_TIMEOUT_SECS`,

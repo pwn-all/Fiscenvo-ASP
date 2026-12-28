@@ -359,12 +359,20 @@ async fn a_pool_in_use_does_not_ping_before_each_query_and_checks_connections_le
     };
     let (pa, pb) = pids().await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let t = std::time::Instant::now();
+    // One round trip per query (about 0.8 s); a ping before each would double it. The best of a few tries: a busy machine
+    // makes any of them slow, and none so fast.
+    let mut best = Duration::MAX;
     for _ in 0..10 {
-        sqlx::query("SELECT 1").execute(&pool).await.unwrap();
+        let t = std::time::Instant::now();
+        for _ in 0..10 {
+            sqlx::query("SELECT 1").execute(&pool).await.unwrap();
+        }
+        best = best.min(t.elapsed());
+        if best < Duration::from_millis(1300) {
+            break;
+        }
     }
-    // One round trip per query (about 0.8 s); a ping before each would double it.
-    assert!(t.elapsed() < Duration::from_millis(1300), "10 queries took {:?}", t.elapsed());
+    assert!(best < Duration::from_millis(1300), "10 queries took {best:?}");
 
     // Left idle, a connection is checked before use: those the server closed meanwhile (a database restart)
     // are replaced and the queries work.
