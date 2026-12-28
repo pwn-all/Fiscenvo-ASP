@@ -113,6 +113,8 @@ pub struct AppState {
     /// document in hand while it waits for the access point to answer that very one.
     pub room: Arc<tokio::sync::Semaphore>,
     pub unpacked: Arc<tokio::sync::Semaphore>,
+    /// Held by the job that waits for its turn there (`jobs::room`).
+    pub line: Arc<tokio::sync::Mutex<()>>,
     /// Set on a shutdown signal: readiness fails so load balancers stop sending requests.
     pub draining: Arc<std::sync::atomic::AtomicBool>,
     /// Our SPID (scheme 0242 value): MLS sender/receiver and TDD reporter's representative.
@@ -265,7 +267,7 @@ pub async fn migrate_with(pool: &PgPool, target: Option<i64>, wait: std::time::D
         None => MIGRATOR.run(&mut *conn).await,
     };
     let ran = match ran {
-        Ok(()) if target.is_none_or(|v| v >= 46) => backfill_pasr_batched(&mut conn).await,
+        Ok(()) if target.is_none_or(|v| v >= 49) => backfill_pasr_batched(&mut conn).await,
         Ok(()) => Ok(()),
         Err(x) => Err(e(&x)),
     };
@@ -341,7 +343,8 @@ async fn backfill_pasr_batched(conn: &mut sqlx::PgConnection) -> Result<(), Stri
                     AND NOT d.sandbox
                     AND d.mls_sent_at IS NULL
                     AND NOT EXISTS (SELECT 1 FROM jobs oj WHERE oj.kind = 'mls' AND oj.ref_id = d.id AND oj.done_at IS NULL)
-                    AND coalesce(pa.accepted_at, j.done_at, jh.done_at) IS NOT NULL
+                    AND (pa.accepted_at IS NOT NULL
+                         OR d.mls_ended_at IS NULL AND coalesce(j.done_at, jh.done_at) IS NOT NULL)
                   LIMIT 5000
              )
              UPDATE documents d
@@ -653,16 +656,32 @@ impl AppState {
         task.await.map_err(|e| format!("validation task: {e}"))
     }
 
-    /// Room for a stored document of `bytes` (None: unknown), which takes several times that while it is opened, sent, reported
-    /// or handed out: a process has so many of them in hand at once (`Config::documents_in_hand`), small ones not counted.
-    /// None: not now.
-    pub fn room(&self, bytes: Option<i32>) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        self.room.clone().try_acquire_many_owned(self.share(bytes.unwrap_or(0) as usize)).ok()
+    /// Room for a stored document of `bytes` ([`AppState::size_of`]), which takes several times that while it is
+    /// opened, sent, reported or handed out: a process has so many of them in hand at once
+    /// (`Config::documents_in_hand`), small ones not counted. None: not now.
+    pub fn room(&self, bytes: usize) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.room.clone().try_acquire_many_owned(self.share(bytes)).ok()
     }
 
-    /// The same, once there is some.
-    pub async fn wait_for_room(&self, bytes: Option<i32>) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        self.room.clone().acquire_many_owned(self.share(bytes.unwrap_or(0) as usize)).await.ok()
+    /// The same, once there is some. Whoever waits is served in turn, before anybody who asks for [`AppState::room`].
+    pub async fn wait_for_room(&self, bytes: usize) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.room.clone().acquire_many_owned(self.share(bytes)).await.ok()
+    }
+
+    /// The size of a stored document, whose row says `bytes`. That of one which release 2.0.1 has stored, or stores
+    /// while the services are rolled, says nothing: then as much as lies in the row or in the object store. One of
+    /// which nobody can tell counts as larger than all.
+    pub async fn size_of(&self, id: uuid::Uuid, bytes: Option<i32>) -> usize {
+        if let Some(bytes) = bytes {
+            return bytes as usize;
+        }
+        let sql =
+            concat!("SELECT ", blob::unless_large!("payload"), ", octet_length(payload) FROM documents WHERE id = $1");
+        let stored: Result<(Vec<u8>, i32), _> = sqlx::query_as(sql).bind(id).fetch_one(&self.db).await;
+        match stored {
+            Ok((column, bytes)) => self.blobs.size(&column, bytes as usize).await.unwrap_or(usize::MAX),
+            Err(_) => usize::MAX,
+        }
     }
 
     /// The same for a received document, which is about to be unpacked.
@@ -843,6 +862,7 @@ impl AppState {
             )),
             room: Arc::new(tokio::sync::Semaphore::new(cfg.documents_in_hand())),
             unpacked: Arc::new(tokio::sync::Semaphore::new(cfg.documents_in_hand())),
+            line: Default::default(),
             vault: crypto::Vault::new(cfg.archive_keys.clone()),
             blobs: blob::Blobs::new(&cfg.cluster.blob_store, cfg.http_timeout),
             http: net::Peppol::new(net::client(cfg.allow_private_network, cfg.http_timeout)),
@@ -1005,10 +1025,10 @@ pub struct Account(pub Arc<str>);
 ///   slow sender holds only what it has sent) and given back when the handler is done; a request that finds
 ///   them used up gets 503;
 /// * as many bytes of answers over 64 KiB (`server::ANSWER_PIECE`, static `Shared` ones aside) waiting for their
-///   peers, held until each has been taken: an idle account (`Account`) may take one answer up to the listener
-///   budget, and further concurrent answers stay within one quarter per account; one that does not fit gets
-///   503 when it is `Repeatable` (or answers a GET or HEAD), and otherwise keeps its request slot until it has
-///   been sent;
+///   peers, held until each has been taken: an idle account (`Account`) may take one answer of any size (of those
+///   larger than the budget there is one at a time), and further concurrent answers stay within one quarter per
+///   account; one that does not fit gets 503 when it is `Repeatable` (or answers a GET or HEAD), and otherwise keeps
+///   its request slot until it has been sent;
 /// * each request within REQUEST_TIMEOUT_SECS, body upload included (a slow sender is cut off), else 408; so is a body that
 ///   the listener has given up for arriving too slowly (`server::MinRate`).
 ///

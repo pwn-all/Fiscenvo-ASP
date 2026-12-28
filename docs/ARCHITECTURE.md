@@ -123,7 +123,8 @@ It implements no cryptographic primitive and no certificate arithmetic; those co
   authentication), and as many bytes of answers over 64 KiB waiting for their readers (an account's first answer whatever
   its size, more of them within a quarter; held until taken: handed to the connection 64 KiB at a time); as many bytes of
   stored documents that a process has in hand to send, report, export or hand out (`AppState::room`; without room a job comes back
-  some seconds later, a reader gets `503`, an export waits; once a message is built and on its way it takes a quarter, so that a
+  some seconds later, and one that is older than a minute stands in line, so that smaller ones do not pass it over; a reader gets
+  `503`, an export waits; once a message is built and on its way it takes a quarter, so that a
   receiver that hangs does not hold up what goes to others), and of received ones from before they are unpacked until they are
   answered (the next ones wait: a message of one megabyte may unpack to a hundred), documents up to 64 KiB not counted; oversized
   bodies drained outside the request slots
@@ -731,10 +732,10 @@ row (an interrupted purge finishes on its next run); `fiscenvo-asp migrate` crea
   acknowledged) uses the primary, the SMP asks it before it says that a participant is not here, and so
   does the monthly Peppol Reporting (a lagging replica would miss the month's last transmissions; the month is
   counted, grouped by the database, two hours into the next month by the database's clock).
-* **Service levels** (`asp::levels`): the times that they are measured from stand on the document (migration 0049), written by the
-  statements that change it anyway, so that no message costs a write more; only a receipt that took too long is written down
-  afterwards. The report reads the month through the index on client and time, a day per statement: a longer one would keep the
-  primary from cleaning up behind its queue, and a replica would cancel it.
+* **Service levels** (`asp::levels`): the times that they are measured from stand on the document (migration 0049) and on each of its
+  reports (0054), written by the statements that change them anyway, so that no message costs a write more; only a receipt that took too
+  long is written down afterwards. The report reads the month through the index on client and time, a day per statement: a longer one
+  would keep the primary from cleaning up behind its queue, and a replica would cancel it.
 * **Hot queries are indexed**: the claim (`jobs (priority, client_id, run_at) WHERE done_at IS NULL`), job lookups
   by object and by whom they wait for, open-job uniqueness, finished-job purge; documents by client, idempotency key,
   invoice UUID and number, SBDH and TDD instance ids, retention date; events by document; duplicate markers by (peer, MessageId); transmissions by

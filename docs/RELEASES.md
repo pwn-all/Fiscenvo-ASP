@@ -177,7 +177,8 @@ What is new:
 - **The Peppol Testbed:** `testbed-send` (test stage only) sends the files that the Testbed hands out as they are and keeps the evidence;
   [TESTBED.md](TESTBED.md) leads through every test case, and names the MLS suite that is due by 28 February 2027.
 - **Large documents.** An invoice of 10 MB is taken also when it is indented (a million XML nodes, attributes included; it was 500 000), and
-  many at once no longer take down a service: each handles as many as it has memory for, the others wait or are answered `503`.
+  many at once no longer take down a service: each handles as many as it has memory for, the others wait or are answered `503`. Evidence
+  (`part=all`) larger than `MAX_BODY_BYTES_IN_FLIGHT` got `503` each time, and is handed out now.
 - **Whom to call.** Our SMP's entries name `AP_CONTACT_URL`; it was the AS4 address.
 - A production service names at its start each setting that is below what Peppol asks for. The defaults have not changed.
 

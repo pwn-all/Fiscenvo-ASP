@@ -1,7 +1,8 @@
 //! The service levels of a month (`fiscenvo-asp service-report <YYYY-MM>`): what Peppol and the authorities of the UAE, Oman
 //! and Slovakia ask of an access point by the clock, how many messages that applied to, how many kept it, and which did not.
 //!
-//! The times are kept with the document as they happen (migration 0049), so one pass over the month's documents answers.
+//! The times are kept with the document and its reports as they happen (migrations 0049 and 0054), so one pass over the
+//! month's documents answers.
 //! The sources: Peppol Network Policy 1.0.0, 4.2 and 4.3, with the Service Provider Operational Guideline on MLS 1.0.0, 5.4 and
 //! 7; Peppol Service Level Requirements 1.0.1, 6 and 7; the authority requirements of the UAE (2025.06.10, annexure) and of
 //! Oman (annex A); the Slovak solution architecture 1.2.2, appendix C.
@@ -12,7 +13,6 @@ use sqlx::{ConnectOptions, PgPool};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::jobs::open_job;
 use crate::{AppState, rfc3339};
 
 pub struct Level {
@@ -28,8 +28,8 @@ pub struct Level {
     legs: &'static [Leg],
 }
 
-/// Messages that a level applies to, and from when to when they are measured: SQL about a document (`d`) or about each report
-/// to a tax authority about it (`a`).
+/// Messages that a level applies to, and from when to when they are measured: SQL about a document (`d`), about each of
+/// the rows that `each` makes of it, or about each report to a tax authority about it (`a`).
 struct Leg {
     whose: &'static str,
     applies: &'static str,
@@ -39,6 +39,7 @@ struct Leg {
     /// NULL: not yet. That counts, as not kept, once the time is over.
     to: &'static str,
     access_point: &'static str,
+    each: &'static str,
     of_report: bool,
 }
 
@@ -46,22 +47,30 @@ const RECEIVED: &str = "d.direction = 'inbound'";
 const SENT: &str = "d.direction = 'outbound'";
 const NEVER: &str = "NULL::timestamptz";
 
-/// "The reference point for timing milestone M2 MUST be the first sending attempt" (guideline, 5.4): also where nothing has
-/// gone out yet, as nobody could find the address.
-const MLS_TRIED: &str = concat!(
-    "coalesce(d.mls_tried_at, d.mls_sent_at, (SELECT first_attempt_at FROM jobs WHERE kind = 'mls' AND ref_id = d.id AND ",
-    open_job!(),
-    "))"
-);
+/// What a release before 2.1 has stored lacks some of its times, whoever sends or reports it since.
+const MEASURED: &str = "d.envelope_bytes IS NOT NULL";
+
+/// M2 is the AS4 timestamp of our status message, of "the first sending attempt" (guideline, 7.2 and 5.4). None as long
+/// as nothing has gone out, for want of an address perhaps. (A worker of the release before keeps only the receipt's
+/// time.)
+const MLS_TRIED: &str = "coalesce(d.mls_tried_at, d.mls_sent_at)";
+
+/// Also once the operator has ended it: it was due.
+macro_rules! mls_was_required {
+    () => {
+        "(d.mls_required OR d.mls_ended_at IS NOT NULL)"
+    };
+}
 
 /// Our status message about a received document.
 const OUR_MLS: Leg = Leg {
     whose: RECEIVED,
-    applies: "d.mls_required",
+    applies: mls_was_required!(),
     from: "d.as4_timestamp",
     tried: MLS_TRIED,
     to: "d.mls_sent_at",
     access_point: "d.peer_ap",
+    each: "",
     of_report: false,
 };
 /// The receiver's about a document of ours.
@@ -69,7 +78,7 @@ const THEIR_MLS: Leg = Leg { whose: SENT, tried: NEVER, to: "d.mls_received_at",
 /// Corner 5's about a report.
 const C5_MLS: Leg = Leg {
     whose: "true",
-    from: "a.dispatched_at",
+    from: "a.as4_timestamp",
     tried: NEVER,
     to: "a.mls_at",
     access_point: "a.peer_ap",
@@ -95,12 +104,16 @@ const TESTBED: &str = "Slovak solution architecture 1.2.2, appendix C (the testb
 pub static LEVELS: [Level; 12] = [
     Level {
         name: "mls-sent",
-        what: "Our status message is first tried within 20 minutes after the document's AS4 timestamp (below 10 MB)",
+        what: "Our status message first goes out within 20 minutes after the document's AS4 timestamp (below 10 MB)",
         source: "Peppol Network Policy 1.0.0, SLR MLS-1",
         within: 20 * 60,
         target: 995,
         national: false,
-        legs: &[Leg { applies: "d.mls_required AND d.envelope_bytes < 10000000", to: MLS_TRIED, ..OUR_MLS }],
+        legs: &[Leg {
+            applies: concat!(mls_was_required!(), " AND d.envelope_bytes < 10000000"),
+            to: MLS_TRIED,
+            ..OUR_MLS
+        }],
     },
     Level {
         name: "mls-received",
@@ -111,7 +124,7 @@ pub static LEVELS: [Level; 12] = [
         national: false,
         legs: &[
             Leg { applies: "d.mls_received_at IS NOT NULL AND d.envelope_bytes < 10000000", ..THEIR_MLS },
-            Leg { applies: "a.mls_at IS NOT NULL AND coalesce(d.envelope_bytes, 0) < 10000000", ..C5_MLS },
+            Leg { applies: "a.mls_at IS NOT NULL AND a.envelope_bytes < 10000000", ..C5_MLS },
         ],
     },
     Level {
@@ -122,7 +135,7 @@ pub static LEVELS: [Level; 12] = [
         target: 1000,
         national: false,
         legs: &[Leg {
-            applies: "d.envelope_bytes IS NOT NULL AND NOT starts_with(d.peer_ap, 'edelivery:')",
+            applies: "NOT starts_with(d.peer_ap, 'edelivery:')",
             from: "d.created_at",
             tried: NEVER,
             to: "d.created_at + make_interval(secs => coalesce(d.receipt_ms, 0) / 1000.0)",
@@ -138,14 +151,25 @@ pub static LEVELS: [Level; 12] = [
         national: false,
         // One that has failed without a delay was refused at once, or given up by its client (`rejected`: a correction
         // has taken its place since).
-        legs: &[Leg {
-            applies: "NOT d.report_only AND NOT starts_with(coalesce(d.peer_ap, ''), 'edelivery:')
-                      AND (d.delayed_at IS NOT NULL OR d.state NOT IN ('failed', 'rejected'))
-                      AND coalesce(least(d.sent_at, d.mls_received_at), 'infinity') > d.send_tried_at + interval '10 minutes'",
-            from: "d.send_tried_at",
-            to: "d.delayed_at",
-            ..THEIR_MLS
-        }],
+        legs: &[
+            Leg {
+                applies: "NOT d.report_only AND NOT starts_with(coalesce(d.peer_ap, ''), 'edelivery:')
+                          AND (d.delayed_at IS NOT NULL OR d.state NOT IN ('failed', 'rejected'))
+                          AND coalesce(least(d.sent_at, d.mls_received_at), 'infinity')
+                              > d.send_tried_at + interval '10 minutes'",
+                from: "d.send_tried_at",
+                to: "d.delayed_at",
+                ..THEIR_MLS
+            },
+            // The sendings before the operator had it sent again.
+            Leg {
+                each: "FROM generate_series(1, cardinality(d.sendings), 2) i",
+                applies: "d.sendings IS NOT NULL AND NOT starts_with(coalesce(d.peer_ap, ''), 'edelivery:')",
+                from: "d.sendings[i]",
+                to: "d.sendings[i + 1]",
+                ..THEIR_MLS
+            },
+        ],
     },
     Level {
         name: "ae-mls-sent",
@@ -259,8 +283,8 @@ pub fn statement() -> String {
         legs.filter(|(_, leg)| leg.of_report == of_report)
             .map(|(level, l)| {
                 format!(
-                    "UNION ALL SELECT '{}', {}, {}, {}, {}, {} WHERE {} AND {}\n",
-                    level.name, l.from, l.tried, l.to, level.within, l.access_point, l.whose, l.applies
+                    "UNION ALL SELECT '{}', {}, {}, {}, {}, {} {} WHERE {MEASURED} AND {} AND {}\n",
+                    level.name, l.from, l.tried, l.to, level.within, l.access_point, l.each, l.whose, l.applies
                 )
             })
             .collect()
@@ -273,7 +297,8 @@ pub fn statement() -> String {
                 SELECT l.*, (l.done - l.start <= make_interval(secs => l.within)) IS TRUE AS kept
                   FROM (SELECT 'documents', d.created_at, {NEVER}, d.created_at, 0, d.peer_ap
                         UNION ALL SELECT 'unmeasured', d.created_at, {NEVER}, d.created_at, 0, d.peer_ap
-                         WHERE d.as4_timestamp IS NULL AND coalesce(d.sent_at, d.mls_sent_at) IS NOT NULL
+                         WHERE NOT {MEASURED}
+                            OR d.as4_timestamp IS NULL AND coalesce(d.sent_at, d.mls_sent_at) IS NOT NULL
                         {}
                         UNION ALL SELECT r.* FROM tdd_attempts a CROSS JOIN LATERAL (
                             SELECT '', {NEVER}, {NEVER}, {NEVER}, 0, '' WHERE false {}) r
@@ -304,7 +329,7 @@ pub struct Report {
     period: String,
     as_of: OffsetDateTime,
     documents: i64,
-    /// Exchanged by an older release, or with a timestamp that is none.
+    /// Stored or exchanged by an older release, or with a timestamp that is none.
     unmeasured: i64,
     /// Each with the messages that kept it, and those that did not.
     levels: Vec<(&'static Level, i64, Vec<Row>)>,

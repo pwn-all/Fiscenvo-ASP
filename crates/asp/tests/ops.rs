@@ -251,6 +251,18 @@ async fn status_watches_the_workers_the_certificates_and_the_end_users_too() {
         let row = row(&all["waiting"]["rows"], "what", kind);
         assert!(row["reason"].as_str().unwrap().contains(reason), "{row}");
     }
+    // Two providers whose certificates have lapsed: somebody has to talk to both.
+    exec(
+        &w.env,
+        "INSERT INTO jobs (kind, ref_id, max_attempts, run_at, waits_for, last_error)
+         SELECT 'send', gen_random_uuid(), 9, now() + interval '1 hour', 'certificate', name || ' expired'
+           FROM unnest(ARRAY['POP000333', 'POP000444']) name",
+    )
+    .await;
+    let rows = &status(st).await.0["waiting"]["rows"];
+    for expired in ["POP000333 expired", "POP000444 expired"] {
+        assert_eq!(row(rows, "reason", expired)["who"], "certificate");
+    }
     // A webhook that its client does not take is given up without a document.
     exec(
         &w.env,
@@ -701,6 +713,42 @@ async fn a_status_message_is_listed_sent_at_once_or_ended() {
     assert_eq!(audited, [("document.retry".into(), 3), ("mls.end".into(), 1), ("mls.send".into(), 3)]);
     let of_client = format!("SELECT count(*) FROM audit_log WHERE action LIKE 'mls.%' AND client_id = '{}'", w.client);
     assert_eq!(w.env.count(&of_client).await, 4, "whose document it was");
+}
+
+/// One person sends the messages to an access point again while another one ends one of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_status_message_that_was_ended_does_not_go_out_any_more() {
+    let w = need_db!(world("ops_mls_ended").await);
+    let db = &w.env.st.db;
+    w.peers[0].refuse.store(true, Relaxed);
+    let (first, second) = (w.received(1).await.0, w.received(2).await.0);
+    w.attempt().await;
+    w.peers[0].refuse.store(false, Relaxed);
+    exec(&w.env, "UPDATE documents SET created_at = created_at - interval '1 hour'").await;
+    // The first command has chosen both, and waits for the first document.
+    let mut held = db.begin().await.unwrap();
+    let hold = sqlx::query_scalar("SELECT pg_backend_pid() FROM documents WHERE id = $1::uuid FOR UPDATE").bind(&first);
+    let pid: i32 = hold.fetch_one(&mut *held).await.unwrap();
+    let st = w.env.st.clone();
+    let sending =
+        tokio::spawn(async move { ops::cli(&st, "mls-send", &["POP000333".into(), "--json".into()], "Ann").await });
+    let waits = format!("SELECT count(*) FROM pg_stat_activity WHERE {pid} = ANY (pg_blocking_pids(pid))");
+    while w.env.count(&waits).await == 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    ask(&w.env, "mls-end", &[&second, "they do not want it"]).await;
+    held.commit().await.unwrap();
+    let sent: Value = serde_json::from_str(&sending.await.unwrap().unwrap()).unwrap();
+    assert_eq!(sent, json!({ "queued": [first] }));
+    // Nor by a job that was queued at the same moment. It just ends, and `migrate` does not take that for a sending.
+    pipeline::enqueue(&w.env.st, pipeline::JOB_MLS, second.parse().unwrap(), 0).await.unwrap();
+    let open = "SELECT count(*) FROM jobs WHERE kind = 'mls' AND done_at IS NULL";
+    w.env.until("both jobs over", async || w.env.count(open).await == 0).await;
+    let answers = |sbds: &Vec<String>| sbds.iter().filter(|sbd| sbd.contains("ApplicationResponse")).count();
+    assert_eq!(answers(&w.peers[0].received.lock().unwrap()), 1);
+    migrate("ops_mls_ended", None).await;
+    let sent = "SELECT count(*) FROM documents WHERE mls_sent_at IS NOT NULL";
+    assert_eq!(w.env.count(sent).await, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
