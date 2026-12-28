@@ -122,12 +122,12 @@ sale that the buyer never got:
   names it, if your service provider takes it): then the sale is only reported, and you give the buyer the document yourself. `GET /v1/lookup` asks beforehand.
   `422 receiver_unreachable` is another matter: the buyer is registered for the document, but with an entry that cannot be used.
   Their provider has to mend it; submit the document again then. (A certificate in that entry that has expired or was revoked is no
-  reason to refuse the document: it waits for the new one.) In
+  reason to refuse the document: it is tried for three days, as when their access point does not answer.) In
   Slovakia the buyer's own identifier stays, and the document is only reported ([below](#oman-and-slovakia-reports-and-corrections)).
 * **The buyer's access point does not answer.** The document is tried for three days (`state` `validated`, `fta_state` as the
   authority has answered), then it is `failed` and its report is withdrawn (`fta_state` `withdrawn`, or `not_required` when the
-  authority has none; in Slovakia it stands until you decide). The operator can send it again: with a new report, under the same
-  number.
+  authority has none; in Slovakia it stands until you decide). The operator can send it again, under the same
+  number: with a new report, or its first one when that has not been withdrawn yet.
 * **You do not want to wait, or not have it sent any more:** `POST /v1/documents/{id}/cancel` with a `reason`, also when it is
   `failed` already. Nobody can send it again then, and its report is withdrawn: do that before you invoice the same sale anew.
   Between two companies in the UAE that also goes for a document whose receiver signed for it and has not said what became of it by
@@ -231,7 +231,8 @@ what it waits for.
 Documents for your participants arrive with `direction` `inbound`. Poll
 `GET /v1/documents?direction=inbound&acknowledged=false`, or wait for the `document.received` webhook. Fetch the
 UBL, then `POST /v1/documents/{id}/acknowledge`: the sender's access point then gets the MLS `AP` ("delivered, and
-the receiver has it"). Without an acknowledgement it gets `AB` after 5 minutes (`MLS_GRACE_SECONDS`, default `300` s).
+the receiver has it"). Without an acknowledgement it gets `AB` after 5 minutes (`MLS_GRACE_SECONDS`, default `300` s), and one that
+comes later changes nothing about that.
 The sender of a document of another specification than PINT AE gets neither unless it asked for them.
 
 A sender can send the same document twice, each time in a new envelope: that is a valid transmission in Peppol, so you get both.

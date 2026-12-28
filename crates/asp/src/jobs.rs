@@ -692,13 +692,13 @@ async fn not_arrived(st: &AppState, job: &Job, (first, attempts): (time::OffsetD
     if !matches!(job.kind.as_str(), "mls" | "report" | "report_withdraw" | "iras") {
         return;
     }
-    // (An MLS has no id yet as long as its receiver was not found. The document may be back at an earlier attempt by now:
-    // `pipeline::settled_in`.)
+    // (An MLS has no id yet as long as its receiver was not found, a report none before it is stored. The document may show an
+    // earlier attempt by now: `pipeline::settled_in`.)
     let ids: Result<(String, Option<String>, Option<String>), sqlx::Error> = sqlx::query_as(
         "SELECT sbdh_instance_id,
                 CASE $2 WHEN 'mls' THEN mls_instance_id
                         ELSE (SELECT instance_id FROM tdd_attempts a WHERE a.document_id = d.id AND (a.kind = 'W') = ($2 = 'report_withdraw')
-                               ORDER BY attempt_no DESC LIMIT 1) END,
+                                 AND a.attempt_no = CASE $2 WHEN 'report_withdraw' THEN d.tdd_withdraw_attempt ELSE d.tdd_attempt END) END,
                 CASE $2 WHEN 'mls' THEN peer_ap END
            FROM documents d WHERE id = $1",
     )
@@ -1688,7 +1688,7 @@ async fn still_owed(st: &AppState, job: &Job) -> Result<(), Outcome> {
     undone.await.map_err(db)
 }
 
-const ANSWERED_BEFORE: &str = "the tax authority has answered an earlier attempt at this report";
+pub(crate) const ANSWERED_BEFORE: &str = "the tax authority has answered an earlier attempt at this report";
 
 /// The end of a report that does not go out (any more). When corner 5 has answered an earlier attempt at it the document says so
 /// already (`ap::on_mls`), unless release 2.0.0 took that answer.
@@ -2126,6 +2126,9 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
     }
 }
 
+const REFUSED_TOO: &str =
+    "the document did not reach its receiver, and corner 5 has refused its Tax Data Document; nothing to withdraw";
+
 /// What corner 5 may have of a document's present report and of its withdrawal, as far as we know.
 #[derive(sqlx::FromRow)]
 struct AtCorner5 {
@@ -2153,9 +2156,7 @@ impl AtCorner5 {
         } else if self.withdrawn || self.taken_back {
             Some("corner 5 has taken it back already")
         } else if self.refused {
-            Some(
-                "the document did not reach its receiver, and corner 5 has refused its Tax Data Document; nothing to withdraw",
-            )
+            Some(REFUSED_TOO)
         } else if !self.sent {
             Some("the document did not reach its receiver, and no Tax Data Document had gone out; nothing to withdraw")
         } else {
@@ -2199,6 +2200,25 @@ async fn at_corner_5(conn: &mut Conn, id: Uuid) -> Result<AtCorner5, sqlx::Error
     .bind(corner5::of(&sender).is_some_and(|a| a.withdraws_refused))
     .fetch_one(conn)
     .await
+}
+
+async fn not_required_in(conn: &mut Conn, st: &AppState, id: Uuid, why: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE documents SET tdd_withdraw_requested_at = NULL WHERE id = $1")
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    transition_in(conn, st, id, None, Some("not_required"), Some(why)).await
+}
+
+/// Corner 5 has refused the report after its withdrawal had gone out, or that too: there is nothing to take back, whatever it says to
+/// the withdrawal, and if it never says anything (UAE SA 1.0.5, table 16.3 row 6). An open job of the withdrawal finds that
+/// out itself.
+pub(crate) async fn nothing_left_in(conn: &mut Conn, st: &AppState, id: Uuid) -> Result<(), sqlx::Error> {
+    let c5 = at_corner_5(conn, id).await?;
+    if !c5.refused || c5.withdrawn || c5.taken_back || pipeline::withdrawal_in_hand(conn, id).await? {
+        return Ok(());
+    }
+    not_required_in(conn, st, id, REFUSED_TOO).await
 }
 
 /// Sends a Withdraw Tax Data Document (`TDT-006 = "W"`) to corner 5 after C3 rejects an outbound document via
@@ -2287,11 +2307,7 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
             pipeline::withdrawal_settled_in(&mut tx, id).await?;
             pipeline::transition_in(&mut tx, st, id, None, Some("withdrawn"), Some(why)).await?;
         } else {
-            sqlx::query("UPDATE documents SET tdd_withdraw_requested_at = NULL WHERE id = $1")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-            pipeline::transition_in(&mut tx, st, id, None, Some("not_required"), Some(why)).await?;
+            not_required_in(&mut tx, st, id, why).await?;
         }
         pipeline::arrived_after_all_in(&mut tx, st, id).await?;
         tx.commit().await?;
@@ -2586,6 +2602,7 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
             }
         }
         // Corner 5 may have answered before this.
+        nothing_left_in(&mut tx, st, id).await?;
         pipeline::arrived_after_all_in(&mut tx, st, id).await?;
         committing = true;
         tx.commit().await

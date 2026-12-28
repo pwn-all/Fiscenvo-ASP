@@ -378,8 +378,8 @@ step 2: put both pairs in place and add the two settings to `asp.env`, then rest
   own also for your address `0242:<SPID>`, to which the status messages come, and which `GET /v1/lookup` does not show. (The command
   leaves out Omani participants that are `failed`, `deleting` or `delete_failed`. One that is still published there keeps the old
   certificate, so have it registered or removed before step 3.) Now look:
-  `GET /v1/lookup` for one of your participants, of each country with an SMP of its own too, shows the new certificate
-  (`certificate.not_after`; an answer is kept for ten minutes, `SMP_LOOKUP_CACHE_SECS`),
+  `GET /v1/lookup` for one of your participants, of each country with an SMP of its own too (with their `specification`), shows the
+  new certificate (`certificate.not_after`; an answer is kept for ten minutes, `SMP_LOOKUP_CACHE_SECS`),
   `asp_certificate_expiry_seconds{certificate="ap"}` has gone up everywhere, and a test document that you send arrives. If
   anything is wrong, go back to the settings of step 1: they open both as well.
 * **Step 3 when nobody uses the old one any more**: `sum(increase(asp_as4_inbound_second_certificate_total[1d]))` has been 0 for
@@ -711,8 +711,9 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   via MLS `RE`, or it cannot be delivered for good (its receiver has not answered for three days, or refuses the message),
   after its TDD was already submitted or dispatched, a Withdraw TDD (`TDT-006=W`; in Oman `D`) is queued automatically
   (`fta_state = withdrawn` once C5 confirms); none when C5 has refused the TDD, and so has nothing to withdraw (`not_required`). One
-  that was only not delivered can be sent again with `document-retry` once that is over, with a new report; the command says so
-  when it is too early, and not after its issuer has cancelled it. When C5 has refused the withdrawal of such a document, the
+  that was only not delivered can be sent again with `document-retry`: at once while the withdrawal has not gone out, which is then
+  dropped and the first report stands, or with a new report once the withdrawal is over; the command says so when it is too early,
+  and nobody can send the document after its issuer has cancelled it. When C5 has refused the withdrawal of such a document, the
   command sends the document too, as its first report still stands; is it to be given up instead, let its issuer cancel it first, and
   the command sends the withdrawal again. A Slovak report stands until the client corrects or cancels the
   document, or you send it again

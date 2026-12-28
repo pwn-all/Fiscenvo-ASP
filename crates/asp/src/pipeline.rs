@@ -843,7 +843,7 @@ pub(crate) async fn arrived_after_all_in(conn: &mut Conn, st: &AppState, id: Uui
 }
 
 /// Whether the job of a document's withdrawal is open.
-async fn withdrawal_in_hand(conn: &mut Conn, id: Uuid) -> Result<bool, sqlx::Error> {
+pub(crate) async fn withdrawal_in_hand(conn: &mut Conn, id: Uuid) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM jobs WHERE ref_id = $1 AND kind = 'report_withdraw' AND done_at IS NULL)",
     )

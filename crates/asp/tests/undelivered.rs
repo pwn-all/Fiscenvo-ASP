@@ -1154,6 +1154,54 @@ async fn a_late_refusal_counts_when_the_repeat_never_got_there() {
     }
 }
 
+/// Its receiver refuses the document, corner 5's answer to the report is overdue, and so the withdrawal goes out; then corner 5
+/// refuses the report. There is nothing to take back, whether it answers the withdrawal before, after or never, and the number of an
+/// Omani document is free again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_refusal_of_the_report_ends_its_withdrawal() {
+    let w = need_db!(world("und_moot").await);
+    for (country, n, on_its_way, word) in [
+        ("OM", 1, false, None),
+        ("OM", 2, true, None),
+        ("AE", 1, false, Some((Code::Rejected, true))),
+        ("AE", 2, false, Some((Code::Rejected, false))),
+    ] {
+        w.verdict(None);
+        let id = w.accepted(&document(country, n)).await;
+        w.reaches(&id, "sent", "reported").await;
+        let report = w.instance(&id, "tdd_instance_id").await;
+        let overdue = "UPDATE tdd_attempts SET dispatched_at = now() - interval '1 hour', sent_at = now() - interval '1 hour' WHERE document_id = $1";
+        w.sql(overdue, &id).await;
+        w.receiver_says(&id, Code::Rejected).await;
+        if on_its_way {
+            w.env.c5.delay_ms.store(1500, Relaxed);
+            let worker = w.worker();
+            let there = "SELECT count(*) FROM documents WHERE tdd_withdraw_peer_ap IS NOT NULL AND tdd_withdraw_receipt IS NULL";
+            while w.env.count(there).await == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            w.say(&report, &w.env.c5, Code::Rejected).await;
+            worker.await.unwrap();
+            w.env.c5.delay_ms.store(0, Relaxed);
+        } else {
+            w.env.until("the withdrawal is there", async || w.reported(&id).await.0.len() == 2).await;
+            if let Some((code, true)) = word {
+                w.answer(&id, "tdd_withdraw_instance_id", &w.env.c5, code).await;
+            }
+            w.say(&report, &w.env.c5, Code::Rejected).await;
+            if let Some((code, false)) = word {
+                w.answer(&id, "tdd_withdraw_instance_id", &w.env.c5, code).await;
+            }
+        }
+        let d = w.env.doc(&w.key, &id).await;
+        assert_eq!((d["state"].as_str(), d["fta_state"].as_str()), (Some("failed"), Some("not_required")), "{d}");
+        assert_eq!(w.reported(&id).await.0, if country == "OM" { "SD" } else { "SW" });
+        if country == "OM" {
+            w.accepted(&document(country, n)).await;
+        }
+    }
+}
+
 /// Release 2.0.0 wrote it down only with the attempt when corner 5 accepted an earlier one than the one that it had refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_answer_that_the_release_before_left_aside_counts() {
@@ -1171,6 +1219,15 @@ async fn an_answer_that_the_release_before_left_aside_counts() {
     w.reaches(&id, "sent", "accepted").await;
     w.has_evidence(&id, "tdd", &first).await;
     assert_eq!(w.reported(&id).await.0, "SS");
+
+    // Corner 5 refuses the later one only now.
+    let id = w.accepted(&document("AE", 3)).await;
+    w.reaches(&id, "sent", "reported").await;
+    w.retry_unanswered(&id).await.unwrap();
+    w.reaches(&id, "sent", "reported").await;
+    w.sql("UPDATE tdd_attempts SET mls_code = 'AP' WHERE document_id = $1 AND attempt_no = 0", &id).await;
+    w.answer(&id, "tdd_instance_id", &w.env.c5, Code::Rejected).await;
+    assert_eq!(w.env.doc(&w.key, &id).await["fta_state"], "accepted");
 
     // The same of a withdrawal.
     w.verdict(Some(Code::Accepted));

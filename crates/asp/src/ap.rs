@@ -677,6 +677,7 @@ async fn on_mls(
                                         .await
                                         .map_err(db)?;
                                     }
+                                    crate::jobs::nothing_left_in(&mut tx, st, id).await.map_err(db)?;
                                     pipeline::arrived_after_all_in(&mut tx, st, id).await.map_err(db)?;
                                 }
                             }
@@ -686,7 +687,8 @@ async fn on_mls(
                         // (A document from before migration 0030 has no attempts.)
                         let answer = pipeline::settled_in(&mut tx, id).await.map_err(db)?;
                         let present = attempt_row.as_ref().is_none_or(|a| a.1 != "W" && a.4 == tdd_report_no);
-                        let counts = present && answer.map_or(about_current_tdd, |code| (code != "RE") == accepted);
+                        let counts =
+                            present && answer.as_deref().map_or(about_current_tdd, |code| (code != "RE") == accepted);
                         let withdraw_active =
                             tdd_withdraw_instance_id.is_some() || (direction == pipeline::OUTBOUND && cur_mls_rejected);
                         if withdraw_active {
@@ -745,6 +747,9 @@ async fn on_mls(
                                     {
                                         pipeline::request_withdrawal_in(&mut tx, st, id).await.map_err(db)?;
                                     }
+                                } else if counts {
+                                    crate::jobs::nothing_left_in(&mut tx, st, id).await.map_err(db)?;
+                                    pipeline::arrived_after_all_in(&mut tx, st, id).await.map_err(db)?;
                                 }
                             }
                         } else if counts {
@@ -752,6 +757,12 @@ async fn on_mls(
                         } else {
                             let note = format!("Late C5 {detail} for superseded Tax Data Document attempt ignored");
                             pipeline::record_event_in(&mut tx, st, id, "note", Some(&note)).await.map_err(db)?;
+                            // The one that counts may be from release 2.0.0, which left it aside.
+                            if let Some(code) = answer.filter(|_| present) {
+                                pipeline::answered_in(&mut tx, st, id, &code, crate::jobs::ANSWERED_BEFORE)
+                                    .await
+                                    .map_err(db)?;
+                            }
                         }
                     }
                 }
