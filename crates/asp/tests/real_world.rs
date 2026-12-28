@@ -1575,6 +1575,8 @@ async fn rw31_monthly_report_checkpoints_bind_receiver_and_fence_lease() {
         traceparent: None,
         waits_for: None,
         first_attempt: time::OffsetDateTime::now_utc(),
+        age: 0.0,
+        in_line: Default::default(),
         sandbox: false,
     };
     *ra.script.lock().unwrap() = [Reply::Receipt, Reply::Gateway].into();

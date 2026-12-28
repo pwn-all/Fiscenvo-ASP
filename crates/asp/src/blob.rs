@@ -40,15 +40,28 @@ macro_rules! unless_large {
 }
 pub(crate) use unless_large;
 
-/// What [`unless_large`] gave for the `field` of a document, or what it left out.
-pub async fn whole<'a>(db: &sqlx::PgPool, id: Uuid, field: &str, column: &'a [u8]) -> sqlx::Result<Cow<'a, [u8]>> {
-    let sql = match field {
-        "payload" if column.is_empty() => "SELECT payload FROM documents WHERE id = $1",
-        "tdd" if column.is_empty() => "SELECT tdd FROM documents WHERE id = $1",
-        "tdd_withdraw" if column.is_empty() => "SELECT tdd_withdraw FROM documents WHERE id = $1",
+/// What [`unless_large`] gave for the `field` of a document, or what it left out: of a report the one with the SBDH id
+/// `instance`, which was read with it. The document may have another one by now; an attempt at one is never changed. (A
+/// report of the sandbox is with its document alone.)
+pub async fn whole<'a>(
+    db: &sqlx::PgPool,
+    id: Uuid,
+    field: &str,
+    instance: Option<&str>,
+    column: &'a [u8],
+) -> sqlx::Result<Cow<'a, [u8]>> {
+    let read = match field {
+        "payload" if column.is_empty() => sqlx::query_scalar("SELECT payload FROM documents WHERE id = $1").bind(id),
+        "tdd" | "tdd_withdraw" if column.is_empty() => sqlx::query_scalar(
+            "SELECT coalesce((SELECT xml FROM tdd_attempts WHERE document_id = $1 AND instance_id = $2),
+                             CASE $2 WHEN tdd_instance_id THEN tdd WHEN tdd_withdraw_instance_id THEN tdd_withdraw END)
+               FROM documents WHERE id = $1",
+        )
+        .bind(id)
+        .bind(instance),
         _ => return Ok(column.into()),
     };
-    sqlx::query_scalar::<_, Vec<u8>>(sql).bind(id).fetch_one(db).await.map(Cow::Owned)
+    read.fetch_one(db).await.map(Cow::Owned)
 }
 
 impl Blobs {
@@ -76,6 +89,16 @@ impl Blobs {
                 b.put(&key, sealed).await.map_err(|e| BlobError::Unavailable(e.to_string()))?;
                 Ok([POINTER, key.as_bytes()].concat())
             }
+        }
+    }
+
+    /// How large the value is that [`Blobs::put`] stored, by its `column` ([`unless_large`]) and the length of that:
+    /// the object store is asked where it has it. None: it does not say.
+    pub async fn size(&self, column: &[u8], length: usize) -> Option<usize> {
+        match (column.strip_prefix(POINTER), self) {
+            (None, _) => Some(length),
+            (Some(key), Blobs::S3(b)) => b.size(std::str::from_utf8(key).ok()?).await.ok(),
+            (Some(_), Blobs::Db) => None,
         }
     }
 
@@ -167,6 +190,7 @@ mod tests {
         let pointer = [POINTER, b"doc/1/payload"].concat();
         assert!(matches!(Blobs::Db.get(&vault, "doc:1:payload", &pointer).await, Err(BlobError::Unavailable(_))));
         assert!(Blobs::Db.delete(&pointer).await.is_err());
+        assert_eq!((Blobs::Db.size(&col, 60).await, Blobs::Db.size(&pointer, 60).await), (Some(60), None));
         assert!(Blobs::object("doc:1:payload").starts_with("doc/1/payload/"));
         assert_ne!(Blobs::object("doc:1:payload"), Blobs::object("doc:1:payload"));
         assert!(Blobs::Db.ready().await.is_ok());

@@ -399,6 +399,21 @@ pub(crate) struct Dispatch {
     pub timestamp: time::OffsetDateTime,
 }
 
+/// There was no connection, so this attempt does not start the time for the answer (`levels`): that counts from "the AS4
+/// message received by C3" (Guideline on MLS 1.0.0, 7.2). After any other failure the receiver may have it.
+async fn reached_nobody(st: &AppState, (id, transmission): (uuid::Uuid, &str), at: time::OffsetDateTime) {
+    let of_document = "UPDATE documents SET as4_timestamp = NULL WHERE id = $1 AND as4_timestamp = $2";
+    let of_report = "UPDATE tdd_attempts SET as4_timestamp = NULL
+                      WHERE document_id = $1 AND as4_timestamp = $2 AND transmission_key = $3";
+    let clock = match transmission {
+        "document" => sqlx::query(of_document).bind(id).bind(at),
+        _ => sqlx::query(of_report).bind(id).bind(at).bind(transmission),
+    };
+    if let Err(e) = clock.execute(&st.db).await {
+        tracing::warn!(error = %e, ref_id = %id, transmission, "the time for its answer counts from an attempt that reached nobody");
+    }
+}
+
 /// Outcome of [`post_with_preflight`], distinguishing transport errors from pre-dispatch fencing/abort checks.
 pub(crate) enum PostError {
     Send(SendError),
@@ -798,12 +813,15 @@ where
         crate::metrics::inc(&st.metrics.as4_send_failed);
         PostError::Send(silent(m))
     };
-    let res = req
-        .timeout(allowed(st, sent.body.len()))
-        .body(std::mem::take(&mut sent.body))
-        .send()
-        .await
-        .map_err(|e| failed(format!("AS4 POST {}: {}", ep.url, net::why(e))))?;
+    let res = match req.timeout(allowed(st, sent.body.len())).body(std::mem::take(&mut sent.body)).send().await {
+        Ok(res) => res,
+        Err(e) => {
+            if e.is_connect() {
+                reached_nobody(st, key, timestamp).await;
+            }
+            return Err(failed(format!("AS4 POST {}: {}", ep.url, net::why(e))));
+        }
+    };
     let status = res.status();
     let ct = res.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let body = net::capped(res, MAX_AS4_ANSWER)

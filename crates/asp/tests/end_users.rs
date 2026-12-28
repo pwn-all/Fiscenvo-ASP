@@ -51,6 +51,12 @@ async fn change(env: &Env, key: &str, id: &str, body: Value) -> (u16, Value) {
     env.call(key, M::PATCH, &format!("/v1/participants/{id}/end-user"), Some(body)).await
 }
 
+/// The number of the present version of a record.
+async fn version(env: &Env, id: &str) -> String {
+    let sql = "SELECT max(n)::text FROM end_user_history WHERE participant_id = $1::uuid AND event = 'record'";
+    sqlx::query_scalar(sql).bind(id).fetch_one(&env.st.db).await.unwrap()
+}
+
 /// (asp_end_users_incomplete, asp_end_users_due) as a worker exports them.
 async fn gauges(env: &Env) -> (i64, i64) {
     let (l, ops) = bind().await;
@@ -87,25 +93,37 @@ async fn in_production_nobody_is_published_before_the_record_is_complete_and_che
     let id = p["id"].as_str().unwrap();
 
     // Neither the operator's word nor a register replaces what is missing; the refusal and the list of claims name it.
-    assert!(op(&env, "participant-pending", &[]).await.ends_with(&format!("\trecord lacks {missing}")));
+    assert!(op(&env, "participant-pending", &[]).await.ends_with(&format!("\trecord 1 lacks {missing}")));
     for args in [vec![id], vec![id, "--against", "EmaraTax"]] {
         let e = command(&env, "participant-verify", &args).await.unwrap_err();
         assert!(e.contains(&format!("lacks {missing}:")), "{e}");
     }
     let (code, p) = change(&env, &key, id, complete()).await;
     assert_eq!((code, &p["end_user_status"]["missing"]), (200, &json!([])), "{p}");
-    assert!(op(&env, "participant-pending", &[]).await.ends_with("\trecord complete"));
+    assert!(op(&env, "participant-pending", &[]).await.ends_with("\trecord 2 complete"));
     // Complete, and nobody has compared it with anything.
     let e = command(&env, "participant-verify", &[id]).await.unwrap_err();
     assert!(e.contains("--against <register or document>"), "{e}");
-    for bad in [&[id, "--against"][..], &[id, "--against", " "], &[id, "--agianst", "EmaraTax"], &[id, "EmaraTax"]] {
+    for bad in [
+        &[id, "--against"][..],
+        &[id, "--against", " "],
+        &[id, "--agianst", "EmaraTax"],
+        &[id, "EmaraTax"],
+        &[id, "--against", "EmaraTax", "--record"],
+        &[id, "--against", "EmaraTax", "--record", "two"],
+    ] {
         assert!(command(&env, "participant-verify", bad).await.is_err(), "{bad:?}");
     }
+    // Which version was compared: not the one from before the client completed it.
+    let e = command(&env, "participant-verify", &[id, "--against", "EmaraTax"]).await.unwrap_err();
+    assert!(e.contains("--record <n>"), "{e}");
+    let e = command(&env, "participant-verify", &[id, "--against", "EmaraTax", "--record", "1"]).await.unwrap_err();
+    assert!(e.contains("another version than 1"), "{e}");
     assert_eq!(env.get(&key, &format!("/v1/participants/{id}")).await.1["status"], "unverified");
     let traces = "SELECT (SELECT count(*) FROM jobs) + (SELECT count(*) FROM end_user_history WHERE event = 'check')";
     assert_eq!(env.count(traces).await, 0, "a refusal leaves nothing");
 
-    let against = [id, "--by", "Jane Doe", "--against", "EmaraTax, TIN certificate"];
+    let against = [id, "--record", "2", "--by", "Jane Doe", "--against", "EmaraTax, TIN certificate"];
     command(&env, "participant-verify", &against).await.unwrap();
     let (_, p) = env.get(&key, &format!("/v1/participants/{id}")).await;
     assert_eq!(p["status"], "pending", "{p}");
@@ -144,14 +162,15 @@ async fn a_failed_registration_is_repeated_as_long_as_its_check_stands() {
     // A day that the operator has set is no check.
     said(&env, "end-users-deadline", &[&day(200)]).await.unwrap();
     assert!(command(&env, "participant-verify", &[&id]).await.unwrap_err().contains("--against"));
-    said(&env, "participant-checked", &[&id, "--against", "EmaraTax"]).await.unwrap();
+    said(&env, "participant-checked", &[&id, "--against", "EmaraTax", "--record", "1"]).await.unwrap();
     command(&env, "participant-verify", &[&id]).await.unwrap();
     assert_eq!(env.count("SELECT count(*) FROM end_user_history WHERE event = 'check'").await, 1);
     // The company has moved since: that is to be checked first.
     fails().await;
     change(&env, &key, &id, json!({ "address": { "country": "ae", "territory": " Sharjah " } })).await;
     assert!(command(&env, "participant-verify", &[&id]).await.unwrap_err().contains("--against"));
-    command(&env, "participant-verify", &[&id, "--against", "EmaraTax"]).await.unwrap();
+    let record = version(&env, &id).await;
+    command(&env, "participant-verify", &[&id, "--against", "EmaraTax", "--record", &record]).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -210,7 +229,7 @@ async fn those_from_before_stay_on_the_network_and_are_on_the_operators_list_unt
 
     // `Env::registered` writes what a node of that release writes, during the upgrade too.
     let env = need_db!(production("eu_before").await);
-    let ((_, key), (b, _)) = env.seller_and_buyer().await;
+    let ((_, key), (b, bkey)) = env.seller_and_buyer().await;
     let (_, list) = env.get(&key, "/v1/participants").await;
     let id = list["items"][0]["id"].as_str().unwrap();
     assert_eq!(gauges(&env).await, (2, 2));
@@ -246,19 +265,38 @@ async fn those_from_before_stay_on_the_network_and_are_on_the_operators_list_unt
     assert_eq!(gauges(&env).await, (1, 0));
     let e = said(&env, "participant-checked", &[id]).await.unwrap_err();
     assert!(e.contains("--against"), "{e}");
-    said(&env, "participant-checked", &[id, "--against", "EmaraTax"]).await.unwrap();
+    said(&env, "participant-checked", &[id, "--against", "EmaraTax", "--record", "1"]).await.unwrap();
     // Another deadline moves only those whom nobody has checked; the day has come.
     assert!(said(&env, "end-users-deadline", &[&day(0)]).await.unwrap().starts_with("1 participants"));
     assert_eq!(gauges(&env).await, (1, 1));
     let (_, p) = env.get(&key, &format!("/v1/participants/{id}")).await;
     assert!(time(&p["end_user_status"]["check_due"]) > OffsetDateTime::now_utc() + Duration::days(360), "{p}");
-    // Who has left is nobody's to check.
-    sqlx::query("UPDATE participants SET status = 'deleting' WHERE client_id = $1")
+    // Who has left is nobody's to check; who is only about to leave, or cannot, still receives invoices (a national SMP
+    // names us for as long as that takes).
+    let becomes = async |status: &str| {
+        let sql = "UPDATE participants SET status = $2 WHERE client_id = $1";
+        sqlx::query(sql).bind(b).bind(status).execute(&env.st.db).await.unwrap();
+        (gauges(&env).await, said(&env, "end-users-due", &[]).await.unwrap().lines().count())
+    };
+    let buyer: String = sqlx::query_scalar("SELECT id::text FROM participants WHERE client_id = $1")
         .bind(b)
-        .execute(&env.st.db)
+        .fetch_one(&env.st.db)
         .await
         .unwrap();
-    assert_eq!((gauges(&env).await, said(&env, "end-users-due", &[]).await.unwrap()), ((0, 0), String::new()));
+    for status in ["deleting", "delete_failed"] {
+        assert_eq!(becomes(status).await, ((1, 1), 1), "{status}");
+        let mut given = complete();
+        given["legal_name"] = json!(status);
+        let (code, p) = change(&env, &bkey, &buyer, given).await;
+        assert_eq!((code, p["status"].as_str()), (200, Some(status)), "{p}");
+        let checked = [buyer.as_str(), "--against", "EmaraTax", "--record", &version(&env, &buyer).await];
+        said(&env, "participant-checked", &checked).await.unwrap();
+        assert_eq!(becomes(status).await, ((0, 0), 0), "{status}");
+        let undo =
+            "UPDATE participants SET end_user_items = '{}', checked_at = NULL, check_due = NULL WHERE client_id = $1";
+        sqlx::query(undo).bind(b).execute(&env.st.db).await.unwrap();
+    }
+    assert_eq!(becomes("deleted").await, ((0, 0), 0));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -273,7 +311,7 @@ async fn a_change_and_a_year_make_a_check_due_and_take_nobody_off_the_network() 
         .await
         .unwrap();
     change(&env, &key, &id, complete()).await;
-    said(&env, "participant-checked", &[&id, "--against", "EmaraTax"]).await.unwrap();
+    said(&env, "participant-checked", &[&id, "--against", "EmaraTax", "--record", "1"]).await.unwrap();
     assert_eq!((gauges(&env).await, said(&env, "end-users-due", &[]).await.unwrap()), ((0, 0), String::new()));
 
     // The same again (a retry, a nightly export) is no change; another contact is.
@@ -294,7 +332,8 @@ async fn a_change_and_a_year_make_a_check_due_and_take_nobody_off_the_network() 
     expected["contact"] = json!({ "name": "Omar Said", "phone": "+971 4 1" });
     assert_eq!(u["record"], expected);
 
-    let checked = said(&env, "participant-checked", &[&id, "--against", "EmaraTax"]).await.unwrap();
+    let checked = [id.as_str(), "--against", "EmaraTax", "--record", &version(&env, &id).await];
+    let checked = said(&env, "participant-checked", &checked).await.unwrap();
     let version = u["history"][2]["at"].as_str().unwrap();
     assert!(checked.starts_with(&format!("the record of {version} checked against EmaraTax")), "{checked}");
     assert_eq!(gauges(&env).await, (0, 0));
@@ -319,7 +358,10 @@ async fn the_record_is_sealed_and_an_authority_gets_all_of_it() {
     let branch = env.registered(client, "0235:1002222222").await.to_string();
     change(&env, &key, &id, json!({ "legal_name": "Falcon L.L.C" })).await;
     change(&env, &key, &id, complete()).await;
-    said(&env, "participant-checked", &[&id, "--against", "EmaraTax, 27 December", "--by", "Jane Doe"]).await.unwrap();
+    // The operator's command says which version it has printed; a check names it.
+    assert!(said(&env, "end-user-evidence", &[&id]).await.unwrap().contains("; record 2 complete\n"));
+    let checked = [id.as_str(), "--against", "EmaraTax, 27 December", "--record", "2", "--by", "Jane Doe"];
+    said(&env, "participant-checked", &checked).await.unwrap();
 
     // Nothing of it in clear anywhere in the database.
     for table in ["end_user_history", "participants", "audit_log"] {
@@ -344,7 +386,7 @@ async fn the_record_is_sealed_and_an_authority_gets_all_of_it() {
         "8. Intermediaries: none",
         "   Consent: given_by Ahmed Al Mansoori, given_on 2026-12-01, text Terms 2026-10, clause 4",
         "   Agreement date: 2026-12-01",
-        "record complete",
+        "; record 2 complete\n",
         "  operator:Jane Doe  check: against EmaraTax, 27 December",
         &format!("  key:{}  record: legal_name Falcon L.L.C\n", &key[5..17]),
     ] {
@@ -436,11 +478,74 @@ async fn what_does_not_fit_is_refused_by_name_and_stores_nothing() {
     contact["contact"]["phone"] = json!("+61 2 0000 0000");
     assert_eq!(change(&env, &key, &id, contact).await.0, 200);
     // Whoever has left has no record to change.
-    for status in ["deleting", "deleted"] {
-        sqlx::query("UPDATE participants SET status = $1").bind(status).execute(&env.st.db).await.unwrap();
-        assert_eq!(change(&env, &key, &id, json!({ "legal_name": "x" })).await.0, 404, "{status}");
-        assert_eq!(env.get(&key, &format!("/v1/participants/{id}/end-user")).await.0, 200, "it can be read");
+    sqlx::query("UPDATE participants SET status = 'deleted'").execute(&env.st.db).await.unwrap();
+    assert_eq!(change(&env, &key, &id, json!({ "legal_name": "x" })).await.0, 404);
+    assert_eq!(env.get(&key, &format!("/v1/participants/{id}/end-user")).await.0, 200, "it can be read");
+}
+
+/// The client changes it at the moment in which the operator says that it was compared: whoever comes second sees the
+/// other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_check_is_of_the_version_that_somebody_has_looked_at() {
+    let env = need_db!(production("eu_looked_at").await);
+    let (client, key) = env.client("Falcon Trading", ALL).await;
+    let id = env.registered(client, SELLER).await;
+    let one = id.to_string();
+    change(&env, &key, &one, complete()).await;
+    let path = format!("/v1/participants/{one}/end-user");
+    let (_, first) = env.get(&key, &path).await;
+    // The next version, for a transaction that has not come to an end yet.
+    change(&env, &key, &one, json!({ "legal_name": "Falcon Group" })).await;
+    let aside = "CREATE TABLE aside AS SELECT * FROM end_user_history WHERE n = 2;
+                 DELETE FROM end_user_history WHERE n = 2;
+                 UPDATE participants SET check_due = '2100-06-01 12:00+00', checked_at = '2099-06-01 12:00+00'";
+    sqlx::raw_sql(aside).execute(&env.st.db).await.unwrap();
+    let blocked = async |tx: &mut sqlx::PgConnection| {
+        let waits = "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND locktype <> 'virtualxid'
+                                       AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))";
+        for _ in 0..500 {
+            if sqlx::query_scalar(waits).fetch_one(&mut *tx).await.unwrap() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("nobody waits");
+    };
+    let changes = async |lock: &'static str| {
+        let mut tx = env.st.db.begin().await.unwrap();
+        sqlx::raw_sql(lock).execute(&mut *tx).await.unwrap();
+        tx
+    };
+    let ends = async |mut tx: sqlx::Transaction<'static, sqlx::Postgres>| {
+        blocked(&mut tx).await;
+        let next = "INSERT INTO end_user_history SELECT * FROM aside; UPDATE participants SET check_due = now()";
+        sqlx::raw_sql(next).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+    };
+    // Whoever reads while it comes in sees the version from before with its check, or the next one that is due for one.
+    for reader in ["the client", "the operator"] {
+        let tx = changes("LOCK TABLE end_user_history IN ACCESS EXCLUSIVE MODE").await;
+        let reads = async {
+            match reader {
+                "the client" => env.get(&key, &path).await.1.to_string(),
+                _ => said(&env, "end-user-evidence", &[&one]).await.unwrap(),
+            }
+        };
+        let (read, ()) = tokio::join!(reads, ends(tx));
+        assert!(read.contains("2100-06-01") && !read.contains("Falcon Group"), "{reader}: {read}");
+        let undo =
+            "DELETE FROM end_user_history WHERE n = 2; UPDATE participants SET check_due = '2100-06-01 12:00+00'";
+        sqlx::raw_sql(undo).execute(&env.st.db).await.unwrap();
     }
+    assert_eq!(env.get(&key, &path).await.1["record"], first["record"]);
+    // A check waits for it, and is not made: not of what nobody has seen.
+    let checked = [one.as_str(), "--against", "EmaraTax", "--record", "1"];
+    let tx = changes("SELECT 1 FROM participants FOR UPDATE").await;
+    let (refused, ()) = tokio::join!(said(&env, "participant-checked", &checked), ends(tx));
+    assert!(refused.as_ref().is_err_and(|e| e.contains("another version than 1")), "{refused:?}");
+    assert_eq!(env.count("SELECT count(*) FROM end_user_history WHERE event = 'check'").await, 0);
+    assert!(said(&env, "end-user-evidence", &[&one]).await.unwrap().contains("; record 2 complete\n"));
+    said(&env, "participant-checked", &[&one, "--against", "EmaraTax", "--record", "2"]).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -467,7 +572,7 @@ async fn a_partner_gives_the_records_of_its_own_clients_and_is_in_them() {
     let (code, p) = env.pcall(&pkey, M::PATCH, &one, json!({ "consent": consent })).await;
     assert_eq!((code, &p["end_user_status"]["missing"]), (200, &json!([])), "{p}");
     assert_eq!(env.get(&pkey, &path).await.1["items"][0]["end_user_status"]["missing"], json!([]));
-    command(&env, "participant-verify", &[id, "--against", "EmaraTax"]).await.unwrap();
+    command(&env, "participant-verify", &[id, "--against", "EmaraTax", "--record", "2"]).await.unwrap();
     let printed = said(&env, "end-user-evidence", &[id]).await.unwrap();
     for line in [
         "8. Intermediaries: country AE, legal_id (type trade licence, value CN-998877), legal_name Desert ERP LLC\n",
@@ -564,7 +669,8 @@ async fn the_version_stored_last_is_the_record_whatever_the_clock_says_and_howev
     assert_eq!((&u["record"], &u["history"][1]["record"]), (&expected, &expected));
     // Compared every night for months: the client's answer stays small, the authority gets everything.
     for n in 1..=100 {
-        let checked = said(&env, "participant-checked", &[&id, "--against", &format!("register, night {n}")]).await;
+        let against = format!("register, night {n}");
+        let checked = said(&env, "participant-checked", &[&id, "--against", &against, "--record", "2"]).await;
         let version = format!("the record of {} checked against", u["history"][1]["at"].as_str().unwrap());
         assert!(checked.as_ref().unwrap().starts_with(&version), "{checked:?}");
     }

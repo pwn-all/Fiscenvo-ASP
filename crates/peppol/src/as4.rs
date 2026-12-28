@@ -907,6 +907,12 @@ fn soap_parts(content_type: &str, body: &[u8]) -> Result<(String, HashMap<String
     }
 }
 
+/// The SOAP message in an HTTP body: the body itself, or the first part of a MIME message. What [`read_response`]
+/// reads.
+pub fn soap(content_type: &str, body: &[u8]) -> Option<String> {
+    soap_parts(content_type, body).ok().map(|(soap, _)| soap)
+}
+
 /// Why an inbound message was refused. `authenticated` is false while the sender is not known to hold the
 /// signing key of a trusted access point: such refusals are answered unsigned (a stranger gets no RSA work).
 #[derive(Debug, Clone, PartialEq, Eq)]

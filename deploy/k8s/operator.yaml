@@ -54,9 +54,10 @@ spec:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true
                 capabilities: { drop: ["ALL"] }
+              # The limit is a worker's: `document-retry` opens documents of any size that asp-api takes.
               resources:
                 requests: { cpu: 50m, memory: 64Mi }
-                limits: { cpu: "1", memory: 256Mi }
+                limits: { cpu: "1", memory: 2Gi }
               volumeMounts:
                 - { name: ap-cert, mountPath: /run/secrets/asp/ap, readOnly: true }
                 - { name: trust, mountPath: /run/secrets/asp/trust, readOnly: true }

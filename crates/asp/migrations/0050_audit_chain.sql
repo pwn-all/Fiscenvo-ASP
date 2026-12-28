@@ -30,6 +30,19 @@ END
 $$;
 CREATE TRIGGER audit_log_chained AFTER INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION asp_audit_chained();
 
+-- Of a webhook's address the host only (asp::webhooks::host): what comes after it may be a secret of the receiver, and
+-- a node of the release before writes all of it.
+CREATE FUNCTION asp_audit_host() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.target := substring(NEW.target FROM '^[a-z]+://[^/?#]+');
+    RETURN NEW;
+END
+$$;
+CREATE TRIGGER audit_log_host BEFORE INSERT ON audit_log FOR EACH ROW WHEN (NEW.action = 'webhook.set')
+    EXECUTE FUNCTION asp_audit_host();
+-- (After the triggers: they have waited for the writers. And before the one below.)
+UPDATE audit_log SET target = substring(target FROM '^[a-z]+://[^/?#]+') WHERE action = 'webhook.set';
+
 -- No entry is changed, and none deleted but by the retention purge (asp::audit::purge), which says that it is one and
 -- takes nothing younger than a year.
 CREATE FUNCTION asp_audit_stays() RETURNS trigger LANGUAGE plpgsql AS $$

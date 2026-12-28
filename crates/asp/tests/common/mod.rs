@@ -121,6 +121,15 @@ pub async fn db(schema: &str) -> Option<sqlx::PgPool> {
     Some(pool)
 }
 
+/// From now on every document is stored as a node of release 2.0.1 does it while the services are rolled: without what
+/// migration 0049 brought. This release does all the rest with it.
+pub async fn stored_by_2_0_1(db: &sqlx::PgPool) {
+    let sql = "CREATE FUNCTION as_2_0_1() RETURNS trigger LANGUAGE plpgsql AS $$
+               BEGIN NEW.as4_timestamp := NULL; NEW.envelope_bytes := NULL; RETURN NEW; END $$;
+               CREATE TRIGGER as_2_0_1 BEFORE INSERT ON documents FOR EACH ROW EXECUTE FUNCTION as_2_0_1()";
+    sqlx::raw_sql(sql).execute(db).await.unwrap();
+}
+
 /// A fresh, empty test database (no migrations applied).
 pub async fn empty_db(schema: &str) -> Option<sqlx::PgPool> {
     let (url, _) = fresh(schema).await?;

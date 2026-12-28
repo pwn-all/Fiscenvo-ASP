@@ -14,7 +14,8 @@ use std::time::Duration;
 
 use common::fault::{Fault, Proxy};
 use common::*;
-use fiscenvo_asp::{AppState, cli, directory, jobs, ops};
+use fiscenvo_asp::config::Config;
+use fiscenvo_asp::{AppState, cli, directory, jobs, ops, partitions, pipeline};
 use peppol::sbdh::Id;
 use peppol::testpki::TestCa;
 use reqwest::Method as M;
@@ -66,6 +67,54 @@ fn since(server: &Server) -> Vec<(String, String, String)> {
 
 fn says(smp: &str, method: &str, participant: &str) -> Vec<(String, String, String)> {
     vec![(smp.into(), method.into(), participant.into())]
+}
+
+/// The service with other settings: another node, or this one after a restart.
+fn with(env: &Env, change: impl FnOnce(&mut Config)) -> AppState {
+    let mut cfg = (*env.st.cfg).clone();
+    change(&mut cfg);
+    AppState::with_pool(cfg, env.st.db.clone()).unwrap()
+}
+
+/// What the Directory has to hear and nobody is about to tell it, as `status` names it: identifiers, and `entry` or
+/// `deletion`.
+async fn unheard(st: &AppState) -> Vec<(String, String)> {
+    let all: Value = serde_json::from_str(&ops::status(st, true).await.unwrap().0).unwrap();
+    let part = &all["participants"];
+    let rows: Vec<&Value> = part["rows"].as_array().unwrap().iter().filter(|r| r["untold"].is_string()).collect();
+    assert_eq!(
+        part["says"].as_str().unwrap().contains("the Peppol Directory has to hear"),
+        !rows.is_empty(),
+        "{part:#}"
+    );
+    assert!(rows.is_empty() || part["needs_somebody"] == true, "{part:#}");
+    let text = |v: &Value| v.as_str().unwrap().to_string();
+    rows.iter().map(|r| (text(&r["identifier"]), text(&r["untold"]))).collect()
+}
+
+/// `untold` of each participant that `participant-list` shows.
+async fn listed_as(env: &Env) -> Vec<(String, Value)> {
+    let rows = ops::cli(&env.st, "participant-list", &["--json".into()], "operator").await.unwrap();
+    let rows: Vec<Value> = serde_json::from_str(&rows).unwrap();
+    rows.iter().map(|r| (r["identifier"].as_str().unwrap().into(), r["untold"].clone())).collect()
+}
+
+async fn sql(env: &Env, sql: &str) {
+    let sql = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_string()));
+    sql.execute(&env.st.db).await.unwrap();
+}
+
+/// Has `st`, another node of `env`, run its jobs until none is open.
+async fn worked_off(env: &Env, st: &AppState) {
+    for _ in 0..200 {
+        sql(env, "UPDATE jobs SET run_at = now() WHERE done_at IS NULL").await;
+        jobs::run_due(st).await.unwrap();
+        if env.count("SELECT count(*) FROM jobs WHERE done_at IS NULL").await == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("jobs are still open");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -221,32 +270,203 @@ async fn no_trouble_with_the_directory_touches_a_registration() {
     assert!(job().await.2);
     assert_eq!(env.get(&key, &format!("/v1/participants/{id}")).await.1, before);
     server.state.lock().unwrap().indexer_says = None;
-    let given_up = async || {
-        let all: Value = serde_json::from_str(&ops::status(&env.st, true).await.unwrap().0).unwrap();
-        all["given_up"]["rows"].as_array().unwrap().iter().map(|r| r["what"].clone()).collect::<Vec<_>>()
-    };
-    assert_eq!(given_up().await, ["directory"]);
+    assert_eq!(unheard(&env.st).await, [(FLEMISH.into(), "entry".into())]);
+    let status = ops::status(&env.st, false).await.unwrap().0;
+    let why = "the Peppol Directory has not taken its entry: answered 200: <html>maintenance</html>";
+    assert!(status.contains(why), "{status}");
     for (args, goes) in [(&[][..], true), (&[], false), (&["--all"], true)] {
         command(&env, "directory-retry", args).await.unwrap();
         told(&env).await;
         assert_eq!(since(&server), if goes { says("old", "PUT", FLEMISH) } else { vec![] }, "{args:?}");
-        assert!(given_up().await.is_empty());
+        assert!(unheard(&env.st).await.is_empty());
     }
     assert!(command(&env, "directory-retry", &["all"]).await.is_err());
 
-    // Turned off, or without the SML, nobody is told, and no job is left behind.
-    for no_sml in [false, true] {
-        let mut cfg = (*env.st.cfg).clone();
-        if no_sml {
-            cfg.sml_smp_id = None;
-        } else {
-            cfg.directory_api_url = None;
-        }
-        let st = AppState::with_pool(cfg, env.st.db.clone()).unwrap();
+    // Turned off, or without the SML, nobody is told, and no job is left behind. What it still has is not forgotten.
+    for off in [|c: &mut Config| c.directory_api_url = None, |c: &mut Config| c.sml_smp_id = None] {
+        let st = with(&env, off);
+        command(&env, "participant-directory", &[&id, "on"]).await.unwrap();
+        told(&env).await;
+        assert_eq!(since(&server), says("old", "PUT", FLEMISH));
         command(&env, "participant-directory", &[&id, "off"]).await.unwrap();
         jobs::run_due(&st).await.unwrap();
         assert_eq!((job().await.2, since(&server)), (true, vec![]));
+        for st in [&st, &env.st] {
+            assert_eq!(unheard(st).await, [(FLEMISH.into(), "deletion".into())]);
+        }
+        let refused = cli::command(&st, "directory-retry", &[]).await.unwrap_err();
+        assert!(refused.contains("DIRECTORY_API_URL"), "{refused}");
+        command(&env, "directory-retry", &[]).await.unwrap();
+        told(&env).await;
+        assert_eq!(since(&server), says("old", "DELETE", FLEMISH));
+        assert!(unheard(&env.st).await.is_empty());
     }
+}
+
+/// What it has to hear follows from the participant and not from a job: that one is given up after three days, and out
+/// of the queue a week later; it is ended for a rollback, runs where the Directory is off, or was never there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_the_directory_has_not_heard_is_told_however_long_ago_that_was() {
+    let server = Server::start().await;
+    let line = Proxy::to(&server.url).await;
+    let front = |c: &mut Config| c.directory_api_url = c.directory_api_url.as_deref().map(|url| line.front(url));
+    let env = need_db!(server.env_with("dir_unheard", "old", front).await);
+    command(&env, "sml-smp-register", &[IP]).await.unwrap();
+    let key = env.client("Company", ALL).await.1;
+    let off = with(&env, |c| c.directory_api_url = None);
+    let claimed = async || {
+        let id = claim(&env, &key, json!({ "identifier": SELLER, "name": "Falcon", "directory": true })).await;
+        registered(&env, &key, &id).await;
+        id
+    };
+    let entered = async || {
+        let id = claimed().await;
+        told(&env).await;
+        assert_eq!(since(&server), says("old", "PUT", SELLER));
+        id
+    };
+    let removed = async |id: &str| {
+        assert_eq!(env.call(&key, M::DELETE, &format!("/v1/participants/{id}"), None).await.0, 202);
+        env.until("removed", async || status(&env, &key, id).await == "deleted").await;
+    };
+    let last_attempt = "UPDATE jobs SET attempts = max_attempts - 1 WHERE kind = 'directory' AND done_at IS NULL";
+    for way in ["given up", "ended for a rollback", "turned off", "a node of 2.0.1", "no answer to the entry"] {
+        // (The Directory takes that one, and nobody here hears of it.)
+        let unheard_of = way == "no answer to the entry";
+        server.state.lock().unwrap().indexer_unheard = unheard_of;
+        let id = if unheard_of { claimed().await } else { entered().await };
+        if unheard_of {
+            jobs::run_due(&env.st).await.unwrap();
+            assert_eq!(since(&server), says("old", "PUT", SELLER));
+            server.state.lock().unwrap().indexer_unheard = false;
+        }
+        line.set(Fault::Down);
+        match way {
+            "given up" => {
+                removed(&id).await;
+                sql(&env, last_attempt).await;
+                told(&env).await;
+                assert_eq!(unheard(&env.st).await, [(SELLER.into(), "deletion".into())]);
+                sql(&env, "UPDATE jobs SET done_at = done_at - interval '8 days' WHERE done_at IS NOT NULL").await;
+                partitions::move_finished_jobs(&env.st.db).await.unwrap();
+                assert_eq!(env.count("SELECT count(*) FROM jobs").await, 0);
+            }
+            "ended for a rollback" => {
+                removed(&id).await;
+                let end = "UPDATE jobs SET done_at = now() WHERE kind IN ('delay', 'directory') AND done_at IS NULL";
+                let guide = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/DEPLOYMENT.md"));
+                assert!(guide.unwrap().split_whitespace().collect::<Vec<_>>().join(" ").contains(end));
+                sql(&env, end).await;
+            }
+            "turned off" => {
+                assert_eq!(env.call(&key, M::DELETE, &format!("/v1/participants/{id}"), None).await.0, 202);
+                worked_off(&env, &off).await;
+            }
+            // Its API and its worker: what becomes of the row, and nothing else.
+            "a node of 2.0.1" => {
+                sql(&env, &format!("UPDATE participants SET status = 'deleted', updated_at = now() WHERE id = '{id}'"))
+                    .await;
+            }
+            _ => {
+                removed(&id).await;
+                sql(&env, last_attempt).await;
+                told(&env).await;
+            }
+        }
+        line.set(Fault::None);
+        assert_eq!((status(&env, &key, &id).await.as_str(), since(&server)), ("deleted", vec![]), "{way}");
+        assert!(!server.state.lock().unwrap().listed.is_empty(), "{way}: its name is still public");
+        assert_eq!(unheard(&env.st).await, [(SELLER.into(), "deletion".into())], "{way}");
+        assert_eq!(listed_as(&env).await, [(SELLER.into(), json!("deletion"))], "{way}");
+        command(&env, "directory-retry", &[]).await.unwrap();
+        told(&env).await;
+        assert_eq!(since(&server), says("old", "DELETE", SELLER), "{way}");
+        assert_eq!((unheard(&env.st).await, listed_as(&env).await), (vec![], vec![]), "{way}");
+        assert!(server.state.lock().unwrap().listed.is_empty(), "{way}");
+    }
+
+    // The API of 2.0.1 and a worker of this release, which takes the participant out of the SML: by itself.
+    let id = entered().await;
+    sql(&env, &format!("UPDATE participants SET status = 'deleting', updated_at = now() WHERE id = '{id}'")).await;
+    pipeline::enqueue(&env.st, pipeline::JOB_SMP_DELETE, id.parse().unwrap(), 0).await.unwrap();
+    env.until("removed", async || status(&env, &key, &id).await == "deleted").await;
+    told(&env).await;
+    assert_eq!(since(&server), says("old", "DELETE", SELLER));
+
+    // An entry of which the worker of 2.0.1 knew nothing. With the Directory off nobody misses it; and one that it
+    // never had is nothing to delete.
+    for forgotten in [false, true] {
+        let id = claim(&env, &key, json!({ "identifier": SELLER, "name": "Falcon", "directory": true })).await;
+        sql(&env, &format!("UPDATE participants SET status = 'registered' WHERE id = '{id}'")).await;
+        assert_eq!(unheard(&off).await, []);
+        assert_eq!(unheard(&env.st).await, [(SELLER.into(), "entry".into())]);
+        assert_eq!(listed_as(&env).await, [(SELLER.into(), json!("entry"))]);
+        if !forgotten {
+            command(&env, "directory-retry", &[]).await.unwrap();
+            told(&env).await;
+            assert_eq!((since(&server), unheard(&env.st).await), (says("old", "PUT", SELLER), vec![]));
+        }
+        removed(&id).await;
+        told(&env).await;
+        assert_eq!(since(&server), if forgotten { vec![] } else { says("old", "DELETE", SELLER) });
+        assert_eq!(unheard(&env.st).await, []);
+    }
+}
+
+/// A Directory that does not know our certificate has nothing of ours, so nobody has to see to it that it is deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_the_directory_has_refused_is_not_asked_back() {
+    let server = Server::start().await;
+    let line = Proxy::to(&server.url).await;
+    let front = |c: &mut Config| c.directory_api_url = c.directory_api_url.as_deref().map(|url| line.front(url));
+    let env = need_db!(server.env_with("dir_refused", "old", front).await);
+    command(&env, "sml-smp-register", &[IP]).await.unwrap();
+    let key = env.client("Company", ALL).await.1;
+    for (fault, says) in [(Fault::None, Some((403, ""))), (Fault::Down, None)] {
+        line.set(fault);
+        server.state.lock().unwrap().indexer_says = says;
+        let id = claim(&env, &key, json!({ "identifier": SELLER, "name": "Falcon", "directory": true })).await;
+        registered(&env, &key, &id).await;
+        env.run_jobs().await;
+        assert_eq!(env.count("SELECT count(*) FROM jobs WHERE kind = 'directory' AND last_error IS NOT NULL").await, 1);
+        assert_eq!(env.call(&key, M::DELETE, &format!("/v1/participants/{id}"), None).await.0, 202);
+        env.until("removed", async || status(&env, &key, &id).await == "deleted").await;
+        told(&env).await;
+        assert_eq!((unheard(&env.st).await, listed_as(&env).await), (vec![], vec![]));
+        sql(&env, "DELETE FROM jobs").await;
+    }
+}
+
+/// The deletion waits for days, the company does not: it is somebody else's customer by then, and in the Directory for
+/// them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deletion_that_comes_late_does_not_take_out_the_entry_of_the_next_provider() {
+    let server = Server::start().await;
+    let line = Proxy::to(&server.url).await;
+    let front = |c: &mut Config| c.directory_api_url = c.directory_api_url.as_deref().map(|url| line.front(url));
+    let old = need_db!(server.env_with("dir_late", "old", front).await);
+    let (new, b) = smp(&server, "dir_late_new", "new").await.unwrap();
+    command(&old, "sml-smp-register", &[IP]).await.unwrap();
+    let a = old.client("Company", ALL).await.1;
+    let body = json!({ "identifier": SELLER, "name": "Falcon", "directory": true });
+    let id = claim(&old, &a, body.clone()).await;
+    registered(&old, &a, &id).await;
+    told(&old).await;
+    line.set(Fault::Down);
+    assert_eq!(old.call(&a, M::DELETE, &format!("/v1/participants/{id}"), None).await.0, 202);
+    old.until("removed", async || status(&old, &a, &id).await == "deleted").await;
+    let there = claim(&new, &b, body).await;
+    registered(&new, &b, &there).await;
+    told(&new).await;
+    assert_eq!(since(&server), [says("old", "PUT", SELLER), says("new", "PUT", SELLER)].concat());
+
+    line.set(Fault::None);
+    // (A node whose resolver has not looked it up before.)
+    let late = with(&old, |_| ());
+    worked_off(&old, &late).await;
+    assert_eq!((since(&server), unheard(&old.st).await), (vec![], vec![]));
+    let listed = server.state.lock().unwrap().listed.clone();
+    assert_eq!(listed.into_values().collect::<Vec<_>>(), ["new"]);
 }
 
 /// The Directory knows us by the certificate of our SMP, and by no other.
@@ -255,12 +475,12 @@ async fn an_smp_that_the_directory_does_not_know_is_told_so() {
     let server = Server::start().await;
     let env = need_db!(server.env("dir_stranger", "unknown").await);
     let p = Id::participant(SELLER);
-    assert_eq!(directory::tell(&env.st, &p, true).await, Err("answered 403: ".into()));
+    assert_eq!(directory::tell(&env.st, &p, true).await, Err((false, "answered 403: ".into())));
     let mut cfg = (*env.st.cfg).clone();
     cfg.sml_test_ca_pem = Some(TestCa::new("Another CA").pem);
     let st = AppState::with_pool(cfg, env.st.db.clone()).unwrap();
-    let e = directory::tell(&st, &p, true).await.unwrap_err();
-    assert!(e.contains("TLS: Certificate is untrusted"), "a server that is not the Directory's: {e}");
+    let (perhaps, e) = directory::tell(&st, &p, true).await.unwrap_err();
+    assert!(!perhaps && e.contains("TLS: Certificate is untrusted"), "a server that is not the Directory's: {e}");
     assert!(server.state.lock().unwrap().told.is_empty());
 }
 
@@ -326,7 +546,10 @@ async fn what_changes_while_the_directory_is_told_is_told_as_well() {
     registered(&env, &key, &again).await;
     line.set(Fault::None);
     told(&env).await;
-    assert_eq!(since(&server), [says("old", "PUT", SELLER), says("old", "PUT", SELLER)].concat());
+    // (Once, or by the jobs of both claims at the same time.)
+    let heard = since(&server);
+    assert!(!heard.is_empty() && heard.iter().all(|h| [h.clone()] == *says("old", "PUT", SELLER)), "{heard:?}");
+    assert!(unheard(&env.st).await.is_empty());
 }
 
 /// The old SMP takes a participant out, then the new one puts it in (Peppol Directory 1.1.1, §6.4).
@@ -340,9 +563,12 @@ async fn a_participant_that_moves_is_taken_out_by_one_smp_and_put_in_by_the_othe
     registered(&old, &a, &from).await;
     told(&old).await;
     assert_eq!(since(&server), says("old", "PUT", FLEMISH));
+    // It is told again, and no worker has got to that yet.
+    command(&old, "participant-directory", &[&from, "on"]).await.unwrap();
     command(&old, "participant-migrate-out", &[&from]).await.unwrap();
-    told(&old).await;
-    assert_eq!(since(&server), says("old", "DELETE", FLEMISH));
+    assert_eq!(since(&server), says("old", "DELETE", FLEMISH), "before the key is handed over");
+    let open = "SELECT count(*) FROM jobs WHERE kind = 'directory' AND done_at IS NULL";
+    assert_eq!((old.count(open).await, unheard(&old.st).await), (0, vec![]), "and never again");
     let (_, p) = old.get(&a, &format!("/v1/participants/{from}")).await;
     assert_eq!((&p["status"], &p["directory"]), (&json!("registered"), &json!(false)), "{p}");
 
@@ -357,8 +583,117 @@ async fn a_participant_that_moves_is_taken_out_by_one_smp_and_put_in_by_the_othe
     let finish = [from, "https://new.example".into()];
     cli::command(&fresh, "participant-migrate-finish", &finish).await.unwrap();
     old.run_jobs().await;
-    assert_eq!(since(&server), []);
+    assert_eq!((since(&server), unheard(&old.st).await), (vec![], vec![]));
     assert_eq!(server.state.lock().unwrap().listed.len(), 1);
+}
+
+/// The key comes only once the old entry is gone: a deletion that came after the new one would take that out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_is_prepared_only_when_the_directory_has_deleted_the_entry() {
+    let server = Server::start().await;
+    let line = Proxy::to(&server.url).await;
+    let front = |c: &mut Config| c.directory_api_url = c.directory_api_url.as_deref().map(|url| line.front(url));
+    let env = need_db!(server.env_with("dir_move", "old", front).await);
+    command(&env, "sml-smp-register", &[IP]).await.unwrap();
+    let key = env.client("Company", ALL).await.1;
+    let id = claim(&env, &key, json!({ "identifier": SELLER, "name": "Falcon", "directory": true })).await;
+    registered(&env, &key, &id).await;
+    let out = async || command(&env, "participant-migrate-out", &[&id]).await;
+    let prepared = || server.state.lock().unwrap().keys.contains_key(SELLER);
+    let shown = async || env.get(&key, &format!("/v1/participants/{id}")).await.1;
+    let before = shown().await;
+
+    // A worker is telling it at that moment: it could be heard after us.
+    line.set(Fault::StallAt(vec![22, 3, 1])); // the start of a TLS handshake
+    let st = env.st.clone();
+    let worker = tokio::spawn(async move { jobs::run_due(&st).await.unwrap() });
+    line.stalled().await;
+    let refused = out().await.unwrap_err();
+    assert!(refused.contains("at this moment"), "{refused}");
+    line.set(Fault::None);
+    worker.await.unwrap();
+    assert_eq!((since(&server), prepared()), (says("old", "PUT", SELLER), false));
+
+    // The Directory is away or refuses: nothing has changed, and it is repeated later. After an error of its own nobody
+    // knows whether it has deleted the entry.
+    let entry = [(SELLER.to_string(), "entry".to_string())];
+    for (fault, says, unknown) in [
+        (Fault::Down, None, &[][..]),
+        (Fault::None, Some((403, "")), &[]),
+        (Fault::None, Some((500, "index is locked")), &entry),
+    ] {
+        line.set(fault);
+        server.state.lock().unwrap().indexer_says = says;
+        let refused = out().await.unwrap_err();
+        assert!(refused.contains("Peppol Directory") && refused.contains("again"), "{refused}");
+        assert_eq!((prepared(), shown().await), (false, before.clone()));
+        assert_eq!(unheard(&env.st).await, unknown, "{refused}");
+    }
+    line.set(Fault::None);
+    server.state.lock().unwrap().indexer_says = None;
+    let file = std::env::temp_dir().join(format!("dir-{}", uuid::Uuid::new_v4()));
+    std::fs::write(&file, "no key").unwrap();
+    let refused = command(&env, "participant-migrate-out", &[&id, file.to_str().unwrap()]).await.unwrap_err();
+    std::fs::remove_file(&file).unwrap();
+    assert!(refused.contains("invalid SML migration key"), "{refused}");
+    assert_eq!(since(&server), [], "nothing is deleted for a key that is none");
+
+    // The SML refuses after the Directory has deleted the entry: that is known, and mended by the command that it
+    // names.
+    server.state.lock().unwrap().next = Some(sml::Failure::Internal);
+    let refused = out().await.unwrap_err();
+    assert!(refused.contains("InternalErrorFault") && refused.contains("directory-retry"), "{refused}");
+    assert_eq!((since(&server), prepared()), (says("old", "DELETE", SELLER), false));
+    assert_eq!(unheard(&env.st).await, entry);
+    command(&env, "directory-retry", &[]).await.unwrap();
+    told(&env).await;
+    assert_eq!((since(&server), shown().await), (says("old", "PUT", SELLER), before));
+
+    // With the Directory off it goes on without; whatever that has by the end of the move is the next provider's.
+    let off = with(&env, |c| c.directory_api_url = None);
+    cli::command(&off, "participant-migrate-out", std::slice::from_ref(&id)).await.unwrap();
+    assert_eq!((since(&server), prepared()), (vec![], true));
+    assert_eq!(unheard(&off).await, [(SELLER.into(), "deletion".into())]);
+    server.zone.lock().unwrap().insert(dns::bdxl(SELLER), "https://new.example".into());
+    let finish = [id, "https://new.example".into()];
+    cli::command(&with(&env, |_| ()), "participant-migrate-finish", &finish).await.unwrap();
+    assert!(unheard(&env.st).await.is_empty());
+
+    // Who was never in it is not taken out of it.
+    let silent = claim(&env, &key, json!({ "identifier": BUYER, "name": "Oasis" })).await;
+    registered(&env, &key, &silent).await;
+    command(&env, "participant-migrate-out", &[&silent]).await.unwrap();
+    assert_eq!(since(&server), []);
+}
+
+/// The deletion of an earlier claim on the same identifier still waits when the company moves on: that one would take
+/// out the new entry as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_leaves_nothing_to_tell_about_an_earlier_claim_either() {
+    let server = Server::start().await;
+    let line = Proxy::to(&server.url).await;
+    let front = |c: &mut Config| c.directory_api_url = c.directory_api_url.as_deref().map(|url| line.front(url));
+    let env = need_db!(server.env_with("dir_claims", "old", front).await);
+    command(&env, "sml-smp-register", &[IP]).await.unwrap();
+    let key = env.client("Company", ALL).await.1;
+    let entered = async || {
+        let id = claim(&env, &key, json!({ "identifier": SELLER, "name": "Falcon", "directory": true })).await;
+        registered(&env, &key, &id).await;
+        id
+    };
+    let first = entered().await;
+    told(&env).await;
+    line.set(Fault::Down);
+    assert_eq!(env.call(&key, M::DELETE, &format!("/v1/participants/{first}"), None).await.0, 202);
+    env.until("removed", async || status(&env, &key, &first).await == "deleted").await;
+    let second = entered().await;
+    line.set(Fault::None);
+    since(&server);
+    let open = "SELECT count(*) FROM jobs WHERE kind = 'directory' AND done_at IS NULL";
+    assert_eq!(env.count(open).await, 2);
+    command(&env, "participant-migrate-out", &[&second]).await.unwrap();
+    assert_eq!((since(&server), env.count(open).await), (says("old", "DELETE", SELLER), 0));
+    assert!(unheard(&env.st).await.is_empty());
 }
 
 /// `openssl s_server`, which asks for the client's certificate when it is told to: a renegotiation, as the servers of the
@@ -453,7 +788,7 @@ async fn the_directory_gets_our_certificate_when_it_asks_for_it_by_renegotiation
             server.types("HTTP/1.1 204\r\nConnection: close\r\n\r\n");
             assert_eq!(telling.await.unwrap(), Ok(()));
         } else {
-            assert_eq!(telling.await.unwrap(), Err("TLS alert UnknownCA".into()));
+            assert_eq!(telling.await.unwrap(), Err((false, "TLS alert UnknownCA".into())));
         }
     }
     std::fs::remove_dir_all(&dir).unwrap();

@@ -60,14 +60,15 @@ impl Stored {
         Some(Stored { db, client })
     }
 
-    /// `count` documents of the direction, stored at `at`; `set` are more columns, in SQL.
+    /// `count` documents of the direction, stored at `at` by this release; `set` are more columns, in SQL.
     async fn add(&self, count: u32, direction: &str, at: OffsetDateTime, set: &str) -> Vec<Uuid> {
         let sql = format!(
             "WITH new AS (
                 INSERT INTO documents (id, client_id, direction, state, fta_state, kind, sender, receiver, doctype, process,
-                                       request_sha256, payload, sbdh_instance_id, peer_ap, retain_until, created_at)
+                                       request_sha256, payload, sbdh_instance_id, peer_ap, retain_until, created_at,
+                                       envelope_bytes)
                 SELECT gen_random_uuid(), '{}', '{direction}', 'sent', 'not_required', 'invoice', '9914:s', '9914:r', 'd', 'p',
-                       '\\x00', '\\x00', gen_random_uuid()::text, 'POP000333', now() + interval '8 years', $1
+                       '\\x00', '\\x00', gen_random_uuid()::text, 'POP000333', now() + interval '8 years', $1, 1000
                   FROM generate_series(1, {count}) RETURNING id)
              SELECT id FROM new",
             self.client
@@ -79,6 +80,16 @@ impl Stored {
             .await
             .unwrap_or_else(|e| panic!("{e}: {set}"));
         ids
+    }
+
+    /// A report about the document, made when that was stored; `set` as above.
+    async fn attempt(&self, document: Uuid, set: &str) {
+        let sql = format!(
+            "INSERT INTO tdd_attempts (document_id, attempt_no, kind, transmission_key, instance_id, xml, created_at)
+             SELECT id, 0, 'S', 'tdd', id::text, '\\x00', created_at FROM documents WHERE id = '{document}';
+             UPDATE tdd_attempts SET {set} WHERE document_id = '{document}'"
+        );
+        exec(&self.db, &sql).await;
     }
 }
 
@@ -223,6 +234,14 @@ async fn only_what_a_level_is_about_counts_and_its_share_is_not_rounded_up() {
         s.add(1, "outbound", now, &format!("send_tried_at = created_at - interval '1 hour', state = '{state}'")).await;
     }
     s.add(3, "outbound", now, "sent_at = created_at").await;
+    // Whatever became of it since: this one has all the times by which a document would break a level.
+    let older = "envelope_bytes = NULL, as4_timestamp = created_at, sent_at = created_at,
+                 mls_received_at = created_at + interval '1 hour', send_tried_at = created_at - interval '1 hour',
+                 sender = '0235:1001234567', positive_mls_expected = true, fta_state = 'accepted',
+                 tdd_instance_id = id::text, tdd_sent_at = created_at + interval '16 minutes'";
+    let older = s.add(1, "outbound", now, older).await[0];
+    s.attempt(older, "envelope_bytes = 1000, as4_timestamp = created_at, mls_at = created_at + interval '1 hour'")
+        .await;
     let test = Stored { db: s.db.clone(), client: Uuid::new_v4() };
     exec(&s.db, &format!("INSERT INTO clients (id, name, sandbox) VALUES ('{}', 'x', true)", test.client)).await;
     test.add(1, "inbound", now, &format!("{late}, sandbox = true")).await;
@@ -231,7 +250,7 @@ async fn only_what_a_level_is_about_counts_and_its_share_is_not_rounded_up() {
     assert_eq!(level(&report, "receipt"), Some((203, 203, Some(true))), "{report:#}");
     assert_eq!(level(&report, "client-told"), Some((0, 0, None)), "{report:#}");
     assert_eq!(level(&report, "ae-report"), None, "nobody asks for the UAE here");
-    assert_eq!((&report["documents"], &report["documents_not_measured"]), (&json!(210), &json!(3)), "{report:#}");
+    assert_eq!((&report["documents"], &report["documents_not_measured"]), (&json!(211), &json!(4)), "{report:#}");
     // Who heard of the delay before the first attempt, as the document waited behind others, heard in time.
     let told = "send_tried_at = created_at, delayed_at = created_at - interval '1 minute', sent_at = created_at + interval '1 hour'";
     s.add(1, "outbound", now, told).await;
@@ -239,12 +258,29 @@ async fn only_what_a_level_is_about_counts_and_its_share_is_not_rounded_up() {
     // Corner 5 answered a report whose receipt was lost: it had it then, not when a repeat brought the receipt.
     let reported = "sender = '0235:1001234567', fta_state = 'accepted', tdd_instance_id = 'x', tdd_sent_at = created_at + interval '1 hour'";
     let id = s.add(1, "outbound", now, reported).await[0];
-    let answered = format!(
-        "INSERT INTO tdd_attempts (document_id, attempt_no, kind, transmission_key, instance_id, xml, sent_at, mls_at)
-         SELECT id, 0, 'S', 'tdd', 'x', '\\x00', tdd_sent_at, created_at + interval '1 minute' FROM documents WHERE id = '{id}'"
-    );
-    exec(&s.db, &answered).await;
+    s.attempt(id, "sent_at = created_at + interval '1 hour', mls_at = created_at + interval '1 minute'").await;
     assert_eq!(level(&measured(&s.db, &month).await, "ae-report"), Some((1, 1, Some(true))));
+}
+
+/// "Payload Size is measured per PNP Rule PT-1" (guideline on MLS 1.0.0, 7.1), of the envelope that the status message
+/// is about: a report leaves out the scan that makes its invoice a large one.
+#[tokio::test]
+async fn the_answer_to_a_report_counts_by_the_size_of_the_report() {
+    let s = need_db!(Stored::new("lv_sizes").await);
+    let now = OffsetDateTime::now_utc();
+    let mut ids = vec![];
+    for (document, report) in [(12_000_000, 9_999_999), (9_999_999, 10_000_000)] {
+        let set = format!(
+            "envelope_bytes = {document}, tdd_instance_id = id::text, as4_timestamp = created_at, sent_at = created_at"
+        );
+        let id = s.add(1, "outbound", now, &set).await[0];
+        let late = "as4_timestamp = created_at, mls_at = created_at + interval '30 minutes'";
+        s.attempt(id, &format!("{late}, envelope_bytes = {report}")).await;
+        ids.push(id);
+    }
+    let report = measured(&s.db, &period(now)).await;
+    assert_eq!(level(&report, "mls-received"), Some((1, 0, Some(false))), "{report:#}");
+    assert_eq!(of(&report, "mls-received").unwrap()["breaches"][0]["document_id"], json!(ids[0]));
 }
 
 /// A month among others is read by an index, and so is what belongs to its documents: no table is read whole.
@@ -292,12 +328,9 @@ async fn the_report_reads_no_more_than_its_month() {
     assert!(read.is_empty(), "{read:?}: {plan:#}");
 }
 
-/// Our access point sends to itself: every time is kept on both sides, and is the same where it is one.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_times_are_kept_as_they_happen() {
-    let env = need_db!(setup("lv_kept").await);
+/// An invoice that our access point sends to itself, until its receiver has confirmed it and both have reported it.
+async fn exchanged(env: &Env) {
     let ((_, a), (_, b)) = env.seller_and_buyer().await;
-    let before = OffsetDateTime::now_utc();
     let (_, d) = env.submit(&a, &invoice(1), None).await;
     let id = d["id"].as_str().unwrap().to_string();
     env.until("received", async || env.get(&b, "/v1/documents?direction=inbound").await.1["items"][0].is_object())
@@ -309,6 +342,26 @@ async fn the_times_are_kept_as_they_happen() {
         x["state"] == "delivered" && x["fta_state"] == "accepted" && y["fta_state"] == "accepted"
     })
     .await;
+}
+
+/// While the services are rolled a node of the release before may store a document, and this release sends, answers and
+/// reports it. Some of its times are missing, so none is measured.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_an_older_release_has_stored_is_not_measured_whoever_sends_it() {
+    let env = need_db!(setup("lv_rolled").await);
+    stored_by_2_0_1(&env.st.db).await;
+    exchanged(&env).await;
+    let report = measured_first(&env.st.db).await;
+    assert_eq!((&report["documents"], &report["documents_not_measured"]), (&json!(2), &json!(2)), "{report:#}");
+    assert!(report["levels"].as_array().unwrap().iter().all(|l| l["messages"] == 0), "{report:#}");
+}
+
+/// Every time is kept on both sides, and is the same where it is one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_times_are_kept_as_they_happen() {
+    let env = need_db!(setup("lv_kept").await);
+    let before = OffsetDateTime::now_utc();
+    exchanged(&env).await;
     type Times = (OffsetDateTime, i32, Option<OffsetDateTime>, Option<OffsetDateTime>, Option<OffsetDateTime>);
     let of = async |direction: &str| -> Times {
         let sql = "SELECT as4_timestamp, envelope_bytes, send_tried_at, mls_tried_at, mls_received_at FROM documents WHERE direction = $1";
@@ -318,6 +371,17 @@ async fn the_times_are_kept_as_they_happen() {
     let (theirs, their_size, _, answer, _) = of("inbound").await;
     assert_eq!((theirs, their_size), (sent.replace_millisecond(sent.millisecond()).unwrap(), size), "one message");
     assert!(size as usize > invoice(1).len(), "with its envelope");
+    // Of each report to corner 5 its own.
+    let mut reports: Vec<(i32, bool)> = sqlx::query_as(
+        "SELECT envelope_bytes, as4_timestamp <= dispatched_at AND as4_timestamp < mls_at FROM tdd_attempts",
+    )
+    .fetch_all(&env.st.db)
+    .await
+    .unwrap();
+    let mut got: Vec<_> = env.c5.received.lock().unwrap().iter().map(|sbd| (sbd.len() as i32, true)).collect();
+    reports.sort();
+    got.sort();
+    assert_eq!(reports, got);
     assert!(before < tried.unwrap() && tried.unwrap() <= sent && sent < answer.unwrap(), "{tried:?} {sent} {answer:?}");
     assert!(answer < answered, "{answer:?} {answered:?}");
     let report = measured_first(&env.st.db).await;
@@ -392,9 +456,40 @@ async fn a_status_message_that_took_three_attempts_counts_from_the_first() {
     assert_eq!((&breach["document_id"], &breach["access_point"]), (&json!(id), &json!("POP000773")));
 }
 
-/// A status message whose sender has no address for it was tried all the same.
+/// M2 is "set by C3 at the moment C3 initiates the AS4 send" (guideline on MLS 1.0.0, 7.2), not when a worker took it
+/// up: it may wait for an SMP then, or behind other messages to the same access point.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_status_message_that_finds_no_address_was_tried() {
+async fn a_status_message_counts_from_when_it_went_out() {
+    let env = need_db!(setup_with("lv_went_out", |c| c.fta_reporting = false).await);
+    let (_, (_, key)) = env.seller_and_buyer().await;
+    let h = invoice_header(SELLER, BUYER, &Uuid::new_v4().to_string());
+    assert_eq!(env.as4_send(&env.c5.creds, &h, &invoice(1), &new_message_id()).await.0, 200);
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM documents").fetch_one(&env.st.db).await.unwrap();
+    exec(
+        &env.st.db,
+        "INSERT INTO quota_slots (key, slot, holder, expires_at)
+         SELECT 'send:POP000773', s, gen_random_uuid(), now() + interval '10 minutes' FROM generate_series(0, 15) s",
+    )
+    .await;
+    env.call(&key, reqwest::Method::POST, &format!("/v1/documents/{id}/acknowledge"), None).await;
+    jobs::run_due(&env.st).await.unwrap();
+    assert_eq!(env.count("SELECT count(*) FROM documents WHERE mls_tried_at IS NULL").await, 1, "it waits");
+    // A worker had it a minute after the document was sent, and could send it twenty minutes later.
+    exec(
+        &env.st.db,
+        "DELETE FROM quota_slots;
+         UPDATE documents SET as4_timestamp = as4_timestamp - interval '21 minutes';
+         UPDATE jobs SET attempts = 1, first_attempt_at = now() - interval '20 minutes', run_at = now()",
+    )
+    .await;
+    jobs::run_due(&env.st).await.unwrap();
+    let report = measured_first(&env.st.db).await;
+    assert_eq!(level(&report, "mls-sent"), Some((1, 0, Some(false))), "{report:#}");
+}
+
+/// A status message whose sender has no address for it has not gone out, however often it was tried.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_status_message_that_finds_no_address_has_not_gone_out() {
     let env = need_db!(setup_with("lv_no_address", |c| c.fta_reporting = false).await);
     env.seller_and_buyer().await;
     let stranger = peppol::testpki::self_signed_credentials("POP000444");
@@ -406,17 +501,135 @@ async fn a_status_message_that_finds_no_address_was_tried() {
         env.count("SELECT count(*) FROM jobs WHERE kind = 'mls' AND last_error LIKE '%unavailable in SMP%'").await == 1
     })
     .await;
+    assert_eq!(level(&measured_first(&env.st.db).await, "mls-sent"), Some((0, 0, None)), "it has some minutes");
     exec(&env.st.db, "UPDATE documents SET as4_timestamp = as4_timestamp - interval '1 hour'").await;
-    exec(&env.st.db, "UPDATE jobs SET first_attempt_at = first_attempt_at - interval '45 minutes' WHERE kind = 'mls'")
-        .await;
-    let report = measured_first(&env.st.db).await;
-    assert_eq!(level(&report, "mls-sent"), Some((1, 1, Some(true))), "{report:#}");
-    // Nor is that forgotten once it is given up.
-    exec(&env.st.db, "UPDATE jobs SET max_attempts = attempts + 1, run_at = now() WHERE kind = 'mls'").await;
-    jobs::run_due(&env.st).await.unwrap();
+    // Nor once it is given up.
+    for given_up in [
+        "UPDATE jobs SET first_attempt_at = first_attempt_at - interval '45 minutes'",
+        "UPDATE jobs SET max_attempts = attempts + 1, run_at = now() WHERE kind = 'mls'",
+    ] {
+        exec(&env.st.db, given_up).await;
+        jobs::run_due(&env.st).await.unwrap();
+        let report = measured_first(&env.st.db).await;
+        assert_eq!(level(&report, "mls-sent"), Some((1, 0, Some(false))), "{report:#}");
+        assert!(of(&report, "mls-sent").unwrap()["breaches"][0]["first_attempt_at"].is_null(), "{report:#}");
+    }
     assert_eq!(env.count("SELECT count(*) FROM jobs WHERE kind = 'mls' AND done_at IS NULL").await, 0);
-    let report = measured_first(&env.st.db).await;
-    assert_eq!(level(&report, "mls-sent"), Some((1, 1, Some(true))), "{report:#}");
+}
+
+/// "M1 is extracted from the AS4 message received by C3" (guideline on MLS 1.0.0, 7.1). When its receipt is lost that
+/// is the first one, and the repeat that brings a receipt changes nothing, whether the answer comes after it or was
+/// there before. What the operator sends again after it had failed is another transmission.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_counts_from_the_first_transmission_until_the_operator_sends_another() {
+    let (env, f) = need_db!(setup_faulty("lv_repeats", |_| {}).await);
+    let ((_, a), (_, b)) = env.seller_and_buyer().await;
+    // The buyer's access point takes the invoice and corner 5 the reports, and all the receipts are lost.
+    f.peer.set(Fault::Truncate(20));
+    f.c5.set(Fault::Truncate(20));
+    let id = submitted(&env, &a, 1).await;
+    let of_it = format!("document_id = '{id}'");
+    let answered =
+        format!("SELECT count(*) FROM tdd_attempts WHERE {of_it} AND receipt IS NULL AND mls_at IS NOT NULL");
+    env.until("answered without a receipt", async || env.count(&answered).await == 1).await;
+    let inbound = "SELECT count(*) FROM documents WHERE direction = 'inbound'";
+    env.until("received without a receipt", async || env.count(inbound).await == 1).await;
+    // Ten and a quarter minutes ago, the answer of corner 5 aside.
+    let earlier = "- interval '10 minutes 15 seconds'";
+    exec(
+        &f.direct,
+        &format!(
+            "UPDATE documents SET created_at = created_at {earlier};
+             UPDATE documents SET as4_timestamp = as4_timestamp {earlier} WHERE id = '{id}';
+             UPDATE tdd_attempts SET as4_timestamp = as4_timestamp {earlier} WHERE {of_it}"
+        ),
+    )
+    .await;
+    f.peer.set(Fault::None);
+    f.c5.set(Fault::None);
+    let repeated = "SELECT count(*) FROM documents
+                     WHERE direction = 'outbound' AND receipt IS NOT NULL AND tdd_receipt IS NOT NULL";
+    env.until("repeated", async || env.count(repeated).await == 1).await;
+    let got = env.get(&b, "/v1/documents?direction=inbound").await.1["items"][0]["id"].as_str().unwrap().to_string();
+    env.call(&b, reqwest::Method::POST, &format!("/v1/documents/{got}/acknowledge"), None).await;
+    env.until("confirmed", async || env.doc(&a, &id).await["state"] == "delivered").await;
+    let report = measured_first(&f.direct).await;
+    // (The third is the answer to the buyer's report.)
+    assert_eq!(level(&report, "ae-mls-received"), Some((3, 1, Some(false))), "{report:#}");
+    for breach in of(&report, "ae-mls-received").unwrap()["breaches"].as_array().unwrap() {
+        assert!(breach["document_id"] == json!(id) && breach["seconds"].as_f64().unwrap() > 614.0, "{breach}");
+    }
+
+    // Corner 5 refuses the report about one invoice, and another one fails as the buyer's access point is away for
+    // long.
+    let reaches = async |id: &str, state: &str, fta: &str| {
+        env.until(&format!("{state}, {fta}"), async || {
+            let d = env.doc(&a, id).await;
+            d["state"] == state && d["fta_state"] == fta
+        })
+        .await;
+    };
+    env.c5.refuse.store(true, Relaxed);
+    let refused = submitted(&env, &a, 2).await;
+    reaches(&refused, "sent", "failed").await;
+    env.c5.refuse.store(false, Relaxed);
+    f.peer.set(Fault::Down);
+    let undelivered = submitted(&env, &a, 3).await;
+    reaches(&undelivered, "validated", "accepted").await;
+    exec(
+        &f.direct,
+        "UPDATE jobs SET max_attempts = attempts + 1, run_at = now() WHERE kind = 'send' AND done_at IS NULL",
+    )
+    .await;
+    reaches(&undelivered, "failed", "withdrawn").await;
+    f.peer.set(Fault::None);
+    // Three days later the operator sends both again.
+    let days = "SET as4_timestamp = as4_timestamp - interval '3 days'";
+    exec(&f.direct, &format!("UPDATE documents {days}; UPDATE tdd_attempts {days}")).await;
+    for id in [&refused, &undelivered] {
+        fiscenvo_asp::cli::command(&env.st, "document-retry", std::slice::from_ref(id)).await.unwrap();
+        reaches(id, "sent", "accepted").await;
+    }
+    let anew = "SELECT count(*) FROM documents d JOIN tdd_attempts a ON a.instance_id = d.tdd_instance_id
+                 WHERE (d.id::text = $1 AND a.as4_timestamp > now() - interval '1 hour')
+                    OR (d.id::text = $2 AND least(a.as4_timestamp, d.as4_timestamp) > now() - interval '1 hour')";
+    let anew: i64 = sqlx::query_scalar(anew).bind(&refused).bind(&undelivered).fetch_one(&f.direct).await.unwrap();
+    assert_eq!(anew, 2);
+}
+
+/// "M1 ... is part of the AS4 message received by C3" (7.2): an attempt that finds nobody there starts no clock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attempt_that_reaches_nobody_starts_no_clock() {
+    // The ports of the buyer's access point and of corner 5, taken, but nobody listens yet.
+    let closed = || {
+        let s = tokio::net::TcpSocket::new_v4().unwrap();
+        s.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        s
+    };
+    let (buyers, c5) = (closed(), closed());
+    let elsewhere = |c: &mut fiscenvo_asp::config::Config| {
+        let fiscenvo_asp::config::Directory::Static { path } = &c.directory else { unreachable!() };
+        let mut known: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        for (who, port) in [(BUYER, &buyers), ("0242:000773", &c5)] {
+            known[who]["url"] = json!(format!("http://{}/as4", port.local_addr().unwrap()));
+        }
+        std::fs::write(path, known.to_string()).unwrap();
+    };
+    let env = need_db!(setup_with("lv_nobody", elsewhere).await);
+    let ((_, a), _) = env.seller_and_buyer().await;
+    submitted(&env, &a, 1).await;
+    let in_vain = "SELECT count(*) FROM jobs WHERE kind IN ('send', 'report') AND last_error LIKE '%AS4 POST%'";
+    env.until("tried in vain", async || env.count(in_vain).await == 2).await;
+    let begun = "SELECT count(*) FROM documents d JOIN tdd_attempts r ON r.document_id = d.id
+                  WHERE d.send_tried_at IS NOT NULL AND r.dispatched_at IS NOT NULL";
+    assert_eq!(env.count(&format!("{begun} AND d.as4_timestamp IS NULL AND r.as4_timestamp IS NULL")).await, 1);
+
+    serve(buyers.listen(64).unwrap(), fiscenvo_asp::ap::as4_router(env.st.clone()));
+    serve(c5.listen(64).unwrap(), env.c5.clone().router());
+    exec(&env.st.db, "UPDATE jobs SET run_at = now() WHERE done_at IS NULL").await;
+    let there = format!("{begun} AND d.receipt IS NOT NULL AND r.receipt IS NOT NULL");
+    env.until("there", async || env.count(&there).await == 1).await;
+    assert_eq!(env.count(&format!("{there} AND least(d.as4_timestamp, r.as4_timestamp) > d.send_tried_at")).await, 1);
 }
 
 /// Peppol allows two seconds from the last byte to our receipt. What takes longer is counted and kept with the document.
@@ -430,20 +643,27 @@ async fn a_receipt_that_takes_longer_than_two_seconds_is_a_breach() {
         assert!(code == 200 && answer.contains("Receipt"), "{answer}");
         h.instance_id
     };
-    send().await;
+    let first = send().await;
     // (One already, where the machine is busy.)
     let late = || env.st.metrics.as4_receipts_late.load(Relaxed) as i64;
     let before = late();
+    let kept = async |id: &str| -> Option<i32> {
+        let kept = "SELECT receipt_ms FROM documents WHERE sbdh_instance_id = $1";
+        sqlx::query_scalar(kept).bind(id).fetch_one(&f.direct).await.unwrap()
+    };
+    let of_first = kept(&first).await;
+    // Corner 5's word on its report: a message of its own.
+    let reported = "UPDATE documents SET tdd_instance_id = 'its report' WHERE sbdh_instance_id = $1";
+    sqlx::query(reported).bind(&first).execute(&f.direct).await.unwrap();
+    let (h, mls) = mls_message("000773", "its report", peppol::mls::Code::Accepted);
+    f.db.set(Fault::Latency(Duration::from_millis(100)));
+    let (code, answer) = env.as4_send(&env.c5.creds, &h, &mls, &new_message_id()).await;
+    assert!(code == 200 && answer.contains("Receipt"), "{answer}");
     f.db.set(Fault::Latency(Duration::from_millis(250)));
     let slow = send().await;
     f.db.set(Fault::None);
-    let kept = "SELECT receipt_ms FROM documents WHERE sbdh_instance_id = $1";
-    env.until("kept", async || {
-        let ms: Option<i32> = sqlx::query_scalar(kept).bind(&slow).fetch_one(&f.direct).await.unwrap();
-        ms.is_some_and(|ms| ms > 2000)
-    })
-    .await;
-    assert_eq!(late(), before + 1);
+    env.until("kept", async || kept(&slow).await.is_some_and(|ms| ms > 2000)).await;
+    assert_eq!((late(), kept(&first).await), (before + 2, of_first));
     let report = measured_first(&f.direct).await;
     assert_eq!(level(&report, "receipt"), Some((2, 1 - before, Some(false))), "{report:#}");
 }
@@ -679,4 +899,66 @@ async fn nobody_hears_of_a_delay_that_is_over_and_a_new_sending_has_its_own() {
     later(&f.direct, 9.0).await;
     jobs::run_due(&env.st).await.unwrap();
     assert_eq!(told(&env, &a, &fails).await.len(), 2);
+}
+
+/// A month's report says of what has happened the same before and after the operator has done something about it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_has_happened_stays_measured_whatever_the_operator_does_about_it() {
+    let (env, f) = need_db!(setup_faulty("lv_stays", |c| c.fta_reporting = false).await);
+    let ((_, a), (_, b)) = env.seller_and_buyer().await;
+    let command = async |cmd: &str, args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        fiscenvo_asp::cli::command(&env.st, cmd, &args).await.unwrap();
+    };
+    // Two buyers' access points are away. One client is told after nine minutes, the other one after eleven and a half.
+    f.peer.set(Fault::Down);
+    let (in_time, late) = (submitted(&env, &a, 1).await, submitted(&env, &a, 2).await);
+    jobs::run_due(&env.st).await.unwrap();
+    later(&f.direct, 9.0).await;
+    let tell = |id: &str, at: &str| format!("UPDATE jobs SET run_at = {at} WHERE kind = 'delay' AND ref_id = '{id}'");
+    exec(&f.direct, &tell(&late, "now() + interval '1 hour'")).await;
+    jobs::run_due(&env.st).await.unwrap();
+    later(&f.direct, 2.5).await;
+    exec(&f.direct, &tell(&late, "now()")).await;
+    exec(&f.direct, "UPDATE jobs SET max_attempts = attempts + 1, run_at = now() WHERE kind = 'send'").await;
+    env.until("given up", async || {
+        env.count("SELECT count(*) FROM documents WHERE state = 'failed' AND delayed_at IS NOT NULL").await == 2
+    })
+    .await;
+    // An access point has sent a document and is gone, and our status message went out after twenty-five minutes.
+    let h = invoice_header(SELLER, BUYER, &Uuid::new_v4().to_string());
+    assert_eq!(env.as4_send(&env.c5.creds, &h, &invoice(3), &new_message_id()).await.0, 200);
+    let received: Uuid =
+        sqlx::query_scalar("SELECT id FROM documents WHERE direction = 'inbound'").fetch_one(&f.direct).await.unwrap();
+    f.c5.set(Fault::Down);
+    // (All of them were stored in the same month.)
+    exec(
+        &f.direct,
+        "UPDATE documents SET as4_timestamp = as4_timestamp - interval '25 minutes' WHERE direction = 'inbound';
+         UPDATE documents SET created_at = now() - interval '1 hour'",
+    )
+    .await;
+    env.call(&b, reqwest::Method::POST, &format!("/v1/documents/{received}/acknowledge"), None).await;
+    jobs::run_due(&env.st).await.unwrap();
+
+    let before = measured_first(&f.direct).await;
+    for (name, counts) in [("client-told", (2, 1)), ("mls-sent", (1, 0)), ("ae-mls-sent", (1, 0))] {
+        assert_eq!(level(&before, name), Some((counts.0, counts.1, Some(false))), "{name}: {before:#}");
+    }
+    assert!(of(&before, "ae-mls-sent").unwrap()["breaches"][0]["first_attempt_at"].is_string(), "{before:#}");
+    command("mls-end", &[&received.to_string(), "gone for good"]).await;
+    f.peer.set(Fault::None);
+    for id in [&in_time, &late] {
+        command("document-retry", &[id]).await;
+        env.until("sent after all", async || env.doc(&a, id).await["state"] == "sent").await;
+    }
+    let after = measured_first(&f.direct).await;
+    for name in ["client-told", "mls-sent", "ae-mls-sent"] {
+        assert_eq!(of(&before, name), of(&after, name), "{name}");
+    }
+    // And once more, as if the second sending had failed like the first, and its client heard of it at once.
+    let failed = "state = 'failed', receipt = NULL, sent_at = NULL, delayed_at = send_tried_at";
+    exec(&f.direct, &format!("UPDATE documents SET {failed} WHERE id = '{late}'; DELETE FROM peer_acceptances")).await;
+    command("document-retry", &[&late]).await;
+    assert_eq!(level(&measured_first(&f.direct).await, "client-told"), Some((3, 2, Some(false))));
 }

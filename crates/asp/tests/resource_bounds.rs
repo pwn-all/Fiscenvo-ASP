@@ -115,6 +115,9 @@ fn a_report_reads_its_document_once() {
     assert!(read && reported && taken < once + once / 10, "{taken} bytes, where reading it takes {once}");
     // One that is no invoice is reported as it is.
     assert!(matches!(ubl::for_report("<other/>"), Ok((None, doc)) if doc.nodes.len() == 1));
+    // `document-retry` looks at it before a refused report goes again.
+    let (complete, taken) = allocated_by(|| fiscenvo_asp::tdd::validate_resubmit_payload(&xml));
+    assert!(complete.is_ok() && taken < once + once / 10, "{taken} bytes, where reading it takes {once}");
 }
 
 #[test]
@@ -437,7 +440,7 @@ async fn a_process_has_only_so_many_large_documents_in_hand() {
     let large = submitted(&common::invoice(1).replacen(after, &note, 1)).await;
     let small = submitted(&common::invoice(2)).await;
     // As if others had all of it: the jobs of the large one come back later, with no attempt counted.
-    let others = env.st.room(Some(i32::MAX)).unwrap();
+    let others = env.st.room(usize::MAX).unwrap();
     env.run_jobs().await;
     assert_eq!(env.doc(&a, &small).await["state"], "sent");
     let waiting = "SELECT kind, attempts, last_error IS NULL AND run_at > now() FROM jobs
@@ -461,7 +464,7 @@ async fn a_process_has_only_so_many_large_documents_in_hand() {
     env.until("sent", async || env.doc(&a, &large).await["state"] == "sent").await;
     assert_eq!(read(&large).await.status(), 200);
     // The status message about it needs nothing of it, so it does not wait.
-    let _others = env.st.wait_for_room(Some(i32::MAX)).await;
+    let _others = env.st.wait_for_room(usize::MAX).await;
     let received = env.get(&b, "/v1/documents?direction=inbound").await.1;
     let received = received["items"].as_array().unwrap().iter().find(|d| d["number"] == "INV-2026-0001").unwrap();
     let path = format!("/v1/documents/{}/acknowledge", received["id"].as_str().unwrap());
@@ -471,34 +474,87 @@ async fn a_process_has_only_so_many_large_documents_in_hand() {
 }
 
 /// With the documents in the database, the default, their rows hold them: what there is no room for is not read with
-/// its row either. (All on one thread, whose allocations are counted.)
+/// its row either. Nor what release 2.0.1 has stored, whose rows do not say how much it is. (All on one thread, whose
+/// allocations are counted.)
 #[tokio::test]
 async fn a_document_in_the_database_is_read_only_once_there_is_room_for_it() {
     let env = need_db!(common::setup("rb_inline").await);
     let ((_, key), _) = env.seller_and_buyer().await;
     let size = 4 << 20;
-    let (code, d) = env.submit(&key, &common::large_invoice(1, size), None).await;
+    for (n, stored_by) in [(1, "this release"), (2, "2.0.1")] {
+        if stored_by == "2.0.1" {
+            common::stored_by_2_0_1(&env.st.db).await;
+        }
+        let (code, d) = env.submit(&key, &common::large_invoice(n, size), None).await;
+        assert_eq!(code, 202, "{d}");
+        let id = d["id"].as_str().unwrap();
+        let xml = async || {
+            let get = env.http.get(format!("{}/v1/documents/{id}/xml", env.api)).bearer_auth(&key);
+            let res = get.send().await.unwrap();
+            (res.status().as_u16(), res.bytes().await.unwrap().len())
+        };
+        let others = env.st.room(usize::MAX).unwrap();
+        let before = ALLOCATED.with(Cell::get);
+        env.run_jobs().await;
+        assert_eq!(xml().await.0, 503, "{stored_by}");
+        let read = ALLOCATED.with(Cell::get) - before;
+        assert!(read < size as u64 / 2, "{stored_by}: {read} bytes for a document that has to wait");
+        drop(others);
+        env.until("sent and reported", async || {
+            let d = env.doc(&key, id).await;
+            d["state"] == "sent" && d["fta_state"] == "accepted"
+        })
+        .await;
+        let (code, bytes) = xml().await;
+        assert!(code == 200 && bytes > size, "{stored_by}: {code}, {bytes} bytes");
+    }
+}
+
+/// A large document that does not fit now comes to its turn, and then its report, however many smaller ones keep coming
+/// that do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn smaller_documents_do_not_pass_over_a_large_one_for_ever() {
+    let second = std::time::Duration::from_secs(1);
+    let env = need_db!(
+        common::setup_with("rb_line", |c| {
+            c.max_document_bytes = 1 << 20;
+            c.cluster.max_body_bytes_in_flight = 3 << 20;
+            // A job may take five seconds. Its turn takes longer than that here.
+            c.cluster.job_lease = second;
+            c.http_timeout = second;
+        })
+        .await
+    );
+    let ((_, key), _) = env.seller_and_buyer().await;
+    let (code, d) = env.submit(&key, &common::large_invoice(1, 900 << 10), None).await;
     assert_eq!(code, 202, "{d}");
     let id = d["id"].as_str().unwrap();
-    let xml = async || {
-        let get = env.http.get(format!("{}/v1/documents/{id}/xml", env.api)).bearer_auth(&key);
-        let res = get.send().await.unwrap();
-        (res.status().as_u16(), res.bytes().await.unwrap().len())
-    };
-    let others = env.st.room(Some(i32::MAX)).unwrap();
-    let before = ALLOCATED.with(Cell::get);
+    // The smaller ones have all of the room. Now and then one of them is done, and the next one is there at once. Three
+    // have to be done for the large one.
+    let (st, smaller) = (env.st.clone(), 300 << 10);
+    let mut others: std::collections::VecDeque<_> = std::iter::from_fn(|| st.room(smaller)).collect();
+    assert_eq!(others.len(), 10);
+    let coming = tokio::spawn(async move {
+        loop {
+            for _ in 0..250 {
+                tokio::time::sleep(second / 100).await;
+                others.extend(std::iter::from_fn(|| st.room(smaller)));
+            }
+            others.pop_front();
+        }
+    });
+    // For the first minute it is put back.
     env.run_jobs().await;
-    assert_eq!(xml().await.0, 503);
-    let read = ALLOCATED.with(Cell::get) - before;
-    assert!(read < size as u64 / 2, "{read} bytes for a document that has to wait");
-    drop(others);
-    env.until("sent and reported", async || {
+    let put_back = "SELECT count(*) FROM jobs
+                     WHERE kind IN ('send', 'report') AND done_at IS NULL AND attempts = 0 AND run_at > now()";
+    assert_eq!(env.count(put_back).await, 2);
+    sqlx::query("UPDATE jobs SET created_at = created_at - interval '61 seconds'").execute(&env.st.db).await.unwrap();
+    let gone = env.until("sent and reported", async || {
         let d = env.doc(&key, id).await;
         d["state"] == "sent" && d["fta_state"] == "accepted"
-    })
-    .await;
-    let (code, bytes) = xml().await;
-    assert!(code == 200 && bytes > size, "{code}, {bytes} bytes");
+    });
+    tokio::time::timeout(second * 90, gone).await.expect("its turn does not come");
+    coming.abort();
 }
 
 /// A connection of the pool lives for half an hour, and there are ten or more in each process.
@@ -902,6 +958,58 @@ async fn answers_waiting_for_their_readers_stay_within_the_answer_budget_and_hol
     drop(stalled);
 }
 
+/// Somebody who asks for a document of so many bytes and takes nothing of it: it stays in the memory for answers.
+async fn takes_nothing(env: &common::Env, client: uuid::Uuid, key: &str, bytes: usize) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+    let id = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, sender, receiver, doctype, process,
+                                request_sha256, payload, sbdh_instance_id, retain_until)
+         VALUES ($1, $2, 'outbound', 'rejected', 'not_required', 'invoice', 's', 'r', 'd', 'p',
+                 '', $3, $1::text, now())",
+    )
+    .bind(id)
+    .bind(client)
+    .bind(env.st.vault.seal(&format!("doc:{id}:payload"), &vec![b'x'; bytes]))
+    .execute(&env.st.db)
+    .await
+    .unwrap();
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.set_recv_buffer_size(4096).unwrap();
+    let mut s = sock.connect(env.api.trim_start_matches("http://").parse().unwrap()).await.unwrap();
+    let head = format!("GET /v1/documents/{id}/xml HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {key}\r\n\r\n");
+    s.write_all(head.as_bytes()).await.unwrap();
+    let begun = status_within(&mut s, std::time::Duration::from_secs(20)).await;
+    assert!(begun.as_deref().is_some_and(|l| l.contains("200")), "{begun:?}");
+    s
+}
+
+/// The evidence of a document with a few large reports is larger than all the memory for answers. It goes out all the
+/// same, also while others read theirs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn evidence_larger_than_all_the_memory_for_answers_is_handed_out() {
+    let budget = 8 << 20;
+    let env = need_db!(common::setup_with("rb_evidence", |c| c.cluster.max_body_bytes_in_flight = budget).await);
+    let ((_, a), (buyer, b)) = env.seller_and_buyer().await;
+    let (code, d) = env.submit(&a, &common::large_invoice(1, 7 << 19), None).await;
+    assert_eq!(code, 202, "{d}");
+    let id = d["id"].as_str().unwrap();
+    env.until("sent and reported", async || {
+        let d = env.doc(&a, id).await;
+        d["state"] == "sent" && d["fta_state"] == "accepted"
+    })
+    .await;
+    let _reader = takes_nothing(&env, buyer, &b, 7 << 20).await;
+    let get = env.http.get(format!("{}/v1/documents/{id}/evidence?part=all", env.api)).bearer_auth(&a);
+    let res = get.send().await.unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    let evidence = res.text().await.unwrap();
+    assert!(evidence.len() > budget, "{} bytes", evidence.len());
+    // It has the report twice, as the present one and among the attempts.
+    let evidence: serde_json::Value = serde_json::from_str(&evidence).unwrap();
+    assert!(evidence["tdd_attempts"][0]["xml_base64"] == evidence["tdd_base64"]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_accounts_slow_readers_never_starve_another_accounts_large_answers() {
     use tokio::io::AsyncWriteExt;
@@ -984,7 +1092,7 @@ async fn schema_is_shared_and_invalid_json_validation_is_repeatable() {
         })
         .await
     );
-    let (_, key) = env.client("SchemaCheck", common::ALL).await;
+    let (client, key) = env.client("SchemaCheck", common::ALL).await;
     // Direct check on the router: GET /v1/schemas/document carries Shared, and POST /v1/validate's invalid-JSON
     // early return carries Repeatable.
     let app = fiscenvo_asp::api::router(env.st.clone());
@@ -1020,6 +1128,7 @@ async fn schema_is_shared_and_invalid_json_validation_is_repeatable() {
 
     // End-to-end through api_app: when the >64 KiB error list does not fit the answer budget, it sheds with 503
     // rather than falling back to holding a request slot.
+    let _reader = takes_nothing(&env, client, &key, 16 << 20).await;
     let res = env
         .http
         .post(format!("{}/v1/validate", env.api))
@@ -1265,7 +1374,7 @@ async fn submission_identifiers_are_bounded_and_idempotent_replays_never_hold_re
         })
         .await
     );
-    let ((_, ka), _) = env.seller_and_buyer().await;
+    let ((client, ka), _) = env.seller_and_buyer().await;
 
     // 1. Oversized CustomizationID and ProfileID must be rejected at validation so document_type stays bounded.
     let base = common::invoice(1);
@@ -1311,6 +1420,7 @@ async fn submission_identifiers_are_bounded_and_idempotent_replays_never_hold_re
         .execute(&env.st.db)
         .await
         .unwrap();
+    let reader = takes_nothing(&env, client, &ka, 16 << 20).await;
     let replay = env
         .http
         .post(format!("{}/v1/documents", env.api))
@@ -1340,6 +1450,8 @@ async fn submission_identifiers_are_bounded_and_idempotent_replays_never_hold_re
         .execute(&env.st.db)
         .await
         .unwrap();
+    drop(reader);
+    let _reader = takes_nothing(&env, client, &ka, 16 << 20).await;
     let replay_rej = env
         .http
         .post(format!("{}/v1/documents", env.api))

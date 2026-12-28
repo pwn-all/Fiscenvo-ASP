@@ -13,6 +13,8 @@ use std::time::Duration;
 use common::fault::Fault;
 use common::*;
 use fiscenvo_asp::{AppState, jobs};
+use peppol::mls::Code;
+use serde_json::Value;
 use uuid::Uuid;
 
 fn quick(c: &mut fiscenvo_asp::config::Config) {
@@ -365,6 +367,60 @@ async fn a_lost_commit_answer_never_deletes_the_stored_document_or_its_evidence(
     for id in ids {
         readable(&env, &f.direct, id, "payload").await.unwrap_or_else(|e| panic!("{id}: {e}"));
     }
+}
+
+/// Evidence and the archive read a large report after the row that has its receipt, and the operator may have had
+/// another one sent in between: what they hand out together belongs together.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_receipt_is_handed_out_with_the_report_that_it_is_for() {
+    let (env, f) = need_db!(setup_faulty("in_pairs", quick).await);
+    let ((_, key), _) = env.seller_and_buyer().await;
+    let verdict = |code| *env.c5.verdict.lock().unwrap() = Some(code);
+    let until = async |what: &str, holds: &str| {
+        let sql = format!("SELECT count(*) FROM documents WHERE direction = 'outbound' AND {holds}");
+        env.until(what, async || count(&f.direct, &sql).await == 1).await;
+    };
+    // The answer to a request that has read the row, and reads the reports only once there is another one.
+    let overtaken = async |path: &str, id: &str, end: &str| -> Value {
+        let (l, api) = bind().await;
+        serve(l, fiscenvo_asp::api_app(fresh_replica(&env, "in_pairs", &f).await));
+        f.db.set(Fault::StallAt(b"SELECT attempt_no, kind, transmission_key".to_vec()));
+        let read = tokio::spawn(env.http.get(format!("{api}{path}")).bearer_auth(&key).send());
+        f.db.stalled().await;
+        // (A report says when it was made, to the second: the next one is not the same.)
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        verdict(Code::Accepted);
+        fiscenvo_asp::cli::command(&env.st, "document-retry", &[id.to_string()]).await.unwrap();
+        until("another one", &format!("fta_state = '{end}'")).await;
+        f.db.set(Fault::None);
+        serde_json::from_str(&read.await.unwrap().unwrap().text().await.unwrap()).unwrap()
+    };
+    let belong_together = |answer: &Value, receipt: &str, report: &str| {
+        let attempts = answer["tdd_attempts"].as_array().unwrap();
+        let of = attempts.iter().position(|a| a["receipt_base64"] == answer[receipt]).unwrap();
+        assert!(attempts.get(of + 1).is_some_and(|a| a["xml_base64"] != attempts[of]["xml_base64"]), "no other one");
+        assert!(answer[report] == attempts[of]["xml_base64"], "{receipt} is not for {report}");
+    };
+    verdict(Code::Rejected);
+    let (code, d) = env.submit(&key, &large_invoice(1, 100 << 10), None).await;
+    assert_eq!(code, 202, "{d}");
+    let id = d["id"].as_str().unwrap();
+    until("a report refused", "state = 'sent' AND fta_state = 'rejected' AND tdd_receipt IS NOT NULL").await;
+    let line = overtaken(&format!("/v1/archive/export?{}", around_now()), id, "accepted").await;
+    belong_together(&line, "tdd_receipt_base64", "tdd_base64");
+    // The same with a withdrawal: the buyer refuses the invoice.
+    until("its correction taken", "tdd_receipt IS NOT NULL").await;
+    verdict(Code::Rejected);
+    let sbdh: String = sqlx::query_scalar("SELECT sbdh_instance_id FROM documents WHERE id = $1::uuid")
+        .bind(id)
+        .fetch_one(&f.direct)
+        .await
+        .unwrap();
+    let (h, refusal) = mls_message("000001", &sbdh, Code::Rejected);
+    assert_eq!(env.as4_send(env.st.ap.as_deref().unwrap(), &h, &refusal, &new_message_id()).await.0, 200);
+    until("a withdrawal refused", "tdd_withdraw_mls_rejected AND tdd_withdraw_receipt IS NOT NULL").await;
+    let evidence = overtaken(&format!("/v1/documents/{id}/evidence?part=all"), id, "withdrawn").await;
+    belong_together(&evidence, "tdd_withdraw_receipt_base64", "tdd_withdraw_base64");
 }
 
 // ---------------------------------------------------------------------------------------------------------------

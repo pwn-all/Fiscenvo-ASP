@@ -120,25 +120,27 @@ impl Pace {
     }
 }
 
-#[allow(clippy::type_complexity)]
-type ExportRow = (
-    Uuid,
-    String,
-    String,
-    String,
-    Option<String>,
-    String,
-    String,
-    Vec<u8>,
-    Option<Vec<u8>>,
-    Option<Vec<u8>>,
-    time::OffsetDateTime,
-    Option<Vec<u8>>,
-    Option<Vec<u8>>,
-    Option<Vec<u8>>,
-    Option<String>,
-    Option<i32>,
-);
+#[derive(sqlx::FromRow)]
+struct ExportRow {
+    id: Uuid,
+    direction: String,
+    state: String,
+    fta_state: String,
+    number: Option<String>,
+    sender: String,
+    receiver: String,
+    payload: Vec<u8>,
+    tdd: Option<Vec<u8>>,
+    tdd_instance_id: Option<String>,
+    receipt: Option<Vec<u8>>,
+    created_at: time::OffsetDateTime,
+    tdd_receipt: Option<Vec<u8>>,
+    tdd_withdraw: Option<Vec<u8>>,
+    tdd_withdraw_instance_id: Option<String>,
+    tdd_withdraw_receipt: Option<Vec<u8>>,
+    pint_version: Option<String>,
+    envelope_bytes: Option<i32>,
+}
 
 /// Loads and decrypts all immutable TDD attempts (S, F, R, W) for `id` in chronological order.
 pub(crate) async fn load_tdd_attempts(
@@ -164,13 +166,14 @@ pub(crate) async fn load_tdd_attempts(
         Option<time::OffsetDateTime>,
         Option<Vec<u8>>,
         time::OffsetDateTime,
-    )> = sqlx::query_as(
-        "SELECT attempt_no, kind, transmission_key, instance_id, as4_message_id, ref_digests, peer_ap, xml, receipt,
-                dispatched_at, sent_at, mls_code, mls_at, mls_detail, created_at
+    )> = sqlx::query_as(concat!(
+        "SELECT attempt_no, kind, transmission_key, instance_id, as4_message_id, ref_digests, peer_ap, ",
+        unless_large!("xml"),
+        ", receipt, dispatched_at, sent_at, mls_code, mls_at, mls_detail, created_at
            FROM tdd_attempts
           WHERE document_id = $1
-          ORDER BY created_at, attempt_no, id",
-    )
+          ORDER BY created_at, attempt_no, id"
+    ))
     .bind(id)
     .fetch_all(pool)
     .await
@@ -196,6 +199,8 @@ pub(crate) async fn load_tdd_attempts(
     {
         let (xml_field, rcpt_field) =
             if kind == "W" { ("tdd_withdraw", "tdd_withdraw_receipt") } else { ("tdd", "tdd_receipt") };
+        // (One after the other: together they may be many times the document.)
+        let xml = whole(pool, id, xml_field, Some(&instance_id), &xml).await.map_err(|e| e.to_string())?;
         let xml_plain =
             st.blobs.get(&st.vault, &format!("doc:{id}:{xml_field}"), &xml).await.map_err(|e| e.to_string())?;
         let rcpt_plain = match receipt {
@@ -243,9 +248,12 @@ async fn write_lines(
             unless_large!("payload"),
             ", ",
             unless_large!("tdd"),
-            ", receipt, created_at, tdd_receipt, ",
+            ", tdd_instance_id, receipt, created_at, tdd_receipt, ",
             unless_large!("tdd_withdraw"),
-            ", tdd_withdraw_receipt, pint_version, envelope_bytes
+            // (`AppState::size_of` would ask again for each document of an older release. Its row has the size, unless
+            // it only points into the object store, which takes less than 2 KiB.)
+            ", tdd_withdraw_instance_id, tdd_withdraw_receipt, pint_version,
+                    coalesce(envelope_bytes, nullif(greatest(octet_length(payload), 2048), 2048)) AS envelope_bytes
                FROM documents
               WHERE client_id = $1 AND created_at >= $2 AND created_at < $3
                 AND ($4::timestamptz IS NULL OR (created_at, id) > ($4, $5))
@@ -259,32 +267,14 @@ async fn write_lines(
         .fetch_optional(&st.read_db)
         .await
         .map_err(|e| e.to_string())?;
-        let Some((
-            id,
-            direction,
-            state,
-            fta_state,
-            number,
-            sender,
-            receiver,
-            payload,
-            tdd,
-            receipt,
-            created,
-            tdd_receipt,
-            tdd_withdraw,
-            tdd_withdraw_receipt,
-            pint,
-            bytes,
-        )) = row
-        else {
-            return Ok(());
-        };
+        let Some(d) = row else { return Ok(()) };
+        let (id, created) = (d.id, d.created_at);
         after = Some((created, id));
-        let _room = st.wait_for_room(bytes).await;
-        let open = async |field: &str, s: Option<Vec<u8>>| match s {
+        let _room = st.wait_for_room(st.size_of(id, d.envelope_bytes).await).await;
+        // (While it waited the document may have got another report than the one whose receipt it has here.)
+        let open = async |field: &str, instance: Option<&str>, s: Option<Vec<u8>>| match s {
             Some(s) => {
-                let s = whole(&st.read_db, id, field, &s).await.map_err(|e| e.to_string())?;
+                let s = whole(&st.read_db, id, field, instance, &s).await.map_err(|e| e.to_string())?;
                 st.blobs.get(&st.vault, &format!("doc:{id}:{field}"), &s).await.map(Some).map_err(|e| e.to_string())
             }
             None => Ok(None),
@@ -304,17 +294,19 @@ async fn write_lines(
             .map(|(s, d, at)| json!({ "event": s, "detail": d.and_then(|d| st.vault.open_string(&format!("event:{id}"), &d).ok()), "at": crate::rfc3339(at) }))
             .collect();
         let tdd_attempts = load_tdd_attempts(st, &st.read_db, id).await?;
+        let (tdd_id, withdraw_id) = (d.tdd_instance_id.as_deref(), d.tdd_withdraw_instance_id.as_deref());
         let line = json!({
-            "id": id, "direction": direction, "state": state, "fta_state": fta_state, "number": number, "sender": sender, "receiver": receiver,
+            "id": id, "direction": d.direction, "state": d.state, "fta_state": d.fta_state, "number": d.number,
+            "sender": d.sender, "receiver": d.receiver,
             "created_at": crate::rfc3339(created),
-            "document_base64": open("payload", Some(payload)).await?.map(b64),
-            "tdd_base64": open("tdd", tdd).await?.map(b64),
-            "receipt_base64": open("receipt", receipt).await?.map(b64),
-            "tdd_receipt_base64": open("tdd_receipt", tdd_receipt).await?.map(b64),
-            "tdd_withdraw_base64": open("tdd_withdraw", tdd_withdraw).await?.map(b64),
-            "tdd_withdraw_receipt_base64": open("tdd_withdraw_receipt", tdd_withdraw_receipt).await?.map(b64),
+            "document_base64": open("payload", None, Some(d.payload)).await?.map(b64),
+            "tdd_base64": open("tdd", tdd_id, d.tdd).await?.map(b64),
+            "receipt_base64": open("receipt", None, d.receipt).await?.map(b64),
+            "tdd_receipt_base64": open("tdd_receipt", None, d.tdd_receipt).await?.map(b64),
+            "tdd_withdraw_base64": open("tdd_withdraw", withdraw_id, d.tdd_withdraw).await?.map(b64),
+            "tdd_withdraw_receipt_base64": open("tdd_withdraw_receipt", None, d.tdd_withdraw_receipt).await?.map(b64),
             "tdd_attempts": tdd_attempts,
-            "pint_version": pint,
+            "pint_version": d.pint_version,
             "events": events,
         });
         let line = format!("{line}\n");

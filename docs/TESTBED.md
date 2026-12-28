@@ -98,7 +98,8 @@ is printed, and kept in a folder for each file (`<evidence directory>/<time>-<nu
 | ---- | ---------- |
 | `envelope.xml` | The envelope, byte for byte as it was sent |
 | `access-point.cer` | The certificate of the receiving access point, from its SMP (`openssl x509 -inform der -noout -text -in access-point.cer`) |
-| `receipt.xml` | The signed AS4 receipt; or `refusal.xml`, the ebMS error of the other side; or `answer.txt`, an answer that is neither |
+| `receipt.xml` | The signed AS4 receipt, the SOAP message that was verified; or `refusal.xml`, the ebMS error of the other side |
+| `answer.txt` | The answer as it came, when it is neither of the two, or one of them inside a MIME message |
 | `summary.txt` | What was printed: the SHA-256 of the envelope, sender, receiver, document type, process, instance identifier, access point, its certificate and issuer, message id, time, result |
 
 The exit code is 0 when every file has its receipt. The command works with `PEPPOL_STAGE=test` only: in production
@@ -236,7 +237,7 @@ indent it. An invoice of 10 MB has up to 870 000.
 
 For larger files raise both settings of `asp-ap`: `MAX_BODY_BYTES_IN_FLIGHT` must be at least 2 × `MAX_DOCUMENT_BYTES` +
 1 MiB (`MAX_DOCUMENT_BYTES=62914560` and `MAX_BODY_BYTES_IN_FLIGHT=126877696` take 60 MiB; what 100 MB take: [DEPLOYMENT.md](DEPLOYMENT.md#what-peppol-asks-for)). The command sends up to
-100 MiB whatever they say.
+100 MiB whatever they say, and refuses a larger file.
 
 ## What only the Testbed sees
 

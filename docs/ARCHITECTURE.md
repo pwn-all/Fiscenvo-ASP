@@ -123,7 +123,8 @@ It implements no cryptographic primitive and no certificate arithmetic; those co
   authentication), and as many bytes of answers over 64 KiB waiting for their readers (an account's first answer whatever
   its size, more of them within a quarter; held until taken: handed to the connection 64 KiB at a time); as many bytes of
   stored documents that a process has in hand to send, report, export or hand out (`AppState::room`; without room a job comes back
-  some seconds later, a reader gets `503`, an export waits; once a message is built and on its way it takes a quarter, so that a
+  some seconds later, and one that is older than a minute stands in line, so that smaller ones do not pass it over; a reader gets
+  `503`, an export waits; once a message is built and on its way it takes a quarter, so that a
   receiver that hangs does not hold up what goes to others), and of received ones from before they are unpacked until they are
   answered (the next ones wait: a message of one megabyte may unpack to a hundred), documents up to 64 KiB not counted; oversized
   bodies drained outside the request slots
@@ -499,6 +500,14 @@ when it runs, whatever it was queued for, and ends only if that is still so: wha
 registration does not wait for it and does not fail with it. Participants that a national SMP publishes are for that SMP
 to announce.
 
+The job is only the messenger. What the Directory has confirmed is kept with the participant (`in_directory`; NULL when it
+may have done what it was told without an answer that reached us), and what it still has to hear follows from that,
+`directory` and `status` (`directory::untold`): an entry or a deletion. So nothing is lost with a job that was given up, ended
+for a rollback or run where the Directory is off, nor with a change that a node of the release before has made.
+`directory-retry` queues what is open. The Directory deletes an entry whoever has made it: a deletion goes only while the SML
+names no other SMP for the participant, and `participant-migrate-out` has the entry deleted itself before it prepares the key
+for the next SMP.
+
 ### IRAS
 
 Singapore's IRAS (`asp::iras`) is no Peppol participant. The transaction that records the receiver's receipt (or, once the
@@ -548,8 +557,9 @@ webhooks, `webhook_events.partner_id`) tells it about keys, suspensions, partici
 behind a participant (OpenPeppol Internal Regulations Part II, §3.3.1). `end_user_history` has a sealed row for every version of the
 record and every check of it, the last version is the record; `participants` has in clear only the names of the items that are
 there, the last check and when the next is due, so lists and gauges open nothing. In production `end_user::check_in` stands in the
-transaction that takes somebody on (`participant-verify`, `participant-migrate-in`): it refuses an incomplete record, and a check
-that names no source. A change sets the check due and touches neither the status nor the network; those who were there before the
+transaction that takes somebody on (`participant-verify`, `participant-migrate-in`), with the participant locked: it refuses an
+incomplete record, a check that names no source, and one of another version of the record than the last (`end_user_history.n`), which
+nobody would have looked at. A change sets the check due and touches neither the status nor the network; those who were there before the
 register are due without ever having been checked.
 
 **The audit log** ([OPERATIONS.md](OPERATIONS.md#who-did-what), `asp::audit`) has an entry for each change by an
@@ -562,13 +572,14 @@ and it is held for two statements and the COMMIT, never during a call to somebod
 five seconds has changed nothing (`503`), and has nothing locked any more. A change takes about a millisecond longer for
 that (0.6 and 1.7 ms, median), and the whole cluster makes some 360 of them in a second, one after the other
 (`audit::sealed_changes_a_second`, PostgreSQL 18 on the same 8 vCPUs, busy with other work); 200 000 entries are checked
-in less than a second. Submitting, receiving and reporting documents writes no entry.
+in less than a second. Submitting, receiving, acknowledging and reporting documents writes no entry.
 
 The seals are in a table of their own, `audit_chain`, to which a trigger adds a row for each entry. So `audit_log`
 itself is never updated (another trigger refuses that), and a node of the release before, which knows nothing of all
 this, writes as it did. What it has written, or somebody by hand, is sealed by the next transaction that seals or by the
 leader's hourly housekeeping, and marked as sealed by another; `audit-verify` names those entries, since nobody can tell
-the two apart. The retention purge takes a piece from the beginning of the chain, once it has checked it and its age,
+the two apart. (A third trigger keeps of a webhook's address the host only: that release wrote all of it, and what comes after the
+host may be a secret.) The retention purge takes a piece from the beginning of the chain, once it has checked it and its age,
 and leaves an entry with the last MAC that went, sealed as documents are: nobody else can say that something is gone
 after its time. There the check begins from then on.
 
@@ -766,10 +777,10 @@ row (an interrupted purge finishes on its next run); `fiscenvo-asp migrate` crea
   acknowledged) uses the primary, the SMP asks it before it says that a participant is not here, and so
   does the monthly Peppol Reporting (a lagging replica would miss the month's last transmissions; the month is
   counted, grouped by the database, two hours into the next month by the database's clock).
-* **Service levels** (`asp::levels`): the times that they are measured from stand on the document (migration 0049), written by the
-  statements that change it anyway, so that no message costs a write more; only a receipt that took too long is written down
-  afterwards. The report reads the month through the index on client and time, a day per statement: a longer one would keep the
-  primary from cleaning up behind its queue, and a replica would cancel it.
+* **Service levels** (`asp::levels`): the times that they are measured from stand on the document (migration 0049) and on each of its
+  reports (0054), written by the statements that change them anyway, so that no message costs a write more; only a receipt that took too
+  long is written down afterwards. The report reads the month through the index on client and time, a day per statement: a longer one
+  would keep the primary from cleaning up behind its queue, and a replica would cancel it.
 * **Hot queries are indexed**: the claim (`jobs (priority, client_id, run_at) WHERE done_at IS NULL`), job lookups
   by object and by whom they wait for, open-job uniqueness, finished-job purge; documents by client, idempotency key,
   invoice UUID and number, SBDH and TDD instance ids, retention date; events by document; duplicate markers by (peer, MessageId); transmissions by

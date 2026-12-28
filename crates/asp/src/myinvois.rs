@@ -638,9 +638,12 @@ async fn valid(client: &Client<'_>, job: &Job, summary: &Value) -> Result<Outcom
     .bind(id)
     .fetch_one(&st.db)
     .await?;
-    let Some(_room) = st.room(bytes) else { return Ok(crate::jobs::no_room()) };
+    let _room = match crate::jobs::room(st, job, bytes).await {
+        Ok(room) => room,
+        Err(later) => return Ok(later),
+    };
     let blob = format!("doc:{id}:payload");
-    let sealed = whole(&st.db, id, "payload", &old).await?;
+    let sealed = whole(&st.db, id, "payload", None, &old).await?;
     let payload = st.blobs.get_string(&st.vault, &blob, &sealed).await.map_err(|e| Trouble::Retry(e.to_string()))?;
     let payload = document::enrich(&payload, uuid, &link, at).map_err(Trouble::Fail)?;
     let new = st.blobs.put(&st.vault, &blob, payload.as_bytes()).await.map_err(|e| Trouble::Retry(e.to_string()))?;

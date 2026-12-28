@@ -184,6 +184,10 @@ async fn status_names_what_needs_somebody_until_it_is_settled() {
     exec(&w.env, "UPDATE jobs SET created_at = now() - interval '11 minutes' WHERE kind = 'send'").await;
     let (all, needs) = status(st).await;
     assert!(needs == ["waiting"] && all["waiting"]["says"].as_str().unwrap().ends_with("ten minutes"), "{all:#}");
+    // Two providers with a certificate that is not valid: each has to hear of it.
+    let lapsed = "UPDATE jobs SET waits_for = 'certificate', last_error = 'certificate of ' || id WHERE kind = 'send'";
+    exec(&w.env, lapsed).await;
+    assert_eq!(status(st).await.0["waiting"]["rows"].as_array().unwrap().len(), 2);
     exec(&w.env, "UPDATE jobs SET waits_for = 'registration' WHERE kind = 'send'").await;
     quiet("a Slovak buyer who is not on Peppol").await;
     exec(&w.env, "UPDATE jobs SET created_at = now() - interval '2 days' WHERE kind = 'send'").await;
@@ -247,6 +251,18 @@ async fn status_watches_the_workers_the_certificates_and_the_end_users_too() {
         let row = row(&all["waiting"]["rows"], "what", kind);
         assert!(row["reason"].as_str().unwrap().contains(reason), "{row}");
     }
+    // Two providers whose certificates have lapsed: somebody has to talk to both.
+    exec(
+        &w.env,
+        "INSERT INTO jobs (kind, ref_id, max_attempts, run_at, waits_for, last_error)
+         SELECT 'send', gen_random_uuid(), 9, now() + interval '1 hour', 'certificate', name || ' expired'
+           FROM unnest(ARRAY['POP000333', 'POP000444']) name",
+    )
+    .await;
+    let rows = &status(st).await.0["waiting"]["rows"];
+    for expired in ["POP000333 expired", "POP000444 expired"] {
+        assert_eq!(row(rows, "reason", expired)["who"], "certificate");
+    }
     // A webhook that its client does not take is given up without a document.
     exec(
         &w.env,
@@ -259,13 +275,15 @@ async fn status_watches_the_workers_the_certificates_and_the_end_users_too() {
     assert!(needs == ["given_up"] && row["what"] == "webhook" && row["reason"] == "HTTP 410", "{all:#}");
     assert!(row["ids"].is_null() && row["example"].is_null(), "{row}");
     exec(&w.env, "DELETE FROM jobs").await;
-    // What a tax authority has refused, without what a corrected document has replaced.
+    // What a tax authority has refused, without what a corrected document has replaced, and without a sale that IRAS
+    // has refused: its seller corrects that elsewhere.
     let insert = "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, sender, receiver, doctype, process, request_sha256,
                                          payload, sbdh_instance_id, retain_until, tdd_withdraw_mls_rejected)
                   SELECT gen_random_uuid(), (SELECT id FROM clients WHERE NOT sandbox LIMIT 1), direction, state, 'rejected', 'invoice', sender,
                          '0235:1001234567', 'd', 'p', '', '', gen_random_uuid(), now(), back
                     FROM (VALUES ('outbound', 'sent', '0248:OM1100003554', false), ('outbound', 'failed', '0245:2020317068', true),
-                                 ('outbound', 'rejected', '0245:2020317068', false), ('inbound', 'rejected', '0235:1009999999', false))
+                                 ('outbound', 'rejected', '0245:2020317068', false), ('inbound', 'rejected', '0235:1009999999', false),
+                                 ('inbound', 'validated', '0195:SGUEN202012345A', false), ('outbound', 'delivered', '0195:SGUEN202012345A', false))
                          v(direction, state, sender, back)";
     exec(&w.env, insert).await;
     let (all, needs) = status(st).await;
@@ -273,14 +291,14 @@ async fn status_watches_the_workers_the_certificates_and_the_end_users_too() {
     let mut said: Vec<_> = rows.iter().map(|r| format!("{} {} {}", r["refused"], r["what"], r["who"])).collect();
     said.sort();
     let expected = [
-        "1 \"report\" \"FTA\"",
         "1 \"report\" \"OTA\"",
         "1 \"withdrawal of a report\" \"Slovak Financial Administration\"",
+        "2 \"report\" \"FTA\"",
     ];
     assert_eq!((needs.join(" ").as_str(), said), ("refused", expected.map(str::to_string).into()), "{all:#}");
     let queue =
         fiscenvo_asp::metrics::queue(&w.env.st.db, Duration::from_secs(60), Duration::from_secs(60)).await.unwrap();
-    assert_eq!(queue.fta_refused, 3);
+    assert_eq!(queue.fta_refused, 4);
     exec(&w.env, "DELETE FROM documents").await;
     // A job that could run and does not.
     exec(
@@ -322,7 +340,8 @@ async fn status_watches_the_workers_the_certificates_and_the_end_users_too() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_is_overdue_is_what_the_gauges_count_by_who_has_to_answer() {
     let w = need_db!(world("ops_overdue").await);
-    // Each of them late, not late yet, and of a sandbox account.
+    // Each of them late, not late yet, and of a sandbox account. (The one that is `rejected` has been corrected: nobody
+    // waits for the answer to its report.)
     let insert = "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, sender, receiver, doctype, process,
                                 request_sha256, payload, sbdh_instance_id, retain_until, peer_ap, sandbox, created_at, updated_at,
                                 sent_at, tdd_sent_at, tdd_withdraw_requested_at, positive_mls_expected, mls_required)
@@ -334,6 +353,7 @@ async fn what_is_overdue_is_what_the_gauges_count_by_who_has_to_answer() {
                         ('inbound',  'received',  'pending',  '0192:2', '0235:1', false, false),
                         ('outbound', 'failed',    'pending',  '0235:1', '0235:2', true,  false),
                         ('outbound', 'delivered', 'reported', '0248:1', '0192:2', false, false),
+                        ('outbound', 'rejected',  'reported', '0245:1', '0245:2', false, false),
                         ('outbound', 'sent',      'accepted', '0235:1', '0235:2', false, true),
                         ('outbound', 'sent',      'accepted', '0248:1', '0248:2', false, true),
                         ('outbound', 'sent',      'accepted', '0235:1', '0192:2', false, true),
@@ -364,6 +384,8 @@ async fn what_is_overdue_is_what_the_gauges_count_by_who_has_to_answer() {
     let minutes = |m: u64| Duration::from_secs(60 * m);
     let gauges = metrics::queue(&w.env.st.db, minutes(15), minutes(10)).await.unwrap();
     assert_eq!((gauges.fta_overdue, gauges.mls_overdue), (5, 4), "as many as the rows say");
+    let unanswered = ask(&w.env, "document-retry", &["--reports-unanswered"]).await;
+    assert_eq!(crate::all(&unanswered, "documents"), ["1"], "{unanswered:#}");
 }
 
 /// Whatever somebody quotes from their side, also before anybody has answered.
@@ -393,11 +415,18 @@ async fn a_document_is_found_by_everything_that_somebody_may_quote() {
         assert_eq!(found(id).await, [sent.as_str()], "{id}");
     }
 
+    // What its receiver's access point has said of it, from which no document has come yet.
+    let (h, said) = mls_message("000333", &sbdh, peppol::mls::Code::Accepted);
+    let their_message = new_message_id();
+    assert_eq!(w.env.as4_send(&w.peers[0].creds, &h, &said, &their_message).await.0, 200);
+    assert_eq!(found(&their_message).await, [sent.as_str()]);
+
     let (received, its_sbdh, its_as4) = w.received(7).await;
     w.attempt().await;
     let ours = w.peers[0].message_ids.lock().unwrap().iter().find(|id| **id != unanswered).unwrap().clone();
     let mls = of(&received, "mls_instance_id").await;
-    for id in ["INV-2026-0007", &received, &its_sbdh, &its_as4, &mls, &ours] {
+    let its_uuid = of(&received, "doc_uuid").await;
+    for id in ["INV-2026-0007", &its_uuid, &its_uuid.to_uppercase(), &received, &its_sbdh, &its_as4, &mls, &ours] {
         assert_eq!(found(id).await, [received.as_str()], "{id}");
     }
     // Everything of a company of ours, the newest first.
@@ -549,6 +578,7 @@ async fn what_was_given_up_goes_out_again_together() {
         &["--failed-since", &yesterday, "--reports-unanswered"],
         &["--failed-since", &yesterday, "--confirm-c5-missing"],
         &["--reports-unanswered", "--receiver", BUYER],
+        &["--failed-since", &yesterday, "--until", &tomorrow],
         &["--failed-since", &yesterday, &fifth],
     ] {
         say(&w.env, "document-retry", wrong).await.unwrap_err();
@@ -570,19 +600,48 @@ async fn reports_without_an_answer_go_again_once_corner_5_says_that_it_has_none(
     // One of them is an Omani one: only the authority can repeat its answer.
     let omani = format!("UPDATE documents SET sender = '0248:1' WHERE id = '{}'", ids[1]);
     exec(&w.env, &omani).await;
-    for more in [&[][..], &["--yes"], &["--confirm-c5-missing"]] {
+    for more in [&[][..], &["--yes"]] {
         let rows = unanswered(more).await;
         assert_eq!(all(&rows, "documents"), ["1", "1"], "{rows:#}");
         assert!(rows[0]["left_out"].is_null() && rows[1]["left_out"].as_str().unwrap().contains("the OTA"), "{rows:#}");
     }
+    // The command to repeat it with has the time of what it has counted.
     let text = say(&w.env, "document-retry", &["--reports-unanswered", "--yes"]).await.unwrap();
+    let repeat = text.lines().last().unwrap().trim().strip_prefix("fiscenvo-asp document-retry ").unwrap();
+    let [_, "--until", counted, "--confirm-c5-missing", "--yes"] = repeat.split(' ').collect::<Vec<_>>()[..] else {
+        panic!("{text}")
+    };
     assert!(text.contains("Ask corner 5 first"), "{text}");
-    assert_eq!(w.env.count("SELECT count(*) FROM jobs WHERE done_at IS NULL").await, 0, "nothing without both");
+    assert_eq!(unanswered(&["--until", counted]).await[0]["until"], counted);
+    // One more has become overdue while corner 5 was asked about the others.
+    let third = w.submit(&invoice(3)).await;
+    w.reaches(&third, "sent", "reported").await;
+    exec(&w.env, &format!("UPDATE documents SET tdd_sent_at = now() - interval '12 minutes' WHERE id = '{third}'"))
+        .await;
+    assert_eq!(all(&unanswered(&[]).await, "documents"), ["2", "1"]);
+    let ago = |minutes| {
+        let at = time::OffsetDateTime::now_utc() - time::Duration::minutes(minutes);
+        at.format(&time::format_description::well_known::Rfc3339).unwrap()
+    };
+    let (asked, to_come) = (ago(5), ago(-5));
+    for without in [&[][..], &["--until", "at noon"], &["--until", &to_come], &["--until"]] {
+        let args = [&["--reports-unanswered", "--confirm-c5-missing", "--yes"], without].concat();
+        let refused = say(&w.env, "document-retry", &args).await.unwrap_err();
+        assert!(refused.contains("--until"), "{refused}");
+    }
+    assert_eq!(w.env.count("SELECT count(*) FROM jobs WHERE done_at IS NULL").await, 0, "nothing without all of it");
     *w.env.c5.verdict.lock().unwrap() = Some(peppol::mls::Code::Accepted);
-    let done = unanswered(&["--confirm-c5-missing", "--yes"]).await;
+    let done = unanswered(&["--until", &asked, "--confirm-c5-missing", "--yes"]).await;
     assert_eq!((&done["queued"][0]["document"], &done["queued"][0]["jobs"]), (&json!(ids[0]), &json!(["report"])));
-    assert_eq!(all(&done["left_out"], "document"), [ids[1].as_str()]);
+    assert_eq!((all(&done["queued"], "document").len(), all(&done["left_out"], "document")), (1, vec![ids[1].clone()]));
     w.reaches(&ids[0], "sent", "accepted").await;
+    // Whatever the selection was, the document itself is asked, once it is locked: somebody may have sent its report
+    // again since.
+    let only = pipeline::Only::Unanswered(time::OffsetDateTime::now_utc() - time::Duration::minutes(5));
+    let again = pipeline::retry_only(&w.env.st, third.parse().unwrap(), true, Some(only), "operator").await.unwrap();
+    assert!(again.queued.is_empty(), "{:?}", again.queued);
+    let shown = ask(&w.env, "document-show", &[&third]).await;
+    assert_eq!((&shown["fta_state"], shown.to_string().contains("--confirm-c5-missing")), (&json!("reported"), false));
 }
 
 /// docs/OPERATIONS.md, "Our status message does not reach the access point".
@@ -627,6 +686,10 @@ async fn a_status_message_is_listed_sent_at_once_or_ended() {
     assert_eq!(status(&w.env.st).await.1, ["given_up", "overdue"]);
     w.peers[0].refuse.store(false, Relaxed);
     assert_eq!(ask(&w.env, "mls-send", &["POP000333"]).await["queued"].as_array().unwrap().len(), 2);
+    // (`document-retry` for all that was given up has the same.)
+    exec(&w.env, "DELETE FROM jobs WHERE kind = 'mls' AND done_at IS NULL").await;
+    let given_up = ask(&w.env, "document-retry", &["--failed-since", "2026-01-01", "--yes"]).await;
+    assert_eq!(all(&given_up["queued"], "jobs"), ["[\"mls\"]", "[\"mls\"]"], "{given_up:#}");
     jobs::run_due(&w.env.st).await.unwrap();
     assert_eq!((answers(), list(&[]).await), (3, json!([])));
     for id in [&second, &third] {
@@ -651,7 +714,45 @@ async fn a_status_message_is_listed_sent_at_once_or_ended() {
             .fetch_all(&w.env.st.db)
             .await
             .unwrap();
-    assert_eq!(audited, [("mls.end".into(), 1), ("mls.send".into(), 3)]);
+    assert_eq!(audited, [("document.retry".into(), 3), ("mls.end".into(), 1), ("mls.send".into(), 3)]);
+    let of_client = format!("SELECT count(*) FROM audit_log WHERE action LIKE 'mls.%' AND client_id = '{}'", w.client);
+    assert_eq!(w.env.count(&of_client).await, 4, "whose document it was");
+}
+
+/// One person sends the messages to an access point again while another one ends one of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_status_message_that_was_ended_does_not_go_out_any_more() {
+    let w = need_db!(world("ops_mls_ended").await);
+    let db = &w.env.st.db;
+    w.peers[0].refuse.store(true, Relaxed);
+    let (first, second) = (w.received(1).await.0, w.received(2).await.0);
+    w.attempt().await;
+    w.peers[0].refuse.store(false, Relaxed);
+    exec(&w.env, "UPDATE documents SET created_at = created_at - interval '1 hour'").await;
+    // The first command has chosen both, and waits for the first document.
+    let mut held = db.begin().await.unwrap();
+    let hold = sqlx::query_scalar("SELECT pg_backend_pid() FROM documents WHERE id = $1::uuid FOR UPDATE").bind(&first);
+    let pid: i32 = hold.fetch_one(&mut *held).await.unwrap();
+    let st = w.env.st.clone();
+    let sending =
+        tokio::spawn(async move { ops::cli(&st, "mls-send", &["POP000333".into(), "--json".into()], "Ann").await });
+    let waits = format!("SELECT count(*) FROM pg_stat_activity WHERE {pid} = ANY (pg_blocking_pids(pid))");
+    while w.env.count(&waits).await == 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    ask(&w.env, "mls-end", &[&second, "they do not want it"]).await;
+    held.commit().await.unwrap();
+    let sent: Value = serde_json::from_str(&sending.await.unwrap().unwrap()).unwrap();
+    assert_eq!(sent, json!({ "queued": [first] }));
+    // Nor by a job that was queued at the same moment. It just ends, and `migrate` does not take that for a sending.
+    pipeline::enqueue(&w.env.st, pipeline::JOB_MLS, second.parse().unwrap(), 0).await.unwrap();
+    let open = "SELECT count(*) FROM jobs WHERE kind = 'mls' AND done_at IS NULL";
+    w.env.until("both jobs over", async || w.env.count(open).await == 0).await;
+    let answers = |sbds: &Vec<String>| sbds.iter().filter(|sbd| sbd.contains("ApplicationResponse")).count();
+    assert_eq!(answers(&w.peers[0].received.lock().unwrap()), 1);
+    migrate("ops_mls_ended", None).await;
+    let sent = "SELECT count(*) FROM documents WHERE mls_sent_at IS NOT NULL";
+    assert_eq!(w.env.count(sent).await, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -751,10 +852,19 @@ async fn a_participant_is_taken_off_the_network_within_the_days_of_its_country()
         removed["identifier"] == OTHER && removed["status"] == "deleting" && removed["last_day"].is_string(),
         "{removed}"
     );
-    assert_eq!(
-        detail(other).await,
-        ("deleting".into(), Some("removed by the operator: struck off the register".into()))
-    );
+    // What the client and its partner read, whatever a worker says after that.
+    let key = env.key(oasis.parse().unwrap(), &["participants:read"]).await;
+    let reads = async |id: Uuid| -> String {
+        op(env, "client-reactivate", &[&oasis]).await;
+        let (_, own) = env.get(&key, &format!("/v1/participants/{id}")).await;
+        let (_, theirs) = env.get(&pkey, &format!("/v1/partner/clients/{oasis}/participants")).await;
+        let theirs = row(&theirs["items"], "id", &id.to_string());
+        assert_eq!((&own["status"], &own["status_detail"]), (&theirs["status"], &theirs["status_detail"]));
+        op(env, "client-suspend", &[&oasis]).await;
+        format!("{}: {}", own["status"].as_str().unwrap(), own["status_detail"].as_str().unwrap_or_default())
+    };
+    let why = "removed by the operator: struck off the register";
+    assert_eq!(reads(other).await, format!("deleting: {why}"));
     assert!(say(env, "participant-remove", &[&id, "again"]).await.unwrap_err().contains("under way"));
     let (_, claim) =
         env.pcall(&w.key, M::POST, "/v1/participants", json!({ "identifier": "0235:1009999999", "name": "x" })).await;
@@ -814,6 +924,10 @@ async fn a_participant_is_taken_off_the_network_within_the_days_of_its_country()
     assert_eq!((detail(buyer).await.0.as_str(), gauge().await.as_str()), ("deleting", "1"));
     env.until("both are gone", async || detail(buyer).await.0 == "deleted" && detail(other).await.0 == "deleted").await;
     assert_eq!((status(&env.st).await.1.len(), gauge().await.as_str()), (0, "0"));
+    for (id, why) in [(other, why), (buyer, "removed by the operator: again")] {
+        let read = reads(id).await;
+        assert!(read.starts_with(&format!("deleted: {why}; ")) && read.ends_with("recorded locally only"), "{read}");
+    }
 }
 
 fn common_field(rows: &Value, field: &str) -> String {

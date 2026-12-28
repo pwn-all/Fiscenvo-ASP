@@ -104,6 +104,33 @@ async fn documents_and_evidence_live_sealed_in_the_object_store() {
     assert_eq!((code, v["error"].as_str()), (503, Some("storage_unavailable")), "{v}");
 }
 
+/// Release 2.0.1 does not write down how large a document is, but the store knows: a large one takes its room, and a
+/// backlog of small ones does not wait for any.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_document_of_an_older_release_takes_as_much_room_as_it_has_in_the_store() {
+    let Some((env, _)) = env_s3("os_room", |_| {}).await else { return };
+    let ((_, key), _) = env.seller_and_buyer().await;
+    stored_by_2_0_1(&env.st.db).await;
+    let mut ids = vec![];
+    for xml in [large_invoice(1, 100 << 10), invoice(2)] {
+        ids.push(env.submit(&key, &xml, None).await.1["id"].as_str().unwrap().to_string());
+    }
+    let [large, small] = &ids[..] else { unreachable!() };
+    let others = env.st.room(usize::MAX).unwrap();
+    env.run_jobs().await;
+    let states = (env.doc(&key, large).await["state"].clone(), env.doc(&key, small).await["state"].clone());
+    assert_eq!(states, ("validated".into(), "sent".into()));
+    let read = async |id: &str| env.get(&key, &format!("/v1/documents/{id}/xml")).await.0;
+    assert_eq!((read(large).await, read(small).await), (503, 200));
+    drop(others);
+    env.until("sent and reported", async || {
+        let d = env.doc(&key, large).await;
+        d["state"] == "sent" && d["fta_state"] == "accepted"
+    })
+    .await;
+    assert_eq!(read(large).await, 200);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_object_moved_or_altered_in_the_store_never_opens() {
     let Some((env, bucket)) = env_s3("os_swap", |c| c.fta_reporting = false).await else { return };

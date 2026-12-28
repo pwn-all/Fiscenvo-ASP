@@ -1446,7 +1446,7 @@ async fn two_partners(env: &Env) -> ((String, String, String), (String, String))
 }
 
 /// Every partner route with the scope it needs and a body that would be accepted.
-fn partner_routes(client: &str, key_id: &str) -> Vec<(M, String, &'static str, Option<Value>)> {
+fn partner_routes(client: &str, key_id: &str, participant: &str) -> Vec<(M, String, &'static str, Option<Value>)> {
     let c = format!("/v1/partner/clients/{client}");
     vec![
         (M::GET, "/v1/partner/clients".into(), "clients:read", None),
@@ -1461,10 +1461,10 @@ fn partner_routes(client: &str, key_id: &str) -> Vec<(M, String, &'static str, O
         (M::DELETE, format!("{c}/keys/{key_id}"), "keys:write", None),
         (M::GET, format!("{c}/participants"), "clients:read", None),
         (M::POST, format!("{c}/participants"), "clients:write", Some(json!({ "identifier": BUYER, "name": "x" }))),
-        (M::DELETE, format!("{c}/participants/{}", Uuid::new_v4()), "clients:write", None),
+        (M::DELETE, format!("{c}/participants/{participant}"), "clients:write", None),
         (
             M::PATCH,
-            format!("{c}/participants/{}/end-user", Uuid::new_v4()),
+            format!("{c}/participants/{participant}/end-user"),
             "clients:write",
             Some(json!({ "legal_name": "x" })),
         ),
@@ -1479,10 +1479,17 @@ fn partner_routes(client: &str, key_id: &str) -> Vec<(M, String, &'static str, O
 async fn api1_a_partner_never_reaches_another_partners_clients_or_keys() {
     let env = need_db!(setup("ow_api1_partner").await);
     let ((pa, ca, ka_id), (pb, cb)) = two_partners(&env).await;
-    let operators = env.client("Direct customer", ALL).await.0.to_string();
+    let operators = env.client("Direct customer", ALL).await.0;
+    let registered = env.registered(operators, "0235:1003333333").await.to_string();
+    let operators = operators.to_string();
+    let sandbox: String = sqlx::query_scalar("SELECT id::text FROM participants WHERE client_id = $1::uuid")
+        .bind(&ca)
+        .fetch_one(&env.st.db)
+        .await
+        .unwrap();
     // B on A's client (and on the operator's own client): every client route is 404, nothing changes.
-    for target in [&ca, &operators] {
-        for (method, path, _, body) in partner_routes(target, &ka_id) {
+    for (target, participant) in [(&ca, &sandbox), (&operators, &registered)] {
+        for (method, path, _, body) in partner_routes(target, &ka_id, participant) {
             if !path.contains(target.as_str()) {
                 continue;
             }
@@ -1501,6 +1508,21 @@ async fn api1_a_partner_never_reaches_another_partners_clients_or_keys() {
     }
     let (_, keys) = env.get(&pa, &format!("/v1/partner/clients/{ca}/keys")).await;
     assert!(keys["items"].as_array().unwrap().iter().all(|k| k["active"] == true));
+    // Nor are the others' participants removed or described through it.
+    for participant in [&sandbox, &registered] {
+        let path = format!("/v1/partner/clients/{cb}/participants/{participant}");
+        assert_eq!(env.call(&pb, M::DELETE, &path, None).await.0, 404, "{path}");
+        let record = json!({ "legal_name": "x" });
+        assert_eq!(env.pcall(&pb, M::PATCH, &format!("{path}/end-user"), record).await.0, 404, "{path}");
+    }
+    let left: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT id::text, status, (SELECT count(*) FROM end_user_history) FROM participants p WHERE id::text = ANY($1) ORDER BY status",
+    )
+    .bind([sandbox.clone(), registered.clone()])
+    .fetch_all(&env.st.db)
+    .await
+    .unwrap();
+    assert_eq!(left, [(registered, "registered".into(), 0), (sandbox, "sandbox".into(), 0)], "as they were");
     // Lists and usage hold only the caller's clients; a foreign cursor yields nothing.
     let (_, list) = env.get(&pb, "/v1/partner/clients").await;
     assert_eq!(list["items"].as_array().unwrap().iter().map(|c| c["id"].clone()).collect::<Vec<_>>(), [json!(cb)]);
@@ -1658,7 +1680,7 @@ async fn api5_every_partner_route_needs_its_scope() {
     };
     let all = key_with(PARTNER_ALL.to_vec()).await;
     let (client, _) = env.sandbox_client(&all, "Falcon (test)").await;
-    for (method, path, scope, body) in partner_routes(&client, "000000000000") {
+    for (method, path, scope, body) in partner_routes(&client, "000000000000", &Uuid::new_v4().to_string()) {
         let but: Vec<&str> = PARTNER_ALL.iter().copied().filter(|s| *s != scope).collect();
         let (code, v) = env.call(&key_with(but).await, method.clone(), &path, body.clone()).await;
         assert_eq!(code, 403, "{method} {path} without {scope}: {v}");

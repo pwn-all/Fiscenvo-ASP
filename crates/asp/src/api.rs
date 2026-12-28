@@ -462,9 +462,9 @@ async fn one(State(st): State<AppState>, c: Caller, Path(id): Path<String>) -> A
     Ok(Json(pipeline::view(&st, c.client_id, parse_id(&id)?, true).await?))
 }
 
-/// [`AppState::room`] to read a document.
-fn room(st: &AppState, bytes: Option<i32>) -> ApiResult<tokio::sync::OwnedSemaphorePermit> {
-    st.room(bytes).ok_or_else(|| {
+/// [`AppState::room`] to read a document, or what belongs to it.
+async fn room(st: &AppState, id: Uuid, bytes: Option<i32>) -> ApiResult<tokio::sync::OwnedSemaphorePermit> {
+    st.room(st.size_of(id, bytes).await).ok_or_else(|| {
         crate::metrics::inc(&st.metrics.requests_shed);
         let why = "too many large documents are being read at once; retry shortly";
         ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", why)
@@ -477,29 +477,32 @@ async fn sealed_field(st: &AppState, client: Uuid, id: Uuid, field: &str) -> Api
         "payload" => concat!(
             "SELECT ",
             unless_large!("payload"),
-            ", envelope_bytes FROM documents WHERE id = $1 AND client_id = $2"
+            ", envelope_bytes, NULL FROM documents WHERE id = $1 AND client_id = $2"
         ),
-        "tdd" => {
-            concat!("SELECT ", unless_large!("tdd"), ", envelope_bytes FROM documents WHERE id = $1 AND client_id = $2")
-        }
+        "tdd" => concat!(
+            "SELECT ",
+            unless_large!("tdd"),
+            ", envelope_bytes, tdd_instance_id FROM documents WHERE id = $1 AND client_id = $2"
+        ),
         "tdd_withdraw" => concat!(
             "SELECT ",
             unless_large!("tdd_withdraw"),
-            ", envelope_bytes FROM documents WHERE id = $1 AND client_id = $2"
+            ", envelope_bytes, tdd_withdraw_instance_id FROM documents WHERE id = $1 AND client_id = $2"
         ),
-        "receipt" => "SELECT receipt, NULL::integer FROM documents WHERE id = $1 AND client_id = $2",
-        "tdd_receipt" => "SELECT tdd_receipt, NULL::integer FROM documents WHERE id = $1 AND client_id = $2",
+        // (Of a receipt there is nothing to count.)
+        "receipt" => "SELECT receipt, 0, NULL FROM documents WHERE id = $1 AND client_id = $2",
+        "tdd_receipt" => "SELECT tdd_receipt, 0, NULL FROM documents WHERE id = $1 AND client_id = $2",
         "tdd_withdraw_receipt" => {
-            "SELECT tdd_withdraw_receipt, NULL::integer FROM documents WHERE id = $1 AND client_id = $2"
+            "SELECT tdd_withdraw_receipt, 0, NULL FROM documents WHERE id = $1 AND client_id = $2"
         }
         _ => unreachable!("fixed field list"),
     };
-    let row: Option<(Option<Vec<u8>>, Option<i32>)> =
+    let row: Option<(Option<Vec<u8>>, Option<i32>, Option<String>)> =
         sqlx::query_as(sql).bind(id).bind(client).fetch_optional(&st.db).await?;
-    let (sealed, bytes) = row.ok_or_else(ApiError::not_found)?;
+    let (sealed, bytes, instance) = row.ok_or_else(ApiError::not_found)?;
     let Some(sealed) = sealed else { return Ok(None) };
-    let _room = room(st, bytes)?;
-    let sealed = blob::whole(&st.db, id, field, &sealed).await?;
+    let _room = room(st, id, bytes).await?;
+    let sealed = blob::whole(&st.db, id, field, instance.as_deref(), &sealed).await?;
     match st.blobs.get_string(&st.vault, &format!("doc:{id}:{field}"), &sealed).await {
         Ok(x) => Ok(Some(x)),
         Err(crate::blob::BlobError::Unavailable(e)) => {
@@ -587,12 +590,15 @@ async fn evidence(
                 Option<Value>,
                 Option<Vec<u8>>,
                 Option<i32>,
+                Option<String>,
+                Option<String>,
             )> = sqlx::query_as(concat!(
                 "SELECT as4_message_id, sent_ref_digests, receipt, ",
                 unless_large!("tdd"),
                 ", tdd_as4_message_id, tdd_ref_digests, tdd_receipt, ",
                 unless_large!("tdd_withdraw"),
-                ", tdd_withdraw_as4_message_id, tdd_withdraw_ref_digests, tdd_withdraw_receipt, envelope_bytes
+                ", tdd_withdraw_as4_message_id, tdd_withdraw_ref_digests, tdd_withdraw_receipt, envelope_bytes,
+                        tdd_instance_id, tdd_withdraw_instance_id
                    FROM documents WHERE id = $1 AND client_id = $2"
             ))
             .bind(id)
@@ -612,13 +618,19 @@ async fn evidence(
                 tdd_withdraw_ref_digests,
                 tdd_withdraw_receipt,
                 bytes,
+                tdd_id,
+                tdd_withdraw_id,
             ) = row.ok_or_else(ApiError::not_found)?;
-            let _room = room(&st, bytes)?;
-            let open = async |field: &str, s: Option<Vec<u8>>| -> ApiResult<Option<String>> {
+            let _room = room(&st, id, bytes).await?;
+            let open = async |field: &str, instance: Option<&str>, s: Option<Vec<u8>>| -> ApiResult<Option<String>> {
                 match s {
                     Some(s) => match st
                         .blobs
-                        .get(&st.vault, &format!("doc:{id}:{field}"), &blob::whole(&st.db, id, field, &s).await?)
+                        .get(
+                            &st.vault,
+                            &format!("doc:{id}:{field}"),
+                            &blob::whole(&st.db, id, field, instance, &s).await?,
+                        )
                         .await
                     {
                         Ok(bytes) => Ok(Some(b64(bytes))),
@@ -640,15 +652,15 @@ async fn evidence(
                 "id": id,
                 "as4_message_id": as4_message_id,
                 "sent_ref_digests": sent_ref_digests,
-                "receipt_base64": open("receipt", receipt).await?,
-                "tdd_base64": open("tdd", tdd).await?,
+                "receipt_base64": open("receipt", None, receipt).await?,
+                "tdd_base64": open("tdd", tdd_id.as_deref(), tdd).await?,
                 "tdd_as4_message_id": tdd_as4_message_id,
                 "tdd_ref_digests": tdd_ref_digests,
-                "tdd_receipt_base64": open("tdd_receipt", tdd_receipt).await?,
-                "tdd_withdraw_base64": open("tdd_withdraw", tdd_withdraw).await?,
+                "tdd_receipt_base64": open("tdd_receipt", None, tdd_receipt).await?,
+                "tdd_withdraw_base64": open("tdd_withdraw", tdd_withdraw_id.as_deref(), tdd_withdraw).await?,
                 "tdd_withdraw_as4_message_id": tdd_withdraw_as4_message_id,
                 "tdd_withdraw_ref_digests": tdd_withdraw_ref_digests,
-                "tdd_withdraw_receipt_base64": open("tdd_withdraw_receipt", tdd_withdraw_receipt).await?,
+                "tdd_withdraw_receipt_base64": open("tdd_withdraw_receipt", None, tdd_withdraw_receipt).await?,
                 "tdd_attempts": attempts,
             }))
             .into_response())
@@ -733,7 +745,8 @@ pub struct NewParticipant {
     pub(crate) directory: Option<bool>,
 }
 
-pub(crate) const PARTICIPANT_COLUMNS: &str = "id, value, name, country, status, status_detail, created_at, specifications, tax_id, end_user_items, checked_at, check_due, directory";
+/// (`status_detail`: why the operator has removed it, if so, then how that goes.)
+pub(crate) const PARTICIPANT_COLUMNS: &str = "id, value, name, country, status, nullif(concat_ws('; ', removed_why, status_detail), ''), created_at, specifications, tax_id, end_user_items, checked_at, check_due, directory";
 pub(crate) type ParticipantRow = (
     Uuid,
     String,
@@ -1069,15 +1082,15 @@ pub(crate) async fn remove_participant_in(
     // A claim never verified (or a sandbox participant) was never in the SML: gone at once. Anything else is
     // deregistered once, its job queued in the same transaction (a participant left `deleting` without one would
     // never be deregistered).
-    let was: Option<(Uuid, String, String, bool)> = sqlx::query_as(
-        "SELECT client_id, value, status, directory FROM participants
+    let was: Option<(Uuid, String, String)> = sqlx::query_as(
+        "SELECT client_id, value, status FROM participants
           WHERE id = $1 AND ($2::uuid IS NULL OR client_id = $2) AND status NOT IN ('deleted', 'deleting') FOR UPDATE",
     )
     .bind(id)
     .bind(client)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((account, value, was, directory)) = was else { return Ok(None) };
+    let Some((account, value, was)) = was else { return Ok(None) };
     let (to, answer) = match was.as_str() {
         "unverified" | "sandbox" => ("deleted", StatusCode::NO_CONTENT),
         _ => ("deleting", StatusCode::ACCEPTED),
@@ -1090,10 +1103,7 @@ pub(crate) async fn remove_participant_in(
     if to == "deleting" {
         pipeline::enqueue_in(conn, pipeline::JOB_SMP_DELETE, id, 0).await?;
     }
-    // (One that was never registered here may be in the Directory all the same, for another SMP.)
-    if directory && was == "registered" {
-        pipeline::tell_directory_in(conn, id).await?;
-    }
+    pipeline::tell_directory_in(conn, id).await?;
     Ok(Some((account, value, answer)))
 }
 

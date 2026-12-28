@@ -1,4 +1,4 @@
-//! A minimal S3 client (PUT, GET, DELETE object; HEAD bucket) for any S3-compatible store (AWS S3 in the UAE
+//! A minimal S3 client (PUT, GET, HEAD, DELETE object; HEAD bucket) for any S3-compatible store (AWS S3 in the UAE
 //! region `me-central-1`, MinIO, others), signed with AWS Signature Version 4 on RustCrypto HMAC-SHA256. What is
 //! stored is already sealed by the archive key ring (`crypto::Vault`): the store never sees a document.
 
@@ -165,6 +165,14 @@ impl Bucket {
         }
         Self::status(&res, "GET")?;
         crate::net::capped(res, MAX_OBJECT).await.map_err(S3Error::Unavailable)
+    }
+
+    /// How large an object is.
+    pub async fn size(&self, key: &str) -> Result<usize, S3Error> {
+        let res = self.call(reqwest::Method::HEAD, key, vec![]).await?;
+        Self::status(&res, "HEAD")?;
+        let length = res.headers().get(reqwest::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse().ok());
+        length.ok_or_else(|| S3Error::Unavailable("HEAD answered without a length".into()))
     }
 
     /// Deleting an object that is not there succeeds (S3 answers 204; a store that answers `NoSuchKey` too), so
@@ -340,6 +348,9 @@ mod tests {
             store(vec![("GET", 404, NO_SUCH_BUCKET)]).await.get("doc/1").await,
             Err(S3Error::Unavailable(_))
         ));
+        // How large an object is, without reading it.
+        assert_eq!(store(vec![("HEAD", 200, "12345")]).await.size("doc/1").await.unwrap(), 5);
+        assert!(matches!(store(vec![("HEAD", 404, "")]).await.size("doc/1").await, Err(S3Error::NotFound)));
         // A bucket another `migrate` created a moment ago.
         let mine = "<Error><Code>BucketAlreadyOwnedByYou</Code></Error>";
         assert!(!store(vec![("HEAD", 404, ""), ("PUT", 409, mine)]).await.ensure_bucket().await.unwrap());

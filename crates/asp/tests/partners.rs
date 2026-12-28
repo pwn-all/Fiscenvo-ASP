@@ -396,8 +396,11 @@ async fn the_operator_runs_partners_and_accounts_from_the_cli() {
     for (what, value) in [("production", "on"), ("scopes", "documents:read,participants:write"), ("disabled", "off")] {
         op(&env, "partner-set", &[&partner, what, value]).await;
     }
+    let hook = "UPDATE partners SET webhook_url = 'https://erp.example/hooks/t0ken?key=t0ken'";
+    sqlx::query(hook).execute(&env.st.db).await.unwrap();
     let shown = op(&env, "partner-show", &[&partner]).await;
     assert!(shown.contains("production=true") && shown.contains("grants=documents:read,participants:write"), "{shown}");
+    assert!(shown.ends_with("webhook=https://erp.example"), "what comes after the host may be a secret: {shown}");
     for bad in [
         s(&[&partner, "production", "maybe"]),
         s(&[&partner, "scopes", "documents:read,admin"]),
