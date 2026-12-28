@@ -536,6 +536,8 @@ jobs:
           else
             release_flags=(--latest=false)
           fi
+          # (--verify-tag asks only whether there is such a tag.)
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF" --jq .sha)" = "$GITHUB_SHA"
           gh release create "$TAG" dist/* \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \

@@ -34,10 +34,12 @@ class Stub(BaseHTTPRequestHandler):
             taken = DEFAULTS | json.loads(body) == DEFAULTS | INVOICE
         else:
             taken = kind == "application/xml" and body == UBL
-        if taken and key == "Bearer fasp_test_key":
+        # client.ts and client.py send the first one with a key of its own, and only that one.
+        repeat = self.headers["Idempotency-Key"] == ("1" if kind == "application/json" else None)
+        if taken and repeat and self.path == "/v1/documents" and key == "Bearer fasp_test_key":
             self.answer(202, DOCUMENT)
         else:
-            self.refuse(f"{key}, {kind}: {body.decode()}")
+            self.refuse(f"{self.path}, {key}, {dict(self.headers)}: {body.decode()}")
 
     def do_GET(self):
         url = urlsplit(self.path)
@@ -51,6 +53,8 @@ class Stub(BaseHTTPRequestHandler):
             self.answer(200, b'{"number": "1"}\n{"number": "2"}\n', "application/x-ndjson")
         elif url.path == "/v1/lookup":
             self.answer(200, {**query, "reachable": True, "document_type": "invoice", "sandbox": True})
+        elif url.path != "/v1/documents":
+            self.refuse(self.path)
         elif "before" not in query:
             self.answer(200, {"items": [DOCUMENT], **cursor})
         elif [query["before"], query["before_id"]] == list(cursor.values()):
