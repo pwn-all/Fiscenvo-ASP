@@ -152,9 +152,11 @@ impl World {
         panic!("{field} does not become {value}: {}", self.env.doc(&self.key, id).await);
     }
 
-    /// Waits until somebody waits for what `tx` has locked.
+    /// Waits until somebody waits for what `tx` has locked. (Not a test beside this one that builds an index: that waits for
+    /// every transaction there is.)
     async fn waited_for(&self, tx: &mut sqlx::PgConnection) {
-        let waits = "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))";
+        let waits = "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND locktype <> 'virtualxid'
+                                       AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))";
         for _ in 0..500 {
             if sqlx::query_scalar(waits).fetch_one(&mut *tx).await.unwrap() {
                 return;
