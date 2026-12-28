@@ -260,6 +260,15 @@ async fn an_smp_answer_signed_outside_the_peppol_smp_ca_is_refused() {
     assert!(v["reason"].as_str().unwrap().contains("SMP signature"), "{v}");
     let (_, _, _, err, done) = one_send(&net.env, &ka, 1).await;
     assert!(done && err.contains("SMP signature"), "final: {err}");
+    // Where the sale would be reported, the sender hears it at once, and not that the buyer is not on Peppol.
+    let stranger = Some(peppol::testpki::self_signed("PAE000666"));
+    let net = need_db!(network_with("dsc_untrusted_reported", stranger, |c| c.fta_reporting = true).await);
+    let ((_, ka), _) = net.env.seller_and_buyer().await;
+    net.zone.lock().unwrap().insert(bdxl(BUYER), net.smp_url.clone());
+    let (code, v) = net.env.submit(&ka, &invoice(1), None).await;
+    assert_eq!((code, v["error"].as_str()), (422, Some("receiver_unreachable")), "{v}");
+    let message = v["message"].as_str().unwrap();
+    assert!(message.contains("SMP signature") && !message.contains("0235:9900000098"), "{v}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

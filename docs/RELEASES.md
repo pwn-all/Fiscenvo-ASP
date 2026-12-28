@@ -27,7 +27,7 @@ Linux distributions), attached to each GitHub Release:
 | ---- | ------- |
 | `fiscenvo-asp-<version>-linux-x86_64.tar.gz` | `x86_64` static binaries (`fiscenvo-asp`, `asp-api`, `asp-ap`, `asp-smp`, `asp-worker`), `deploy/systemd/*.service`, `.env.example`, `INSTALL.txt`, `README.md`, `LICENSE`, `THIRD-PARTY-LICENSES` |
 | `fiscenvo-asp-<version>-linux-aarch64.tar.gz` | Same contents for 64-bit ARM (`aarch64`) |
-| `fiscenvo-asp-<version>-linux-<arch>.cdx.json` | What is in the archive's binaries: every crate with its version and licence (CycloneDX 1.6) |
+| `fiscenvo-asp-<version>-linux-<arch>.cdx.json` | What is in the archive's binaries: every crate they depend on, with its version and licence (CycloneDX 1.6) |
 | `fiscenvo-asp-<version>-image-<arch>.cdx.json` | The same for the container image (`amd64`, `arm64`), with the Debian packages of its base |
 | `SHA256SUMS` | SHA-256 checksums of the files above |
 | `SHA256SUMS.sigstore.json` | Keyless Sigstore signature bundle for `SHA256SUMS` |
@@ -132,7 +132,9 @@ Upgrading from 2.0.0:
 1. Take over `deploy/k8s/ap.yaml` (it mounts both certificate pairs) and `deploy/prometheus/alerts.yml` (new: `AspMlsWaiting`).
 2. Run `migrate` (migrations `0046` and `0047`). It also gives status messages and reports that are queued their new number of
    attempts: run it once more when the last service of 2.0.0 is gone.
-3. Roll `asp-ap` and `asp-api` before `asp-worker`: 2.0.0 does not know what follows a report that the new workers took back.
+3. Roll `asp-ap` and `asp-api`, then replace the workers all at once: stop every `asp-worker` (or `serve`) of 2.0.0 before the first
+   new one starts. What is queued waits meanwhile. Beside new workers, old ones would send a new report as a correction, or leave a
+   late receipt without its report.
 4. The reports of documents that 2.0.0 gave up still stand. Have each document sent again (`fiscenvo-asp document-retry <id>`) or
    cancelled by its client. This finds them: `SELECT id, client_id, sender, number, fta_state FROM documents
    WHERE direction = 'outbound' AND state = 'failed' AND NOT (mls_rejected OR report_stands OR undelivered OR sandbox)

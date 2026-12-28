@@ -52,6 +52,7 @@ info:
     | `unsupported_media_type` | 415 | Another `Content-Type` than the call takes. |
     | `invalid_document` | 422 | A JSON document that cannot become UBL, or a simulated inbound document that cannot be read. Nothing was stored. |
     | `receiver_not_on_peppol` | 422 | A document of a UAE or Omani seller to somebody who cannot get it over Peppol. Nothing was stored or reported, and no number taken. |
+    | `receiver_unreachable` | 422 | The same, but the receiver is registered for it, and that entry cannot be used. The receiver's provider has to mend it; submit the document again then. |
     | `rate_limited` | 429 | Over the key's per-minute limit, or too many requests in progress. |
     | `quota_exceeded` | 429 | A sandbox company stored its daily number of documents. |
     | `internal` | 500 | An unexpected failure. Quote `X-Request-Id`. |
@@ -94,7 +95,7 @@ info:
 
     Lists are pages with a cursor. Documents and webhook deliveries are newest first: pass `next_before` and
     `next_before_id` of one page, unchanged, as `before` and `before_id` for the next. A partner's clients are oldest
-    first: pass `next_after` as `after`. A page with fewer items than `limit` is the last one.
+    first: pass `next_after` as `after`. Go on until a page is empty: one page has 200 items at most, whatever `limit` asks for.
 
     ## Not part of this API
 
@@ -297,7 +298,7 @@ paths:
         * In the UAE and Oman the sale is reported while the document is on its way. So a receiver of whom the network says
           that he cannot get it over Peppol is `422 receiver_not_on_peppol` before anything is stored; the message names the
           endpoint that the authority has for such a buyer (or, for a self-billed import in Oman, seller), with which the sale is
-          only reported. When the network does
+          only reported. A receiver whose entry on Peppol cannot be used is `422 receiver_unreachable`. When the network does
           not answer within seconds the document is accepted, and sent once it does.
         * A refused document is stored as `rejected` and answered `422` with its `errors`. It is kept 30 days for
           troubleshooting; it is no tax record.
@@ -399,7 +400,7 @@ paths:
           description: >-
             Refused. A document that its specification's rules refuse is stored as `rejected` and answered with its view (`status`
             `rejected`, `errors`). A JSON document that cannot become UBL is `invalid_document` with `errors`, a receiver who
-            is not there `receiver_not_on_peppol` (UAE and Oman); nothing is stored then.
+            is not there `receiver_not_on_peppol` or `receiver_unreachable` (UAE and Oman); nothing is stored then.
           headers:
             X-Request-Id:
               $ref: '#/components/headers/X-Request-Id'
@@ -820,8 +821,9 @@ paths:
 
         Also for a document of the UAE, Oman or Slovakia that has a report and has not reached its receiver: one that is still
         being tried (`state` `validated`), one that could not be delivered (`failed`; the operator cannot send it again then), a
-        Slovak one that the receiver's access point refused (`failed`), and in the UAE one whose receiver signed for it and never
-        said what became of it (`sent` for longer than `MLS_DEADLINE_MINUTES`). It is not sent any more: `state` is `failed`,
+        Slovak one that the receiver's access point refused (`failed`), and in the UAE one whose receiver, in the UAE too, signed
+        for it and never said what became of it (`sent` for longer than `MLS_DEADLINE_MINUTES`). It is not sent any more: `state`
+        is `failed`,
         its report is withdrawn, and `fta_state` becomes `withdrawn`, or `not_required` when the authority has no report of it.
         The receiver may have it all the same: tell them. `409` while it is being sent at that moment, or its receiver's receipt
         is not recorded yet: ask again in a minute.
@@ -890,7 +892,7 @@ paths:
         The checks of `POST /v1/documents` without the submission: nothing is stored, sent or reported, and the
         number stays free. Whether this company may send as the seller is not checked (that depends on its
         participants, at submission), nor what MyInvois asks for (`asp-myinvois-…`), nor whether the receiver can be reached
-        (`receiver_not_on_peppol`; `GET /v1/lookup` tells). `200` either way; `errors` are
+        (`receiver_not_on_peppol`, `receiver_unreachable`; `GET /v1/lookup` tells). `200` either way; `errors` are
         what a submission gets in its `422`. For a
         JSON document the answer adds `ubl` (the UBL written from it, or `null`) and `totals` (ours, or `null`).
       security:
@@ -3216,6 +3218,7 @@ components:
             - unsupported_media_type
             - invalid_document
             - receiver_not_on_peppol
+            - receiver_unreachable
             - rate_limited
             - quota_exceeded
             - internal

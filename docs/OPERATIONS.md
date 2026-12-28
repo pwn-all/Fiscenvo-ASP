@@ -299,8 +299,8 @@ openssl x509 -in new.pem -noout -subject -issuer -dates   # your seat ID; the AP
 cmp <(openssl x509 -in new.pem -noout -pubkey) <(openssl pkey -in new.key -pubout) && echo "one pair"
 ```
 
-The commands that change the files and restart the services are at the end: [on hosts](#on-hosts) (systemd, or the `prod` profile of
-Compose) and [on Kubernetes](#on-kubernetes). The all-in-one process (`fiscenvo-asp serve`) stands for every service that is named;
+The commands (for `bash`) that change the files and restart the services are at the end: [on hosts](#on-hosts) (systemd, or the
+`prod` profile of Compose) and [on Kubernetes](#on-kubernetes). The all-in-one process (`fiscenvo-asp serve`) stands for every service that is named;
 its files are in `/etc/fiscenvo-asp/secrets/`, its settings in `asp.env`.
 
 ### The SMP certificate
@@ -372,12 +372,13 @@ step 2.)
   If one says `… is not used`, the new certificate is not valid yet: wait until it is. If one says neither, it holds no second pair,
   and after step 2 it would refuse every sender that still has the old certificate: a setting is misspelt, or it runs 2.0.0 or
   older, which knows none. A replica that refuses to start names the reason; the ones before it go on meanwhile.
-* **After step 2**, `GET /v1/lookup` for one of your participants shows the new certificate (`certificate.not_after`; an answer is
-  kept for ten minutes, `SMP_LOOKUP_CACHE_SECS`), `asp_certificate_expiry_seconds{certificate="ap"}` has gone up everywhere, and
-  a test document that you send arrives. If anything is wrong, go back to the settings of step 1: they open both as well.
-  The operator host and `migrate` have copies of the certificate, the operator host for Oman's SMP also of the key: replace them
-  too. Then tell the national SMPs, which publish the old one until they hear of the new: `fiscenvo-asp participants-republish`
-  tells Oman's, in Malaysia, Singapore and Slovakia you enter it yourself.
+* **After step 2** the operator host and `migrate` have copies of the certificate, the operator host for Oman's SMP also of the
+  key: replace them too. Then tell the national SMPs, which publish the old one until they hear of the new:
+  `fiscenvo-asp participants-republish` tells Oman's, in Malaysia, Singapore and Slovakia you enter it yourself. Now look:
+  `GET /v1/lookup` for one of your participants, of each country with an SMP of its own too, shows the new certificate
+  (`certificate.not_after`; an answer is kept for ten minutes, `SMP_LOOKUP_CACHE_SECS`),
+  `asp_certificate_expiry_seconds{certificate="ap"}` has gone up everywhere, and a test document that you send arrives. If
+  anything is wrong, go back to the settings of step 1: they open both as well.
 * **Step 3 when nobody uses the old one any more**: `sum(increase(asp_as4_inbound_second_certificate_total[1d]))` has been 0 for
   a day or two. It counts what other access points encrypted to the second certificate. While it rises, somebody still has the
   old one: a national SMP, or a sender that keeps our SMP's answer for long. After step 3 such a sender gets `EBMS:0102` and has
@@ -653,7 +654,7 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   MyInvois still says "Submitted" (ask IRBM), the document's eDelivery partner is not in `EDELIVERY_PARTNERS_PATH` any more or its
   certificate has expired (the document has an event that says so), or no worker has the connection or the corner 5 it needs.
 * **Our status message does not reach the access point** that sent us the document (MLS; `asp_mls_overdue`, after a day
-  `asp_mls_oldest_open_seconds`): it is tried until it arrives, again after 3 minutes, then at longer intervals up to 6 hours, and
+  `asp_mls_oldest_open_seconds`): it is tried until it arrives, again after 3 minutes, then at longer intervals up to 7.5 hours, and
   at once when that access point answers something else. Until 28 February 2027 it may not have an address for them yet (Peppol
   MLS Phase-in 1.0.0, 4; `last_error`: "unavailable in SMP"); they go out once it has. When one has not arrived 24 hours after the
   first attempt, tell that access point's operator (Service Provider Operational Guideline on MLS 1.0.0, 5.5). What both of you
@@ -683,7 +684,7 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   again, and so is one that MyInvois calls a repeat (DV302): after an outage in the middle of the submissions, or when a taxpayer
   exports hundreds of invoices again that another system has just submitted, they take up to an hour.
 * **A tax authority's corner 5 unreachable** (the FTA's, Oman's, Slovakia's) or not to be found (its SMP or the SML does not know
-  it), or IRAS: reports, their withdrawals and the submissions to IRAS are tried until they arrive, at intervals up to 6 hours, and
+  it), or IRAS: reports, their withdrawals and the submissions to IRAS are tried until they arrive, at intervals up to 7.5 hours, and
   at once when it answers another one. The log has a record of each attempt with both SBDH ids, as for a status message. In the UAE, per the MoF guidelines (V2.1 §15.4), notify affected clients and the FTA (e-invoicingsupport@tax.gov.ae) of the disruption, and make sure delayed
   documents are reported once service is restored (check `fta_state = pending` and the jobs table).
 * **Our AP down:** senders retry; after restore, check `jobs` for `send` jobs that ran out of attempts
@@ -705,7 +706,9 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   after its TDD was already submitted or dispatched, a Withdraw TDD (`TDT-006=W`; in Oman `D`) is queued automatically
   (`fta_state = withdrawn` once C5 confirms); none when C5 has refused the TDD, and so has nothing to withdraw (`not_required`). One
   that was only not delivered can be sent again with `document-retry` once that is over, with a new report; the command says so
-  when it is too early, and not after its issuer has cancelled it. A Slovak report stands until the client corrects or cancels the
+  when it is too early, and not after its issuer has cancelled it. When C5 has refused the withdrawal of such a document, the
+  command sends the document too, as its first report still stands; is it to be given up instead, let its issuer cancel it first, and
+  the command sends the withdrawal again. A Slovak report stands until the client corrects or cancels the
   document, or you send it again
   ([API.md](API.md#oman-and-slovakia-reports-and-corrections)); a cancelled correction whose own report failed for good needs
   `document-retry`, which sends that report and then its withdrawal. A receiver's earlier signed refusal of the same message stays recorded

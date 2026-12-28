@@ -434,6 +434,17 @@ async fn on_mls(
         match doc_id {
             None => tracing::info!(reference = %m.reference, "MLS for an unknown transmission ignored"),
             Some(id) => {
+                // Its jobs before the document, as the workers and `pipeline::retry_with` lock them: a report may have to go
+                // out again (`arrived_after_all_in`).
+                sqlx::query(concat!(
+                    "SELECT 1 FROM jobs WHERE kind IN ('report', 'report_withdraw') AND ref_id = $1 AND ",
+                    crate::jobs::open_job!(),
+                    " ORDER BY id FOR UPDATE"
+                ))
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
                 // Lock the document row BEFORE correlating active vs superseded attempt and checking peer,
                 // serializing strictly against concurrent document-retry, report, and report_withdraw commits.
                 #[allow(clippy::type_complexity)]
@@ -444,17 +455,20 @@ async fn on_mls(
                     String,
                     bool,
                     bool,
+                    bool,
                     String,
                     Option<String>,
                     Option<String>,
                     Option<String>,
                     Option<String>,
                     Option<String>,
+                    Option<String>,
+                    i32,
                 )> = sqlx::query_as(
-                    "SELECT direction, CASE direction WHEN 'outbound' THEN sender ELSE receiver END, state, fta_state, mls_rejected, tdd_withdraw_mls_rejected,
-                            sbdh_instance_id, peer_ap,
+                    "SELECT direction, CASE direction WHEN 'outbound' THEN sender ELSE receiver END, state, fta_state, undelivered,
+                            mls_rejected, tdd_withdraw_mls_rejected, sbdh_instance_id, peer_ap,
                             tdd_instance_id, tdd_peer_ap,
-                            tdd_withdraw_instance_id, tdd_withdraw_peer_ap
+                            tdd_withdraw_instance_id, tdd_withdraw_peer_ap, tdd_kind, tdd_report_no
                        FROM documents WHERE id = $1 FOR UPDATE",
                 )
                 .bind(id)
@@ -466,6 +480,7 @@ async fn on_mls(
                     reporter,
                     cur_state,
                     cur_fta,
+                    cur_undelivered,
                     cur_mls_rejected,
                     cur_withdraw_mls_rejected,
                     sbdh_instance_id,
@@ -474,6 +489,8 @@ async fn on_mls(
                     tdd_peer_ap,
                     tdd_withdraw_instance_id,
                     tdd_withdraw_peer_ap,
+                    tdd_kind,
+                    tdd_report_no,
                 )) = doc_row
                 else {
                     crate::peppol_reporting::record_rx_in(&mut tx, msg.peer, h, &st.cfg.country).await.map_err(db)?;
@@ -481,8 +498,8 @@ async fn on_mls(
                     st.wake.notify_one();
                     return Ok(Received::Stored);
                 };
-                let attempt_row: Option<(uuid::Uuid, String, Option<String>, Option<String>)> = sqlx::query_as(
-                    "SELECT id, kind, peer_ap, mls_code
+                let attempt_row: Option<(uuid::Uuid, String, Option<String>, Option<String>, i32)> = sqlx::query_as(
+                    "SELECT id, kind, peer_ap, mls_code, report_no
                        FROM tdd_attempts
                       WHERE document_id = $1 AND instance_id = $2
                       FOR UPDATE",
@@ -498,20 +515,14 @@ async fn on_mls(
                     !about_document && !about_withdraw && tdd_instance_id.as_deref() == Some(m.reference.as_str());
                 let mut about_superseded_tdd =
                     !about_document && !about_withdraw && !about_current_tdd && attempt_row.is_some();
-                // Sent again as it was, because corner 5 had not answered: its answer to the first one is an answer to it.
-                if about_superseded_tdd {
-                    let repeated: bool = sqlx::query_scalar(
-                        "SELECT EXISTS (SELECT 1 FROM documents d JOIN tdd_attempts a ON a.document_id = d.id AND a.kind = d.tdd_kind
-                                         WHERE d.id = $1 AND a.instance_id = $2
-                                           AND NOT EXISTS (SELECT 1 FROM tdd_attempts b WHERE b.document_id = d.id
-                                                              AND b.kind <> a.kind AND b.created_at >= a.created_at))",
-                    )
-                    .bind(id)
-                    .bind(&m.reference)
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(db)?;
-                    if repeated {
+                // An attempt at the present report that corner 5 had not answered. It was sent again as it was, so its answer to
+                // the first one is an answer to it; of a withdrawal only a positive one, as the second may be answered otherwise.
+                let mut withdrawn_before = false;
+                let present = |a: &&(_, _, _, Option<String>, i32)| a.4 == tdd_report_no && a.3.is_none();
+                if about_superseded_tdd && let Some((_, kind, ..)) = attempt_row.as_ref().filter(present) {
+                    if kind == "W" {
+                        withdrawn_before = m.code != mls::Code::Rejected && cur_fta != "withdrawn";
+                    } else if tdd_kind.as_ref() == Some(kind) {
                         (about_current_tdd, about_superseded_tdd) = (true, false);
                     }
                 }
@@ -553,7 +564,7 @@ async fn on_mls(
                     );
                     // First authenticated verdict wins per attempt: record any prior verdict before updating.
                     let prior_attempt_mls = attempt_row.as_ref().and_then(|r| r.3.clone());
-                    if let Some((attempt_id, _, _, existing_mls)) = &attempt_row
+                    if let Some((attempt_id, _, _, existing_mls, _)) = &attempt_row
                         && existing_mls.is_none()
                     {
                         let sealed_detail = st.vault.seal(&format!("doc:{id}:tdd_attempt_mls"), detail.as_bytes());
@@ -596,6 +607,12 @@ async fn on_mls(
                             }
                         }
                         if m.code == mls::Code::Rejected {
+                            // Given up before: it is `failed` already, but its client could have had it sent again until now.
+                            if cur_state == "failed" && cur_undelivered {
+                                pipeline::record_event_in(&mut tx, st, id, "failed", Some(&detail))
+                                    .await
+                                    .map_err(db)?;
+                            }
                             pipeline::unsent_in(&mut tx, st, id, pipeline::Unsent::Refused).await.map_err(db)?;
                         } else {
                             pipeline::arrived_after_all_in(&mut tx, st, id).await.map_err(db)?;
@@ -605,6 +622,11 @@ async fn on_mls(
                             "Conflicting C5 {detail} for Tax Data Document attempt ignored (first authenticated verdict was MLS {prev_code})"
                         );
                         pipeline::record_event_in(&mut tx, st, id, "note", Some(&note)).await.map_err(db)?;
+                    } else if withdrawn_before {
+                        pipeline::transition_in(&mut tx, st, id, None, Some("withdrawn"), Some(&detail))
+                            .await
+                            .map_err(db)?;
+                        pipeline::arrived_after_all_in(&mut tx, st, id).await.map_err(db)?;
                     } else if about_withdraw {
                         match m.code {
                             mls::Code::Accepted | mls::Code::AcknowledgedOnly => {
@@ -666,6 +688,7 @@ async fn on_mls(
                                 && cur_mls_rejected
                                 && tdd_withdraw_instance_id.is_none()
                                 && cur_fta == "not_required"
+                                && attempt_row.as_ref().is_none_or(|a| a.4 == tdd_report_no)
                                 && st.cfg.fta_reporting
                                 && m.code != mls::Code::Rejected
                             {

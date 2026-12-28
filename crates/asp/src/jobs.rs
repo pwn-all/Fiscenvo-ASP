@@ -24,7 +24,7 @@ use uuid::Uuid;
 use crate::corner5::{self, Authority};
 use crate::iras::Verdict;
 use crate::national_smp::{self, Trouble};
-use crate::pipeline::{self, Conn, transition_in};
+use crate::pipeline::{self, Conn, correction, transition_in};
 use crate::tdd;
 use crate::transport::{self, SendError};
 use crate::ubl;
@@ -591,7 +591,7 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
             let waits = who.is_some();
             let tried: Option<(time::OffsetDateTime, i32)> = sqlx::query_as(concat!(
                 "UPDATE jobs SET run_at = now() + make_interval(secs => $3), locked_until = NULL, last_error = $4, waits_for = $5,
-                        wake_from = now() + make_interval(secs => greatest($6, 30 * power(2, least(woken, 10))))
+                        wake_from = now() + make_interval(secs => greatest($6, $7 * power(2, least(woken, 10))))
                   WHERE ",
                 held!(),
                 " RETURNING first_attempt_at, attempts + woken"
@@ -602,6 +602,7 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
             .bind(&msg)
             .bind(who)
             .bind(asked.as_secs_f64())
+            .bind(shortest(kind, 0) as f64)
             .fetch_optional(&st.db)
             .await?;
             if waits {
@@ -723,8 +724,8 @@ async fn not_arrived(st: &AppState, job: &Job, (first, attempts): (time::OffsetD
 
 /// `who` answers: the next two jobs that wait for them are due, and each that gets through brings two more, so a backlog drains
 /// within moments and a receiver that comes back weak is not knocked over by all of it at once. It is an extra attempt, which
-/// costs a job none of its own; after a failure the next one is not before 30 s, a minute, two and so on have passed
-/// (`wake_from`; infinity: it is on its way already): the trouble may be the document's.
+/// costs a job none of its own; after a failure the next one is not before 30 s, a minute, two and so on have passed (of an
+/// MLS not before 3 minutes, six; `wake_from`; infinity: it is on its way already): the trouble may be the document's.
 pub(crate) async fn answers(st: &AppState, who: &str) {
     if st.metrics.nobody_waits.load(Ordering::Relaxed) {
         return;
@@ -955,16 +956,14 @@ async fn give_up(
                 return Ok(false);
             };
             let w_key = tdd_withdraw_transmission(w_attempt);
-            if accepted_in(conn, ref_id, &w_key).await? {
-                return Ok(false);
+            let settled = tdd_withdraw_mls_rejected || cur_fta == "withdrawn";
+            if !settled && !accepted_in(conn, ref_id, &w_key).await? {
+                // Leave fta_state unchanged (whether accepted, reported, rejected, or pending after a retry) so an
+                // undelivered withdrawal never misreports C5's state; document-retry (withdraw_failed) still recovers it.
+                let detail = format!("Withdraw Tax Data Document (TDT-006=W) delivery failed after retries: {msg}");
+                pipeline::record_event_in(conn, st, ref_id, "note", Some(&detail)).await?;
             }
-            if tdd_withdraw_mls_rejected || cur_fta == "withdrawn" {
-                return Ok(false);
-            }
-            // Leave fta_state unchanged (whether accepted, reported, rejected, or pending after a retry) so an
-            // undelivered withdrawal never misreports C5's state; document-retry (withdraw_failed) still recovers it.
-            let detail = format!("Withdraw Tax Data Document (TDT-006=W) delivery failed after retries: {msg}");
-            pipeline::record_event_in(conn, st, ref_id, "note", Some(&detail)).await?;
+            pipeline::arrived_after_all_in(conn, st, ref_id).await?;
             Ok(false)
         }
         "clear" => crate::myinvois::give_up(conn, st, ref_id, msg).await.map(|()| false),
@@ -1037,6 +1036,7 @@ struct Doc {
     tdd_attempt: i32,
     tdd_kind: Option<String>,
     tdd_uuid: Option<Uuid>,
+    tdd_report_no: i32,
     tdd_peer_ap: Option<String>,
     tdd_dispatched_at: Option<time::OffsetDateTime>,
     tdd_withdraw: Option<String>,
@@ -1060,6 +1060,13 @@ struct Doc {
     mls_target: Option<String>,
     mls_instance_id: Option<String>,
     errors: Value,
+}
+
+impl Doc {
+    /// As `correction!` has it.
+    fn is_correction(&self) -> bool {
+        self.tdd_uuid.is_some() && self.tdd_report_no == 0
+    }
 }
 
 /// A Singaporean sale whose data IRAS does not have yet: nothing else of that country is ever `pending`.
@@ -1086,6 +1093,7 @@ struct Row {
     tdd_attempt: i32,
     tdd_kind: Option<String>,
     tdd_uuid: Option<Uuid>,
+    tdd_report_no: i32,
     tdd_peer_ap: Option<String>,
     tdd_dispatched_at: Option<time::OffsetDateTime>,
     tdd_withdraw: Option<Vec<u8>>,
@@ -1111,7 +1119,7 @@ struct Row {
 async fn load(st: &AppState, id: Uuid) -> Result<Doc, Outcome> {
     let row: Option<Row> = sqlx::query_as(
         "SELECT direction, state, report_only, mls_rejected, kind, sender, sender_country, receiver, doctype, process,
-                sbdh_instance_id, payload, tdd, tdd_instance_id, tdd_attempt, tdd_kind, tdd_uuid, tdd_peer_ap, tdd_dispatched_at,
+                sbdh_instance_id, payload, tdd, tdd_instance_id, tdd_attempt, tdd_kind, tdd_uuid, tdd_report_no, tdd_peer_ap, tdd_dispatched_at,
                 tdd_withdraw, tdd_withdraw_instance_id, tdd_withdraw_attempt, acknowledged_at, created_at, peer_ap, mls_type,
                 mls_to, mls_sent_at, mls_outcome, mls_target, mls_instance_id, errors, fta_state,
                 receipt IS NOT NULL AS has_receipt,
@@ -1160,6 +1168,7 @@ async fn load(st: &AppState, id: Uuid) -> Result<Doc, Outcome> {
         tdd_attempt: r.tdd_attempt,
         tdd_kind: r.tdd_kind,
         tdd_uuid: r.tdd_uuid,
+        tdd_report_no: r.tdd_report_no,
         tdd_peer_ap: r.tdd_peer_ap,
         tdd_dispatched_at: r.tdd_dispatched_at,
         tdd_withdraw,
@@ -1315,8 +1324,12 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
                 }
                 Err(e) => return e.into(),
             };
-            if d.state == "delivered" && partner.is_none() && ep.cert.common_name() != d.peer_ap {
-                // Only the receipt is missing, and another access point would take the document for a new one.
+            if matches!(d.state.as_str(), "delivered" | "failed")
+                && partner.is_none()
+                && ep.cert.common_name() != d.peer_ap
+            {
+                // Its receiver has taken or refused it and only the receipt is missing: another access point would take the
+                // document for a new one.
                 return Outcome::Fail("the receiver has moved to another access point".into());
             }
             let bare = ep.partner.as_ref().is_some_and(|p| p.bare);
@@ -1590,13 +1603,14 @@ const BETWEEN_LOOKS: Duration = Duration::from_secs(20 * 60);
 async fn record_dispatch(st: &AppState, job: &Job, peer: &str) -> Result<bool, sqlx::Error> {
     let mut tx = st.db.begin().await?;
     fence(&mut tx, job).await?;
-    // Confirmed by another one since this job looked for the receiver: `send` looks again.
-    let recorded =
-        sqlx::query("UPDATE documents SET peer_ap = $2 WHERE id = $1 AND (state <> 'delivered' OR peer_ap = $2)")
-            .bind(job.ref_id)
-            .bind(peer)
-            .execute(&mut *tx)
-            .await?;
+    // Confirmed or refused by another one since this job looked for the receiver: `send` looks again.
+    let recorded = sqlx::query(
+        "UPDATE documents SET peer_ap = $2 WHERE id = $1 AND (state NOT IN ('delivered', 'failed') OR peer_ap = $2)",
+    )
+    .bind(job.ref_id)
+    .bind(peer)
+    .execute(&mut *tx)
+    .await?;
     if recorded.rows_affected() == 0 {
         return Ok(false);
     }
@@ -1642,13 +1656,15 @@ async fn still_owed(st: &AppState, job: &Job, transmission: &str) -> Result<(), 
     let undone = async {
         let mut tx = st.db.begin().await?;
         fence(&mut tx, job).await?;
-        sqlx::query(
+        sqlx::query(concat!(
             "WITH owed AS (UPDATE documents SET tdd_dispatched_at = NULL
-                            WHERE id = $1 AND tdd_uuid IS NOT NULL AND tdd_receipt IS NULL
+                            WHERE id = $1 AND ",
+            correction!(),
+            " AND tdd_receipt IS NULL
                               AND fta_state NOT IN ('accepted', 'rejected') RETURNING id)
              UPDATE tdd_attempts a SET dispatched_at = NULL FROM owed
-              WHERE a.document_id = owed.id AND a.transmission_key = $2 AND a.receipt IS NULL",
-        )
+              WHERE a.document_id = owed.id AND a.transmission_key = $2 AND a.receipt IS NULL"
+        ))
         .bind(job.ref_id)
         .bind(transmission)
         .execute(&mut *tx)
@@ -1701,7 +1717,7 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
             // its withdrawal follows.
             if outbound
                 && d.mls_rejected
-                && d.tdd_uuid.is_none()
+                && !d.is_correction()
                 && d.tdd_peer_ap.is_none()
                 && d.tdd_dispatched_at.is_none()
             {
@@ -1774,12 +1790,14 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                     // One report per document attempt: store on documents and in immutable tdd_attempts atomically.
                     let stored = async {
                         let mut tx = st.db.begin().await?;
-                        let rows = sqlx::query(
+                        let rows = sqlx::query(concat!(
                             "UPDATE documents SET tdd = $2, tdd_instance_id = $3
                               WHERE id = $1 AND tdd IS NULL AND tdd_attempt = $4
                                 AND fta_state NOT IN ('not_required', 'withdrawn')
-                                AND NOT (direction = 'outbound' AND (state = 'rejected' OR mls_rejected AND tdd_uuid IS NULL))",
-                        )
+                                AND NOT (direction = 'outbound' AND (state = 'rejected' OR mls_rejected AND NOT ",
+                            correction!(),
+                            "))"
+                        ))
                         .bind(id)
                         .bind(&sealed)
                         .bind(&instance)
@@ -1789,8 +1807,8 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                         .rows_affected();
                         if rows == 1 {
                             sqlx::query(
-                                "INSERT INTO tdd_attempts (document_id, attempt_no, kind, transmission_key, instance_id, xml)
-                                 VALUES ($1, $2, $3, $4, $5, $6)
+                                "INSERT INTO tdd_attempts (document_id, attempt_no, kind, transmission_key, instance_id, xml, report_no)
+                                 VALUES ($1, $2, $3, $4, $5, $6, $7)
                                  ON CONFLICT (document_id, transmission_key) DO NOTHING",
                             )
                             .bind(id)
@@ -1799,6 +1817,7 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                             .bind(&transmission)
                             .bind(&instance)
                             .bind(&sealed)
+                            .bind(d.tdd_report_no)
                             .execute(&mut *tx)
                             .await?;
                         }
@@ -1810,11 +1829,13 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                         Ok(1) => (xml, instance),
                         Ok(_) => {
                             let _ = st.blobs.delete(&sealed).await;
-                            let skip: Result<bool, _> = sqlx::query_scalar(
+                            let skip: Result<bool, _> = sqlx::query_scalar(concat!(
                                 "SELECT fta_state IN ('not_required', 'withdrawn')
-                                     OR (direction = 'outbound' AND (state = 'rejected' OR mls_rejected AND tdd_uuid IS NULL))
-                                   FROM documents WHERE id = $1",
-                            )
+                                     OR (direction = 'outbound' AND (state = 'rejected' OR mls_rejected AND NOT ",
+                                correction!(),
+                                "))
+                                   FROM documents WHERE id = $1"
+                            ))
                             .bind(id)
                             .fetch_one(&st.db)
                             .await;
@@ -1882,9 +1903,11 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                     }
                     // `rejected` after it was sent: a corrected document has taken its place.
                     let state_row: Result<(bool, Option<String>, Option<time::OffsetDateTime>), sqlx::Error> =
-                        sqlx::query_as(
-                            "SELECT mls_rejected AND tdd_uuid IS NULL OR state = 'rejected', tdd_peer_ap, tdd_dispatched_at FROM documents WHERE id = $1 FOR UPDATE",
-                        )
+                        sqlx::query_as(concat!(
+                            "SELECT mls_rejected AND NOT ",
+                            correction!(),
+                            " OR state = 'rejected', tdd_peer_ap, tdd_dispatched_at FROM documents WHERE id = $1 FOR UPDATE"
+                        ))
                         .bind(id)
                         .fetch_one(&mut *tx)
                         .await;
@@ -2062,6 +2085,68 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
     }
 }
 
+/// What corner 5 may have of a document's present report and of its withdrawal, as far as we know.
+#[derive(sqlx::FromRow)]
+struct AtCorner5 {
+    /// The report may have arrived, also when its receipt was lost.
+    sent: bool,
+    /// It has refused each attempt at it, and that is the end of it (`Authority::withdraws_refused`).
+    refused: bool,
+    /// The withdrawal in progress has gone out.
+    withdrawing: bool,
+    withdrawn: bool,
+    report_open: bool,
+}
+
+impl AtCorner5 {
+    /// Why the withdrawal in progress is not sent, if there is nothing for it to take back. Not a report that corner 5 has
+    /// refused (UAE SA 1.0.5, table 16.3 row 6), unless it stands for an earlier document's as well (Slovakia).
+    fn nothing_to_withdraw(&self) -> Option<&'static str> {
+        if self.withdrawing {
+            None
+        } else if self.withdrawn {
+            Some("corner 5 has taken it back already")
+        } else if self.refused {
+            Some(
+                "the document did not reach its receiver, and corner 5 has refused its Tax Data Document; nothing to withdraw",
+            )
+        } else if !self.sent {
+            Some("the document did not reach its receiver, and no Tax Data Document had gone out; nothing to withdraw")
+        } else {
+            None
+        }
+    }
+}
+
+/// Locks the document: an answer of corner 5 may be coming in.
+async fn at_corner_5(conn: &mut Conn, id: Uuid) -> Result<AtCorner5, sqlx::Error> {
+    let sender: String = sqlx::query_scalar("SELECT sender FROM documents WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await?;
+    sqlx::query_as(concat!(
+        "SELECT ",
+        correction!(),
+        " OR tdd_receipt IS NOT NULL OR tdd_peer_ap IS NOT NULL OR tdd_dispatched_at IS NOT NULL
+                OR fta_state IN ('reported', 'accepted', 'rejected', 'withdrawn')
+                OR EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = d.id AND tdd_report_no = 0
+                            AND (transmission = 'tdd' OR transmission LIKE 'tdd-r-%'))
+                OR EXISTS (SELECT 1 FROM tdd_attempts a WHERE a.document_id = d.id AND a.report_no = d.tdd_report_no AND a.kind <> 'W'
+                            AND (a.receipt IS NOT NULL OR a.dispatched_at IS NOT NULL OR a.mls_code IS NOT NULL)) AS sent,
+                $2 AND coalesce((SELECT bool_and(coalesce(a.mls_code, '') = 'RE') FROM tdd_attempts a
+                                  WHERE a.document_id = d.id AND a.report_no = d.tdd_report_no AND a.kind <> 'W'
+                                    AND (a.dispatched_at IS NOT NULL OR a.mls_code IS NOT NULL)), false) AS refused,
+                tdd_withdraw_peer_ap IS NOT NULL OR tdd_withdraw_dispatched_at IS NOT NULL AS withdrawing,
+                fta_state = 'withdrawn' AS withdrawn,
+                EXISTS (SELECT 1 FROM jobs WHERE kind = 'report' AND ref_id = d.id AND done_at IS NULL) AS report_open
+           FROM documents d WHERE id = $1"
+    ))
+    .bind(id)
+    .bind(corner5::of(&sender).is_some_and(|a| a.withdraws_refused))
+    .fetch_one(conn)
+    .await
+}
+
 /// Sends a Withdraw Tax Data Document (`TDT-006 = "W"`) to corner 5 after C3 rejects an outbound document via
 /// negative MLS (`RE`), it could not be delivered, or its issuer has given it up, per UAE DCTCE SA 1.0.5 (§3.1.1–3.1.3,
 /// §4.1.1–4.1.3). Waits if the initial `report` job is still in flight; if no TDD was ever delivered to corner 5,
@@ -2082,7 +2167,13 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
         || d.has_tdd_withdraw_receipt
         || d.fta_state == "not_required"
     {
-        return Outcome::Done;
+        let over = async {
+            let mut tx = st.db.begin().await?;
+            fence_done(&mut tx, job).await?;
+            pipeline::arrived_after_all_in(&mut tx, st, id).await?;
+            tx.commit().await
+        };
+        return over.await.map_or_else(db, |()| Outcome::Done);
     }
     // Wait for any in-flight `report` job to complete before deciding whether a Withdraw TDD is needed. (Corner 5 may
     // be away for days: a report that waits for it is looked at once a minute.)
@@ -2105,9 +2196,11 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
         // As it is now: `d` was read before the report job was seen to be over.
         let now = async {
             let mut conn = st.db.acquire().await?;
-            let owes: bool = sqlx::query_scalar(
-                "SELECT tdd_uuid IS NOT NULL AND tdd_dispatched_at IS NULL AND tdd_receipt IS NULL FROM documents WHERE id = $1",
-            )
+            let owes: bool = sqlx::query_scalar(concat!(
+                "SELECT ",
+                correction!(),
+                " AND tdd_dispatched_at IS NULL AND tdd_receipt IS NULL FROM documents WHERE id = $1"
+            ))
             .bind(id)
             .fetch_one(&mut *conn)
             .await?;
@@ -2124,45 +2217,24 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
             Err(e) => return db(e),
         }
     }
-    // A report that may have reached corner 5, also one whose receipt was lost, is taken back; decided under the document's
-    // lock, as an answer may be coming in. Not one that corner 5 has refused (UAE SA 1.0.5, table 16.3 row 6), unless it stands
-    // for an earlier document's as well (`Authority::withdraws_refused`: Slovakia).
+    // A report that may have reached corner 5, also one whose receipt was lost, is taken back.
     let nothing_there: Result<Option<Outcome>, sqlx::Error> = async {
         let mut tx = st.db.begin().await?;
         fence(&mut tx, job).await?;
-        let (sent, refused, withdrawing, report_open): (bool, bool, bool, bool) = sqlx::query_as(
-            "SELECT tdd_uuid IS NOT NULL OR tdd_receipt IS NOT NULL OR tdd_peer_ap IS NOT NULL OR tdd_dispatched_at IS NOT NULL
-                    OR fta_state IN ('reported', 'accepted', 'rejected', 'withdrawn')
-                    OR EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = d.id AND (transmission = 'tdd' OR transmission LIKE 'tdd-r-%'))
-                    OR EXISTS (SELECT 1 FROM tdd_attempts WHERE document_id = d.id AND kind <> 'W'
-                                AND (receipt IS NOT NULL OR dispatched_at IS NOT NULL OR mls_code IS NOT NULL)),
-                    $2 AND coalesce((SELECT bool_and(coalesce(mls_code, '') = 'RE') FROM tdd_attempts
-                                      WHERE document_id = d.id AND kind <> 'W' AND (dispatched_at IS NOT NULL OR mls_code IS NOT NULL)), false),
-                    tdd_withdraw_peer_ap IS NOT NULL OR tdd_withdraw_dispatched_at IS NOT NULL,
-                    EXISTS (SELECT 1 FROM jobs WHERE kind = 'report' AND ref_id = d.id AND done_at IS NULL)
-               FROM documents d WHERE id = $1 FOR UPDATE",
-        )
-        .bind(id)
-        .bind(corner5::of(&d.sender).is_some_and(|a| a.withdraws_refused))
-        .fetch_one(&mut *tx)
-        .await?;
-        if report_open {
+        let c5 = at_corner_5(&mut tx, id).await?;
+        if c5.report_open {
             return Ok(Some(Outcome::Defer(Duration::from_secs(2))));
         }
-        if withdrawing || sent && !refused {
-            return Ok(None);
-        }
+        let Some(why) = c5.nothing_to_withdraw() else { return Ok(None) };
         fence_done(&mut tx, job).await?;
-        sqlx::query("UPDATE documents SET tdd_withdraw_requested_at = NULL WHERE id = $1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        let why = if refused {
-            "the document did not reach its receiver, and corner 5 has refused its Tax Data Document; nothing to withdraw"
-        } else {
-            "the document did not reach its receiver, and no Tax Data Document had gone out; nothing to withdraw"
-        };
-        pipeline::transition_in(&mut tx, st, id, None, Some("not_required"), Some(why)).await?;
+        // (Withdrawn: corner 5 has answered an earlier attempt at it after all.)
+        if !c5.withdrawn {
+            sqlx::query("UPDATE documents SET tdd_withdraw_requested_at = NULL WHERE id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            pipeline::transition_in(&mut tx, st, id, None, Some("not_required"), Some(why)).await?;
+        }
         pipeline::arrived_after_all_in(&mut tx, st, id).await?;
         tx.commit().await?;
         Ok(Some(Outcome::Done))
@@ -2249,8 +2321,8 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
                         .rows_affected();
                         if rows == 1 {
                             sqlx::query(
-                                "INSERT INTO tdd_attempts (document_id, attempt_no, kind, transmission_key, instance_id, xml)
-                                 VALUES ($1, $2, 'W', $3, $4, $5)
+                                "INSERT INTO tdd_attempts (document_id, attempt_no, kind, transmission_key, instance_id, xml, report_no)
+                                 VALUES ($1, $2, 'W', $3, $4, $5, $6)
                                  ON CONFLICT (document_id, transmission_key) DO NOTHING",
                             )
                             .bind(id)
@@ -2258,6 +2330,7 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
                             .bind(&w_transmission)
                             .bind(&instance)
                             .bind(&sealed)
+                            .bind(d.tdd_report_no)
                             .execute(&mut *tx)
                             .await?;
                         }
@@ -2311,6 +2384,10 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
                     let marked = async {
                         let mut tx = st.db.begin().await?;
                         fence(&mut tx, job).await?;
+                        // Answered since that was looked at.
+                        if at_corner_5(&mut tx, id).await?.nothing_to_withdraw().is_some() {
+                            return Ok(false);
+                        }
                         sqlx::query(
                             "UPDATE documents
                                 SET tdd_withdraw_peer_ap = $2,
@@ -2330,11 +2407,13 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
                         .bind(w_tx_ref)
                         .execute(&mut *tx)
                         .await?;
-                        tx.commit().await
+                        tx.commit().await?;
+                        Ok(true)
                     }
                     .await;
                     match marked {
-                        Ok(()) => Ok(()),
+                        Ok(true) => Ok(()),
+                        Ok(false) => Err(transport::PostError::Aborted),
                         Err(sqlx::Error::RowNotFound) => Err(transport::PostError::LeaseLost),
                         Err(e) => {
                             tracing::error!(error = %e, "job database error");
@@ -2348,7 +2427,7 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
                 Ok(d) => Ok(d),
                 Err(transport::PostError::Send(e)) => Err(e),
                 Err(transport::PostError::LeaseLost) => return Outcome::LeaseLost,
-                Err(transport::PostError::Aborted) => return Outcome::Done,
+                Err(transport::PostError::Aborted) => return Outcome::Defer(Duration::ZERO),
             };
             match duplicate(st, (id, &w_transmission), sent).await {
                 Ok(delivered) => delivered,
@@ -2421,7 +2500,6 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
                         pipeline::record_event_in(&mut tx, st, id, "fta_withdraw_reported", Some(&detail)).await?;
                     } else {
                         pipeline::transition_in(&mut tx, st, id, None, Some("withdrawn"), Some(&detail)).await?;
-                        pipeline::arrived_after_all_in(&mut tx, st, id).await?;
                     }
                 }
                 crate::config::C5Confirmation::Mls => {
@@ -2439,6 +2517,8 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
                 }
             }
         }
+        // Corner 5 may have answered before this.
+        pipeline::arrived_after_all_in(&mut tx, st, id).await?;
         committing = true;
         tx.commit().await
     };
