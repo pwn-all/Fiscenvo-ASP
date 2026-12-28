@@ -373,6 +373,10 @@ async fn a_document_is_found_by_everything_that_somebody_may_quote() {
     // Everything of a company of ours, the newest first.
     assert_eq!(found(SELLER).await, [received.as_str(), sent.as_str()]);
     assert_eq!(found(&OURS.to_uppercase()).await, [received.as_str()]);
+    // What another client of ours sends to one shows too: it may not have arrived.
+    let (buyer, _) = w.env.client("Oasis Retail", ALL).await;
+    w.env.registered(buyer, BUYER).await;
+    assert_eq!(found(BUYER).await, [sent.as_str()]);
 
     let (_, partner) = w.env.partner("Desert ERP", false).await;
     let (_, sandbox) = w.env.sandbox_client(&partner, "Falcon (test)").await;
@@ -418,6 +422,9 @@ async fn the_way_of_a_document_is_shown_without_what_it_says() {
 
     w.down(false);
     w.reaches(&id, "sent", "accepted").await;
+    let shown = ask(&w.env, "document-show", &[&id]).await;
+    let send = row(&shown["jobs"], "job", "send");
+    assert!(send["ended"].is_string() && send["waits_for"].is_null(), "it waits for nobody any more: {send}");
     // A week later the finished jobs are in the history.
     exec(&w.env, "UPDATE jobs SET done_at = now() - interval '8 days' WHERE done_at IS NOT NULL").await;
     assert!(fiscenvo_asp::partitions::move_finished_jobs(&w.env.st.db).await.unwrap() > 0);
@@ -849,8 +856,23 @@ async fn a_monthly_report_that_openpeppol_has_refused_goes_again_when_it_is_sett
     exec(&w.env, "UPDATE jobs SET run_at = now() + interval '6 hours' WHERE done_at IS NULL").await;
     ask(&w.env, "peppol-reports", &["--resend", &last]).await;
     assert_eq!(w.env.count(open).await, 1);
+    // While a worker records what became of it: the command waits for the job, and not with the report locked.
+    let mut worker = st.db.begin().await.unwrap();
+    let job = "SELECT pg_backend_pid() FROM jobs WHERE kind = 'peppol_report' AND done_at IS NULL FOR UPDATE";
+    let pid: i32 = sqlx::query_scalar(job).fetch_one(&mut *worker).await.unwrap();
+    let recorded = async {
+        let waits = format!("SELECT count(*) FROM pg_stat_activity WHERE {pid} = ANY (pg_blocking_pids(pid))");
+        while w.env.count(&waits).await == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let report = "SELECT 1 FROM peppol_reports WHERE sent_at IS NULL FOR UPDATE NOWAIT";
+        sqlx::query(report).execute(&mut *worker).await.expect("the report is free");
+        worker.commit().await.unwrap();
+    };
+    let resend = ["--resend", last.as_str()];
+    tokio::join!(ask(&w.env, "peppol-reports", &resend), recorded);
     let audited = "SELECT count(*) FROM audit_log WHERE actor = 'operator' AND action = 'peppol_report.resend'";
-    assert_eq!(w.env.count(audited).await, 2);
+    assert_eq!(w.env.count(audited).await, 3);
 }
 
 /// None of them reads all documents: they are for a database with millions.

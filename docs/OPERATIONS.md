@@ -58,7 +58,7 @@ prints them all; the chapters below use those that they need. What the person on
 | Command | |
 | ------- | - |
 | `status` | What needs somebody now, on one screen: the queue and its workers, who does not answer, what was given up, overdue reports and status messages, participants, the monthly Peppol reports, certificates, end users. The exit code is 1 when anything does |
-| `document-find <what>` | The documents with this number, UUID, SBDH instance id or AS4 message id (theirs or ours, also that of a report or a status message), or of this participant: the newest 100 of a company of yours, of another one those of the last 30 days |
+| `document-find <what>` | The documents with this number, UUID, SBDH instance id or AS4 message id (theirs or ours, also that of a report or a status message), or of this participant: those in its own account, and in the other accounts those of the last 30 days; the newest 100 |
 | `document-show <document-id>` | Its way in time order, its messages with the ids that the other side sees, its jobs with the attempts, the last error and the next attempt |
 | `document-retry <document-id>`, or `--failed-since <time>`, or `--reports-unanswered` | Sends again what was given up, one document or all of them ([Incidents](#incidents)) |
 | `mls-list`, `mls-send`, `mls-end` | Our status messages that an access point does not take: list them, send them now, end them ([Incidents](#incidents)) |
@@ -105,15 +105,25 @@ Define the one of these that is yours in your shell, and type `asp` where this d
     job="asp-operator-$(date +%s)"
     k create job "$job" --from=cronjob/asp-operator --dry-run=client -o json \
       | jq '.spec.template.spec.containers[0].args = $ARGS.positional' --args -- "$@" | k create -f - >&2 || exit
-    until [ -n "$(k get job "$job" -o jsonpath='{.status.conditions}')" ]; do sleep 1; done
+    until k get job "$job" -o jsonpath='{.status.conditions[*].type}' | grep -Eq 'Complete|Failed'; do sleep 1; done
     k logs "job/$job"
     [ "$(k get job "$job" -o jsonpath='{.status.succeeded}')" = 1 ]
   )
   ```
 
-  What it prints is in the pod's log, and so wherever you collect logs. A command that prints a key (`key-create`,
-  `partner-key-create`) does not belong there: run it in a pod of `asp-api`, which has the secrets for it, and one that reads a file
-  from `/dev/stdin` too: `kubectl -n fiscenvo-asp exec -i deployment/asp-api -- /usr/local/bin/fiscenvo-asp key-create …`.
+  What it prints is in the pod's log, and so wherever you collect logs. `key-create` and `partner-key-create` print a key, which does
+  not belong there: run them in a pod of `asp-api`, which has the secrets for it:
+  `kubectl -n fiscenvo-asp exec -i deployment/asp-api -- /usr/local/bin/fiscenvo-asp key-create …`. A file that a command reads goes
+  into the Secret `asp-operator-files` first, also the key for `participant-migrate-out`, which prints one when it gets none:
+
+  ```sh
+  kubectl -n fiscenvo-asp create secret generic asp-operator-files --from-file=smp-new.pem
+  asp sml-smp-certificate /run/secrets/asp/files/smp-new.pem 2027-02-10
+  kubectl -n fiscenvo-asp delete secret asp-operator-files
+  ```
+
+  Only the archives of `rules-import` are too large for that: run it like `key-create`, with `/dev/stdin` as the file. And
+  `participants-republish` (Oman) needs the access point's key: run it in a pod of `asp-worker`.
 
 ## First start
 
@@ -266,12 +276,13 @@ fiscenvo-asp participant-remove <participant-id> "contract ended on 31 January" 
 fiscenvo-asp participant-list --status deleting    # its detail: what it waits for
 ```
 
-Nothing new is sent for it from that moment; what was accepted before still goes out. Until it is `deleted` no other provider can
-register the company, so the authorities give you a time from the day on which it was asked for: in Oman 1 working day, in the UAE,
-Singapore, Slovakia, the Netherlands and Finland (the authority requirements of each, §5) and in Malaysia (§4) 3 working days, which
-the service also takes for every other country. One that is later is in `status` and in `asp_participants_removal_overdue`
-(`AspRemovalsOverdue`). It counts Sunday to Thursday in Oman and Monday to Friday elsewhere, and knows no holidays but the UAE's
-(`BUSINESS_HOLIDAYS`). `delete_failed` is one that the SML has refused: its `detail` says why; remove it again once that is mended.
+Nothing new is sent for it from that moment; what was accepted before still goes out, but not to IRAS: in Singapore wait until the
+`fta_state` of none of its sales is `pending`. Until it is `deleted` no other provider can register the company, so the authorities
+give you a time from the day on which it was asked for: in Oman 1 working day, in Italy 2, in the UAE, Singapore, Slovakia, the
+Netherlands, Finland and Malaysia 3 (the authority requirements of each, §5, of Italy and Malaysia §4), which the service also takes
+for every other country. One that is later is in `status` and in `asp_participants_removal_overdue` (`AspRemovalsOverdue`). It counts
+Sunday to Thursday in Oman and Monday to Friday elsewhere, and knows no holidays but the UAE's (`BUSINESS_HOLIDAYS`). `delete_failed`
+is one that the SML has refused: its `detail` says why; remove it again once that is mended.
 
 To move a participant to another provider with its registration, without a gap, see
 [Migrating a participant between SMPs](#migrating-a-participant-between-smps).
@@ -503,7 +514,9 @@ nothing of this concerns you.) The Peppol Directory knows it by the same certifi
    ```
 
    prints the URL and the address of your SMP. `UnauthorizedFault` means that it has not changed yet: leave everything as it is
-   and try again later; if it still has not by noon, ask OpenPeppol's service desk.
+   and try again later; if it still has not by noon, ask OpenPeppol's service desk. (The functions of
+   [Operator commands](#operator-commands) pass no settings on. There ask with the present files, `asp sml-smp-read "$SMP_IP"`: it
+   prints your SMP until the SML has changed, and `UnauthorizedFault` from then on.)
 4. **Put the new files in the place of the present ones** for `asp-worker`, `asp-smp` and the operator host, and restart
    `asp-worker`, then `asp-smp`.
 5. **Repeat what the SML has refused** between its change and that restart, whose `detail` names `UnauthorizedFault`:
@@ -857,7 +870,7 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   digits of the access point are its SPID. Whom to call: `GET /v1/lookup?participant=0242:<SPID>` names its `smp`, and the entry of
   that participant there has a `TechnicalContactUrl`; without one, the list of service providers on peppol.org. What you end is not
   sent any more, and ends these two alerts (one that was refused stays in `asp_jobs_dead` for a week); the reason stays with the
-  document.
+  document, where its client can read it.
 * **Malaysian documents wait although MyInvois answers:** it allows 12 logins, 12 searches and 100 submissions a minute for your
   client id, whichever taxpayer they are for. A document whose submission had no answer is searched for before it is submitted
   again, and so is one that MyInvois calls a repeat (DV302): after an outage in the middle of the submissions, or when a taxpayer

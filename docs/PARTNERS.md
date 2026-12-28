@@ -147,8 +147,8 @@ curl -sS $ASP_API/v1/partner/clients/$SANDBOX_CLIENT_ID/participants -H "Authori
 ```
 
 **When a company leaves you,** remove its participant on that day, or have it do so with its own key: until it is `deleted` the next
-provider cannot register it, and the authorities give the operator 1 working day (Oman) or 3 for it. In Oman the company also has to
-disconnect the operator in the Fawtara portal.
+provider cannot register it, and the authorities give the operator 1 working day (Oman), 2 (Italy) or 3 for it. In Oman the company
+also has to disconnect the operator in the Fawtara portal.
 
 **Who the company is.** Peppol has the operator know every company it serves: legal identifier, name and address, a contact, the
 person who signed and why they may, consent, the date of the contract ([API.md](API.md#who-the-company-is); the items and an example

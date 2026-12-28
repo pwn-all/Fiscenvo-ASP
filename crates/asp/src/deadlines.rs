@@ -15,9 +15,10 @@
 //!   alerting through `asp_mls_overdue`.
 //! * Transaction log and archive retention: UAE PASR (2025.06.10, Annexure Item 5) mandates 7 years (`RETENTION_YEARS`,
 //!   default and minimum `7`).
-//! * Removal: a company that leaves has to be out of the SMP within 1 working day in Oman and 3 in the UAE, Singapore,
-//!   Slovakia, the Netherlands, Finland (each country's Peppol Authority Specific Requirements, §5) and Malaysia (§4);
-//!   one that takes longer shows in `fiscenvo-asp status` and `asp_participants_removal_overdue`.
+//! * Removal: a company that leaves has to be out of the SMP within 1 working day in Oman, 2 in Italy and 3 in the UAE,
+//!   Singapore, Slovakia, the Netherlands, Finland and Malaysia (each country's Peppol Authority Specific Requirements, §5;
+//!   Italy's and Malaysia's §4); one that takes longer shows in `fiscenvo-asp status` and
+//!   `asp_participants_removal_overdue`.
 
 use time::{Date, Weekday};
 
@@ -33,6 +34,7 @@ pub fn last_day_of_removal(country: &str, asked: Date, uae_holidays: &[Date]) ->
     match country {
         "OM" => working_days_after(asked, 1, [Weekday::Friday, Weekday::Saturday], &[]),
         "AE" => last_business_day(asked, 3, uae_holidays),
+        "IT" => last_business_day(asked, 2, &[]),
         _ => last_business_day(asked, 3, &[]),
     }
 }
@@ -99,6 +101,7 @@ mod tests {
         let asked = [date!(2027 - 01 - 06), date!(2027 - 01 - 07), date!(2027 - 01 - 08)];
         let last = |country: &str, holidays: &[Date]| asked.map(|d| last_day_of_removal(country, d, holidays).unwrap());
         assert_eq!(last("OM", &[]), [date!(2027 - 01 - 07), date!(2027 - 01 - 10), date!(2027 - 01 - 10)]);
+        assert_eq!(last("IT", &[]), [date!(2027 - 01 - 08), date!(2027 - 01 - 11), date!(2027 - 01 - 12)]);
         let three = [date!(2027 - 01 - 11), date!(2027 - 01 - 12), date!(2027 - 01 - 13)];
         for country in ["AE", "SG", "MY", "SK", "NL", "FI", "NO"] {
             assert_eq!(last(country, &[]), three, "{country}");

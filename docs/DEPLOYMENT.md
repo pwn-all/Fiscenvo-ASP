@@ -191,7 +191,7 @@ docker compose run --rm prod-cli status   # with the same three variables
 * `asp-config` (ConfigMap) with the non-secret settings — set the real public URLs, bucket and region in an overlay;
 * the `asp-migrate` Job (direct database URL, creates the bucket, stores the validation rules of other specifications);
 * the suspended CronJob `asp-operator`, from which each of the [operator's commands](OPERATIONS.md#operator-commands) is made as a
-  Job; it has the secrets of `asp-api` and the SMP's certificate and key;
+  Job; it has the secrets of `asp-api`, the SMP's certificate and key, and the files of the Secret `asp-operator-files` if there is one;
 * Deployments `asp-api`, `asp-ap`, `asp-smp`, `asp-worker`: non-root, read-only root filesystem, no capabilities,
   seccomp `RuntimeDefault`, no service account token, startup/liveness (`/healthz`) and readiness (`/readyz`)
   probes on the ops port, requests and limits, spread over zones and nodes, `maxUnavailable: 0` rolling updates,

@@ -25,7 +25,7 @@ pub const CLI_USAGE: &str = "
   fiscenvo-asp document-retry --failed-since <YYYY-MM-DD | RFC 3339 time> [--receiver <participant | access point>] [--yes]   (counts what was given up; with --yes sends it again)
   fiscenvo-asp document-retry --reports-unanswered [--confirm-c5-missing] [--yes]   (the same with reports that corner 5 has not answered, once it says that it does not have them)
   fiscenvo-asp mls-list [access point]   (our status messages that their access point does not take)
-  fiscenvo-asp mls-send <document-id | access point>  |  mls-end <document-id | access point> <reason>   (now  |  never)
+  fiscenvo-asp mls-send <document-id | access point>  |  mls-end <document-id | access point> <reason>   (now  |  never; the client can read the reason)
   fiscenvo-asp client-list  |  client-show <client-id>
   fiscenvo-asp participant-list [--client <client-id>] [--status <status>] [--unpublished]
   fiscenvo-asp participant-remove <participant-id> <reason>   (deregisters it, whatever its client's keys may do; the client can read the reason)
@@ -521,7 +521,7 @@ impl Moving {
     }
 }
 
-async fn moving(st: &AppState) -> Result<Vec<Moving>, sqlx::Error> {
+async fn moving(st: &AppState, status: &[&str]) -> Result<Vec<Moving>, sqlx::Error> {
     sqlx::query_as(concat!(
         "SELECT p.id, p.value, p.country, p.status, coalesce(j.why, p.status_detail) AS detail,
                 coalesce(CASE WHEN p.status IN ('pending', 'failed') THEN j.last ELSE j.first END, p.updated_at) AS asked
@@ -531,22 +531,24 @@ async fn moving(st: &AppState) -> Result<Vec<Moving>, sqlx::Error> {
         all_jobs!(),
         " a WHERE a.ref_id = p.id
                       AND a.kind = CASE WHEN p.status IN ('pending', 'failed') THEN 'smp_register' ELSE 'smp_delete' END) j
-          WHERE p.status IN ('pending', 'failed', 'deleting', 'delete_failed') ORDER BY asked, p.id"
+          WHERE p.status = ANY($1) ORDER BY asked, p.id"
     ))
+    .bind(status)
     .fetch_all(&st.db)
     .await
 }
 
-/// Removals that are not done within the days that their country allows.
+/// Removals that are not done within the days that their country allows. Every worker asks at each scrape, so not for the
+/// thousands that may be on their way in.
 pub(crate) async fn removals_overdue(st: &AppState) -> Result<usize, sqlx::Error> {
-    Ok(moving(st).await?.iter().filter(|p| p.overdue(st)).count())
+    Ok(moving(st, &["deleting", "delete_failed"]).await?.iter().filter(|p| p.overdue(st)).count())
 }
 
 /// Participants on their way in or out, and those that nobody finds.
 async fn on_the_move(st: &AppState) -> Result<Part, String> {
     let mut counts = BTreeMap::<&str, usize>::new();
     let mut rows = vec![];
-    for p in moving(st).await.map_err(text)? {
+    for p in moving(st, &["pending", "failed", "deleting", "delete_failed"]).await.map_err(text)? {
         let late = p.overdue(st);
         let what = match p.status.as_str() {
             _ if late => "past the last day of their removal",
@@ -654,7 +656,7 @@ const FIND: &str = "
          CROSS JOIN LATERAL (SELECT id FROM documents WHERE client_id = c.id AND created_at > now() - interval '30 days'
                                                         AND lower($1) IN (lower(sender), lower(receiver))
                               ORDER BY created_at DESC, id DESC LIMIT 100) d
-          WHERE $3 AND NOT EXISTS (SELECT 1 FROM participants WHERE lower(value) = lower($1))";
+          WHERE $3";
 
 async fn find(st: &AppState, what: &str) -> Result<Vec<Value>, String> {
     let participant = what.split_once(':').is_some_and(|(s, _)| s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()));
@@ -756,7 +758,7 @@ async fn show(st: &AppState, id: Uuid) -> Result<Value, String> {
         utc!("CASE WHEN done_at IS NULL THEN run_at END"),
         " AS next_attempt, ",
         utc!("done_at"),
-        " AS ended, waits_for, last_error FROM ",
+        " AS ended, CASE WHEN done_at IS NULL THEN waits_for END AS waits_for, last_error FROM ",
         all_jobs!(),
         " j WHERE ref_id = $1 AND kind = ANY($2) ORDER BY id) t"
     ))
@@ -1125,7 +1127,8 @@ async fn participant_remove(st: &AppState, id: Uuid, reason: &str) -> Result<Val
         .map_err(text)?;
     let detail = json!({ "identifier": value, "reason": reason });
     commit(tx, Some(client), "participant.remove", &id.to_string(), detail).await?;
-    let last_day = moving(st).await.map_err(text)?.iter().find(|p| p.id == id).and_then(|p| p.last_day(st));
+    let leaving = moving(st, &["deleting"]).await.map_err(text)?;
+    let last_day = leaving.iter().find(|p| p.id == id).and_then(|p| p.last_day(st));
     let status = if answer == axum::http::StatusCode::NO_CONTENT { "deleted" } else { "deleting" };
     Ok(
         json!({ "participant": id, "identifier": value, "status": status, "last_day": last_day.map(|day| day.to_string()) }),
@@ -1182,6 +1185,15 @@ async fn peppol_reports(st: &AppState) -> Result<Vec<Value>, String> {
 
 async fn resend_report(st: &AppState, period: &str) -> Result<(), String> {
     let mut tx = st.db.begin().await.map_err(text)?;
+    // The job before its report, as the workers lock them.
+    let due = sqlx::query(
+        "UPDATE jobs SET run_at = now() WHERE kind = 'peppol_report' AND done_at IS NULL
+            AND ref_id = (SELECT id FROM peppol_reports WHERE period = $1)",
+    )
+    .bind(period)
+    .execute(&mut *tx)
+    .await
+    .map_err(text)?;
     let sent: Option<Option<OffsetDateTime>> =
         sqlx::query_scalar("SELECT sent_at FROM peppol_reports WHERE period = $1 FOR UPDATE")
             .bind(period)
@@ -1195,14 +1207,6 @@ async fn resend_report(st: &AppState, period: &str) -> Result<(), String> {
         }
         Some(None) => {}
     }
-    let due = sqlx::query(
-        "UPDATE jobs SET run_at = now() WHERE kind = 'peppol_report' AND done_at IS NULL
-            AND ref_id = (SELECT id FROM peppol_reports WHERE period = $1)",
-    )
-    .bind(period)
-    .execute(&mut *tx)
-    .await
-    .map_err(text)?;
     if due.rows_affected() == 0 {
         let receiver = &st.cfg.peppol_reporting_receiver;
         peppol_reporting::queue_unsent_in(&mut tx, receiver, Some(period)).await.map_err(text)?;

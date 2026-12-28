@@ -61,6 +61,7 @@ spec:
                 - { name: ap-cert, mountPath: /run/secrets/asp/ap, readOnly: true }
                 - { name: trust, mountPath: /run/secrets/asp/trust, readOnly: true }
                 - { name: smp-cert, mountPath: /run/secrets/asp/smp, readOnly: true }
+                - { name: files, mountPath: /run/secrets/asp/files, readOnly: true }
           volumes:
             - name: ap-cert
               secret: { secretName: asp-peppol-ap, defaultMode: 288, items: [{ key: tls.crt, path: tls.crt }] }
@@ -68,3 +69,6 @@ spec:
               secret: { secretName: asp-peppol-trust, defaultMode: 288 }
             - name: smp-cert
               secret: { secretName: asp-peppol-smp, defaultMode: 288 }
+            # What a command reads from a file, as long as it is needed (docs/OPERATIONS.md, "Operator commands").
+            - name: files
+              secret: { secretName: asp-operator-files, defaultMode: 288, optional: true }

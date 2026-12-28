@@ -570,17 +570,21 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
         }
         Outcome::Defer(after) | Outcome::NotYet(after) => {
             crate::metrics::inc(&st.metrics.jobs_deferred);
+            let not_yet = matches!(outcome, Outcome::NotYet(_));
+            // After "not yet" the earlier failures are no reason any more why it waits (`ops` shows it).
             sqlx::query(concat!(
                 "UPDATE jobs SET run_at = now() + make_interval(secs => $3), locked_until = NULL,
                         wake_from = 'infinity', attempts = $4,
-                        first_attempt_at = CASE WHEN $4 + woken > 0 THEN first_attempt_at END
+                        first_attempt_at = CASE WHEN $4 + woken > 0 THEN first_attempt_at END,
+                        last_error = CASE WHEN NOT $5 THEN last_error END, waits_for = CASE WHEN NOT $5 THEN waits_for END
                   WHERE ",
                 held!()
             ))
             .bind(id)
             .bind(job.lease)
             .bind(after.as_secs_f64())
-            .bind(if matches!(outcome, Outcome::NotYet(_)) { 0 } else { (job.attempts - 1).max(0) })
+            .bind(if not_yet { 0 } else { (job.attempts - 1).max(0) })
+            .bind(not_yet)
             .execute(&st.db)
             .await?;
         }
