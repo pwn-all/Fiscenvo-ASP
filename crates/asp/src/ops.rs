@@ -62,7 +62,7 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String]) -> Result<String, St
     match (cmd, &args[..]) {
         ("status", []) => {
             let (text, needs) = status(st, json).await?;
-            println!("{text}");
+            crate::cli::print(&text)?;
             match needs {
                 0 => Ok(String::new()),
                 // (On Kubernetes the log has both streams: nothing beside the JSON.)
