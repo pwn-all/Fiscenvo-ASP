@@ -95,6 +95,24 @@ is verified with a TIN are submitted in that taxpayer's name. `fiscenvo-asp part
 registration number: verify the participant once it has activated the submission to IRAS at the national SMP, and set it to
 `exempt` when it ends that: nothing is submitted for it from then on, and what still waited becomes `failed`.
 
+`Peppol Directory` in a line, before what the record lacks: with the registration the company's name and country become public, as its
+business card in your SMP (`GET /businesscard/{participant}`) and in the [Peppol
+Directory](https://directory.peppol.eu). The client asked for it (`directory` in its claim: make sure that the company
+agreed), or its country's Peppol authority wants it (Belgium's `0208:`, Germany's public bodies `0204:`;
+[COUNTRIES.md](COUNTRIES.md)). `fiscenvo-asp participant-directory <participant-id> on|off` changes it at any time: the
+card is there, or gone, at once, and the Directory is told (`on` again repeats that at once). Participants registered
+before migration 0055 are off, since nobody asked them; the first statement finds those that Belgium and Germany want
+there. The second tells the Directory of every participant that has a card: after an upgrade during which a worker of the
+release before still registered some, or after a time with `DIRECTORY_API_URL=off`.
+
+```sql
+SELECT id, value, name FROM participants WHERE status = 'registered' AND NOT directory
+   AND (country, split_part(value, ':', 1)) IN (('BE', '0208'), ('DE', '0204'));
+
+INSERT INTO jobs (kind, ref_id, max_attempts) SELECT 'directory', id, 22 FROM participants
+ WHERE status = 'registered' AND directory ON CONFLICT DO NOTHING;
+```
+
 ### Who your end users are
 
 Peppol has you know everybody you serve, check that when you take them on, when it changes and at least once a year, and show it
@@ -276,13 +294,14 @@ map to this API one to one (docs/API.md).
 2. Enrol for a **test** AP certificate and a **test** SMP certificate (Peppol PKI 2025, G3). Download the Peppol
    **test** AP CA and SMP CA certificates; set `PEPPOL_AP_TRUST_ROOTS_PATH` and `PEPPOL_SMP_TRUST_ROOTS_PATH` to
    them (the issuing CAs, not the root).
-3. Publish the AS4 endpoint and the SMP on https/443 (`AP_PUBLIC_URL`, `SMP_PUBLIC_URL`).
+3. Publish the AS4 endpoint and the SMP on https/443 (`AP_PUBLIC_URL`, `SMP_PUBLIC_URL`), and an address where other providers
+   reach you (`AP_CONTACT_URL`).
 4. [Register the SMP in the SMK](#sml-management) with the test SMP certificate and `SML_SMP_ID`. (With `COUNTRY`
    `MY`, `OM`, `SG` or `SK` and no participants elsewhere you need no SMP certificate, SMP or SML: the national SMP is there.)
    The SMP serves our own address (`0242:<SPID>`) for the status messages (MLS) sent to us; `fiscenvo-asp sml-address-register`
    makes the SML name our SMP for it. Without that nobody can send us one, corner 5 included.
-5. Register a test participant through the API, verify it (`fiscenvo-asp participant-verify`) and check: `dig NAPTR <bdxl name>` resolves to your SMP; `GET
-   /v1/lookup?participant=…` finds your own endpoint.
+5. Register a test participant through the API with `"directory": true`, verify it (`fiscenvo-asp participant-verify`) and check: `dig NAPTR <bdxl name>` resolves to your SMP; `GET
+   /v1/lookup?participant=…` finds your own endpoint; `https://test-directory.peppol.eu` finds the company, a while later.
 6. **Peppol Testbed** ([testbed.peppol.org](https://www.testbed.peppol.org)): pass its eDelivery suite with the test
    certificate. [TESTBED.md](TESTBED.md) has the settings, each test case with its command and its evidence
    (`fiscenvo-asp testbed-send` sends the files that the Testbed hands out), the reporting suite, and the MLS suite, which is
@@ -346,7 +365,8 @@ Oman, Singapore and Slovakia are moved at their national SMP: these commands ref
    Alternatively supply an existing key with `participant-migrate-out "$OLD_ID" migration.key`.
    The SML requires 8–24 characters, no whitespace, at least two each of lowercase letters, uppercase
    letters, digits and symbols from `@#$%()[]{}*^-!~|+=`. Send the key securely to the new operator after
-   success. Keep it out of command arguments and logs.
+   success. Keep it out of command arguments and logs. The participant leaves the Peppol Directory with this step, as the
+   new SMP can enter it only then; `participant-directory "$OLD_ID" on` puts it back if the move is called off.
 2. On the new SMP, prepare the endpoint and create the claim via `POST /v1/participants`. After the
    check, run `fiscenvo-asp participant-migrate-in "$NEW_ID" migration.key --against "EmaraTax"` in place of
    `participant-verify`: in production it asks for the same complete record and check, whatever the old provider knew.
@@ -383,7 +403,7 @@ its files are in `/etc/fiscenvo-asp/secrets/`, its settings in `asp.env`.
 
 The SML knows your SMP by this certificate, and hears of the next one only from the present one, while that is valid. If it has
 not heard of it, it refuses every registration and removal once you change the files. (Without an SMP of your own, `SML_SMP_ID`,
-nothing of this concerns you.)
+nothing of this concerns you.) The Peppol Directory knows it by the same certificate, and needs no announcement.
 
 1. **Announce it**, at least some days before the present one expires, on the operator host, where `SMP_CERT_PATH` and
    `SMP_KEY_PATH` still name the present files. Choose the day of the change: one on which somebody is at work, before the
@@ -724,6 +744,11 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   unpublished AND status = 'registered'` lists them. Nobody can send to such a participant. `no SMP`: ask OpenPeppol's service desk (from 17 November to 8 December 2026 the SML confirmed
   registrations that it never published). Another SMP: it moved to another provider; finish the migration (above) or
   ask the client. The number is that of the last check, so it goes down the day after the repair.
+* **The Peppol Directory was not told** (`asp_jobs_dead`, a job of the kind `directory`; `last_error` says why): its
+  attempts last three days, and the participant's registration has nothing to do with it. `TLS alert UnknownCA`: the SMP
+  certificate is not one of this stage. Once that is settled, `INSERT INTO jobs (kind, ref_id, max_attempts) SELECT
+  DISTINCT kind, ref_id, 22 FROM jobs WHERE kind = 'directory' AND last_error IS NOT NULL ON CONFLICT DO NOTHING` tells it
+  again of all of them, whatever is the case with each by then.
 * **A monthly Peppol report not sent** (`SELECT period, receiver, sent_at FROM peppol_reports ORDER BY period`): a period of the
   last twelve months is queued again each day, to `PEPPOL_REPORTING_RECEIVER` as it is set by then. Not one that OpenPeppol
   refused (`last_error` of its job in `jobs`, later `job_history`): once that is settled, `INSERT INTO jobs (kind, ref_id,

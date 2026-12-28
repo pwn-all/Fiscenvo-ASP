@@ -6,9 +6,9 @@
 //! `RECEIVER_REJECTS`, `FTA_REJECTS`). Its participants need no verification and are never published.
 //!
 //! Defence in depth: a sandbox account's API requests and jobs run inside `net::sandboxed`, where the Peppol
-//! client, the transport, the SML client and the corner-5 sender all refuse to act; the transport and the
-//! corner-5 sender also refuse any sandbox document ([`guard`]), the SML job and commands a sandbox participant
-//! ([`sml_guard`]). Sandbox data is kept SANDBOX_RETENTION_DAYS and
+//! client, the transport, the clients of the SML and the Peppol Directory and the corner-5 sender all refuse to act; the
+//! transport and the corner-5 sender also refuse any sandbox document ([`guard`]), the jobs of those clients and the SML
+//! commands a sandbox participant ([`sml_guard`]). Sandbox data is kept SANDBOX_RETENTION_DAYS and
 //! removed by the leader ([`cleanup`]).
 
 use axum::extract::{DefaultBodyLimit, Request, State};
@@ -81,8 +81,8 @@ pub async fn guard(st: &AppState, document: Uuid) -> Result<(), SendError> {
     Ok(())
 }
 
-/// Refuses an SML operation for a participant of a sandbox account: the SML job and the migration commands call it
-/// for the participant they act for, whatever routed the work there. Decided on that participant's own account,
+/// Refuses an SML operation for a participant of a sandbox account, and the Peppol Directory: their jobs and the migration
+/// commands call it for the participant they act for, whatever routed the work there. Decided on that participant's own account,
 /// never on who else claims the same TIN (a sandbox account may use any TIN; a company's real participant goes
 /// ahead). One to be `registered` here also needs a specification we still exchange: senders would find it and
 /// every document be refused. `db`: the caller's transaction, if it holds one (its pool may have no other connection).
@@ -110,7 +110,7 @@ pub async fn sml_guard(
         }
         Some((false, _)) => Ok(()),
         Some((true, _)) => {
-            tracing::error!(%participant, "a sandbox participant reached the SML client; refused");
+            tracing::error!(%participant, "a sandbox participant reached the SML or Directory client; refused");
             Err((false, REFUSED.into()))
         }
         None => Err((false, "participant no longer exists".into())),
@@ -346,7 +346,7 @@ pub async fn run(st: &AppState, job: &Job) -> Outcome {
         "sim_fta" => fta_answers(st, job).await,
         "mls" => mls(st, job).await,
         "webhook" => crate::webhooks::run(st, job.ref_id).await,
-        "smp_register" | "smp_delete" => {
+        "smp_register" | "smp_delete" | "directory" => {
             Outcome::Fail("sandbox participants are never published to the SMP or the SML".into())
         }
         other => Outcome::Fail(format!("unknown job kind {other}")),

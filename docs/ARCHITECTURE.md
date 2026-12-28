@@ -17,7 +17,7 @@ engine that runs the official rules of every specification but PINT AE (`third_p
 flowchart LR
   ERP["client software<br/>(Fiscenvo, ERPs)"] -- "/v1" --> API
   IN["other access points,<br/>eDelivery partners"] -- "/as4<br/>/edelivery/as4" --> AS4
-  LOOK["senders' lookups"] -- "/{participant}…" --> SMP
+  LOOK["senders' lookups,<br/>the Peppol Directory"] -- "/{participant}…<br/>/businesscard/…" --> SMP
   subgraph ASP["crates/asp"]
     API["client API:<br/>validate, store, queue"] --> DB
     AS4["AS4 endpoints:<br/>verify, store, queue"] --> DB
@@ -28,7 +28,7 @@ flowchart LR
   JOBS -- "crates/peppol: SML and<br/>SMP lookup, AS4" --> OUT["receivers' access points,<br/>eDelivery partners"]
   JOBS -- "Tax Data Documents, AS4" --> C5["corner 5: UAE, Oman, Slovakia"]
   JOBS -- "HTTPS" --> TAX["MyInvois, IRAS, Oman's SMP"]
-  JOBS -- "registrations,<br/>monthly statistics" --> NET["SML, OpenPeppol"]
+  JOBS -- "registrations,<br/>monthly statistics" --> NET["SML, Peppol Directory,<br/>OpenPeppol"]
 ```
 
 ## Specifications implemented
@@ -45,7 +45,8 @@ flowchart LR
 | Transport | Peppol AS4 Profile 2.0.3, 2024-04-22, on CEF eDelivery AS4 1.14 ([spec](https://docs.peppol.eu/edelivery/as4/specification/), [eDEC index](https://docs.peppol.eu/edelivery/)) | `peppol::as4`, `dsig`, `xenc`, `mime` |
 | Transport outside Peppol | European Commission [eDelivery AS4 1.15/1.16](https://ec.europa.eu/digital-building-blocks/sites/spaces/DIGITAL/pages/943227070/eDelivery+AS4+-+1.16), common profile with the four corner enhancement, one-way push, one payload ([CONFIGURATION.md](CONFIGURATION.md#edelivery-partners-outside-peppol)) | `peppol::as4::Pmode`, `asp::edelivery` |
 | Envelope | [Peppol Business Message Envelope (SBDH) 2.0.2](https://docs.peppol.eu/edelivery/) (2026-07-02), with `COUNTRY_C1`, `MLS_TO`, `MLS_TYPE` | `peppol::sbdh`, `asp::pipeline` |
-| Discovery | [Peppol SMP 1.4.0, SML 1.3.0, Policy for use of Identifiers 4.4.0, OpenPeppol SPIS 1.0.0](https://docs.peppol.eu/edelivery/) (BDXL U-NAPTR, SHA-256 + base32 names; PINT: `peppol-doctype-wildcard`), [eDEC Code Lists 9.8](https://docs.peppol.eu/edelivery/codelists/) (2026-11-26) | `peppol::smp`, `asp::transport`, `asp::ap` |
+| Discovery | [Peppol SMP 1.4.0, SML 1.3.0, Policy for use of Identifiers 4.4.0, OpenPeppol SPIS 1.0.0](https://docs.peppol.eu/edelivery/) (BDXL U-NAPTR, SHA-256 + base32 names; PINT: `peppol-doctype-wildcard`), [eDEC Code Lists 9.8](https://docs.peppol.eu/edelivery/codelists/) (2026-11-26); an SMP's redirect is followed once (SMP 1.4.0, §4.3) | `peppol::smp`, `asp::transport`, `asp::ap` |
+| Business cards | [Peppol Directory 1.1.1](https://docs.peppol.eu/edelivery/directory/PEPPOL-EDN-Directory-1.1.1-2020-10-15.pdf), [card of 2018-06-21](https://docs.peppol.eu/edelivery/directory/peppol-directory-business-card-20180621.xsd) (version 3): name and country | `peppol::smp`, `asp::ap`, `asp::directory` |
 | PKI | Peppol PKI G3 (RSA-2048, SHA-256), chain to the AP or SMP CA; revocation by OCSP (RFC 6960) and CRL | `peppol::pki`, `peppol::ocsp`, `asp::revocation` |
 | Delivery status | [Peppol MLS 1.1.0, Peppol Network Policy 1.0.0, and SPOG on MLS 1.0.0](https://docs.peppol.eu/edelivery/) (2026-07-02) | `peppol::mls`, `asp::ap`, `asp::jobs` |
 | Network reporting | [Peppol TSR 1.0, EUSR 1.1, Peppol Reporting SPOG 1.0.2, and SPOG on MLS 1.0.0 §10](https://docs.peppol.eu/edelivery/) (to `9925:be0848934496`, monthly) | `peppol::reporting`, `asp::peppol_reporting` |
@@ -77,7 +78,7 @@ It implements no cryptographic primitive and no certificate arithmetic; those co
 | X.509 parsing | RustCrypto `x509-cert`, `der` |
 | Chain building, signature checks on certificates, CRLs | `rustls-webpki` |
 | OCSP requests and answers (DER) | RustCrypto `x509-ocsp`; answer signatures checked with the `rustls-webpki` / aws-lc algorithms |
-| TLS (outbound) | `rustls` via `reqwest`; inbound TLS is terminated in front of the service (docs/OPERATIONS.md) |
+| TLS (outbound) | `rustls` via `reqwest`; for the Peppol Directory `s2n-tls`, on the same aws-lc: its servers ask for our certificate by a TLS 1.2 renegotiation, which `rustls` does not do. Inbound TLS is terminated in front of the service (docs/OPERATIONS.md) |
 | DNS NAPTR | `hickory-resolver` |
 
 ### Security reasoning
@@ -103,8 +104,9 @@ It implements no cryptographic primitive and no certificate arithmetic; those co
   `/edelivery/as4`, with the partner's configured certificate and party ids in place of the CA and the CN. While our
   certificate is being renewed we hold two pairs: the certificate that a message names, not verified yet, decides only which of
   them is tried and signs the answer. A stranger's refusal is answered unsigned (no RSA work for unauthenticated callers).
-  SMP answers: signer under the Peppol SMP CA → SignatureValue → digest of the whole document, off the async runtime. The
-  receipt must be signed by the certificate the receiver's SMP published; a signed ebMS error counts as final only when it
+  SMP answers: signer under the Peppol SMP CA → SignatureValue → digest of the whole document, off the async runtime. A
+  redirect too, before the address in it is asked; there only the SMP whose certificate it names may answer, and not with another
+  redirect. The receipt must be signed by the certificate the receiver's SMP published; a signed ebMS error counts as final only when it
   refers to the message we sent.
 * **Resource limits.** Body size limits on every listener; concurrent requests and time per request limited per
   listener; the SOAP envelope at most 1 MiB and 10 000 nodes, SMP answers 1 MiB and 50 000 nodes, documents 1 000 000
@@ -130,10 +132,10 @@ It implements no cryptographic primitive and no certificate arithmetic; those co
   a process; at most 16 MIME parts, each with 64 KiB of headers; signed SMP answers cached ten minutes; archive exports
   streamed.
 * **No server-side request forgery.** Every outbound call to an address someone else chose (SMP and AS4 endpoints
-  from DNS and SMP answers, CRL distribution points, webhook URLs, the SML) uses one client whose resolver drops
+  from DNS and SMP answers, redirects among them, CRL distribution points, webhook URLs, the SML) uses one client whose resolver drops
   non-public addresses at connection time, and literal-IP URLs are checked before the call (IPv4 and IPv6, IPv6 as
   an allow-list of global unicast, including addresses embedded in NAT64 and 6to4); no credentials in URLs; no
-  redirects; never through a proxy from the environment (a proxy would resolve the target itself). A peer certificate's CRL URLs are
+  HTTP redirects; never through a proxy from the environment (a proxy would resolve the target itself). A peer certificate's CRL URLs are
   fetched only after the certificate chained to a Peppol CA, and the peer only learns "not trusted", never why.
 * **Revocation without self-inflicted outages.** OCSP first, the CRL as fallback (`PEPPOL_REVOCATION_METHODS`):
   the first method with an answer decides, and "revoked" is final whichever says it (nothing is sent to such a
@@ -214,8 +216,8 @@ and the threat-by-threat map in [SECURITY-TESTS.md](SECURITY-TESTS.md). Beyond t
   mutual TLS, DNS): see "Open questions" 6.
 
 Not covered yet, needed before production (see "Open questions"): the Peppol Testbed suites with a Peppol test
-certificate ([TESTBED.md](TESTBED.md) says how to run them); the SML client against the live SMK/SML (needs the
-operator's Peppol SMP certificate); the tax authorities themselves (corner 5, MyInvois, IRAS, Oman's SMP), for which the
+certificate ([TESTBED.md](TESTBED.md) says how to run them); the SML client against the live SMK/SML, and the Peppol Directory beyond
+the refusal of a certificate that is not Peppol's (both need the operator's Peppol SMP certificate); the tax authorities themselves (corner 5, MyInvois, IRAS, Oman's SMP), for which the
 tests have stand-ins ([ROADMAP.md](ROADMAP.md#open-questions)).
 
 ## PINT AE versions
@@ -441,11 +443,21 @@ withdrawal or replacement waits for corner 5's answer to the report before it, u
 processes last stands. Their reports take the
 fields over from the invoice as they are written there; the UAE's is built from the parsed invoice (`asp::tdd`).
 
-### National SMPs and IRAS
+### National SMPs
 
 A participant of a country with an SMP of its own (`asp::national_smp`) never reaches our SMP's records in the SML: the
 `smp_register` job tells Oman's over its API, or looks the participant up in the network until it is published at our access
 point. While somebody has something to do first, the job is deferred and not counted as a failure.
+
+### The Peppol Directory
+
+Once a participant is registered, removed or switched (`participants.directory`), a `directory` job tells the
+Directory's indexer that it has a business card in our SMP, or none (`asp::directory`). The job says what is the case
+when it runs, whatever it was queued for, and ends only if that is still so: what the Directory hears last is right. The
+registration does not wait for it and does not fail with it. Participants that a national SMP publishes are for that SMP
+to announce.
+
+### IRAS
 
 Singapore's IRAS (`asp::iras`) is no Peppol participant. The transaction that records the receiver's receipt (or, once the
 attempts to get one ran out, its positive MLS) queues an `iras` job; it
@@ -514,8 +526,8 @@ are unique per issuer among production documents only (migration 0010), sandbox 
 
 Defence in depth, each layer on its own: a sandbox account's API requests and jobs run inside a task-local scope
 (`net::sandboxed`); inside it the Peppol HTTP client (`net::Peppol::client`), the transport's lookup and SML DNS,
-the AS4 sender, the SML client and the corner-5 sender refuse. Outside it, the AS4 sender and the corner-5 sender
-refuse any sandbox document (`sandbox::guard`), and the SML job and migration commands any participant of a
+the AS4 sender, the clients of the SML and the Peppol Directory and the corner-5 sender refuse. Outside it, the AS4 sender and the corner-5 sender
+refuse any sandbox document (`sandbox::guard`), and the jobs of the SML and the Directory and the migration commands any participant of a
 sandbox account (`sandbox::sml_guard`, decided on the participant's own account, so a sandbox account holding a
 company's TIN never blocks that company). Webhooks and the validation service are not Peppol and stay real. Sandbox data is kept
 `SANDBOX_RETENTION_DAYS` and removed by the leader's `sandbox_cleanup` task; separate rate limits and a daily
@@ -545,13 +557,13 @@ flowchart LR
   AP --> S3
   PG <--> W["asp-worker ×N"]
   S3 <--> W
-  W --> OUT["access points, corner 5,<br/>MyInvois, IRAS, SMPs,<br/>SML, webhooks"]
+  W --> OUT["access points, corner 5,<br/>MyInvois, IRAS, SMPs, SML,<br/>Peppol Directory, webhooks"]
 ```
 
 PostgreSQL (a primary; a read replica and PgBouncer are optional) holds the documents' records, events, jobs, leases, rate
 buckets, quota slots, the shared cache and the validation rules; the S3-compatible object store the sealed documents, reports and receipts. The
 workers' jobs: `clear` (MyInvois), `send` (AS4), `report` (Tax Data Documents to corner 5), `iras`, MLS, webhooks, registrations
-at the SML and the national SMPs, Peppol Reporting. The leader, one worker at a time, runs the periodic tasks: the monthly
+at the SML and the national SMPs, the Peppol Directory, Peppol Reporting. The leader, one worker at a time, runs the periodic tasks: the monthly
 TSR and EUSR, retention purge, revocation refresh, comparison with the SML's DNS, sandbox clean-up, partitions, housekeeping.
 
 | Service | Does | Scales on | When an instance dies |
@@ -717,7 +729,7 @@ row (an interrupted purge finishes on its next run); `fiscenvo-asp migrate` crea
 
 ### Caches
 
-Outbound SMP lookups (the receiver's signed answer, `SMP_LOOKUP_CACHE_SECS`), OCSP answers and CRLs (until their
+Outbound SMP lookups (the receiver's signed answer, with the redirect that led to it, `SMP_LOOKUP_CACHE_SECS`), OCSP answers and CRLs (until their
 `nextUpdate`), MyInvois's access tokens (sealed) and our own signed SMP answers are cached in two levels: each replica's memory with a time to live,
 in front of a table every replica shares. A missing or expired key is fetched once at a time per replica (single
 flight; when that fetch fails, those that waited for it get its failure), so a burst of messages to one receiver is one

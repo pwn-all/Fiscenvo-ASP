@@ -1,0 +1,457 @@
+//! The Peppol Directory hears which of our participants have a business card (`asp::directory`), over mutual TLS with the SMP
+//! certificate: a stand-in for its indexer beside that of the SML (`sml`), and OpenSSL for the way in which the real servers
+//! ask for the certificate. The card itself: discovery.rs. Requires DATABASE_URL_TEST (but for the last one).
+mod common;
+#[path = "common/dns.rs"]
+mod dns;
+#[allow(dead_code)]
+mod sml;
+
+use std::io::{Read, Write};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use common::fault::{Fault, Proxy};
+use common::*;
+use fiscenvo_asp::{AppState, cli, directory, jobs};
+use peppol::sbdh::Id;
+use peppol::testpki::TestCa;
+use reqwest::Method as M;
+use serde_json::{Value, json};
+use sml::Server;
+
+const IP: &str = "192.0.2.1";
+const FLEMISH: &str = "0208:0404616494";
+
+async fn command(env: &Env, name: &str, args: &[&str]) -> Result<(), String> {
+    cli::command(&env.st, name, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>()).await
+}
+
+/// `server`'s SMP `id`, registered there, for participants of the UAE and Belgium.
+async fn smp(server: &Server, schema: &str, id: &str) -> Option<(Env, String)> {
+    let international = international().await;
+    let env = server.env_with(schema, id, international).await?;
+    command(&env, "sml-smp-register", &[IP]).await.unwrap();
+    let key = env.client("Company", ALL).await.1;
+    Some((env, key))
+}
+
+async fn claim(env: &Env, key: &str, claim: Value) -> String {
+    let (code, p) = env.pcall(key, M::POST, "/v1/participants", claim).await;
+    assert_eq!(code, 201, "{p}");
+    p["id"].as_str().unwrap().to_string()
+}
+
+async fn status(env: &Env, key: &str, id: &str) -> String {
+    env.get(key, &format!("/v1/participants/{id}")).await.1["status"].as_str().unwrap().to_string()
+}
+
+async fn registered(env: &Env, key: &str, id: &str) {
+    command(env, "participant-verify", &[id]).await.unwrap();
+    env.until("registered", async || status(env, key, id).await == "registered").await;
+}
+
+/// Runs jobs until none about the Directory is left.
+async fn told(env: &Env) {
+    let open = "SELECT count(*) FROM jobs WHERE kind = 'directory' AND done_at IS NULL";
+    env.until("the Directory was told", async || env.count(open).await == 0).await;
+}
+
+/// What the Directory was told since the last look, without the scheme of the identifiers.
+fn since(server: &Server) -> Vec<(String, String, String)> {
+    let told = std::mem::take(&mut server.state.lock().unwrap().told);
+    told.into_iter().map(|(smp, m, id)| (smp, m, id.replace("iso6523-actorid-upis::", ""))).collect()
+}
+
+fn says(smp: &str, method: &str, participant: &str) -> Vec<(String, String, String)> {
+    vec![(smp.into(), method.into(), participant.into())]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_directory_hears_of_who_agreed_to_it_once_registered_and_until_removed() {
+    let server = Server::start().await;
+    let (env, key) = need_db!(smp(&server, "dir_life", "old").await);
+    let silent = claim(&env, &key, json!({ "identifier": BUYER, "name": "Oasis Retail" })).await;
+    let id = claim(&env, &key, json!({ "identifier": SELLER, "name": "Falcon Trading", "directory": true })).await;
+    let shown = async |id: &str| env.get(&key, &format!("/v1/participants/{id}")).await.1["directory"].clone();
+    assert_eq!((shown(&silent).await, shown(&id).await), (json!(false), json!(true)));
+    let pending = op(&env, "participant-pending", &[]).await;
+    let public: Vec<bool> = pending.lines().map(|l| l.ends_with("\tPeppol Directory")).collect();
+    assert_eq!(public, [false, true], "the operator sees what a verification publishes: {pending}");
+    registered(&env, &key, &silent).await;
+    assert_eq!(env.count("SELECT count(*) FROM jobs WHERE kind = 'directory'").await, 0);
+
+    command(&env, "participant-verify", &[&id]).await.unwrap();
+    env.run_jobs().await;
+    assert_eq!((status(&env, &key, &id).await.as_str(), since(&server)), ("registered", vec![]), "the SML comes first");
+    told(&env).await;
+    assert_eq!(since(&server), says("old", "PUT", SELLER));
+
+    // The operator changes it, and repeats it.
+    for (on, method) in [("off", "DELETE"), ("on", "PUT"), ("on", "PUT")] {
+        command(&env, "participant-directory", &[&id, on]).await.unwrap();
+        assert_eq!(shown(&id).await, json!(on == "on"));
+        told(&env).await;
+        assert_eq!(since(&server), says("old", method, SELLER), "{on}");
+    }
+    let audited = "SELECT count(*) FROM audit_log WHERE action = 'participant.directory' AND actor = 'operator'
+                     AND detail->>'identifier' = '0235:1001234567' AND target <> ''";
+    assert_eq!(env.count(audited).await, 3);
+    assert!(command(&env, "participant-directory", &[&id, "maybe"]).await.unwrap_err().contains("on or off"));
+    assert!(command(&env, "participant-directory", &[&uuid::Uuid::nil().to_string(), "on"]).await.is_err());
+
+    for id in [&silent, &id] {
+        assert_eq!(env.call(&key, M::DELETE, &format!("/v1/participants/{id}"), None).await.0, 202);
+        env.until("removed", async || status(&env, &key, id).await == "deleted").await;
+    }
+    told(&env).await;
+    assert_eq!(since(&server), says("old", "DELETE", SELLER));
+    assert!(server.state.lock().unwrap().listed.is_empty());
+}
+
+/// Belgium wants every end user in the Directory, Germany its public bodies; a national SMP does it itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_rules_of_a_country_decide_where_nothing_was_asked() {
+    let server = Server::start().await;
+    let (env, key) = need_db!(smp(&server, "dir_rules", "old").await);
+    let ask = async |identifier: &str, country: &str, directory: Value| {
+        let claim = json!({ "identifier": identifier, "name": "n", "country": country, "directory": directory });
+        env.pcall(&key, M::POST, "/v1/participants", claim).await
+    };
+    for (identifier, country, listed) in [
+        (FLEMISH, "BE", true),
+        ("9925:BE0404616494", "BE", false),
+        ("0204:991-1234512345-06", "DE", true),
+        ("9930:DE811152493", "DE", false),
+        (NO_SELLER, "NO", false),
+    ] {
+        let (code, p) = ask(identifier, country, Value::Null).await;
+        assert_eq!((code, &p["directory"]), (201, &json!(listed)), "{p}");
+    }
+    let (code, p) = ask("0208:0886776275", "be", json!(false)).await;
+    assert_eq!(code, 400, "{p}");
+    assert!(p["message"].as_str().unwrap().contains("BE wants 0208:0886776275 in the Peppol Directory"), "{p}");
+    let (code, p) = ask("0245:2020317068", "SK", json!(true)).await;
+    assert_eq!(code, 400, "{p}");
+    assert!(p["message"].as_str().unwrap().contains("published by its country's SMP"), "{p}");
+    let (code, p) = ask("0245:2020317068", "SK", Value::Null).await;
+    assert_eq!((code, &p["directory"]), (201, &json!(false)), "{p}");
+    let national = command(&env, "participant-directory", &[p["id"].as_str().unwrap(), "on"]).await.unwrap_err();
+    assert!(national.contains("published by its country's SMP"), "{national}");
+    assert_eq!(env.count("SELECT count(*) FROM participants WHERE directory").await, 2);
+
+    // The operator decides all the same, before the registration too.
+    let flemish = "SELECT id::text FROM participants WHERE value = '0208:0404616494'";
+    let flemish: String = sqlx::query_scalar(flemish).fetch_one(&env.st.db).await.unwrap();
+    command(&env, "participant-directory", &[&flemish, "off"]).await.unwrap();
+    registered(&env, &key, &flemish).await;
+    assert_eq!(env.count("SELECT count(*) FROM jobs WHERE kind = 'directory'").await, 0);
+
+    // A partner asks for its client in the same way; in the sandbox nothing leaves.
+    let (_, partner) = env.partner("ERP", false).await;
+    let (_, c) = env.pcall(&partner, M::POST, "/v1/partner/clients", json!({ "name": "Dupont" })).await;
+    let of_client = format!("/v1/partner/clients/{}/participants", c["id"].as_str().unwrap());
+    let body = json!({ "identifier": NO_SELLER, "name": "n", "country": "NO", "directory": true });
+    let (code, p) = env.pcall(&partner, M::POST, &of_client, body).await;
+    assert_eq!((code, &p["directory"], &p["status"]), (201, &json!(true), &json!("registered")), "{p}");
+    assert_eq!(env.get(&partner, &of_client).await.1["items"][0]["directory"], true);
+    let sandbox = command(&env, "participant-directory", &[p["id"].as_str().unwrap(), "on"]).await.unwrap_err();
+    assert!(sandbox.contains("outside the sandbox"), "{sandbox}");
+    env.run_jobs().await;
+    assert_eq!((since(&server), env.count("SELECT count(*) FROM jobs WHERE kind = 'directory'").await), (vec![], 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_trouble_with_the_directory_touches_a_registration() {
+    let server = Server::start().await;
+    let line = Proxy::to(&server.url).await;
+    let international = international().await;
+    let env = need_db!(
+        server
+            .env_with("dir_trouble", "old", |c| {
+                international(c);
+                c.directory_api_url = c.directory_api_url.as_deref().map(|url| line.front(url));
+                c.http_timeout = Duration::from_secs(1);
+            })
+            .await
+    );
+    command(&env, "sml-smp-register", &[IP]).await.unwrap();
+    let key = env.client("Company", ALL).await.1;
+    let id = claim(&env, &key, json!({ "identifier": FLEMISH, "name": "Dupont", "country": "BE" })).await;
+    registered(&env, &key, &id).await;
+    let before = env.get(&key, &format!("/v1/participants/{id}")).await.1;
+    let job = async || -> (i32, Option<String>, bool) {
+        sqlx::query_as("SELECT attempts, last_error, done_at IS NOT NULL FROM jobs WHERE kind = 'directory' ORDER BY id DESC LIMIT 1")
+            .fetch_one(&env.st.db)
+            .await
+            .unwrap()
+    };
+    let mut attempts = 0;
+    let mut fails = async |what: &str, why: &str| {
+        env.run_jobs().await;
+        attempts += 1;
+        let (n, error, done) = job().await;
+        assert!(n == attempts && !done && error.as_deref().is_some_and(|e| e.contains(why)), "{what}: {n} {error:?}");
+        assert_eq!(env.get(&key, &format!("/v1/participants/{id}")).await.1, before, "{what}");
+    };
+    for (what, fault, why) in [
+        ("refuses connections", Fault::Down, "Peppol Directory: "),
+        ("never answers", Fault::Hang, "no answer in time"),
+        ("speaks no TLS", fault::http("200 OK", "text/html", "<html/>"), "Peppol Directory: TLS: "),
+    ] {
+        line.set(fault);
+        fails(what, why).await;
+    }
+    line.set(Fault::None);
+    for (code, page) in [(500, "index is locked"), (403, ""), (302, ""), (200, "<html>maintenance</html>")] {
+        server.state.lock().unwrap().indexer_says = Some((code, page));
+        fails(page, &format!("Peppol Directory: answered {code}: {page}")).await;
+    }
+    // Repeated by the operator it goes now, with all its attempts, not when the next one was due: in half an hour.
+    command(&env, "participant-directory", &[&id, "on"]).await.unwrap();
+    jobs::run_due(&env.st).await.unwrap();
+    assert_eq!(job().await.0, 1);
+    // Its attempts are used up: the operator hears of it from `asp_jobs_dead` and has it repeated (docs/OPERATIONS.md).
+    sqlx::query("UPDATE jobs SET attempts = max_attempts - 1 WHERE kind = 'directory'")
+        .execute(&env.st.db)
+        .await
+        .unwrap();
+    env.run_jobs().await;
+    assert!(job().await.2);
+    assert_eq!(env.get(&key, &format!("/v1/participants/{id}")).await.1, before);
+    server.state.lock().unwrap().indexer_says = None;
+    for all in [
+        "SELECT DISTINCT kind, ref_id, 22 FROM jobs WHERE kind = 'directory' AND last_error IS NOT NULL",
+        "SELECT 'directory', id, 22 FROM participants WHERE status = 'registered' AND directory",
+    ] {
+        let again = format!("INSERT INTO jobs (kind, ref_id, max_attempts) {all} ON CONFLICT DO NOTHING");
+        sqlx::query(sqlx::AssertSqlSafe(again)).execute(&env.st.db).await.unwrap();
+        told(&env).await;
+        assert_eq!(since(&server), says("old", "PUT", FLEMISH), "{all}");
+    }
+
+    // Turned off, or without the SML, nobody is told, and no job is left behind.
+    for no_sml in [false, true] {
+        let mut cfg = (*env.st.cfg).clone();
+        if no_sml {
+            cfg.sml_smp_id = None;
+        } else {
+            cfg.directory_api_url = None;
+        }
+        let st = AppState::with_pool(cfg, env.st.db.clone()).unwrap();
+        command(&env, "participant-directory", &[&id, "off"]).await.unwrap();
+        jobs::run_due(&st).await.unwrap();
+        assert_eq!((job().await.2, since(&server)), (true, vec![]));
+    }
+}
+
+/// The Directory knows us by the certificate of our SMP, and by no other.
+#[tokio::test]
+async fn an_smp_that_the_directory_does_not_know_is_told_so() {
+    let server = Server::start().await;
+    let env = need_db!(server.env("dir_stranger", "unknown").await);
+    let p = Id::participant(SELLER);
+    assert_eq!(directory::tell(&env.st, &p, true).await, Err("answered 403: ".into()));
+    let mut cfg = (*env.st.cfg).clone();
+    cfg.sml_test_ca_pem = Some(TestCa::new("Another CA").pem);
+    let st = AppState::with_pool(cfg, env.st.db.clone()).unwrap();
+    let e = directory::tell(&st, &p, true).await.unwrap_err();
+    assert!(e.contains("TLS: Certificate is untrusted"), "a server that is not the Directory's: {e}");
+    assert!(server.state.lock().unwrap().told.is_empty());
+}
+
+/// The switch is turned while a worker tells the Directory the opposite: its job is open, so that no other is queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_changes_while_the_directory_is_told_is_told_as_well() {
+    let server = Server::start().await;
+    let line = Proxy::to(&server.url).await;
+    let env = need_db!(
+        server
+            .env_with("dir_change", "old", |c| {
+                c.directory_api_url = c.directory_api_url.as_deref().map(|url| line.front(url));
+                c.http_timeout = Duration::from_secs(20);
+            })
+            .await
+    );
+    command(&env, "sml-smp-register", &[IP]).await.unwrap();
+    let key = env.client("Company", ALL).await.1;
+    let id = claim(&env, &key, json!({ "identifier": SELLER, "name": "Falcon", "directory": true })).await;
+    registered(&env, &key, &id).await;
+    line.set(Fault::StallAt(vec![22, 3, 1])); // the start of a TLS handshake
+    let st = env.st.clone();
+    let worker = tokio::spawn(async move { jobs::run_due(&st).await.unwrap() });
+    line.stalled().await;
+    command(&env, "participant-directory", &[&id, "off"]).await.unwrap();
+    line.set(Fault::None);
+    worker.await.unwrap();
+    assert_eq!(since(&server), says("old", "PUT", SELLER));
+    told(&env).await;
+    assert_eq!(since(&server), says("old", "DELETE", SELLER));
+    assert_eq!(env.count("SELECT count(*) FROM jobs WHERE kind = 'directory'").await, 1);
+
+    // The same in the moment in which the job looks whether anything has changed: it waits for one not complete yet.
+    command(&env, "participant-directory", &[&id, "on"]).await.unwrap();
+    line.set(Fault::StallAt(vec![22, 3, 1]));
+    let st = env.st.clone();
+    let worker = tokio::spawn(async move { jobs::run_due(&st).await.unwrap() });
+    line.stalled().await;
+    let mut change = env.st.db.begin().await.unwrap();
+    let off = "UPDATE participants SET directory = false WHERE id = $1::uuid RETURNING pg_backend_pid()";
+    let changing: i32 = sqlx::query_scalar(off).bind(&id).fetch_one(&mut *change).await.unwrap();
+    line.set(Fault::None);
+    let waits = format!("SELECT count(*) FROM pg_stat_activity WHERE {changing} = ANY (pg_blocking_pids(pid))");
+    let waiting = async {
+        while env.count(&waits).await == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), waiting).await.expect("the job waits for the change");
+    change.commit().await.unwrap();
+    worker.await.unwrap();
+    told(&env).await;
+    assert_eq!(since(&server), [says("old", "PUT", SELLER), says("old", "DELETE", SELLER)].concat());
+
+    // Removed while the Directory is away, and claimed anew: it must not hear of the removal last.
+    command(&env, "participant-directory", &[&id, "on"]).await.unwrap();
+    told(&env).await;
+    since(&server);
+    line.set(Fault::Down);
+    assert_eq!(env.call(&key, M::DELETE, &format!("/v1/participants/{id}"), None).await.0, 202);
+    env.until("removed", async || status(&env, &key, &id).await == "deleted").await;
+    let again = claim(&env, &key, json!({ "identifier": SELLER, "name": "Falcon", "directory": true })).await;
+    registered(&env, &key, &again).await;
+    line.set(Fault::None);
+    told(&env).await;
+    assert_eq!(since(&server), [says("old", "PUT", SELLER), says("old", "PUT", SELLER)].concat());
+}
+
+/// The old SMP takes a participant out, then the new one puts it in (Peppol Directory 1.1.1, §6.4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_participant_that_moves_is_taken_out_by_one_smp_and_put_in_by_the_other() {
+    let server = Server::start().await;
+    let (old, a) = need_db!(smp(&server, "dir_from", "old").await);
+    let (new, b) = smp(&server, "dir_to", "new").await.unwrap();
+    let body = json!({ "identifier": FLEMISH, "name": "Dupont", "country": "BE" });
+    let (from, to) = (claim(&old, &a, body.clone()).await, claim(&new, &b, body).await);
+    registered(&old, &a, &from).await;
+    told(&old).await;
+    assert_eq!(since(&server), says("old", "PUT", FLEMISH));
+    command(&old, "participant-migrate-out", &[&from]).await.unwrap();
+    told(&old).await;
+    assert_eq!(since(&server), says("old", "DELETE", FLEMISH));
+    let (_, p) = old.get(&a, &format!("/v1/participants/{from}")).await;
+    assert_eq!((&p["status"], &p["directory"]), (&json!("registered"), &json!(false)), "{p}");
+
+    let file = std::env::temp_dir().join(format!("dir-{}", uuid::Uuid::new_v4()));
+    std::fs::write(&file, &server.state.lock().unwrap().keys[FLEMISH]).unwrap();
+    let moved = command(&new, "participant-migrate-in", &[&to, file.to_str().unwrap()]).await;
+    std::fs::remove_file(&file).unwrap();
+    moved.unwrap();
+    told(&new).await;
+    assert_eq!(since(&server), says("new", "PUT", FLEMISH));
+    let fresh = AppState::with_pool((*old.st.cfg).clone(), old.st.db.clone()).unwrap();
+    let finish = [from, "https://new.example".into()];
+    cli::command(&fresh, "participant-migrate-finish", &finish).await.unwrap();
+    old.run_jobs().await;
+    assert_eq!(since(&server), []);
+    assert_eq!(server.state.lock().unwrap().listed.len(), 1);
+}
+
+/// `openssl s_server`, which asks for the client's certificate when it is told to: a renegotiation, as the servers of the
+/// Peppol Directory begin one after they have read the path (Apache with TLS 1.2). What it prints is every message.
+struct Apache {
+    child: std::process::Child,
+    said: Arc<Mutex<String>>,
+}
+
+impl Apache {
+    fn start(port: u16, cert: &str, key: &str, smp_ca: &str) -> Apache {
+        let mut child = Command::new("openssl")
+            .args(["s_server", "-accept", &format!("127.0.0.1:{port}"), "-tls1_2", "-msg", "-naccept", "1"])
+            .arg("-verify_return_error")
+            .args(["-cert", cert, "-key", key, "-CAfile", smp_ca])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let (mut out, said) = (child.stdout.take().unwrap(), Arc::new(Mutex::new(String::new())));
+        let all = said.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = out.read(&mut buf) {
+                all.lock().unwrap().push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+        });
+        Apache { child, said }
+    }
+
+    async fn until(&self, what: &str) -> String {
+        for _ in 0..1500 {
+            let said = self.said.lock().unwrap().clone();
+            if said.contains(what) {
+                return said;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("no {what} in {}", self.said.lock().unwrap());
+    }
+
+    fn types(&mut self, text: &str) {
+        self.child.stdin.as_mut().unwrap().write_all(text.as_bytes()).unwrap();
+    }
+}
+
+impl Drop for Apache {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_directory_gets_our_certificate_when_it_asks_for_it_by_renegotiation() {
+    if Command::new("openssl").arg("version").output().is_err() {
+        return eprintln!("no openssl here, skipping");
+    }
+    let dir = std::env::temp_dir().join(format!("asp-dir-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let file = |name: &str, text: &str| {
+        let path = dir.join(name).to_string_lossy().into_owned();
+        std::fs::write(&path, text).unwrap();
+        path
+    };
+    let own = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let (cert, key) = (file("cert.pem", &own.cert.pem()), file("key.pem", &own.signing_key.serialize_pem()));
+    let (ca, another) = (TestCa::new("Test SMP CA"), TestCa::new("Another CA"));
+    let (smp_cert, smp_key) = ca.issue("PBE000001", 1);
+    for (smp_ca, known) in [(&ca, true), (&another, false)] {
+        let port = free_port();
+        let mut server = Apache::start(port, &cert, &key, &file("ca.pem", &smp_ca.pem));
+        server.until("ACCEPT").await;
+        let (ap_cert, ap_key) = peppol::testpki::self_signed("PBE000001");
+        let mut cfg = config(&ap_cert, &ap_key, "http://127.0.0.1:1/as4", "");
+        cfg.directory = fiscenvo_asp::config::Directory::Sml { zone: "test.local".into() };
+        (cfg.smp_cert_pem, cfg.smp_key_pem) = (Some(smp_cert.clone()), Some(smp_key.clone()));
+        (cfg.sml_smp_id, cfg.sml_test_ca_pem) = (Some("SMP".into()), Some(own.cert.pem()));
+        cfg.directory_api_url = Some(format!("https://localhost:{port}/indexer/1.0"));
+        let nowhere = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
+        let st = AppState::with_pool(cfg, nowhere).unwrap();
+        let telling = tokio::spawn(async move { directory::tell(&st, &Id::participant(FLEMISH), true).await });
+
+        let said = server.until("iso6523-actorid-upis::0208:0404616494").await;
+        assert!(said.contains("PUT /indexer/1.0/ HTTP/1.1") && !said.contains("CertificateRequest"), "{said}");
+        server.types("R\n");
+        server.until("CertificateRequest").await;
+        if known {
+            server.until("CertificateVerify").await;
+            // (As from a server that leaves out the words behind the number.)
+            server.types("HTTP/1.1 204\r\nConnection: close\r\n\r\n");
+            assert_eq!(telling.await.unwrap(), Ok(()));
+        } else {
+            assert_eq!(telling.await.unwrap(), Err("TLS alert UnknownCA".into()));
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -35,6 +35,8 @@ pub const JOB_MLS: (&str, i32) = ("mls", UNTIL_IT_ARRIVES);
 pub const JOB_WEBHOOK: (&str, i32) = ("webhook", 15);
 pub const JOB_SMP_REGISTER: (&str, i32) = ("smp_register", 12);
 pub const JOB_SMP_DELETE: (&str, i32) = ("smp_delete", 12);
+/// The Peppol Directory told of a participant's business card (`directory`).
+pub const JOB_DIRECTORY: (&str, i32) = ("directory", 22);
 /// Sandbox accounts only (`sandbox`): the simulated receiver's MLS and the simulated corner 5's verdict.
 pub const JOB_SIM_MLS: (&str, i32) = ("sim_mls", 14);
 pub const JOB_SIM_FTA: (&str, i32) = ("sim_fta", 14);
@@ -63,7 +65,7 @@ pub fn priority(kind: &str) -> i16 {
         "mls" | "sim_mls" => 0,
         "send" | "clear" => 1,
         "report" | "report_withdraw" | "iras" | "sim_fta" => 2,
-        "webhook" | "smp_register" | "smp_delete" => 3,
+        "webhook" | "smp_register" | "smp_delete" | "directory" => 3,
         _ => 5,
     }
 }
@@ -87,6 +89,16 @@ pub async fn enqueue_in(conn: &mut Conn, job: (&str, i32), ref_id: Uuid, delay_s
     .bind(crate::trace::current_traceparent())
     .execute(conn)
     .await?;
+    Ok(())
+}
+
+/// Queues the job that tells the Peppol Directory of a change. One that waits for hours after a failure goes now, too.
+pub async fn tell_directory_in(conn: &mut Conn, participant: Uuid) -> Result<(), sqlx::Error> {
+    let now = "UPDATE jobs SET run_at = now(), attempts = 0 WHERE kind = $1 AND ref_id = $2 AND done_at IS NULL";
+    let open = sqlx::query(now).bind(JOB_DIRECTORY.0).bind(participant).execute(&mut *conn).await?;
+    if open.rows_affected() == 0 {
+        enqueue_in(conn, JOB_DIRECTORY, participant, 0).await?;
+    }
     Ok(())
 }
 

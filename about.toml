@@ -53,3 +53,25 @@ files = [{ path = "LICENSE", checksum = "0d542e0c8804e39aa7f37eb00da5a762149dc68
 [whoami.clarify]
 license = "MIT"
 files = [{ path = "LICENSE_MIT", checksum = "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1" }]
+
+# The crates come without the files of their repository. (Section 4d of the Apache licence asks for the NOTICE too.)
+[s2n-tls.clarify]
+license = "Apache-2.0"
+git = [
+    { path = "LICENSE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" },
+    { path = "NOTICE", checksum = "b009d59fea9a0d7fed87b24f6b174a6ac41e1cf94ce77a8160e29997a4c7883c" },
+]
+
+[s2n-tls-sys.clarify]
+license = "Apache-2.0"
+git = [
+    { path = "LICENSE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" },
+    { path = "NOTICE", checksum = "b009d59fea9a0d7fed87b24f6b174a6ac41e1cf94ce77a8160e29997a4c7883c" },
+]
+
+[s2n-tls-tokio.clarify]
+license = "Apache-2.0"
+git = [
+    { path = "LICENSE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" },
+    { path = "NOTICE", checksum = "b009d59fea9a0d7fed87b24f6b174a6ac41e1cf94ce77a8160e29997a4c7883c" },
+]

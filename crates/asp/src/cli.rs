@@ -18,6 +18,7 @@ pub const USAGE: &str = "usage: (and the partner and account commands below)
   fiscenvo-asp end-user-set <participant-id> <file.json> [--by <name>]   (completes or changes its record: `end_user` of docs/API.md)
   fiscenvo-asp end-user-evidence <participant-id>   (the record and its history, for an authority)
   fiscenvo-asp participant-tax-id <participant-id> <TIN[:registration number]|GST number|exempt>   (Malaysia: on whose behalf MyInvois validates its documents; Singapore: whose sales go to IRAS)
+  fiscenvo-asp participant-directory <participant-id> on|off   (its name and country in the Peppol Directory, or not; `on` again repeats it)
   fiscenvo-asp participants-republish   (after a new access point certificate or address: tells Oman's SMP; ours needs no telling, Malaysia, Singapore and Slovakia hear it from you)
   fiscenvo-asp sml-smp-register <physical-ip>   (uses SML_SMP_ID and SMP_PUBLIC_URL)
   fiscenvo-asp sml-smp-read <physical-ip>
@@ -75,6 +76,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
                 | "migrate"
                 | "participant-verify"
                 | "participant-tax-id"
+                | "participant-directory"
                 | "participants-republish"
                 | "report-preview"
                 | "testbed-send"
@@ -274,8 +276,53 @@ prints your SMP. Then put the new files in the place of the present ones and res
             println!("{value}: {}; documents already submitted keep theirs", tax_id.unwrap_or_default());
             Ok(())
         }
+        ("participant-directory", [id, listed]) => {
+            let id = Uuid::parse_str(id).map_err(|_| "participant id is a UUID".to_string())?;
+            println!("{}", list_participant(st, id, crate::partner::on_off(listed)?).await?);
+            Ok(())
+        }
         _ => Err(usage()),
     }
+}
+
+/// Publishes a participant's name and country, or takes them back: its business card in our SMP at once, the Peppol Directory
+/// when a worker has told it. Repeated, it tells the Directory again.
+async fn list_participant(st: &AppState, id: Uuid, listed: bool) -> Result<String, String> {
+    let e = |e: sqlx::Error| e.to_string();
+    let mut tx = st.db.begin().await.map_err(e)?;
+    let row: Option<(String, String, String, Uuid, Option<Uuid>)> = sqlx::query_as(
+        "UPDATE participants p SET directory = $2, updated_at = now() FROM clients c
+          WHERE p.id = $1 AND c.id = p.client_id AND p.status NOT IN ('deleting', 'deleted') AND NOT c.sandbox
+          RETURNING p.value, p.country, p.status, c.id, c.partner_id",
+    )
+    .bind(id)
+    .bind(listed)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(e)?;
+    let (value, country, status, client, partner) = row.ok_or("no participant with this id (outside the sandbox)")?;
+    if listed {
+        crate::api::listed(&value, &country, Some(true)).map_err(|e| e.message)?;
+    }
+    let detail = serde_json::json!({ "identifier": value, "listed": listed });
+    crate::partner::audit(&mut tx, "operator", partner, Some(client), "participant.directory", &id.to_string(), detail)
+        .await
+        .map_err(e)?;
+    if status == "registered" {
+        crate::pipeline::tell_directory_in(&mut tx, id).await.map_err(e)?;
+    }
+    tx.commit().await.map_err(e)?;
+    st.wake.notify_one();
+    Ok(match (listed, status.as_str()) {
+        (true, "registered") => format!("{value}: its name and country are published; the Peppol Directory is told"),
+        (true, _) => format!("{value}: its name and country will be published once it is registered"),
+        (false, _) if crate::country::wants_card(&country, &value) => {
+            format!(
+                "{value}: not published any more, although {country} wants it in the Peppol Directory (docs/COUNTRIES.md)"
+            )
+        }
+        (false, _) => format!("{value}: its name and country are not published"),
+    })
 }
 
 fn read_key(path: &str) -> Result<String, String> {
@@ -297,10 +344,16 @@ async fn migrate_participant(
 ) -> Result<String, String> {
     let id = Uuid::parse_str(id).map_err(|_| "participant id is a UUID")?;
     let mut tx = st.db.begin().await.map_err(|e| e.to_string())?;
+    let directory: Option<bool> = sqlx::query_scalar("SELECT directory FROM participants WHERE id=$1 FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
     let value: Option<String> = match step {
+        // The Peppol Directory hears of it before the next SMP tells it about the participant (1.1.1, §6.4).
         sml::Migration::Prepare => {
             sqlx::query_scalar(
-                "UPDATE participants SET status_detail=$2, updated_at=now()
+                "UPDATE participants SET status_detail=$2, directory=false, updated_at=now()
              WHERE id=$1 AND status='registered' RETURNING value",
             )
             .bind(id)
@@ -327,6 +380,9 @@ async fn migrate_participant(
         Some(check) => end_user::check_in(&mut tx, st, id, check).await?,
         None => String::new(),
     };
+    if directory == Some(true) {
+        crate::pipeline::tell_directory_in(&mut tx, id).await.map_err(|e| e.to_string())?;
+    }
     sml::migrate(st, &peppol::sbdh::Id::participant(&value), step, key).await.map_err(|(_, msg)| msg)?;
     tx.commit().await.map_err(|e| format!("SML accepted migration but local commit failed: {e}"))?;
     Ok(checked)

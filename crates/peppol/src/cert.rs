@@ -81,6 +81,18 @@ impl Cert {
         self.parsed.tbs_certificate().subject().to_string()
     }
 
+    /// Whether `name` is the subject, however it is written: the order of its parts, their case, blanks and quoting differ
+    /// from one piece of software to the next.
+    pub fn has_subject(&self, name: &str) -> bool {
+        let parts = |name: &str| {
+            let plain = name.replace(['"', '\\'], "").to_lowercase();
+            let mut parts: Vec<String> = plain.split([',', '+']).map(|p| p.split_whitespace().collect()).collect();
+            parts.sort();
+            parts
+        };
+        parts(name) == parts(&self.subject())
+    }
+
     pub fn issuer(&self) -> String {
         self.parsed.tbs_certificate().issuer().to_string()
     }
@@ -197,6 +209,32 @@ mod tests {
         assert_eq!(super::decimal(&[0x00]), "0");
         assert_eq!(super::decimal(&[0x01, 0x00]), "256");
         assert_eq!(super::decimal(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]), "18446744073709551615");
+    }
+
+    /// How the subject of the same certificate comes in SMPs' redirects: Norway's central SMP starts with the country, Java
+    /// writes blanks and quotes, OpenSSL blanks around the equals signs.
+    #[test]
+    fn a_subject_is_recognised_however_it_is_written() {
+        let cert = |cn: &str| super::Cert::from_pem(&crate::testpki::self_signed(cn).0).unwrap();
+        let c = cert("Østfold, Inc.");
+        for same in [
+            c.subject().as_str(),
+            "C=AE,O=Fiscenvo ASP test,CN=Østfold\\, Inc.",
+            "CN=\"Østfold, Inc.\", O=Fiscenvo ASP test, C=AE",
+            "C = AE, O = Fiscenvo ASP test, CN = \"Østfold, Inc.\"",
+            "cn=østfold\\, inc.,o=fiscenvo asp test,c=ae",
+        ] {
+            assert!(c.has_subject(same), "{same}");
+        }
+        for other in [
+            cert("Østfold").subject().as_str(),
+            "CN=Østfold\\, Inc.",
+            "Østfold, Inc.",
+            "C=AE,O=Fiscenvo ASP test,OU=x,CN=Østfold\\, Inc.",
+            "",
+        ] {
+            assert!(!c.has_subject(other), "{other}");
+        }
     }
 
     #[test]

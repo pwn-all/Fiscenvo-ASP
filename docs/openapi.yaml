@@ -101,8 +101,8 @@ info:
 
     The Peppol protocol endpoints are for other access points and the Peppol network, not for client software:
     the access point's AS4 endpoints (`POST /as4`, and `POST /edelivery/as4` for partners outside Peppol, on a listener of
-    their own) and the SMP (`GET /{participant}` and
-    `GET /{participant}/services/{document type}`, on its own listener). Health, readiness and metrics
+    their own) and the SMP (`GET /{participant}`, `GET /{participant}/services/{document type}` and
+    `GET /businesscard/{participant}`, on its own listener). Health, readiness and metrics
     (`/healthz`, `/readyz`, `/metrics`) are on an internal listener. See `docs/ARCHITECTURE.md`,
     `docs/CONFIGURATION.md` and `docs/OPERATIONS.md` in the repository.
   license:
@@ -1167,7 +1167,8 @@ paths:
         New submissions stop at once (documents accepted before are still sent), and receiving too, unless a national SMP publishes the participant (Malaysia, Oman,
         Singapore, Slovakia): that one receives until the network no longer finds it here. A registered participant is
         deregistered from the SML or the national SMP (`202`; its `status` goes `deleting`, then `deleted`, or
-        `delete_failed`). A claim never verified, or a sandbox participant, is removed at once (`204`).
+        `delete_failed`), and taken out of the Peppol Directory. A claim never verified, or a sandbox participant, is
+        removed at once (`204`).
       security:
         - clientKey: [participants:write]
         - sandboxKey: [participants:write]
@@ -1283,8 +1284,9 @@ paths:
 
         Answers come from caches of the receiver's SMP for `SMP_LOOKUP_CACHE_SECS` (also while that SMP cannot be
         reached); before answering "not reachable" the SMP is asked again. The verdict is signed by the receiver's
-        SMP and checked by the service; the other details are as that SMP lists them. In the sandbox the lookup is
-        simulated: every identifier is reachable except `0235:1999999901` (`sandbox` is `true`).
+        SMP, or by the one to which it redirects this document type, and checked by the service; the other details are
+        as the receiver's SMP lists them. In the sandbox the lookup is simulated: every identifier is reachable except
+        `0235:1999999901` (`sandbox` is `true`).
       security:
         - clientKey: [participants:read]
         - sandboxKey: [participants:read]
@@ -3306,6 +3308,7 @@ components:
             name: Falcon Trading L.L.C
             country: AE
             specifications: [pint-ae]
+            directory: false
             status: unverified
             status_detail: null
             created_at: '2026-12-16T09:00:00.000000Z'
@@ -3356,6 +3359,7 @@ components:
                 name: Falcon Trading L.L.C
                 country: AE
                 specifications: [pint-ae]
+                directory: false
                 status: registered
                 status_detail: 'sandbox: usable at once, never published to the SMP or the SML'
                 created_at: '2026-12-16T09:00:00.000000Z'
@@ -3729,6 +3733,15 @@ components:
             `exempt`: they need no validation, or get it elsewhere. Likewise for a participant in Singapore with
             `pint-sg`: its GST registration number (its sales are submitted to IRAS once delivered), or `exempt`.
           pattern: '^(exempt|[A-Za-z0-9]{1,14}(:[A-Za-z0-9]{1,20})?)$'
+        directory:
+          type: [boolean, 'null']
+          description: >-
+            Whether the participant's name and country are published once it is registered: as its business card in our SMP,
+            and with its identifier in the Peppol Directory (directory.peppol.eu), which anyone can search. `true` only for a
+            company that agreed to it. By default `false`; but where the country's Peppol authority wants its participants there
+            (Belgium `0208:`, Germany's public bodies `0204:`) it is `true`, and `false` is refused. `true` is refused for a
+            participant that a national SMP publishes (Malaysia, Oman, Singapore, Slovakia). In the sandbox nothing is
+            published.
         end_user:
           $ref: '#/components/schemas/EndUser'
     EndUser:
@@ -3902,7 +3915,7 @@ components:
                 description: Of a `check`, the register or document that the operator compared the record with.
     Participant:
       type: object
-      required: [id, identifier, name, country, specifications, status, status_detail, created_at, end_user_status]
+      required: [id, identifier, name, country, specifications, directory, status, status_detail, created_at, end_user_status]
       properties:
         id:
           type: string
@@ -3917,6 +3930,9 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Specification'
+        directory:
+          type: boolean
+          description: As in `NewParticipant`; the operator can change it.
         status:
           type: string
           description: >-
@@ -3982,7 +3998,7 @@ components:
           description: The document type identifier looked up.
         smp:
           type: string
-          description: Through the Peppol SML only; the SMP the SML names.
+          description: Through the Peppol SML only; the SMP the SML names. It may redirect to another for the `endpoint`.
         document_types:
           type: array
           description: Through the Peppol SML only; every document type the receiver registered there.
@@ -4538,6 +4554,9 @@ components:
           type: [string, 'null']
           description: As in `NewParticipant`.
           pattern: '^(exempt|[A-Za-z0-9]{1,14}(:[A-Za-z0-9]{1,20})?)$'
+        directory:
+          type: [boolean, 'null']
+          description: As in `NewParticipant`.
         evidence:
           type: object
           description: For the operator who verifies the participant; at most 8 KiB, kept sealed.

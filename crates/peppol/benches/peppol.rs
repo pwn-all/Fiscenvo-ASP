@@ -139,6 +139,7 @@ fn benches(c: &mut Criterion) {
         &h.document_type,
         std::slice::from_ref(&h.process),
         "https://ap.example.ae/as4",
+        "https://ap.example.ae/as4",
         &receiver.cert,
     );
     g.bench_function("smp_sign_metadata", |b| {
@@ -148,6 +149,7 @@ fn benches(c: &mut Criterion) {
                 &h.receiver,
                 &h.document_type,
                 std::slice::from_ref(&h.process),
+                "https://ap.example.ae/as4",
                 "https://ap.example.ae/as4",
                 &receiver.cert,
             )

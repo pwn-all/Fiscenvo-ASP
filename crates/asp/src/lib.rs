@@ -14,6 +14,7 @@ pub mod corner5;
 pub mod country;
 pub mod crypto;
 pub mod deadlines;
+pub mod directory;
 pub mod edelivery;
 pub mod end_user;
 pub mod error;
@@ -763,6 +764,11 @@ impl AppState {
         }
         // Production refuses development certificates: ours must chain to the configured Peppol CAs.
         if cfg.stage == config::Stage::Production {
+            if smp.is_some() && cfg.ap_contact_url.is_none() {
+                tracing::warn!(
+                    "AP_CONTACT_URL is not set: other providers do not find whom to call in our SMP's entries"
+                );
+            }
             let now = now_secs();
             if let Some(t) = &ap_trust {
                 t.verify(&ap_cert, now, None).map_err(|e| {

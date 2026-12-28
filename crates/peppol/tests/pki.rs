@@ -69,6 +69,7 @@ fn smp_metadata_round_trip_and_tampering() {
         &reg,
         std::slice::from_ref(&proc_),
         "https://ap.example/as4",
+        "https://ap.example/as4",
         &ap_cert,
     );
     let smp_store = TrustStore::from_pem(&smp_ca.pem).unwrap();
@@ -114,7 +115,8 @@ fn smp_signature_value_is_checked_before_the_document_is_digested() {
         "urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:peppol:pint:billing-1@ae-1::2.1",
     );
     let proc_ = Id::new("cenbii-procid-ubl", "urn:peppol:bis:billing");
-    let xml = smp::signed_metadata_xml(&creds, &p, &d, std::slice::from_ref(&proc_), "https://ap", &creds.cert);
+    let xml =
+        smp::signed_metadata_xml(&creds, &p, &d, std::slice::from_ref(&proc_), "https://ap", "https://ap", &creds.cert);
     // Content and signature value both wrong: canonicalising the (possibly huge) document is not worth it.
     let bad = xml.replace("https://ap", "https://evil").replacen("<ds:SignatureValue>", "<ds:SignatureValue>AAAA", 1);
     let e = smp::read_signed_metadata(&bad, &p, &d, &proc_, &|_| Ok(()), "2026-12-16T10:00:00Z").unwrap_err();
@@ -132,7 +134,8 @@ fn smp_activation_and_expiration_are_compared_as_instants() {
         "urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:peppol:pint:billing-1@ae-1::2.1",
     );
     let proc_ = Id::new("cenbii-procid-ubl", "urn:peppol:bis:billing");
-    let xml = smp::signed_metadata_xml(&creds, &p, &d, std::slice::from_ref(&proc_), "https://ap", &creds.cert);
+    let xml =
+        smp::signed_metadata_xml(&creds, &p, &d, std::slice::from_ref(&proc_), "https://ap", "https://ap", &creds.cert);
     let with = |dates: &str| resign(&xml.replace("<smp:Certificate>", &format!("{dates}<smp:Certificate>")), &creds);
     let read = |x: &str, now: &str| smp::read_signed_metadata(x, &p, &d, &proc_, &|_| Ok(()), now);
     let now = "2026-12-16T15:40:36.123456789Z";

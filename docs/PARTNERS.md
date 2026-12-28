@@ -132,7 +132,7 @@ revocation is in the audit log and goes to your webhook (`key.created`, `key.rev
 
 | Call | Scope | |
 | ---- | ----- | - |
-| `POST /v1/partner/clients/{id}/participants` `{"identifier":"0235:<TIN>","name":"…","country":"AE","end_user":{…},"evidence":{…}}` | clients:write | `201`. A production client's participant is `unverified` until the operator verifies it; a sandbox client's is usable at once. `end_user` says who the company is (below). `evidence` is optional: a JSON object of at most 8 KiB, kept sealed, for the operator. A company outside the UAE: its own identifier, `country` and `specifications`, in Malaysia and Singapore also `tax_id` (or `exempt`) ([API.md](API.md#participants)). |
+| `POST /v1/partner/clients/{id}/participants` `{"identifier":"0235:<TIN>","name":"…","country":"AE","end_user":{…},"evidence":{…}}` | clients:write | `201`. A production client's participant is `unverified` until the operator verifies it; a sandbox client's is usable at once. `end_user` says who the company is (below). `evidence` is optional: a JSON object of at most 8 KiB, kept sealed, for the operator. A company outside the UAE: its own identifier, `country` and `specifications`, in Malaysia and Singapore also `tax_id` (or `exempt`). `"directory": true` when the client agreed that its name and country are published in the Peppol Directory ([API.md](API.md#participants)). |
 | `PATCH /v1/partner/clients/{id}/participants/{participant_id}/end-user` `{"contact":{…},…}` | clients:write | `200` with the participant. Completes or changes who the company is: each item given takes the place of the stored one. |
 | `GET /v1/partner/clients/{id}/participants` | clients:read | Every participant with its `status` and `status_detail`, removed and refused ones too, and in `end_user_status` what the company's record lacks. |
 
@@ -262,6 +262,7 @@ fiscenvo-asp participant-pending                               # claims waiting,
 fiscenvo-asp end-user-evidence <participant-id>                # who the company is, and its history
 fiscenvo-asp participant-verify <participant-id> --against <register or document> [--by <name>]
 fiscenvo-asp participant-reject <participant-id> <reason>
+fiscenvo-asp participant-directory <participant-id> on|off     # its name and country in the Peppol Directory
 fiscenvo-asp sandbox-cleanup
 ```
 

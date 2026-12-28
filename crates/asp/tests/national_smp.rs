@@ -276,7 +276,7 @@ async fn national(spec: &'static fiscenvo_asp::spec::Spec) -> National {
                 Some(d) => {
                     let process = types.into_iter().find(|t| t.0 == d).unwrap().1;
                     let (url, cert) = named.of(&d).unwrap();
-                    smp::signed_metadata_xml(&signer, &who, &d, &[process], &url, &cert)
+                    smp::signed_metadata_xml(&signer, &who, &d, &[process], &url, &url, &cert)
                 }
             }
         }

@@ -329,6 +329,7 @@ async fn api3_answers_expose_only_documented_properties() {
         [
             "country",
             "created_at",
+            "directory",
             "end_user_status",
             "id",
             "identifier",
@@ -1156,6 +1157,7 @@ fn api10_malicious_smp_answers_are_refused() {
         &d,
         std::slice::from_ref(&proc_),
         "https://ap.example.ae/as4",
+        "https://ap.example.ae/as4",
         &smp_creds.cert,
     );
     assert!(read(&good, &ok).is_ok());
@@ -1168,9 +1170,16 @@ fn api10_malicious_smp_answers_are_refused() {
     assert!(read(&good, &|_| Err("not under the Peppol SMP CA".into())).is_err());
     // Signed with another key than the certificate it shows.
     let other = self_signed_credentials("SMP-2");
-    let forged =
-        smp::signed_metadata_xml(&other, &p, &d, std::slice::from_ref(&proc_), "https://evil.example/as4", &other.cert)
-            .replace(&other.cert.base64(), &smp_creds.cert.base64());
+    let forged = smp::signed_metadata_xml(
+        &other,
+        &p,
+        &d,
+        std::slice::from_ref(&proc_),
+        "https://evil.example/as4",
+        "https://evil.example/as4",
+        &other.cert,
+    )
+    .replace(&other.cert.base64(), &smp_creds.cert.base64());
     assert!(read(&forged, &ok).is_err());
     // For another participant, and for another document type.
     let theirs = smp::signed_metadata_xml(
@@ -1178,6 +1187,7 @@ fn api10_malicious_smp_answers_are_refused() {
         &Id::participant(SELLER),
         &d,
         std::slice::from_ref(&proc_),
+        "https://ap.example.ae/as4",
         "https://ap.example.ae/as4",
         &smp_creds.cert,
     );
@@ -1194,6 +1204,7 @@ fn api10_malicious_smp_answers_are_refused() {
         &d,
         std::slice::from_ref(&proc_),
         "https://ap.example.ae/as4",
+        "https://ap.example.ae/as4",
         &smp_creds.cert,
     );
     let redirect = redirect
@@ -1205,6 +1216,7 @@ fn api10_malicious_smp_answers_are_refused() {
         &p,
         &d,
         std::slice::from_ref(&proc_),
+        "http://169.254.169.254/as4",
         "http://169.254.169.254/as4",
         &smp_creds.cert,
     );

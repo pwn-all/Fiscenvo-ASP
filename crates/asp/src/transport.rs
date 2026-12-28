@@ -132,6 +132,10 @@ const MAX_SMP_ANSWER: usize = 1024 * 1024;
 async fn get_text(st: &AppState, url: &str) -> Result<Option<String>, SendError> {
     let target =
         net::check_target(url, st.cfg.allow_private_network).map_err(|e| SendError::Permanent(format!("SMP: {e}")))?;
+    // Plain http only for development stacks, wherever the address comes from (as in `smp_of`).
+    if target.scheme() != "https" && !st.cfg.allow_private_network {
+        return Err(SendError::Permanent(format!("SMP: {url} is not https")));
+    }
     let silent = |why: String| SendError::Silent { who: smp_at(url), why };
     let http = st.http.client().map_err(SendError::Permanent)?;
     let res = http.get(target).send().await.map_err(|e| silent(format!("SMP: {}", net::why(e))))?;
@@ -192,6 +196,35 @@ pub async fn smp_of(st: &AppState, participant: &Id) -> Result<Option<String>, S
     Err(SendError::Permanent(format!("{} has no Meta:SMP record", participant.value)))
 }
 
+/// Refuses the certificate that signed an SMP's answer, unless it is one of an SMP on the network.
+type Trusted<'a> = &'a dyn Fn(&Cert) -> Result<(), String>;
+
+/// Has `read` verify an SMP's answer: CPU work, off the async runtime. The signer must chain to the SMP CA before the
+/// signature, and only then the document, are checked (the CRL fetch blocks this thread, not the runtime).
+async fn verified<T: Send + 'static>(
+    st: &AppState,
+    read: impl FnOnce(Trusted<'_>) -> Result<T, smp::SmpError> + Send + 'static,
+) -> Result<T, SendError> {
+    let (st, rt) = (st.clone(), tokio::runtime::Handle::current());
+    let checked = tokio::task::spawn_blocking(move || {
+        let kind = std::cell::Cell::new(SendError::Permanent as fn(String) -> SendError);
+        let r = read(&|c| {
+            rt.block_on(trust(&st, st.smp_trust.as_ref(), c)).map_err(|e| {
+                // What the CA issued has run out or was revoked; the certificate of a stranger stays one.
+                let issued = st.smp_trust.as_ref().is_some_and(|s| s.issuer_of(c).is_some());
+                kind.set(match e {
+                    TrustError::Unavailable(_) => SendError::Transient,
+                    TrustError::Untrusted(_) if issued => SendError::Lapsed,
+                    TrustError::Untrusted(_) => SendError::Permanent,
+                });
+                format!("SMP signature: {e}")
+            })
+        });
+        r.map_err(|e| kind.get()(e.0))
+    });
+    checked.await.map_err(|e| SendError::Transient(format!("SMP verification task: {e}")))?
+}
+
 /// The AS4 endpoint serving `receiver` for this document type and process.
 pub async fn lookup(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) -> Result<Endpoint, SendError> {
     if net::in_sandbox() {
@@ -204,37 +237,17 @@ pub async fn lookup(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) ->
         }
         Lookup::Sml { .. } => {
             let signed = signed_metadata(st, receiver, doctype, process).await?;
-            // Verification is CPU work (off the async runtime); the signer must chain to the SMP CA before the
-            // signature, and only then the document, are checked (the CRL fetch blocks this thread, not the
-            // runtime).
-            let (st2, rt) = (st.clone(), tokio::runtime::Handle::current());
             let (receiver2, doctype2, process2) = (receiver.clone(), doctype.clone(), process.clone());
-            let checked = tokio::task::spawn_blocking(move || {
-                let kind = std::cell::Cell::new(SendError::Permanent as fn(String) -> SendError);
-                let r = smp::read_signed_metadata(
-                    &signed,
-                    &receiver2,
-                    &doctype2,
-                    &process2,
-                    &|c| {
-                        rt.block_on(trust(&st2, st2.smp_trust.as_ref(), c)).map_err(|e| {
-                            // What the CA issued has run out or was revoked; the certificate of a stranger stays one.
-                            let issued = st2.smp_trust.as_ref().is_some_and(|s| s.issuer_of(c).is_some());
-                            kind.set(match e {
-                                TrustError::Unavailable(_) => SendError::Transient,
-                                TrustError::Untrusted(_) if issued => SendError::Lapsed,
-                                TrustError::Untrusted(_) => SendError::Permanent,
-                            });
-                            format!("SMP signature: {e}")
-                        })
-                    },
-                    &today(),
-                );
-                r.map_err(|e| kind.get()(e.0))
+            let ep = verified(st, move |trusted| {
+                let read = |xml: &str, by: Trusted<'_>| {
+                    smp::read_signed_metadata(xml, &receiver2, &doctype2, &process2, by, &today())
+                };
+                let Some((redirect, there)) = signed.split_once(REDIRECTED) else { return read(&signed, trusted) };
+                let to = smp::read_redirect(redirect, trusted)?
+                    .ok_or_else(|| smp::SmpError("not a redirect of the SMP".into()))?;
+                read(there, &|signer| trusted(signer).and_then(|()| to.names(signer)))
             })
-            .await
-            .map_err(|e| SendError::Transient(format!("SMP verification task: {e}")))?;
-            let ep = checked?;
+            .await?;
             if st.cfg.stage == crate::config::Stage::Production && !ep.url.starts_with("https://") {
                 return Err(SendError::Permanent(format!(
                     "the receiver's SMP publishes a non-https endpoint {}",
@@ -309,24 +322,41 @@ pub(crate) async fn registered_now(st: &AppState, receiver: &Id) -> Result<Vec<I
     Ok(service_group(st, &smp_url, receiver).await?.unwrap_or_default())
 }
 
+/// Between a redirect and the answer of the SMP it leads to, kept as one: no XML document has this character.
+const REDIRECTED: char = '\0';
+
 /// The receiver's signed SMP metadata for this document type and process: from the caches (shared by every
 /// replica, SMP_LOOKUP_CACHE_SECS; still used for as long again while its SMP cannot be reached), else from
-/// the SML and SMP. The caller verifies the signature on every use, cached or not.
+/// the SML and SMP. The caller verifies the signature on every use, cached or not. A receiver may have another SMP for some of
+/// its document types: then this is the redirect, [`REDIRECTED`] and what that SMP says.
 async fn signed_metadata(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) -> Result<String, SendError> {
     let ttl = st.cfg.cluster.smp_lookup_cache.as_secs();
+    let ask = async |url: &str| -> Result<String, SendError> {
+        let signed = get_text(st, url).await?;
+        let signed = signed
+            .ok_or_else(|| SendError::Permanent(format!("{} cannot receive {}", receiver.value, doctype.value)))?;
+        // A maintenance page that says 200. (Whether it is what it says is seen with every use.)
+        if !signed.contains("SignedServiceMetadata") {
+            let why = "unusable SMP answer: not a SignedServiceMetadata".into();
+            return Err(SendError::Silent { who: smp_at(url), why });
+        }
+        crate::jobs::answers(st, &smp_at(url)).await;
+        Ok(signed)
+    };
     let fetch = async || -> Result<String, SendError> {
         let (smp_url, registered) = registrations(st, receiver).await?;
         let chosen = smp::best_match(doctype, &registered)
             .ok_or_else(|| SendError::Permanent(format!("{} cannot receive {}", receiver.value, doctype.value)))?;
-        let url = smp::service_metadata_url(&smp_url, receiver, &chosen);
-        let signed = get_text(st, &url).await?;
-        let signed = signed
-            .ok_or_else(|| SendError::Permanent(format!("{} cannot receive {}", receiver.value, doctype.value)))?;
-        // (Not a maintenance page; whether it is what it says is seen with every use.)
-        if signed.contains("SignedServiceMetadata") {
-            crate::jobs::answers(st, &smp_at(&url)).await;
+        let signed = ask(&smp::service_metadata_url(&smp_url, receiver, &chosen)).await?;
+        if !signed.contains("Redirect") {
+            return Ok(signed);
         }
-        Ok(signed)
+        // Verified before its address is asked: whoever answers in the SMP's place could send us anywhere.
+        let answer = signed.clone();
+        match verified(st, move |trusted| smp::read_redirect(&answer, trusted)).await? {
+            Some(to) => Ok(format!("{signed}{REDIRECTED}{}", ask(&to.href).await?)),
+            None => Ok(signed),
+        }
     };
     if ttl == 0 {
         return fetch().await;

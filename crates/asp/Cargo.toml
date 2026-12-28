@@ -13,7 +13,7 @@ workspace = true
 [dependencies]
 peppol = { path = "../peppol" }
 axum = "0.8"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time", "sync"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time", "sync", "io-util"] }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "uuid", "time", "migrate", "json", "macros"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 serde = { version = "1", features = ["derive"] }
@@ -33,6 +33,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tower-http = { version = "0.7", features = ["limit", "set-header"] }
 thiserror = "2"
 url = "2"
+# The Peppol Directory asks for our certificate by a TLS renegotiation, which rustls does not do (asp::directory).
+s2n-tls = { version = "0.3", features = ["unstable-renegotiate"] }
+s2n-tls-tokio = "0.3"
+openssl-probe = "0.2"
 hickory-resolver = { version = "0.26", default-features = false, features = ["tokio", "system-config"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

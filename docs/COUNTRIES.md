@@ -22,7 +22,10 @@ Everywhere: OpenPeppol membership, a service provider agreement with the country
 * Participants: `0151`.
 * The operator obtains or does:
   * the ATO's accreditation: due diligence, insurance, security questionnaire, yearly review
+  * an entry in the Peppol Directory for every client that agrees (A-NZ Guidance Note 09): "directory": true in its claim
   * a documented process of identifying clients (A-NZ Guidance Note 10): the ABN active in the Australian Business Register, e-mail and phone, checked yearly
+* Not in this release:
+  * the registration date on a business card, beside name and country (A-NZ Guidance Note 09)
 
 ## Austria (`AT`)
 
@@ -32,12 +35,12 @@ Everywhere: OpenPeppol membership, a service provider agreement with the country
 ## Belgium (`BE`)
 
 * Specifications: `bis-billing-3`. MLS: `FAILURE_ONLY`.
-* Participants: `0208`, `9925`.
+* Participants: `0208`, `9925`. In the Peppol Directory: `0208`.
 * The operator obtains or does:
   * a service provider agreement with FPS Finance (Peppol authority from 2027-01-01)
   * registration with the Centre for Cybersecurity Belgium (NIS2)
 * Not in this release:
-  * the Peppol Directory entry (PASR V2, a release candidate)
+  * a company's other identifiers on its business card (PASR V2, a release candidate, wants one card for all of them)
   * tax reporting from 2028: no specification is published yet
 
 ## Denmark (`DK`)
@@ -65,10 +68,10 @@ Everywhere: OpenPeppol membership, a service provider agreement with the country
 ## Germany (`DE`)
 
 * Specifications: `xrechnung`, `bis-billing-3`. MLS: `ALWAYS_SEND`.
-* Participants: `9930`, `0204`, `0246`.
+* Participants: `9930`, `0204`, `0246`. In the Peppol Directory: `0204`.
 * Not in this release:
   * XRechnung in the CII syntax, the XRechnung Extension and ZUGFeRD
-  * the Peppol Directory entry of public bodies
+  * the contact data that the authority recommends on a public body's business card, beside name and country
 
 ## Iceland (`IS`)
 
@@ -131,6 +134,9 @@ Everywhere: OpenPeppol membership, a service provider agreement with the country
 * The operator obtains or does:
   * MBIE's agreement and tests (shorter for a provider accredited in Australia)
   * a documented process of identifying clients (A-NZ Guidance Note 10): the NZBN registered, e-mail and phone, checked yearly
+  * an entry in the Peppol Directory for every client that agrees (A-NZ Guidance Note 09): "directory": true in its claim
+* Not in this release:
+  * the registration date on a business card, beside name and country (A-NZ Guidance Note 09)
 
 ## Norway (`NO`)
 

@@ -10,11 +10,17 @@ mod common;
 mod dns;
 use dns::*;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
 use axum::Router;
+use axum::http::StatusCode;
 use axum::routing::post;
 use common::*;
 use fiscenvo_asp::config::Directory;
+use fiscenvo_asp::transport::{self, SendError};
 use peppol::sbdh::Id;
+use peppol::smp;
 use peppol::testpki::TestCa;
 use serde_json::{Value, json};
 
@@ -521,11 +527,12 @@ async fn our_smp_says_retry_later_when_its_database_does_not_answer_and_is_not_r
     serve(l, fiscenvo_asp::ap::smp_router(st.clone()));
     let (l, ops) = bind().await;
     serve(l, fiscenvo_asp::ops_router(st));
-    // Senders take a 404 as "not registered here"; an outage must be a 503 they retry.
-    let url = peppol::smp::service_group_url(&smp, &Id::participant(BUYER));
-    let res = reqwest::get(&url).await.unwrap();
-    assert_eq!(res.status().as_u16(), 503);
-    assert!(res.headers().contains_key("retry-after"));
+    // Senders take a 404 as "not registered here", the Peppol Directory as "no card"; an outage must be a 503 they retry.
+    for url in [smp::service_group_url(&smp, &Id::participant(BUYER)), card_url(&smp, &Id::participant(BUYER))] {
+        let res = reqwest::get(&url).await.unwrap();
+        assert_eq!(res.status().as_u16(), 503, "{url}");
+        assert!(res.headers().contains_key("retry-after"), "{url}");
+    }
     assert_eq!(reqwest::get(format!("{ops}/readyz")).await.unwrap().status().as_u16(), 503);
     // Unknown participants are still a 404 when the database answers.
     let up = fiscenvo_asp::AppState::build(
@@ -554,14 +561,15 @@ async fn a_read_replica_that_is_behind_denies_no_participant_and_brings_no_ackno
         fiscenvo_asp::AppState::build(cfg, service, env.st.db.clone(), behind.clone()).unwrap()
     };
     let (_, (_, key)) = env.seller_and_buyer().await;
+    sqlx::query("UPDATE participants SET directory = true").execute(&env.st.db).await.unwrap();
     let (l, smp) = bind().await;
     serve(l, fiscenvo_asp::ap::smp_router(replica(Service::Smp)));
     let h = common::invoice_header(SELLER, BUYER, "one");
     let doctype = fiscenvo_asp::spec::PINT_AE.registrations().next().unwrap().0;
     for (who, expected) in [(BUYER, 200), ("0235:1000000077", 404)] {
         let who = Id::participant(who);
-        for url in [peppol::smp::service_group_url(&smp, &who), peppol::smp::service_metadata_url(&smp, &who, &doctype)]
-        {
+        let metadata = smp::service_metadata_url(&smp, &who, &doctype);
+        for url in [smp::service_group_url(&smp, &who), metadata, card_url(&smp, &who)] {
             assert_eq!(reqwest::get(&url).await.unwrap().status().as_u16(), expected, "{url}");
         }
     }
@@ -588,6 +596,56 @@ async fn a_read_replica_that_is_behind_denies_no_participant_and_brings_no_ackno
     let stale = "SELECT count(*) FROM documents WHERE direction = 'inbound' AND acknowledged_at IS NULL";
     assert_eq!(sqlx::query_scalar::<_, i64>(stale).fetch_one(&behind).await.unwrap(), 1);
     assert!(waiting().await.is_empty());
+}
+
+fn card_url(smp: &str, who: &Id) -> String {
+    format!("{smp}/businesscard/{}", smp::encode(who))
+}
+
+/// What the Peppol Directory reads about a participant (1.1.1, §5.2.2): its name and country, when it agreed to that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn our_smp_has_the_business_card_of_who_agreed_to_it_and_of_nobody_else() {
+    let net = need_db!(network("dsc_card", None).await);
+    let env = &net.env;
+    let (client, key) = env.client("Falcon Trading", ALL).await;
+    env.registered(client, BUYER).await;
+    let claim = json!({ "identifier": SELLER, "name": "Falcon & Sons", "directory": true });
+    let (code, p) = env.call(&key, reqwest::Method::POST, "/v1/participants", Some(claim)).await;
+    assert_eq!((code, &p["directory"]), (201, &json!(true)), "{p}");
+    let get = async |url: String| {
+        let res = reqwest::get(url).await.unwrap();
+        let media = res.headers().get("content-type").map(|t| t.to_str().unwrap().to_string()).unwrap_or_default();
+        (res.status().as_u16(), media, res.text().await.unwrap())
+    };
+    let none = (404, String::new(), String::new());
+    let seller = Id::participant(SELLER);
+    let url = card_url(&net.smp_url, &seller);
+    assert_eq!(get(url.clone()).await, none, "nobody has verified that this is the company");
+    let set = async |status: &'static str| {
+        let sql = "UPDATE participants SET status = $1 WHERE value = $2";
+        sqlx::query(sql).bind(status).bind(SELLER).execute(&env.st.db).await.unwrap();
+    };
+    set("registered").await;
+    let card = smp::business_card_xml(&seller, "Falcon & Sons", "AE");
+    let found = (200, "application/xml; charset=UTF-8".to_string(), card);
+    for spelling in [url.clone(), url.replace("%3A", ":"), url.replace("iso6523-actorid", "ISO6523-ActorID")] {
+        assert_eq!(get(spelling.clone()).await, found, "{spelling}");
+    }
+    for who in [
+        Id::participant(BUYER),
+        Id::participant("0235:1000000077"),
+        Id::participant(&format!("0242:{}", env.st.spid)),
+        Id::new("another-scheme", SELLER),
+    ] {
+        assert_eq!(get(card_url(&net.smp_url, &who)).await, none, "{who:?}");
+    }
+    let id = p["id"].as_str().unwrap().to_string();
+    for (on, expected) in [("off", &none), ("on", &found)] {
+        fiscenvo_asp::cli::command(&env.st, "participant-directory", &[id.clone(), on.into()]).await.unwrap();
+        assert_eq!(&get(url.clone()).await, expected, "{on}");
+    }
+    set("deleting").await;
+    assert_eq!(get(url).await, none);
 }
 
 /// Another replica of our SMP that names `ap_cert_pem` as the access point's certificate.
@@ -871,6 +929,290 @@ async fn smp_404_with_oversized_or_interrupted_body_never_falls_back_to_stale_ca
         matches!(err, SendError::Permanent(_)),
         "interrupted SMP 404 must return Permanent, not serve stale metadata: {err:?}"
     );
+}
+
+/// What an SMP publishes for a participant and a document type: a ServiceMetadata, or nothing (404).
+type Published = Box<dyn Fn(&Id, &Id) -> Option<String> + Send>;
+
+/// Another provider's SMP. It lists the document types of PINT AE for everybody.
+struct OtherSmp {
+    url: String,
+    signer: peppol::cert::Credentials,
+    publishes: Arc<Mutex<Published>>,
+    /// How often one of its records was asked for.
+    asked: Arc<AtomicUsize>,
+}
+
+impl OtherSmp {
+    async fn start(signer: (String, String)) -> OtherSmp {
+        let signer = peppol::cert::Credentials::from_pem(&signer.0, &signer.1).unwrap();
+        let (l, url) = bind().await;
+        let publishes: Arc<Mutex<Published>> = Arc::new(Mutex::new(Box::new(|_, _| None)));
+        let smp = OtherSmp { url: url.clone(), signer: signer.clone(), publishes, asked: Default::default() };
+        let (publishes, asked) = (smp.publishes.clone(), smp.asked.clone());
+        let answer = move |req: axum::extract::Request| {
+            let path: Vec<Id> = req.uri().path().split('/').filter_map(|s| Id::parse(&smp::decode(s)?)).collect();
+            let listed: Vec<Id> = fiscenvo_asp::spec::PINT_AE.registrations().map(|(d, _)| d).collect();
+            let said = match &path[..] {
+                [who, doctype] => {
+                    asked.fetch_add(1, Ordering::Relaxed);
+                    publishes.lock().unwrap()(who, doctype).map(|metadata| smp::sign(&signer, &metadata))
+                }
+                [who] => Some(smp::service_group_xml(&url, who, &listed)),
+                _ => None,
+            };
+            async move { said.ok_or(StatusCode::NOT_FOUND) }
+        };
+        serve(l, Router::new().fallback(answer));
+        smp
+    }
+
+    fn publishes(&self, what: impl Fn(&Id, &Id) -> Option<String> + Send + 'static) {
+        *self.publishes.lock().unwrap() = Box::new(what);
+    }
+
+    /// Sends everybody to the same record at `smp`, which signs as `subject`.
+    fn redirects(&self, smp: &str, subject: &str) {
+        let (smp, subject) = (smp.to_string(), subject.to_string());
+        self.publishes(move |who, doctype| Some(redirect(&smp::service_metadata_url(&smp, who, doctype), &subject)));
+    }
+}
+
+fn redirect(href: &str, subject: &str) -> String {
+    use peppol::xml::{esc, esc_attr};
+    format!(
+        "<ServiceMetadata xmlns=\"{}\"><Redirect href=\"{}\"><CertificateUID>{}</CertificateUID></Redirect></ServiceMetadata>",
+        smp::SMP_NS,
+        esc_attr(href),
+        esc(subject)
+    )
+}
+
+/// The certificate that our SMP signs with in [`two_smps`], in the order of Norway's central SMP.
+const OUR_SMP: &str = "C=AE,O=Fiscenvo ASP test,CN=PAE000009";
+
+/// Our network, and the SMP of another provider under the same CA, which the SML names for the buyer.
+async fn two_smps(schema: &str) -> Option<(Net, TestCa, OtherSmp)> {
+    let ca = TestCa::new("Test Peppol SMP CA");
+    let (ours, roots) = (ca.issue_with("PAE000009", 21, None, None), ca.pem.clone());
+    let net = network_with(schema, Some(ours), move |c| c.smp_trust_roots_pem = Some(roots)).await?;
+    let other = OtherSmp::start(ca.issue_with("PAE000010", 22, None, None)).await;
+    net.zone.lock().unwrap().insert(bdxl(BUYER), other.url.clone());
+    Some((net, ca, other))
+}
+
+/// A receiver may have some of its document types at another SMP, and a sender has to go there (SMP 1.4.0, §4.3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_document_type_at_another_smp_is_found_through_the_redirect() {
+    use common::fault::{Fault, Proxy, http};
+    let (net, _, first) = need_db!(two_smps("dsc_redirect").await);
+    let env = &net.env;
+    let ((_, ka), _) = env.seller_and_buyer().await;
+    let (to_first, to_second) = (Proxy::to(&first.url).await, Proxy::to(&net.smp_url).await);
+    net.zone.lock().unwrap().insert(bdxl(BUYER), to_first.url());
+    first.redirects(&to_second.url(), OUR_SMP);
+    let asked = || first.asked.load(Ordering::Relaxed);
+    let (code, v) = lookup(env, &ka, BUYER).await;
+    assert_eq!((code, &v["reachable"], &v["endpoint"]), (200, &json!(true), &json!(env.as4)), "{v}");
+    assert_eq!((&v["smp"], v["document_types"].as_array().map(Vec::len)), (&json!(to_first.url()), Some(4)), "{v}");
+    assert_eq!(asked(), 1);
+
+    // The cache has the answers of both.
+    let down = |smp: &Proxy, is: bool| smp.set(if is { Fault::Down } else { Fault::None });
+    down(&to_first, true);
+    down(&to_second, true);
+    let (id, ..) = one_send(env, &ka, 1).await;
+    env.until("sent", async || env.doc(&ka, &id).await["state"] == "sent").await;
+    // The first one is back, the second has a maintenance page that says 200: its last answer serves on.
+    let h = common::invoice_header(SELLER, BUYER, "x");
+    let find = async || transport::lookup(&env.st, &h.receiver, &h.document_type, &h.process).await;
+    let cached = "SELECT key, value FROM shared_cache WHERE key LIKE 'smp:%'";
+    let (key, kept): (String, Vec<u8>) = sqlx::query_as(cached).fetch_one(&env.st.db).await.unwrap();
+    down(&to_first, false);
+    to_second.set(http("200 OK", "text/html", "<html>maintenance</html>"));
+    env.st.cache.stale(&env.st.db, &key).await;
+    assert_eq!((find().await.unwrap().url, asked()), (env.as4.clone(), 2));
+    down(&to_second, false);
+
+    // What lies in the cache is checked like what has just arrived, both parts of it.
+    let kept = String::from_utf8(kept).unwrap();
+    let (redirect, there) = kept.split_once('\0').unwrap();
+    let of_first = smp::service_metadata_xml(
+        &h.receiver,
+        &h.document_type,
+        std::slice::from_ref(&h.process),
+        "https://x/",
+        "https://x/",
+        &env.st.ap_cert,
+    );
+    let of_first = smp::sign(&first.signer, &of_first);
+    let stranger = peppol::testpki::self_signed_credentials("PAE000666");
+    let of_stranger = smp::sign(&stranger, &crate::redirect(&to_second.url(), OUR_SMP));
+    for (value, why) in [
+        (format!("{redirect}\0{}", there.replace(&env.as4, "https://x/")), "digest mismatch"),
+        (format!("{}\0{there}", redirect.replace("PAE000009", "PAE000010")), "digest mismatch"),
+        (format!("{of_stranger}\0{there}"), "SMP signature"),
+        (format!("{redirect}\0{of_first}"), "names the certificate \"C=AE,O=Fiscenvo ASP test,CN=PAE000009\""),
+        (format!("{of_first}\0{there}"), "not a redirect"),
+        (redirect.to_string(), "only the first one is followed"),
+    ] {
+        sqlx::query("UPDATE shared_cache SET value = $2, refresh_after = now() + interval '5 minutes' WHERE key = $1")
+            .bind(&key)
+            .bind(value.into_bytes())
+            .execute(&env.st.db)
+            .await
+            .unwrap();
+        env.st.cache.forget_local(&key);
+        let e = find().await.unwrap_err();
+        assert!(matches!(&e, SendError::Permanent(m) if m.contains(why)), "{why}: {e:?}");
+    }
+    // Before a document fails of it, both are asked again.
+    let (_, v) = lookup(env, &ka, BUYER).await;
+    assert_eq!((&v["endpoint"], asked()), (&json!(env.as4), 3), "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_redirect_leads_to_the_smp_it_names_and_no_further() {
+    let (net, ca, first) = need_db!(two_smps("dsc_redirect_no").await);
+    let env = &net.env;
+    let ((_, ka), _) = env.seller_and_buyer().await;
+    let ours = common::fault::Proxy::to(&net.smp_url).await;
+    let stranger = OtherSmp::start(peppol::testpki::self_signed("PAE000666")).await;
+    let second = OtherSmp::start(ca.issue_with("PAE000011", 23, None, None)).await;
+    let ap = env.st.ap_cert.clone();
+    stranger.publishes(move |who, doctype| {
+        let process = Id::new("cenbii-procid-ubl", "urn:peppol:bis:billing");
+        Some(smp::service_metadata_xml(
+            who,
+            doctype,
+            &[process],
+            "https://stranger.example/as4",
+            "https://stranger.example/as4",
+            &ap,
+        ))
+    });
+    second.redirects(&ours.url(), OUR_SMP);
+    let of_seller = net.smp_url.clone();
+    type Leads<'a> = Box<dyn Fn() + 'a>;
+    let cases: [(Leads<'_>, &str); 5] = [
+        (Box::new(|| first.redirects(&net.smp_url, "C=AE,O=Fiscenvo ASP test,CN=PAE000011")), "names the certificate"),
+        (Box::new(|| first.redirects(&stranger.url, &stranger.signer.cert.subject())), "SMP signature"),
+        (Box::new(|| first.redirects(&second.url, &second.signer.cert.subject())), "only the first one is followed"),
+        (Box::new(|| first.redirects(&format!("{}/none", net.smp_url), OUR_SMP)), "cannot receive"),
+        (
+            Box::new(|| {
+                let smp = of_seller.clone();
+                first.publishes(move |_, doctype| {
+                    let href = smp::service_metadata_url(&smp, &Id::participant(SELLER), doctype);
+                    Some(redirect(&href, OUR_SMP))
+                });
+            }),
+            "for another participant",
+        ),
+    ];
+    for (n, (lead, why)) in cases.iter().enumerate() {
+        lead();
+        let (code, v) = lookup(env, &ka, BUYER).await;
+        assert_eq!((code, &v["reachable"]), (200, &json!(false)), "{why}: {v}");
+        assert!(v["reason"].as_str().unwrap().contains(why), "{why}: {v}");
+        let (.., err, done) = one_send(env, &ka, n as u32 + 1).await;
+        assert!(done && err.contains(why), "{why}: {err}");
+    }
+    assert!(second.asked.load(Ordering::Relaxed) > 0);
+    // Whoever answers in an SMP's place sends us nowhere.
+    let receiver = "0235:1000000099";
+    net.zone.lock().unwrap().insert(bdxl(receiver), stranger.url.clone());
+    stranger.redirects(&ours.url(), OUR_SMP);
+    let (_, v) = lookup(env, &ka, receiver).await;
+    assert!(v["reason"].as_str().unwrap().contains("SMP signature"), "{v}");
+    assert_eq!(ours.accepted.load(Ordering::Relaxed), 0, "nobody went where these two lead");
+    assert_eq!(env.count("SELECT count(*) FROM documents WHERE direction = 'inbound'").await, 0, "nothing was sent");
+}
+
+/// The SMP that a redirect leads to has its bad days like the one that the SML names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trouble_at_the_smp_behind_a_redirect_delays_sending_and_never_fails_it() {
+    use common::fault::{Fault, Proxy, http};
+    let (net, _, first) = need_db!(two_smps("dsc_redirect_down").await);
+    let env = &net.env;
+    let ((_, ka), _) = env.seller_and_buyer().await;
+    let second = Proxy::to(&net.smp_url).await;
+    first.redirects(&second.url(), OUR_SMP);
+    let troubles = [
+        ("down", Fault::Down),
+        ("500", http("500 Internal Server Error", "text/plain", "error")),
+        ("half an answer", Fault::Truncate(200)),
+        ("an HTML maintenance page with 200", http("200 OK", "text/html", "<html>maintenance</html>")),
+    ];
+    let documents = troubles.len() as i64;
+    for (n, (what, fault)) in troubles.into_iter().enumerate() {
+        second.set(fault);
+        let (_, attempts, next, err, done) = one_send(env, &ka, n as u32 + 1).await;
+        assert!(!done && attempts == 1 && next > 25.0 && err.contains("SMP"), "{what}: {err}");
+    }
+    second.set(Fault::None);
+    let sent = "SELECT count(*) FROM documents WHERE direction = 'outbound' AND state = 'sent'";
+    env.until("sent", async || env.count(sent).await == documents).await;
+}
+
+/// https in front of a server of ours, for the name `host`: its port, and the certificate that a client has to trust.
+async fn https(host: &str, to: &str) -> (u16, reqwest::Certificate) {
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+    let own = rcgen::generate_simple_self_signed(vec![host.into()]).unwrap();
+    let key = PrivatePkcs8KeyDer::from(own.signing_key.serialize_der()).into();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let tls = rustls::ServerConfig::builder_with_provider(provider).with_safe_default_protocol_versions().unwrap();
+    let tls = tls.with_no_client_auth().with_single_cert(vec![own.cert.der().clone()], key).unwrap();
+    let (tls, to) = (tokio_rustls::TlsAcceptor::from(Arc::new(tls)), common::fault::addr_of(to));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = l.accept().await {
+            let tls = tls.clone();
+            tokio::spawn(async move {
+                let mut client = tls.accept(client).await?;
+                tokio::io::copy_bidirectional(&mut client, &mut tokio::net::TcpStream::connect(to).await?).await
+            });
+        }
+    });
+    (port, reqwest::Certificate::from_der(own.cert.der()).unwrap())
+}
+
+/// An SMP must not get this service to call its own network.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_production_no_redirect_leads_to_a_private_address() {
+    let (net, _, first) = need_db!(two_smps("dsc_redirect_private").await);
+    net.env.seller_and_buyer().await;
+    let private = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let inside = private.local_addr().unwrap().port();
+    // Two SMPs on the internet, as far as this service can tell.
+    let ((first_port, first_cert), (second_port, second_cert)) =
+        (https("first.example", &first.url).await, https("second.example", &net.smp_url).await);
+    net.zone.lock().unwrap().insert(bdxl(BUYER), format!("https://first.example:{first_port}"));
+    let mut st = net.env.st.clone();
+    let cfg = Arc::make_mut(&mut st.cfg);
+    (cfg.stage, cfg.allow_private_network) = (fiscenvo_asp::config::Stage::Production, false);
+    let client = fiscenvo_asp::net::builder(false, std::time::Duration::from_secs(5))
+        .resolve("first.example", ([127, 0, 0, 1], first_port).into())
+        .resolve("second.example", ([127, 0, 0, 1], second_port).into())
+        .add_root_certificate(first_cert)
+        .add_root_certificate(second_cert);
+    st.http = fiscenvo_asp::net::Peppol::new(client.build().unwrap());
+    let h = common::invoice_header(SELLER, BUYER, "x");
+    for (to, why) in [
+        (format!("https://127.0.0.1:{inside}"), "127.0.0.1 is not a public address"),
+        (format!("https://localhost:{inside}"), "unknown host, or one without a public address"),
+        (format!("https://user:secret@second.example:{second_port}"), "credentials"),
+        (format!("http://second.example:{second_port}"), "is not https"),
+        // The one that may be asked was: our own access point is no public one.
+        (format!("https://second.example:{second_port}"), "publishes a non-https endpoint"),
+    ] {
+        first.redirects(&to, OUR_SMP);
+        let e = transport::lookup(&st, &h.receiver, &h.document_type, &h.process).await.unwrap_err();
+        assert!(e.to_string().contains(why), "{to}: {e:?}");
+    }
+    let called = tokio::time::timeout(std::time::Duration::from_millis(100), private.accept()).await;
+    assert!(called.is_err(), "nothing inside was called");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

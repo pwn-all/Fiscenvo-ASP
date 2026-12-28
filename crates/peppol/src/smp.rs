@@ -1,6 +1,6 @@
 //! Peppol SMP 1.x (SMP specification 1.4.0) and SML/BDXL naming (SML 1.3.0): building the DNS name to look
 //! up, choosing a document type registration (exact or PINT wildcard), reading and verifying a
-//! SignedServiceMetadata, and writing one for our own SMP.
+//! SignedServiceMetadata or a redirect, and writing one for our own SMP, with its business cards (Peppol Directory 1.1.1).
 
 use sha2::{Digest, Sha256};
 
@@ -13,6 +13,8 @@ use crate::xml::{Document, NodeId, esc, esc_attr};
 pub const SMP_NS: &str = "http://busdox.org/serviceMetadata/publishing/1.0/";
 pub const IDS_NS: &str = "http://busdox.org/transport/identifiers/1.0/";
 pub const WSA_NS: &str = "http://www.w3.org/2005/08/addressing";
+/// Version 3 of the business card; the earlier ones are deprecated.
+pub const CARD_NS: &str = "http://www.peppol.eu/schema/pd/businesscard/20180621/";
 pub const AS4_PROFILE: &str = "peppol-transport-as4-v2_0";
 pub const WILDCARD: &str = "peppol-doctype-wildcard";
 /// An SMP answer has a few dozen nodes; a big ServiceGroup a few thousand.
@@ -179,18 +181,9 @@ fn active(activation: Option<String>, expiration: Option<String>, now: time::Off
         && expiration.is_none_or(|d| instant(&d).is_some_and(|t| t > now))
 }
 
-/// Verifies an SMP's SignedServiceMetadata (enveloped XML-DSig, signer trusted by `trust_smp`) and returns
-/// the AS4 endpoint for `participant`, `doctype` and `process` that is active at `now` (RFC 3339). Order: the
-/// signer's trust, the signature over SignedInfo, and only then the digest of the whole document.
-pub fn read_signed_metadata(
-    xml: &str,
-    participant: &Id,
-    doctype: &Id,
-    process: &Id,
-    trust_smp: &dyn Fn(&Cert) -> Result<(), String>,
-    now: &str,
-) -> Result<Endpoint, SmpError> {
-    let now = instant(now).ok_or_else(|| SmpError("bad current time".into()))?;
+/// The ServiceMetadata in an SMP's SignedServiceMetadata, verified (enveloped XML-DSig, signer trusted by `trust_smp`).
+/// Order: the signer's trust, the signature over SignedInfo, and only then the digest of the whole document.
+fn verified(xml: &str, trust_smp: &dyn Fn(&Cert) -> Result<(), String>) -> Result<(Document, NodeId), SmpError> {
     let doc = Document::parse_limited(xml, MAX_NODES).map_err(|e| SmpError(e.0))?;
     if !doc.is(doc.root, SMP_NS, "SignedServiceMetadata") {
         return err("not a SignedServiceMetadata");
@@ -216,10 +209,60 @@ pub fn read_signed_metadata(
     let digest = dsig::sha256(c14n::canonicalize(&doc, doc.root, Mode::Inclusive, Some(sig_node)).as_bytes());
     dsig::check_digest(&sig.references[0].digest, &digest, "SignedServiceMetadata")
         .map_err(|e| SmpError(e.to_string()))?;
+    Ok((doc, sm))
+}
 
-    let si = doc
-        .child(sm, SMP_NS, "ServiceInformation")
-        .ok_or_else(|| SmpError("no ServiceInformation (SMP redirects are not followed)".into()))?;
+/// Where an SMP sends its clients for one document type of a participant (SMP 1.4.0, §4.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Redirect {
+    /// The address of the same record at the other SMP.
+    pub href: String,
+    /// The subject of the certificate that the other SMP signs with.
+    pub certificate_uid: String,
+}
+
+impl Redirect {
+    /// Refuses another certificate than the one that the redirect names. The specification says "Subject Unique
+    /// Identifier" and no more; what SMPs write, and the lookups of Oxalis and phase4 compare, is the whole subject.
+    pub fn names(&self, signer: &Cert) -> Result<(), String> {
+        if signer.has_subject(&self.certificate_uid) {
+            return Ok(());
+        }
+        let (named, is) = (&self.certificate_uid, signer.subject());
+        Err(format!("the SMP's redirect names the certificate {named:?}, and the other SMP signs with {is:?}"))
+    }
+}
+
+/// The redirect that an SMP answers with, verified as the metadata itself; None when the answer is no redirect.
+pub fn read_redirect(xml: &str, trust_smp: &dyn Fn(&Cert) -> Result<(), String>) -> Result<Option<Redirect>, SmpError> {
+    let (doc, sm) = verified(xml, trust_smp)?;
+    let Some(r) = doc.child(sm, SMP_NS, "Redirect") else { return Ok(None) };
+    let href = doc.attr(r, None, "href").unwrap_or("").trim().to_string();
+    let certificate_uid = child_text(&doc, r, SMP_NS, "CertificateUID").unwrap_or_default();
+    if href.is_empty() || certificate_uid.is_empty() {
+        return err("a redirect without the address or the certificate of the other SMP");
+    }
+    Ok(Some(Redirect { href, certificate_uid }))
+}
+
+/// Verifies an SMP's SignedServiceMetadata ([`verified`]) and returns the AS4 endpoint for `participant`, `doctype` and
+/// `process` that is active at `now` (RFC 3339). A redirect is an error here: [`read_redirect`].
+pub fn read_signed_metadata(
+    xml: &str,
+    participant: &Id,
+    doctype: &Id,
+    process: &Id,
+    trust_smp: &dyn Fn(&Cert) -> Result<(), String>,
+    now: &str,
+) -> Result<Endpoint, SmpError> {
+    let now = instant(now).ok_or_else(|| SmpError("bad current time".into()))?;
+    let (doc, sm) = verified(xml, trust_smp)?;
+    let Some(si) = doc.child(sm, SMP_NS, "ServiceInformation") else {
+        return err(match doc.child(sm, SMP_NS, "Redirect") {
+            Some(_) => "a redirect to yet another SMP: only the first one is followed",
+            None => "no ServiceInformation",
+        });
+    };
     let id_of = |n: NodeId| Id::new(doc.attr(n, None, "scheme").unwrap_or(""), doc.text(n).trim());
     let p = id_of(doc.one_child(si, IDS_NS, "ParticipantIdentifier").map_err(|e| SmpError(e.0))?);
     if !p.same_participant(participant) {
@@ -276,8 +319,16 @@ pub fn service_group_xml(smp_base: &str, participant: &Id, doctypes: &[Id]) -> S
     )
 }
 
-/// A ServiceMetadata for one participant and document type, pointing at our AS4 endpoint for each process.
-pub fn service_metadata_xml(participant: &Id, doctype: &Id, processes: &[Id], ap_url: &str, ap_cert: &Cert) -> String {
+/// A ServiceMetadata for one participant and document type, pointing at our AS4 endpoint for each process. `contact`: the
+/// page or `mailto:` address where other providers reach the people behind it.
+pub fn service_metadata_xml(
+    participant: &Id,
+    doctype: &Id,
+    processes: &[Id],
+    ap_url: &str,
+    contact: &str,
+    ap_cert: &Cert,
+) -> String {
     let procs: String = processes
         .iter()
         .map(|p| {
@@ -287,7 +338,7 @@ pub fn service_metadata_xml(participant: &Id, doctype: &Id, processes: &[Id], ap
                 esc(&p.value),
                 esc(ap_url),
                 ap_cert.base64(),
-                esc(ap_url)
+                esc(contact)
             )
         })
         .collect();
@@ -300,19 +351,22 @@ pub fn service_metadata_xml(participant: &Id, doctype: &Id, processes: &[Id], ap
     )
 }
 
-/// The same signed with the SMP's key (enveloped, C14N 1.0, RSA-SHA256): a SignedServiceMetadata.
+/// The same signed with the SMP's key: a SignedServiceMetadata.
 pub fn signed_metadata_xml(
     smp: &Credentials,
     participant: &Id,
     doctype: &Id,
     processes: &[Id],
     ap_url: &str,
+    contact: &str,
     ap_cert: &Cert,
 ) -> String {
-    let unsigned = format!(
-        "<smp:SignedServiceMetadata xmlns:smp=\"{SMP_NS}\">{}</smp:SignedServiceMetadata>",
-        service_metadata_xml(participant, doctype, processes, ap_url, ap_cert)
-    );
+    sign(smp, &service_metadata_xml(participant, doctype, processes, ap_url, contact, ap_cert))
+}
+
+/// A SignedServiceMetadata of a ServiceMetadata (enveloped, C14N 1.0, RSA-SHA256).
+pub fn sign(smp: &Credentials, metadata: &str) -> String {
+    let unsigned = format!("<smp:SignedServiceMetadata xmlns:smp=\"{SMP_NS}\">{metadata}</smp:SignedServiceMetadata>");
     let doc = Document::parse(&unsigned).expect("our own metadata parses");
     let digest = dsig::sha256(c14n::canonicalize(&doc, doc.root, Mode::Inclusive, None).as_bytes());
     let signed_info = dsig::signed_info_xml(&dsig::reference_xml(&RefKind::Enveloped, &digest), true);
@@ -334,6 +388,17 @@ pub fn signed_metadata_xml(
             &format!("<ds:SignatureValue>{}</ds:SignatureValue>", dsig::b64(&value)),
             1
         )
+    )
+}
+
+/// The business card our SMP serves for a participant: one entity, its name and country.
+pub fn business_card_xml(participant: &Id, name: &str, country: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><BusinessCard xmlns=\"{CARD_NS}\"><ParticipantIdentifier scheme=\"{}\">{}</ParticipantIdentifier><BusinessEntity><Name>{}</Name><CountryCode>{}</CountryCode></BusinessEntity></BusinessCard>",
+        esc_attr(&participant.scheme),
+        esc(&participant.value),
+        esc(name),
+        esc(country)
     )
 }
 
@@ -371,7 +436,15 @@ mod tests {
         let ask = |xml: &str, p: &Id, d: &Id, process: &Id, now: &str| {
             read_signed_metadata(xml, p, d, process, &|_| Ok(()), now).map(|e| e.url).map_err(|e| e.0)
         };
-        let xml = signed_metadata_xml(&smp, &p, &d, std::slice::from_ref(&process), "https://ap.test/as4", &ap.cert);
+        let xml = signed_metadata_xml(
+            &smp,
+            &p,
+            &d,
+            std::slice::from_ref(&process),
+            "https://ap.test/as4",
+            "https://ap.test/as4",
+            &ap.cert,
+        );
         let now = "2026-12-16T10:00:00Z";
         assert_eq!(ask(&xml, &p, &d, &process, now).unwrap(), "https://ap.test/as4");
         let other = Id::new("x", "y");
@@ -404,6 +477,67 @@ mod tests {
             active(day(now), day("2026-12-17"), at)
                 && !active(None, day(now), at)
                 && !active(day("2026-12-17"), None, at)
+        );
+    }
+
+    /// A redirect is signed like the metadata itself, and nobody but the SMP it names may answer in its place.
+    #[test]
+    fn a_redirect_is_verified_and_names_the_certificate_of_the_other_smp() {
+        let (smp, other) = (
+            crate::testpki::self_signed_credentials("PSM000001"),
+            crate::testpki::self_signed_credentials("PSM000002"),
+        );
+        let there = "https://other.test/iso6523-actorid-upis%3A%3A0235%3A1000000001/services/x";
+        let to = |attributes: &str, uid: &str| {
+            let to = format!("<smp:Redirect{attributes}><smp:CertificateUID>{uid}</smp:CertificateUID></smp:Redirect>");
+            sign(&smp, &format!("<smp:ServiceMetadata xmlns:smp=\"{SMP_NS}\">{to}</smp:ServiceMetadata>"))
+        };
+        let read = |xml: &str| read_redirect(xml, &|_| Ok(())).map_err(|e| e.0);
+        let xml = to(&format!(" href=\"{there}\""), "C=AE,O=Fiscenvo ASP test,CN=PSM000002");
+        let redirect = read(&xml).unwrap().unwrap();
+        assert_eq!((redirect.href.as_str(), redirect.names(&other.cert)), (there, Ok(())));
+        assert!(redirect.names(&smp.cert).unwrap_err().contains("PSM000001"));
+        assert!(read_redirect(&xml, &|_| Err("stranger".into())).unwrap_err().0.contains("stranger"));
+        assert!(read(&xml.replace("other.test", "evil.test")).unwrap_err().contains("digest mismatch"));
+        assert!(read(&xml.replace("PSM000002", "PSM000003")).unwrap_err().contains("digest mismatch"));
+        for incomplete in [to("", "CN=PSM000002"), to(&format!(" href=\"{there}\""), " ")] {
+            assert!(read(&incomplete).unwrap_err().contains("without the address or the certificate"));
+        }
+        // Where the metadata is expected it is refused, and the metadata is no redirect.
+        let (p, d, process) = (Id::participant("0235:1000000001"), Id::new("a", "b"), Id::new("c", "d"));
+        let metadata = |xml: &str| {
+            read_signed_metadata(xml, &p, &d, &process, &|_| Ok(()), "2026-12-16T10:00:00Z")
+                .map(|e| e.url)
+                .map_err(|e| e.0)
+        };
+        assert!(metadata(&xml).unwrap_err().contains("only the first one is followed"));
+        let itself = signed_metadata_xml(
+            &smp,
+            &p,
+            &d,
+            std::slice::from_ref(&process),
+            "https://ap.test",
+            "https://ap.test",
+            &other.cert,
+        );
+        assert_eq!((read(&itself), metadata(&itself).as_deref()), (Ok(None), Ok("https://ap.test")));
+        let empty = sign(&smp, &format!("<smp:ServiceMetadata xmlns:smp=\"{SMP_NS}\"/>"));
+        assert_eq!((read(&empty), metadata(&empty)), (Ok(None), Err("no ServiceInformation".into())));
+    }
+
+    #[test]
+    fn a_business_card_is_one_entity_with_its_name_and_country() {
+        let card = business_card_xml(&Id::participant("0208:0404616494"), "Dupont & Fils <SA>", "BE");
+        let doc = Document::parse(&card).unwrap();
+        let names = |n: NodeId| doc.children(n).map(|c| (doc.el(c).local.clone(), doc.text(c))).collect::<Vec<_>>();
+        assert!(doc.is(doc.root, CARD_NS, "BusinessCard"));
+        let parts: Vec<NodeId> = doc.children(doc.root).collect();
+        assert_eq!(names(doc.root)[0], ("ParticipantIdentifier".into(), "0208:0404616494".into()));
+        assert_eq!(doc.attr(parts[0], None, "scheme"), Some("iso6523-actorid-upis"));
+        assert_eq!((parts.len(), doc.is(parts[1], CARD_NS, "BusinessEntity")), (2, true));
+        assert_eq!(
+            names(parts[1]),
+            [("Name".to_string(), "Dupont & Fils <SA>".to_string()), ("CountryCode".into(), "BE".into())]
         );
     }
 
