@@ -619,6 +619,10 @@ async fn real_answers_and_webhooks_match_the_document() {
     fiscenvo_asp::cli::verify_participant(&env.st, verify, &Default::default()).await.unwrap();
     op(&env, "participant-reject", &[refused["id"].as_str().unwrap(), "not", "the", "owner"]).await;
     assert_eq!(a.call(&env, M::GET, &production, Some(&pk), Body::None).await.0, 200);
+    let remove = format!("{production}/{verify}");
+    for code in [202, 404] {
+        assert_eq!(a.call(&env, M::DELETE, &remove, Some(&pk), Body::None).await.0, code);
+    }
     let usage = format!("/v1/partner/clients/{pc}/usage?{range}&period=week");
     assert_eq!(a.call(&env, M::GET, &usage, Some(&pk), Body::None).await.0, 200);
     assert_eq!(a.call(&env, M::GET, &format!("/v1/partner/usage?{range}"), Some(&pk), Body::None).await.0, 200);

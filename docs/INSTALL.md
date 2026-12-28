@@ -65,7 +65,7 @@ sudo install -d -o root -g fiscenvo-asp -m 0750 /etc/fiscenvo-asp /etc/fiscenvo-
 
 ```sh
 sudo install -d -o root -g root -m 0755 /etc/fiscenvo-asp
-for u in asp-api asp-ap asp-smp asp-worker; do
+for u in asp-api asp-ap asp-smp asp-worker asp-cli; do   # asp-cli: the operator's commands
   sudo useradd --system --no-create-home --shell /usr/sbin/nologin "$u"
   sudo install -d -o root -g "$u" -m 0750 "/etc/fiscenvo-asp/secrets/${u#asp-}"
 done
@@ -107,13 +107,13 @@ sudo install -o root -g fiscenvo-asp -m 0640 .env.example /etc/fiscenvo-asp/asp.
 
 **Scaled services:** keep `/etc/fiscenvo-asp/asp.env` strictly **non-secret** (`root:root`, mode `0644`: stage, country, URLs,
 timeouts, trust root paths), and put each service's secrets in its own mode `0600` file owned by its dedicated user
-(`/etc/fiscenvo-asp/api.env`, `ap.env`, `smp.env`, `worker.env`), with private keys only in that service's own
-`/etc/fiscenvo-asp/secrets/<service>/` directory (mode `0440`, `root:<user>`), matching the per-service table in
+(`/etc/fiscenvo-asp/api.env`, `ap.env`, `smp.env`, `worker.env`, and `cli.env` for the operator's commands), with private keys only
+in that service's own `/etc/fiscenvo-asp/secrets/<service>/` directory (mode `0440`, `root:<user>`), matching the per-service table in
 [DEPLOYMENT.md](DEPLOYMENT.md#docker-compose-the-prod-profile):
 
 ```sh
 sudo install -o root -g root -m 0644 /dev/null /etc/fiscenvo-asp/asp.env
-for s in api ap smp worker; do
+for s in api ap smp worker cli; do
   sudo install -o "asp-$s" -g "asp-$s" -m 0600 /dev/null "/etc/fiscenvo-asp/$s.env"
 done
 ```
@@ -200,5 +200,6 @@ journalctl -u fiscenvo-asp -n 20 --no-pager
 for p in 9091 9092 9093 9094; do curl -s "http://127.0.0.1:$p/readyz"; echo " (:$p)"; done
 ```
 
-Next: create your first client account and API key ([OPERATIONS.md](OPERATIONS.md#first-start)) and put a TLS
-terminator in front of the public listeners ([OPERATIONS.md](OPERATIONS.md#components)).
+Next: create your first client account and API key ([OPERATIONS.md](OPERATIONS.md#first-start);
+[how to run its commands](OPERATIONS.md#operator-commands)) and put a TLS terminator in front of the public listeners
+([OPERATIONS.md](OPERATIONS.md#components)).

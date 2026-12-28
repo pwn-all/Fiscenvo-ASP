@@ -6982,6 +6982,72 @@
         ]
       }
     },
+    "/v1/partner/clients/{id}/participants/{participant_id}": {
+      "delete": {
+        "description": "As `DELETE /v1/participants/{id}` by the client itself, also while it is suspended: `202` when it is being deregistered (its `status` goes `deleting`, then `deleted`, or `delete_failed`), `204` when it was never published.",
+        "operationId": "deleteClientParticipant",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/traceparent"
+          }
+        ],
+        "responses": {
+          "202": {
+            "$ref": "#/components/responses/Accepted"
+          },
+          "204": {
+            "$ref": "#/components/responses/NoContent"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "partnerKey": [
+              "clients:write"
+            ]
+          }
+        ],
+        "summary": "Remove a client's participant",
+        "tags": [
+          "Partner clients"
+        ]
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ClientId"
+        },
+        {
+          "description": "The participant's id (not its identifier).",
+          "in": "path",
+          "name": "participant_id",
+          "required": true,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        }
+      ]
+    },
     "/v1/partner/clients/{id}/participants/{participant_id}/end-user": {
       "parameters": [
         {

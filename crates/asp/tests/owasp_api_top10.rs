@@ -1456,6 +1456,7 @@ fn partner_routes(client: &str, key_id: &str) -> Vec<(M, String, &'static str, O
         (M::DELETE, format!("{c}/keys/{key_id}"), "keys:write", None),
         (M::GET, format!("{c}/participants"), "clients:read", None),
         (M::POST, format!("{c}/participants"), "clients:write", Some(json!({ "identifier": BUYER, "name": "x" }))),
+        (M::DELETE, format!("{c}/participants/{}", Uuid::new_v4()), "clients:write", None),
         (
             M::PATCH,
             format!("{c}/participants/{}/end-user", Uuid::new_v4()),

@@ -1,4 +1,4 @@
-//! Legal and operational deadlines (checked 16 December 2026):
+//! Legal and operational deadlines (checked 16 December 2026, removal 28 December 2026):
 //!
 //! * Transmission: an e-invoice or e-credit note must be issued and transmitted within 14 Business Days from the
 //!   Date of Business Transaction (MD 243/2025 Art. 6(5) as replaced by MD 197/2026, in force 1 October 2026).
@@ -15,17 +15,34 @@
 //!   alerting through `asp_mls_overdue`.
 //! * Transaction log and archive retention: UAE PASR (2025.06.10, Annexure Item 5) mandates 7 years (`RETENTION_YEARS`,
 //!   default and minimum `7`).
+//! * Removal: a company that leaves has to be out of the SMP within 1 working day in Oman and 3 in the UAE, Singapore,
+//!   Slovakia, the Netherlands, Finland (each country's Peppol Authority Specific Requirements, §5) and Malaysia (§4);
+//!   one that takes longer shows in `fiscenvo-asp status` and `asp_participants_removal_overdue`.
 
 use time::{Date, Weekday};
 
 /// The last day a document of a transaction on `from` may be transmitted: `days` Business Days after it; None
 /// past the last date there is (an issue date near 9999-12-31).
 pub fn last_business_day(from: Date, days: u32, holidays: &[Date]) -> Option<Date> {
+    working_days_after(from, days, [Weekday::Saturday, Weekday::Sunday], holidays)
+}
+
+/// The last day for the removal of a participant of `country` that was asked for on `asked`. Where no authority sets one
+/// it is the usual three working days. Oman works from Sunday to Thursday (so do the tax authority's offices).
+pub fn last_day_of_removal(country: &str, asked: Date, uae_holidays: &[Date]) -> Option<Date> {
+    match country {
+        "OM" => working_days_after(asked, 1, [Weekday::Friday, Weekday::Saturday], &[]),
+        "AE" => last_business_day(asked, 3, uae_holidays),
+        _ => last_business_day(asked, 3, &[]),
+    }
+}
+
+fn working_days_after(from: Date, days: u32, weekend: [Weekday; 2], holidays: &[Date]) -> Option<Date> {
     let mut d = from;
     let mut left = days;
     while left > 0 {
         d = d.next_day()?;
-        if !matches!(d.weekday(), Weekday::Saturday | Weekday::Sunday) && !holidays.contains(&d) {
+        if !weekend.contains(&d.weekday()) && !holidays.contains(&d) {
             left -= 1;
         }
     }
@@ -74,5 +91,20 @@ mod tests {
         assert_eq!(parse_holidays("2027-01-01, 2027-12-02").unwrap(), [date!(2027 - 01 - 01), date!(2027 - 12 - 02)]);
         assert!(parse_holidays("2027-13-01").is_err());
         assert!(parse_holidays("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_company_leaves_within_the_working_days_of_its_country() {
+        // Asked for on a Wednesday, a Thursday and a Friday.
+        let asked = [date!(2027 - 01 - 06), date!(2027 - 01 - 07), date!(2027 - 01 - 08)];
+        let last = |country: &str, holidays: &[Date]| asked.map(|d| last_day_of_removal(country, d, holidays).unwrap());
+        assert_eq!(last("OM", &[]), [date!(2027 - 01 - 07), date!(2027 - 01 - 10), date!(2027 - 01 - 10)]);
+        let three = [date!(2027 - 01 - 11), date!(2027 - 01 - 12), date!(2027 - 01 - 13)];
+        for country in ["AE", "SG", "MY", "SK", "NL", "FI", "NO"] {
+            assert_eq!(last(country, &[]), three, "{country}");
+        }
+        // Only the UAE's holidays are known (BUSINESS_HOLIDAYS).
+        let holiday = [date!(2027 - 01 - 11)];
+        assert_eq!((last("AE", &holiday)[0], last("SG", &holiday)[0]), (date!(2027 - 01 - 12), three[0]));
     }
 }

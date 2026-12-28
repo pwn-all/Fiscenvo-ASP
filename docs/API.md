@@ -269,7 +269,10 @@ you say so. Left out, nothing is published, except where the country's Peppol au
 Directory (Belgium's `0208:`, Germany's public bodies `0204:`): there it is on, and `false` is refused. The operator can
 change it later.
 
-To change a participant's country or specifications, remove it and claim it again.
+`DELETE /v1/participants/{id}` takes a participant off the network: nothing new is sent for it from then on, what was accepted before
+still goes out. Its `status` goes `deleting`, then `deleted`; only then can another provider register the company, so do it on the day
+on which you change. Your partner can do it for you, and the operator. To change a participant's country or specifications, remove it
+and claim it again.
 
 ### Who the company is
 

@@ -107,8 +107,8 @@ pub fn certificate_expiry(cert: &peppol::cert::Cert) -> f64 {
     cert.validity().1 as f64 - crate::now_secs() as f64
 }
 
-/// The expiry gauge of the certificates this process uses (`which`: ap, smp, myinvois).
-pub fn render_certificates(certs: &[(&str, &peppol::cert::Cert)], out: &mut String) {
+/// The expiry gauge of the certificates this process uses (`crate::certificates`).
+pub fn render_certificates(certs: &[(String, &peppol::cert::Cert)], out: &mut String) {
     out.push_str("# HELP asp_certificate_expiry_seconds Seconds until the certificate expires (negative: expired)\n# TYPE asp_certificate_expiry_seconds gauge\n");
     for (which, c) in certs {
         out.push_str(&format!("asp_certificate_expiry_seconds{{certificate=\"{which}\"}} {}\n", certificate_expiry(c)));
@@ -131,6 +131,13 @@ pub fn render_end_users((incomplete, due): (i64, i64), out: &mut String) {
     ] {
         *out += &format!("# HELP {name} {help}\n# TYPE {name} gauge\n{name} {v}\n");
     }
+}
+
+/// `ops::removals_overdue`, from the database like the queue's gauges.
+pub fn render_removals(overdue: usize, out: &mut String) {
+    let name = "asp_participants_removal_overdue";
+    let help = "Participants whose removal is not done within the working days that their country allows";
+    *out += &format!("# HELP {name} {help}\n# TYPE {name} gauge\n{name} {overdue}\n");
 }
 
 /// The work queue as autoscaling sees it.

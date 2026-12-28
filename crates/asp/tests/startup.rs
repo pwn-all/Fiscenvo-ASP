@@ -279,6 +279,20 @@ async fn the_operator_commands_manage_clients_keys_participants_and_report_previ
     assert_eq!((code, out.starts_with(&pid), out.contains("record lacks legal_id")), (0, true, true), "{out}");
     let (code, _, err) = run(&env, &["end-users-due", "all"]);
     assert_eq!((code, err.contains("usage:")), (1, true), "{err}");
+    // What the person on call asks: a script goes by the exit code, a program by the JSON and nothing beside it.
+    let (code, _, err) = run(&env, &["status"]);
+    assert_eq!((code, err.contains("1 of these need somebody")), (1, true), "no worker is running: {err}");
+    let (code, _, err) = run(&env, &["status", "--json"]);
+    assert_eq!((code, err.contains("need somebody")), (1, false), "{err}");
+    let out = cmd(&env, &["status", "--json"]).output().unwrap().stdout;
+    let all: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert!(all["needs_somebody"] == true && all["queue"]["needs_somebody"] == true, "{all:#}");
+    let (code, out, err) = run(&env, &["document-retry", "--failed-since", "2026-12-01"]);
+    assert_eq!((code, out.as_str()), (0, "none"), "{err}");
+    let (code, out, _) = run(&env, &["participant-list", "--status", "pending", "--json"]);
+    assert_eq!((code, out.as_str()), (0, "]"), "it is pending: {out}");
+    let (code, _, err) = run(&env, &["participant-remove", &pid]);
+    assert_eq!((code, err.contains("usage:")), (1, true), "without a reason: {err}");
     // The same database, in production: nobody is taken on whose record is empty.
     let mut live = production(&f, &db);
     live.extend(database(&db).into_iter().skip(1));

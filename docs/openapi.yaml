@@ -2217,6 +2217,46 @@ paths:
           $ref: '#/components/responses/Internal'
         '503':
           $ref: '#/components/responses/Unavailable'
+  /v1/partner/clients/{id}/participants/{participant_id}:
+    parameters:
+      - $ref: '#/components/parameters/ClientId'
+      - name: participant_id
+        in: path
+        required: true
+        description: The participant's id (not its identifier).
+        schema:
+          type: string
+          format: uuid
+    delete:
+      tags: [Partner clients]
+      operationId: deleteClientParticipant
+      summary: Remove a client's participant
+      description: >-
+        As `DELETE /v1/participants/{id}` by the client itself, also while it is suspended: `202` when it is being
+        deregistered (its `status` goes `deleting`, then `deleted`, or `delete_failed`), `204` when it was never published.
+      security:
+        - partnerKey: [clients:write]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      responses:
+        '202':
+          $ref: '#/components/responses/Accepted'
+        '204':
+          $ref: '#/components/responses/NoContent'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v1/partner/clients/{id}/participants/{participant_id}/end-user:
     parameters:
       - $ref: '#/components/parameters/ClientId'

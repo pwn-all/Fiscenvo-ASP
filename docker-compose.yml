@@ -27,6 +27,8 @@
 # (docs/DEPLOYMENT.md lists what each needs). Put a TLS terminator in front (docs/OPERATIONS.md).
 #   ASP_PROD_ENV_FILE=/etc/fiscenvo-asp/asp.env ASP_SECRETS_DIR=/etc/fiscenvo-asp/secrets ASP_IMAGE=registry/fiscenvo-asp:2.0.1 \
 #     docker compose --profile prod up -d
+# The operator's commands run beside them with secrets of their own, cli.env and cli/ (docs/OPERATIONS.md, "Operator commands"):
+#   docker compose run --rm prod-cli status   # with the same three variables
 
 x-asp: &asp
   image: fiscenvo-asp:dev
@@ -314,6 +316,18 @@ services:
       - { type: bind, source: "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/worker", target: /run/secrets/asp, read_only: true, bind: { create_host_path: false } }
     deploy: { replicas: 2 }
     depends_on: { prod-migrate: { condition: service_completed_successfully } }
+
+  prod-cli:
+    <<: *asp-prod
+    # Of its own, so that `--profile prod up` does not run it.
+    profiles: ["prod-cli"]
+    command: ["status"]
+    restart: "no"
+    env_file: ["${ASP_PROD_ENV_FILE:-/nonexistent/set-ASP_PROD_ENV_FILE}", "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/cli.env"]
+    volumes:
+      - { type: bind, source: "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/cli", target: /run/secrets/asp, read_only: true, bind: { create_host_path: false } }
+    # Some commands print a key: for the terminal, not for a log.
+    logging: { driver: none }
 
 volumes:
   pgdata:

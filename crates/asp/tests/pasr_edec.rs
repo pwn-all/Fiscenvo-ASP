@@ -1579,9 +1579,17 @@ async fn pasr_backfill_withdraw_give_up_duplicate_digests_and_withdraw_gate() {
     .unwrap();
 
     // (e) Rejected inbound docs of this release, whose sender's access point is gone for good or has refused the MLS: the
-    // operator has ended it as docs/OPERATIONS.md says.
+    // operator has ended it (`mls-end`).
     let doc_e = [mk_hist_inbound("rejected").await, mk_hist_inbound("rejected").await];
+    let mut cfg = (*env.st.cfg).clone();
+    cfg.cluster.mls_deadline = Duration::ZERO;
+    let operator = fiscenvo_asp::AppState::with_pool(cfg, env.st.db.clone()).unwrap();
     for (doc, refused) in doc_e.iter().zip([false, true]) {
+        sqlx::query("UPDATE documents SET mls_required = true, created_at = now() WHERE id = $1")
+            .bind(doc)
+            .execute(&env.st.db)
+            .await
+            .unwrap();
         sqlx::query(
             "INSERT INTO jobs (kind, ref_id, max_attempts, last_error, done_at)
              VALUES ('mls', $1, 1500, 'gone', CASE WHEN $2 THEN now() END)",
@@ -1591,13 +1599,7 @@ async fn pasr_backfill_withdraw_give_up_duplicate_digests_and_withdraw_gate() {
         .execute(&env.st.db)
         .await
         .unwrap();
-        for sql in [
-            "UPDATE documents SET mls_required = true, created_at = now() WHERE id = $1",
-            "WITH ended AS (DELETE FROM jobs WHERE kind = 'mls' AND ref_id = $1 AND done_at IS NULL)
-             UPDATE documents SET mls_required = false WHERE id = $1",
-        ] {
-            assert_eq!(sqlx::query(sql).bind(doc).execute(&env.st.db).await.unwrap().rows_affected(), 1, "{sql}");
-        }
+        fiscenvo_asp::ops::cli(&operator, "mls-end", &[doc.to_string(), "gone for good".into()]).await.unwrap();
     }
 
     common::migrate("pasr_backfill_guards", None).await;

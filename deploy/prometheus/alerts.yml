@@ -15,7 +15,7 @@ groups:
       - alert: AspJobsDead
         expr: max(asp_jobs_dead) > 0
         labels: { severity: page }
-        annotations: { summary: "jobs ran out of attempts (documents failed, webhooks given up): see jobs.last_error" }
+        annotations: { summary: "jobs ran out of attempts in the last 7 days (documents failed, webhooks given up): fiscenvo-asp status names what is still open" }
       - alert: AspQueueStuck
         expr: max(asp_jobs_oldest_ready_seconds) > 300
         for: 5m
@@ -83,6 +83,10 @@ groups:
         expr: max(asp_participants_unpublished) > 0
         labels: { severity: warn }
         annotations: { summary: "the SML's DNS does not name our SMP for registered participants: nobody can send to them (OPERATIONS.md)" }
+      - alert: AspRemovalsOverdue
+        expr: max(asp_participants_removal_overdue) > 0
+        labels: { severity: warn }
+        annotations: { summary: "participants that left are still registered after the working days that their country allows: fiscenvo-asp status (OPERATIONS.md)" }
       - alert: AspEndUsersDue
         expr: max(asp_end_users_due) > 0
         for: 1d

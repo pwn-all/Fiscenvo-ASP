@@ -645,6 +645,11 @@ pub(crate) fn outside_validity(cert: &Cert) -> Option<String> {
     }
 }
 
+/// The ebMS MessageId of our transmission `key`, the same at every attempt.
+pub(crate) fn message_id(st: &AppState, key: (uuid::Uuid, &str)) -> String {
+    format!("{}@{}", uuid::Uuid::new_v5(&key.0, key.1.as_bytes()), st.cfg.message_domain)
+}
+
 /// How long a message of so many bytes may take: HTTP_TIMEOUT_SECS, and what 100 KB/s need for its size (a line across
 /// the world that loses 1 % of its packets). A hung receiver of a big one holds its slot that much longer.
 /// With the default settings 20 MiB fit into the time that `jobs::run_one` gives a job.
@@ -704,7 +709,7 @@ where
         None => (process.clone(), doctype.uri()),
     };
     let meta = UserMessage {
-        message_id: format!("{}@{}", uuid::Uuid::new_v5(&key.0, key.1.as_bytes()), st.cfg.message_domain),
+        message_id: message_id(st, key),
         timestamp: as4::now(),
         conversation_id: uuid::Uuid::new_v4().to_string(),
         from_party: String::new(),
