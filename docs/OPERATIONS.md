@@ -679,7 +679,9 @@ fiscenvo-asp audit-export "$(date -u -d yesterday +%F)" "$(date -u +%F)"
 
 The database refuses to change or delete an entry. Whoever owns the database can get past that, but not unseen: every
 entry is sealed over itself and the entry before it, with a key derived from `ARCHIVE_KEYS`, which the database does not
-have.
+have. That protects what the log holds: somebody who changes its tables or triggers can still have the entries that come
+after that written wrong, or not at all. `\d audit_log` in `psql` shows the triggers: `audit_log_chained`,
+`audit_log_stays` and `audit_log_stays_whole`, and no other.
 
 ```sh
 fiscenvo-asp audit-verify "$(cat head)" > said && sed -n 's/^head //p' said > head       # (the first time without a head)
@@ -710,7 +712,7 @@ head.
 
 **Retention:** with `PURGE_EXPIRED` entries go `RETENTION_YEARS` after they were written, the oldest first, and an entry
 `audit.purge` says up to where; `audit-verify` begins there. Nothing is deleted while the part that is due is not as it
-was written.
+was written, or not that old by the clock of the service.
 
 ## Monitoring
 

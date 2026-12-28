@@ -511,8 +511,9 @@ The seals are in a table of their own, `audit_chain`, to which a trigger adds a 
 itself is never updated (another trigger refuses that), and a node of the release before, which knows nothing of all
 this, writes as it did. What it has written, or somebody by hand, is sealed by the next transaction that seals or by the
 leader's hourly housekeeping, and marked as sealed by another; `audit-verify` names those entries, since nobody can tell
-the two apart. The retention purge takes a piece from the beginning of the chain, once it has checked it, and leaves an
-entry with the last MAC that went: there the check begins from then on.
+the two apart. The retention purge takes a piece from the beginning of the chain, once it has checked it and its age,
+and leaves an entry with the last MAC that went, sealed as documents are: nobody else can say that something is gone
+after its time. There the check begins from then on.
 
 **Sandbox accounts** ([SANDBOX.md](SANDBOX.md), `asp::sandbox`) are client companies with `clients.sandbox`, fixed
 when created (a trigger refuses a change). Their keys start `fasp_test_` and must match the account's kind. Their

@@ -23,6 +23,8 @@ const BATCH: i64 = 1000;
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 /// The findings that `audit-verify` names; it counts the others.
 const NAMED: usize = 50;
+/// As what the purge seals the last entry that it has deleted.
+const PURGED: &str = "audit log purged up to";
 
 // ---- the chain ------------------------------------------------------------------------------------------------------
 
@@ -213,6 +215,8 @@ struct Walk {
     last: i64,
     mac: Vec<u8>,
     entries: i64,
+    /// When the youngest was written.
+    youngest: OffsetDateTime,
     found: Vec<String>,
 }
 
@@ -225,16 +229,19 @@ async fn walk(
     to: i64,
     known: Option<(i64, &str)>,
 ) -> Result<Walk, sqlx::Error> {
-    // The purge says up to where it went, in an entry that has to be in the chain and right as every other.
-    let purged: Option<Value> = sqlx::query_scalar(
-        "SELECT a.detail FROM audit_log a JOIN audit_chain c ON c.entry = a.id
-          WHERE a.action = 'audit.purge' AND c.n IS NOT NULL AND NOT c.late ORDER BY a.id DESC LIMIT 1",
-    )
-    .fetch_optional(&mut *conn)
-    .await?;
-    let purged = purged.and_then(|p| Some((p["up_to"].as_i64()?, unhex(p["mac"].as_str()?)?))).filter(|p| p.0 > 0);
-    let (gone, mut mac) = purged.unwrap_or_else(|| (0, head.beginning()));
-    let (mut last, mut entries, mut found) = (gone, 0, vec![]);
+    // The purge has sealed up to where it went. (That its entry is in the chain would not do: somebody's trigger can add
+    // one to a transaction of ours, and what he deletes would count as gone after its time.)
+    let purges: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT detail->>'sealed' FROM audit_log WHERE action = 'audit.purge'")
+            .fetch_all(&mut *conn)
+            .await?;
+    let said = |sealed: &String| {
+        let last = st.vault.open_string(PURGED, &unhex(sealed)?).ok()?;
+        let (n, mac) = last.split_once(':')?;
+        Some((n.parse().ok()?, unhex(mac)?)).filter(|p: &(i64, _)| p.0 > 0)
+    };
+    let (gone, mut mac) = purges.iter().flatten().filter_map(said).max().unwrap_or_else(|| (0, head.beginning()));
+    let (mut last, mut entries, mut youngest, mut found) = (gone, 0, OffsetDateTime::UNIX_EPOCH, vec![]);
     let mut rows = sqlx::query_as::<_, Sealed>(
         "SELECT c.n, c.key, c.mac, a.id IS NULL AS removed, c.entry AS id, coalesce(a.at, 'epoch') AS at,
                 coalesce(a.actor, '') AS actor, a.partner_id, a.client_id, coalesce(a.action, '') AS action, a.target,
@@ -268,10 +275,10 @@ async fn walk(
         if known.is_some_and(|k| n == k.0 && hex(&sealed) != k.1) {
             found.push(format!("entry {n} is not the one that was there: the log was written anew"));
         }
-        (last, mac) = (n, sealed);
+        (last, mac, youngest) = (n, sealed, youngest.max(entry.at));
         entries += 1;
     }
-    Ok(Walk { first: gone + 1, last, mac, entries, found })
+    Ok(Walk { first: gone + 1, last, mac, entries, youngest, found })
 }
 
 fn unhex(s: &str) -> Option<Vec<u8>> {
@@ -292,7 +299,8 @@ async fn verify(st: &AppState, known: Option<&str>) -> Result<String, String> {
     let mut tx = st.db.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await.map_err(e)?;
     let head: Head =
         sqlx::query_as("SELECT after, since, n, mac FROM audit_head").fetch_one(&mut *tx).await.map_err(e)?;
-    let Walk { first, last, mac, entries, mut found } = walk(&mut tx, st, &head, i64::MAX, known).await.map_err(e)?;
+    let walk = walk(&mut tx, st, &head, i64::MAX, known).await.map_err(e)?;
+    let Walk { first, last, mac, entries, mut found, .. } = walk;
     let end = if head.n == 0 { head.beginning() } else { head.mac };
     if head.n > last {
         found.push(format!("the end was cut off: the log ends with entry {last}, there was an entry {}", head.n));
@@ -359,7 +367,8 @@ async fn verify(st: &AppState, known: Option<&str>) -> Result<String, String> {
 
 /// Deletes the entries that are older than documents are kept, and says up to where in an entry of its own: that is
 /// what `audit-verify` begins with then. The chain stays in one piece, so an old entry stays while a younger one is
-/// before it. Where something is wrong nothing is deleted: it would be the evidence.
+/// before it. Where something is wrong nothing is deleted: it would be the evidence. How old an entry is must be so by
+/// our clock too, give or take a day: the database's may be wrong, or somebody may have made it so.
 /// shortcut: a partner's suspension that is as old counts as the operator's afterwards
 /// (`partner::partner_suspension_stands` reads it from the log); keep it with the client when somebody has one.
 pub(crate) async fn purge(st: &AppState) -> Result<(), sqlx::Error> {
@@ -375,8 +384,14 @@ pub(crate) async fn purge(st: &AppState) -> Result<(), sqlx::Error> {
     .fetch_one(&mut *tx)
     .await?;
     let seen = walk(&mut tx, st, &head, up_to.unwrap_or(0), Some((i64::MAX, ""))).await?;
-    if !seen.found.is_empty() {
-        tracing::error!(found = seen.found.len(), "the audit log is not as it was written: nothing of it is purged");
+    let young = seen.youngest > OffsetDateTime::now_utc() - time::Duration::days(i64::from(days) - 1);
+    if young || !seen.found.is_empty() {
+        let found = seen.found.len();
+        tracing::error!(
+            found,
+            young,
+            "the audit log is not as it was written, or not that old: nothing of it is purged"
+        );
         return Ok(());
     }
     sqlx::query("SELECT set_config('asp.purge', 'audit_log', true)").execute(&mut *tx).await?;
@@ -388,7 +403,8 @@ pub(crate) async fn purge(st: &AppState) -> Result<(), sqlx::Error> {
     if sealed + before == 0 {
         return Ok(());
     }
-    let detail = json!({ "entries": sealed + before, "up_to": seen.last, "mac": hex(&seen.mac) });
+    let gone = st.vault.seal(PURGED, format!("{}:{}", seen.last, hex(&seen.mac)).as_bytes());
+    let detail = json!({ "entries": sealed + before, "up_to": seen.last, "sealed": hex(&gone) });
     audit(&mut tx, "system", None, None, "audit.purge", "", detail).await?;
     commit(tx, st).await
 }
