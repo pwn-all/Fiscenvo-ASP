@@ -5,7 +5,6 @@ use crate::ubl::WS;
 impl Rules<'_> {
     pub fn groups(&mut self) {
         let r = self.root;
-        self.section = "Document references";
         for (group, id) in [
             ("ProjectReference", "ibr-sr-39"),
             ("ReceiptDocumentReference", "ibr-095"),
@@ -19,6 +18,7 @@ impl Rules<'_> {
         self.require("ibr-097", r.groups("InvoicePeriod").count() <= 1);
         self.require("ibr-sr-49", r.path("InvoicePeriod", "DescriptionCode").count() <= 1);
         for b in self.all("BillingReference") {
+            self.at(b);
             if self.legacy || !b.empty() {
                 let id = b.group("InvoiceDocumentReference").has("ID");
                 self.require("ibr-055", id);
@@ -29,6 +29,7 @@ impl Rules<'_> {
         let mut projects = 0;
         // Wherever they are (also in a billing reference); the counts are the document's own.
         for a in self.all("AdditionalDocumentReference") {
+            self.at(a);
             self.require("ibr-052", !a.value("ID").trim_matches(WS).is_empty());
             self.require("ibr-sr-33", a.fields("DocumentDescription").count() <= 1);
             let top = matches!(a.parent().name(), "Invoice" | "CreditNote");
@@ -44,10 +45,10 @@ impl Rules<'_> {
         }
         self.require("ibr-078", objects <= 1);
         self.require("ibr-090", projects <= 1 && r.groups("ProjectReference").count() <= 1);
-        self.section = "Payment terms";
         let mut cards = 0;
         let mut mandates = 0;
         for payment in self.all("PaymentMeans") {
+            self.at(payment);
             if matches!(payment.parent().name(), "Invoice" | "CreditNote") {
                 cards += payment.groups("CardAccount").count();
                 mandates += payment.groups("PaymentMandate").count();
@@ -62,14 +63,15 @@ impl Rules<'_> {
         self.require("ibr-066", cards <= 1);
         self.require("ibr-067", mandates <= 1);
         for t in self.all("PaymentTerms") {
+            self.at(t);
             self.require("ibr-sr-05", t.fields("Note").count() <= 1);
             self.require("ibr-sr-60", t.fields("PaymentMeansID").count() <= 1);
         }
-        self.section = "Delivery";
         self.require("ibr-107", r.groups("Delivery").count() <= 1);
         let mut complete = false;
         let mut domestic = false;
         for d in self.all("Delivery") {
+            self.at(d);
             self.require("ibr-108", d.group("DeliveryParty").path("PartyName", "Name").count() <= 1);
             let a = d.group("DeliveryLocation").group("Address");
             if a.exists() {
@@ -82,15 +84,16 @@ impl Rules<'_> {
             }
         }
         for t in self.all("DeliveryTerms") {
+            self.at(t);
             self.require("ibr-196-ae", t.has("ID"));
         }
         self.require("ibr-142-ae", !self.flags[6] || complete);
         self.require("ibr-152-ae", !self.flags[7] || domestic || complete);
-        self.section = "Invoice period";
         let period = r.group("InvoicePeriod");
         let from = period.value("StartDate");
         let to = period.value("EndDate");
         for p in self.all("InvoicePeriod") {
+            self.at(p);
             if !self.legacy && p.empty() {
                 continue;
             }
@@ -121,12 +124,13 @@ impl Rules<'_> {
             self.item(item);
         }
         for prop in self.all("AdditionalItemProperty") {
+            self.at(prop);
             self.require("ibr-054", prop.has("Name") && prop.has("Value"));
         }
     }
 
     fn line(&mut self, l: Node<'_>, despatched: bool) {
-        self.section = "Line references";
+        self.at(l);
         self.require("ibr-021", !l.value("ID").trim_matches(WS).is_empty());
         self.require("ibr-sr-34", l.fields("Note").count() <= 1);
         self.require("ibr-110", l.groups("InvoicePeriod").count() <= 1);
@@ -164,7 +168,6 @@ impl Rules<'_> {
         }
         self.require("ibr-089", objects <= 1);
         self.require("ibr-sr-68", self.legacy || other <= 1);
-        self.section = "Item description and classification";
         let item = l.group("Item");
         self.require("ibr-025", !item.value("Name").trim_matches(WS).is_empty());
         self.require("ibr-sr-50", item.fields("Description").count() <= 1);
@@ -174,12 +177,13 @@ impl Rules<'_> {
         let standard = item.group("StandardItemIdentification").field("ID");
         self.require("ibr-064", !checked(standard) || standard.attr("schemeID").is_some());
         for code in item.path("CommodityClassification", "ItemClassificationCode") {
+            self.at(code);
             self.require("ibr-065", !checked(code) || code.attr("listID").is_some());
         }
     }
 
     fn item(&mut self, item: Node<'_>) {
-        self.section = "Item description and classification";
+        self.at(item);
         self.require("ibr-125-ae", item.has("Description"));
         let nature = item.path("CommodityClassification", "NatureCode").next().is_some();
         self.require("ibr-166-ae", !item.path("ClassifiedTaxCategory", "ID").any(|id| id.text() == "AE") || nature);

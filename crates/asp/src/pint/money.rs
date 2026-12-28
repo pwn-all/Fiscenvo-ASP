@@ -76,7 +76,6 @@ impl Rules<'_> {
         let root = self.root;
         let totals = root.group("LegalMonetaryTotal");
         let u = self.u;
-        self.section = "Monetary totals";
         for (field, id) in [
             ("LineExtensionAmount", "ibr-012"),
             ("TaxExclusiveAmount", "ibr-013"),
@@ -141,6 +140,7 @@ impl Rules<'_> {
         self.require("ibr-093", !root.group("PrepaidPayment").exists() || totals.has("PrepaidAmount"));
         self.exchange();
         for t in root.groups("TaxTotal") {
+            self.at(t);
             // The 1.0.4 artefacts' credit-note selector does not match UBL TaxTotal, so they check no credit note's
             // VAT amounts. Kept for the decimals (ibr-124); not for ibr-co-14 (EN 16931 BR-CO-14, fixed in 1.0.5):
             // a VAT breakdown that does not add up to the VAT total is refused in every release, on purpose.
@@ -159,7 +159,6 @@ impl Rules<'_> {
     }
 
     fn exchange(&mut self) {
-        self.section = "Tax currency and exchange rate";
         let r = self.root;
         let u = self.u;
         let tc = r.value("TaxCurrencyCode");
@@ -211,7 +210,7 @@ impl Rules<'_> {
     }
 
     fn adjustment(&mut self, a: Node<'_>) {
-        self.section = "Allowances and charges";
+        self.at(a);
         let parent = a.parent();
         let flag = a.value("ChargeIndicator");
         let charge = matches!(flag.trim_matches(WS), "true" | "1");
@@ -252,8 +251,10 @@ impl Rules<'_> {
             self.require(rule("ibr-cl-19", "ibr-cl-20"), valid);
         }
         for cat in a.groups("TaxCategory") {
+            self.at(cat);
             self.require("ibr-sr-61", cat.fields("TaxExemptionReason").count() <= 1);
         }
+        self.at(a);
         if price {
             self.require("ibr-083", flag.trim_matches(WS) == "false");
             if let Some(base) = a.num("BaseAmount") {
@@ -291,13 +292,14 @@ impl Rules<'_> {
             a.path("TaxCategory", "TaxExemptionReasonCode").next().is_some()
         };
         for cat in a.groups("TaxCategory") {
+            self.at(cat);
             self.require(rule("ibr-115-ae", "ibr-114-ae"), cat.value("ID") != "N");
             self.require(rule("ibr-168-ae", "ibr-169-ae"), cat.value("ID") != "E" || reason);
         }
     }
     /// Every price, sub-lines' too.
     pub fn price(&mut self, price: Node<'_>) {
-        self.section = "Line net amount and price";
+        self.at(price);
         let base = price.field("BaseQuantity");
         let line = price.parent();
         let units: Vec<_> =
@@ -307,7 +309,7 @@ impl Rules<'_> {
         self.require("ibr-126-ae", base.exists() && price.path("AllowanceCharge", "BaseAmount").next().is_some());
     }
     pub fn line_amounts(&mut self, l: Node<'_>) {
-        self.section = "Line net amount and price";
+        self.at(l);
         let price = l.group("Price");
         let quantity = if self.invoice { "InvoicedQuantity" } else { "CreditedQuantity" };
         let qty = l.field(quantity);

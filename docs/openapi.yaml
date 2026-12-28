@@ -300,8 +300,10 @@ paths:
           endpoint that the authority has for such a buyer (or, for a self-billed import in Oman, seller), with which the sale is
           only reported. A receiver whose entry on Peppol cannot be used is `422 receiver_unreachable`. When the network does
           not answer within seconds the document is accepted, and sent once it does.
-        * A refused document is stored as `rejected` and answered `422` with its `errors`. It is kept 30 days for
-          troubleshooting; it is no tax record.
+        * A refused document is stored as `rejected` and answered `422` with its `errors`: what is wrong, and where. It is kept
+          30 days for troubleshooting; it is no tax record.
+        * `warnings` in the answer refuse nothing: what the rules only advise, and what the next release of them will refuse, with
+          its day. They are not stored: a repeat of the request and `GET /v1/documents/{id}` do not have them.
         * A JSON document (`application/json`) is read strictly, its amounts and totals are calculated as PINT AE
           defines them, and the UBL written from it goes through the same steps. One that cannot become UBL is
           `422 invalid_document` and nothing is stored. Its stored errors also name the JSON field (`path`).
@@ -369,6 +371,7 @@ paths:
                 acknowledged_at: null
                 created_at: '2026-12-16T10:00:00.123456Z'
                 updated_at: '2026-12-16T10:00:00.123456Z'
+                warnings: []
         '200':
           description: >-
             A repeat with the same `Idempotency-Key` and body: the document the first request stored, in its current
@@ -418,7 +421,9 @@ paths:
                   value:
                     id: 7a1e2b3c-4d5e-4f60-8a1b-2c3d4e5f6a7b
                     status: rejected
-                    message: 'Rejected: Monetary totals failed PINT AE rule ibr-co-15'
+                    message: >-
+                      Rejected: The total with VAT is wrong: cbc:TaxInclusiveAmount (IBT-112) must be cbc:TaxExclusiveAmount
+                      (IBT-109) plus the VAT total (IBT-110)
                     direction: outbound
                     state: rejected
                     fta_state: not_required
@@ -433,10 +438,16 @@ paths:
                     errors:
                       - rule: ibr-co-15
                         severity: fatal
-                        message: Monetary totals failed PINT AE rule ibr-co-15
+                        message: >-
+                          The total with VAT is wrong: cbc:TaxInclusiveAmount (IBT-112) must be cbc:TaxExclusiveAmount
+                          (IBT-109) plus the VAT total (IBT-110)
+                        xpath: /Invoice/cac:LegalMonetaryTotal/cbc:TaxInclusiveAmount
+                        line: 71
+                        link: https://docs.peppol.eu/poac/ae/v1.0.5/pint-ae/trn-invoice/rule/ibr-co-15/
                     acknowledged_at: null
                     created_at: '2026-12-16T10:00:00.123456Z'
                     updated_at: '2026-12-16T10:00:00.123456Z'
+                    warnings: []
                 invalid_json:
                   summary: A JSON document that cannot become UBL (nothing stored)
                   value:
@@ -893,13 +904,23 @@ paths:
         number stays free. Whether this company may send as the seller is not checked (that depends on its
         participants, at submission), nor what MyInvois asks for (`asp-myinvois-…`), nor whether the receiver can be reached
         (`receiver_not_on_peppol`, `receiver_unreachable`; `GET /v1/lookup` tells). `200` either way; `errors` are
-        what a submission gets in its `422`. For a
+        what a submission gets in its `422`, and `warnings` refuse nothing. For a
         JSON document the answer adds `ubl` (the UBL written from it, or `null`) and `totals` (ours, or `null`).
       security:
         - clientKey: [documents:write]
         - sandboxKey: [documents:write]
       parameters:
         - $ref: '#/components/parameters/traceparent'
+        - name: on
+          in: query
+          description: >-
+            Checks as on this day instead of today: the official rules change on the day on which OpenPeppol makes a release
+            mandatory, and the next one is there before. PINT AE has none that is still to come. `400` where the operator has a
+            validation service of its own, which knows the rules of today only.
+          schema:
+            type: string
+            format: date
+          example: '2027-02-22'
       requestBody:
         $ref: '#/components/requestBodies/Document'
       responses:
@@ -928,6 +949,27 @@ paths:
                     receiver: '0235:1007654321'
                     document_type: 'peppol-doctype-wildcard::urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:peppol:pint:billing-1@ae-1::2.1'
                     errors: []
+                    warnings: []
+                soon_refused:
+                  summary: A UBL document that is valid today, and that the next release refuses
+                  value:
+                    valid: true
+                    pint_version: null
+                    kind: invoice
+                    number: '2027-0117'
+                    uuid: null
+                    issue_date: '2027-01-15'
+                    sender: '0106:12345678'
+                    receiver: '9914:ATU12345675'
+                    document_type: 'busdox-docid-qns::urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:cen.eu:en16931:2017#compliant#urn:fdc:peppol.eu:2017:poacc:billing:3.0::2.1'
+                    errors: []
+                    warnings:
+                      - rule: PEPPOL-COMMON-R054
+                        severity: warning
+                        message: 'Release 3.1.0, mandatory from 2027-02-22, refuses this: …'
+                        xpath: /Invoice/cac:AccountingSupplierParty/cac:Party/cac:PartyLegalEntity/cbc:CompanyID
+                        line: 34
+                        mandatory_from: '2027-02-22'
                 refused_json:
                   summary: A JSON document that cannot become UBL
                   value:
@@ -939,6 +981,7 @@ paths:
                         message: totals.amount_due is 1050.01, but it is 1050.00
                         path: totals.amount_due
                         expected: '1050.00'
+                    warnings: []
                     ubl: null
                     totals: null
         '400':
@@ -3449,7 +3492,8 @@ components:
             $ref: '#/components/schemas/Problem'
     Problem:
       type: object
-      description: One reason a document is refused.
+      description: >-
+        One thing that is wrong with a document: in `errors` it is refused for it, in `warnings` it is not.
       required: [rule, severity, message]
       properties:
         rule:
@@ -3460,9 +3504,25 @@ components:
             `json-syntax`, `json-schema`, `json-value` or `json-total` (docs/JSON-INVOICES.md, "Errors").
         severity:
           type: string
-          const: fatal
+          description: '`fatal` in `errors`, `warning` in `warnings`.'
+          enum: [fatal, warning]
         message:
           type: string
+          description: >-
+            What is wrong. For PINT AE also what to write instead, with the UBL element and the number of its business term (IBT,
+            IBG or BTAE).
+        xpath:
+          type: string
+          description: >-
+            UBL documents only: the element the rule is about, with the names as your document writes them
+            (`/Invoice/cac:InvoiceLine[3]/cac:Item`; `[3]` is the third of that name), or the one that lacks something. The same
+            mistake in many places is named once, at the first. Absent when the rule is about no one place.
+        line:
+          type: integer
+          minimum: 1
+          description: >-
+            UBL documents only: the line of your document on which that element begins, or on which the XML cannot be read
+            (`asp-xml`).
         path:
           type: string
           description: >-
@@ -3471,6 +3531,16 @@ components:
         expected:
           type: string
           description: '`json-total` only: the value we calculated.'
+        link:
+          type: string
+          format: uri
+          description: 'PINT AE rules only: the page on which OpenPeppol publishes the rule.'
+        mandatory_from:
+          type: string
+          format: date
+          description: >-
+            In `warnings` only: the day on which the release of the rules is mandatory that refuses the document for this. It is
+            past for a document that satisfies only the PINT AE release before the current one.
     State:
       type: string
       description: >-
@@ -3561,6 +3631,11 @@ components:
           description: Why it was refused; empty otherwise.
           items:
             $ref: '#/components/schemas/Problem'
+        warnings:
+          type: array
+          description: In the answer to the submission that stored the document only. What refuses nothing.
+          items:
+            $ref: '#/components/schemas/Problem'
         acknowledged_at:
           type: [string, 'null']
           format: date-time
@@ -3634,7 +3709,7 @@ components:
           description: The `id` of the last item; `null` on an empty page.
     Validation:
       type: object
-      required: [valid, pint_version, errors]
+      required: [valid, pint_version, errors, warnings]
       properties:
         valid:
           type: boolean
@@ -3659,6 +3734,13 @@ components:
           type: string
         errors:
           type: array
+          items:
+            $ref: '#/components/schemas/Problem'
+        warnings:
+          type: array
+          description: >-
+            What refuses nothing: what the rules only advise, and what another release of them refuses than the one the document
+            satisfies (with `mandatory_from`). At most 100, those of the next release first.
           items:
             $ref: '#/components/schemas/Problem'
         ubl:

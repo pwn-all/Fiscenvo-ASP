@@ -101,23 +101,27 @@ curl -sS https://api.example.ae/v1/documents -H "Authorization: Bearer $ASP_KEY"
   Document to corner 5); follow `status`: `submitted` → `accepted` (delivered to the buyer's access point, signed
   receipt kept) → `delivered` (the buyer's access point confirmed with an MLS); `fta_state` → `reported` →
   `accepted`.
-* `422`: refused by validation; nothing was sent or reported; fix the document using `errors[].rule` (official
-  PINT AE rule ids where they apply).
+* `422`: refused by validation; nothing was sent or reported. Each of `errors` says what is wrong and what to write instead
+  (`message`), where in your document (`xpath`, `line`) and by which rule (`rule`, the official id, and `link`, its page).
 * `409`: this UUID or number was already submitted (or the key was used for another document).
 * `503`: try again later with the same `Idempotency-Key` (nothing was stored, or the service is busy).
 * Network error or timeout: retry with the same `Idempotency-Key`; you get the first answer, never a second invoice.
 
 To check a document without submitting it (while building your export, or in a test suite), `POST` it to
-`/v1/validate`: the same verdict and rule ids, nothing stored. To check a buyer first,
+`/v1/validate`: the same verdict, nothing stored. To check a buyer first,
 `GET /v1/lookup?participant=0235:1007654321` says whether it can receive PINT AE over Peppol and which document
 types it registered.
+
+Log `warnings` of both calls and look at them: they refuse nothing today, but one with a `mandatory_from` names the day
+from which the next release of the rules refuses such a document. `/v1/validate?on=2027-02-22` checks as on that day, so
+that your test suite can be green before it ([API.md](API.md#what-is-wrong-and-what-will-be)).
 
 Buyers that are not on Peppol (the MoF's predefined endpoints `0235:9900000097/98/99`: deemed supply, buyer outside
 the system, export) are reported to the FTA only, and the document becomes `delivered` once reported.
 
 **Without a UBL writer**, send our JSON document instead (`Content-Type: application/json`, same calls, same
 answers): we calculate the amounts and totals and write the PINT AE UBL, which is what is sent, reported and kept.
-Errors name the JSON field (`lines[2].vat.category`). Step by step, every field, the calculation and examples:
+Errors name the JSON field (`path`: `lines[2].vat.category`). Step by step, every field, the calculation and examples:
 [JSON-INVOICES.md](JSON-INVOICES.md).
 
 Fiscenvo does all of this with its generic `http` ASP connector: endpoint `https://api.example.ae/v1`, the API key,

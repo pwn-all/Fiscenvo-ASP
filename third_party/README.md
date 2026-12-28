@@ -16,6 +16,9 @@ transformation may take:
   document costs no walk over all lines;
 * `transform_compact` keeps no text of its result, which the observer has read.
 
+And one function that is not of XSLT: `source-offset(node)`, the byte of the document's text at which the element begins. With
+it a finding names its place without a walk over the siblings before it (`asp::rules`, `with_offsets`).
+
 Tests, examples and the lints but `unsafe_code = "forbid"` were left out. To see the difference:
 `curl -sSL https://static.crates.io/crates/einvoice-xdm/einvoice-xdm-0.4.0.crate | tar xz`, then `diff -r` against that.
 

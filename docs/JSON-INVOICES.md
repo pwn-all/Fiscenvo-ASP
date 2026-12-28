@@ -595,18 +595,23 @@ A JSON document that cannot become UBL is refused with `422` and **nothing is st
 ```
 
 A document whose UBL the PINT AE rules refuse is stored as rejected, exactly as the same UBL sent as XML (`422`,
-`status` `rejected`, kept 30 days); each error also names the field:
+`status` `rejected`, kept 30 days); each error names the field:
 
 ```json
 {"id": "…", "status": "rejected", "state": "rejected", "pint_version": null,
  "errors": [{"rule": "ibr-167-ae", "severity": "fatal", "path": "lines[0].vat.exemption_reason_code",
-             "message": "Line VAT category and extension failed PINT AE rule ibr-167-ae"}], …}
+             "message": "An exempt line has no exemption reason: add cbc:TaxExemptionReasonCode (IBT-186) to its cac:ClassifiedTaxCategory, like DL8.46.1 for financial services",
+             "link": "https://docs.peppol.eu/poac/ae/v1.0.5/pint-ae/trn-invoice/rule/ibr-167-ae/"}], …}
 ```
+
+`message` names the UBL element that we write for your field, with the number of its business term, which most
+[fields](#fields) have too. `link` is the official page of the rule.
 
 `path` names the field the rule is about: the first element of an array that raises it (`lines[21].unit_code`),
 or the object when the fix is to add something to it (`seller.address`). `[*]` means some element we could not
 single out (documents over 512 KiB are not searched; on a large document the search may stop early). A rule that concerns no field of the JSON has no `path`.
-`POST /v1/validate` answers `200` with the same `errors`, `valid: false`, and the UBL when there is one.
+`POST /v1/validate` answers `200` with the same `errors`, `valid: false`, and the UBL when there is one. `warnings` in both answers
+refuse nothing ([API.md](API.md#what-is-wrong-and-what-will-be)).
 
 | `rule` | Meaning | Fix |
 | ------ | ------- | --- |

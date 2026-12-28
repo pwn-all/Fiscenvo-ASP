@@ -134,7 +134,7 @@ struct Record {
     end: u32,
     /// The range of the text of a text node, comment, processing instruction or
     /// attribute in the document's text space (see [`Document::own_text`]): start and
-    /// length.
+    /// length. For an element of a parsed document, where its tag begins, and 0.
     text_start: u32,
     text_len: u32,
 }
@@ -1077,6 +1077,16 @@ impl Node {
         }
     }
 
+    /// Where an element of a parsed document begins in its text, in bytes: found without
+    /// a walk, unlike [`Node::generate_id`]. 0 for any other node.
+    #[must_use]
+    pub fn source_offset(&self) -> u32 {
+        match self.kind() {
+            NodeKind::Element => self.doc.record(self.index).text_start,
+            _ => 0,
+        }
+    }
+
     /// The typed value of the node in an untyped tree: `xs:untypedAtomic`, except for
     /// comments and processing instructions, whose typed value is an `xs:string`.
     #[must_use]
@@ -1940,6 +1950,8 @@ impl<'a> Pass<'a> for Fill<'a> {
     fn start(&mut self, start: einvoice_xml::StartElement<'_, 'a>) -> Result<(), DocumentError> {
         let id = self.names.id(&mut self.builder, start.name())?;
         self.builder.open_element(id)?;
+        let element = self.builder.top() as usize;
+        self.builder.records[element].text_start = to_u32(start.range().start)?;
         let declarations = start.namespace_declarations();
         if declarations.len() > 0 {
             let bindings: Arc<[NamespaceBinding]> = declarations

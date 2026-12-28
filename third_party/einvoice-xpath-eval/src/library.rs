@@ -194,7 +194,8 @@ impl<'a> Run<'a> {
             | Builtin::DocumentUri
             | Builtin::Root
             | Builtin::BaseUri
-            | Builtin::GenerateId => self.node_function(function, args, ctx),
+            | Builtin::GenerateId
+            | Builtin::SourceOffset => self.node_function(function, args, ctx),
             Builtin::Id => Ok(from_vec(self.id(args, ctx)?)),
             Builtin::ElementAvailable | Builtin::FunctionAvailable => match data {
                 CallData::Available(answer) => Ok(boolean(*answer)),
@@ -599,6 +600,7 @@ impl<'a> Run<'a> {
                 None => empty(),
             },
             Builtin::GenerateId => string(node.map(|n| n.generate_id()).unwrap_or_default()),
+            Builtin::SourceOffset => string(node.map_or(0, |n| n.source_offset()).to_string()),
             _ => match node {
                 None => empty(),
                 Some(n) if n.document().has_xml_base() => {

@@ -30,7 +30,6 @@ impl Rules<'_> {
         let root = self.root;
         let seller = root.group("AccountingSupplierParty").group("Party");
         let buyer = root.group("AccountingCustomerParty").group("Party");
-        self.section = "Seller identification";
         self.require(
             "ibr-134-ae",
             self.scope
@@ -46,7 +45,6 @@ impl Rules<'_> {
                 .count()
                 <= 1,
         );
-        self.section = "Buyer identification";
         self.require("ibr-136-ae", !self.scope || buyer.path("PartyLegalEntity", "CompanyID").next().is_some());
         self.party(seller, true);
         self.party(buyer, false);
@@ -54,6 +52,7 @@ impl Rules<'_> {
         self.payee(root.group("PayeeParty"), seller);
         if !self.legacy {
             for id in root.group("SellerSupplierParty").group("Party").path("PartyIdentification", "ID") {
+                self.at(id);
                 self.require("ibr-132-ae", trn(&id.text()));
             }
         }
@@ -62,24 +61,26 @@ impl Rules<'_> {
             let ae = p.group("PostalAddress").group("Country").value("IdentificationCode") == "AE";
             for tax in p.groups("PartyTaxScheme").filter(|t| ae && t.vat()) {
                 for id in tax.fields("CompanyID") {
+                    self.at(id);
                     self.require("ibr-132-ae", trn(&id.text()));
                 }
             }
         }
         // 1.0.5 leaves out the tax representative's.
         for tax in self.all("PartyTaxScheme") {
+            self.at(tax);
             self.require("ibr-sr-57", tax.has("CompanyID") || !self.legacy && tax.within("TaxRepresentativeParty"));
         }
         let has_tin = seller.path("PartyTaxScheme", "CompanyID").any(|id| tin(id.text().trim_matches(WS)));
         if !has_tin {
             for id in self.all("TaxScheme") {
+                self.at(id);
                 self.require("ibr-133-ae", !id.has("ID") || id.value("ID") == "VAT");
             }
         }
     }
 
     fn party(&mut self, p: Node<'_>, seller: bool) {
-        self.section = if seller { "Seller" } else { "Buyer" };
         let rule = |s, b| if seller { s } else { b };
         let legal = p.groups("PartyLegalEntity");
         let registrations: Vec<_> = p.path("PartyLegalEntity", "RegistrationName").collect();
@@ -120,6 +121,7 @@ impl Rules<'_> {
         let authority = companies.iter().any(|id| id.attr("schemeAgencyName").is_some());
         let mut allowed = false;
         for id in &companies {
+            self.at(*id);
             let agency = id.attr("schemeAgencyID");
             allowed |=
                 matches!(agency, Some("TL" | "EID" | "PAS" | "CD")) || (!seller && self.legacy && agency == Some("CL"));
@@ -133,6 +135,7 @@ impl Rules<'_> {
         let taxes = p.path("PartyTaxScheme", "CompanyID").count();
         if seller {
             for id in p.groups("PartyTaxScheme").filter(|t| !t.vat()).flat_map(|t| t.fields("CompanyID")) {
+                self.at(id);
                 self.require("ibr-148-ae", tin(&id.text()));
             }
         }
@@ -193,7 +196,6 @@ impl Rules<'_> {
         if !p.exists() || (!self.legacy && p.empty()) {
             return;
         }
-        self.section = "Tax representative";
         self.require("ibr-018", p.path("PartyName", "Name").any(|n| !n.text().trim_matches(WS).is_empty()));
         self.require("ibr-sr-22", p.path("PartyName", "Name").count() <= 1);
         let count = p.path("PartyTaxScheme", "CompanyID").count();
@@ -211,6 +213,7 @@ impl Rules<'_> {
         }
         if !self.legacy && a.group("Country").value("IdentificationCode") == "AE" {
             for id in p.groups("PartyTaxScheme").filter(|t| t.vat()).flat_map(|t| t.fields("CompanyID")) {
+                self.at(id);
                 self.require("ibr-132-ae", trn(&id.text()));
             }
         }
@@ -219,7 +222,6 @@ impl Rules<'_> {
         if !p.exists() || (!self.legacy && p.empty()) {
             return;
         }
-        self.section = "Payee";
         let names: Vec<_> = p.path("PartyName", "Name").map(Node::text).collect();
         let legal = seller.group("PartyLegalEntity").value("RegistrationName");
         let same_name = names.contains(&legal);

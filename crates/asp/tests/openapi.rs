@@ -523,8 +523,12 @@ async fn real_answers_and_webhooks_match_the_document() {
     json_doc["totals"]["amount_due"] = json!("1050.00");
     let (code, v) = a.call(&env, M::POST, "/v1/validate", Some(&ka), Body::Json(json_doc)).await;
     assert_eq!((code, &v["valid"], v["ubl"].is_string()), (200, &json!(true), true), "{v}");
-    let (code, v) = a.call(&env, M::POST, "/v1/validate", Some(&ka), xml(invoice(5))).await;
+    let (code, v) = a.call(&env, M::POST, "/v1/validate?on=2027-02-22", Some(&ka), xml(invoice(5))).await;
     assert_eq!((code, &v["valid"]), (200, &json!(true)), "{v}");
+    assert_eq!(a.call(&env, M::POST, "/v1/validate?on=soon", Some(&ka), xml(invoice(5))).await.0, 400);
+    let legacy = xml(fixture("credit-note-legacy-only-1.0.4.xml"));
+    let (code, v) = a.call(&env, M::POST, "/v1/validate", Some(&ka), legacy).await;
+    assert_eq!((code, v["warnings"][0]["mandatory_from"].is_string()), (200, true), "{v}");
     assert_eq!(a.call(&env, M::POST, "/v1/documents", Some(&ka), Body::Raw("text/plain", "x".into())).await.0, 415);
     let read_only = env.key(env.client("Read Only", &["documents:read"]).await.0, &["documents:read"]).await;
     assert_eq!(a.call(&env, M::POST, "/v1/documents", Some(&read_only), xml(invoice(6))).await.0, 403);

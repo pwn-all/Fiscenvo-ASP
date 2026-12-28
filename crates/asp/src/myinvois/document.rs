@@ -433,7 +433,7 @@ fn cents(v: Decimal) -> Decimal {
 /// The unsigned MyInvois document of a valid PINT MY document sent for the taxpayer `tax_id` (`TIN` or `TIN:ROB`), or what
 /// it lacks. `now` stands in for an issue time the document does not have.
 pub fn build(xml: &str, tax_id: &str, hints: &Hints, now: OffsetDateTime) -> Result<String, Vec<Violation>> {
-    let unreadable = |e: peppol::xml::XmlError| vec![Violation { rule: "xml".into(), severity: "fatal", message: e.0 }];
+    let unreadable = |e: peppol::xml::XmlError| vec![crate::ubl::fatal("xml", e.0)];
     let source = Document::parse(xml).map_err(unreadable)?;
     let d = At(&source, source.root);
     let m = Mapping {

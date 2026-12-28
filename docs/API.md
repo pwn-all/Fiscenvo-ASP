@@ -112,6 +112,35 @@ under another UUID: an ERP that exports an invoice again after a timeout must no
 the UAE there is one exception: a document that the receiver's access point refused with an MLS `RE` (`state` `failed`)
 is corrected under the same number, and the new one takes its place (what some countries ask for beside is below).
 
+### What is wrong, and what will be
+
+A refused document has `errors`, one for each rule that it breaks:
+
+```json
+{"rule": "ibr-co-15", "severity": "fatal",
+ "message": "The total with VAT is wrong: cbc:TaxInclusiveAmount (IBT-112) must be cbc:TaxExclusiveAmount (IBT-109) plus the VAT total (IBT-110)",
+ "xpath": "/Invoice/cac:LegalMonetaryTotal/cbc:TaxInclusiveAmount", "line": 71,
+ "link": "https://docs.peppol.eu/poac/ae/v1.0.5/pint-ae/trn-invoice/rule/ibr-co-15/"}
+```
+
+* `message` says for PINT AE what is wrong and what to write instead, in our words, with the UBL element and the number
+  of the business term. The rules of another specification come with their publisher's text.
+* `xpath` and `line` lead to the element in the UBL that you sent, or to the one that lacks something. The same mistake in
+  many places is named once, at the first. An error in a JSON document has `path` instead, your own field.
+* `link` is the page on which OpenPeppol publishes a PINT AE rule.
+
+`warnings` have the same form and refuse nothing. They are in the answers of `POST /v1/documents` and
+`POST /v1/validate` only, 100 at most; nothing keeps them. There are two kinds:
+
+* what the rules of a specification only advise;
+* with a day in `mandatory_from`: what another release of the rules refuses than the one that the document satisfies.
+  OpenPeppol makes a new release mandatory on a fixed day (Peppol BIS Billing 3.1.0 on 22 February 2027). A document that
+  passes is tried with the next release at once, so you hear weeks before that day what to change. One of more than about
+  a thousand lines is not: a warning says so, and how to ask. A PINT AE document that satisfies only the release before
+  the current one hears why the current one refuses it.
+
+To try a document with rules that are not in force yet, name a day: `POST /v1/validate?on=2027-02-22`.
+
 ### A document that does not arrive
 
 In the UAE, Oman and Slovakia the report to the tax authority goes out beside the document, so it must not be left standing for a

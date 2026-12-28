@@ -2,13 +2,14 @@
 //! PINT AE and instead of `rules` for the other specifications, at `VALIDATOR_URL` (docs/ARCHITECTURE.md, "Validation"). Contract: `POST` the XML to
 //! `VALIDATOR_URL?pint=<version>` (the PINT AE release whose artefacts to run, `asp::pint::VERSIONS`; a service
 //! that ignores it runs its own), answer `200` with `{"errors":[{"rule":"…","severity":"fatal","message":"…"}]}`
-//! (empty when valid). A document of another specification goes to `VALIDATOR_URL?customization=<CustomizationID>`,
-//! and the answer names it (`"customization"`): a service that did not run its artefacts gives no verdict.
+//! (empty when valid; one with the severity `warning` refuses nothing). A document of another specification goes to
+//! `VALIDATOR_URL?customization=<CustomizationID>`, and the answer names it (`"customization"`): a service that did not
+//! run its artefacts gives no verdict.
 
 use serde::Deserialize;
 
 use crate::AppState;
-use crate::ubl::Violation;
+use crate::ubl::{Found, Violation, fatal};
 
 #[derive(Deserialize)]
 struct Item {
@@ -33,27 +34,22 @@ struct Named {
 const MAX_ANSWER: usize = 4 * 1024 * 1024;
 
 /// The service's verdict for the current PINT AE version (see [`official_for`]).
-pub async fn official(st: &AppState, url: &str, xml: &str) -> Result<Vec<Violation>, String> {
+pub async fn official(st: &AppState, url: &str, xml: &str) -> Result<Found, String> {
     official_for(st, url, xml, crate::pint::CURRENT).await
 }
 
 /// The service's verdict under PINT AE `version`, or why there is none (transport, status, answer): the caller
 /// retries, never rejects.
-pub async fn official_for(st: &AppState, url: &str, xml: &str, version: &str) -> Result<Vec<Violation>, String> {
+pub async fn official_for(st: &AppState, url: &str, xml: &str, version: &str) -> Result<Found, String> {
     ask(&st.local_http, url, xml, ("pint", version)).await
 }
 
 /// The service's verdict under another specification than PINT AE, named by its CustomizationID.
-pub async fn official_customization(st: &AppState, url: &str, xml: &str, id: &str) -> Result<Vec<Violation>, String> {
+pub async fn official_customization(st: &AppState, url: &str, xml: &str, id: &str) -> Result<Found, String> {
     ask(&st.local_http, url, xml, ("customization", id)).await
 }
 
-async fn ask(
-    http: &reqwest::Client,
-    url: &str,
-    xml: &str,
-    (kind, rules): (&str, &str),
-) -> Result<Vec<Violation>, String> {
+async fn ask(http: &reqwest::Client, url: &str, xml: &str, (kind, rules): (&str, &str)) -> Result<Found, String> {
     let mut target = reqwest::Url::parse(url).map_err(|_| "VALIDATOR_URL is not a URL".to_string())?;
     target.query_pairs_mut().append_pair(kind, rules);
     let res = http
@@ -73,15 +69,18 @@ async fn ask(
     if other && !serde_json::from_slice::<Named>(&body).is_ok_and(|n| n.customization == rules) {
         return Err(format!("the answer does not say it checked {rules}"));
     }
-    Ok(a.errors
-        .into_iter()
-        .filter(|i| match i.severity.to_ascii_lowercase().as_str() {
+    let mut found = Found::default();
+    for i in a.errors {
+        let v = Violation { message: i.message, ..fatal(&i.rule, "") };
+        match i.severity.to_ascii_lowercase().as_str() {
+            "warning" | "warn" => found.warnings.push(Violation { severity: "warning", ..v }),
+            "information" | "info" => {}
             // Our own rules do not back these up: an unknown severity refuses.
-            severity if other => !matches!(severity, "warning" | "warn" | "information" | "info"),
-            _ => i.severity.is_empty() || i.severity == "fatal" || i.severity == "error",
-        })
-        .map(|i| Violation { rule: i.rule, severity: "fatal", message: i.message })
-        .collect())
+            _ if other || matches!(i.severity.as_str(), "" | "fatal" | "error") => found.errors.push(v),
+            _ => {}
+        }
+    }
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -112,8 +111,10 @@ mod tests {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/validate", l.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let rules = |found: &[super::Violation]| found.iter().map(|v| (v.rule.clone(), v.severity)).collect::<Vec<_>>();
         let found = super::ask(&reqwest::Client::new(), &url, "<Invoice/>", ("pint", "1.0.4")).await.unwrap();
-        assert_eq!(found.iter().map(|v| v.rule.as_str()).collect::<Vec<_>>(), ["ibr-185-ae"], "warnings dropped");
+        assert_eq!(rules(&found.errors), [("ibr-185-ae".to_string(), "fatal")]);
+        assert_eq!(rules(&found.warnings), [("w".to_string(), "warning")]);
         assert!(
             super::ask(&reqwest::Client::new(), &format!("{url}x"), "<Invoice/>", ("pint", "1.0.5")).await.is_err()
         );
@@ -129,7 +130,8 @@ mod tests {
             (("customization", "urn:x"), &["fatal", "error", "", "FATAL", "new"]),
         ] {
             let found = super::ask(&reqwest::Client::new(), &severities, "<Invoice/>", asked).await.unwrap();
-            assert_eq!(found.iter().map(|v| v.rule.as_str()).collect::<Vec<_>>(), refuse, "{asked:?}");
+            assert_eq!(found.errors.iter().map(|v| v.rule.as_str()).collect::<Vec<_>>(), refuse, "{asked:?}");
+            assert_eq!(found.warnings.iter().map(|v| v.rule.as_str()).collect::<Vec<_>>(), ["warning", "WARN"]);
         }
     }
 }

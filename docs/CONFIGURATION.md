@@ -183,13 +183,15 @@ participants of several countries. Give every service the same values.
   and stores them in the database, where every replica finds them. Without internet access, import the files yourself:
   `fiscenvo-asp rules-import phive-rules-peppol-5.1.4.jar`; the error of `migrate` names the one it misses. `asp-api`, `asp-ap` and
   `serve` do not start without them. Each specification changes to its next release on the day OpenPeppol makes it mandatory
-  (`asp::rules`). How the rules were checked: [ARCHITECTURE.md](ARCHITECTURE.md), "Validation".
+  (`asp::rules`). Until then the answer to a document that passes says what that release will refuse
+  ([API.md](API.md#what-is-wrong-and-what-will-be)). How the rules were checked: [ARCHITECTURE.md](ARCHITECTURE.md), "Validation".
 * **A validation service of your own** (`VALIDATOR_URL`, optional) takes the place of the rules in the process: a document
   goes to `VALIDATOR_URL?customization=<CustomizationID, percent-encoded>`, the service answers `200` with
   `{"customization":"<the same CustomizationID>","errors":[…]}`. Any other status, or an answer without the same
   `customization`, counts as an outage (`503`, the sender retries): rules that were not run accept nothing. An error
-  refuses the document unless its `severity` is `warning`, `warn`, `information` or `info`. It checks PINT AE documents
-  too (`?pint=…`, above).
+  refuses the document unless its `severity` is `warning` or `warn`, which the client gets as a warning, or `information` or
+  `info`, which nobody gets. It checks PINT AE documents too (`?pint=…`, above). It is never asked about another day than today:
+  clients hear nothing of a next release, and `POST /v1/validate?on=` is refused (`400`).
 * **Participants.** `POST /v1/participants` takes an identifier of any scheme participants register under (Peppol
   code list 9.8), with `country` and `specifications` where they differ from your country and its preset. A number that
   breaks its scheme's rule (length, check digits) is refused; whether it is the claimant's, the operator verifies as for
