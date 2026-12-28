@@ -791,6 +791,11 @@ where
         tokio::task::spawn_blocking(move || (as4::read_response(&ct, &body, &sent, &receiver_cert), body))
             .await
             .map_err(|e| PostError::Send(SendError::Transient(e.to_string())))?;
+    // A signed refusal: the receiver registered this MessageId without keeping the message, so a later EBMS:4001 about it
+    // means "refused" (`jobs::duplicate`). Recorded before anything else, whatever becomes of the job.
+    if matches!(&read, Ok(Response::Error { code, signed: true, .. }) if code != "EBMS:4001") {
+        keep_refusal(st, key).await;
+    }
     // EBMS:0102 proves the receiver cannot decrypt with the cached certificate: drop the cached SMP answer. An
     // unreadable or unsigned answer may mean a rotated certificate or a broken front end during an outage: mark
     // the cache stale so the next attempt asks the SMP again, yet still serves the cached answer if the SMP is
@@ -830,11 +835,6 @@ where
         Ok(Response::Error { code, detail, signed }) => {
             crate::metrics::inc(&st.metrics.as4_send_failed);
             let m = format!("receiving AP refused the message: {code} {detail}");
-            // A signed refusal: the receiver registered this MessageId without keeping the message, so a later
-            // EBMS:4001 about it means "refused" (`jobs::duplicate`). Recorded now, whatever becomes of the job.
-            if signed {
-                keep_refusal(st, key).await;
-            }
             // Only a signed refusal of this very message is final, and only when sending again cannot help and
             // we have not already recorded a verified signed Receipt for this transmission.
             Err(PostError::Send(if !signed {

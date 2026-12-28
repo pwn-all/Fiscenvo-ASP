@@ -745,7 +745,7 @@ pub async fn request_cancel(st: &AppState, client: Uuid, id: Uuid, reason: &str)
         // `pipeline::cancel` has done it and its answer was lost, or the receiver's refusal was enough.
         (None, true, sender) if crate::corner5::of(&sender).is_some() => {
             return Err(ApiError::conflict(
-                "nothing is left to cancel: it did not reach its receiver, and any report of it is taken back (its fta_state)",
+                "nothing is left to cancel: it was cancelled or refused before; its events and its fta_state say what became of its report",
             ));
         }
         _ => {

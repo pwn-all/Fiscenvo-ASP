@@ -527,14 +527,16 @@ async fn on_mls(
                     !about_document && !about_withdraw && tdd_instance_id.as_deref() == Some(m.reference.as_str());
                 let mut about_superseded_tdd =
                     !about_document && !about_withdraw && !about_current_tdd && attempt_row.is_some();
-                // An attempt at the present report that corner 5 had not answered. It was sent again as it was, so its answer to
-                // the first one is an answer to it; of a withdrawal only a positive one, as the second may be answered otherwise.
-                let mut withdrawn_before = false;
-                let present = |a: &&(_, _, _, Option<String>, i32)| a.4 == tdd_report_no && a.3.is_none();
-                if about_superseded_tdd && let Some((_, kind, ..)) = attempt_row.as_ref().filter(present) {
+                // An earlier attempt at the present report, or at its withdrawal, that corner 5 had not answered, so that another
+                // one followed. That it has this one settles both. That it has refused it does not: the later one has an answer
+                // of its own to come, unless it repeats this one and has not gone out yet.
+                let accepted = m.code != mls::Code::Rejected;
+                let mut earlier_withdrawal = false;
+                let unanswered = |a: &&(_, _, _, Option<String>, i32)| a.4 == tdd_report_no && a.3.is_none();
+                if about_superseded_tdd && let Some((_, kind, ..)) = attempt_row.as_ref().filter(unanswered) {
                     if kind == "W" {
-                        withdrawn_before = m.code != mls::Code::Rejected && cur_fta != "withdrawn";
-                    } else if tdd_kind.as_ref() == Some(kind) {
+                        earlier_withdrawal = true;
+                    } else if accepted || tdd_kind.as_ref() == Some(kind) && tdd_peer_ap.is_none() {
                         (about_current_tdd, about_superseded_tdd) = (true, false);
                     }
                 }
@@ -634,10 +636,16 @@ async fn on_mls(
                             "Conflicting C5 {detail} for Tax Data Document attempt ignored (first authenticated verdict was MLS {prev_code})"
                         );
                         pipeline::record_event_in(&mut tx, st, id, "note", Some(&note)).await.map_err(db)?;
-                    } else if withdrawn_before {
-                        pipeline::transition_in(&mut tx, st, id, None, Some("withdrawn"), Some(&detail))
-                            .await
-                            .map_err(db)?;
+                    } else if earlier_withdrawal {
+                        if accepted && cur_fta != "withdrawn" {
+                            pipeline::transition_in(&mut tx, st, id, None, Some("withdrawn"), Some(&detail))
+                                .await
+                                .map_err(db)?;
+                        } else {
+                            let note = format!("Late C5 {detail} for an earlier attempt at the withdrawal");
+                            pipeline::record_event_in(&mut tx, st, id, "note", Some(&note)).await.map_err(db)?;
+                        }
+                        // Perhaps the last answer that was missing.
                         pipeline::arrived_after_all_in(&mut tx, st, id).await.map_err(db)?;
                     } else if about_withdraw {
                         match m.code {
@@ -740,18 +748,27 @@ async fn on_mls(
                             let note = format!("Late C5 {detail} for superseded Tax Data Document attempt ignored");
                             pipeline::record_event_in(&mut tx, st, id, "note", Some(&note)).await.map_err(db)?;
                         } else if about_current_tdd {
-                            let fta = match m.code {
-                                mls::Code::Accepted | mls::Code::AcknowledgedOnly => Some("accepted"),
-                                mls::Code::Rejected => Some("rejected"),
-                            };
-                            pipeline::transition_in(&mut tx, st, id, None, fta, Some(&detail)).await.map_err(db)?;
+                            let fta = if accepted { "accepted" } else { "rejected" };
+                            if accepted && cur_fta == "rejected" {
+                                // It has refused another attempt at the same report, as a duplicate of this one perhaps.
+                                sqlx::query(
+                                    "UPDATE documents SET fta_state = 'reported', fta_mls_rejected = false WHERE id = $1",
+                                )
+                                .bind(id)
+                                .execute(&mut *tx)
+                                .await
+                                .map_err(db)?;
+                            }
+                            pipeline::transition_in(&mut tx, st, id, None, Some(fta), Some(&detail))
+                                .await
+                                .map_err(db)?;
                             // It has the report, also when a repeat was refused before this answer (`jobs::still_owed`).
                             sqlx::query("UPDATE documents SET tdd_dispatched_at = coalesce(tdd_dispatched_at, now()) WHERE id = $1")
                                 .bind(id)
                                 .execute(&mut *tx)
                                 .await
                                 .map_err(db)?;
-                            if m.code == mls::Code::Rejected {
+                            if !accepted {
                                 sqlx::query(
                                     "UPDATE documents SET fta_mls_rejected = true WHERE id = $1 AND fta_state = 'rejected'",
                                 )

@@ -39,6 +39,8 @@ pub struct FakePeer {
     /// The confirmation corner 5 gives each Tax Data Document: MLS AP (accepted, the default), RE (rejected), or
     /// none at all.
     pub verdict: Arc<Mutex<Option<Code>>>,
+    /// What it has decided about each of them, by its SBDH instance id.
+    pub verdicts: Arc<Mutex<std::collections::HashMap<String, Code>>>,
     /// Confirmations in flight at once (an access point paces what it sends; a burst of hundreds would only be
     /// shed by the receiver and retried).
     pub sending: Arc<tokio::sync::Semaphore>,
@@ -57,6 +59,7 @@ impl FakePeer {
             refuse: Default::default(),
             confirm_to,
             verdict: Arc::new(Mutex::new(Some(Code::Accepted))),
+            verdicts: Default::default(),
             http: reqwest::Client::new(),
             sending: Arc::new(tokio::sync::Semaphore::new(16)),
         }
@@ -167,6 +170,7 @@ async fn receive(State(p): State<FakePeer>, headers: HeaderMap, body: Bytes) -> 
         if let (Some(target), Some(code), Ok((h, _))) = (p.confirm_to.clone(), verdict, sbdh::parse(&sbd))
             && h.document_type.value.contains("TaxData")
         {
+            p.verdicts.lock().expect("lock").insert(h.instance_id.clone(), code);
             tokio::spawn(confirm(p.clone(), target, h, code));
         }
     }

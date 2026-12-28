@@ -536,6 +536,7 @@ The SMP's Secret in step 4, then the restart:
 kubectl -n fiscenvo-asp create secret tls asp-peppol-smp --cert=smp-new.pem --key=smp-new.key --dry-run=client -o yaml \
   | kubectl -n fiscenvo-asp replace -f -
 kubectl -n fiscenvo-asp rollout restart deployment/asp-worker deployment/asp-smp
+finished asp-worker asp-smp   # as defined below: a worker with the old certificate would be refused what you repeat in step 5
 ```
 
 The access point's Secret holds both pairs, so that a pod which starts at any moment finds the two that belong together:
@@ -779,7 +780,7 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   without one, the list of service providers on peppol.org. Once they say that it works again, `UPDATE jobs SET run_at = now()
   WHERE kind = 'mls' AND ref_id = '<document id>' AND done_at IS NULL` sends the message at once; one that was refused goes out
   again with `fiscenvo-asp document-retry <document id>`. When they say that the access point is gone for good, or do not want the
-  message, end it, and the alerts with it:
+  message, end it, and these two alerts with it (one that was refused stays in `asp_jobs_dead` for a week):
 
   ```sql
   WITH ended AS (DELETE FROM jobs WHERE kind = 'mls' AND ref_id = '<document id>' AND done_at IS NULL)

@@ -520,8 +520,8 @@ async fn upgrading_from_2_0_0_gives_what_still_waits_the_time_until_it_arrives()
     let db = need_db!(empty_db("svc_upgrade_2_0_0").await);
     migrate("svc_upgrade_2_0_0", Some(45)).await;
     sqlx::query(
-        "INSERT INTO jobs (kind, ref_id, max_attempts, done_at)
-         SELECT kind, gen_random_uuid(), attempts, done
+        "INSERT INTO jobs (kind, ref_id, max_attempts, done_at, attempts)
+         SELECT kind, gen_random_uuid(), attempts, done, CASE kind WHEN 'mls' THEN 3 ELSE 0 END
            FROM (VALUES ('send', 22), ('mls', 22), ('clear', 40), ('iras', 40), ('report', 40), ('report_withdraw', 40))
                 k (kind, attempts), (VALUES (now()), (NULL)) d (done)",
     )
@@ -536,6 +536,9 @@ async fn upgrading_from_2_0_0_gives_what_still_waits_the_time_until_it_arrives()
     let now = [JOB_CLEAR, JOB_IRAS, JOB_MLS, JOB_REPORT, JOB_REPORT_WITHDRAW, JOB_SEND];
     assert_eq!(budgets(true).await, now.map(|(kind, attempts)| (kind.to_string(), attempts)));
     assert!(budgets(false).await.iter().all(|(_, attempts)| *attempts <= 40), "what is over stays as it was");
+    // One that was tried before is not taken for new: its day is counted from when it was queued.
+    let tried = "SELECT array_agg(kind) FROM jobs WHERE first_attempt_at = created_at";
+    assert_eq!(sqlx::query_scalar::<_, Vec<String>>(tried).fetch_one(&db).await.unwrap(), ["mls"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

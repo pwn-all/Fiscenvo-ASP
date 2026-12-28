@@ -253,7 +253,7 @@ pub async fn migrate_with(pool: &PgPool, target: Option<i64>, wait: std::time::D
         None => MIGRATOR.run(&mut *conn).await,
     };
     let ran = match ran {
-        Ok(()) if target.is_none_or(|v| v >= 32) => backfill_pasr_batched(&mut conn).await,
+        Ok(()) if target.is_none_or(|v| v >= 46) => backfill_pasr_batched(&mut conn).await,
         Ok(()) => Ok(()),
         Err(x) => Err(e(&x)),
     };
@@ -499,13 +499,16 @@ async fn backfill_pasr_batched(conn: &mut sqlx::PgConnection) -> Result<(), Stri
              ON CONFLICT DO NOTHING",
         ),
         (
+            // (The first attempt was a moment after a job was queued, as far as anybody knows.)
             "attempts of what is tried until it arrives (pipeline::JOB_MLS, JOB_REPORT, JOB_REPORT_WITHDRAW, JOB_IRAS)",
             "WITH batch AS (
                  SELECT id FROM jobs
                   WHERE done_at IS NULL AND kind IN ('mls', 'report', 'report_withdraw', 'iras') AND max_attempts < 1500
                   LIMIT 5000
              )
-             UPDATE jobs j SET max_attempts = 1500 FROM batch WHERE j.id = batch.id",
+             UPDATE jobs j SET max_attempts = 1500,
+                    first_attempt_at = CASE WHEN attempts + woken > 0 THEN coalesce(first_attempt_at, created_at) END
+               FROM batch WHERE j.id = batch.id",
         ),
     ];
     for &(name, sql) in BATCHES {
