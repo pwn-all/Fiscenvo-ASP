@@ -633,3 +633,15 @@ async fn what_a_sandbox_company_tried_out_goes_when_its_documents_do() {
     assert_eq!(known(&idle).await, (json!({}), 0, 9));
     assert_eq!(known(&busy).await, (json!({ "legal_name": "Falcon", "agreement_date": "2026-12-01" }), 1, 7));
 }
+
+/// A scrape has some seconds: a worker still tells what it knows by itself when the database's host has vanished.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scrape_waits_once_for_a_database_that_does_not_answer() {
+    let (env, f) = need_db!(setup_faulty("eu_scrape", |_| ()).await);
+    f.db.set(fault::Fault::Hang);
+    let asked = std::time::Instant::now();
+    let text = env.http.get(format!("{}/metrics", f.ops)).send().await.unwrap().text().await.unwrap();
+    // (3 s: the wait for a connection of `common::pool_through`.)
+    let waited = asked.elapsed();
+    assert!(waited < std::time::Duration::from_secs(6) && text.contains("asp_service_info"), "{waited:?}");
+}

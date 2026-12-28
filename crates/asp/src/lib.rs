@@ -825,6 +825,8 @@ async fn metrics_text(State(st): State<AppState>) -> impl IntoResponse {
     } else {
         None
     };
+    // (A database that does not answer is waited for once.)
+    let answers = queue.is_some();
     let mut out = st.metrics.render(st.service.name(), queue);
     let mut certs = vec![("ap", &st.ap_cert)];
     if let Some(s) = &st.smp {
@@ -836,9 +838,7 @@ async fn metrics_text(State(st): State<AppState>) -> impl IntoResponse {
     let partners: Vec<(String, &Cert)> = st.cfg.edelivery.iter().flat_map(|p| p.certs()).collect();
     certs.extend(partners.iter().map(|(which, cert)| (which.as_str(), *cert)));
     metrics::render_certificates(&certs, &mut out);
-    if st.service.runs_jobs()
-        && let Ok(end_users) = end_user::to_do(&st).await
-    {
+    if answers && let Ok(end_users) = end_user::to_do(&st).await {
         metrics::render_end_users(end_users, &mut out);
     }
     out.push_str(&format!(
