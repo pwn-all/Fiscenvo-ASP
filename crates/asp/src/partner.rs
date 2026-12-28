@@ -1106,7 +1106,7 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String], actor: &str) -> Resu
             format!(
                 "{name}\tproduction={prod}\tdisabled={disabled}\tgrants={}\twebhook={}",
                 scopes.join(","),
-                hook.unwrap_or_default()
+                hook.as_deref().map(crate::webhooks::host).unwrap_or_default()
             )
         }
         ("partner-set", [id, what, value]) => {
@@ -1189,9 +1189,10 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String], actor: &str) -> Resu
             return crate::audit::list(st, "partner", partner, rest.first()).await;
         }
         ("participant-pending", []) => {
-            let rows: Vec<(Uuid, String, String, Uuid, String, Option<Uuid>, Option<Vec<u8>>, time::OffsetDateTime, String, Vec<String>, Option<String>, Vec<String>, bool)> =
+            let rows: Vec<(Uuid, String, String, Uuid, String, Option<Uuid>, Option<Vec<u8>>, time::OffsetDateTime, String, Vec<String>, Option<String>, Vec<String>, bool, Option<i64>)> =
                 sqlx::query_as(
-                    "SELECT p.id, p.value, p.name, c.id, c.name, c.partner_id, p.evidence, p.created_at, p.country, p.specifications, p.tax_id, p.end_user_items, p.directory
+                    "SELECT p.id, p.value, p.name, c.id, c.name, c.partner_id, p.evidence, p.created_at, p.country, p.specifications, p.tax_id, p.end_user_items, p.directory,
+                            (SELECT max(n) FROM end_user_history h WHERE h.participant_id = p.id AND h.event = 'record')
                        FROM participants p JOIN clients c ON c.id = p.client_id
                       WHERE p.status = 'unverified' ORDER BY p.created_at, p.id",
                 )
@@ -1199,7 +1200,7 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String], actor: &str) -> Resu
                 .await
                 .map_err(e)?;
             rows.iter()
-                .map(|(id, value, name, client, client_name, partner, evidence, at, country, specifications, tax_id, items, directory)| {
+                .map(|(id, value, name, client, client_name, partner, evidence, at, country, specifications, tax_id, items, directory, record)| {
                     let evidence = evidence
                         .as_ref()
                         .and_then(|b| st.vault.open_string(&format!("participant:{id}:evidence"), b).ok())
@@ -1211,7 +1212,7 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String], actor: &str) -> Resu
                         "{id}\t{value}\t{name}\tclient {client} ({client_name})\tpartner {partner}\t{}\tevidence {evidence}\t{country}\t{}{tax_id}{directory}\t{}",
                         crate::rfc3339(*at),
                         specifications.join(","),
-                        crate::end_user::lacks(items)
+                        crate::end_user::lacks(*record, items)
                     )
                 })
                 .collect::<Vec<_>>()

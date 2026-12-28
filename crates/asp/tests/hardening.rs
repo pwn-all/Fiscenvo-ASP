@@ -349,6 +349,56 @@ fn only_a_ci_run_that_passed_lets_a_release_go_on() {
     }
 }
 
+/// The daily check of the audit log as docs/OPERATIONS.md has it, on Kubernetes with the function `asp` from there:
+/// whether it went well, and which head is kept then, when the pod's log is this ("!": it cannot be read).
+fn daily_check(log: &str, succeeded: &str) -> (bool, String) {
+    let runbook = read("docs/OPERATIONS.md");
+    let block = |with: &str| {
+        let blocks = runbook.split("```sh\n").skip(1).map(|b| b.split("```").next().unwrap());
+        blocks.filter(|b| b.contains(with)).map(str::to_string).next().unwrap()
+    };
+    let cluster = r#"
+        jq() { cat > /dev/null; }
+        kubectl() {
+          case "$*" in
+            *' create -f -') cat > /dev/null ;;
+            *' logs '*) [ "$LOG" != '!' ] && printf %b "$LOG" ;;
+            *.status.conditions*) echo Complete ;;
+            *.status.succeeded*) printf %s "$SUCCEEDED" ;;
+          esac
+        }"#;
+    let check = block("audit-verify \"$(cat head)\"").replace("fiscenvo-asp ", "asp ");
+    let dir = std::env::temp_dir().join(format!("asp-daily-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("head"), "7:00\n").unwrap();
+    let run = std::process::Command::new("bash")
+        .args(["-c", &[cluster, &block("--from=cronjob/asp-operator"), &check].join("\n")])
+        .envs([("LOG", log), ("SUCCEEDED", succeeded)])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let head = std::fs::read_to_string(dir.join("head")).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    (run.status.success(), head)
+}
+
+/// Whoever compares the next day's log with no head does not notice that its end was cut off.
+#[test]
+fn the_daily_check_of_the_audit_log_never_loses_the_head_that_was_kept() {
+    let kept = |head: &str| format!("{head}\n");
+    assert_eq!(
+        daily_check("8 entries, every one there and as it was written\\nhead 8:ab\\n", "1"),
+        (true, kept("8:ab"))
+    );
+    for (what, log, succeeded) in [
+        ("something was found", "removed: entry 3 (id 3)\\nhead 8:ab\\n", ""),
+        ("the log of the pod cannot be read", "!", "1"),
+        ("it is empty", "", "1"),
+    ] {
+        assert_eq!(daily_check(log, succeeded), (false, kept("7:00")), "{what}");
+    }
+}
+
 #[test]
 fn a_release_is_signed_attested_and_verified_before_it_is_public() {
     let (_, jobs) = release_workflow();

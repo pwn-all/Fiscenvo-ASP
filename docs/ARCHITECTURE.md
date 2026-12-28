@@ -511,8 +511,9 @@ webhooks, `webhook_events.partner_id`) tells it about keys, suspensions, partici
 behind a participant (OpenPeppol Internal Regulations Part II, §3.3.1). `end_user_history` has a sealed row for every version of the
 record and every check of it, the last version is the record; `participants` has in clear only the names of the items that are
 there, the last check and when the next is due, so lists and gauges open nothing. In production `end_user::check_in` stands in the
-transaction that takes somebody on (`participant-verify`, `participant-migrate-in`): it refuses an incomplete record, and a check
-that names no source. A change sets the check due and touches neither the status nor the network; those who were there before the
+transaction that takes somebody on (`participant-verify`, `participant-migrate-in`), with the participant locked: it refuses an
+incomplete record, a check that names no source, and one of another version of the record than the last (`end_user_history.n`), which
+nobody would have looked at. A change sets the check due and touches neither the status nor the network; those who were there before the
 register are due without ever having been checked.
 
 **The audit log** ([OPERATIONS.md](OPERATIONS.md#who-did-what), `asp::audit`) has an entry for each change by an
@@ -525,13 +526,14 @@ and it is held for two statements and the COMMIT, never during a call to somebod
 five seconds has changed nothing (`503`), and has nothing locked any more. A change takes about a millisecond longer for
 that (0.6 and 1.7 ms, median), and the whole cluster makes some 360 of them in a second, one after the other
 (`audit::sealed_changes_a_second`, PostgreSQL 18 on the same 8 vCPUs, busy with other work); 200 000 entries are checked
-in less than a second. Submitting, receiving and reporting documents writes no entry.
+in less than a second. Submitting, receiving, acknowledging and reporting documents writes no entry.
 
 The seals are in a table of their own, `audit_chain`, to which a trigger adds a row for each entry. So `audit_log`
 itself is never updated (another trigger refuses that), and a node of the release before, which knows nothing of all
 this, writes as it did. What it has written, or somebody by hand, is sealed by the next transaction that seals or by the
 leader's hourly housekeeping, and marked as sealed by another; `audit-verify` names those entries, since nobody can tell
-the two apart. The retention purge takes a piece from the beginning of the chain, once it has checked it and its age,
+the two apart. (A third trigger keeps of a webhook's address the host only: that release wrote all of it, and what comes after the
+host may be a secret.) The retention purge takes a piece from the beginning of the chain, once it has checked it and its age,
 and leaves an entry with the last MAC that went, sealed as documents are: nobody else can say that something is gone
 after its time. There the check begins from then on.
 

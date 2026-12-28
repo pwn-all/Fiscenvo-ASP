@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::jobs::open_job;
 use crate::partner::audit;
-use crate::pipeline::{self, JOB_MLS};
+use crate::pipeline::{self, JOB_MLS, Only};
 use crate::{AppState, deadlines, end_user, metrics, national_smp, peppol_reporting, transport};
 
 pub const CLI_USAGE: &str = "
@@ -23,7 +23,7 @@ pub const CLI_USAGE: &str = "
   fiscenvo-asp document-find <number | UUID | SBDH instance id | AS4 message id | participant>
   fiscenvo-asp document-show <document-id>   (its way in time order, its messages with their ids, its jobs with the last error and the next attempt)
   fiscenvo-asp document-retry --failed-since <YYYY-MM-DD | RFC 3339 time> [--receiver <participant | access point>] [--yes]   (counts what was given up; with --yes sends it again)
-  fiscenvo-asp document-retry --reports-unanswered [--confirm-c5-missing] [--yes]   (the same with reports that corner 5 has not answered, once it says that it does not have them)
+  fiscenvo-asp document-retry --reports-unanswered [--until <time> --confirm-c5-missing --yes]   (counts the reports that corner 5 has not answered, and prints the command that sends them again, once it says that it does not have them)
   fiscenvo-asp mls-list [access point]   (our status messages that their access point does not take)
   fiscenvo-asp mls-send <document-id | access point>  |  mls-end <document-id | access point> <reason>   (now, or never; the client can read the reason)
   fiscenvo-asp client-list  |  client-show <client-id>
@@ -498,19 +498,20 @@ async fn overdue(st: &AppState) -> Result<Part, String> {
     })
 }
 
-/// Reports and withdrawals that a tax authority has refused, and nobody has mended (`asp_fta_reports_refused`). Of one that a
-/// corrected document has replaced nobody has to think any more.
+/// Reports and withdrawals that a tax authority has refused, and nobody has mended (`asp_fta_reports_refused`). Of one
+/// that a corrected document has replaced nobody has to think any more; and a sale that IRAS has refused is its
+/// seller's to correct there, not ours (docs/API.md, "Singapore: IRAS afterwards").
 async fn refused(st: &AppState) -> Result<Part, String> {
     let rows: Vec<Value> = sqlx::query_scalar(concat!(
         "SELECT to_jsonb(t) || jsonb_build_object('example', ids[1]) FROM (
            SELECT count(*) AS refused, CASE WHEN tdd_withdraw_mls_rejected THEN 'withdrawal of a report' ELSE 'report' END AS what,
                   CASE split_part(CASE direction WHEN 'outbound' THEN sender ELSE receiver END, ':', 1)
-                       WHEN '0235' THEN 'FTA' WHEN '0248' THEN 'OTA' WHEN '0195' THEN 'IRAS'
-                       WHEN '0245' THEN 'Slovak Financial Administration' END AS who, ",
+                       WHEN '0235' THEN 'FTA' WHEN '0248' THEN 'OTA' WHEN '0245' THEN 'Slovak Financial Administration' END AS who, ",
         utc!("min(updated_at)"),
         " AS since, (array_agg(id ORDER BY created_at))[1:100] AS ids
              FROM documents
-            WHERE fta_state = 'rejected' AND NOT sandbox AND NOT (direction = 'outbound' AND state = 'rejected')
+            WHERE fta_state = 'rejected' AND NOT sandbox
+              AND NOT (direction = 'outbound' AND (state = 'rejected' OR starts_with(sender, '0195:')))
             GROUP BY 2, 3 ORDER BY refused DESC, what, who) t"
     ))
     .fetch_all(&st.db)
@@ -659,22 +660,28 @@ async fn end_users(st: &AppState) -> Result<Part, String> {
 /// Documents that one answer lists, the newest first.
 const LISTED: i64 = 100;
 
-/// The documents that anybody may mean by `$1` (`$2`: as a UUID, `$3`: it is a participant's identifier), by the indexes
-/// that there are: those of a client, of a sender or of an access point are asked for each of them.
+/// The documents that anybody may mean by `$1` (`$2`: as a UUID, `$3`: it is a participant's identifier), by the
+/// indexes that there are: those of a client, of a sender or of an access point are asked for each of them. (An access
+/// point that has sent us a status message need not have sent a document.)
 const FIND: &str = "
     WITH RECURSIVE peers(ap) AS (
         (SELECT peer_ap FROM documents WHERE direction = 'inbound' ORDER BY peer_ap LIMIT 1)
       UNION ALL
         SELECT (SELECT peer_ap FROM documents WHERE direction = 'inbound' AND peer_ap > ap ORDER BY peer_ap LIMIT 1) FROM peers WHERE ap IS NOT NULL
+    ), senders(ap) AS (
+        (SELECT peer_ap FROM as4_received ORDER BY peer_ap LIMIT 1)
+      UNION ALL
+        SELECT (SELECT peer_ap FROM as4_received WHERE peer_ap > ap ORDER BY peer_ap LIMIT 1) FROM senders WHERE ap IS NOT NULL
     )
     SELECT id FROM documents WHERE id = $2
     UNION SELECT id FROM documents WHERE sbdh_instance_id = $1 AND direction = 'outbound'
     UNION SELECT d.id FROM peers JOIN documents d ON d.peer_ap = ap AND d.sbdh_instance_id = $1 AND d.direction = 'inbound'
-    UNION SELECT r.document_id FROM peers JOIN as4_received r ON r.peer_ap = ap AND r.message_id = $1 WHERE r.document_id IS NOT NULL
+    UNION SELECT r.document_id FROM senders JOIN as4_received r ON r.peer_ap = ap AND r.message_id = $1 WHERE r.document_id IS NOT NULL
     UNION SELECT document_id FROM tdd_attempts WHERE instance_id = $1
     UNION SELECT document_id FROM clearances WHERE authority_id = $1
     UNION SELECT d.id FROM clients c JOIN documents d ON d.client_id = c.id AND d.direction = 'outbound' AND d.state <> 'rejected'
                                                    AND d.doc_uuid IN ($1, lower($1), upper($1))
+    UNION SELECT id FROM documents WHERE direction = 'inbound' AND doc_uuid IN ($1, lower($1), upper($1))
     UNION SELECT d.id FROM clients c JOIN documents d ON d.client_id = c.id AND d.direction = 'inbound' AND d.number = $1
     UNION SELECT d.id FROM (SELECT DISTINCT lower(value) AS sender FROM participants) p CROSS JOIN (VALUES ('invoice'), ('credit_note')) k(kind)
                       JOIN documents d ON lower(d.sender) = p.sender AND d.kind = k.kind AND d.number = $1 AND d.direction = 'outbound'
@@ -836,25 +843,47 @@ struct Candidate {
 
 const NOT_AGAIN: &str = "nothing to send again: it is on its way already, has arrived, or was cancelled";
 
-/// `document-retry` for a selection: what there is and, with `--yes`, each of them as if by itself. Whoever stops it in the
-/// middle repeats the command: what is queued is no longer in the selection. For one document that is named: at once.
+/// The value of an option that is a time.
+fn moment(option: &str, value: &str) -> Result<OffsetDateTime, String> {
+    let rfc3339 = &time::format_description::well_known::Rfc3339;
+    let at = crate::archive::date(value).ok().or_else(|| OffsetDateTime::parse(value, rfc3339).ok());
+    at.ok_or_else(|| format!("{option} is a day (YYYY-MM-DD, from midnight UTC) or an RFC 3339 time"))
+}
+
+/// `document-retry` for a selection: what there is and, with `--yes`, of each of them what was selected and nothing
+/// else ([`pipeline::Only`]). Whoever stops it in the middle repeats the command: what is queued is no longer in the
+/// selection. For one document that is named: at once.
 async fn retry(st: &AppState, mut args: Vec<String>, json: bool, actor: &str) -> Result<Option<String>, String> {
     let (since, receiver) = (option(&mut args, "--failed-since")?, option(&mut args, "--receiver")?);
     let (unanswered, confirmed) = (flag(&mut args, "--reports-unanswered"), flag(&mut args, "--confirm-c5-missing"));
-    let yes = flag(&mut args, "--yes");
+    let (until, yes) = (option(&mut args, "--until")?, flag(&mut args, "--yes"));
+    let mut by = None;
     let (selection, candidates) = match (&since, unanswered, &args[..]) {
-        (Some(since), false, []) if !confirmed => {
-            let at = crate::archive::date(since)
-                .ok()
-                .or_else(|| OffsetDateTime::parse(since, &time::format_description::well_known::Rfc3339).ok());
-            let at = at.ok_or("--failed-since is a day (YYYY-MM-DD, from midnight UTC) or an RFC 3339 time")?;
+        (Some(since), false, []) if !confirmed && until.is_none() => {
+            let at = moment("--failed-since", since)?;
             let of = receiver.as_ref().map(|r| format!(" for {r}")).unwrap_or_default();
             (format!("given up since {since}{of}"), given_up_since(st, at, receiver.as_deref()).await?)
         }
         (None, true, []) if receiver.is_none() => {
-            ("reports without an answer from corner 5".to_string(), unanswered_reports(st).await?)
+            // Corner 5 was asked about what was overdue when somebody counted, not about what is by now. (By the clock
+            // of the database, as the times of the reports.)
+            let now = "SELECT date_trunc('second', now())";
+            let now: OffsetDateTime = sqlx::query_scalar(now).fetch_one(&st.db).await.map_err(text)?;
+            let at = match until {
+                Some(until) => moment("--until", &until)?,
+                None if !confirmed => now,
+                None => return Err(
+                    "--confirm-c5-missing wants --until <time> here: without either this command counts what is overdue, and prints the time".into(),
+                ),
+            };
+            if at > now {
+                return Err("--until is the time of a count: it cannot be still to come".into());
+            }
+            by = Some(at);
+            let selection = format!("reports without an answer from corner 5 by {}", second(at));
+            (selection, unanswered_reports(st, at).await?)
         }
-        (None, false, [id]) if receiver.is_none() => {
+        (None, false, [id]) if receiver.is_none() && until.is_none() => {
             let id = Uuid::parse_str(id).map_err(|_| "document id is a UUID")?;
             let one = Candidate { id, what: String::new(), who: String::new(), reason: None, left_out: None };
             (id.to_string(), vec![one])
@@ -871,18 +900,23 @@ async fn retry(st: &AppState, mut args: Vec<String>, json: bool, actor: &str) ->
         let mut rows: Vec<Value> = groups
             .into_iter()
             .map(|((left_out, what, who, reason), n)| {
-                json!({ "documents": n, "what": what, "who": who, "reason": some(reason), "left_out": some(left_out) })
+                let mut row = json!({ "documents": n, "what": what, "who": who, "reason": some(reason), "left_out": some(left_out) });
+                if let Some(by) = by {
+                    row["until"] = json!(second(by));
+                }
+                row
             })
             .collect();
         rows.sort_by_key(|r| (r["left_out"].is_string(), std::cmp::Reverse(r["documents"].as_i64())));
         if json || rows.is_empty() {
             return Ok(Some(listing(json, rows, "")));
         }
-        let next = match unanswered && !confirmed {
-            true => {
-                "Ask corner 5 first. Those that it does not have go again with --confirm-c5-missing --yes: repeat this command with both."
-            }
-            false => "Nothing is queued yet: repeat the command with --yes.",
+        let next = match by {
+            Some(by) => format!(
+                "Ask corner 5 first. Once it says that it does not have them, send them again with\n  fiscenvo-asp document-retry --reports-unanswered --until {} --confirm-c5-missing --yes",
+                second(by)
+            ),
+            None => "Nothing is queued yet: repeat the command with --yes.".into(),
         };
         let rows = table(&rows, "documents what who reason left_out");
         return Ok(Some(format!("{} documents, {selection}\n{rows}\n{next}", candidates.len())));
@@ -896,9 +930,12 @@ async fn retry(st: &AppState, mut args: Vec<String>, json: bool, actor: &str) ->
     let (mut queued, mut left_out) = (vec![], vec![]);
     for batch in candidates.chunks(500) {
         for c in batch {
+            // (Of the one that is named by itself, whatever there is.)
+            let kinds: Vec<&str> = c.what.split(',').collect();
+            let only = args.is_empty().then(|| by.map_or(Only::GivenUp(&kinds), Only::Unanswered));
             let why = match &c.left_out {
                 Some(why) => why.clone(),
-                None => match pipeline::retry_with(st, c.id, confirmed, actor).await {
+                None => match pipeline::retry_only(st, c.id, confirmed, only, actor).await {
                     Ok(done) if !done.queued.is_empty() => {
                         queued.push(json!({ "document": c.id, "jobs": done.queued }));
                         continue;
@@ -935,12 +972,14 @@ async fn retry(st: &AppState, mut args: Vec<String>, json: bool, actor: &str) ->
 }
 
 /// The documents about which something was given up since then, as far back as finished jobs are kept
-/// (`RETENTION_OPERATIONAL_DAYS`), and not repeated.
+/// (`RETENTION_OPERATIONAL_DAYS`), and not repeated. Of what was given up about one, what is settled counts only if all
+/// of it is.
 async fn given_up_since(st: &AppState, since: OffsetDateTime, of: Option<&str>) -> Result<Vec<Candidate>, String> {
     sqlx::query_as(concat!(
         "SELECT id, string_agg(DISTINCT kind, ',') AS what, min(who) AS who, (array_agg(last_error ORDER BY done_at DESC))[1] AS reason,
-                CASE WHEN bool_and(settled IS NOT NULL) THEN min(settled) END AS left_out
-           FROM (SELECT d.id, j.kind, j.last_error, j.done_at, coalesce(j.waits_for, d.peer_ap, d.receiver) AS who, ",
+                min(settled) AS left_out
+           FROM (SELECT *, bool_and(settled IS NOT NULL) OVER (PARTITION BY id) AS nothing_open
+                   FROM (SELECT d.id, j.kind, j.last_error, j.done_at, coalesce(j.waits_for, d.peer_ap, d.receiver) AS who, ",
         settled!(),
         " AS settled
                    FROM ",
@@ -950,8 +989,8 @@ async fn given_up_since(st: &AppState, since: OffsetDateTime, of: Option<&str>) 
                     AND ($2::text IS NULL OR lower(d.receiver) = lower($2) OR d.peer_ap = $2 OR j.waits_for = 'ap:' || $2)
                     AND NOT ",
         repeated!(),
-        ") given_up
-          GROUP BY id ORDER BY id"
+        ") given_up) of_each
+          WHERE settled IS NULL OR nothing_open GROUP BY id ORDER BY id"
     ))
     .bind(since)
     .bind(of)
@@ -960,19 +999,22 @@ async fn given_up_since(st: &AppState, since: OffsetDateTime, of: Option<&str>) 
     .map_err(text)
 }
 
-/// The reports that corner 5 should have answered by now. An Omani one is never sent again without an answer.
-async fn unanswered_reports(st: &AppState) -> Result<Vec<Candidate>, String> {
+/// The reports that corner 5 should have answered `by` then, and has not. An Omani one is never sent again without an
+/// answer.
+async fn unanswered_reports(st: &AppState, by: OffsetDateTime) -> Result<Vec<Candidate>, String> {
     sqlx::query_as(
         "SELECT id, CASE WHEN mls_rejected THEN 'report_withdraw' ELSE 'report' END AS what,
                 coalesce(CASE WHEN mls_rejected THEN tdd_withdraw_peer_ap ELSE tdd_peer_ap END, '') AS who, NULL AS reason,
                 CASE WHEN starts_with(CASE direction WHEN 'outbound' THEN sender ELSE receiver END, '0248:')
-                     THEN 'the OTA has to repeat its answer: its architecture forbids a second report without one' END AS left_out
+                     THEN 'the OTA has to repeat its answer: its architecture forbids a second report without one'
+                     WHEN mls_rejected AND tdd_withdraw_receipt IS NULL THEN 'its withdrawal is still to go out' END AS left_out
            FROM documents
           WHERE fta_state = 'reported' AND NOT sandbox
-            AND coalesce(tdd_withdraw_sent_at, tdd_sent_at, created_at) < now() - make_interval(secs => $1)
+            AND coalesce(tdd_withdraw_sent_at, tdd_sent_at, created_at) < $2 - make_interval(secs => $1)
           ORDER BY id",
     )
     .bind(st.cfg.cluster.mls_deadline.as_secs_f64())
+    .bind(by)
     .fetch_all(&st.db)
     .await
     .map_err(text)
@@ -1018,6 +1060,12 @@ async fn chosen_mls(st: &AppState, of: &str) -> Result<Vec<Uuid>, String> {
     }
 }
 
+/// Whose document it is.
+async fn client_of(conn: &mut pipeline::Conn, document: Uuid) -> Result<Option<Uuid>, String> {
+    let client = sqlx::query_scalar("SELECT client_id FROM documents WHERE id = $1").bind(document);
+    client.fetch_optional(conn).await.map_err(text)
+}
+
 /// Now, whatever its next attempt was; also one that its access point has refused.
 async fn mls_send(st: &AppState, of: &str, actor: &str) -> Result<Vec<Uuid>, String> {
     let chosen = chosen_mls(st, of).await?;
@@ -1029,7 +1077,8 @@ async fn mls_send(st: &AppState, of: &str, actor: &str) -> Result<Vec<Uuid>, Str
             let note = "status message (MLS) queued again by the operator";
             pipeline::record_event_in(&mut tx, st, *id, "note", Some(note)).await.map_err(text)?;
         }
-        commit(st, tx, actor, None, "mls.send", &id.to_string(), json!({ "given": of })).await?;
+        let client = client_of(&mut tx, *id).await?;
+        commit(st, tx, actor, client, "mls.send", &id.to_string(), json!({ "given": of })).await?;
     }
     Ok(chosen)
 }
@@ -1049,7 +1098,8 @@ async fn mls_end(st: &AppState, of: &str, reason: &str, actor: &str) -> Result<V
         }
         let note = format!("status message (MLS) ended by the operator: {reason}");
         pipeline::record_event_in(&mut tx, st, id, "note", Some(&note)).await.map_err(text)?;
-        commit(st, tx, actor, None, "mls.end", &id.to_string(), json!({ "given": of, "reason": reason })).await?;
+        let client = client_of(&mut tx, id).await?;
+        commit(st, tx, actor, client, "mls.end", &id.to_string(), json!({ "given": of, "reason": reason })).await?;
         ended.push(id);
     }
     Ok(ended)
@@ -1134,7 +1184,8 @@ async fn participants(
            SELECT p.id AS participant, p.value AS identifier, p.name, c.name AS client, c.id AS client_id, p.country, p.specifications, p.directory,
                   p.status, CASE WHEN p.unpublished AND p.status = 'registered' THEN 'the SML''s DNS does not name our SMP for it'
                                  ELSE coalesce((SELECT last_error FROM jobs WHERE ref_id = p.id AND done_at IS NULL AND p.status IN ('pending', 'deleting')
-                                                    AND kind = CASE p.status WHEN 'pending' THEN 'smp_register' ELSE 'smp_delete' END), p.status_detail) END AS detail, ",
+                                                    AND kind = CASE p.status WHEN 'pending' THEN 'smp_register' ELSE 'smp_delete' END),
+                                               nullif(concat_ws('; ', p.removed_why, p.status_detail), '')) END AS detail, ",
         utc!("p.created_at"),
         " AS created
              FROM participants p JOIN clients c ON c.id = p.client_id
@@ -1155,7 +1206,8 @@ async fn participant_remove(st: &AppState, id: Uuid, reason: &str, actor: &str) 
     let mut tx = st.db.begin().await.map_err(text)?;
     let removed = crate::api::remove_participant_in(&mut tx, None, id).await.map_err(text)?;
     let (client, value, answer) = removed.ok_or("no participant with this id, or its removal is under way already")?;
-    sqlx::query("UPDATE participants SET status_detail = $2 WHERE id = $1")
+    // (Beside `status_detail`, in which the worker writes how it goes.)
+    sqlx::query("UPDATE participants SET removed_why = $2, status_detail = NULL WHERE id = $1")
         .bind(id)
         .bind(format!("removed by the operator: {reason}"))
         .execute(&mut *tx)

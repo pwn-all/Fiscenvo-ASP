@@ -285,8 +285,8 @@ async fn every_command_that_changes_something_leaves_its_entry() {
     assert_eq!(actions(log("participant", &seller.to_uppercase()).await), of_seller, "the newest first");
     assert_eq!(actions(log("participant", &refused).await), ["participant.reject"]);
     assert_eq!(actions(log("document", &document.to_string()).await), ["document.retry"]);
-    assert_eq!(actions(log("client", &client).await).len(), 17);
-    assert_eq!(actions(log("partner", &partner).await).len(), 21, "with those of its client");
+    assert_eq!(actions(log("client", &client).await).len(), 19, "with those about its documents");
+    assert_eq!(actions(log("partner", &partner).await).len(), 23, "with those of its client");
     assert_eq!(actions(log("person", "Omar Said").await), ["sml.smp_register", "sml.smp_register"]);
     assert_eq!(
         log("person", "Jane Doe").await.lines().count() as i64,
@@ -740,8 +740,20 @@ async fn entries_of_the_release_before_are_sealed_by_the_next_node_and_named() {
     let token = lease.unwrap().unwrap();
     assert!(periodic::run_task(&env.st, housekeeping, token, fiscenvo_asp::now_secs()).await.unwrap());
     assert_eq!(env.count("SELECT count(*) FROM audit_chain WHERE n IS NULL").await, 0);
+    // Somebody has to look at each of them, as the head that is printed with them stands for that.
     let said = verify(&env, Some(&seen)).await.unwrap_err();
-    assert!(said.contains("not sealed by who wrote it: entry 3 (") && said.contains("\nand 2450 more\n"), "{said}");
+    let named = said.lines().filter_map(|l| l.strip_prefix("not sealed by who wrote it: entry ")?.split(' ').next());
+    assert!(named.eq((3..=2502).map(|n| n.to_string())) && said.lines().count() == 2501, "{said}");
+    assert!(verify(&env, Some(&head(&said))).await.is_ok());
+    // What is broken is broken: some fifty of them say so.
+    let changed =
+        "ALTER TABLE audit_log DISABLE TRIGGER USER; UPDATE audit_log SET actor = 'x' WHERE action = 'key.revoke';
+                   ALTER TABLE audit_log ENABLE TRIGGER USER";
+    sql(&env, changed).await;
+    let said = verify(&env, Some(&seen)).await.unwrap_err();
+    let count = |what: &str| said.lines().filter(|l| l.starts_with(what)).count();
+    assert_eq!((count("not as it was written: "), count("not sealed by who wrote it: ")), (50, 2500), "{said}");
+    assert!(said.contains("\nand 2450 more\n"), "{said}");
     // Thousands that wait do not keep a new entry from its own seal.
     sql(&env, many).await;
     op(&env, "client-create", &["Oasis Retail"]).await;
@@ -755,18 +767,22 @@ async fn entries_of_the_release_before_are_sealed_by_the_next_node_and_named() {
 async fn the_chain_begins_with_the_upgrade_and_says_so() {
     let old = need_db!(empty_db("audit_begins").await);
     migrate("audit_begins", Some(49)).await;
-    for action in ["partner.create", "client.create", "key.create"] {
-        sqlx::query("INSERT INTO audit_log (actor, action) VALUES ('operator', $1)")
-            .bind(action)
-            .execute(&old)
-            .await
-            .unwrap();
+    // That release has a partner's whole webhook address in it.
+    let entry = async |action: &str, target: &str| {
+        let q = sqlx::query(OF_2_0).bind("operator").bind(None::<Uuid>).bind(None::<Uuid>).bind(action).bind(target);
+        q.bind(json!({})).execute(&old).await.unwrap();
+    };
+    let hook = "https://erp.example:8443/hooks/t0ken?key=t0ken";
+    for (action, target) in [("partner.create", "https://erp.example/a"), ("webhook.set", hook), ("webhook.delete", "")]
+    {
+        entry(action, target).await;
     }
     migrate("audit_begins", None).await;
     let (cert, key) = peppol::testpki::self_signed("POP000001");
     let dir = std::env::temp_dir().join(format!("asp-audit-{}.json", Uuid::new_v4()));
     std::fs::write(&dir, "{}").unwrap();
-    let st = AppState::with_pool(config(&cert, &key, "http://127.0.0.1:9/as4", dir.to_str().unwrap()), old).unwrap();
+    let cfg = config(&cert, &key, "http://127.0.0.1:9/as4", dir.to_str().unwrap());
+    let st = AppState::with_pool(cfg, old.clone()).unwrap();
     let said = async |args: &[String]| audit::cli(&st, "audit-verify", args).await;
     let empty = said(&[]).await.unwrap();
     assert!(empty.contains("0 entries, every one there"), "{empty}");
@@ -779,6 +795,14 @@ async fn the_chain_begins_with_the_upgrade_and_says_so() {
             && begun.contains("\n1 entries, every one"),
         "{begun}"
     );
+    // Its nodes go on writing during the upgrade. Of a webhook's address the host is left, before anybody seals it.
+    entry("webhook.set", "https://erp.example?t0ken").await;
+    command(&st, "client-create", &["Oasis Retail"]).await.unwrap();
+    let hooks = "SELECT string_agg(target, ' ' ORDER BY id) FROM audit_log WHERE target LIKE 'https:%'";
+    let hooks: String = sqlx::query_scalar(hooks).fetch_one(&old).await.unwrap();
+    assert_eq!(hooks, "https://erp.example/a https://erp.example:8443 https://erp.example");
+    let during = said(&[]).await.unwrap_err();
+    assert!(during.contains(", webhook.set by operator)") && said(&[head(&during)]).await.is_ok(), "{during}");
     // One put in among them since then has a row in the chain, or is counted.
     sqlx::raw_sql("INSERT INTO audit_log (id, actor, action) VALUES (0, 'operator', 'client.create')")
         .execute(&st.db)
@@ -819,8 +843,8 @@ async fn changes_at_the_same_moment_make_one_chain() {
     let said = verify(&env, None).await.unwrap_err();
     let (late, others): (Vec<&str>, Vec<&str>) =
         said.lines().partition(|l| l.starts_with("not sealed by who wrote it: entry "));
-    assert_eq!((late.len(), others.len()), (50, 2), "only the 64 of the release before: {said}");
-    assert!(others[0] == "and 14 more" && verify(&env, Some(&head(&said))).await.is_ok(), "{said}");
+    assert_eq!((late.len(), others.len()), (64, 1), "only those of the release before, each of them: {said}");
+    assert!(verify(&env, Some(&head(&said))).await.is_ok(), "{said}");
 }
 
 /// The host of a node vanished in the moment in which it was adding to the chain.

@@ -1189,7 +1189,7 @@ async fn a_worker_lost_at_any_step_of_a_clearance_doubles_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_busy_or_misconfigured_myinvois_is_waited_for_or_told() {
     let (env, irbm, key) = need_db!(malaysia("my_errors").await);
-    irbm.lock().unwrap().script = ["429", "401", "Valid", "400"].into();
+    irbm.lock().unwrap().script = ["429", "401", "Valid", "400", "400"].into();
     let (_, v) = env.submit(&key, &malaysian(1), None).await;
     let id = v["id"].as_str().unwrap();
     // A worker without the connection (the settings are being rolled out) leaves it to those that have it.
@@ -1215,6 +1215,9 @@ async fn a_busy_or_misconfigured_myinvois_is_waited_for_or_told() {
         "{d}"
     );
     cli(&env.st, "document-retry", &[id]).await.unwrap();
+    let refusals = "SELECT count(*) FROM document_events WHERE state = 'failed'";
+    env.until("refused again", async || env.count(refusals).await == 2).await;
+    cli(&env.st, "document-retry", &["--failed-since", "2026-01-01", "--yes"]).await.unwrap();
     env.until("valid", async || env.doc(&key, id).await["clearance"]["state"] == "valid").await;
     // A TIN that did not appoint the operator: said, and tried again.
     let seller: Uuid = sqlx::query_scalar("SELECT id FROM participants WHERE value = $1")

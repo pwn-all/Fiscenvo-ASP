@@ -86,7 +86,7 @@ groups:
       - alert: AspFtaReportsRefused
         expr: max(asp_fta_reports_refused) > 0
         labels: { severity: warn }
-        annotations: { summary: "a tax authority has refused reports: fiscenvo-asp status names them" }
+        annotations: { summary: "a tax authority has refused reports: fiscenvo-asp status names them (not those that IRAS has refused: the seller corrects these there)" }
       - alert: AspMlsOverdue
         expr: max(asp_mls_overdue) > 0
         labels: { severity: page }

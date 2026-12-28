@@ -159,7 +159,8 @@ pub struct Queue {
     pub partitions_ahead_days: f64,
     /// Documents whose FTA report is not confirmed within FTA_REPORTING_DEADLINE_MINUTES.
     pub fta_overdue: i64,
-    /// Documents whose report or its withdrawal a tax authority has refused, and not mended since.
+    /// Documents whose report or its withdrawal a tax authority has refused, and not mended since. Not those of IRAS,
+    /// which are the seller's to mend (`ops::refused`).
     pub fta_refused: i64,
     /// Documents awaiting or missing an MLS response past MLS_DEADLINE_MINUTES.
     pub mls_overdue: i64,
@@ -198,7 +199,8 @@ pub async fn queue(db: &PgPool, fta_deadline: std::time::Duration, mls_deadline:
                        AND tdd_withdraw_requested_at < now() - make_interval(secs => $1)
                  ) fta_overdue),
                 (SELECT count(*) FROM documents
-                  WHERE fta_state = 'rejected' AND NOT sandbox AND NOT (direction = 'outbound' AND state = 'rejected')),
+                  WHERE fta_state = 'rejected' AND NOT sandbox
+                    AND NOT (direction = 'outbound' AND (state = 'rejected' OR starts_with(sender, '0195:')))),
                 (SELECT count(*) FROM (
                     SELECT id FROM documents
                      WHERE direction = 'outbound' AND NOT report_only AND state = 'sent'
@@ -391,7 +393,7 @@ impl Metrics {
                 ),
                 (
                     "asp_fta_reports_refused",
-                    "Documents whose report to a tax authority, or its withdrawal, the authority refused, and nobody mended",
+                    "Documents whose report to a tax authority other than IRAS, or its withdrawal, the authority refused, and nobody mended",
                     q.fta_refused as f64,
                 ),
                 (

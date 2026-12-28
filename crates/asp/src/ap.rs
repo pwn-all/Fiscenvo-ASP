@@ -126,11 +126,15 @@ fn content_type(headers: &HeaderMap) -> String {
 /// "After having received the last byte" (Peppol Service Level Requirements 1.0.1, 6 and note 1).
 const RECEIPT_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// A receipt took longer than that: counted, and kept with the document (a status message has none). Written after the
-/// answer, and only then, so that the others cost nothing.
-fn receipt_was_late(st: &AppState, peer: String, message_id: String, took: std::time::Duration) {
+/// A receipt took longer than that: counted, and kept with the document (a status message has none of its own, only one
+/// that it is about). Written after the answer, and only then, so that the others cost nothing.
+fn receipt_was_late(st: &AppState, message: &as4::Inbound, took: std::time::Duration) {
     crate::metrics::inc(&st.metrics.as4_receipts_late);
+    let (peer, message_id) = (message.sender_cert.common_name().unwrap_or_default(), message.meta.message_id.clone());
     tracing::warn!(peer, message_id, secs = took.as_secs_f64(), "a receipt took longer than Peppol allows");
+    if message.meta.action == mls::document_type().uri() {
+        return;
+    }
     let db = st.db.clone();
     tokio::spawn(async move {
         let kept = sqlx::query(
@@ -245,7 +249,7 @@ async fn receive(st: AppState, partner: Option<Arc<Partner>>, ct: String, body: 
                 Ok(xml) => {
                     let took = arrived.elapsed();
                     if took > RECEIPT_WITHIN && partner.is_none() {
-                        receipt_was_late(&st, inbound.sender_cert.common_name().unwrap_or_default(), msg_id, took);
+                        receipt_was_late(&st, &inbound, took);
                     }
                     if let Some(doc_id) = release_mls_for {
                         // Release the held negative MLS (RE) only AFTER the signed AS4 Receipt is built, with a
@@ -468,24 +472,25 @@ async fn on_mls(
         Answer::Unavailable("storage".into())
     };
     let mut tx = st.db.begin().await.map_err(db)?;
-    if !pipeline::mark_received(&mut tx, msg, None).await.map_err(db)? {
+    // Kept with the message, so that `document-find` finds the document by it. (One that is ignored is about none.)
+    let doc_id: Option<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT id FROM documents
+          WHERE (sbdh_instance_id = $1 AND direction = 'outbound')
+             OR tdd_instance_id = $1
+             OR tdd_withdraw_instance_id = $1
+         UNION
+         SELECT document_id FROM tdd_attempts WHERE instance_id = $1
+         LIMIT 1",
+    )
+    .bind(parsed_mls.as_ref().map(|m| &m.reference))
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db)?;
+    if !pipeline::mark_received(&mut tx, msg, doc_id).await.map_err(db)? {
         drop(tx);
         return Ok(pipeline::seen_before(st, msg).await.map_err(db)?.unwrap_or(Received::Duplicate));
     }
     if let Some(m) = parsed_mls {
-        let doc_id: Option<uuid::Uuid> = sqlx::query_scalar(
-            "SELECT id FROM documents
-              WHERE (sbdh_instance_id = $1 AND direction = 'outbound')
-                 OR tdd_instance_id = $1
-                 OR tdd_withdraw_instance_id = $1
-             UNION
-             SELECT document_id FROM tdd_attempts WHERE instance_id = $1
-             LIMIT 1",
-        )
-        .bind(&m.reference)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db)?;
         match doc_id {
             None => tracing::info!(reference = %m.reference, "MLS for an unknown transmission ignored"),
             Some(id) => {

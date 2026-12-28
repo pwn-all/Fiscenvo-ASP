@@ -136,37 +136,39 @@ Upgrading from 2.0.1:
 3. Workers connect to `directory.peppol.eu` now (test stage: `test-directory.peppol.eu`), port 443. Open that, or set
    `DIRECTORY_API_URL=off`.
 4. In production every command that changes something wants to know who runs it: give your scripts `--by "<name>"`, or set `OPERATOR`.
-   `participant-verify` and `participant-migrate-in` also need `--against <register or document>` and a complete record of the company.
+   `participant-verify` and `participant-migrate-in` also need `--against <register or document>`, a complete record of the company, and
+   with `--record <n>` which version of it was checked.
 5. Run `migrate` (migrations `0049` to `0057`), and right after it `fiscenvo-asp end-users-deadline <day>`: by then everybody whom you
    serve already has to be checked ([OPERATIONS.md](OPERATIONS.md#who-your-end-users-are)). Without it they are due at once.
 6. Roll `asp-worker` first if your clients send invoices of more than 500 000 XML nodes (some 7 MB of lines), the others in any order.
-7. When the last node of 2.0 is gone: `fiscenvo-asp audit-verify`. It names what those wrote into the audit log during the upgrade;
-   look at it, and keep the head that it prints somewhere else.
+7. When the last node of 2.0 has been gone for an hour, and everything it wrote is sealed: `fiscenvo-asp audit-verify`. It names each
+   entry that those wrote into the audit log during the upgrade; look at them, and keep the head that it prints somewhere else.
 
 What is new:
 
 - **The person on call needs no SQL.** `fiscenvo-asp status` says on one screen what needs somebody and why (exit code 1 when anything
   does), also which reports a tax authority has refused (new alert `AspFtaReportsRefused`). `document-find` and `document-show` follow a
   document by any id that the other side quotes, and `document-retry --failed-since <time>` counts what an outage has left behind and
-  sends it again with `--yes`. Further commands deal with status messages, clients, participants, the Peppol Directory and the monthly
-  reports. All answer in JSON too (`--json`), and each deployment has a place for them
+  sends it again with `--yes`: of each document what was given up, and nothing else. Further commands deal with status messages, clients,
+  participants, the Peppol Directory and the monthly reports. All answer in JSON too (`--json`), and each deployment has a place for them
   ([OPERATIONS.md](OPERATIONS.md#operator-commands)).
 - **Whom you serve, on record.** Every participant has a sealed record of the company behind it, with the items that Peppol's Internal
   Regulations ask for, its consent and the date of its contract. Clients and partners send it (`end_user`, or `PATCH …/end-user`), or you
-  enter it. A change and a year make a check due again (`end-users-due`, alert `AspEndUsersDue`), and `end-user-evidence` prints everything
-  for an authority. Every participant in an answer carries `end_user_status`. With `PURGE_EXPIRED` it all goes `RETENTION_YEARS` after the
-  participant was removed.
+  enter it. A change and a year make a check due again (`end-users-due`, alert `AspEndUsersDue`), a check is of the version that you have
+  looked at and of no other, and `end-user-evidence` prints everything for an authority. Every participant in an answer carries
+  `end_user_status`. With `PURGE_EXPIRED` it all goes `RETENTION_YEARS` after the participant was removed.
 - **Who did what.** The audit log has an entry, with a name, for every command that changes something, every change with a partner key and
   what a client changes with its own (participants, webhook, archive export, cancellation). It shows when somebody with access to the
   database has changed, removed or put in an entry, or cut off its end: run `audit-verify` every day. `audit-log` lists it, `audit-export`
-  writes it for your SIEM. Keep old `ARCHIVE_KEYS` as long as the entries: with `PURGE_EXPIRED` these go after `RETENTION_YEARS`.
+  writes it for your SIEM. `migrate` takes out of the entries of earlier releases what a partner's webhook address had after the host, as
+  that may be a secret. Keep old `ARCHIVE_KEYS` as long as the entries: with `PURGE_EXPIRED` these go after `RETENTION_YEARS`.
 - **Service levels.** `fiscenvo-asp service-report <YYYY-MM>` says how a month kept those of Peppol, the UAE, Oman and Slovakia, with every
   message that did not. Documents of earlier releases are not measured.
 - **A delay is told.** A client hears within ten minutes that a document has not reached its receiver yet: the event `delayed`, and `delay` in
   `GET /v1/documents/{id}`, have the reason and the next attempt. In the sandbox a buyer `0235:1999999904` shows it.
-- **Removals in time.** The operator takes a participant off the network with `participant-remove`, a partner with
-  `DELETE /v1/partner/clients/{id}/participants/{participant_id}`. One that is open longer than its country allows (1 working day in Oman, 2 in
-  Italy, 3 elsewhere) raises an alert.
+- **Removals in time.** The operator takes a participant off the network with `participant-remove`, and its client reads why in
+  `status_detail`; a partner does it with `DELETE /v1/partner/clients/{id}/participants/{participant_id}`. One that is open longer than
+  its country allows (1 working day in Oman, 2 in Italy, 3 elsewhere) raises an alert.
 - **Business cards and the Peppol Directory.** A participant whose claim says `"directory": true` is found in directory.peppol.eu by name and
   country; `participant-directory <id> on|off` changes it. Off by default, but on for Belgium's `0208:` and Germany's `0204:`
   participants, whose authorities want it. Those registered before stay as they are ([OPERATIONS.md](OPERATIONS.md) says how to find them).

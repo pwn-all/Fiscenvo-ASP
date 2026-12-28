@@ -1167,7 +1167,8 @@ paths:
       summary: Remove a participant
       description: >-
         New submissions stop at once (documents accepted before are still sent), and receiving too, unless a national SMP publishes the participant (Malaysia, Oman,
-        Singapore, Slovakia): that one receives until the network no longer finds it here. A registered participant is
+        Singapore, Slovakia): that one receives until the network no longer finds it here. In Singapore nothing is submitted to IRAS
+        for it any more: wait until the `fta_state` of none of its sales is `pending`. A registered participant is
         deregistered from the SML or the national SMP (`202`; its `status` goes `deleting`, then `deleted`, or
         `delete_failed`), and taken out of the Peppol Directory. A claim never verified, or a sandbox participant, is
         removed at once (`204`).
@@ -2236,6 +2237,8 @@ paths:
       description: >-
         As `DELETE /v1/participants/{id}` by the client itself, also while it is suspended: `202` when it is being
         deregistered (its `status` goes `deleting`, then `deleted`, or `delete_failed`), `204` when it was never published.
+        In Singapore nothing is submitted to IRAS for it any more: have the client wait until the `fta_state` of none of its sales
+        is `pending`.
       security:
         - partnerKey: [clients:write]
       parameters:
@@ -4006,6 +4009,9 @@ components:
           enum: [unverified, pending, registered, failed, deleting, deleted, delete_failed]
         status_detail:
           type: [string, 'null']
+          description: >-
+            How that goes, in words. When the operator has removed the participant it begins with `removed by the operator:` and the
+            reason, and keeps that.
         created_at:
           type: string
           format: date-time

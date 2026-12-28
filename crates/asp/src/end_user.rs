@@ -112,8 +112,9 @@ const MAX_CHANGES: i64 = 100;
 /// The last entries of a history that one answer holds (`end-user-evidence` has them all).
 const MAX_ANSWERED: i64 = 100;
 
-/// Taken on by the operator and not removed (one whose registration failed is registered again, or removed).
-const TAKEN_ON: &str = "p.status IN ('pending', 'registered', 'failed')";
+/// Taken on by the operator and not gone yet. (One whose registration failed is registered again, or removed. One that
+/// is being removed receives as long as a national SMP names us for it, and that may be weeks.)
+const TAKEN_ON: &str = "p.status IN ('pending', 'registered', 'failed', 'deleting', 'delete_failed')";
 
 fn names() -> Vec<&'static str> {
     ITEMS.iter().map(|(name, _)| *name).collect()
@@ -193,6 +194,8 @@ impl EndUser {
 // ---- the history ----------------------------------------------------------------------------------------------------
 
 struct Entry {
+    /// Of a version of the record, the number by which a check names it.
+    n: i64,
     at: OffsetDateTime,
     actor: String,
     event: String,
@@ -231,8 +234,8 @@ async fn history(
     event: Option<&str>,
     last: Option<i64>,
 ) -> Result<Vec<Entry>, sqlx::Error> {
-    let rows: Vec<(Uuid, OffsetDateTime, String, String, Vec<u8>)> = sqlx::query_as(
-        "SELECT id, at, actor, event, content FROM end_user_history
+    let rows: Vec<(Uuid, i64, OffsetDateTime, String, String, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, n, at, actor, event, content FROM end_user_history
           WHERE participant_id = $1 AND ($2::text IS NULL OR event = $2) ORDER BY n DESC LIMIT $3",
     )
     .bind(participant)
@@ -242,12 +245,12 @@ async fn history(
     .await?;
     rows.into_iter()
         .rev()
-        .map(|(id, at, actor, event, sealed)| {
+        .map(|(id, n, at, actor, event, sealed)| {
             // Never an empty record in place of one that cannot be read.
             let plain =
                 st.vault.open(&context(participant, id), &sealed).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
             let content = serde_json::from_slice(&plain).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
-            Ok(Entry { at, actor, event, content })
+            Ok(Entry { n, at, actor, event, content })
         })
         .collect()
 }
@@ -255,6 +258,10 @@ async fn history(
 fn record(history: &[Entry]) -> Map<String, Value> {
     history.iter().rfind(|e| e.event == "record").map(|e| e.content.clone()).unwrap_or_default()
 }
+
+/// Begins a transaction that only reads, and all of it as it was at one moment: a record with the check of that
+/// version.
+const ONE_MOMENT: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
 
 /// Completes or changes the record of a participant, for a key of `client` or its partner's (None: the operator does
 /// it): each item given takes the place of the stored one. What had been checked is due for a check again; the
@@ -269,7 +276,7 @@ pub(crate) async fn change_in(
 ) -> ApiResult<()> {
     let row: Option<(Uuid, String, Option<Uuid>)> = sqlx::query_as(
         "SELECT p.client_id, p.country, c.partner_id FROM participants p JOIN clients c ON c.id = p.client_id
-          WHERE p.id = $1 AND ($2::uuid IS NULL OR p.client_id = $2) AND p.status NOT IN ('deleting', 'deleted')
+          WHERE p.id = $1 AND ($2::uuid IS NULL OR p.client_id = $2) AND p.status <> 'deleted'
             FOR NO KEY UPDATE OF p",
     )
     .bind(participant)
@@ -321,19 +328,19 @@ pub(crate) async fn change_in(
 
 /// A participant's record as its client reads it, with who changed it and what it was checked against.
 pub(crate) async fn view(st: &AppState, client: Uuid, participant: Uuid) -> ApiResult<Value> {
+    let mut tx = st.db.begin_with(ONE_MOMENT).await?;
     let row: Option<(Vec<String>, Option<OffsetDateTime>, Option<OffsetDateTime>)> = sqlx::query_as(
         "SELECT end_user_items, checked_at, check_due FROM participants WHERE id = $1 AND client_id = $2",
     )
     .bind(participant)
     .bind(client)
-    .fetch_optional(&st.db)
+    .fetch_optional(&mut *tx)
     .await?;
     let (items, checked, due) = row.ok_or_else(ApiError::not_found)?;
     let mut v = status(&items, checked, due);
-    let conn = &mut *st.db.acquire().await?;
     // (On its own: the last version may be older than all of those entries.)
-    v["record"] = record(&history(conn, st, participant, Some("record"), Some(1)).await?).into();
-    v["history"] = history(conn, st, participant, None, Some(MAX_ANSWERED))
+    v["record"] = record(&history(&mut tx, st, participant, Some("record"), Some(1)).await?).into();
+    v["history"] = history(&mut tx, st, participant, None, Some(MAX_ANSWERED))
         .await?
         .into_iter()
         .map(|e| {
@@ -356,34 +363,45 @@ pub(crate) async fn view(st: &AppState, client: Uuid, participant: Uuid) -> ApiR
 
 // ---- the operator's checks ------------------------------------------------------------------------------------------
 
-/// Who checks a record, as the audit log names them (`cli::actor`), and against what.
+/// Who checks a record, as the audit log names them (`cli::actor`), against what, and which version of it they have
+/// looked at.
 pub struct Check {
     pub actor: String,
     pub against: Option<String>,
+    pub record: Option<i64>,
 }
 
 impl Default for Check {
     fn default() -> Check {
-        Check { actor: "operator".into(), against: None }
+        Check { actor: "operator".into(), against: None, record: None }
     }
 }
 
 impl Check {
-    /// `--against <register or document>`, of a command that records a check.
+    /// `--against <register or document>` and `--record <n>`, of a command that records a check.
     pub fn from_args(args: &[String], actor: &str) -> Result<Check, String> {
-        let against = match args {
-            [] => None,
-            [option, ..] if option != "--against" => return Err(format!("{option:?} is no option of this command")),
-            [option, given] => Some(crate::partner::text(given, option, 300).map_err(|e| e.message)?),
-            _ => return Err("--against needs one value".into()),
-        };
-        Ok(Check { actor: actor.into(), against })
+        let mut check = Check { actor: actor.into(), ..Default::default() };
+        for option in args.chunks(2) {
+            match (option[0].as_str(), option.get(1)) {
+                (name @ "--against", Some(given)) => {
+                    check.against = Some(crate::partner::text(given, name, 300).map_err(|e| e.message)?);
+                }
+                ("--record", Some(given)) => {
+                    check.record =
+                        Some(given.parse().map_err(|_| "--record is the number of a version of the record")?);
+                }
+                (name @ ("--against" | "--record"), None) => return Err(format!("{name} needs a value")),
+                (name, _) => return Err(format!("{name:?} is no option of this command")),
+            }
+        }
+        Ok(check)
     }
 }
 
 /// Records the operator's check of a participant, in the transaction that has its row locked; says what was recorded.
-/// In production the record has to be complete and the check has to name what it was made against. Without that only a
-/// participant goes on whose last check still stands: a registration that failed is repeated so.
+/// In production the record has to be complete, and the check has to name what it was made against and which version of
+/// the record: its client may have changed it since somebody looked. Without that only a participant goes on whose last
+/// check still stands: a registration that failed is repeated so.
 pub(crate) async fn check_in(
     conn: &mut sqlx::PgConnection,
     st: &AppState,
@@ -391,8 +409,10 @@ pub(crate) async fn check_in(
     check: &Check,
 ) -> Result<String, String> {
     let e = |e: sqlx::Error| e.to_string();
-    let (items, stands): (Vec<String>, bool) = sqlx::query_as(
-        "SELECT end_user_items, checked_at IS NOT NULL AND check_due > now() FROM participants WHERE id = $1",
+    let (items, stands, record): (Vec<String>, bool, Option<i64>) = sqlx::query_as(
+        "SELECT end_user_items, checked_at IS NOT NULL AND check_due > now(),
+                (SELECT max(n) FROM end_user_history WHERE participant_id = $1 AND event = 'record')
+           FROM participants WHERE id = $1",
     )
     .bind(participant)
     .fetch_one(&mut *conn)
@@ -407,12 +427,20 @@ pub(crate) async fn check_in(
             missing.join(", ")
         ));
     }
+    if let Some(n) = check.record.filter(|n| record != Some(*n)) {
+        return Err(format!("the end user's record is another version than {n} now: look at it (end-user-evidence)"));
+    }
     let Some(against) = &check.against else {
         return match production && !stands {
             true => Err("say what the end user's record was checked against: --against <register or document>".into()),
             false => Ok(String::new()),
         };
     };
+    if production && check.record.is_none() {
+        return Err("say which version of the end user's record was checked: --record <n>, the number that \
+                    end-user-evidence prints with it"
+            .into());
+    }
     add_in(conn, st, participant, &check.actor, "check", json!({ "against": against })).await.map_err(e)?;
     let (client, partner, due, version): (Uuid, Option<Uuid>, OffsetDateTime, Option<OffsetDateTime>) = sqlx::query_as(
         "UPDATE participants p SET checked_at = now(), check_due = now() + interval '1 year'
@@ -430,7 +458,6 @@ pub(crate) async fn check_in(
     crate::partner::audit(conn, actor, partner, Some(client), "end_user.check", &target, json!({ "due": due }))
         .await
         .map_err(e)?;
-    // The client may have changed it since the operator looked: the time tells.
     let version = version.map_or("no record".into(), |at| format!("the record of {}", crate::rfc3339(at)));
     Ok(format!("{version} checked against {against}, again by {due}"))
 }
@@ -493,7 +520,8 @@ fn id(s: &str) -> Result<Uuid, String> {
 /// Runs one of [`CLI_COMMANDS`] for `actor`; Ok is what to print.
 pub async fn cli(st: &AppState, cmd: &str, args: &[String], actor: &str) -> Result<String, String> {
     let e = |e: sqlx::Error| e.to_string();
-    let mut tx = st.db.begin().await.map_err(e)?;
+    let begin = if crate::cli::changes(cmd) { "BEGIN" } else { ONE_MOMENT };
+    let mut tx = st.db.begin_with(begin).await.map_err(e)?;
     let out = match (cmd, args) {
         ("participant-checked", [participant, options @ ..]) => {
             let (participant, check) = (id(participant)?, Check::from_args(options, actor)?);
@@ -520,7 +548,7 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String], actor: &str) -> Resu
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(e)?;
-            lacks(&items)
+            lacks(None, &items)
         }
         ("end-user-evidence", [participant]) => evidence(&mut tx, st, id(participant)?).await?,
         ("end-users-due", []) => {
@@ -539,7 +567,7 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String], actor: &str) -> Resu
             rows.iter()
                 .map(|(id, value, name, client, client_name, status, due, items)| {
                     let due = due.map_or("now, never checked".into(), crate::rfc3339);
-                    let lacks = lacks(items);
+                    let lacks = lacks(None, items);
                     format!(
                         "{id}\t{value}\t{name}\tclient {client} ({client_name})\t{status}\tcheck due {due}\t{lacks}"
                     )
@@ -566,10 +594,12 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String], actor: &str) -> Resu
     Ok(out)
 }
 
-/// What a record lacks, in the words of the operator's lists.
-pub(crate) fn lacks(items: &[String]) -> String {
+/// What a record lacks, in the words of the operator's lists; `n`: the number of its version, for whoever is about to
+/// check it.
+pub(crate) fn lacks(n: Option<i64>, items: &[String]) -> String {
+    let record = n.map_or("record".into(), |n| format!("record {n}"));
     let missing = missing(items);
-    if missing.is_empty() { "record complete".into() } else { format!("record lacks {}", missing.join(", ")) }
+    if missing.is_empty() { format!("{record} complete") } else { format!("{record} lacks {}", missing.join(", ")) }
 }
 
 /// A value of the record in one line.
@@ -620,7 +650,7 @@ async fn evidence(conn: &mut sqlx::PgConnection, st: &AppState, participant: Uui
             .await
             .map_err(e)?;
     let history = history(conn, st, participant, None, None).await.map_err(e)?;
-    let record = record(&history);
+    let (record, n) = (record(&history), history.iter().rfind(|h| h.event == "record").map(|h| h.n));
     let mut out = vec![
         format!(
             "End user of {value} (participant {participant}, {status}), {}",
@@ -643,7 +673,7 @@ async fn evidence(conn: &mut sqlx::PgConnection, st: &AppState, participant: Uui
     out.extend([
         String::new(),
         format!("Account: {client_name} ({client}){}", partner.map(|p| format!(", through {p}")).unwrap_or_default()),
-        format!("Last check: {}; next: {}; {}", when(checked, "never"), when(due, "due now"), lacks(&items)),
+        format!("Last check: {}; next: {}; {}", when(checked, "never"), when(due, "due now"), lacks(n, &items)),
         String::new(),
         "History:".into(),
     ]);
