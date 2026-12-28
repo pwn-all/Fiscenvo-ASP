@@ -125,7 +125,8 @@ passes `OPERATOR` on.
   ```
 
   Only the archives of `rules-import` are too large for that: run it like `key-create`, with `/dev/stdin` as the file. And
-  `participants-republish` (Oman) needs the access point's key: run it in a pod of `asp-worker`.
+  `participants-republish` (Oman) needs the access point's key: run it in a pod of `asp-worker`. `migrate` is no command for it but the
+  Job `asp-migrate`, which goes to PostgreSQL itself where the services use PgBouncer.
 
 ## First start
 

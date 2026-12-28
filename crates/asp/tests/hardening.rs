@@ -163,6 +163,40 @@ fn every_kubernetes_workload_meets_the_restricted_pod_security_standard() {
     assert!(workloads >= 6, "found the workloads ({workloads})");
 }
 
+/// A worker of 2.0 fails for good what the nodes of 2.1 take: none of them starts before the last of those has gone.
+#[test]
+fn the_commands_for_the_upgrade_from_2_0_roll_the_workers_first() {
+    let text = read("docs/DEPLOYMENT.md");
+    let part =
+        text.split("\n### From 2.0 to 2.1, and back\n").nth(1).unwrap().split("\n**Back to 2.0**").next().unwrap();
+    let all = "deployment/asp-worker deployment/asp-ap deployment/asp-smp deployment/asp-api\n";
+    let kubernetes = [
+        &format!("k rollout pause {all}")[..],
+        "\nkubectl apply -k ",
+        " job/asp-migrate\n",
+        "\nasp end-users-deadline ",
+        "\nk rollout resume deployment/asp-worker && finished asp-worker\n",
+        "\nk rollout resume deployment/asp-ap deployment/asp-smp deployment/asp-api ",
+    ];
+    let compose = [
+        "\ndocker compose --profile prod run --rm prod-migrate\n",
+        "\nasp end-users-deadline ",
+        "\ndocker compose --profile prod up -d --no-deps prod-worker ",
+        "\ndocker compose --profile prod up -d\n",
+    ];
+    let systemd = [
+        " /usr/local/bin/fiscenvo-asp migrate\n",
+        "\nasp end-users-deadline ",
+        "\nsystemctl restart asp-worker ",
+        "\nsystemctl restart asp-ap asp-smp asp-api ",
+    ];
+    for steps in [&kubernetes[..], &compose, &systemd] {
+        let block = part.split("```sh").find(|block| block.contains(steps[0])).unwrap();
+        let at: Vec<_> = steps.iter().map(|s| block.find(s).unwrap_or_else(|| panic!("no {s} in {block}"))).collect();
+        assert!(at.is_sorted(), "{steps:?} in this order, not {at:?}");
+    }
+}
+
 #[test]
 fn shell_scripts_guard_host_names_and_unpacking_and_pass_python_args_via_argv() {
     let hosts = read("scripts/hosts/asp-hosts.sh");

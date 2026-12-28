@@ -1,6 +1,8 @@
 # Run once per release before rolling the services out (they refuse to start on an older schema), and again where
 # docs/RELEASES.md asks for it:
 #   kubectl -n fiscenvo-asp delete job asp-migrate --ignore-not-found && kubectl apply -k deploy/k8s
+# That rolls the services as well. Where one of them has to go first, all are paused before it (docs/DEPLOYMENT.md, "From
+# 2.0 to 2.1").
 # It connects to PostgreSQL directly (migrations take a session lock, which PgBouncer's transaction mode cannot
 # hold), creates the object store bucket when missing and stores the validation rules of other specifications than PINT AE.
 apiVersion: batch/v1
