@@ -452,10 +452,22 @@ impl Rules {
 
     /// The official verdict on a document under the release in force on `day`; Err when there is none. CPU work.
     pub fn check(&self, spec: &Spec, self_billed: bool, day: Date, xml: &str) -> Result<Found, String> {
+        self.check_within(spec, self_billed, day, xml, MAX_WORK)
+    }
+
+    /// [`Rules::check`] with at most `max_work` units of work for each stylesheet.
+    pub fn check_within(
+        &self,
+        spec: &Spec,
+        self_billed: bool,
+        day: Date,
+        xml: &str,
+        max_work: u32,
+    ) -> Result<Found, String> {
         let releases = self.0.get(&(spec.name, self_billed));
         let release = releases.and_then(|r| r.iter().rev().find(|r| r.from <= day).or(r.first()));
         let release = release.ok_or_else(|| format!("the official rules of {} are not loaded", spec.name))?;
-        let ran = release.run(xml, MAX_WORK);
+        let ran = release.run(xml, max_work);
         ran.map(|(found, _)| found).map_err(|e| format!("the official rules of {} did not run: {e}", spec.name))
     }
 

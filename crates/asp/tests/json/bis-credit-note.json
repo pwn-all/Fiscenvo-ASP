@@ -1,0 +1,34 @@
+{
+  "specification": "bis-billing-3",
+  "kind": "credit_note",
+  "number": "2026-0418",
+  "issue_date": "2026-12-15",
+  "due_date": "2027-01-14",
+  "currency": "EUR",
+  "note": "One chair was returned",
+  "buyer_reference": "Purchasing",
+  "project_reference": "PRJ-5",
+  "preceding_invoices": [{ "number": "2026-0417", "issue_date": "2026-12-15" }],
+  "seller": {
+    "name": "Kantoor Plus BV",
+    "endpoint": "0208:0123456749",
+    "vat_id": "BE0123456749",
+    "address": { "country": "BE" }
+  },
+  "buyer": {
+    "name": "Het Anker NV",
+    "endpoint": "0208:0987654394",
+    "address": { "country": "BE" }
+  },
+  "payment_means": [{ "code": "30", "account": { "id": "BE71096123456769" } }],
+  "lines": [
+    {
+      "quantity": "1",
+      "unit_code": "H87",
+      "price": "185.50",
+      "allowances": [{ "base_amount": "185.50", "percent": "5", "reason": "Volume discount", "reason_code": "95" }],
+      "item": { "name": "Office chair" },
+      "vat": { "category": "S", "rate": "21" }
+    }
+  ]
+}

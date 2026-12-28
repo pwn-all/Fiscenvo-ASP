@@ -9,7 +9,8 @@ use std::process::Command;
 
 use fiscenvo_asp::json_doc::{self, Refusal};
 use fiscenvo_asp::{pint, ubl};
-use json_gen::{Accepted, Rng, document};
+use json_gen::{Accepted, Rng, document, european};
+use rust_decimal::{Decimal as D, RoundingStrategy};
 use serde_json::{Value, json};
 
 const SELLER: &str = "0235:1001234567";
@@ -34,6 +35,11 @@ fn prepare(doc: &Value) -> Result<json_doc::Prepared, Refusal> {
     json_doc::prepare(&serde_json::to_vec(doc).unwrap(), 5 * 1024 * 1024)
 }
 
+/// The API's errors of a PINT AE document that the current version refuses.
+fn errors(body: &[u8], violations: &[ubl::Violation]) -> Value {
+    json_doc::errors(body, violations, json_doc::Judge::today(pint::CURRENT, &Default::default()))
+}
+
 /// What a submission of `doc` is refused with: (path, rule) of each problem or violation (under the current
 /// version), as the API reports them; empty when accepted.
 fn refusal(body: &[u8]) -> Vec<(String, String)> {
@@ -45,7 +51,7 @@ fn refusal(body: &[u8]) -> Vec<(String, String)> {
                 Ok((u, d)) => pint::check(pint::CURRENT, &u, &d),
                 Err(v) => v,
             };
-            let mut found: Vec<(String, String)> = json_doc::errors(body, &violations, pint::CURRENT)
+            let mut found: Vec<(String, String)> = errors(body, &violations)
                 .as_array()
                 .unwrap()
                 .iter()
@@ -54,10 +60,7 @@ fn refusal(body: &[u8]) -> Vec<(String, String)> {
             if let Ok((u, _)) = ubl::parse(&p.xml)
                 && let Err(v) = ubl::submission_endpoints(&u)
             {
-                let path = json_doc::errors(body, std::slice::from_ref(&v), pint::CURRENT)[0]["path"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_string();
+                let path = errors(body, std::slice::from_ref(&v))[0]["path"].as_str().unwrap_or("").to_string();
                 found.push((path, v.rule));
             }
             found
@@ -208,6 +211,10 @@ fn mutations() -> Vec<Mutation> {
             v["currency"] = json!("ZZZ");
             v["exchange_rate"] = json!("3.67");
             "currency".into()
+        }),
+        ("number too long to be stored", |v| {
+            v["number"] = json!("N".repeat(600));
+            "number".into()
         }),
         ("unknown category", |v| {
             v["lines"][0]["vat"]["category"] = json!("X");
@@ -601,7 +608,6 @@ fn half_cents_are_written_as_both_releases_artefacts_accept() {
 /// client is accepted too, and both releases accept the result.
 #[test]
 fn many_lines_add_up_exactly() {
-    use rust_decimal::{Decimal as D, RoundingStrategy};
     let mut r = Rng::new(7);
     let mut doc = example("standard-invoice");
     doc.as_object_mut().unwrap().remove("totals");
@@ -648,6 +654,460 @@ fn amounts_too_large_to_calculate_are_refused_not_a_panic() {
     let mut doc = one_line("1", "1", None);
     doc["paid_amount"] = json!("-79228162514264337593543950335");
     assert!(!refusal(&serde_json::to_vec(&doc).unwrap()).is_empty());
+}
+
+// ==== EN 16931 ====================================================================================================
+
+const EN16931: [&str; 3] = ["bis-billing-3", "xrechnung", "nlcius"];
+
+/// Path and message of each problem that a document is refused with before any UBL is written.
+fn problems(doc: &Value) -> Vec<(String, String)> {
+    match prepare(doc) {
+        Err(Refusal::Invalid(p)) => p.into_iter().map(|p| (p.path, p.message)).collect(),
+        Err(Refusal::TooLarge(n)) => panic!("{n}"),
+        Ok(_) => vec![],
+    }
+}
+
+fn paths(doc: &Value) -> Vec<String> {
+    problems(doc).into_iter().map(|(path, _)| path).collect()
+}
+
+fn decimal(s: &str) -> D {
+    s.parse().unwrap()
+}
+
+/// The figures of a generated document, calculated here once more from the guide's words: rounded with halves away
+/// from zero, line by line and group by group.
+#[test]
+fn generated_en16931_documents_are_valid_ubl_with_exact_amounts() {
+    let away = |x: D| x.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero);
+    let number = |v: &Value| v.as_str().map(decimal);
+    let mut seen = std::collections::BTreeSet::new();
+    for seed in 0..900u64 {
+        let specification = EN16931[seed as usize % 3];
+        let doc = european(&mut Rng::new(seed), specification);
+        let p = prepare(&doc).unwrap_or_else(|e| panic!("seed {seed}: {e:?}\n{doc:#}"));
+        let (u, _) = ubl::parse(&p.xml).unwrap_or_else(|e| panic!("seed {seed}: {e:?}\n{}", p.xml));
+        let spec = u.spec().unwrap();
+        assert_eq!((spec.name, u.self_billed), (specification, doc["self_billing"] == true), "seed {seed}");
+        assert_eq!(
+            (fiscenvo_asp::spec::check(spec, &u), ubl::submission_endpoints(&u)),
+            (vec![], Ok(())),
+            "seed {seed}"
+        );
+        let empty = vec![];
+        let list = |v: &Value, key: &str| v[key].as_array().unwrap_or(&empty).clone();
+        let adjusted = |a: &Value| match number(&a["amount"]) {
+            Some(amount) => amount,
+            None => away(number(&a["base_amount"]).unwrap() * number(&a["percent"]).unwrap() / D::ONE_HUNDRED),
+        };
+        let sum = |v: &Value, key: &str| list(v, key).iter().map(adjusted).sum::<D>();
+        let mut groups: BTreeMap<(String, D), D> = BTreeMap::new();
+        let mut group = |vat: &Value, amount: D| {
+            let category = vat["category"].as_str().unwrap().to_string();
+            seen.insert(category.clone());
+            let taxed = matches!(category.as_str(), "S" | "L" | "M");
+            let rate = if taxed { number(&vat["rate"]).unwrap().normalize() } else { D::ZERO };
+            *groups.entry((category, rate)).or_default() += amount;
+        };
+        let mut lines = D::ZERO;
+        for l in list(&doc, "lines") {
+            let base = number(&l["base_quantity"]).unwrap_or(D::ONE);
+            let gross = away(number(&l["quantity"]).unwrap() * number(&l["price"]).unwrap() / base);
+            let net = gross + sum(&l, "charges") - sum(&l, "allowances");
+            lines += net;
+            group(&l["vat"], net);
+        }
+        list(&doc, "allowances").iter().for_each(|a| group(&a["vat"], -adjusted(a)));
+        list(&doc, "charges").iter().for_each(|c| group(&c["vat"], adjusted(c)));
+        let breakdown: BTreeMap<(String, D), (D, D)> = groups
+            .into_iter()
+            .map(|((category, rate), taxable)| {
+                let vat = away(taxable * rate / D::ONE_HUNDRED);
+                ((category, rate), (taxable, vat))
+            })
+            .collect();
+        let vat: D = breakdown.values().map(|(_, vat)| vat).sum();
+        let without = lines + sum(&doc, "charges") - sum(&doc, "allowances");
+        let (paid, rounding) = (number(&doc["paid_amount"]), number(&doc["rounding_amount"]));
+        let due = without + vat - paid.unwrap_or_default() + rounding.unwrap_or_default();
+        let ours = &p.totals;
+        assert_eq!(
+            [ours.line_total, ours.total_without_vat, ours.vat_total, ours.amount_due].map(|m| m.unwrap().0),
+            [lines, without, vat, due],
+            "seed {seed}\n{doc:#}"
+        );
+        let written = ours
+            .vat_breakdown
+            .iter()
+            .flatten()
+            .map(|b| ((b.category.code().to_string(), b.rate.unwrap().0), (b.taxable_amount.0, b.tax_amount.0)));
+        let written: BTreeMap<_, _> = written.collect();
+        assert_eq!(written, breakdown, "seed {seed}");
+        assert_eq!((u.tax_exclusive, u.payable), (without, Some(due)), "seed {seed}");
+        assert_eq!((p.half_cents.len(), u.uuid.as_str()), (0, ""), "nothing of PINT AE's");
+        // A client that states the same figures is not contradicted.
+        let mut stated = doc.clone();
+        stated["totals"] = serde_json::to_value(ours).unwrap();
+        assert_eq!(prepare(&stated).unwrap().xml, p.xml, "seed {seed}");
+    }
+    assert_eq!(seen.len(), 9, "every category: {seen:?}");
+}
+
+/// Takes `path` (`lines[].item.name`) out of the first catalogue and puts it into `doc`.
+fn transplant(doc: &mut Value, catalogue: &Value, path: &str) {
+    let mut source = catalogue;
+    let mut target = doc;
+    for step in path.split('.') {
+        let (key, each) = step.strip_suffix("[]").map_or((step, false), |k| (k, true));
+        source = &source[key];
+        // (Not there yet: with what else its object needs, which the other specification has too.)
+        if target.get(key).is_none_or(Value::is_null) || !(source.is_object() || each) {
+            target[key] = source.clone();
+        }
+        target = &mut target[key];
+        if each {
+            source = &source[0];
+            target = &mut target[0];
+        }
+    }
+}
+
+/// Which fields each specification has says its catalogue: one that only the other catalogue knows is refused by its
+/// name, and the schema says whose it is.
+#[test]
+fn a_field_of_another_specification_is_refused_by_its_name() {
+    let catalogue = |text: &str| -> Value { serde_json::from_str(text).unwrap() };
+    let (uae, en16931) = (catalogue(json_doc::FIELDS), catalogue(json_doc::FIELDS_EN16931));
+    let of = |v: &Value| {
+        let mut all = Vec::new();
+        value_paths(v, "", &mut all);
+        all.into_iter().collect::<std::collections::BTreeSet<_>>()
+    };
+    let schema: Value = serde_json::from_str(json_doc::SCHEMA).unwrap();
+    for (name, own, foreign, from, says) in [
+        ("standard-invoice", &uae, &en16931, "EN 16931 only", "pint-ae"),
+        ("bis-billing-3", &en16931, &uae, "PINT AE only", "bis-billing-3"),
+        ("xrechnung", &en16931, &uae, "PINT AE only", "xrechnung"),
+        ("nlcius", &en16931, &uae, "PINT AE only", "nlcius"),
+    ] {
+        let (own, foreign_paths) = (of(own), of(foreign));
+        let only: std::collections::BTreeSet<_> = foreign_paths.difference(&own).collect();
+        let mut checked = 0;
+        for path in &only {
+            // With an object goes what is in it.
+            if path.rsplit_once('.').is_some_and(|(parent, _)| only.contains(&parent.to_string())) {
+                continue;
+            }
+            let path = path.as_str();
+            let mut doc = example(name);
+            transplant(&mut doc, foreign, path);
+            if path == "out_of_scope" {
+                doc[path] = json!(true);
+            }
+            let concrete = path.replace("[]", "[0]");
+            let found = problems(&doc);
+            let refused = found.iter().find(|(p, _)| *p == concrete);
+            let (_, message) = refused.unwrap_or_else(|| panic!("{name} with {path}: {found:?}\n{doc:#}"));
+            assert!(message.starts_with(&format!("{concrete} is not a field of {says}")), "{message}");
+            checked += 1;
+            // (The seller's is everybody's.)
+            if path != "buyer.legal_form" {
+                let description = describe(&schema, path);
+                assert!(description.starts_with(from), "the schema does not say whose {path} is: {description}");
+            }
+        }
+        assert!(checked > 7, "{name}: {checked}");
+    }
+    for path in of(&uae).intersection(&of(&en16931)) {
+        let description = describe(&schema, path);
+        assert!(
+            !description.contains("PINT AE only") && !description.contains("EN 16931 only"),
+            "{path}: {description}"
+        );
+    }
+    // Categories, and the document types.
+    let mut doc = example("standard-invoice");
+    doc["lines"][0]["vat"] = json!({ "category": "K" });
+    assert_eq!(problems(&doc)[0].1, "lines[0].vat.category K is not a category of pint-ae");
+    let mut doc = example("bis-billing-3");
+    doc["allowances"][0]["vat"] = json!({ "category": "N", "rate": "21" });
+    assert_eq!(problems(&doc)[0].1, "allowances[0].vat.category N is not a category of bis-billing-3");
+    for name in ["xrechnung", "nlcius"] {
+        let mut doc = example(name);
+        doc["self_billing"] = json!(true);
+        assert_eq!(
+            problems(&doc),
+            [("self_billing".into(), format!("self_billing {name} has no self-billing document"))]
+        );
+    }
+    let mut doc = example("bis-billing-3");
+    doc["buyer"]["tax_registration_id"] = json!("1");
+    assert_eq!(paths(&doc), ["buyer.tax_registration_id"], "the seller's only (BT-32)");
+    // Left out, or null: PINT AE, as ever.
+    let mut doc = example("standard-invoice");
+    let xml = prepare(&doc).unwrap().xml;
+    for same in [json!(null), json!("pint-ae")] {
+        doc["specification"] = same;
+        assert_eq!(prepare(&doc).unwrap().xml, xml);
+    }
+    // What a generated client writes out though nobody gave it.
+    let mut bis = example("bis-billing-3");
+    let xml = prepare(&bis).unwrap().xml;
+    (bis["self_billing"], bis["out_of_scope"]) = (json!(false), json!(false));
+    assert_eq!(prepare(&bis).unwrap().xml, xml);
+    doc["specification"] = json!("pint-sg");
+    let (path, message) = problems(&doc).remove(0);
+    assert_eq!(path, "specification");
+    assert!(message.contains("must be one of pint-ae, bis-billing-3, xrechnung, nlcius"), "{message}");
+}
+
+/// A service that does not exchange the specification names those that a JSON document can have instead.
+#[test]
+fn a_specification_that_is_not_exchanged_is_refused_with_those_that_are() {
+    let refused = |enabled: &[&'static str]| {
+        let enabled = fiscenvo_asp::spec::parse_list(enabled.iter().copied()).unwrap();
+        let body = serde_json::to_vec(&example("standard-invoice")).unwrap();
+        match json_doc::prepare_in(&enabled, &body, usize::MAX) {
+            Err(Refusal::Invalid(p)) => p.into_iter().map(|p| (p.rule, p.path, p.message)).collect::<Vec<_>>(),
+            other => panic!("{:?}", other.map(|p| p.xml)),
+        }
+    };
+    for (enabled, instead) in
+        [(&["pint-my", "bis-billing-3", "nlcius"][..], "only bis-billing-3, nlcius"), (&["pint-my"], "send UBL")]
+    {
+        let message = format!("specification pint-ae is not exchanged by this service: {instead}");
+        assert_eq!(refused(enabled), [("asp-specification", "specification".to_string(), message)]);
+    }
+}
+
+/// The schema's description of the field at `path`.
+fn describe(schema: &Value, path: &str) -> String {
+    let mut node = schema;
+    for step in path.split('.') {
+        let (key, each) = step.strip_suffix("[]").map_or((step, false), |k| (k, true));
+        node = &node["properties"][key];
+        if each {
+            node = &node["items"];
+        }
+        if let Some(r) = node["$ref"].as_str().filter(|_| !path.ends_with(step)) {
+            node = &schema["$defs"][r.rsplit('/').next().unwrap()];
+        }
+    }
+    node["description"].as_str().unwrap_or_default().to_string()
+}
+
+/// Each reason why no VAT is charged goes into the breakdown once; what the category says itself is filled in.
+#[test]
+fn reasons_without_vat_go_into_the_breakdown() {
+    let base = example("bis-billing-3");
+    let with = |vats: &[Value]| {
+        let mut doc = base.clone();
+        doc.as_object_mut().unwrap().remove("allowances");
+        let line = doc["lines"][0].clone();
+        doc["lines"] = vats
+            .iter()
+            .map(|v| {
+                let mut l = line.clone();
+                l["vat"] = v.clone();
+                l
+            })
+            .collect();
+        doc
+    };
+    let reason = |doc: &Value| {
+        let xml = prepare(doc).unwrap_or_else(|e| panic!("{e:?}")).xml;
+        let (breakdown, lines) = xml.split_once("<cac:LegalMonetaryTotal>").unwrap();
+        assert!(!lines.contains("TaxExemption"), "not on the lines: {lines}");
+        let of = |tag: &str| {
+            let (open, close) = (format!("<cbc:{tag}>"), format!("</cbc:{tag}>"));
+            let all: Vec<_> =
+                breakdown.split(&open).skip(1).map(|x| x.split(&close).next().unwrap().to_string()).collect();
+            all.join("|")
+        };
+        (of("TaxExemptionReasonCode"), of("TaxExemptionReason"))
+    };
+    let own = |code: &str, text: &str| (code.to_string(), text.to_string());
+    for (category, code) in [("AE", "VATEX-EU-AE"), ("K", "VATEX-EU-IC"), ("G", "VATEX-EU-G"), ("O", "VATEX-EU-O")] {
+        assert_eq!(reason(&with(&[json!({ "category": category })])), own(code, ""));
+        // The words that a country's law asks for stand alone.
+        let words = json!({ "category": category, "exemption_reason": "Steuerfrei" });
+        assert_eq!(reason(&with(&[json!({ "category": category }), words])), own("", "Steuerfrei"));
+    }
+    let mut dutch = example("nlcius");
+    dutch["lines"][0]["vat"] = json!({ "category": "AE" });
+    assert_eq!(reason(&dutch), own("", "Reverse charge"), "NLCIUS recommends no codes (BR-NL-35)");
+    // Given with one line, it is the reason of all; two different ones do not fit into one breakdown.
+    let exempt = json!({ "category": "E", "exemption_reason_code": "VATEX-EU-132-1I" });
+    let silent = json!({ "category": "E" });
+    assert_eq!(reason(&with(&[silent.clone(), exempt.clone()])), own("VATEX-EU-132-1I", ""));
+    let other = json!({ "category": "E", "exemption_reason": "Insurance" });
+    assert_eq!(paths(&with(&[exempt.clone(), silent.clone(), other])), ["lines[2].vat.exemption_reason"]);
+    let standard = json!({ "category": "S", "rate": "21" });
+    assert_eq!(paths(&with(&[standard, silent])), ["lines[1].vat.exemption_reason_code"]);
+    let taxed = json!({ "category": "S", "rate": "21", "exemption_reason_code": "VATEX-EU-132-1I" });
+    assert_eq!(paths(&with(&[taxed])), ["lines[0].vat.exemption_reason_code"]);
+    for category in ["S", "L", "M"] {
+        assert_eq!(paths(&with(&[json!({ "category": category })])), ["lines[0].vat.rate"]);
+    }
+}
+
+/// What takes an invoice back is the same amounts below zero, to the cent.
+#[test]
+fn a_negative_invoice_is_the_invoice_turned_around() {
+    for (quantity, price, percent, net) in
+        [("1", "1.005", "50", "1.01"), ("3", "0.335", "2.5", "1.01"), ("0.5", "0.01", "1", "0.01")]
+    {
+        let mut doc = example("bis-billing-3");
+        doc["lines"] = json!([{ "quantity": quantity, "unit_code": "C62", "price": price, "item": { "name": "x" },
+                                "vat": { "category": "S", "rate": "21" } }]);
+        doc["allowances"][0]["base_amount"] = json!("0.10");
+        doc["allowances"][0]["percent"] = json!(percent);
+        let there = prepare(&doc).unwrap().totals;
+        assert_eq!(there.line_total.unwrap().0, decimal(net));
+        doc["lines"][0]["quantity"] = json!(format!("-{quantity}"));
+        doc["allowances"][0]["base_amount"] = json!("-0.10");
+        let back = prepare(&doc).unwrap().totals;
+        let all = |t: &json_doc::model::Totals| {
+            [t.line_total, t.allowance_total, t.total_without_vat, t.vat_total, t.amount_due].map(|m| m.unwrap().0)
+        };
+        assert_eq!(all(&back), all(&there).map(|x| -x), "{quantity} x {price}");
+    }
+}
+
+/// What XRechnung asks for is said at the field and in English, all of it at once, before its own rules say it in
+/// German.
+#[test]
+fn what_xrechnung_requires_is_said_at_the_field() {
+    let good = example("xrechnung");
+    assert_eq!(problems(&good), []);
+    let mut bare = good.clone();
+    for (parent, field) in [("", "buyer_reference"), ("", "payment_means"), ("seller", "contact"), ("seller", "vat_id")]
+    {
+        remove(&mut bare, parent, field);
+    }
+    for party in ["seller", "buyer"] {
+        bare[party]["address"] = json!({ "country": "DE" });
+    }
+    bare["delivery"] = json!({ "address": { "country": "DE" } });
+    let found = problems(&bare);
+    let expected = [
+        ("buyer_reference", "BR-DE-15"),
+        ("seller.contact", "BR-DE-2"),
+        ("seller.vat_id", "BR-DE-16"),
+        ("seller.address.city", "BR-DE-3"),
+        ("seller.address.postal_code", "BR-DE-4"),
+        ("buyer.address.city", "BR-DE-8"),
+        ("buyer.address.postal_code", "BR-DE-9"),
+        ("delivery.address.city", "BR-DE-10"),
+        ("delivery.address.postal_code", "BR-DE-11"),
+        ("payment_means", "BR-DE-1"),
+    ];
+    assert_eq!(found.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), expected.map(|(p, _)| p));
+    for ((_, message), (_, rule)) in found.iter().zip(expected) {
+        assert!(message.contains(&format!("({rule})")), "{message}");
+    }
+    let account = json!({ "id": "DE75512108001245126199" });
+    let card = json!({ "number": "1234", "network": "VISA" });
+    let mandate = json!({ "id": "MD-1" });
+    let discount = |terms: &str| json!({ "payment_terms": terms });
+    let file = json!({ "id": "A", "filename": "a.csv", "mime_code": "text/csv", "content": "ZGF0ZQo=" });
+    for (change, expected) in [
+        (json!({ "payment_means": [{ "code": "58" }] }), vec!["payment_means[0].account"]),
+        (
+            json!({ "payment_means": [{ "code": "30", "account": account, "card": card }] }),
+            vec!["payment_means[0].card"],
+        ),
+        (
+            json!({ "payment_means": [{ "code": "48", "account": account }] }),
+            vec!["payment_means[0].account", "payment_means[0].card"],
+        ),
+        (
+            json!({ "payment_means": [{ "code": "59", "mandate": mandate }] }),
+            vec!["payment_means[0].mandate.creditor_id", "payment_means[0].mandate.payer_account"],
+        ),
+        // (Neither rule speaks of other ways to pay.)
+        (json!({ "payment_means": [{ "code": "10" }] }), vec![]),
+        (json!({ "seller": { "contact": { "name": "A" } } }), vec!["seller.contact.telephone", "seller.contact.email"]),
+        (discount("#SKONTO#TAGE=14#PROZENT=2.00#BASISBETRAG=-357.93#\n30 days"), vec![]),
+        (discount("30 days, 2 % within 14"), vec![]),
+        (discount("#SKONTO#TAGE=14#PROZENT=2#"), vec!["payment_terms"]),
+        (discount("30 days\n #SKONTO#TAGE=x#PROZENT=2.00#"), vec!["payment_terms"]),
+        (discount("#Skonto#TAGE=14#PROZENT=2.00#"), vec!["payment_terms"]),
+        (json!({ "attachments": [file, file] }), vec!["attachments[1].filename"]),
+        (json!({ "attachments": [{ "id": "B", "uri": "seller.example/b.pdf" }] }), vec!["attachments[0].uri"]),
+        (json!({ "attachments": [{ "id": "B", "uri": "https://seller.example/b.pdf" }] }), vec![]),
+    ] {
+        let mut doc = good.clone();
+        for (field, value) in change.as_object().unwrap() {
+            match value.as_object() {
+                Some(inner) => inner.iter().for_each(|(k, v)| doc[field][k] = v.clone()),
+                None => doc[field] = value.clone(),
+            }
+        }
+        assert_eq!(paths(&doc), expected, "{change}");
+    }
+    // A cash discount ends with its line break, which reading the text took away (BR-DE-18).
+    let mut indented = good.clone();
+    indented["payment_terms"] = json!("30 days\n  #SKONTO#TAGE=14#PROZENT=2.00#");
+    for doc in [&good, &indented] {
+        assert!(prepare(doc).unwrap().xml.contains("PROZENT=2.00#\n</cbc:Note>"));
+    }
+    // A seller outside the scope of VAT has no number to give.
+    let mut free = bare;
+    free["lines"].as_array_mut().unwrap().iter_mut().for_each(|l| l["vat"] = json!({ "category": "O" }));
+    assert!(!paths(&free).contains(&"seller.vat_id".to_string()));
+}
+
+/// What UBL carries at another place, or not at all, for a credit note, a direct debit and a mere reference.
+#[test]
+fn en16931_fields_land_where_ubl_has_them() {
+    let has = |doc: &Value, wanted: &[&str]| {
+        let xml = prepare(doc).unwrap_or_else(|e| panic!("{e:?}")).xml.replace(['\n', ' '], "");
+        for w in wanted {
+            assert!(xml.contains(&w.replace(' ', "")), "{w} is not in {xml}");
+        }
+    };
+    let mut credit = example("bis-credit-note");
+    has(
+        &credit,
+        &["<cbc:PaymentMeansCode>30</cbc:PaymentMeansCode><cbc:PaymentDueDate>2027-01-14</cbc:PaymentDueDate>"],
+    );
+    let two = json!([credit["payment_means"][0], credit["payment_means"][0]]);
+    credit["payment_means"] = two;
+    assert_eq!(prepare(&credit).unwrap().xml.matches("PaymentDueDate").count(), 2, "once, open and closed");
+    credit.as_object_mut().unwrap().remove("payment_means");
+    assert_eq!(paths(&credit), ["due_date"]);
+    // The bank's identifier of who collects belongs to the payee, or to the seller where there is none.
+    let mut debit = example("bis-intra-community");
+    let creditor =
+        "<cac:PartyIdentification><cbc:ID schemeID=\"SEPA\">BE68ZZZ0123456789</cbc:ID></cac:PartyIdentification>";
+    let written = |doc: &Value| prepare(doc).unwrap().xml.matches("schemeID=\"SEPA\"").count();
+    has(&debit, &[&format!("<cac:PayeeParty>{creditor}")]);
+    assert_eq!(written(&debit), 1);
+    debit.as_object_mut().unwrap().remove("payee");
+    has(&debit, &[&format!("0123456749</cbc:EndpointID>{creditor}")]);
+    assert_eq!(written(&debit), 1);
+    let mut other = debit["payment_means"][0].clone();
+    debit["payment_means"].as_array_mut().unwrap().push(other.clone());
+    assert_eq!(problems(&debit), []);
+    other["mandate"]["creditor_id"] = json!("BE68ZZZ9876543210");
+    debit["payment_means"][1] = other;
+    assert_eq!(paths(&debit), ["payment_means[1].mandate.creditor_id"], "UBL has it once");
+    // A document that the buyer has already, as Greece names its MARK number.
+    let mut mark = example("bis-billing-3");
+    mark["attachments"] = json!([{ "id": "400001234567890", "description": "##M.AR.K##" }]);
+    has(&mark, &["<cbc:DocumentDescription>##M.AR.K##</cbc:DocumentDescription></cac:AdditionalDocumentReference>"]);
+    let mut uae = example("standard-invoice");
+    uae["attachments"] = mark["attachments"].clone();
+    assert_eq!(paths(&uae), ["attachments[0]"]);
+    // Each needs the VAT identifier under its specification's name.
+    for (name, field) in [("standard-invoice", "trn"), ("bis-billing-3", "vat_id")] {
+        let mut doc = example(name);
+        doc["tax_representative"] = json!({ "name": "R", "address": { "country": "BE" } });
+        assert_eq!(paths(&doc), [format!("tax_representative.{field}")]);
+    }
 }
 
 // ==== Hostile input ===============================================================================================
@@ -756,23 +1216,29 @@ fn value_paths(v: &Value, prefix: &str, out: &mut Vec<String>) {
 }
 
 /// The schema, the model and the documentation name the same fields: the schema's property paths equal those
-/// of the every-field catalogue (which the model reads, so every name is the model's), the required ones are the
+/// of the every-field catalogues (which the model reads, so every name is the model's), the required ones are the
 /// model's, and the guide mentions each field.
 #[test]
 fn the_schema_the_model_and_the_guide_agree() {
     let schema: Value = serde_json::from_str(json_doc::SCHEMA).unwrap();
     let fields: Value = serde_json::from_str(json_doc::FIELDS).unwrap();
+    let en16931: Value = serde_json::from_str(json_doc::FIELDS_EN16931).unwrap();
     let mut a = Vec::new();
     schema_paths(&schema, &schema, "", &mut a);
     let mut b = Vec::new();
     value_paths(&fields, "", &mut b);
+    value_paths(&en16931, "", &mut b);
+    // (A party of the schema is either of the two, and this is the seller's alone.)
+    b.push("buyer.tax_registration_id".into());
     a.sort();
     a.dedup();
     b.sort();
     b.dedup();
-    assert_eq!(a, b, "schema vs fields.json");
-    // The catalogue is read by the model (deny_unknown_fields: every name is known).
-    serde_json::from_value::<json_doc::model::Document>(fields.clone()).unwrap();
+    assert_eq!(a, b, "schema vs fields.json and fields.en16931.json");
+    // The catalogues are read by the model (deny_unknown_fields: every name is known).
+    for fields in [&fields, &en16931] {
+        serde_json::from_value::<json_doc::model::Document>(fields.clone()).unwrap();
+    }
     // Required in the schema ⇔ the model refuses the document without it.
     let mut required = Vec::new();
     fn walk(schema: &Value, node: &Value, at: &str, out: &mut Vec<String>) {
@@ -796,8 +1262,9 @@ fn the_schema_the_model_and_the_guide_agree() {
     }
     walk(&schema, &schema, "", &mut required);
     for path in &b {
-        let mut v = fields.clone();
         let (parent, field) = path.rsplit_once('.').unwrap_or(("", path));
+        let has = |v: &Value| v.pointer(&format!("/{}", path.replace("[]", ".0").replace('.', "/"))).is_some();
+        let mut v = if has(&fields) { fields.clone() } else { en16931.clone() };
         remove(&mut v, parent, field);
         let refused = serde_json::from_value::<json_doc::model::Document>(v)
             .err()
@@ -810,7 +1277,7 @@ fn the_schema_the_model_and_the_guide_agree() {
     let end = "<!-- end of field reference -->";
     let (from, to) =
         (guide.find(start).expect("the guide has the field reference markers") + start.len(), guide.find(end).unwrap());
-    let reference = field_reference(&schema, &fields);
+    let reference = field_reference(&schema, &both(&fields, &en16931));
     if std::env::var("UPDATE_GOLDEN").as_deref() == Ok("1") {
         guide.replace_range(from..to, &reference);
         std::fs::write(&guide_path, &guide).unwrap();
@@ -820,11 +1287,27 @@ fn the_schema_the_model_and_the_guide_agree() {
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/json-document.schema.json"))
             .unwrap();
     assert_eq!(published, json_doc::SCHEMA, "docs/json-document.schema.json is a copy of the served schema");
-    for name in ["standard-invoice", "credit-note", "foreign-currency"] {
+    for name in ["standard-invoice", "credit-note", "foreign-currency", "bis-billing-3", "xrechnung", "nlcius"] {
         let text =
             std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/json/{name}.json")))
                 .unwrap();
         assert!(guide.contains(text.trim()), "the guide shows tests/json/{name}.json as it is");
+    }
+}
+
+/// The first catalogue with what only the second one has: an example for each field of the schema.
+fn both(a: &Value, b: &Value) -> Value {
+    match (a, b) {
+        (Value::Object(a), Value::Object(b)) => {
+            let mut all = a.clone();
+            for (k, v) in b {
+                let merged = a.get(k).map_or_else(|| v.clone(), |x| both(x, v));
+                all.insert(k.clone(), merged);
+            }
+            Value::Object(all)
+        }
+        (Value::Array(a), Value::Array(b)) if a.len() == 1 && b.len() == 1 => json!([both(&a[0], &b[0])]),
+        _ => a.clone(),
     }
 }
 

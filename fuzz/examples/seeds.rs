@@ -52,13 +52,16 @@ fn main() {
         put("xml", n, x.as_bytes());
     }
     put("sbdh", "invoice", sbd.as_bytes());
-    // JSON documents: the guide's examples, the every-field catalogue (refused as a whole, so the fuzzer starts
-    // from both sides of the checks) and the schema.
-    for n in ["standard-invoice", "credit-note", "foreign-currency"] {
+    // JSON documents: the guide's examples and the every-field catalogues (refused as a whole, so the fuzzer starts
+    // from both sides of the checks).
+    let pint_ae = ["standard-invoice", "credit-note", "foreign-currency"];
+    let bis = ["bis-billing-3", "bis-credit-note", "bis-self-billing", "bis-intra-community"];
+    for n in pint_ae.into_iter().chain(bis).chain(["xrechnung", "nlcius"]) {
         let j = std::fs::read(format!("{}/../crates/asp/tests/json/{n}.json", env!("CARGO_MANIFEST_DIR"))).unwrap();
         put("json_document", n, &j);
     }
     put("json_document", "fields", fiscenvo_asp::json_doc::FIELDS.as_bytes());
+    put("json_document", "fields.en16931", fiscenvo_asp::json_doc::FIELDS_EN16931.as_bytes());
     // AS4: the real message, its receipt, errors.
     let (ct, body) = &f.message;
     put("as4_receive", "message", &with_ct(ct, body));

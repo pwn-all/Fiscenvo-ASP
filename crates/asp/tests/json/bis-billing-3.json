@@ -1,0 +1,53 @@
+{
+  "specification": "bis-billing-3",
+  "kind": "invoice",
+  "number": "2026-0417",
+  "issue_date": "2026-12-15",
+  "due_date": "2027-01-14",
+  "currency": "EUR",
+  "order_reference": "PO-5521",
+  "seller": {
+    "name": "Kantoor Plus BV",
+    "endpoint": "0208:0123456749",
+    "vat_id": "BE0123456749",
+    "legal_registration": { "id": "0123456749", "scheme": "0208" },
+    "address": { "street": "Kerkstraat 12", "city": "Gent", "postal_code": "9000", "country": "BE" }
+  },
+  "buyer": {
+    "name": "Het Anker NV",
+    "endpoint": "0208:0987654394",
+    "vat_id": "BE0987654394",
+    "address": { "street": "Grote Markt 3", "city": "Mechelen", "postal_code": "2800", "country": "BE" }
+  },
+  "delivery": { "date": "2026-12-11" },
+  "payment_means": [
+    { "code": "30", "payment_id": "+++090/9337/55493+++", "account": { "id": "BE71096123456769" } }
+  ],
+  "allowances": [
+    { "base_amount": "742.00", "percent": "5", "reason": "Volume discount", "reason_code": "95", "vat": { "category": "S", "rate": "21" } }
+  ],
+  "lines": [
+    {
+      "quantity": "4",
+      "unit_code": "H87",
+      "price": "185.50",
+      "gross_price": "199.00",
+      "item": { "name": "Office chair", "sellers_id": "CH-204" },
+      "vat": { "category": "S", "rate": "21" }
+    },
+    {
+      "quantity": "30",
+      "unit_code": "H87",
+      "price": "12.95",
+      "item": { "name": "Handbook of safety at work" },
+      "vat": { "category": "S", "rate": "6" }
+    },
+    {
+      "quantity": "1",
+      "unit_code": "C62",
+      "price": "250",
+      "item": { "name": "Safety course", "description": "One day, given by a recognised school" },
+      "vat": { "category": "E", "exemption_reason_code": "VATEX-EU-132-1I" }
+    }
+  ]
+}

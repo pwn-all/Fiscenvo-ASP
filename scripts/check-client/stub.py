@@ -5,7 +5,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qsl, urlsplit
 
 INVOICE = json.load(open("invoice.json"))
-DEFAULTS = {"self_billing": False, "out_of_scope": False}  # the schema's; a client may write them out
+# The schema's; a client may write them out.
+DEFAULTS = {"specification": "pint-ae", "self_billing": False, "out_of_scope": False}
 UBL = b"<Invoice/>"
 SUBMIT = json.load(open("openapi.json"))["paths"]["/v1/documents"]["post"]
 DOCUMENT = SUBMIT["responses"]["202"]["content"]["application/json"]["example"]

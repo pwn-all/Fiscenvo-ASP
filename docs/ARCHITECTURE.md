@@ -382,30 +382,39 @@ the cases the current release refuses for ibr-co-14).
 
 ## JSON documents
 
-Clients without a UBL writer send a JSON model of the PINT AE invoice or credit note (`crates/asp/src/json_doc`,
-docs/JSON-INVOICES.md). It is a front end to the existing pipeline, not a second one:
+Clients without a UBL writer send a JSON model of the invoice or credit note (`crates/asp/src/json_doc`,
+docs/JSON-INVOICES.md): of PINT AE, or of EN 16931 as BIS Billing 3.0, XRechnung or NLCIUS, which `specification` names. It
+is a front end to the existing pipeline, not a second one:
 
 1. **Read** (`json_doc::model`): serde structs with `deny_unknown_fields`; duplicate keys refused (serde); text
    trimmed, non-blank, without control characters; decimals read from their JSON text (`RawValue`), never through
    a float, at most 28 significant digits; dates and times in their lexical forms. `serde_path_to_error` gives the
-   path of the first error. Field combinations the schema cannot express are checked next (`json_doc::check`).
+   path of the first error. Field combinations the schema cannot express are checked next (`json_doc::check`). The model
+   is one for all specifications: a field that the document's does not have is refused by its name, and what sets
+   EN 16931 and XRechnung apart is in one place (`json_doc::en16931`).
 2. **Calculate** (`json_doc::calc`): line net amounts, allowances and charges, the VAT breakdown and the totals as
-   PINT AE 4.1 and 4.3 define them, in checked `Decimal`; rounding half up as the rules' XPath `round()`. One
+   PINT AE 4.1 and 4.3 and BIS Billing 3.0 chapter 10 define them, in checked `Decimal`. PINT AE rounds half up as its
+   rules' XPath `round()`, EN 16931 half away from zero: a negative invoice has to take back what the invoice asked for. One
    deliberate deviation for interoperability: at an exact half cent where PINT AE 1.0.4's official artefacts
    (XPath doubles) round a line net amount or a percentage allowance down, their value is written (1.0.5 accepts
    0.02 either way); totals a client states with exact rounding win (`calc::legacy_round`). Totals a client states
    must equal ours, else `422` with the expected value.
 3. **Write** (`json_doc::write`): UBL 2.1 in the schema's element order (Invoice and CreditNote differ), escaped
-   with `peppol::xml::esc`, deterministic (golden files), capped at `MAX_DOCUMENT_BYTES` while it is written. A UUID
-   left out is derived (UUID v5 of the issuer's endpoint, kind and number), so retries meet the duplicate checks.
+   with `peppol::xml::esc`, deterministic (golden files), capped at `MAX_DOCUMENT_BYTES` while it is written. A PINT AE
+   UUID left out is derived (UUID v5 of the issuer's endpoint, kind and number), so retries meet the duplicate checks.
 4. **Submit**: the UBL goes to `pipeline::submit_with` / `pipeline::check`, the same code as an XML submission:
    validation against every accepted version, idempotency (the digest is the UBL's), duplicate UUID and number,
    storage, sending, reporting. The JSON is not stored.
-5. **Name the field** (`json_doc::locate`): the validator names places in the UBL, which the client did not write. A table maps each rule a client can cause to the JSON fields it may concern; where there are several, or
-   the field is in an array, the rule is reproduced on variants of the client's document (other candidates swapped
-   for known-good values from `json_doc/fields.json`, arrays halved down to the first element that still raises it),
-   at most 120 validations and 32 MiB of UBL written per request (so the search never costs more than checking one
-   and a half of the largest documents, however long it runs on a blocking thread), for bodies up to 512 KiB.
+5. **Name the field** (`json_doc::locate`): the validator names places in the UBL, which the client did not write. A table
+   maps each rule a client can cause to the JSON fields it may concern (`locate/official.rs`: those of the official
+   rules); where there are several, or the field is in an array, the rule is reproduced on variants of the client's
+   document (other candidates swapped for known-good values from `json_doc/fields.json` or `fields.en16931.json`, arrays
+   halved down to the first element that still raises it), at most 120 validations and 32 MiB of UBL written per request (so
+   the search never costs more than checking one and a half of the largest documents), for bodies up to 512 KiB. The
+   official rules get 100 million units of work for it, a fifth of what one of their stylesheets may take on a document
+   (`rules::MAX_WORK`), in one of the turns that every check waits for (`AppState::compute`). A warning of what the next
+   release will refuse is looked for by the rules of that release. Which of several fields an official rule is about is not
+   guessed when the search does not decide it: the error then has no `path`.
 
 Proof: golden UBL for the guide's examples; 800 generated documents (every document type, VAT category,
 allowances and charges at both levels, foreign currency, special transaction types, self-billing) accepted by our
@@ -413,7 +422,12 @@ rules in the versions they target, and with `make official`, 240 of them and 750
 official XSD and Schematron of both versions with the same verdict and rule ids as ours (the half cents above
 included: our 1.0.4 rules compute in doubles like its artefacts); 43 mutations each refused at its field; the schema,
 the serde model and the guide's field reference kept equal by a test; an end-to-end test from JSON to AS4 and the
-corner-5 report.
+corner-5 report. For EN 16931 (`tests/official_rules.rs`, `make official`): the guide's examples and 900 generated documents
+(every category, allowances and charges at both levels, foreign currency, exemptions, credit notes, self-billing, negative
+invoices, half cents) accepted by the UBL 2.1 XSD and by every release of their specification's rules, BIS Billing 3.1.0
+among them, their amounts calculated once more in the test; 58 defects refused at their field under each release;
+every fatal rule of the releases either in the table or on a list of those that our UBL cannot break; the examples sent as
+JSON and delivered.
 
 ## Document life cycle
 
@@ -851,10 +865,12 @@ The service assumes every dependency fails, and each failure has one tested beha
 
 ## Data at rest
 
-Document payloads, Tax Data Documents, what MyInvois gets, AS4 receipts (ours and corner 5's), validation errors, event
-details, the records of end users, a partner's evidence, webhook payloads and webhook secrets are sealed with
-XChaCha20-Poly1305 under `ARCHIVE_KEYS`; the row id and column are authenticated, so a ciphertext cannot be moved to another
-row. Identifiers, states and dates stay in clear for queries. API keys are stored as HMAC-SHA256 with a pepper. Retention is `RETENTION_YEARS` (default 7; with `pint-ae` at least 7, per UAE PASR Annexure Item 5).
+Document payloads, what lists show of them (names, amount, due date: `documents.overview`), Tax Data Documents, what
+MyInvois gets, AS4 receipts (ours and corner 5's), validation errors, event details, the records of end users, a partner's
+evidence, webhook payloads and webhook secrets are sealed with XChaCha20-Poly1305 under `ARCHIVE_KEYS`; the row id and
+column are authenticated, so a ciphertext cannot be moved to another row. Identifiers, states and dates stay in clear for
+queries. API keys are stored as HMAC-SHA256 with a pepper. Retention is `RETENTION_YEARS` (default 7; with `pint-ae` at
+least 7, per UAE PASR Annexure Item 5).
 
 ## Open questions and resolved specifications
 

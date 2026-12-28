@@ -5,9 +5,10 @@ info:
   summary: E-invoicing over Peppol with reports to the tax authority, for client software and partners.
   description: |
     The HTTP API of Fiscenvo-ASP, the software of an e-invoicing service provider. Client software submits invoices and
-    credit notes: UBL 2.1 of any `Specification` that the service exchanges, or a JSON document from which it writes a
-    PINT AE one. The service validates them, sends them over Peppol, gives the tax authority what the country asks for
-    (in the UAE a report of each document to the FTA), and receives documents for the client's Peppol participants.
+    credit notes: UBL 2.1 of any `Specification` that the service exchanges, or a JSON document from which it writes one of
+    PINT AE, BIS Billing 3.0, XRechnung or NLCIUS. The service validates them, sends them over Peppol, gives the tax
+    authority what the country asks for (in the UAE a report of each document to the FTA), and receives documents for the
+    client's Peppol participants.
     Partners (ERP and accounting vendors) manage their client companies under `/v1/partner`. A sandbox company runs the
     same calls on a simulated network.
 
@@ -305,9 +306,11 @@ paths:
           troubleshooting; it is no tax record.
         * `warnings` in the answer refuse nothing: what the rules only advise, and what the next release of them will refuse, with
           its day. They are not stored: a repeat of the request and `GET /v1/documents/{id}` do not have them.
-        * A JSON document (`application/json`) is read strictly, its amounts and totals are calculated as PINT AE
-          defines them, and the UBL written from it goes through the same steps. One that cannot become UBL is
-          `422 invalid_document` and nothing is stored. Its stored errors also name the JSON field (`path`).
+        * A JSON document (`application/json`) is read strictly, its amounts and totals are calculated as its
+          `specification` defines them (PINT AE when it names none; `bis-billing-3`, `xrechnung` or `nlcius`), and the UBL
+          written from it goes through the same steps. One that cannot become UBL, or whose specification this service
+          does not exchange, is `422 invalid_document` and nothing is stored. Its stored errors also name the JSON field
+          (`path`).
           The body and the UBL written from it are each limited to `MAX_DOCUMENT_BYTES`.
       security:
         - clientKey: [documents:write]
@@ -366,6 +369,11 @@ paths:
                 issue_date: '2026-12-15'
                 sender: '0235:1001234567'
                 receiver: '0235:1007654321'
+                seller_name: Falcon Trading L.L.C
+                buyer_name: Oasis Retail LLC
+                currency: AED
+                amount_due: '1050.00'
+                due_date: '2027-01-14'
                 document_type: 'peppol-doctype-wildcard::urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:peppol:pint:billing-1@ae-1::2.1'
                 pint_version: 1.0.5
                 errors: []
@@ -434,6 +442,11 @@ paths:
                     issue_date: null
                     sender: ''
                     receiver: ''
+                    seller_name: null
+                    buyer_name: null
+                    currency: null
+                    amount_due: null
+                    due_date: null
                     document_type: ''
                     pint_version: null
                     errors:
@@ -604,6 +617,11 @@ paths:
                 issue_date: '2026-12-15'
                 sender: '0235:1001234567'
                 receiver: '0235:1007654321'
+                seller_name: Falcon Trading L.L.C
+                buyer_name: Oasis Retail LLC
+                currency: AED
+                amount_due: '1050.00'
+                due_date: '2027-01-14'
                 document_type: 'peppol-doctype-wildcard::urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:peppol:pint:billing-1@ae-1::2.1'
                 pint_version: 1.0.5
                 errors: []
@@ -2583,6 +2601,11 @@ webhooks:
                 id: 4e5f6071-8293-4a4b-9c5d-6e7f80919a2b
                 sender: '0235:1001234567'
                 receiver: '0235:1007654321'
+                seller_name: Falcon Trading L.L.C
+                buyer_name: Oasis Retail LLC
+                currency: AED
+                amount_due: '1050.00'
+                due_date: '2027-01-14'
       responses:
         2XX:
           $ref: '#/components/responses/WebhookReceived'
@@ -3011,8 +3034,8 @@ components:
       required: true
       description: >-
         The invoice or credit note as UBL 2.1 (`application/xml` or `text/xml`, UTF-8): PINT AE, or another
-        `Specification` this service exchanges; or the JSON document (`application/json`), always PINT AE. At most
-        `MAX_DOCUMENT_BYTES`.
+        `Specification` this service exchanges; or the JSON document (`application/json`), PINT AE too or what its
+        `specification` names. At most `MAX_DOCUMENT_BYTES`.
       content:
         application/xml:
           schema:
@@ -3088,6 +3111,80 @@ components:
                   total_without_vat: '1000.00'
                   vat_total: '50.00'
                   amount_due: '1050.00'
+            bis_billing_3:
+              summary: A Belgian invoice in BIS Billing 3.0
+              value:
+                specification: bis-billing-3
+                kind: invoice
+                number: '2026-0417'
+                issue_date: '2026-12-15'
+                due_date: '2027-01-14'
+                currency: EUR
+                order_reference: PO-5521
+                seller:
+                  name: Kantoor Plus BV
+                  endpoint: '0208:0123456749'
+                  vat_id: BE0123456749
+                  legal_registration:
+                    id: '0123456749'
+                    scheme: '0208'
+                  address:
+                    street: Kerkstraat 12
+                    city: Gent
+                    postal_code: '9000'
+                    country: BE
+                buyer:
+                  name: Het Anker NV
+                  endpoint: '0208:0987654394'
+                  vat_id: BE0987654394
+                  address:
+                    street: Grote Markt 3
+                    city: Mechelen
+                    postal_code: '2800'
+                    country: BE
+                delivery:
+                  date: '2026-12-11'
+                payment_means:
+                  - code: '30'
+                    payment_id: '+++090/9337/55493+++'
+                    account:
+                      id: BE71096123456769
+                allowances:
+                  - base_amount: '742.00'
+                    percent: '5'
+                    reason: Volume discount
+                    reason_code: '95'
+                    vat:
+                      category: S
+                      rate: '21'
+                lines:
+                  - quantity: '4'
+                    unit_code: H87
+                    price: '185.50'
+                    gross_price: '199.00'
+                    item:
+                      name: Office chair
+                      sellers_id: CH-204
+                    vat:
+                      category: S
+                      rate: '21'
+                  - quantity: '30'
+                    unit_code: H87
+                    price: '12.95'
+                    item:
+                      name: Handbook of safety at work
+                    vat:
+                      category: S
+                      rate: '6'
+                  - quantity: '1'
+                    unit_code: C62
+                    price: '250'
+                    item:
+                      name: Safety course
+                      description: One day, given by a recognised school
+                    vat:
+                      category: E
+                      exemption_reason_code: VATEX-EU-132-1I
     WebhookUrl:
       required: true
       content:
@@ -3543,7 +3640,7 @@ components:
         rule:
           type: string
           description: >-
-            The rule id of the document's specification (`ibr-co-15`, `ibr-167-ae`), our own (`asp-ibt-034`), MyInvois's
+            The rule id of the document's specification (`ibr-167-ae`, `BR-CO-15`), our own (`asp-ibt-034`), MyInvois's
             code (`myinvois-CF321`), or for a JSON document
             `json-syntax`, `json-schema`, `json-value` or `json-total` (docs/JSON-INVOICES.md, "Errors").
         severity:
@@ -3571,7 +3668,8 @@ components:
           type: string
           description: >-
             JSON documents only: the field the rule is about (`lines[2].vat.category`; `[*]` for an element that
-            could not be singled out; empty for the document as a whole). Absent when the rule concerns no field.
+            could not be singled out; empty for the document as a whole). Absent when the rule concerns no field, or one
+            of several and nothing told which.
         expected:
           type: string
           description: '`json-total` only: the value we calculated.'
@@ -3616,6 +3714,11 @@ components:
         - issue_date
         - sender
         - receiver
+        - seller_name
+        - buyer_name
+        - currency
+        - amount_due
+        - due_date
         - document_type
         - pint_version
         - errors
@@ -3663,6 +3766,26 @@ components:
         receiver:
           type: string
           description: The receiver's participant id; empty for a refused submission.
+        seller_name:
+          type: [string, 'null']
+          description: >-
+            The seller's legal name (IBT-027), its first 200 characters. This and the next four are what the document says, in
+            every specification; `null` for a refused document, and for one stored before the service kept them.
+        buyer_name:
+          type: [string, 'null']
+          description: The buyer's legal name (IBT-044), its first 200 characters.
+        currency:
+          type: [string, 'null']
+          description: The currency of the document (IBT-005, ISO 4217).
+        amount_due:
+          type: [string, 'null']
+          description: >-
+            The total to pay (IBT-115), a decimal number; of a credit note the total credited. Below zero in a document
+            that takes more back than it asks for.
+        due_date:
+          type: [string, 'null']
+          format: date
+          description: The payment due date (IBT-009); also `null` when the document has none.
         document_type:
           type: string
           description: The Peppol document type identifier; empty for a refused submission.
@@ -4795,7 +4918,8 @@ components:
           format: date-time
         data:
           type: object
-          required: [id, sender, receiver]
+          required: [id, sender, receiver, seller_name, buyer_name, currency, amount_due, due_date]
+          description: The last five as in `Document`.
           properties:
             id:
               type: string
@@ -4805,6 +4929,17 @@ components:
               type: string
             receiver:
               type: string
+            seller_name:
+              type: [string, 'null']
+            buyer_name:
+              type: [string, 'null']
+            currency:
+              type: [string, 'null']
+            amount_due:
+              type: [string, 'null']
+            due_date:
+              type: [string, 'null']
+              format: date
     WebhookTestEvent:
       type: object
       required: [id, type, created_at, data]

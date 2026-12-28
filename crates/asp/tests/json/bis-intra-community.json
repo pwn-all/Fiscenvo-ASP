@@ -1,0 +1,36 @@
+{
+  "specification": "bis-billing-3",
+  "kind": "invoice",
+  "number": "2026-0419",
+  "issue_date": "2026-12-15",
+  "currency": "EUR",
+  "buyer_reference": "Frau Huber",
+  "seller": {
+    "name": "Kantoor Plus BV",
+    "endpoint": "0208:0123456749",
+    "vat_id": "BE0123456749",
+    "address": { "country": "BE" }
+  },
+  "buyer": {
+    "name": "Alpenblick Hotel GmbH",
+    "endpoint": "9914:ATU12345675",
+    "vat_id": "ATU12345675",
+    "address": { "city": "Innsbruck", "postal_code": "6020", "country": "AT" }
+  },
+  "payee": { "name": "Vlaamse Factoring NV", "legal_registration_id": "0987654394", "legal_registration_scheme": "0208" },
+  "delivery": { "date": "2026-12-14", "address": { "city": "Innsbruck", "postal_code": "6020", "country": "AT" } },
+  "payment_means": [
+    { "code": "59", "mandate": { "id": "MD-7", "payer_account": "AT611904300234573201", "creditor_id": "BE68ZZZ0123456789" } }
+  ],
+  "payment_terms": "Collected on 2027-01-14",
+  "charges": [{ "amount": "45.00", "reason": "Freight", "reason_code": "FC", "vat": { "category": "K" } }],
+  "lines": [
+    {
+      "quantity": "12",
+      "unit_code": "H87",
+      "price": "185.50",
+      "item": { "name": "Office chair", "origin_country": "BE" },
+      "vat": { "category": "K" }
+    }
+  ]
+}

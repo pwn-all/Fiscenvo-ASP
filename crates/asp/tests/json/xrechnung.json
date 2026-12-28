@@ -1,0 +1,47 @@
+{
+  "specification": "xrechnung",
+  "kind": "invoice",
+  "number": "R-2026-1182",
+  "issue_date": "2026-12-15",
+  "due_date": "2027-01-14",
+  "currency": "EUR",
+  "buyer_reference": "04011000-12345-03",
+  "contract_reference": "V-2025-77",
+  "seller": {
+    "name": "Nordlicht Technik GmbH",
+    "endpoint": "9930:DE123456788",
+    "vat_id": "DE123456788",
+    "legal_form": "Amtsgericht Hamburg, HRB 12345",
+    "address": { "street": "Hafenstraße 1", "city": "Hamburg", "postal_code": "20095", "country": "DE" },
+    "contact": { "name": "Rechnungswesen", "telephone": "+49 40 123456", "email": "rechnung@nordlicht.example" }
+  },
+  "buyer": {
+    "name": "Stadt Musterhafen, Schulamt",
+    "endpoint": "0204:04011000-12345-03",
+    "address": { "street": "Rathausplatz 1", "city": "Musterhafen", "postal_code": "28195", "country": "DE" }
+  },
+  "billing_period": { "start_date": "2026-11-01", "end_date": "2026-11-30" },
+  "payment_means": [
+    { "code": "58", "account": { "id": "DE75512108001245126199", "name": "Nordlicht Technik GmbH" } }
+  ],
+  "payment_terms": "Zahlbar bis 14.01.2027\n#SKONTO#TAGE=14#PROZENT=2.00#",
+  "lines": [
+    {
+      "quantity": "18.5",
+      "unit_code": "HUR",
+      "price": "96.50",
+      "item": { "name": "Wartung der Schulserver", "description": "November 2026, vor Ort" },
+      "vat": { "category": "S", "rate": "19" }
+    },
+    {
+      "quantity": "24",
+      "unit_code": "H87",
+      "price": "18.90",
+      "item": { "name": "Lehrbuch Informatik" },
+      "vat": { "category": "S", "rate": "7" }
+    }
+  ],
+  "attachments": [
+    { "id": "Stundennachweis", "filename": "stunden.csv", "mime_code": "text/csv", "content": "RGF0dW07U3R1bmRlbgoyMDI2LTExLTAzOzE4LDUK" }
+  ]
+}

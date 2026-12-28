@@ -1218,7 +1218,7 @@ pub async fn view(st: &AppState, client: Uuid, id: Uuid, with_events: bool) -> A
 #[macro_export]
 macro_rules! view_columns {
     () => {
-        "id, direction, state, fta_state, kind, number, doc_uuid, issue_date, sender, receiver, doctype, errors, acknowledged_at, created_at, updated_at, report_only, pint_version, delayed_at"
+        "id, direction, state, fta_state, kind, number, doc_uuid, issue_date, sender, receiver, doctype, overview, errors, acknowledged_at, created_at, updated_at, report_only, pint_version, delayed_at"
     };
 }
 
@@ -1236,6 +1236,7 @@ pub struct ViewRow {
     sender: String,
     receiver: String,
     doctype: String,
+    overview: Option<Vec<u8>>,
     errors: Option<Vec<u8>>,
     acknowledged_at: Option<time::OffsetDateTime>,
     created_at: time::OffsetDateTime,
@@ -1301,6 +1302,7 @@ pub fn view_json(st: &AppState, r: ViewRow) -> ApiResult<Value> {
         sender,
         receiver,
         doctype,
+        overview,
         errors,
         acknowledged_at: acked,
         created_at: created,
@@ -1309,17 +1311,16 @@ pub fn view_json(st: &AppState, r: ViewRow) -> ApiResult<Value> {
         pint_version,
         delayed_at: _,
     } = r;
-    let errors: Value = match errors {
-        Some(e) => match st.vault.open(&format!("doc:{id}:errors"), &e) {
-            Ok(e) => serde_json::from_slice(&e).unwrap_or(Value::Null),
-            // One that this replica cannot read (sealed with a key that it does not have yet) does not take the list away.
-            Err(e) => {
-                tracing::error!(%id, error = %e, "a document's errors cannot be read");
-                Value::Null
-            }
-        },
-        None => json!([]),
+    let open = |field: &str, sealed: Vec<u8>| match st.vault.open(&format!("doc:{id}:{field}"), &sealed) {
+        Ok(v) => serde_json::from_slice(&v).unwrap_or(Value::Null),
+        // One that this replica cannot read (sealed with a key that it does not have yet) does not take the list away.
+        Err(e) => {
+            tracing::error!(%id, error = %e, "a document's {field} cannot be read");
+            Value::Null
+        }
     };
+    let errors = errors.map_or(json!([]), |e| open("errors", e));
+    let overview = overview.map_or(Value::Null, |o| open("overview", o));
     let status = bridge_status(&state, &fta_state, report_only);
     let message = match status {
         "rejected" => errors
@@ -1332,9 +1333,27 @@ pub fn view_json(st: &AppState, r: ViewRow) -> ApiResult<Value> {
     Ok(json!({
         "id": id, "status": status, "message": message, "direction": direction, "state": state, "fta_state": fta_state,
         "kind": kind, "number": number, "uuid": doc_uuid, "issue_date": issue_date, "sender": sender, "receiver": receiver,
-        "document_type": doctype, "pint_version": pint_version, "errors": errors, "acknowledged_at": acked.map(crate::rfc3339),
+        "seller_name": overview["seller_name"], "buyer_name": overview["buyer_name"], "currency": overview["currency"],
+        "amount_due": overview["amount_due"], "due_date": overview["due_date"], "document_type": doctype,
+        "pint_version": pint_version, "errors": errors, "acknowledged_at": acked.map(crate::rfc3339),
         "created_at": crate::rfc3339(created), "updated_at": crate::rfc3339(updated),
     }))
+}
+
+/// Who a document is between and how much it asks for (`documents.overview`, where it is sealed).
+fn overview(u: &Ubl) -> Value {
+    /// Characters of a name, which goes into every list: UBL has no bound for it.
+    const MAX_NAME: usize = 200;
+    let name = |p: &ubl::Party| p.name.as_ref().map(|n| n.chars().take(MAX_NAME).collect::<String>());
+    // The day alone, as of the issue date, and none before the common era, which the XSD knows too.
+    let is_day = |d: &&str| time::Date::parse(d, time::macros::format_description!("[year]-[month]-[day]")).is_ok();
+    let due_date = u.due_date.as_deref().and_then(|d| d.get(..10)).filter(is_day);
+    json!({ "seller_name": name(&u.seller), "buyer_name": name(&u.buyer), "currency": u.currency,
+            "amount_due": u.payable.map(|a| a.to_string()), "due_date": due_date })
+}
+
+fn sealed_overview(st: &AppState, id: Uuid, u: &Ubl) -> Vec<u8> {
+    st.vault.seal(&format!("doc:{id}:overview"), overview(u).to_string().as_bytes())
 }
 
 /// Looks up an earlier request with this Idempotency-Key using `exec` (pool or open transaction): returns its
@@ -1657,8 +1676,8 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
         && corner5::of(&sender).is_some_and(|a| a.country != "SK" && a.has(&receiver))
         && st.cfg.mls_type.eq_ignore_ascii_case("ALWAYS_SEND");
     let inserted = sqlx::query(
-        "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, number, doc_uuid, issue_date, sender, receiver, doctype, process, idempotency_key, request_sha256, payload, sbdh_instance_id, retain_until, report_only, pint_version, sandbox, positive_mls_expected, sender_country, mls_type, peer_ap, envelope_bytes)
-         VALUES ($1, $2, 'outbound', 'received', $20, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $21, $22, $23, $24)",
+        "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, number, doc_uuid, issue_date, sender, receiver, doctype, process, idempotency_key, request_sha256, payload, sbdh_instance_id, retain_until, report_only, pint_version, sandbox, positive_mls_expected, sender_country, mls_type, peer_ap, envelope_bytes, overview)
+         VALUES ($1, $2, 'outbound', 'received', $20, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $21, $22, $23, $24, $25)",
     )
     .bind(id)
     .bind(client)
@@ -1688,6 +1707,7 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
     .bind(&st.cfg.mls_type)
     .bind(partner.map(|p| p.peer()))
     .bind(xml.len() as i32)
+    .bind(u.map(|u| sealed_overview(st, id, u)))
     .execute(&mut *tx)
     .await;
     if let Err(e) = &inserted
@@ -2465,8 +2485,8 @@ async fn store_inbound(
     let positive_mls = peppol && should_send_positive_mls(&h.document_type, h.mls_type.as_deref());
     let mls_required = positive_mls || peppol && checked.is_err();
     let inserted = sqlx::query(
-        "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, number, doc_uuid, issue_date, sender, receiver, doctype, process, request_sha256, payload, sbdh_instance_id, as4_message_id, retain_until, peer_ap, mls_to, pint_version, sandbox, mls_required, as4_timestamp, envelope_bytes)
-         VALUES ($1, $2, 'inbound', 'received', $21, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $22, $23)
+        "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, number, doc_uuid, issue_date, sender, receiver, doctype, process, request_sha256, payload, sbdh_instance_id, as4_message_id, retain_until, peer_ap, mls_to, pint_version, sandbox, mls_required, as4_timestamp, envelope_bytes, overview)
+         VALUES ($1, $2, 'inbound', 'received', $21, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $22, $23, $24)
          ON CONFLICT (peer_ap, sbdh_instance_id) WHERE direction = 'inbound' DO NOTHING",
     )
     .bind(id)
@@ -2492,6 +2512,7 @@ async fn store_inbound(
     .bind(fta_state)
     .bind(m.sent)
     .bind(m.bytes as i32)
+    .bind(u.map(|u| sealed_overview(st, id, u)))
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -2557,14 +2578,11 @@ async fn store_inbound(
                 let note = format!("the same document was received before, in another envelope: {first}");
                 record_event_in(&mut tx, st, id, "note", Some(&note)).await?;
             }
-            crate::webhooks::emit_in(
-                &mut tx,
-                st,
-                client,
-                "document.received",
-                json!({ "id": id, "sender": h.sender.value, "receiver": h.receiver.value }),
-            )
-            .await?;
+            let mut data = overview(u);
+            data["id"] = json!(id);
+            data["sender"] = json!(h.sender.value);
+            data["receiver"] = json!(h.receiver.value);
+            crate::webhooks::emit_in(&mut tx, st, client, "document.received", data).await?;
             // MLS: AP once the client has fetched/acknowledged it, else AB (forwarded) after MLS_GRACE_SECONDS
             // (default 300 s, inside the 10-minute UAE PASR MLS SLA).
             if positive_mls {

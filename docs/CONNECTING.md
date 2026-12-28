@@ -120,7 +120,8 @@ Buyers that are not on Peppol (the MoF's predefined endpoints `0235:9900000097/9
 the system, export) are reported to the FTA only, and the document becomes `delivered` once reported.
 
 **Without a UBL writer**, send our JSON document instead (`Content-Type: application/json`, same calls, same
-answers): we calculate the amounts and totals and write the PINT AE UBL, which is what is sent, reported and kept.
+answers): we calculate the amounts and totals and write the UBL, which is what is sent, reported and kept. It is PINT AE;
+`"specification": "bis-billing-3"`, `"xrechnung"` or `"nlcius"` makes it one of those, where the operator exchanges them.
 Errors name the JSON field (`path`: `lines[2].vat.category`). Step by step, every field, the calculation and examples:
 [JSON-INVOICES.md](JSON-INVOICES.md).
 
@@ -141,7 +142,8 @@ document for ten minutes, and it is tried on ([API.md](API.md#a-document-that-is
 
 ## 6. Receive invoices
 
-Documents sent to your participant arrive as `direction=inbound` (and a `document.received` webhook):
+Documents sent to your participant arrive as `direction=inbound` (and a `document.received` webhook), with who asks for how
+much (`seller_name`, `currency`, `amount_due`, `due_date`):
 
 ```sh
 curl -sS 'https://api.example.ae/v1/documents?direction=inbound&acknowledged=false' -H "Authorization: Bearer $ASP_KEY"

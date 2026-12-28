@@ -1,0 +1,178 @@
+{
+  "specification": "bis-billing-3",
+  "kind": "invoice",
+  "type_code": "380",
+  "self_billing": false,
+  "number": "2026-0100",
+  "issue_date": "2026-12-15",
+  "due_date": "2027-01-14",
+  "tax_point_date": "2026-12-14",
+  "tax_point_date_code": "35",
+  "currency": "EUR",
+  "vat_accounting": { "currency": "SEK", "vat_total": "2110.90" },
+  "note": "Thank you for your business",
+  "buyer_reference": "PO-7781",
+  "accounting_cost": "4025:123",
+  "order_reference": "PO-7781",
+  "sales_order_reference": "SO-1200",
+  "contract_reference": "CT-2026-04",
+  "despatch_advice_reference": "DA-77",
+  "receipt_advice_reference": "RA-12",
+  "tender_reference": "TN-2026-9",
+  "project_reference": "PRJ-5",
+  "invoiced_object": { "id": "SUB-123", "scheme": "ABT" },
+  "preceding_invoices": [{ "number": "2026-0001", "issue_date": "2026-12-01" }],
+  "billing_period": { "start_date": "2026-12-01", "end_date": "2026-12-31" },
+  "seller": {
+    "name": "Nordlicht Technik GmbH",
+    "trade_name": "Nordlicht",
+    "endpoint": "0088:4006381333931",
+    "identifiers": [{ "id": "4006381333931", "scheme": "0088" }],
+    "vat_id": "DE123456788",
+    "tax_registration_id": "29/815/08152",
+    "legal_registration": { "id": "312345678", "scheme": "0060" },
+    "legal_form": "Amtsgericht Hamburg, HRB 12345",
+    "address": {
+      "street": "Hafenstraße 1",
+      "additional_street": "Haus B",
+      "city": "Hamburg",
+      "postal_code": "20095",
+      "subdivision": "Hamburg",
+      "line": "3. Stock",
+      "country": "DE"
+    },
+    "contact": { "name": "Rechnungswesen", "telephone": "+49 40 123456", "email": "rechnung@nordlicht.example" }
+  },
+  "buyer": {
+    "name": "Alpenblick Hotel GmbH",
+    "trade_name": "Alpenblick",
+    "endpoint": "9914:ATU12345675",
+    "identifiers": [{ "id": "4006381333931", "scheme": "0088" }],
+    "vat_id": "ATU12345675",
+    "legal_registration": { "id": "312345679", "scheme": "0060" },
+    "address": {
+      "street": "Bergweg 2",
+      "additional_street": "Hintereingang",
+      "city": "Innsbruck",
+      "postal_code": "6020",
+      "subdivision": "Tirol",
+      "line": "Empfang",
+      "country": "AT"
+    },
+    "contact": { "name": "Einkauf", "telephone": "+43 512 123456", "email": "einkauf@alpenblick.example" }
+  },
+  "payee": {
+    "name": "Hanse Factoring AG",
+    "identifier": { "id": "4006381333931", "scheme": "0088" },
+    "legal_registration_id": "312345680",
+    "legal_registration_scheme": "0060"
+  },
+  "tax_representative": {
+    "name": "Steuerbüro Inntal",
+    "vat_id": "ATU12345675",
+    "address": {
+      "street": "Marktplatz 3",
+      "additional_street": "1. Stock",
+      "city": "Innsbruck",
+      "postal_code": "6020",
+      "subdivision": "Tirol",
+      "line": "Tür 4",
+      "country": "AT"
+    }
+  },
+  "delivery": {
+    "date": "2026-12-14",
+    "location": { "id": "4006381333931", "scheme": "0088" },
+    "address": {
+      "street": "Talstation 1",
+      "additional_street": "Lager",
+      "city": "Innsbruck",
+      "postal_code": "6020",
+      "subdivision": "Tirol",
+      "line": "Rampe 2",
+      "country": "AT"
+    },
+    "party_name": "Alpenblick Lager"
+  },
+  "payment_means": [
+    {
+      "code": "30",
+      "name": "Credit transfer",
+      "payment_id": "2026-0100",
+      "account": { "id": "DE75512108001245126199", "name": "Nordlicht Technik GmbH", "branch": "SOGEDEFFXXX" },
+      "card": { "number": "XXXXXX1234", "network": "VISA", "holder": "Alpenblick" },
+      "mandate": { "id": "MD-1", "payer_account": "AT611904300234573201", "creditor_id": "DE98ZZZ09999999999" }
+    }
+  ],
+  "payment_terms": "30 days net",
+  "allowances": [
+    {
+      "amount": "10.00",
+      "base_amount": "1000.00",
+      "percent": "1",
+      "reason": "Discount",
+      "reason_code": "95",
+      "vat": { "category": "S", "rate": "19", "exemption_reason_code": "VATEX-EU-132", "exemption_reason": "Medical care" }
+    }
+  ],
+  "charges": [
+    {
+      "amount": "20.00",
+      "base_amount": "2000.00",
+      "percent": "1",
+      "reason": "Freight",
+      "reason_code": "FC",
+      "vat": { "category": "S", "rate": "19", "exemption_reason_code": "VATEX-EU-132", "exemption_reason": "Medical care" }
+    }
+  ],
+  "paid_amount": "0.00",
+  "rounding_amount": "0.00",
+  "lines": [
+    {
+      "id": "1",
+      "note": "Installed on site",
+      "quantity": "4",
+      "unit_code": "HUR",
+      "price": "250",
+      "base_quantity": "1",
+      "gross_price": "250",
+      "net_amount": "1000.00",
+      "accounting_cost": "CC-12",
+      "period": { "start_date": "2026-12-01", "end_date": "2026-12-31" },
+      "order_line_reference": "3",
+      "allowances": [{ "amount": "0.00", "base_amount": "1000.00", "percent": "0", "reason": "Discount", "reason_code": "95" }],
+      "charges": [{ "amount": "0.00", "base_amount": "1000.00", "percent": "0", "reason": "Handling", "reason_code": "ABK" }],
+      "item": {
+        "name": "Installation service",
+        "description": "Installation of a heat pump",
+        "sellers_id": "SRV-INST",
+        "buyers_id": "B-998",
+        "standard_id": { "id": "04012345123456", "scheme": "0160" },
+        "origin_country": "DE",
+        "classifications": [{ "code": "45331000", "list_id": "STI", "list_version": "2008" }],
+        "properties": [{ "name": "Technician", "value": "Level 2" }]
+      },
+      "vat": { "category": "S", "rate": "19", "exemption_reason_code": "VATEX-EU-132", "exemption_reason": "Medical care" }
+    }
+  ],
+  "attachments": [
+    {
+      "id": "TIMESHEET-12",
+      "description": "Timesheet",
+      "uri": "https://nordlicht.example/timesheets/12.pdf",
+      "filename": "timesheet.csv",
+      "mime_code": "text/csv",
+      "content": "ZGF0ZSxob3VycwoyMDI2LTEyLTAxLDQK"
+    }
+  ],
+  "totals": {
+    "line_total": "1000.00",
+    "allowance_total": "10.00",
+    "charge_total": "20.00",
+    "total_without_vat": "1010.00",
+    "vat_total": "191.90",
+    "total_with_vat": "1201.90",
+    "amount_due": "1201.90",
+    "vat_breakdown": [{ "category": "S", "rate": "19", "taxable_amount": "1010.00", "tax_amount": "191.90" }]
+  }
+}

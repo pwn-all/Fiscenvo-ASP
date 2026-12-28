@@ -157,7 +157,8 @@ async fn the_next_rules_are_told_before_their_day() {
     let bis_spec = spec::parse_list(["bis-billing-3"].into_iter()).unwrap()[0];
     let mut loaded = rules::Rules::default();
     let now = [("T-NOW", "fatal", "BAD"), ("T-ADVICE", "warning", "ADVICE"), ("T-SOON", "warning", "SOON")];
-    let next = [now[0], now[1], ("T-SOON", "fatal", "SOON"), ("T-NEXT", "fatal", "OLD")];
+    let next =
+        [now[0], now[1], ("T-SOON", "fatal", "SOON"), ("T-NEXT", "fatal", "OLD"), ("BR-CL-23", "fatal", "LATER")];
     loaded.add(bis_spec, false, "3.8", today - Duration::days(100), vec![stylesheet(&now)]);
     loaded.add(bis_spec, false, "3.9", from, vec![stylesheet(&next)]);
     env.st.rules = Arc::new(loaded);
@@ -202,6 +203,14 @@ async fn the_next_rules_are_told_before_their_day() {
         let (code, v) = on(wrong.into(), "NEW").await;
         assert_eq!((code, &v["message"]), (400, &json!("on is YYYY-MM-DD")), "{v}");
     }
+    // The field of a JSON document is looked for by the rules that say it.
+    let mut doc: Value = serde_json::from_str(&fixture("../json/bis-billing-3.json")).unwrap();
+    doc["lines"][1]["item"]["name"] = json!("LATER");
+    let found = vec![("BR-CL-23".to_string(), json!("lines[1].unit_code"))];
+    let (_, v) = post(&env, &key, "/v1/validate", doc.to_string()).await;
+    assert_eq!((&v["valid"], listed(&v["warnings"], "path")), (&json!(true), found.clone()), "{v}");
+    let (_, v) = post(&env, &key, &format!("/v1/validate?on={from}"), doc.to_string()).await;
+    assert_eq!((&v["valid"], listed(&v["errors"], "path")), (&json!(false), found), "{v}");
     // PINT AE has no later release: the day changes nothing.
     let (_, v) = post(&env, &key, &format!("/v1/validate?on={from}"), invoice(1)).await;
     assert_eq!((&v["valid"], &v["pint_version"], &v["warnings"]), (&json!(true), &json!("1.0.5"), &json!([])), "{v}");

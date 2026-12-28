@@ -10,11 +10,16 @@ use super::model::{Adjustment, Category, Document, LineAdjustment, Money, Num, T
 
 /// Rounds to 2 decimals as the PINT rules' XPath round() does: a half goes up (towards +∞).
 pub fn round2(x: D) -> D {
-    let strategy = if x.is_sign_negative() {
-        RoundingStrategy::MidpointTowardZero
-    } else {
-        RoundingStrategy::MidpointAwayFromZero
-    };
+    if x.is_sign_negative() { rounded(x, RoundingStrategy::MidpointTowardZero) } else { half_away(x) }
+}
+
+/// Rounds to 2 decimals, a half away from zero, so that a negative invoice takes back exactly what the invoice asked
+/// for (BIS Billing 3.0, 5.6.2). Which way a negative half goes its text does not say, and its rules allow 0.02.
+fn half_away(x: D) -> D {
+    rounded(x, RoundingStrategy::MidpointAwayFromZero)
+}
+
+fn rounded(x: D, strategy: RoundingStrategy) -> D {
     let r = x.round_dp_with_strategy(2, strategy);
     if r.is_zero() { D::ZERO } else { r }
 }
@@ -40,11 +45,10 @@ pub struct LineAmounts {
     pub allowances: Vec<D>,
     pub charges: Vec<D>,
     pub net: D,
-    /// The rate written for the line (a zero-rated line without one gets 0).
+    /// The rate written for the line (`rate_written`).
     pub rate: Option<D>,
-    /// BTAE-08 and BTAE-10: the line's VAT and its amount with VAT, in AED.
-    pub vat_aed: Option<D>,
-    pub total_aed: D,
+    /// PINT AE: BTAE-08 and BTAE-10, the line's VAT and its amount with VAT, in AED.
+    pub aed: Option<(Option<D>, D)>,
 }
 
 pub struct Subtotal {
@@ -122,6 +126,8 @@ fn double(d: D) -> f64 {
 /// Collects problems; a failed checked operation is reported once at its field.
 struct Calc {
     problems: Vec<Problem>,
+    /// PINT AE, not EN 16931.
+    uae: bool,
     /// Write the amounts PINT AE 1.0.4's artefacts accept at a half cent (`legacy_round`); off when the client's
     /// stated totals follow exact rounding throughout.
     interop: bool,
@@ -130,6 +136,10 @@ struct Calc {
 }
 
 impl Calc {
+    fn round(&self, x: D) -> D {
+        if self.uae { round2(x) } else { half_away(x) }
+    }
+
     fn value(&mut self, v: Option<D>, path: &str) -> D {
         v.unwrap_or_else(|| {
             self.problems.push(Problem::new(path, "json-value", "the amounts are too large to calculate with"));
@@ -163,7 +173,7 @@ impl Calc {
     fn adjustment(&mut self, amount: Option<Money>, base: Option<Money>, percent: Option<Num>, path: &str) -> D {
         match (amount, base, percent) {
             (amount, Some(b), Some(p)) => {
-                let exact = b.0.checked_mul(p.0).and_then(|x| x.checked_div(D::ONE_HUNDRED)).map(round2);
+                let exact = b.0.checked_mul(p.0).and_then(|x| x.checked_div(D::ONE_HUNDRED)).map(|x| self.round(x));
                 let exact = self.value(exact, &format!("{path}.base_amount"));
                 let computed = self.interoperable(exact, double(b.0) * double(p.0) / 100.0, format!("{path}.amount"));
                 match amount {
@@ -222,33 +232,41 @@ impl Calc {
             .enumerate()
             .map(|(k, a)| {
                 let amount = self.adjustment(a.amount, a.base_amount, a.percent, &format!("{path}[{k}]"));
-                (amount, rate_written(a.vat.category, a.vat.rate, true))
+                (amount, rate_written(self.uae, a.vat.category, a.vat.rate, true))
             })
             .collect()
     }
 }
 
 /// The rate written for a category: a zero-rated line or allowance without one gets 0, and so does an exempt
-/// document level allowance or charge (PINT AE wants 0 there and no rate on exempt lines).
-fn rate_written(category: Category, rate: Option<Num>, document_level: bool) -> Option<D> {
+/// document level allowance or charge (PINT AE wants 0 there and no rate on exempt lines). EN 16931 wants 0 for every
+/// category without VAT, but none for O.
+fn rate_written(uae: bool, category: Category, rate: Option<Num>, document_level: bool) -> Option<D> {
     match (category, rate) {
         (_, Some(r)) => Some(r.0),
         (Category::Z, None) => Some(D::ZERO),
-        (Category::E, None) if document_level => Some(D::ZERO),
+        (Category::E, None) if document_level || !uae => Some(D::ZERO),
+        (Category::AE | Category::K | Category::G, None) if !uae => Some(D::ZERO),
         _ => None,
     }
 }
 
-/// The breakdown key: standard and additional rates are grouped per rate, every other category once.
-fn key(category: Category, rate: Option<D>) -> (Category, Option<D>) {
-    (category, if matches!(category, Category::S | Category::N) { rate.map(|r| r.normalize()) } else { None })
+/// Whether an invoice charges VAT (or the tax that stands for it) in this category.
+fn taxed(category: Category) -> bool {
+    matches!(category, Category::S | Category::L | Category::M)
 }
 
-/// The amounts of `doc`. With `interop`, a line net amount or a percentage allowance at an exact half cent is
-/// written as PINT AE 1.0.4's artefacts compute it (`legacy_round`).
+/// The breakdown key: standard and additional rates are grouped per rate, every other category once.
+fn key(category: Category, rate: Option<D>) -> (Category, Option<D>) {
+    (category, if taxed(category) || category == Category::N { rate.map(|r| r.normalize()) } else { None })
+}
+
+/// The amounts of `doc`. With `interop`, a line net amount or a percentage allowance of a PINT AE document at an exact
+/// half cent is written as 1.0.4's artefacts compute it (`legacy_round`).
 pub fn compute(doc: &Document, interop: bool) -> Result<Computed, Vec<Problem>> {
-    let mut c = Calc { problems: Vec::new(), interop, half_cents: Vec::new() };
-    let foreign = doc.currency.as_str() != "AED";
+    let uae = doc.specification.is_uae();
+    let mut c = Calc { problems: Vec::new(), uae, interop: interop && uae, half_cents: Vec::new() };
+    let foreign = uae && doc.currency.as_str() != "AED";
     let fx = match (foreign, doc.exchange_rate) {
         (true, Some(r)) if r.0 > D::ZERO => Some(r.0),
         (true, Some(_)) => {
@@ -263,11 +281,11 @@ pub fn compute(doc: &Document, interop: bool) -> Result<Computed, Vec<Problem>> 
             ));
             None
         }
-        (false, Some(_)) => {
+        (false, Some(_)) if uae => {
             c.problems.push(Problem::new("exchange_rate", "json-schema", "is only for a currency other than AED"));
             None
         }
-        (false, None) => None,
+        (false, _) => None,
     };
     let rate_aed = fx.unwrap_or(D::ONE);
     let mut lines = Vec::with_capacity(doc.lines.len());
@@ -276,9 +294,11 @@ pub fn compute(doc: &Document, interop: bool) -> Result<Computed, Vec<Problem>> 
     let mut group = |category: Category, rate: Option<D>| {
         *groups.entry(key(category, rate)).or_insert_with(|| {
             let rate = match category {
-                Category::E | Category::O => None,
+                Category::E | Category::O if uae => None,
                 Category::Z => Some(D::ZERO),
-                _ => rate.map(|r| r.normalize()),
+                _ if uae || taxed(category) => rate.map(|r| r.normalize()),
+                // O too: BR-48 lets it be left out, the German rules do not (BR-DE-14, DE-R-014).
+                _ => Some(D::ZERO),
             };
             breakdown.push(Subtotal { category, rate, taxable: D::ZERO, tax: D::ZERO });
             breakdown.len() - 1
@@ -294,10 +314,11 @@ pub fn compute(doc: &Document, interop: bool) -> Result<Computed, Vec<Problem>> 
             continue;
         }
         if l.price.0 < D::ZERO {
+            let rule = if uae { "PINT AE ibr-027" } else { "EN 16931 BR-27" };
             c.problems.push(Problem::new(
                 &format!("{path}.price"),
                 "json-value",
-                "must not be negative (PINT AE ibr-027)",
+                format!("must not be negative ({rule})"),
             ));
         }
         let gross_price = l.gross_price.map_or(l.price.0, |g| g.0);
@@ -309,8 +330,8 @@ pub fn compute(doc: &Document, interop: bool) -> Result<Computed, Vec<Problem>> 
                 "must not be lower than price (price is the net price after the price discount)",
             ));
         }
-        // ("Item net price" ÷ base quantity) × quantity, rounded on its own (PINT AE 4.1.3).
-        let base = l.quantity.0.checked_mul(l.price.0).and_then(|x| x.checked_div(base_quantity)).map(round2);
+        // ("Item net price" ÷ base quantity) × quantity, rounded on its own (PINT AE 4.1.3, BIS Billing 3.0 10.2.2).
+        let base = l.quantity.0.checked_mul(l.price.0).and_then(|x| x.checked_div(base_quantity)).map(|x| c.round(x));
         let base = c.value(base, &format!("{path}.quantity"));
         let allowances = c.line_adjustments(&l.allowances, &format!("{path}.allowances"));
         let charges = c.line_adjustments(&l.charges, &format!("{path}.charges"));
@@ -329,15 +350,17 @@ pub fn compute(doc: &Document, interop: bool) -> Result<Computed, Vec<Problem>> 
         if let Some(stated) = l.net_amount.filter(|n| n.0 == exact) {
             net = stated.0;
         }
-        let rate = rate_written(l.vat.category, l.vat.rate, false);
-        let vat = match l.vat.category {
-            Category::E => None,
-            Category::S => Some(c.value(vat_of(net, rate.unwrap_or_default()), &format!("{path}.vat.rate"))),
-            _ => Some(D::ZERO),
-        };
-        let vat_aed = vat.map(|v| c.value(v.checked_mul(rate_aed).map(round2), &path));
-        let gross = c.add(net, vat.unwrap_or_default(), &path);
-        let total_aed = c.value(gross.checked_mul(rate_aed).map(round2), &path);
+        let rate = rate_written(uae, l.vat.category, l.vat.rate, false);
+        let aed = uae.then(|| {
+            let vat = match l.vat.category {
+                Category::E => None,
+                Category::S => Some(c.value(vat_of(net, rate.unwrap_or_default()), &format!("{path}.vat.rate"))),
+                _ => Some(D::ZERO),
+            };
+            let vat_aed = vat.map(|v| c.value(v.checked_mul(rate_aed).map(round2), &path));
+            let gross = c.add(net, vat.unwrap_or_default(), &path);
+            (vat_aed, c.value(gross.checked_mul(rate_aed).map(round2), &path))
+        });
         if let Some(stated) = l.net_amount.filter(|n| n.0 != net) {
             c.problems.push(
                 Problem::new(
@@ -350,17 +373,7 @@ pub fn compute(doc: &Document, interop: bool) -> Result<Computed, Vec<Problem>> 
         }
         line_total = c.add(line_total, net, "lines");
         contributions.push((group(l.vat.category, rate), net, "lines"));
-        lines.push(LineAmounts {
-            base_quantity,
-            gross_price,
-            discount,
-            allowances,
-            charges,
-            net,
-            rate,
-            vat_aed,
-            total_aed,
-        });
+        lines.push(LineAmounts { base_quantity, gross_price, discount, allowances, charges, net, rate, aed });
     }
     let allowances = c.document_adjustments(&doc.allowances, "allowances");
     let charges = c.document_adjustments(&doc.charges, "charges");
@@ -379,7 +392,7 @@ pub fn compute(doc: &Document, interop: bool) -> Result<Computed, Vec<Problem>> 
     }
     let mut vat_total = D::ZERO;
     for s in &mut breakdown {
-        if s.category == Category::S {
+        if taxed(s.category) {
             s.tax = c.value(vat_of(s.taxable, s.rate.unwrap_or_default()), "lines");
         }
         vat_total = c.add(vat_total, s.tax, "lines");
@@ -414,13 +427,13 @@ pub fn compute(doc: &Document, interop: bool) -> Result<Computed, Vec<Problem>> 
         half_cents: std::mem::take(&mut c.half_cents),
     };
     if let Some(stated) = &doc.totals {
-        compare(&mut c.problems, stated, &computed);
+        compare(&mut c.problems, uae, stated, &computed);
     }
     if c.problems.is_empty() { Ok(computed) } else { Err(c.problems) }
 }
 
 /// Every total the client stated must equal ours.
-fn compare(problems: &mut Vec<Problem>, stated: &Totals, ours: &Computed) {
+fn compare(problems: &mut Vec<Problem>, uae: bool, stated: &Totals, ours: &Computed) {
     let mut check = |field: &str, stated: Option<Money>, ours: Option<D>| {
         let Some(s) = stated else { return };
         match ours {
@@ -433,6 +446,8 @@ fn compare(problems: &mut Vec<Problem>, stated: &Totals, ours: &Computed) {
                 )
                 .expected(fixed2(o)),
             ),
+            // (Another specification does not have the field at all: `en16931::foreign`.)
+            None if !uae => {}
             None => problems.push(Problem::new(
                 &format!("totals.{field}"),
                 "json-total",
@@ -519,5 +534,8 @@ mod tests {
         assert_eq!(vat_of(d("-0.10"), d("5")), Some(d("-0.01")), "the magnitude rounds up, the sign follows");
         assert_eq!(vat_of(d("0.09"), d("5")), Some(d("0.00")));
         assert_eq!(vat_of(D::MAX, D::MAX), None);
+        // EN 16931: what is taken back is what was asked for.
+        assert_eq!((half_away(d("1.005")), half_away(d("-1.005"))), (d("1.01"), d("-1.01")));
+        assert_eq!(fixed2(half_away(d("-0.001"))), "0.00", "no negative zero");
     }
 }

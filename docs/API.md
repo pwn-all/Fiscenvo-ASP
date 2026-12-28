@@ -83,12 +83,13 @@ exported the archive.
 ## A document's life
 
 `POST /v1/documents` takes an invoice or credit note of a specification the operator exchanges, PINT AE by default, as
-UBL 2.1 (`application/xml`); a PINT AE one also as our JSON document (`application/json`,
-[JSON-INVOICES.md](JSON-INVOICES.md)). The service validates it against the rules of that specification (of PINT AE the
-current release first, then the legacy one; `pint_version` says which one it satisfied), stores it, sends it over
-Peppol and reports it where the country's tax authority wants that (in the UAE the FTA). The document, its events and
-its jobs are stored together or not at all, so nothing that was accepted is forgotten: `state` and `fta_state` say what became of it. A refused one is answered `422` with the rule ids and kept 30 days
-for troubleshooting; it is no tax record.
+UBL 2.1 (`application/xml`); one of PINT AE, BIS Billing 3.0, XRechnung or NLCIUS also as our JSON document
+(`application/json`, [JSON-INVOICES.md](JSON-INVOICES.md)). The service validates it against the rules of that
+specification (of PINT AE the current release first, then the legacy one; `pint_version` says which one it satisfied),
+stores it, sends it over Peppol and reports it where the country's tax authority wants that (in the UAE the FTA). The
+document, its events and its jobs are stored together or not at all, so nothing that was accepted is forgotten: `state`
+and `fta_state` say what became of it. A refused one is answered `422` with the rule ids and kept 30 days for
+troubleshooting; it is no tax record.
 
 Three fields follow it:
 
@@ -279,10 +280,12 @@ what it waits for.
 ## Receiving
 
 Documents for your participants arrive with `direction` `inbound`. Poll
-`GET /v1/documents?direction=inbound&acknowledged=false`, or wait for the `document.received` webhook. Fetch the
-UBL, then `POST /v1/documents/{id}/acknowledge`: the sender's access point then gets the MLS `AP` ("delivered, and
-the receiver has it"). Without an acknowledgement it gets `AB` after 5 minutes (`MLS_GRACE_SECONDS`, default `300` s), and one that
-comes later changes nothing about that.
+`GET /v1/documents?direction=inbound&acknowledged=false`, or wait for the `document.received` webhook. Both say who asks for
+how much and by when: `seller_name`, `buyer_name`, `currency`, `amount_due` and `due_date`, as every view of a document
+that you sent does (`null` for one stored before the service kept them). Fetch the UBL, then
+`POST /v1/documents/{id}/acknowledge`: the sender's access point then gets the MLS `AP` ("delivered, and the receiver has
+it"). Without an acknowledgement it gets `AB` after 5 minutes (`MLS_GRACE_SECONDS`, default `300` s), and one that comes
+later changes nothing about that.
 The sender of a document of another specification than PINT AE gets neither unless it asked for them.
 
 A sender can send the same document twice, each time in a new envelope: that is a valid transmission in Peppol, so you get both.
@@ -302,7 +305,8 @@ point; name another one the operator exchanges with `specification`.
 
 Where the operator exchanges [other specifications](CONFIGURATION.md#country), a
 company outside the UAE claims its own Peppol identifier with its country and specifications (left out: the operator's
-country, and the specifications usual in the company's), and submits its invoices as UBL (the JSON document is PINT AE):
+country, and the specifications usual in the company's), and submits its invoices as UBL, or as JSON that names the
+`specification` ([JSON-INVOICES.md](JSON-INVOICES.md)):
 
 ```sh
 curl -sS $ASP_API/v1/participants -H "Authorization: Bearer $ASP_KEY" -H 'Content-Type: application/json' \

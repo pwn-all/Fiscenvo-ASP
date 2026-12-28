@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://fiscenvo-asp/schemas/json-document-1.json",
-  "title": "Fiscenvo-ASP JSON document (PINT AE invoice or credit note)",
-  "description": "POST /v1/documents and POST /v1/validate with Content-Type: application/json. Unknown fields, duplicate keys and blank strings are refused. Amounts are decimal strings or JSON numbers in plain notation; they are never read through a float. See docs/JSON-INVOICES.md.",
+  "title": "Fiscenvo-ASP JSON document (invoice or credit note)",
+  "description": "POST /v1/documents and POST /v1/validate with Content-Type: application/json. The document names its specification: PINT AE when it names none, or one of EN 16931 (Peppol BIS Billing 3.0, XRechnung, NLCIUS). A field that is marked as the other's is refused. Unknown fields, duplicate keys and blank strings are refused too. IBT-005 of PINT AE is BT-5 of EN 16931, and so on. Amounts are decimal strings or JSON numbers in plain notation; they are never read through a float. See docs/JSON-INVOICES.md.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -15,22 +15,36 @@
     "lines"
   ],
   "properties": {
+    "specification": {
+      "enum": [
+        "pint-ae",
+        "bis-billing-3",
+        "xrechnung",
+        "nlcius"
+      ],
+      "default": "pint-ae",
+      "description": "What the document is written in: PINT AE (the UAE), Peppol BIS Billing 3.0, XRechnung (Germany) or NLCIUS (the Netherlands), the last three being uses of EN 16931. The service has to exchange it."
+    },
     "kind": {
       "enum": [
         "invoice",
         "credit_note"
       ],
-      "description": "Tax invoice (380) or tax credit note (381); with self_billing 389/261, with out_of_scope 480/81."
+      "description": "Invoice (380) or credit note (381); with self_billing 389/261, in PINT AE with out_of_scope 480/81."
+    },
+    "type_code": {
+      "$ref": "#/$defs/text",
+      "description": "EN 16931 only: BT-3, the UNCL 1001 code of an invoice or credit note that is more than 380 or 381 (self-billed 389 or 261), such as 386 prepayment or 384 corrected."
     },
     "self_billing": {
       "type": "boolean",
       "default": false,
-      "description": "Self-billed document (PINT AE Self-Billing): the buyer issues it."
+      "description": "Self-billed document: the buyer issues it (PINT AE and BIS Billing 3.0)."
     },
     "out_of_scope": {
       "type": "boolean",
       "default": false,
-      "description": "Commercial document out of scope of VAT (480 / 81)."
+      "description": "PINT AE only: commercial document out of scope of VAT (480 / 81)."
     },
     "number": {
       "$ref": "#/$defs/text",
@@ -39,7 +53,7 @@
     "uuid": {
       "type": "string",
       "format": "uuid",
-      "description": "BTAE-07. Optional: derived from the issuer endpoint, kind and number when left out."
+      "description": "PINT AE only: BTAE-07. Optional: derived from the issuer endpoint, kind and number when left out."
     },
     "issue_date": {
       "$ref": "#/$defs/date",
@@ -47,23 +61,46 @@
     },
     "issue_time": {
       "$ref": "#/$defs/time",
-      "description": "IBT-168."
+      "description": "PINT AE only: IBT-168."
     },
     "due_date": {
       "$ref": "#/$defs/date",
-      "description": "IBT-009, invoices only."
+      "description": "IBT-009. PINT AE: invoices only. EN 16931: on a credit note with payment_means."
     },
     "tax_point_date": {
       "$ref": "#/$defs/date",
-      "description": "IBT-007 date of supply, when it differs from the issue date (invoices only)."
+      "description": "IBT-007 date of supply (PINT AE) or VAT point date, when it differs from the issue date (PINT AE: invoices only)."
+    },
+    "tax_point_date_code": {
+      "$ref": "#/$defs/text",
+      "description": "EN 16931 only: BT-8 instead of tax_point_date: 3 issue date, 35 delivery, 432 payment."
     },
     "currency": {
       "$ref": "#/$defs/text",
-      "description": "IBT-005 ISO 4217 code, such as AED or USD."
+      "description": "IBT-005 ISO 4217 code, such as AED or EUR."
     },
     "exchange_rate": {
       "$ref": "#/$defs/number",
-      "description": "BTAE-04 AED per unit of the currency; required when the currency is not AED (at most 6 decimals)."
+      "description": "PINT AE only: BTAE-04 AED per unit of the currency; required when the currency is not AED (at most 6 decimals)."
+    },
+    "vat_accounting": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "currency",
+        "vat_total"
+      ],
+      "properties": {
+        "currency": {
+          "$ref": "#/$defs/text",
+          "description": "BT-6 the currency of VAT in the seller's country, another one than the document's."
+        },
+        "vat_total": {
+          "$ref": "#/$defs/money",
+          "description": "BT-111 the VAT total in it, as your books have it (EN 16931 has no exchange rate)."
+        }
+      },
+      "description": "EN 16931 only: the VAT total in the currency of the seller's country, for a document in another one."
     },
     "transaction_type": {
       "type": "array",
@@ -79,7 +116,7 @@
           "exports"
         ]
       },
-      "description": "BTAE-02 special transaction types that apply (none: a standard document)."
+      "description": "PINT AE only: BTAE-02 special transaction types that apply (none: a standard document)."
     },
     "note": {
       "$ref": "#/$defs/text",
@@ -87,7 +124,7 @@
     },
     "buyer_reference": {
       "$ref": "#/$defs/text",
-      "description": "IBT-010."
+      "description": "IBT-010. EN 16931 wants it or order_reference; XRechnung wants it: for a public buyer its Leitweg-ID."
     },
     "accounting_cost": {
       "$ref": "#/$defs/text",
@@ -99,7 +136,7 @@
     },
     "sales_order_reference": {
       "$ref": "#/$defs/text",
-      "description": "IBT-014; needs order_reference."
+      "description": "IBT-014; needs order_reference (\"NA\" when there is none)."
     },
     "contract_reference": {
       "$ref": "#/$defs/text",
@@ -107,7 +144,7 @@
     },
     "contract_value": {
       "$ref": "#/$defs/text",
-      "description": "BTAE-05 contract value (text); needs contract_reference."
+      "description": "PINT AE only: BTAE-05 contract value (text); needs contract_reference."
     },
     "despatch_advice_reference": {
       "$ref": "#/$defs/text",
@@ -131,7 +168,7 @@
     },
     "customs_reference": {
       "$ref": "#/$defs/text",
-      "description": "BTAE-21 customs reference number (exports)."
+      "description": "PINT AE only: BTAE-21 customs reference number (exports)."
     },
     "preceding_invoices": {
       "type": "array",
@@ -159,7 +196,7 @@
       "items": {
         "$ref": "#/$defs/text"
       },
-      "description": "BTAE-03 credit note reason codes (one in PINT AE 1.0.5), credit notes only."
+      "description": "PINT AE only: BTAE-03 credit note reason codes (one in PINT AE 1.0.5), credit notes only."
     },
     "billing_period": {
       "type": "object",
@@ -175,7 +212,7 @@
         },
         "frequency": {
           "$ref": "#/$defs/text",
-          "description": "IBT-008 frequency of billing: DLY, WKY, Q15, MTH, Q45, Q60, QTR, YRL, HYR or OTH."
+          "description": "PINT AE only: IBT-008 frequency of billing: DLY, WKY, Q15, MTH, Q45, Q60, QTR, YRL, HYR or OTH."
         }
       },
       "description": "IBG-14."
@@ -197,7 +234,7 @@
       "properties": {
         "name": {
           "$ref": "#/$defs/text",
-          "description": "IBT-059."
+          "description": "IBT-059, another one than the seller's."
         },
         "identifier": {
           "$ref": "#/$defs/identifier",
@@ -206,6 +243,10 @@
         "legal_registration_id": {
           "$ref": "#/$defs/text",
           "description": "IBT-061."
+        },
+        "legal_registration_scheme": {
+          "$ref": "#/$defs/text",
+          "description": "EN 16931 only: BT-61-1 its scheme, an ISO 6523 ICD."
         }
       },
       "description": "IBG-10 payee other than the seller (factoring)."
@@ -215,7 +256,6 @@
       "additionalProperties": false,
       "required": [
         "name",
-        "trn",
         "address"
       ],
       "properties": {
@@ -225,7 +265,11 @@
         },
         "trn": {
           "$ref": "#/$defs/text",
-          "description": "IBT-063."
+          "description": "PINT AE only: IBT-063. Required there."
+        },
+        "vat_id": {
+          "$ref": "#/$defs/text",
+          "description": "EN 16931 only: BT-63 with its country prefix. Required there."
         },
         "address": {
           "$ref": "#/$defs/address",
@@ -236,11 +280,11 @@
     },
     "beneficiary_id": {
       "$ref": "#/$defs/text",
-      "description": "BTAE-01 beneficiary ID (free trade zone)."
+      "description": "PINT AE only: BTAE-01 beneficiary ID (free trade zone)."
     },
     "principal_id": {
       "$ref": "#/$defs/text",
-      "description": "BTAE-14 principal ID, a TRN (disclosed agent billing)."
+      "description": "PINT AE only: BTAE-14 principal ID, a TRN (disclosed agent billing)."
     },
     "delivery": {
       "type": "object",
@@ -264,11 +308,11 @@
         },
         "party_id": {
           "$ref": "#/$defs/text",
-          "description": "BTAE-23 deliver-to party TRN or TIN."
+          "description": "PINT AE only: BTAE-23 deliver-to party TRN or TIN."
         },
         "incoterms": {
           "$ref": "#/$defs/text",
-          "description": "BTAE-22."
+          "description": "PINT AE only: BTAE-22."
         }
       },
       "description": "IBG-13."
@@ -284,7 +328,7 @@
         "properties": {
           "code": {
             "$ref": "#/$defs/text",
-            "description": "IBT-081 UNCL 4461 code, such as 30 (credit transfer)."
+            "description": "IBT-081 UNCL 4461 code, such as 30 (credit transfer), 58 (SEPA credit transfer) or 59 (SEPA direct debit). EN 16931: the same for all."
           },
           "name": {
             "$ref": "#/$defs/text",
@@ -353,6 +397,10 @@
               "payer_account": {
                 "$ref": "#/$defs/text",
                 "description": "IBT-091."
+              },
+              "creditor_id": {
+                "$ref": "#/$defs/text",
+                "description": "EN 16931 only: BT-90 the bank's identifier of who collects (SEPA creditor identifier)."
               }
             },
             "description": "IBG-19 direct debit mandate."
@@ -363,7 +411,7 @@
     },
     "payment_terms": {
       "$ref": "#/$defs/text",
-      "description": "IBT-020."
+      "description": "IBT-020. In Germany a line for each cash discount: #SKONTO#TAGE=14#PROZENT=2.00#."
     },
     "allowances": {
       "type": "array",
@@ -406,7 +454,7 @@
         "properties": {
           "id": {
             "$ref": "#/$defs/text",
-            "description": "IBT-122."
+            "description": "IBT-122. EN 16931: alone it refers to a document that the buyer has."
           },
           "description": {
             "$ref": "#/$defs/text",
@@ -422,7 +470,7 @@
           },
           "mime_code": {
             "$ref": "#/$defs/text",
-            "description": "IBT-125-1, with content: application/pdf, image/png, image/jpeg, text/csv, application/xml, .xlsx or .ods types."
+            "description": "IBT-125-1, with content: application/pdf, image/png, image/jpeg, text/csv, .xlsx or .ods types, in PINT AE application/xml."
           },
           "content": {
             "type": "string",
@@ -506,15 +554,15 @@
         },
         "city": {
           "$ref": "#/$defs/text",
-          "description": "IBT-037. Required for the seller and buyer."
+          "description": "IBT-037. PINT AE and XRechnung require it for the seller and buyer."
         },
         "postal_code": {
           "$ref": "#/$defs/text",
-          "description": "IBT-038."
+          "description": "IBT-038. XRechnung requires it for the seller and buyer."
         },
         "subdivision": {
           "$ref": "#/$defs/text",
-          "description": "IBT-039; for an AE address the emirate: AUH, DXB, SHJ, UAQ, FUJ, AJM or RAK. Required for the seller and buyer."
+          "description": "IBT-039; for an AE address the emirate: AUH, DXB, SHJ, UAQ, FUJ, AJM or RAK (PINT AE requires it for the seller and buyer)."
         },
         "line": {
           "$ref": "#/$defs/text",
@@ -522,7 +570,7 @@
         },
         "country": {
           "$ref": "#/$defs/text",
-          "description": "IBT-040, ISO 3166-1 alpha-2 (AE)."
+          "description": "IBT-040, ISO 3166-1 alpha-2, such as AE or DE."
         }
       }
     },
@@ -545,22 +593,30 @@
         },
         "endpoint": {
           "$ref": "#/$defs/text",
-          "description": "IBT-034 / IBT-049 scheme:identifier, such as 0235:1001234567."
+          "description": "IBT-034 / IBT-049 scheme:identifier, such as 0235:1001234567 or 9930:DE123456788."
         },
         "identifiers": {
           "type": "array",
           "items": {
             "$ref": "#/$defs/identifier"
           },
-          "description": "IBT-029 / IBT-046."
+          "description": "IBT-029 / IBT-046 (EN 16931: one for the buyer)."
         },
         "trn": {
           "$ref": "#/$defs/text",
-          "description": "IBT-031 / IBT-048 VAT registration number (15 digits)."
+          "description": "PINT AE only: IBT-031 / IBT-048 VAT registration number (15 digits)."
         },
         "tin": {
           "$ref": "#/$defs/text",
-          "description": "IBT-032 tax identification number (10 digits)."
+          "description": "PINT AE only: IBT-032 tax identification number (10 digits)."
+        },
+        "vat_id": {
+          "$ref": "#/$defs/text",
+          "description": "EN 16931 only: BT-31 / BT-48 VAT identifier with its country prefix, such as DE123456788."
+        },
+        "tax_registration_id": {
+          "$ref": "#/$defs/text",
+          "description": "EN 16931 only: BT-32, the seller's only: a tax number that is no VAT identifier (Steuernummer), or what a country asks for there (Norway: Foretaksregisteret)."
         },
         "legal_registration": {
           "type": "object",
@@ -573,20 +629,24 @@
               "$ref": "#/$defs/text",
               "description": "IBT-030 / IBT-047."
             },
+            "scheme": {
+              "$ref": "#/$defs/text",
+              "description": "EN 16931 only: BT-30-1 / BT-47-1 its scheme, an ISO 6523 ICD, such as 0106 (KvK), 0190 (OIN), 0184 (CVR) or 0208 (KBO)."
+            },
             "type": {
               "$ref": "#/$defs/text",
-              "description": "BTAE-15 / BTAE-16: TL, EID, PAS or CD."
+              "description": "PINT AE only: BTAE-15 / BTAE-16: TL, EID, PAS or CD."
             },
             "authority": {
               "$ref": "#/$defs/text",
-              "description": "BTAE-12 / BTAE-11 issuing authority (TL); BTAE-18 / BTAE-19 passport country (PAS)."
+              "description": "PINT AE only: BTAE-12 / BTAE-11 issuing authority (TL); BTAE-18 / BTAE-19 passport country (PAS)."
             }
           },
-          "description": "IBT-030 / IBT-047 commercial registration (BTAE-15/16 type, BTAE-11/12 authority)."
+          "description": "IBT-030 / IBT-047 commercial registration."
         },
         "legal_form": {
           "$ref": "#/$defs/text",
-          "description": "IBT-033."
+          "description": "IBT-033 (the buyer's in PINT AE alone)."
         },
         "address": {
           "$ref": "#/$defs/address",
@@ -609,7 +669,7 @@
               "description": "IBT-043."
             }
           },
-          "description": "IBG-06 / IBG-09; at least one of its fields."
+          "description": "IBG-06 / IBG-09; at least one of its fields. XRechnung requires the seller's with all three."
         }
       }
     },
@@ -627,21 +687,25 @@
             "E",
             "O",
             "AE",
-            "N"
+            "N",
+            "K",
+            "G",
+            "L",
+            "M"
           ],
-          "description": "S standard, Z zero rated, E exempt, O outside the scope, AE reverse charge, N standard rate additional VAT (profit margin scheme)."
+          "description": "S standard, Z zero rated, E exempt, O outside the scope, AE reverse charge. PINT AE: N standard rate additional VAT (profit margin scheme). EN 16931: K intra-community supply, G export outside the EU, L IGIC (Canary Islands), M IPSI (Ceuta and Melilla)."
         },
         "rate": {
           "$ref": "#/$defs/number",
-          "description": "Percent. S: 5. Z: 0 (filled in when left out). AE and N: the rate. E and O on a line: none."
+          "description": "Percent. S, L and M: the rate. Z: 0 (filled in when left out). PINT AE: S 5, AE and N the rate, E and O on a line none. EN 16931: E, AE, K and G 0 (filled in), O none."
         },
         "exemption_reason_code": {
           "$ref": "#/$defs/text",
-          "description": "Required for E (PINT AE ibr-167-ae, ibr-168-ae, ibr-169-ae)."
+          "description": "Required for E (EN 16931: or the text). PINT AE: its list, such as DL8.46.2. EN 16931: BT-121 VATEX code, such as VATEX-EU-132-1I; one reason for all of a category."
         },
         "exemption_reason": {
           "$ref": "#/$defs/text",
-          "description": "Text of the exemption reason."
+          "description": "Text of the exemption reason (EN 16931: BT-120)."
         }
       }
     },
@@ -815,7 +879,7 @@
             "S",
             "B"
           ],
-          "description": "BTAE-13 goods, services or both."
+          "description": "PINT AE only: BTAE-13 goods, services or both."
         },
         "sellers_id": {
           "$ref": "#/$defs/text",
@@ -831,7 +895,7 @@
         },
         "service_accounting_code": {
           "$ref": "#/$defs/text",
-          "description": "BTAE-17."
+          "description": "PINT AE only: BTAE-17."
         },
         "origin_country": {
           "$ref": "#/$defs/text",
@@ -853,7 +917,7 @@
               },
               "list_id": {
                 "$ref": "#/$defs/text",
-                "description": "UNCL 7143 list: HS (customs tariff) is what PINT AE asks for goods."
+                "description": "UNCL 7143 list: HS (customs tariff, which PINT AE asks for goods), STI (CPV), TST (UNSPSC)."
               },
               "list_version": {
                 "$ref": "#/$defs/text",
@@ -865,7 +929,7 @@
         },
         "nature_code": {
           "$ref": "#/$defs/text",
-          "description": "BTAE-09 type of goods or services under reverse charge."
+          "description": "PINT AE only: BTAE-09 type of goods or services under reverse charge."
         },
         "properties": {
           "type": "array",
@@ -891,7 +955,7 @@
         },
         "batch_number": {
           "$ref": "#/$defs/text",
-          "description": "BTAE-24."
+          "description": "PINT AE only: BTAE-24."
         }
       }
     },
@@ -929,11 +993,11 @@
         },
         "vat_total_aed": {
           "$ref": "#/$defs/money",
-          "description": "IBT-111 (another currency only)."
+          "description": "PINT AE only: IBT-111 (another currency only)."
         },
         "total_with_vat_aed": {
           "$ref": "#/$defs/money",
-          "description": "BTAE-20 (another currency only)."
+          "description": "PINT AE only: BTAE-20 (another currency only)."
         },
         "vat_breakdown": {
           "type": "array",
@@ -953,13 +1017,17 @@
                   "E",
                   "O",
                   "AE",
-                  "N"
+                  "N",
+                  "K",
+                  "G",
+                  "L",
+                  "M"
                 ],
                 "description": "The category."
               },
               "rate": {
                 "$ref": "#/$defs/number",
-                "description": "The rate (S, Z, AE, N)."
+                "description": "The rate (S, Z, L, M; AE and N in PINT AE)."
               },
               "taxable_amount": {
                 "$ref": "#/$defs/money",

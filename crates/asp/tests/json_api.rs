@@ -44,6 +44,80 @@ async fn stored_xml(env: &Env, key: &str, id: &str) -> String {
         .unwrap()
 }
 
+/// A JSON document that names BIS Billing 3.0 goes the way of its XML: to the receiver as the UBL that we wrote. What
+/// the service or the rules refuse is refused at the field, and one of a specification that is not exchanged at its
+/// name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_json_invoice_of_another_specification_reaches_its_receiver() {
+    let international = international().await;
+    let env = setup_with("json_bis", |c| {
+        international(c);
+        let fiscenvo_asp::config::Directory::Static { path } = &c.directory else { unreachable!() };
+        let mut peers: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        peers[AT_BUYER] = peers[BUYER].clone();
+        std::fs::write(path, peers.to_string()).unwrap();
+    });
+    let env = need_db!(env.await);
+    let ((_, uae), _) = env.seller_and_buyer().await;
+    let (a, seller) = env.client("Nordic", ALL).await;
+    let (b, buyer) = env.client("Alpine", ALL).await;
+    for (client, value, country) in [(a, NO_SELLER, "NO"), (b, AT_BUYER, "AT")] {
+        let id = env.registered(client, value).await;
+        sqlx::query("UPDATE participants SET country = $2, specifications = '{bis-billing-3}' WHERE id = $1")
+            .bind(id)
+            .bind(country)
+            .execute(&env.st.db)
+            .await
+            .unwrap();
+    }
+    let mut doc = example("bis-billing-3");
+    doc["seller"]["endpoint"] = json!(NO_SELLER);
+    doc["buyer"]["endpoint"] = json!(AT_BUYER);
+    let ours = json_doc::prepare(doc.to_string().as_bytes(), usize::MAX).unwrap().xml;
+    let (code, v) = post(&env, &seller, "/v1/validate", "application/json", doc.to_string(), None).await;
+    assert_eq!((code, v["valid"].as_bool(), v["ubl"].as_str()), (200, Some(true), Some(ours.as_str())), "{v}");
+    assert!(v["pint_version"].is_null() && v["document_type"].as_str().unwrap().contains(BIS3), "{v}");
+    assert_eq!((v["totals"]["amount_due"].as_str(), v["totals"].get("vat_total_aed")), (Some("1514.74"), None), "{v}");
+    let (code, d) = submit_json(&env, &seller, &doc, Some("k-1")).await;
+    assert_eq!(
+        (code, d["state"].as_str(), d["fta_state"].as_str()),
+        (202, Some("validated"), Some("not_required")),
+        "{d}"
+    );
+    let id = d["id"].as_str().unwrap();
+    assert_eq!(stored_xml(&env, &seller, id).await, ours);
+    env.until("sent", async || env.doc(&seller, id).await["state"] == "sent").await;
+    let (_, inbox) = env.get(&buyer, "/v1/documents?direction=inbound").await;
+    let item = &inbox["items"][0];
+    assert_eq!((&item["number"], &item["seller_name"]), (&doc["number"], &doc["seller"]["name"]), "{inbox}");
+    assert_eq!((&item["amount_due"], &item["due_date"]), (&json!("1514.74"), &doc["due_date"]), "{inbox}");
+    let received = stored_xml(&env, &buyer, inbox["items"][0]["id"].as_str().unwrap()).await;
+    assert_eq!(received.trim(), ours.split_once('\n').unwrap().1.trim());
+    // The same number once more, and somebody else's participant.
+    assert_eq!(submit_json(&env, &seller, &doc, Some("k-2")).await.0, 409);
+    assert_eq!(submit_json(&env, &uae, &doc, None).await.0, 403);
+    let refused = async |change: &dyn Fn(&mut Value), rule: &str, path: Option<&str>| {
+        let mut doc = doc.clone();
+        doc["number"] = json!("WRONG");
+        change(&mut doc);
+        let (code, v) = submit_json(&env, &seller, &doc, None).await;
+        let error = &v["errors"][0];
+        assert_eq!((code, error["rule"].as_str(), error["path"].as_str()), (422, Some(rule), path), "{v}");
+    };
+    refused(&|d| d["specification"] = json!("nlcius"), "asp-specification", Some("specification")).await;
+    refused(&|d| d["specification"] = json!("ubl"), "json-schema", Some("specification")).await;
+    refused(&|d| d["uuid"] = json!("5b0b1b7e-0000-4000-8000-000000000000"), "json-schema", Some("uuid")).await;
+    refused(&|d| d["buyer"]["endpoint"] = json!("0037:01234567"), "asp-ibt-049", Some("buyer.endpoint")).await;
+    // (A rule of the validation service that says nothing about where.)
+    refused(&|d| d["note"] = json!("REFUSE"), "BR-01", None).await;
+    // The UAE's own companies have PINT AE.
+    let mut doc = doc.clone();
+    doc["seller"]["endpoint"] = json!(SELLER);
+    let (code, v) = submit_json(&env, &uae, &doc, None).await;
+    let error = &v["errors"][0];
+    assert_eq!((code, &error["rule"], &error["path"]), (422, &json!("asp-uae-issuer"), &json!("specification")), "{v}");
+}
+
 fn rules(errors: &Value) -> Vec<(String, String)> {
     errors
         .as_array()

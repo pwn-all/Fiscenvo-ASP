@@ -524,3 +524,73 @@ async fn pint_ae_stays_on_once_there_was_a_uae_participant() {
         assert!(refused.contains("keep pint-ae"), "{status}: {refused}");
     }
 }
+
+/// Who a document is between, how much it asks for and by when: in the answer to its submission, in the list, in the
+/// document and in the webhook of a received one, of each specification and in both directions, and nowhere in clear.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_view_says_who_and_how_much() {
+    let international = international().await;
+    let env = setup_with("intl_overview", |c| {
+        international(c);
+        let fiscenvo_asp::config::Directory::Static { path } = &c.directory else { unreachable!() };
+        let mut peers: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        peers[AT_BUYER] = peers[BUYER].clone();
+        std::fs::write(path, peers.to_string()).unwrap();
+    });
+    let env = need_db!(env.await);
+    let ((_, uae), (_, uae_buyer)) = env.seller_and_buyer().await;
+    let foreign = foreigners(&env).await;
+    for key in [&uae_buyer, &foreign] {
+        let (code, v) = env.call(key, M::PUT, "/v1/webhook", Some(json!({ "url": env.hook_url }))).await;
+        assert_eq!(code, 200, "{v}");
+    }
+    let overview = |v: &serde_json::Value| {
+        json!(["seller_name", "buyer_name", "currency", "amount_due", "due_date"].map(|field| v[field].clone()))
+    };
+    // (A name that would fill every list, and a credit note, whose due date is with its payment.)
+    let long =
+        bis_invoice(1, NO_SELLER, AT_BUYER).replace(">AccountingCustomerParty<", &format!(">{}<", "É".repeat(300)));
+    let mut credit: serde_json::Value = serde_json::from_str(&fixture("../json/bis-credit-note.json")).unwrap();
+    (credit["seller"]["endpoint"], credit["buyer"]["endpoint"]) = (json!(NO_SELLER), json!(AT_BUYER));
+    let credit = fiscenvo_asp::json_doc::prepare(credit.to_string().as_bytes(), usize::MAX).unwrap().xml;
+    let falcon = json!(["Falcon Trading L.L.C", "Oasis Retail LLC", "AED", "1050.00", "2027-01-14"]);
+    let cut = json!(["AccountingSupplierParty", "É".repeat(200), "EUR", "100.00", "2027-01-15"]);
+    let chair = json!(["Kantoor Plus BV", "Het Anker NV", "EUR", "213.23", "2027-01-14"]);
+    for (xml, from, to, expected) in
+        [(invoice(1), &uae, &uae_buyer, falcon), (long, &foreign, &foreign, cut), (credit, &foreign, &foreign, chair)]
+    {
+        let (code, sent) = env.submit(from, &xml, None).await;
+        assert_eq!((code, overview(&sent)), (202, expected.clone()), "{sent}");
+        let id = sent["id"].as_str().unwrap();
+        env.until("sent", async || env.doc(from, id).await["state"] == "sent").await;
+        assert_eq!(overview(&env.doc(from, id).await), expected);
+        for (key, direction) in [(from, "outbound"), (to, "inbound")] {
+            let page = format!("/v1/documents?direction={direction}&number={}", sent["number"].as_str().unwrap());
+            let (_, page) = env.get(key, &page).await;
+            assert_eq!(page["items"].as_array().unwrap().len(), 1, "{page}");
+            assert_eq!(overview(&page["items"][0]), expected, "{direction}");
+        }
+        env.until("the webhook", async || {
+            env.hooks.lock().unwrap().iter().any(|(_, body)| {
+                let event: serde_json::Value = serde_json::from_slice(body).unwrap();
+                event["type"] == "document.received" && overview(&event["data"]) == expected
+            })
+        })
+        .await;
+    }
+    let clear = "SELECT count(*) FROM documents
+                  WHERE overview IS NULL OR position(convert_to('Trading', 'UTF8') IN overview) > 0";
+    assert_eq!(env.count(clear).await, 0);
+    // One that was refused has none, nor one stored before; and one that cannot be opened takes nothing else away.
+    let none = json!([null, null, null, null, null]);
+    let refused = bis_invoice(9, NO_SELLER, AT_BUYER).replace("<cbc:Name>i<", "<cbc:Name>REFUSE<");
+    let (code, v) = env.submit(&foreign, &refused, None).await;
+    assert_eq!((code, overview(&v)), (422, none.clone()), "{v}");
+    for stored in ["NULL", "'\\x00'"] {
+        let sql = format!("UPDATE documents SET overview = {stored}");
+        sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&env.st.db).await.unwrap();
+        let (code, page) = env.get(&uae, "/v1/documents").await;
+        let document = &page["items"][0];
+        assert_eq!((code, overview(document), &document["errors"]), (200, none.clone(), &json!([])), "{page}");
+    }
+}

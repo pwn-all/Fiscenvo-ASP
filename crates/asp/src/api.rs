@@ -154,8 +154,9 @@ pub(crate) fn xml_body<'a>(headers: &HeaderMap, body: &'a Bytes) -> ApiResult<&'
 
 /// A JSON document read, calculated and written as UBL (off the async runtime: large documents are CPU work).
 async fn prepare_json(st: &AppState, body: &Bytes) -> ApiResult<Result<json_doc::Prepared, json_doc::Refusal>> {
-    let (body, limit) = (body.clone(), st.cfg.max_document_bytes);
-    tokio::task::spawn_blocking(move || json_doc::prepare(&body, limit)).await.map_err(ApiError::internal)
+    let (body, cfg) = (body.clone(), st.cfg.clone());
+    let prepare = move || json_doc::prepare_in(&cfg.specifications, &body, cfg.max_document_bytes);
+    tokio::task::spawn_blocking(prepare).await.map_err(ApiError::internal)
 }
 
 /// A refused JSON document: 422 with each problem's field, 413 when its UBL would be too large. Nothing is stored.
@@ -182,15 +183,19 @@ fn refused(st: &AppState, refusal: json_doc::Refusal) -> Response {
     res
 }
 
-/// The errors (or warnings) of a JSON submission with the field of each (off the async runtime: finding a field can
-/// validate variants of the document).
-async fn json_errors(st: &AppState, body: Bytes, violations: Vec<ubl::Violation>) -> Value {
+/// The errors (or warnings) of a JSON submission, judged by the rules of the day `on` (None: today), with the field of
+/// each. Finding a field can validate variants of the document, which takes the official rules seconds.
+async fn json_errors(st: &AppState, body: Bytes, violations: Vec<ubl::Violation>, on: Option<time::Date>) -> Value {
     if violations.is_empty() {
         return json!([]);
     }
     let version = crate::pint::order(&st.cfg.pint_versions).next().unwrap_or(crate::pint::CURRENT);
-    let fallback = json!(violations);
-    tokio::task::spawn_blocking(move || json_doc::errors(&body, &violations, version)).await.unwrap_or(fallback)
+    let (fallback, official) = (json!(violations), st.rules.clone());
+    let find = move || {
+        let today = json_doc::Judge::today(version, &official);
+        json_doc::errors(&body, &violations, json_doc::Judge { day: on.unwrap_or(today.day), ..today })
+    };
+    st.compute(find).await.unwrap_or(fallback)
 }
 
 /// The Idempotency-Key of a request. One that cannot be used is refused: a client whose key was ignored would learn it only
@@ -221,7 +226,7 @@ async fn submit(
             Ok(p) => p,
             Err(r) => return Ok(refused(&st, r)),
         };
-        let describe = |v| json_errors(&st, body.clone(), v);
+        let describe = |v| json_errors(&st, body.clone(), v, None);
         pipeline::submit_with(&st, c.client_id, c.sandbox, &prepared.xml, key, &hints, describe).await?
     } else {
         pipeline::submit(&st, c.client_id, c.sandbox, xml_text(&body)?, key, &hints).await?
@@ -290,12 +295,12 @@ async fn validate(
                     "document_type": u.document_type().uri(), "errors": [] })
         }
         Err(errors) if prepared.is_some() => {
-            json!({ "valid": false, "pint_version": null, "errors": json_errors(&st, body.clone(), errors).await })
+            json!({ "valid": false, "pint_version": null, "errors": json_errors(&st, body.clone(), errors, on).await })
         }
         Err(errors) => json!({ "valid": false, "pint_version": null, "errors": errors }),
     };
     answer["warnings"] = match &prepared {
-        Some(_) => json_errors(&st, body.clone(), checked.warnings).await,
+        Some(_) => json_errors(&st, body.clone(), checked.warnings, on).await,
         None => json!(checked.warnings),
     };
     if let Some(p) = prepared {

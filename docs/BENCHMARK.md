@@ -480,9 +480,9 @@ Storage growth across `3 056` soak invoices on Host A: PostgreSQL `9.7 → 177.5
 What these benchmarks verify vs what requires external accreditation infrastructure:
 
 * **Verified here (release builds, real PostgreSQL 17/18 & MinIO, cryptographic verification):** PINT AE 1.0.5/1.0.4 parsing and rule validation; full AS4 XMLDSig + gzip + AES-128-GCM + RSA-OAEP build/receive; non-repudiation receipt verification (both receiving AP and corner 5 TDD receipts); MLS `AP`/`RE` and automatic Withdraw TDD (`TDT-006=W`); multi-tenant rate/concurrency isolation; PgBouncer transaction pooling; PostgreSQL 18 streaming-replica failover and `pg_basebackup` restore; graceful `SIGTERM` drain; local signed SMP discovery (250 participants) and local test-PKI OCSP/CRL revocation; and three-continent fault injection.
-* **Excluded from default `cargo test` (29 `#[ignore]` tests, run on demand):**
+* **Excluded from default `cargo test` (34 `#[ignore]` tests, run on demand):**
   * **Interop in Docker (5 tests):** `peppol::interop_oxalis`, `asp::interop_oxalis_inbound` (Oxalis-NG, `make interop`), `asp::interop_phoss` (phoss AP, `make interop-phoss`), `asp::interop_domibus`, `asp::interop_phase4` (`make interop-edelivery`).
-  * **Official artefacts with Java/Saxon (9 tests):** `official`, `official_real_world`, `pint_differential`, `json_documents` (PINT AE), `official_rules` (5, the other specifications) (requires Java/Saxon/xmllint; `make official`, `make pint-diff`).
+  * **Official artefacts with Java/Saxon (14 tests):** `official`, `official_real_world`, `pint_differential`, `json_documents` (PINT AE), `official_rules` (10, the other specifications, five of them on JSON documents) (requires Java/Saxon/xmllint; `make official`, `make pint-diff`).
   * **Official rules on an invoice of 10 MB (1 test):** `testbed` (requires the network; `make official`).
   * **Live public Peppol SML / DigiCert OCSP network checks (2 tests):** `discovery_live`, `ocsp_live` (requires outbound internet to production SML/SMP/OCSP).
   * **Docker container chaos tests (8 tests):** `chaos_docker` (requires `scripts/chaos.sh`).

@@ -297,9 +297,13 @@ async fn api3_answers_expose_only_documented_properties() {
     };
     let documented = [
         "acknowledged_at",
+        "amount_due",
+        "buyer_name",
         "created_at",
+        "currency",
         "direction",
         "document_type",
+        "due_date",
         "errors",
         "fta_state",
         "id",
@@ -309,6 +313,7 @@ async fn api3_answers_expose_only_documented_properties() {
         "number",
         "pint_version",
         "receiver",
+        "seller_name",
         "sender",
         "state",
         "status",
