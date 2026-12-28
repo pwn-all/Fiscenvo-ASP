@@ -222,6 +222,7 @@ pub const KNOWN_JOB_KINDS: &[&str] = &[
     "webhook",
     "smp_register",
     "smp_delete",
+    "directory",
     "peppol_report",
     "sim_mls",
     "sim_fta",
@@ -910,6 +911,7 @@ async fn run(st: &AppState, job: &Job) -> Outcome {
         "mls" => send_mls(st, job).await,
         "webhook" => crate::webhooks::run(st, ref_id).await,
         "smp_register" | "smp_delete" => smp(st, job, job.kind == "smp_register").await,
+        "directory" => directory(st, job).await,
         "peppol_report" => crate::peppol_reporting::send(st, job).await,
         other => Outcome::Fail(format!("unknown job kind {other}")),
     }
@@ -2668,9 +2670,9 @@ async fn smp(st: &AppState, job: &Job, create: bool) -> Outcome {
             let recorded = async {
                 let mut tx = st.db.begin().await?;
                 fence_done(&mut tx, job).await?;
-                let changed: Option<(Uuid, String)> = sqlx::query_as(
+                let changed: Option<(Uuid, String, bool)> = sqlx::query_as(
                     "UPDATE participants SET status = $2, status_detail = $3, updated_at = now() WHERE id = $1 AND status = $4
-                     RETURNING client_id, value",
+                     RETURNING client_id, value, directory",
                 )
                 .bind(participant)
                 .bind(to)
@@ -2678,9 +2680,12 @@ async fn smp(st: &AppState, job: &Job, create: bool) -> Outcome {
                 .bind(from)
                 .fetch_optional(&mut *tx)
                 .await?;
-                if let Some((client, value)) = changed.filter(|_| create) {
+                if let Some((client, value, directory)) = changed.filter(|_| create) {
                     let event = "participant.registered";
                     crate::partner::participant_event_in(&mut tx, st, client, participant, &value, event, None).await?;
+                    if directory {
+                        pipeline::enqueue_in(&mut tx, pipeline::JOB_DIRECTORY, participant, 0).await?;
+                    }
                 }
                 tx.commit().await
             };
@@ -2694,6 +2699,50 @@ async fn smp(st: &AppState, job: &Job, create: bool) -> Outcome {
         }
         Err((true, m)) => Outcome::Retry(m),
         Err((false, m)) => Outcome::Fail(m),
+    }
+}
+
+/// The identifier of a participant, and whether its business card is there to be read, looked up by the identifier: when this
+/// one was removed, another claim on it may have been registered since. Locks the participant.
+async fn card(conn: &mut Conn, participant: Uuid) -> Result<Option<(String, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT p.value, EXISTS (SELECT 1 FROM participants o
+                                  WHERE lower(o.value) = lower(p.value) AND o.status = 'registered' AND o.directory)
+           FROM participants p WHERE p.id = $1 FOR UPDATE OF p",
+    )
+    .bind(participant)
+    .fetch_optional(conn)
+    .await
+}
+
+/// Tells the Peppol Directory what is the case with a participant's business card now, whatever it was when this was asked
+/// for. A change that comes meanwhile finds this job open and queues no other: the job ends only when nothing has changed.
+/// The participant's registration is not touched, whatever becomes of this.
+async fn directory(st: &AppState, job: &Job) -> Outcome {
+    if let Err((retry, m)) = crate::sandbox::sml_guard(st, &st.db, job.ref_id, false).await {
+        return if retry { Outcome::Retry(m) } else { Outcome::Fail(m) };
+    }
+    let now = async { card(&mut *st.db.acquire().await?, job.ref_id).await };
+    let (value, listed) = match now.await {
+        Ok(Some(found)) => found,
+        Ok(None) => return Outcome::Done,
+        Err(e) => return db(e),
+    };
+    if let Err(why) = crate::directory::tell(st, &Id::participant(&value), listed).await {
+        return Outcome::Retry(format!("Peppol Directory: {why}"));
+    }
+    let recorded = async {
+        let mut tx = st.db.begin().await?;
+        let as_told = card(&mut tx, job.ref_id).await? == Some((value, listed));
+        if as_told {
+            fence_done(&mut tx, job).await?;
+        }
+        tx.commit().await.map(|()| as_told)
+    };
+    match recorded.await {
+        Ok(true) => Outcome::Done,
+        Ok(false) => Outcome::Defer(Duration::ZERO),
+        Err(e) => db(e),
     }
 }
 

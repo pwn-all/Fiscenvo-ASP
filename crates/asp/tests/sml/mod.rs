@@ -1,4 +1,5 @@
-//! Loopback SML. The SMP test CA authenticates clients, then the leaf certificate selects the SMP.
+//! Loopback SML. The SMP test CA authenticates clients, then the leaf certificate selects the SMP. The same server is the
+//! indexer of the Peppol Directory, which knows the SMPs by the same certificates.
 pub mod contract;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -26,6 +27,12 @@ pub struct Registry {
     pub owners: BTreeMap<String, String>,
     pub keys: HashMap<String, String>,
     pub next: Option<Failure>,
+    /// What the Directory's indexer was told: by which SMP, the method, and the participant.
+    pub told: Vec<(String, String, String)>,
+    /// The participants that it has now, with the SMP whose they are.
+    pub listed: BTreeMap<String, String>,
+    /// What it answers instead of doing as it is told.
+    pub indexer_says: Option<(u16, &'static str)>,
 }
 
 pub enum Failure {
@@ -155,6 +162,28 @@ fn reply(code: u16, xml: String) -> Response<Body> {
     Response::builder().status(code).header("content-type", "text/xml; charset=utf-8").body(Body::from(xml)).unwrap()
 }
 
+/// Peppol Directory 1.1.1, §6.2 and §6.4: PUT with the identifier as the body, DELETE with it, encoded, in the path.
+fn index(method: &str, path: &str, body: &[u8], caller: Option<&str>, state: &mut Registry) -> Response<Body> {
+    let Some(smp) = caller else { return reply(403, String::new()) };
+    if let Some((code, page)) = state.indexer_says {
+        return reply(code, page.into());
+    }
+    let id = match (method, path) {
+        ("PUT", "") => String::from_utf8(body.to_vec()).ok(),
+        ("DELETE", id) if body.is_empty() && !id.contains(':') => peppol::smp::decode(id),
+        _ => None,
+    };
+    let Some(id) = id.filter(|id| id.starts_with("iso6523-actorid-upis::")) else { return reply(400, String::new()) };
+    let owner = state.listed.get(&id).cloned();
+    if method == "PUT" {
+        state.listed.insert(id.clone(), smp.into());
+    } else if owner.as_deref() == Some(smp) {
+        state.listed.remove(&id);
+    }
+    state.told.push((smp.into(), method.into(), id));
+    Response::builder().status(204).body(Body::empty()).unwrap()
+}
+
 async fn handle(
     req: Request<hyper::body::Incoming>,
     caller: Option<&str>,
@@ -163,6 +192,9 @@ async fn handle(
 ) -> Response<Body> {
     let (parts, body) = req.into_parts();
     let bytes = axum::body::to_bytes(Body::new(body), 1024 * 1024).await.unwrap_or_default();
+    if let Some(path) = parts.uri.path().strip_prefix("/indexer/1.0/") {
+        return index(parts.method.as_str(), path, &bytes, caller, &mut state.lock().unwrap());
+    }
     let parse = |bytes: &Bytes| {
         let headers = parts.headers;
         if parts.method != "POST"
@@ -263,6 +295,15 @@ impl Server {
     }
 
     pub async fn env(&self, schema: &str, id: &str) -> Option<common::Env> {
+        self.env_with(schema, id, |_| {}).await
+    }
+
+    pub async fn env_with(
+        &self,
+        schema: &str,
+        id: &str,
+        tweak: impl FnOnce(&mut fiscenvo_asp::config::Config),
+    ) -> Option<common::Env> {
         common::setup_with(schema, |c| {
             let (cert, key) = &self.credentials[id];
             c.smp_cert_pem = Some(cert.clone());
@@ -271,9 +312,11 @@ impl Server {
             c.sml_smp_id = Some(id.into());
             c.sml_api_url = Some(self.url.clone());
             c.sml_test_ca_pem = Some(self.ca.clone());
+            c.directory_api_url = Some(self.url.replace("/edelivery-sml", "/indexer/1.0"));
             c.dns_servers = vec![self.dns];
             c.directory = Directory::Sml { zone: dns::ZONE.into() };
             c.http_timeout = Duration::from_secs(2);
+            tweak(c);
         })
         .await
     }

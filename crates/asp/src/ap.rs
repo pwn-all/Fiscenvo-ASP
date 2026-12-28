@@ -716,11 +716,13 @@ async fn on_mls(
     Ok(Received::Stored)
 }
 
-/// The SMP read API (Peppol SMP 1.x): `GET /{participant}` and `GET /{participant}/services/{doctype}`.
+/// The SMP read API (Peppol SMP 1.x): `GET /{participant}` and `GET /{participant}/services/{doctype}`, and what the Peppol
+/// Directory reads (1.1.1, §5.2.2): `GET /businesscard/{participant}`.
 pub fn smp_router(st: AppState) -> Router {
     let r = Router::new()
         .route("/{participant}", get(service_group))
-        .route("/{participant}/services/{doctype}", get(service_metadata));
+        .route("/{participant}/services/{doctype}", get(service_metadata))
+        .route("/businesscard/{participant}", get(business_card));
     // No request has a body: anything declared beyond a few KiB is refused at once.
     crate::limit(r, &st, 16 * 1024).layer(axum::middleware::from_fn(crate::trace::middleware)).with_state(st)
 }
@@ -729,39 +731,62 @@ fn xml(body: String) -> Response {
     (StatusCode::OK, [(header::CONTENT_TYPE, "text/xml; charset=UTF-8")], body).into_response()
 }
 
-/// Our participants (business) and our own SPID participant (MLS receiver). A database error is no answer:
-/// senders take a 404 as "not registered here" for good, so it becomes a 503 they retry. For the same reason the primary is
-/// asked before that is said: a read replica may be behind.
-async fn served(st: &AppState, raw: &str) -> Result<Option<(Id, Vec<(Id, Id)>)>, Response> {
-    let Some(id) = smp::decode(raw).as_deref().and_then(Id::parse) else { return Ok(None) };
+/// The participant that a path names; None for what cannot be one of ours.
+fn participant(raw: &str) -> Option<Id> {
+    let id = smp::decode(raw).as_deref().and_then(Id::parse)?;
     // No participant of ours has a control character (the database would refuse a NUL as an error).
-    if !id.scheme.eq_ignore_ascii_case(sbdh::PARTICIPANT_SCHEME) || id.value.chars().any(char::is_control) {
-        return Ok(None);
+    let ours = id.scheme.eq_ignore_ascii_case(sbdh::PARTICIPANT_SCHEME) && !id.value.chars().any(char::is_control);
+    ours.then_some(id)
+}
+
+/// What `sql` finds about a participant ($1). A database error is no answer: senders take a 404 as "not registered here"
+/// for good, so it becomes a 503 they retry. For the same reason the primary is asked before that is said: a read replica
+/// may be behind.
+async fn find<T>(st: &AppState, sql: &'static str, participant: &Id) -> Result<Option<T>, Response>
+where
+    T: for<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> + Send + Unpin,
+{
+    // (Without a replica both are one pool.)
+    let replica = !std::sync::Arc::ptr_eq(&st.read_db.connect_options(), &st.db.connect_options());
+    for db in replica.then_some(&st.read_db).into_iter().chain([&st.db]) {
+        let row = sqlx::query_as(sql).bind(&participant.value).fetch_optional(db).await.map_err(|e| {
+            tracing::warn!(error = %e, "SMP lookup");
+            unavailable("database")
+        })?;
+        if row.is_some() {
+            return Ok(row);
+        }
     }
+    Ok(None)
+}
+
+/// Our participants (business) and our own SPID participant (MLS receiver).
+async fn served(st: &AppState, raw: &str) -> Result<Option<(Id, Vec<(Id, Id)>)>, Response> {
+    let Some(id) = participant(raw) else { return Ok(None) };
     // The canonical identifier, never the request's spelling: the signed answer is cached and served to everyone.
     let ours = format!("0242:{}", st.spid);
     if id.value.eq_ignore_ascii_case(&ours) {
         return Ok(Some((Id::participant(&ours), vec![(mls::document_type(), mls::process())])));
     }
-    let mut row: Option<(String, Vec<String>)> = None;
-    // (Without a replica both are one pool.)
-    let replica = !std::sync::Arc::ptr_eq(&st.read_db.connect_options(), &st.db.connect_options());
-    for db in replica.then_some(&st.read_db).into_iter().chain([&st.db]) {
-        row = sqlx::query_as(
-            "SELECT value, specifications FROM participants WHERE lower(value) = lower($1) AND status = 'registered'",
-        )
-        .bind(&id.value)
-        .fetch_optional(db)
-        .await
-        .map_err(|e| {
-            tracing::warn!(error = %e, "SMP lookup");
-            unavailable("database")
-        })?;
-        if row.is_some() {
-            break;
-        }
-    }
+    let registered =
+        "SELECT value, specifications FROM participants WHERE lower(value) = lower($1) AND status = 'registered'";
+    let row: Option<(String, Vec<String>)> = find(st, registered, &id).await?;
     Ok(row.map(|(value, names)| (Id::participant(&value), crate::national_smp::types(&st.cfg, &names))))
+}
+
+/// Of a participant whose name and country are published.
+async fn business_card(State(st): State<AppState>, Path(raw): Path<String>) -> Response {
+    let Some(id) = participant(&raw) else { return StatusCode::NOT_FOUND.into_response() };
+    let listed = "SELECT value, name, country FROM participants
+                   WHERE lower(value) = lower($1) AND status = 'registered' AND directory";
+    match find::<(String, String, String)>(&st, listed, &id).await {
+        Ok(Some((value, name, country))) => {
+            let card = smp::business_card_xml(&Id::participant(&value), &name, &country);
+            ([(header::CONTENT_TYPE, "application/xml; charset=UTF-8")], card).into_response()
+        }
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(r) => r,
+    }
 }
 
 async fn service_group(State(st): State<AppState>, Path(participant): Path<String>) -> Response {

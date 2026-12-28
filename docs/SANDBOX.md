@@ -169,9 +169,9 @@ retention period.
 ## How "nothing leaves" is made sure
 
 A sandbox company's API requests and jobs run in a sandbox scope. Inside it, the outbound client for the Peppol
-network, MyInvois and IRAS refuses to connect; the transport (AS4 send, SMP lookup, SML DNS), the SML and national
-SMP clients and the corner-5 sender each refuse as well. The transport, the corner-5 and the IRAS sender also refuse any
-document marked sandbox, and the registration job and the SML migration commands any participant of a sandbox company, so a routing mistake cannot send one
+network, MyInvois and IRAS refuses to connect; the transport (AS4 send, SMP lookup, SML DNS), the SML, national
+SMP and Peppol Directory clients and the corner-5 sender each refuse as well. The transport, the corner-5 and the IRAS sender also refuse any
+document marked sandbox, and the jobs of the SML and the Directory and the migration commands any participant of a sandbox company, so a routing mistake cannot send one
 anywhere either. A sandbox company using a real company's TIN never stands in the real company's way: the check is
 on the participant's own company. Tests
 send sandbox work through the real AS4, corner-5 and MLS senders and the SML client, with a listener standing in for

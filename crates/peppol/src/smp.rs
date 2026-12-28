@@ -1,6 +1,6 @@
 //! Peppol SMP 1.x (SMP specification 1.4.0) and SML/BDXL naming (SML 1.3.0): building the DNS name to look
 //! up, choosing a document type registration (exact or PINT wildcard), reading and verifying a
-//! SignedServiceMetadata or a redirect, and writing one for our own SMP.
+//! SignedServiceMetadata or a redirect, and writing one for our own SMP, with its business cards (Peppol Directory 1.1.1).
 
 use sha2::{Digest, Sha256};
 
@@ -13,6 +13,8 @@ use crate::xml::{Document, NodeId, esc, esc_attr};
 pub const SMP_NS: &str = "http://busdox.org/serviceMetadata/publishing/1.0/";
 pub const IDS_NS: &str = "http://busdox.org/transport/identifiers/1.0/";
 pub const WSA_NS: &str = "http://www.w3.org/2005/08/addressing";
+/// Version 3 of the business card; the earlier ones are deprecated.
+pub const CARD_NS: &str = "http://www.peppol.eu/schema/pd/businesscard/20180621/";
 pub const AS4_PROFILE: &str = "peppol-transport-as4-v2_0";
 pub const WILDCARD: &str = "peppol-doctype-wildcard";
 /// An SMP answer has a few dozen nodes; a big ServiceGroup a few thousand.
@@ -380,6 +382,17 @@ pub fn sign(smp: &Credentials, metadata: &str) -> String {
     )
 }
 
+/// The business card our SMP serves for a participant: one entity, its name and country.
+pub fn business_card_xml(participant: &Id, name: &str, country: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><BusinessCard xmlns=\"{CARD_NS}\"><ParticipantIdentifier scheme=\"{}\">{}</ParticipantIdentifier><BusinessEntity><Name>{}</Name><CountryCode>{}</CountryCode></BusinessEntity></BusinessCard>",
+        esc_attr(&participant.scheme),
+        esc(&participant.value),
+        esc(name),
+        esc(country)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,6 +498,22 @@ mod tests {
         assert_eq!((read(&itself), metadata(&itself).as_deref()), (Ok(None), Ok("https://ap.test")));
         let empty = sign(&smp, &format!("<smp:ServiceMetadata xmlns:smp=\"{SMP_NS}\"/>"));
         assert_eq!((read(&empty), metadata(&empty)), (Ok(None), Err("no ServiceInformation".into())));
+    }
+
+    #[test]
+    fn a_business_card_is_one_entity_with_its_name_and_country() {
+        let card = business_card_xml(&Id::participant("0208:0404616494"), "Dupont & Fils <SA>", "BE");
+        let doc = Document::parse(&card).unwrap();
+        let names = |n: NodeId| doc.children(n).map(|c| (doc.el(c).local.clone(), doc.text(c))).collect::<Vec<_>>();
+        assert!(doc.is(doc.root, CARD_NS, "BusinessCard"));
+        let parts: Vec<NodeId> = doc.children(doc.root).collect();
+        assert_eq!(names(doc.root)[0], ("ParticipantIdentifier".into(), "0208:0404616494".into()));
+        assert_eq!(doc.attr(parts[0], None, "scheme"), Some("iso6523-actorid-upis"));
+        assert_eq!((parts.len(), doc.is(parts[1], CARD_NS, "BusinessEntity")), (2, true));
+        assert_eq!(
+            names(parts[1]),
+            [("Name".to_string(), "Dupont & Fils <SA>".to_string()), ("CountryCode".into(), "BE".into())]
+        );
     }
 
     #[test]

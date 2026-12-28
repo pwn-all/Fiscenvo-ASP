@@ -1,4 +1,4 @@
-# asp-worker: the workers: sending, reports to the tax authorities, MyInvois, MLS, webhooks, SML and national SMPs, jobs from the PostgreSQL queue (leases, fair per-client lanes), and under leader election the periodic tasks (Peppol Reporting, retention purge, sandbox cleanup, partitions, revocation refresh, the daily check of the SML's DNS).
+# asp-worker: the workers: sending, reports to the tax authorities, MyInvois, MLS, webhooks, SML, national SMPs and the Peppol Directory, jobs from the PostgreSQL queue (leases, fair per-client lanes), and under leader election the periodic tasks (Peppol Reporting, retention purge, sandbox cleanup, partitions, revocation refresh, the daily check of the SML's DNS).
 apiVersion: v1
 kind: ServiceAccount
 metadata:

@@ -757,6 +757,7 @@ pub struct PartnerParticipant {
     country: Option<String>,
     specifications: Option<Vec<String>>,
     tax_id: Option<String>,
+    directory: Option<bool>,
     evidence: Option<Value>,
 }
 
@@ -781,6 +782,7 @@ async fn add_participant(
         country: b.country,
         specifications: b.specifications,
         tax_id: b.tax_id,
+        directory: b.directory,
     };
     let actor = p.actor();
     let v =
@@ -793,7 +795,7 @@ async fn participants(State(st): State<AppState>, p: Partner, Path(id): Path<Str
     p.require("clients:read")?;
     let c = owned(&st, &p, &id).await?;
     let rows: Vec<crate::api::ParticipantRow> = sqlx::query_as(
-        "SELECT id, value, name, country, status, status_detail, created_at, specifications, tax_id FROM participants WHERE client_id = $1 ORDER BY created_at, id",
+        "SELECT id, value, name, country, status, status_detail, created_at, specifications, tax_id, directory FROM participants WHERE client_id = $1 ORDER BY created_at, id",
     )
     .bind(c.0)
     .fetch_all(&st.db)
@@ -966,7 +968,7 @@ fn uuid(s: &str, what: &str) -> Result<Uuid, String> {
     Uuid::parse_str(s).map_err(|_| format!("{what} is a UUID"))
 }
 
-fn on_off(s: &str) -> Result<bool, String> {
+pub(crate) fn on_off(s: &str) -> Result<bool, String> {
     match s {
         "on" => Ok(true),
         "off" => Ok(false),
@@ -1179,9 +1181,9 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String]) -> Result<String, St
                 .join("\n")
         }
         ("participant-pending", []) => {
-            let rows: Vec<(Uuid, String, String, Uuid, String, Option<Uuid>, Option<Vec<u8>>, time::OffsetDateTime, String, Vec<String>, Option<String>)> =
+            let rows: Vec<(Uuid, String, String, Uuid, String, Option<Uuid>, Option<Vec<u8>>, time::OffsetDateTime, String, Vec<String>, Option<String>, bool)> =
                 sqlx::query_as(
-                    "SELECT p.id, p.value, p.name, c.id, c.name, c.partner_id, p.evidence, p.created_at, p.country, p.specifications, p.tax_id
+                    "SELECT p.id, p.value, p.name, c.id, c.name, c.partner_id, p.evidence, p.created_at, p.country, p.specifications, p.tax_id, p.directory
                        FROM participants p JOIN clients c ON c.id = p.client_id
                       WHERE p.status = 'unverified' ORDER BY p.created_at, p.id",
                 )
@@ -1189,15 +1191,16 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String]) -> Result<String, St
                 .await
                 .map_err(e)?;
             rows.iter()
-                .map(|(id, value, name, client, client_name, partner, evidence, at, country, specifications, tax_id)| {
+                .map(|(id, value, name, client, client_name, partner, evidence, at, country, specifications, tax_id, directory)| {
                     let evidence = evidence
                         .as_ref()
                         .and_then(|b| st.vault.open_string(&format!("participant:{id}:evidence"), b).ok())
                         .unwrap_or_default();
                     let partner = partner.map(|p| p.to_string()).unwrap_or_else(|| "-".into());
                     let tax_id = tax_id.as_ref().map(|t| format!("\ttax id {t}")).unwrap_or_default();
+                    let directory = if *directory { "\tPeppol Directory" } else { "" };
                     format!(
-                        "{id}\t{value}\t{name}\tclient {client} ({client_name})\tpartner {partner}\t{}\tevidence {evidence}\t{country}\t{}{tax_id}",
+                        "{id}\t{value}\t{name}\tclient {client} ({client_name})\tpartner {partner}\t{}\tevidence {evidence}\t{country}\t{}{tax_id}{directory}",
                         crate::rfc3339(*at),
                         specifications.join(",")
                     )

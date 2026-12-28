@@ -34,7 +34,7 @@ async fn canary() -> (String, Arc<AtomicUsize>) {
     (url, n)
 }
 
-/// An environment whose every Peppol-side target (any receiver, corner 5, the SML) is the canary.
+/// An environment whose every Peppol-side target (any receiver, corner 5, the SML, the Directory) is the canary.
 async fn trapped(schema: &str) -> Option<(Env, Arc<AtomicUsize>, String)> {
     let (url, hits) = canary().await;
     let (cert, _) = self_signed("POP000999");
@@ -48,6 +48,7 @@ async fn trapped(schema: &str) -> Option<(Env, Arc<AtomicUsize>, String)> {
         c.smp_cert_pem = Some(smp_cert);
         c.smp_key_pem = Some(smp_key);
         c.sml_smp_id = Some("SMP-1".into());
+        c.directory_api_url = Some(canary_url.replace("http://", "https://"));
         c.sml_api_url = Some(canary_url);
         c.smp_public_url = Some("https://smp.example".into());
         c.cluster.sandbox_step = std::time::Duration::ZERO;
@@ -264,7 +265,8 @@ async fn nothing_of_the_sandbox_reaches_the_network_even_when_routed_to_the_real
     let (_, inbound) = simulate_inbound(&env, &key, &inbound_from(2, BUYER)).await;
     let inbound = inbound["id"].as_str().unwrap().to_string();
     // Stop the sandbox's own jobs; then queue jobs whose lane is no sandbox account, so the worker routes them to
-    // the real transport, corner-5 sender, MLS sender and SML client (as a routing mistake would).
+    // the real transport, corner-5 sender, MLS sender and clients of the SML and the Peppol Directory (as a routing mistake
+    // would).
     sqlx::query("UPDATE jobs SET done_at = now() WHERE done_at IS NULL").execute(&env.st.db).await.unwrap();
     let (participant,): (Uuid,) = sqlx::query_as("SELECT id FROM participants WHERE client_id = $1")
         .bind(Uuid::parse_str(&client).unwrap())
@@ -284,7 +286,7 @@ async fn nothing_of_the_sandbox_reaches_the_network_even_when_routed_to_the_real
             .await
             .unwrap();
     }
-    sqlx::query("INSERT INTO jobs (kind, ref_id, max_attempts, client_id) VALUES ('smp_register', $1, 1, '00000000-0000-0000-0000-000000000000')")
+    sqlx::query("INSERT INTO jobs (kind, ref_id, max_attempts, client_id) SELECT kind, $1, 1, '00000000-0000-0000-0000-000000000000' FROM unnest(ARRAY['smp_register', 'directory']) kind")
         .bind(participant)
         .execute(&env.st.db)
         .await
@@ -296,7 +298,7 @@ async fn nothing_of_the_sandbox_reaches_the_network_even_when_routed_to_the_real
     .fetch_all(&env.st.db)
     .await
     .unwrap();
-    assert_eq!(errors.len(), 5);
+    assert_eq!(errors.len(), 6);
     for (kind, e) in &errors {
         assert!(e.as_deref().is_some_and(|e| e.contains(REFUSED)), "{kind}: {e:?}");
     }
@@ -338,6 +340,8 @@ async fn nothing_of_the_sandbox_reaches_the_network_even_when_routed_to_the_real
     // The SML client inside the scope; outside it, the guard of the SML job and commands for a sandbox participant.
     let sml = net::sandboxed(fiscenvo_asp::sml::manage(&env.st, true, &Id::participant(BUYER))).await;
     assert!(sml.unwrap_err().1.contains(REFUSED));
+    let directory = net::sandboxed(fiscenvo_asp::directory::tell(&env.st, &Id::participant(BUYER), true)).await;
+    assert_eq!(directory, Err(REFUSED.into()));
     let guarded = fiscenvo_asp::sandbox::sml_guard(&env.st, &env.st.db, participant, true).await;
     assert!(guarded.unwrap_err().1.contains(REFUSED));
     assert!(

@@ -257,6 +257,7 @@ pub fn config(ap_cert: &str, ap_key: &str, as4_endpoint: &str, directory_path: &
         sml_api_url: None,
         sml_test_ca_pem: None,
         sml_smp_id: None,
+        directory_api_url: None,
         om_smp_api_url: None,
         c5: [("AE", "0242:000773".to_string())].into(),
         fta_reporting: true,

@@ -12,7 +12,6 @@ use crate::{AppState, config, net};
 
 /// The identifier schemes of these countries.
 const SCHEMES: [&str; 4] = ["0195", "0230", "0245", "0248"];
-const CARD_NS: &str = "http://www.peppol.eu/schema/pd/businesscard/20180621/";
 
 pub fn publishes(scheme: &str) -> bool {
     SCHEMES.contains(&scheme)
@@ -181,8 +180,10 @@ async fn oman(st: &AppState, api: &str, id: &Id, p: &Participant<'_>, new: bool)
 async fn put(st: &AppState, api: &str, id: &Id, name: &str, (doctype, process): &(Id, Id)) -> Result<(), Trouble> {
     let metadata =
         smp::service_metadata_xml(id, doctype, std::slice::from_ref(process), &st.cfg.ap_public_url, &st.ap_cert);
+    // (Its card has no participant identifier: the API takes that from the address.)
     let body = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ParticipantDetails>{metadata}<BusinessCard xmlns=\"{CARD_NS}\"><BusinessEntity><Name>{}</Name><CountryCode>OM</CountryCode></BusinessEntity></BusinessCard></ParticipantDetails>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ParticipantDetails>{metadata}<BusinessCard xmlns=\"{}\"><BusinessEntity><Name>{}</Name><CountryCode>OM</CountryCode></BusinessEntity></BusinessCard></ParticipantDetails>",
+        smp::CARD_NS,
         esc(name)
     );
     call(st, reqwest::Method::PUT, smp::service_metadata_url(api, id, doctype), Some(body)).await

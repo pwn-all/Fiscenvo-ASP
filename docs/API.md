@@ -260,6 +260,12 @@ one TIN has several businesses), or `exempt` when its documents need no validati
 company first appoints the operator as its intermediary in the MyInvois portal. In Singapore with `pint-sg` the `tax_id` is
 the GST registration number, or `exempt` when IRAS asks for no data of its sales or gets it elsewhere.
 
+With `"directory": true` the participant's name and country are published once it is registered: as its business card in
+our SMP, and in the [Peppol Directory](https://directory.peppol.eu), where anyone can find it. Ask the company before
+you say so. Left out, nothing is published, except where the country's Peppol authority wants its participants in the
+Directory (Belgium's `0208:`, Germany's public bodies `0204:`): there it is on, and `false` is refused. The operator can
+change it later.
+
 To change a participant's country or specifications, remove it and claim it again.
 
 ## Webhooks

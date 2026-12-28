@@ -30,12 +30,12 @@ Everywhere: OpenPeppol membership, a service provider agreement with the country
 ## Belgium (`BE`)
 
 * Specifications: `bis-billing-3`. MLS: `FAILURE_ONLY`.
-* Participants: `0208`, `9925`.
+* Participants: `0208`, `9925`. In the Peppol Directory: `0208`.
 * The operator obtains or does:
   * a service provider agreement with FPS Finance (Peppol authority from 2027-01-01)
   * registration with the Centre for Cybersecurity Belgium (NIS2)
 * Not in this release:
-  * the Peppol Directory entry (PASR V2, a release candidate)
+  * a company's other identifiers on its business card (PASR V2, a release candidate, wants one card for all of them)
   * tax reporting from 2028: no specification is published yet
 
 ## Denmark (`DK`)
@@ -63,10 +63,10 @@ Everywhere: OpenPeppol membership, a service provider agreement with the country
 ## Germany (`DE`)
 
 * Specifications: `xrechnung`, `bis-billing-3`. MLS: `ALWAYS_SEND`.
-* Participants: `9930`, `0204`, `0246`.
+* Participants: `9930`, `0204`, `0246`. In the Peppol Directory: `0204`.
 * Not in this release:
   * XRechnung in the CII syntax, the XRechnung Extension and ZUGFeRD
-  * the Peppol Directory entry of public bodies
+  * the contact data that the authority recommends on a public body's business card, beside name and country
 
 ## Iceland (`IS`)
 

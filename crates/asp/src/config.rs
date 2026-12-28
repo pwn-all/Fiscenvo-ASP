@@ -387,6 +387,8 @@ pub struct Config {
     pub sml_api_url: Option<String>,
     pub sml_test_ca_pem: Option<String>,
     pub sml_smp_id: Option<String>,
+    /// The indexer of the Peppol Directory; None: nobody is announced there (`directory`).
+    pub directory_api_url: Option<String>,
     /// The SMP of the Oman Tax Authority, which publishes the participants of `pint-om`.
     pub om_smp_api_url: Option<String>,
 
@@ -657,6 +659,7 @@ impl Config {
                 )
             }),
             sml_smp_id: var("SML_SMP_ID"),
+            directory_api_url: directory_api_url(&env, stage)?,
             om_smp_api_url,
             c5,
             fta_reporting,
@@ -863,6 +866,22 @@ fn myinvois(env: &Env<'_>, stage: Stage, service: Service) -> Result<Option<crat
         connection.signer = Some(signer.into());
     }
     Ok(Some(connection))
+}
+
+fn directory_api_url(env: &Env<'_>, stage: Stage) -> Result<Option<String>, ConfigError> {
+    let host = match stage {
+        Stage::Test => "test-directory.peppol.eu",
+        Stage::Production => "directory.peppol.eu",
+    };
+    let url = env.var("DIRECTORY_API_URL").unwrap_or_else(|| format!("https://{host}/indexer/1.0"));
+    if url == "off" {
+        return Ok(None);
+    }
+    checked_url("DIRECTORY_API_URL", &url, false)?;
+    if !url.starts_with("https://") {
+        return Err(ConfigError("DIRECTORY_API_URL is https (it knows us by our SMP certificate), or off".into()));
+    }
+    Ok(Some(url.trim_end_matches('/').to_string()))
 }
 
 /// Published by the OTA itself; against its test SMP only when asked for (as with the SML and `SML_SMP_ID`).
@@ -1497,6 +1516,23 @@ mod tests {
         assert_eq!(load(&m).unwrap().om_smp_api_url.as_deref(), Some("https://stand-in.example"));
         m.remove("OM_SMP_API_URL");
         assert_eq!(load(&m).unwrap().om_smp_api_url, None);
+    }
+
+    #[test]
+    fn the_peppol_directory_is_that_of_the_stage_unless_set() {
+        let mut m = base();
+        let url = |m: &HashMap<_, _>| load(m).unwrap().directory_api_url;
+        assert_eq!(url(&m).as_deref(), Some("https://directory.peppol.eu/indexer/1.0"));
+        m.insert("PEPPOL_STAGE", "test".into());
+        assert_eq!(url(&m).as_deref(), Some("https://test-directory.peppol.eu/indexer/1.0"));
+        m.insert("DIRECTORY_API_URL", "https://directory.example/indexer/1.0/".into());
+        assert_eq!(url(&m).as_deref(), Some("https://directory.example/indexer/1.0"));
+        m.insert("DIRECTORY_API_URL", "off".into());
+        assert_eq!(url(&m), None);
+        for wrong in ["http://directory.example/indexer/1.0", "of", "https://u:p@directory.example/"] {
+            m.insert("DIRECTORY_API_URL", wrong.into());
+            refused(&m, "DIRECTORY_API_URL");
+        }
     }
 
     #[test]

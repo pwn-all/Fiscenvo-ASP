@@ -17,6 +17,8 @@ pub struct Country {
     pub schemes: &'static [&'static str],
     /// Its Peppol authority admits no others.
     pub only: bool,
+    /// Those of them whose participants the authority wants in the Peppol Directory.
+    pub directory: &'static [&'static str],
     /// The default of `MLS_TYPE`.
     pub mls_type: &'static str,
     /// What only the operator can obtain or do.
@@ -37,6 +39,7 @@ const fn bis(code: &'static str, name: &'static str, schemes: &'static [&'static
         specifications: &["bis-billing-3"],
         schemes,
         only: false,
+        directory: &[],
         mls_type: ALWAYS,
         operator: &[],
         missing: &[],
@@ -50,6 +53,7 @@ pub static COUNTRIES: [Country; 23] = [
         specifications: &["pint-ae"],
         schemes: &["0235"],
         only: true,
+        directory: &[],
         mls_type: ALWAYS,
         operator: &["accreditation by the Ministry of Finance and the FTA (docs/ACCREDITATION.md)"],
         missing: &[
@@ -63,14 +67,16 @@ pub static COUNTRIES: [Country; 23] = [
     },
     bis("AT", "Austria", &["9914", "9915"]),
     Country {
-        // The B-PASR's second version (release candidate) lets a sender ask for errors only.
+        // The B-PASR's second version (release candidate) lets a sender ask for errors only, and wants every end user in
+        // the Directory, under this identifier.
         mls_type: "FAILURE_ONLY",
+        directory: &["0208"],
         operator: &[
             "a service provider agreement with FPS Finance (Peppol authority from 2027-01-01)",
             "registration with the Centre for Cybersecurity Belgium (NIS2)",
         ],
         missing: &[
-            "the Peppol Directory entry (PASR V2, a release candidate)",
+            "a company's other identifiers on its business card (PASR V2, a release candidate, wants one card for all of them)",
             "tax reporting from 2028: no specification is published yet",
         ],
         ..bis("BE", "Belgium", &["0208", "9925"])
@@ -88,9 +94,11 @@ pub static COUNTRIES: [Country; 23] = [
     },
     Country {
         specifications: &["xrechnung", "bis-billing-3"],
+        // Public bodies, whose identifier is the Leitweg-ID (PASR 1.1.1, a release candidate).
+        directory: &["0204"],
         missing: &[
             "XRechnung in the CII syntax, the XRechnung Extension and ZUGFeRD",
-            "the Peppol Directory entry of public bodies",
+            "the contact data that the authority recommends on a public body's business card, beside name and country",
         ],
         ..bis("DE", "Germany", &["9930", "0204", "0246"])
     },
@@ -186,9 +194,16 @@ pub fn of(code: &str) -> Option<&'static Country> {
     COUNTRIES.iter().find(|c| c.code == code)
 }
 
+/// Whether the Peppol authority of a participant's country wants the participant in the Peppol Directory.
+pub fn wants_card(country: &str, participant: &str) -> bool {
+    let scheme = participant.split(':').next().unwrap_or_default();
+    of(country).is_some_and(|c| c.directory.contains(&scheme))
+}
+
 impl Country {
     /// `fiscenvo-asp country XX`.
     pub fn describe(&self) -> String {
+        let list = |schemes: &[&str]| schemes.iter().map(|s| format!("{s}:…")).collect::<Vec<_>>().join(", ");
         let mut out = format!(
             "{} ({})\n\nSet by COUNTRY={}:\n  PEPPOL_SPECIFICATIONS={}\n  MLS_TYPE={}\n  participants: {} {}\n",
             self.name,
@@ -197,8 +212,11 @@ impl Country {
             self.specifications.join(","),
             self.mls_type,
             if self.only { "only" } else { "usually" },
-            self.schemes.iter().map(|s| format!("{s}:…")).collect::<Vec<_>>().join(", "),
+            list(self.schemes),
         );
+        if !self.directory.is_empty() {
+            let _ = writeln!(out, "  in the Peppol Directory: {}", list(self.directory));
+        }
         let _ = write!(out, "\nYou have to obtain or do:\n  - {EVERYWHERE}\n");
         for item in self.operator {
             let _ = writeln!(out, "  - {item}");
@@ -232,13 +250,17 @@ mod tests {
             let code = |l: &[&str]| l.iter().map(|x| format!("`{x}`")).collect::<Vec<_>>().join(", ");
             let _ = write!(
                 out,
-                "\n## {} (`{}`)\n\n* Specifications: {}. MLS: `{}`.\n* Participants: {}{}.\n",
+                "\n## {} (`{}`)\n\n* Specifications: {}. MLS: `{}`.\n* Participants: {}{}.{}\n",
                 c.name,
                 c.code,
                 code(c.specifications),
                 c.mls_type,
                 code(c.schemes),
-                if c.only { " only" } else { "" }
+                if c.only { " only" } else { "" },
+                match c.directory {
+                    [] => String::new(),
+                    listed => format!(" In the Peppol Directory: {}.", code(listed)),
+                }
             );
             for (title, items) in [("The operator obtains or does", c.operator), ("Not in this release", c.missing)] {
                 if !items.is_empty() {
@@ -274,10 +296,19 @@ mod tests {
                 let known = *s == "0235" || crate::ubl::valid_foreign_participant(&format!("{s}:1"));
                 assert!(known, "{}: {s} is not an active scheme", c.code);
             }
+            for s in c.directory {
+                assert!(c.schemes.contains(s) && !crate::national_smp::publishes(s), "{}: {s}", c.code);
+            }
             assert_eq!(COUNTRIES.iter().filter(|x| x.code == c.code).count(), 1);
         }
         let dk = of("DK").unwrap().describe();
         assert!(dk.contains("COUNTRY=DK") && dk.contains("0184:…") && dk.contains("Nemhandel"), "{dk}");
         assert!(list().contains("NO  Norway") && of("XX").is_none());
+        assert!(
+            of("BE").unwrap().describe().contains("in the Peppol Directory: 0208:…\n") && !dk.contains("Directory")
+        );
+        let wanted = |country, participant| wants_card(country, participant);
+        assert!(wanted("BE", "0208:0404616494") && wanted("DE", "0204:991-1234512345-06"));
+        assert!(!wanted("BE", "9925:BE0404616494") && !wanted("DE", "9930:DE811152493") && !wanted("FR", "0208:1"));
     }
 }

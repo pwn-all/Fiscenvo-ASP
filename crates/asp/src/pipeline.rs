@@ -31,6 +31,8 @@ pub const JOB_MLS: (&str, i32) = ("mls", 22);
 pub const JOB_WEBHOOK: (&str, i32) = ("webhook", 15);
 pub const JOB_SMP_REGISTER: (&str, i32) = ("smp_register", 12);
 pub const JOB_SMP_DELETE: (&str, i32) = ("smp_delete", 12);
+/// The Peppol Directory told of a participant's business card (`directory`).
+pub const JOB_DIRECTORY: (&str, i32) = ("directory", 22);
 /// Sandbox accounts only (`sandbox`): the simulated receiver's MLS and the simulated corner 5's verdict.
 pub const JOB_SIM_MLS: (&str, i32) = ("sim_mls", 14);
 pub const JOB_SIM_FTA: (&str, i32) = ("sim_fta", 14);
@@ -50,7 +52,7 @@ pub fn priority(kind: &str) -> i16 {
         "mls" | "sim_mls" => 0,
         "send" | "clear" => 1,
         "report" | "report_withdraw" | "iras" | "sim_fta" => 2,
-        "webhook" | "smp_register" | "smp_delete" => 3,
+        "webhook" | "smp_register" | "smp_delete" | "directory" => 3,
         _ => 5,
     }
 }

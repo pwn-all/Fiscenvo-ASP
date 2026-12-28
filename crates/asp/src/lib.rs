@@ -14,6 +14,7 @@ pub mod corner5;
 pub mod country;
 pub mod crypto;
 pub mod deadlines;
+pub mod directory;
 pub mod edelivery;
 pub mod error;
 pub mod fake_peer;

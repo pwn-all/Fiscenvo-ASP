@@ -64,6 +64,7 @@ async fn oxalis_sends_to_our_access_point() {
         sml_api_url: None,
         sml_test_ca_pem: None,
         sml_smp_id: None,
+        directory_api_url: None,
         om_smp_api_url: None,
         c5: Default::default(),
         fta_reporting: false,

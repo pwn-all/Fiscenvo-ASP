@@ -58,8 +58,8 @@ needs ISO/IEC 27001 or a recognised equivalent, and every provider needs it by 2
 | Country | Duty | Specifications | Beyond the exchange | Wave |
 | ------- | ---- | -------------- | ------------------- | ---- |
 | United Arab Emirates | from 2027 in phases | PINT AE | FTA corner 5; end-user verification at EmaraTax: its API is not public | Supported, EmaraTax blocked |
-| Belgium | B2B since 2026-01-01 | BIS Billing 3.0 | – (reporting 2028: format not published) | 1–2 |
-| Germany | B2B: receiving since 2025; issuing from 2027 (prior-year turnover above EUR 800,000, except agreed EDI), all from 2028; small businesses exempt from issuing | XRechnung 3.0, BIS Billing 3.0 | public bodies are addressed by Leitweg-ID | 1–2 (UBL; CII later) |
+| Belgium | B2B since 2026-01-01 | BIS Billing 3.0 | end users in the Peppol Directory (reporting 2028: format not published) | 1–2 |
+| Germany | B2B: receiving since 2025; issuing from 2027 (prior-year turnover above EUR 800,000, except agreed EDI), all from 2028; small businesses exempt from issuing | XRechnung 3.0, BIS Billing 3.0 | public bodies are addressed by Leitweg-ID, and in the Peppol Directory | 1–2 (UBL; CII later) |
 | Netherlands | B2G | NLCIUS and BIS Billing 3.0 | every receiver must be registered for NLCIUS | 1–2 |
 | Norway | B2B issuing from 2027-01-01, to buyers registered in ELMA or another Peppol SMP; receiving from 2030 | BIS Billing and Self-Billing 3.0 | public bodies are in the ELMA SMP | 1–2 |
 | Austria, Denmark (Peppol), Estonia, Finland, Iceland, Ireland, Lithuania, Luxembourg, Slovenia, Sweden | B2G; B2B dates differ | BIS Billing 3.0 | – (Ireland: reporting 2028, format not published; Slovenia: e-SLOG 2.0 and the duties of listed providers from 2027-04-01, not built) | 1–2 |
@@ -121,6 +121,7 @@ What would settle each is a document or an account, not more code.
 | MyInvois itself: our submissions are proven against an emulator and the SDK's samples only; an intermediary's certificate of a foreign operator; rejection on behalf of a buyer | an account in the MyInvois sandbox, a certificate of a licensed Malaysian CA |
 | IRAS itself: our submissions are proven against an emulator only. After a lost answer we take `DUPLICATE_RECORD` for "it has it" and ask for the acknowledgement; the text does not say it so. Rate limits are not published | the IRAS sandbox |
 | MLS policies: Germany asks for `ALWAYS_SEND`; Luxembourg's and Belgium's texts are release candidates | the approved PASRs |
+| The Peppol Directory: the texts that want participants there, Belgium's PASR V2 (a card with all identifiers of a company; ours has the one it is registered under) and Germany's 1.1.1, are release candidates. Its indexer has seen no certificate of ours that it knows | the approved PASRs; a Peppol test SMP certificate |
 | Croatia: whether `eb:AgreementRef` is required, and other contradictions between text and samples | the test portal of the tax administration |
 | Consent to redistribute the OpenPeppol Schematron files (they are fetched, never shipped) | OpenPeppol |
 

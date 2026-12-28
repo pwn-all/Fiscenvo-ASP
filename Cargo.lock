@@ -1023,12 +1023,15 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "openssl-probe",
  "peppol",
  "proptest",
  "rcgen",
  "reqwest",
  "rust_decimal",
  "rustls",
+ "s2n-tls",
+ "s2n-tls-tokio",
  "serde",
  "serde_json",
  "serde_norway",
@@ -2728,6 +2731,44 @@ name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
+
+[[package]]
+name = "s2n-tls"
+version = "0.3.51"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20ccd53d693b2c277ab0eac05f345711f963ce3246c834b089624024a9b78048"
+dependencies = [
+ "errno",
+ "hex",
+ "libc",
+ "pin-project-lite",
+ "s2n-tls-sys",
+]
+
+[[package]]
+name = "s2n-tls-sys"
+version = "0.3.51"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e6f697e05069dfabb215386b87b0d8fbae359bee6bcac1711d220f595119f96d"
+dependencies = [
+ "aws-lc-rs",
+ "cc",
+ "libc",
+ "rustc_version",
+]
+
+[[package]]
+name = "s2n-tls-tokio"
+version = "0.3.51"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2c7d77a05dc060c6b44d1d0f3c362c3ce6fe5cdc1379dd734821973a73b27e65"
+dependencies = [
+ "errno",
+ "libc",
+ "pin-project-lite",
+ "s2n-tls",
+ "tokio",
+]
 
 [[package]]
 name = "same-file"

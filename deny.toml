@@ -36,7 +36,8 @@ multiple-versions = "warn"
 wildcards = "deny"
 # Our crates depend on each other by path (never published).
 allow-wildcard-paths = true
-# OpenSSL stays out: TLS is rustls, cryptography RustCrypto and aws-lc-rs (docs/ARCHITECTURE.md).
+# OpenSSL stays out: TLS is rustls (s2n-tls for the Peppol Directory alone), cryptography RustCrypto and aws-lc-rs
+# (docs/ARCHITECTURE.md).
 deny = [{ crate = "openssl" }, { crate = "openssl-sys" }, { crate = "native-tls" }]
 
 [sources]

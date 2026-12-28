@@ -555,11 +555,13 @@ async fn smp_paths_with_wildcards_or_traversal_find_nothing() {
         .await
     );
     env.seller_and_buyer().await;
+    sqlx::query("UPDATE participants SET directory = true").execute(&env.st.db).await.unwrap();
     let (l, url) = bind().await;
     serve(l, fiscenvo_asp::ap::smp_router(env.st.clone()));
-    let ok =
-        env.http.get(format!("{url}/iso6523-actorid-upis%3A%3A{}", SELLER.replace(':', "%3A"))).send().await.unwrap();
-    assert_eq!(ok.status(), 200);
+    for route in ["", "/businesscard"] {
+        let path = format!("{route}/iso6523-actorid-upis%3A%3A{}", SELLER.replace(':', "%3A"));
+        assert_eq!(env.http.get(format!("{url}{path}")).send().await.unwrap().status(), 200, "{path}");
+    }
     for path in [
         "/iso6523-actorid-upis%3A%3A0235%3A%2A",
         "/iso6523-actorid-upis%3A%3A0235%3A%25",
@@ -571,9 +573,11 @@ async fn smp_paths_with_wildcards_or_traversal_find_nothing() {
         "/iso6523-actorid-upis%3A%3A0235%3A1001234567%00",
         "/%ZZ",
     ] {
-        let res = env.http.get(format!("{url}{path}")).send().await.unwrap();
-        assert_eq!(res.status(), 404, "{path}");
-        assert!(!res.text().await.unwrap().contains("root:"));
+        for route in ["", "/businesscard"] {
+            let res = env.http.get(format!("{url}{route}{path}")).send().await.unwrap();
+            assert_eq!(res.status(), 404, "{route}{path}");
+            assert!(!res.text().await.unwrap().contains("root:"));
+        }
     }
 }
 

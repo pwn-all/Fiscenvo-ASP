@@ -518,11 +518,12 @@ async fn our_smp_says_retry_later_when_its_database_does_not_answer_and_is_not_r
     serve(l, fiscenvo_asp::ap::smp_router(st.clone()));
     let (l, ops) = bind().await;
     serve(l, fiscenvo_asp::ops_router(st));
-    // Senders take a 404 as "not registered here"; an outage must be a 503 they retry.
-    let url = peppol::smp::service_group_url(&smp, &Id::participant(BUYER));
-    let res = reqwest::get(&url).await.unwrap();
-    assert_eq!(res.status().as_u16(), 503);
-    assert!(res.headers().contains_key("retry-after"));
+    // Senders take a 404 as "not registered here", the Peppol Directory as "no card"; an outage must be a 503 they retry.
+    for url in [smp::service_group_url(&smp, &Id::participant(BUYER)), card_url(&smp, &Id::participant(BUYER))] {
+        let res = reqwest::get(&url).await.unwrap();
+        assert_eq!(res.status().as_u16(), 503, "{url}");
+        assert!(res.headers().contains_key("retry-after"), "{url}");
+    }
     assert_eq!(reqwest::get(format!("{ops}/readyz")).await.unwrap().status().as_u16(), 503);
     // Unknown participants are still a 404 when the database answers.
     let up = fiscenvo_asp::AppState::build(
@@ -551,14 +552,15 @@ async fn a_read_replica_that_is_behind_denies_no_participant_and_brings_no_ackno
         fiscenvo_asp::AppState::build(cfg, service, env.st.db.clone(), behind.clone()).unwrap()
     };
     let (_, (_, key)) = env.seller_and_buyer().await;
+    sqlx::query("UPDATE participants SET directory = true").execute(&env.st.db).await.unwrap();
     let (l, smp) = bind().await;
     serve(l, fiscenvo_asp::ap::smp_router(replica(Service::Smp)));
     let h = common::invoice_header(SELLER, BUYER, "one");
     let doctype = fiscenvo_asp::spec::PINT_AE.registrations().next().unwrap().0;
     for (who, expected) in [(BUYER, 200), ("0235:1000000077", 404)] {
         let who = Id::participant(who);
-        for url in [peppol::smp::service_group_url(&smp, &who), peppol::smp::service_metadata_url(&smp, &who, &doctype)]
-        {
+        let metadata = smp::service_metadata_url(&smp, &who, &doctype);
+        for url in [smp::service_group_url(&smp, &who), metadata, card_url(&smp, &who)] {
             assert_eq!(reqwest::get(&url).await.unwrap().status().as_u16(), expected, "{url}");
         }
     }
@@ -585,6 +587,56 @@ async fn a_read_replica_that_is_behind_denies_no_participant_and_brings_no_ackno
     let stale = "SELECT count(*) FROM documents WHERE direction = 'inbound' AND acknowledged_at IS NULL";
     assert_eq!(sqlx::query_scalar::<_, i64>(stale).fetch_one(&behind).await.unwrap(), 1);
     assert!(waiting().await.is_empty());
+}
+
+fn card_url(smp: &str, who: &Id) -> String {
+    format!("{smp}/businesscard/{}", smp::encode(who))
+}
+
+/// What the Peppol Directory reads about a participant (1.1.1, §5.2.2): its name and country, when it agreed to that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn our_smp_has_the_business_card_of_who_agreed_to_it_and_of_nobody_else() {
+    let net = need_db!(network("dsc_card", None).await);
+    let env = &net.env;
+    let (client, key) = env.client("Falcon Trading", ALL).await;
+    env.registered(client, BUYER).await;
+    let claim = json!({ "identifier": SELLER, "name": "Falcon & Sons", "directory": true });
+    let (code, p) = env.call(&key, reqwest::Method::POST, "/v1/participants", Some(claim)).await;
+    assert_eq!((code, &p["directory"]), (201, &json!(true)), "{p}");
+    let get = async |url: String| {
+        let res = reqwest::get(url).await.unwrap();
+        let media = res.headers().get("content-type").map(|t| t.to_str().unwrap().to_string()).unwrap_or_default();
+        (res.status().as_u16(), media, res.text().await.unwrap())
+    };
+    let none = (404, String::new(), String::new());
+    let seller = Id::participant(SELLER);
+    let url = card_url(&net.smp_url, &seller);
+    assert_eq!(get(url.clone()).await, none, "nobody has verified that this is the company");
+    let set = async |status: &'static str| {
+        let sql = "UPDATE participants SET status = $1 WHERE value = $2";
+        sqlx::query(sql).bind(status).bind(SELLER).execute(&env.st.db).await.unwrap();
+    };
+    set("registered").await;
+    let card = smp::business_card_xml(&seller, "Falcon & Sons", "AE");
+    let found = (200, "application/xml; charset=UTF-8".to_string(), card);
+    for spelling in [url.clone(), url.replace("%3A", ":"), url.replace("iso6523-actorid", "ISO6523-ActorID")] {
+        assert_eq!(get(spelling.clone()).await, found, "{spelling}");
+    }
+    for who in [
+        Id::participant(BUYER),
+        Id::participant("0235:1000000077"),
+        Id::participant(&format!("0242:{}", env.st.spid)),
+        Id::new("another-scheme", SELLER),
+    ] {
+        assert_eq!(get(card_url(&net.smp_url, &who)).await, none, "{who:?}");
+    }
+    let id = p["id"].as_str().unwrap().to_string();
+    for (on, expected) in [("off", &none), ("on", &found)] {
+        fiscenvo_asp::cli::command(&env.st, "participant-directory", &[id.clone(), on.into()]).await.unwrap();
+        assert_eq!(&get(url.clone()).await, expected, "{on}");
+    }
+    set("deleting").await;
+    assert_eq!(get(url).await, none);
 }
 
 /// Another replica of our SMP that names `ap_cert_pem` as the access point's certificate.

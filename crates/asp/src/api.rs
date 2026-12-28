@@ -663,16 +663,18 @@ pub struct NewParticipant {
     pub(crate) specifications: Option<Vec<String>>,
     /// Malaysia: `TIN[:registration number]`, or `exempt`.
     pub(crate) tax_id: Option<String>,
+    /// Whether its name and country are published (`directory`); by default what its country asks for.
+    pub(crate) directory: Option<bool>,
 }
 
-/// id, value, name, country, status, status_detail, created_at, specifications, tax_id.
+/// id, value, name, country, status, status_detail, created_at, specifications, tax_id, directory.
 pub(crate) type ParticipantRow =
-    (Uuid, String, String, String, String, Option<String>, time::OffsetDateTime, Vec<String>, Option<String>);
+    (Uuid, String, String, String, String, Option<String>, time::OffsetDateTime, Vec<String>, Option<String>, bool);
 
 pub(crate) fn participant_json(r: &ParticipantRow) -> Value {
     // A sandbox participant is usable at once, as a registered one is (status_detail says it is never published).
     let status = if r.4 == "sandbox" { "registered" } else { r.4.as_str() };
-    let mut v = json!({ "id": r.0, "identifier": r.1, "name": r.2, "country": r.3, "specifications": r.7, "status": status, "status_detail": r.5, "created_at": crate::rfc3339(r.6) });
+    let mut v = json!({ "id": r.0, "identifier": r.1, "name": r.2, "country": r.3, "specifications": r.7, "directory": r.9, "status": status, "status_detail": r.5, "created_at": crate::rfc3339(r.6) });
     if let Some(tax_id) = &r.8 {
         v["tax_id"] = json!(tax_id);
     }
@@ -790,6 +792,20 @@ pub(crate) fn tax_id(
     }
 }
 
+/// Whether a participant's name and country are published: when it was asked for, or its country's Peppol authority wants it.
+pub(crate) fn listed(identifier: &str, country: &str, asked: Option<bool>) -> ApiResult<bool> {
+    let wanted = crate::country::wants_card(country, identifier);
+    match asked.unwrap_or(wanted) {
+        true if crate::national_smp::has(identifier) => Err(ApiError::bad_request(format!(
+            "directory: {identifier} is published by its country's SMP, and so is its business card"
+        ))),
+        false if wanted => Err(ApiError::bad_request(format!(
+            "directory: {country} wants {identifier} in the Peppol Directory; only the operator can leave it out"
+        ))),
+        listed => Ok(listed),
+    }
+}
+
 /// A participant claim (`POST /v1/participants`, and a partner's for its client): unverified until the operator
 /// verifies it; a sandbox account's participant is usable at once and never published. `evidence` is sealed. A
 /// partner's claim (`audit`: its key's actor name and the partner) is audited in the same transaction.
@@ -833,6 +849,7 @@ pub(crate) async fn create_participant(
         return Err(ApiError::bad_request("country must be an ISO 3166-1 alpha-2 code"));
     }
     let tax_id = tax_id(st, &value, &country, &specifications, sandbox, p.tax_id.as_deref())?;
+    let directory = listed(&value, &country, p.directory)?;
     // Somebody else's verified participant: refused at once (unverified claims and sandbox participants do not
     // block anyone; a sandbox account may use any TIN).
     let taken: Option<(Uuid,)> = sqlx::query_as(
@@ -855,8 +872,8 @@ pub(crate) async fn create_participant(
     let sealed = evidence.map(|e| st.vault.seal(&format!("participant:{id}:evidence"), e.to_string().as_bytes()));
     let mut tx = st.db.begin().await?;
     let inserted = sqlx::query(
-        "INSERT INTO participants (id, client_id, scheme, value, name, country, status, status_detail, evidence, specifications, tax_id)
-         SELECT $1, $2, split_part($3, ':', 1), $3, $4, $5, $6, $7, $8, $10, $11
+        "INSERT INTO participants (id, client_id, scheme, value, name, country, status, status_detail, evidence, specifications, tax_id, directory)
+         SELECT $1, $2, split_part($3, ':', 1), $3, $4, $5, $6, $7, $8, $10, $11, $12
           WHERE (SELECT count(*) FROM participants WHERE client_id = $2 AND status = $6) < $9",
     )
     .bind(id)
@@ -870,6 +887,7 @@ pub(crate) async fn create_participant(
     .bind(MAX_UNVERIFIED_CLAIMS)
     .bind(&specifications)
     .bind(tax_id)
+    .bind(directory)
     .execute(&mut *tx)
     .await;
     match inserted {
@@ -899,7 +917,7 @@ pub(crate) async fn create_participant(
     }
     tx.commit().await?;
     let row = sqlx::query_as(
-        "SELECT id, value, name, country, status, status_detail, created_at, specifications, tax_id FROM participants WHERE id = $1",
+        "SELECT id, value, name, country, status, status_detail, created_at, specifications, tax_id, directory FROM participants WHERE id = $1",
     )
     .bind(id)
     .fetch_one(&st.db)
@@ -910,13 +928,13 @@ pub(crate) async fn create_participant(
 async fn participants(State(st): State<AppState>, c: Caller) -> ApiResult<Json<Value>> {
     c.require("participants:read")?;
     let rows: Vec<ParticipantRow> =
-        sqlx::query_as("SELECT id, value, name, country, status, status_detail, created_at, specifications, tax_id FROM participants WHERE client_id = $1 AND status <> 'deleted' ORDER BY created_at").bind(c.client_id).fetch_all(&st.db).await?;
+        sqlx::query_as("SELECT id, value, name, country, status, status_detail, created_at, specifications, tax_id, directory FROM participants WHERE client_id = $1 AND status <> 'deleted' ORDER BY created_at").bind(c.client_id).fetch_all(&st.db).await?;
     Ok(Json(json!({ "items": rows.iter().map(participant_json).collect::<Vec<_>>() })))
 }
 
 async fn participant(State(st): State<AppState>, c: Caller, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     c.require("participants:read")?;
-    let row = sqlx::query_as("SELECT id, value, name, country, status, status_detail, created_at, specifications, tax_id FROM participants WHERE id = $1 AND client_id = $2").bind(parse_id(&id)?).bind(c.client_id).fetch_optional(&st.db).await?;
+    let row = sqlx::query_as("SELECT id, value, name, country, status, status_detail, created_at, specifications, tax_id, directory FROM participants WHERE id = $1 AND client_id = $2").bind(parse_id(&id)?).bind(c.client_id).fetch_optional(&st.db).await?;
     Ok(Json(participant_json(&row.ok_or_else(ApiError::not_found)?)))
 }
 
@@ -927,22 +945,30 @@ async fn remove_participant(State(st): State<AppState>, c: Caller, Path(id): Pat
     // deregistered once, its job queued in the same transaction (a participant left `deleting` without one would
     // never be deregistered).
     let mut tx = st.db.begin().await?;
-    let to: Option<(String,)> = sqlx::query_as(
-        "UPDATE participants SET status = CASE WHEN status IN ('unverified', 'sandbox') THEN 'deleted' ELSE 'deleting' END, updated_at = now()
-         WHERE id = $1 AND client_id = $2 AND status NOT IN ('deleted', 'deleting') RETURNING status",
+    let was: Option<(String, bool)> = sqlx::query_as(
+        "SELECT status, directory FROM participants WHERE id = $1 AND client_id = $2 AND status NOT IN ('deleted', 'deleting') FOR UPDATE",
     )
     .bind(id)
     .bind(c.client_id)
     .fetch_optional(&mut *tx)
     .await?;
-    let answer = match to {
-        None => return Err(ApiError::not_found()),
-        Some((s,)) if s == "deleted" => StatusCode::NO_CONTENT,
-        Some(_) => {
-            pipeline::enqueue_in(&mut tx, pipeline::JOB_SMP_DELETE, id, 0).await?;
-            StatusCode::ACCEPTED
-        }
+    let (was, directory) = was.ok_or_else(ApiError::not_found)?;
+    let (to, answer) = match was.as_str() {
+        "unverified" | "sandbox" => ("deleted", StatusCode::NO_CONTENT),
+        _ => ("deleting", StatusCode::ACCEPTED),
     };
+    sqlx::query("UPDATE participants SET status = $2, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(to)
+        .execute(&mut *tx)
+        .await?;
+    if to == "deleting" {
+        pipeline::enqueue_in(&mut tx, pipeline::JOB_SMP_DELETE, id, 0).await?;
+    }
+    // (One that was never registered here may be in the Directory all the same, for another SMP.)
+    if directory && was == "registered" {
+        pipeline::enqueue_in(&mut tx, pipeline::JOB_DIRECTORY, id, 0).await?;
+    }
     tx.commit().await?;
     st.wake.notify_one();
     Ok(answer)
