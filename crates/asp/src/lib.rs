@@ -765,8 +765,9 @@ impl AppState {
                 t.verify(&ap_cert, now, None).map_err(|e| {
                     format!("PEPPOL_AP_CERT_PATH does not chain to PEPPOL_AP_TRUST_ROOTS_PATH (a development or expired certificate?): {e}")
                 })?;
-                if let Some(second) = second.filter(|_| unused.is_none()) {
-                    t.verify(second, now, None).map_err(|e| {
+                // One that is not valid yet is used as soon as it is, without another start.
+                if let Some(second) = second.filter(|s| now < s.validity().1) {
+                    t.verify(second, now.max(second.validity().0), None).map_err(|e| {
                         format!("PEPPOL_AP_SECOND_CERT_PATH does not chain to PEPPOL_AP_TRUST_ROOTS_PATH: {e}")
                     })?;
                 }

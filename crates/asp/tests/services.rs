@@ -282,8 +282,13 @@ async fn services_start_only_on_a_current_schema_and_production_refuses_developm
     started(ca.issue("POP000001", 2)).unwrap();
     started(ca.issue_with("POP000001", 3, None, Some((now - 2 * 86_400, now - 86_400)))).unwrap();
     assert!(started(current).unwrap_err().contains("holds the certificate of PEPPOL_AP_CERT_PATH"));
-    let e = started(peppol::testpki::self_signed("POP000001")).unwrap_err();
-    assert!(e.contains("PEPPOL_AP_SECOND_CERT_PATH does not chain"), "{e}");
+    let tomorrow = Some((now + 86_400, now + 9 * 86_400));
+    started(ca.issue_with("POP000001", 4, None, tomorrow)).unwrap();
+    let stranger = peppol::testpki::TestCa::new("Another CA");
+    for other in [stranger.issue("POP000001", 5), stranger.issue_with("POP000001", 6, None, tomorrow)] {
+        let e = started(other).unwrap_err();
+        assert!(e.contains("PEPPOL_AP_SECOND_CERT_PATH does not chain"), "{e}");
+    }
     // A service that signs needs the key; one that does not, does not.
     let mut keyless = cfg.clone();
     keyless.ap_key_pem = None;
