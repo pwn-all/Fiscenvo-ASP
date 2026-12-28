@@ -94,13 +94,17 @@ business card in your SMP (`GET /businesscard/{participant}`) and in the [Peppol
 Directory](https://directory.peppol.eu). The client asked for it (`directory` in its claim: make sure that the company
 agreed), or its country's Peppol authority wants it (Belgium's `0208:`, Germany's public bodies `0204:`;
 [COUNTRIES.md](COUNTRIES.md)). `fiscenvo-asp participant-directory <participant-id> on|off` changes it at any time: the
-card is there, or gone, at once, and the Directory is told (`on` again repeats it, which a participant needs that a
-worker of the release before registered during an upgrade). Participants registered before migration 0048 are off, since
-nobody asked them; those that Belgium and Germany want there:
+card is there, or gone, at once, and the Directory is told (`on` again repeats that at once). Participants registered
+before migration 0048 are off, since nobody asked them; the first statement finds those that Belgium and Germany want
+there. The second tells the Directory of every participant that has a card: after an upgrade during which a worker of the
+release before still registered some, or after a time with `DIRECTORY_API_URL=off`.
 
 ```sql
 SELECT id, value, name FROM participants WHERE status = 'registered' AND NOT directory
    AND (country, split_part(value, ':', 1)) IN (('BE', '0208'), ('DE', '0204'));
+
+INSERT INTO jobs (kind, ref_id, max_attempts) SELECT 'directory', id, 22 FROM participants
+ WHERE status = 'registered' AND directory ON CONFLICT DO NOTHING;
 ```
 
 ### National SMPs and your own address
@@ -471,9 +475,9 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   ask the client. The number is that of the last check, so it goes down the day after the repair.
 * **The Peppol Directory was not told** (`asp_jobs_dead`, a job of the kind `directory`; `last_error` says why): its
   attempts last three days, and the participant's registration has nothing to do with it. `TLS alert UnknownCA`: the SMP
-  certificate is not one of this stage. Once that is settled, `fiscenvo-asp participant-directory <participant-id> on`
-  tells it again; for a participant removed since, `INSERT INTO jobs (kind, ref_id, max_attempts) VALUES ('directory',
-  '<participant-id>', 22)`.
+  certificate is not one of this stage. Once that is settled, `INSERT INTO jobs (kind, ref_id, max_attempts) SELECT
+  DISTINCT kind, ref_id, 22 FROM jobs WHERE kind = 'directory' AND last_error IS NOT NULL ON CONFLICT DO NOTHING` tells it
+  again of all of them, whatever is the case with each by then.
 * **A monthly Peppol report not sent** (`SELECT period, receiver, sent_at FROM peppol_reports ORDER BY period`): a period of the
   last twelve months is queued again each day, to `PEPPOL_REPORTING_RECEIVER` as it is set by then. Not one that OpenPeppol
   refused (`last_error` of its job in `jobs`, later `job_history`): once that is settled, `INSERT INTO jobs (kind, ref_id,

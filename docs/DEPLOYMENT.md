@@ -55,6 +55,10 @@ Upgrading from a pre-PASR release (migration `0026` or earlier): raise `RETENTIO
 `fiscenvo-asp document-retry` for any withdrawals requested during cutover), or roll **all** `asp-worker` replicas
 strictly before rolling `asp-ap` ([RELEASES.md](RELEASES.md), [OPERATIONS.md](OPERATIONS.md)).
 
+Going back from a release with the Peppol Directory (migration `0048`) to an older one: its workers leave `directory`
+jobs alone, and one that stays open counts as work that nobody takes (`asp_jobs_oldest_ready_seconds`, the autoscaler).
+Wait until none is open, or end them: `UPDATE jobs SET done_at = now() WHERE kind = 'directory' AND done_at IS NULL`.
+
 ### Specifications and tax authorities: on, off and back
 
 Upgrading to other specifications (migrations `0034` to `0045`): run `migrate` with the new `COUNTRY` or

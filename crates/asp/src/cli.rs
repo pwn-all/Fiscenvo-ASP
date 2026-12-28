@@ -261,7 +261,7 @@ async fn list_participant(st: &AppState, id: Uuid, listed: bool) -> Result<Strin
         .await
         .map_err(e)?;
     if status == "registered" {
-        crate::pipeline::enqueue_in(&mut tx, crate::pipeline::JOB_DIRECTORY, id, 0).await.map_err(e)?;
+        crate::pipeline::tell_directory_in(&mut tx, id).await.map_err(e)?;
     }
     tx.commit().await.map_err(e)?;
     st.wake.notify_one();
@@ -322,8 +322,7 @@ async fn migrate_participant(st: &AppState, id: &str, step: sml::Migration, key:
     let registered = matches!(step, sml::Migration::Complete);
     crate::sandbox::sml_guard(st, &mut *tx, id, registered).await.map_err(|(_, msg)| msg)?;
     if directory == Some(true) {
-        let told = crate::pipeline::enqueue_in(&mut tx, crate::pipeline::JOB_DIRECTORY, id, 0).await;
-        told.map_err(|e| e.to_string())?;
+        crate::pipeline::tell_directory_in(&mut tx, id).await.map_err(|e| e.to_string())?;
     }
     sml::migrate(st, &peppol::sbdh::Id::participant(&value), step, key).await.map_err(|(_, msg)| msg)?;
     tx.commit().await.map_err(|e| format!("SML accepted migration but local commit failed: {e}"))

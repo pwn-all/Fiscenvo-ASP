@@ -967,7 +967,7 @@ async fn remove_participant(State(st): State<AppState>, c: Caller, Path(id): Pat
     }
     // (One that was never registered here may be in the Directory all the same, for another SMP.)
     if directory && was == "registered" {
-        pipeline::enqueue_in(&mut tx, pipeline::JOB_DIRECTORY, id, 0).await?;
+        pipeline::tell_directory_in(&mut tx, id).await?;
     }
     tx.commit().await?;
     st.wake.notify_one();

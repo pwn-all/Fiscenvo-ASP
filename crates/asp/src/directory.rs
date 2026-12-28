@@ -84,7 +84,7 @@ async fn call(url: &Url, tls: Config, request: &str) -> Result<(String, String),
     loop {
         let read = server.read_buf(&mut answer).await;
         if let Some((head, said)) = String::from_utf8_lossy(&answer).split_once("\r\n\r\n") {
-            let status = head.split(' ').nth(1).unwrap_or_default().to_string();
+            let status = head.split_whitespace().nth(1).unwrap_or_default().to_string();
             return Ok((status, said.chars().filter(|c| !c.is_control()).take(300).collect()));
         }
         return Err(match (read, server.as_ref().alert()) {

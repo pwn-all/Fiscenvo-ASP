@@ -79,6 +79,16 @@ pub async fn enqueue_in(conn: &mut Conn, job: (&str, i32), ref_id: Uuid, delay_s
     Ok(())
 }
 
+/// Queues the job that tells the Peppol Directory of a change. One that waits for hours after a failure goes now, too.
+pub async fn tell_directory_in(conn: &mut Conn, participant: Uuid) -> Result<(), sqlx::Error> {
+    let now = "UPDATE jobs SET run_at = now(), attempts = 0 WHERE kind = $1 AND ref_id = $2 AND done_at IS NULL";
+    let open = sqlx::query(now).bind(JOB_DIRECTORY.0).bind(participant).execute(&mut *conn).await?;
+    if open.rows_affected() == 0 {
+        enqueue_in(conn, JOB_DIRECTORY, participant, 0).await?;
+    }
+    Ok(())
+}
+
 /// The bridge status Fiscenvo's generic ASP connector understands (submitted, accepted, delivered,
 /// rejected, failed) derived from our finer states.
 pub fn bridge_status(state: &str, fta_state: &str, report_only: bool) -> &'static str {

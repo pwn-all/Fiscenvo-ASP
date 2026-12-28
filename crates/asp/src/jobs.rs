@@ -2684,7 +2684,7 @@ async fn smp(st: &AppState, job: &Job, create: bool) -> Outcome {
                     let event = "participant.registered";
                     crate::partner::participant_event_in(&mut tx, st, client, participant, &value, event, None).await?;
                     if directory {
-                        pipeline::enqueue_in(&mut tx, pipeline::JOB_DIRECTORY, participant, 0).await?;
+                        pipeline::tell_directory_in(&mut tx, participant).await?;
                     }
                 }
                 tx.commit().await
@@ -2703,12 +2703,12 @@ async fn smp(st: &AppState, job: &Job, create: bool) -> Outcome {
 }
 
 /// The identifier of a participant, and whether its business card is there to be read, looked up by the identifier: when this
-/// one was removed, another claim on it may have been registered since. Locks the participant.
+/// one was removed, another claim on it may have been registered since.
 async fn card(conn: &mut Conn, participant: Uuid) -> Result<Option<(String, bool)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT p.value, EXISTS (SELECT 1 FROM participants o
                                   WHERE lower(o.value) = lower(p.value) AND o.status = 'registered' AND o.directory)
-           FROM participants p WHERE p.id = $1 FOR UPDATE OF p",
+           FROM participants p WHERE p.id = $1",
     )
     .bind(participant)
     .fetch_optional(conn)
@@ -2733,6 +2733,8 @@ async fn directory(st: &AppState, job: &Job) -> Outcome {
     }
     let recorded = async {
         let mut tx = st.db.begin().await?;
+        // The lock in a statement of its own: the subquery of one that had to wait for a change sees what was before.
+        sqlx::query("SELECT 1 FROM participants WHERE id = $1 FOR UPDATE").bind(job.ref_id).execute(&mut *tx).await?;
         let as_told = card(&mut tx, job.ref_id).await? == Some((value, listed));
         if as_told {
             fence_done(&mut tx, job).await?;

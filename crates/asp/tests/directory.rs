@@ -208,7 +208,11 @@ async fn no_trouble_with_the_directory_touches_a_registration() {
         server.state.lock().unwrap().indexer_says = Some((code, page));
         fails(page, &format!("Peppol Directory: answered {code}: {page}")).await;
     }
-    // Its attempts are used up: the operator hears of it from `asp_jobs_dead`, and has it repeated.
+    // Repeated by the operator it goes now, with all its attempts, not when the next one was due: in half an hour.
+    command(&env, "participant-directory", &[&id, "on"]).await.unwrap();
+    jobs::run_due(&env.st).await.unwrap();
+    assert_eq!(job().await.0, 1);
+    // Its attempts are used up: the operator hears of it from `asp_jobs_dead` and has it repeated (docs/OPERATIONS.md).
     sqlx::query("UPDATE jobs SET attempts = max_attempts - 1 WHERE kind = 'directory'")
         .execute(&env.st.db)
         .await
@@ -217,9 +221,15 @@ async fn no_trouble_with_the_directory_touches_a_registration() {
     assert!(job().await.2);
     assert_eq!(env.get(&key, &format!("/v1/participants/{id}")).await.1, before);
     server.state.lock().unwrap().indexer_says = None;
-    command(&env, "participant-directory", &[&id, "on"]).await.unwrap();
-    told(&env).await;
-    assert_eq!(since(&server), says("old", "PUT", FLEMISH));
+    for all in [
+        "SELECT DISTINCT kind, ref_id, 22 FROM jobs WHERE kind = 'directory' AND last_error IS NOT NULL",
+        "SELECT 'directory', id, 22 FROM participants WHERE status = 'registered' AND directory",
+    ] {
+        let again = format!("INSERT INTO jobs (kind, ref_id, max_attempts) {all} ON CONFLICT DO NOTHING");
+        sqlx::query(sqlx::AssertSqlSafe(again)).execute(&env.st.db).await.unwrap();
+        told(&env).await;
+        assert_eq!(since(&server), says("old", "PUT", FLEMISH), "{all}");
+    }
 
     // Turned off, or without the SML, nobody is told, and no job is left behind.
     for no_sml in [false, true] {
@@ -251,7 +261,7 @@ async fn an_smp_that_the_directory_does_not_know_is_told_so() {
     assert!(server.state.lock().unwrap().told.is_empty());
 }
 
-/// The switch is turned while a worker tells the Directory the opposite: its job is open, so that no other was queued.
+/// The switch is turned while a worker tells the Directory the opposite: its job is open, so that no other is queued.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_changes_while_the_directory_is_told_is_told_as_well() {
     let server = Server::start().await;
@@ -279,6 +289,28 @@ async fn what_changes_while_the_directory_is_told_is_told_as_well() {
     told(&env).await;
     assert_eq!(since(&server), says("old", "DELETE", SELLER));
     assert_eq!(env.count("SELECT count(*) FROM jobs WHERE kind = 'directory'").await, 1);
+
+    // The same in the moment in which the job looks whether anything has changed: it waits for one not complete yet.
+    command(&env, "participant-directory", &[&id, "on"]).await.unwrap();
+    line.set(Fault::StallAt(vec![22, 3, 1]));
+    let st = env.st.clone();
+    let worker = tokio::spawn(async move { jobs::run_due(&st).await.unwrap() });
+    line.stalled().await;
+    let mut change = env.st.db.begin().await.unwrap();
+    let off = "UPDATE participants SET directory = false WHERE id = $1::uuid RETURNING pg_backend_pid()";
+    let changing: i32 = sqlx::query_scalar(off).bind(&id).fetch_one(&mut *change).await.unwrap();
+    line.set(Fault::None);
+    let waits = format!("SELECT count(*) FROM pg_stat_activity WHERE {changing} = ANY (pg_blocking_pids(pid))");
+    let waiting = async {
+        while env.count(&waits).await == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), waiting).await.expect("the job waits for the change");
+    change.commit().await.unwrap();
+    worker.await.unwrap();
+    told(&env).await;
+    assert_eq!(since(&server), [says("old", "PUT", SELLER), says("old", "DELETE", SELLER)].concat());
 
     // Removed while the Directory is away, and claimed anew: it must not hear of the removal last.
     command(&env, "participant-directory", &[&id, "on"]).await.unwrap();
@@ -414,7 +446,8 @@ async fn the_directory_gets_our_certificate_when_it_asks_for_it_by_renegotiation
         server.until("CertificateRequest").await;
         if known {
             server.until("CertificateVerify").await;
-            server.types("HTTP/1.1 204 No Content\r\n\r\n");
+            // (As from a server that leaves out the words behind the number.)
+            server.types("HTTP/1.1 204\r\nConnection: close\r\n\r\n");
             assert_eq!(telling.await.unwrap(), Ok(()));
         } else {
             assert_eq!(telling.await.unwrap(), Err("TLS alert UnknownCA".into()));
