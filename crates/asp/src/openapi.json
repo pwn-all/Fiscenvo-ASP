@@ -1885,7 +1885,7 @@
             "type": "string"
           },
           "data": {
-            "description": "The last five as in `Document`.",
+            "description": "The last five as in `Document`. An event that release 2.1 of the service had queued comes without them.",
             "properties": {
               "amount_due": {
                 "type": [
@@ -1933,12 +1933,7 @@
             "required": [
               "id",
               "sender",
-              "receiver",
-              "seller_name",
-              "buyer_name",
-              "currency",
-              "amount_due",
-              "due_date"
+              "receiver"
             ],
             "type": "object"
           },
@@ -2585,7 +2580,7 @@
               },
               "legal_registration_scheme": {
                 "$ref": "#/components/schemas/JsonDocumentText",
-                "description": "EN 16931 only: BT-61-1 its scheme, an ISO 6523 ICD."
+                "description": "EN 16931 only: BT-61-1 its scheme, an ISO 6523 ICD; needs legal_registration_id."
               },
               "name": {
                 "$ref": "#/components/schemas/JsonDocumentText",
@@ -2814,7 +2809,7 @@
           },
           "type_code": {
             "$ref": "#/components/schemas/JsonDocumentText",
-            "description": "EN 16931 only: BT-3, the UNCL 1001 code of an invoice or credit note that is more than 380 or 381 (self-billed 389 or 261), such as 386 prepayment or 384 corrected."
+            "description": "EN 16931 only: BT-3, the UNCL 1001 code of an invoice or credit note that is more than 380 or 381 (389 or 261 with self_billing), such as 386 prepayment or 384 corrected."
           },
           "uuid": {
             "description": "PINT AE only: BTAE-07. Optional: derived from the issuer endpoint, kind and number when left out.",
@@ -2831,7 +2826,7 @@
               },
               "vat_total": {
                 "$ref": "#/components/schemas/JsonDocumentMoney",
-                "description": "BT-111 the VAT total in it, as your books have it (EN 16931 has no exchange rate)."
+                "description": "BT-111 the VAT total in it, as your books have it (EN 16931 has no exchange rate), with the sign of the document's."
               }
             },
             "required": [
@@ -3321,7 +3316,7 @@
             "description": "IBT-109."
           },
           "vat_breakdown": {
-            "description": "IBG-23: when given, the same groups as ours.",
+            "description": "IBG-23: when given, the same groups as ours, each once.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -3342,7 +3337,7 @@
                 },
                 "rate": {
                   "$ref": "#/components/schemas/JsonDocumentNumber",
-                  "description": "The rate (S, Z, L, M; AE and N in PINT AE)."
+                  "description": "The rate (S, Z, L, M; AE and N in PINT AE); of the others 0, or left out."
                 },
                 "tax_amount": {
                   "$ref": "#/components/schemas/JsonDocumentMoney",
@@ -4198,7 +4193,7 @@
             "type": "string"
           },
           "line": {
-            "description": "UBL documents only: the line of your document on which that element begins, or on which the XML cannot be read (`asp-xml`).",
+            "description": "UBL documents only: the line of your document on which that element begins, or from which on the XML cannot be read (`asp-xml`).",
             "minimum": 1,
             "type": "integer"
           },
@@ -4217,7 +4212,7 @@
             "type": "string"
           },
           "path": {
-            "description": "JSON documents only: the field the rule is about (`lines[2].vat.category`; `[*]` for an element that could not be singled out; empty for the document as a whole). Absent when the rule concerns no field, or one of several and nothing told which.",
+            "description": "JSON documents only: the field the rule is about (`lines[2].vat.category`), or the object that has them when it is about several at once (`payment_means[0]`); `[*]` for an element that could not be singled out; empty for the document as a whole. Absent when the rule concerns no field, or one of several and nothing told which.",
             "type": "string"
           },
           "rule": {
@@ -8161,7 +8156,7 @@
             "$ref": "#/components/parameters/traceparent"
           },
           {
-            "description": "Checks as on this day instead of today: the official rules change on the day on which OpenPeppol makes a release mandatory, and the next one is there before. PINT AE has none that is still to come. `400` where the operator has a validation service of its own, which knows the rules of today only.",
+            "description": "Checks as on this day, today or a later one, instead of now: the official rules change on the day on which OpenPeppol makes a release mandatory, and the next one is there before. It is also today for the rules that ask for the day, as Oman's do of an issue date to come. PINT AE has no release that is still to come. `400` for a day before today, whose rules are not there any more, and where the operator has a validation service of its own, which knows the rules of today only.",
             "example": "2027-02-22",
             "in": "query",
             "name": "on",

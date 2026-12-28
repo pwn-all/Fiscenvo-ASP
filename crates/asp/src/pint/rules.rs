@@ -97,7 +97,7 @@ pub(super) struct Rules<'a> {
     /// The type and currency codes as written: most rules compare them without normalize-space.
     pub type_code: String,
     pub currency: String,
-    /// Each rule that failed, with the first element in which it did.
+    /// Each rule that failed, with the first element of the document in which it did.
     errors: BTreeMap<&'static str, NodeId>,
     /// The element that the rules look at.
     at: NodeId,
@@ -141,7 +141,9 @@ impl<'a> Rules<'a> {
     }
     pub fn require(&mut self, rule: &'static str, valid: bool) {
         if !valid {
-            self.errors.entry(rule).or_insert(self.at);
+            // (The rules do not go through the document in its order; the numbers of its nodes are in it.)
+            let first = self.errors.entry(rule).or_insert(self.at);
+            *first = self.at.min(*first);
         }
     }
     /// What failed, with the page of each rule: `pages` is where its release has them.

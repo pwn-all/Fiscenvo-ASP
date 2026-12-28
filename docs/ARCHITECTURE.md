@@ -361,12 +361,13 @@ the cases the current release refuses for ibr-co-14).
    * **Warnings** (severity `warning`; `information` is left out: PINT OM sends its version with every document) go into the answer
      to the client and refuse nothing. They are not stored.
    * **The next release.** `rules::releases` names the first day of each. A client's document that passes is run through the
-     next release as well, in the same turn (`Rules::ahead`), and `POST /v1/validate?on=` takes any day. For the weeks until
-     that day it doubles what the rules cost: on one core, 1 to 3 ms more for an invoice of two lines, 10 to 35 ms for one of
-     100, by specification. It is bounded: at a fiftieth of `MAX_WORK` a stylesheet stops, which 1 250 lines of BIS Billing 3
-     do not reach nor 2 500 of PINT SG, and the client is told to ask with `on`. A received document is judged by today's
-     rules only. PINT AE has nothing to run ahead: a document that satisfies only the release before the current one was tried
-     with that one first, and gets its refusals as warnings.
+     next release as well, in the same turn (`Rules::ahead`), and `POST /v1/validate?on=` takes today or any later day,
+     which is then the current one for the stylesheets too (`rules::now_on`; only PINT OM's ask). For the weeks until its
+     day the next release doubles what the rules cost: on one core, 1 to 3 ms more for an invoice of two lines, 10 to 35 ms
+     for one of 100, by specification. It is bounded: at a fiftieth of `MAX_WORK` a stylesheet stops, which 1 250 lines of
+     BIS Billing 3 do not reach nor 2 500 of PINT SG, and the client is told to ask with `on`. A received document is judged
+     by today's rules only. PINT AE has nothing to run ahead: a document that satisfies only the release before the current
+     one was tried with that one first, and gets its refusals as warnings.
    * Rules that stop with a type error on a document of a valid structure (Saxon-HE does too) refuse it
      (`asp-rules`), and so do those that take more work than twice that of the largest invoice of ordinary lines (some rules
      compare each element, or each digit of a number, with each other one; `rules::MAX_WORK` counts work, not time, so the
@@ -425,7 +426,7 @@ the serde model and the guide's field reference kept equal by a test; an end-to-
 corner-5 report. For EN 16931 (`tests/official_rules.rs`, `make official`): the guide's examples and 900 generated documents
 (every category, allowances and charges at both levels, foreign currency, exemptions, credit notes, self-billing, negative
 invoices, half cents) accepted by the UBL 2.1 XSD and by every release of their specification's rules, BIS Billing 3.1.0
-among them, their amounts calculated once more in the test; 58 defects refused at their field under each release;
+among them, their amounts calculated once more in the test; 66 defects refused at their field under each release;
 every fatal rule of the releases either in the table or on a list of those that our UBL cannot break; the examples sent as
 JSON and delivered.
 

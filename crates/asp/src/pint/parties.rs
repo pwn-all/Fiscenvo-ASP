@@ -131,7 +131,6 @@ impl Rules<'_> {
             }
             self.require(rule("ibr-172-ae", "ibr-101-ae"), agency != Some("TL") || authority || outside);
         }
-        self.require(rule("ibr-181-ae", "ibr-180-ae"), !uae || companies.is_empty() || outside || typed);
         let taxes = p.path("PartyTaxScheme", "CompanyID").count();
         if seller {
             for id in p.groups("PartyTaxScheme").filter(|t| !t.vat()).flat_map(|t| t.fields("CompanyID")) {
@@ -139,6 +138,11 @@ impl Rules<'_> {
                 self.require("ibr-148-ae", tin(&id.text()));
             }
         }
+        // Of the registrations' types: the first is as wrong as the others.
+        if let Some(id) = companies.first() {
+            self.at(*id);
+        }
+        self.require(rule("ibr-181-ae", "ibr-180-ae"), !uae || companies.is_empty() || outside || typed);
         if seller {
             self.require("ibr-101", legal.filter(|l| l.has("CompanyLegalForm")).count() <= 1);
             self.require("ibr-150-ae", !uae || !companies.is_empty());

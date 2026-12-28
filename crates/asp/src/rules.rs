@@ -12,11 +12,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use einvoice_xpath_eval::Clock;
 use einvoice_xslt_exec::{Executable, ResultObserver, TransformOptions};
 use peppol::xml::{Document, NodeId};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
-use time::{Date, macros::date};
+use time::macros::{date, time};
+use time::{Date, OffsetDateTime};
 
 use crate::AppState;
 use crate::spec::Spec;
@@ -405,15 +407,27 @@ impl Findings {
     }
 }
 
+/// What the rules take for now on a day to come, when a client asks about one (Oman's refuse an invoice from the
+/// future): a time that is this day in every country of `country`, from Iceland to New Zealand (where noon in UTC is
+/// the next one). None: the clock says it.
+fn now_on(day: Date) -> Option<Clock> {
+    if day <= OffsetDateTime::now_utc().date() {
+        return None;
+    }
+    let at = day.with_time(time!(6:00)).assume_utc();
+    Clock::from_unix_millis(0, at.unix_timestamp() * 1000).ok()
+}
+
 impl Ready {
-    /// What the release says of a document within `max_work` for each stylesheet, and whether a limit ended it; Err
-    /// when there is no verdict.
-    fn run(&self, xml: &str, max_work: u32) -> Result<(Found, bool), String> {
+    /// What the release says on `day` of a document within `max_work` for each stylesheet, and whether a limit ended
+    /// it; Err when there is no verdict.
+    fn run(&self, day: Date, xml: &str, max_work: u32) -> Result<(Found, bool), String> {
         // Offsets as our own reading has them.
         let xml = &*peppol::xml::line_ends(xml);
         let mut findings = Findings::default();
         let mut limited = false;
-        let options = TransformOptions { max_work: Some(max_work), ..TransformOptions::default() };
+        let current_date_time = now_on(day).map(|now| now.current_date_time());
+        let options = TransformOptions { max_work: Some(max_work), current_date_time, ..TransformOptions::default() };
         for sheet in &self.stylesheets {
             let Err(e) = sheet.transform_compact(xml, None, &options, &mut findings) else {
                 continue;
@@ -450,7 +464,8 @@ impl Rules {
         self.0.entry((spec.name, self_billed)).or_default().push(Ready { version, from, stylesheets });
     }
 
-    /// The official verdict on a document under the release in force on `day`; Err when there is none. CPU work.
+    /// The official verdict on a document under the release in force on `day`, which is also today for its rules
+    /// ([`now_on`]); Err when there is none. CPU work.
     pub fn check(&self, spec: &Spec, self_billed: bool, day: Date, xml: &str) -> Result<Found, String> {
         self.check_within(spec, self_billed, day, xml, MAX_WORK)
     }
@@ -467,7 +482,7 @@ impl Rules {
         let releases = self.0.get(&(spec.name, self_billed));
         let release = releases.and_then(|r| r.iter().rev().find(|r| r.from <= day).or(r.first()));
         let release = release.ok_or_else(|| format!("the official rules of {} are not loaded", spec.name))?;
-        let ran = release.run(xml, max_work);
+        let ran = release.run(day, xml, max_work);
         ran.map(|(found, _)| found).map_err(|e| format!("the official rules of {} did not run: {e}", spec.name))
     }
 
@@ -480,7 +495,7 @@ impl Rules {
             return vec![];
         };
         let (version, from) = (next.version, next.from);
-        let (mut found, limited) = match next.run(xml, MAX_WORK_AHEAD) {
+        let (mut found, limited) = match next.run(day, xml, MAX_WORK_AHEAD) {
             Ok((found, limited)) => (found.errors, limited),
             Err(e) => {
                 tracing::warn!(specification = spec.name, version, error = %e, "the next release's rules did not run");
@@ -740,6 +755,30 @@ mod tests {
             assert_eq!(found.errors[0].message, expected, "{date}");
         }
         assert!(stylesheet(&sheet.replace("'PT4H'", "'PT15H'")).is_err());
+    }
+
+    /// A day to come is today for the rules, from Iceland over Oman to the Chatham Islands of New Zealand; else the
+    /// clock says which day it is.
+    #[test]
+    fn the_day_that_a_client_names_is_today_for_the_rules() {
+        let there = |zone| format!("adjust-dateTime-to-timezone(current-dateTime(), xs:dayTimeDuration('{zone}'))");
+        let day =
+            |now: String| format!("<xsl:value-of select=\"substring(string({now}), 1, 10)\"/><xsl:text> </xsl:text>");
+        let days = ["current-dateTime()".to_string(), there("PT4H"), there("PT13H45M")].map(day).concat();
+        let sheet = SHEET.replace("<xsl:value-of select=\"xs:decimal(.)\"/>", &days);
+        let r = rules(&[(NOW, &sheet), (date!(2100 - 01 - 01), &sheet)]);
+        let xml = r#"<x id="F" flag="fatal">1</x>"#;
+        let said = |day: Date| r.check(spec("pint-sg"), false, day, xml).unwrap().errors.remove(0).message;
+        let today = || OffsetDateTime::now_utc().date();
+        let later = today() + time::Duration::days(40);
+        assert_eq!(said(later), format!("is {later} {later} {later}"));
+        let ahead = r.ahead(spec("pint-sg"), false, later, xml).remove(0).message;
+        assert!(ahead.ends_with(&format!("is {later} {later} {later}")), "{ahead}");
+        for day in [NOW, today()] {
+            // (Midnight may pass meanwhile.)
+            let (before, now, after) = (today(), said(day), today());
+            assert!([before, after].iter().any(|today| now.starts_with(&format!("is {today} "))), "{now}");
+        }
     }
 
     #[test]

@@ -260,6 +260,11 @@ async fn validate(
 ) -> ApiResult<Response> {
     c.require("documents:write")?;
     let on = q.on.as_deref().map(|d| date(d, "on")).transpose()?;
+    if on.is_some_and(|day| day < time::OffsetDateTime::now_utc().date()) {
+        return Err(ApiError::bad_request(
+            "on is today or a later day: this service does not have the rules of the past",
+        ));
+    }
     if on.is_some() && st.cfg.validator_url.is_some() {
         return Err(ApiError::bad_request(
             "on: this service asks a validation service, which has the rules of today only",

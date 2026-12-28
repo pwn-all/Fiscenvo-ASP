@@ -351,6 +351,24 @@ fn a_malaysian_document_stays_valid_with_its_validation() {
     }
 }
 
+/// Oman's rules refuse an invoice from the future: by the day in Muscat, and by the one that a client asks about.
+#[test]
+#[ignore = "downloads the official rules; run explicitly"]
+fn an_omani_invoice_of_a_day_to_come_is_right_on_that_day() {
+    let samples: Vec<&Sample> = SAMPLES.iter().filter(|s| s.spec == "pint-om").collect();
+    let loaded = rules_of(&[samples[0].spec()]);
+    let today = time::OffsetDateTime::now_utc().date();
+    let day = |days| today + time::Duration::days(days);
+    for s in samples {
+        let xml = s.document(Kind::Invoice, 1).unwrap();
+        let xml = xml.replace(">2026-12-15</cbc:IssueDate>", &format!(">{}</cbc:IssueDate>", day(20)));
+        for (asked, expected) in [(0, &["IBR-171-OM"][..]), (19, &["IBR-171-OM"]), (20, &[]), (21, &[])] {
+            let found = loaded.check(s.spec(), s.self_billed, day(asked), &xml).unwrap().errors;
+            assert_eq!(found.iter().map(|v| v.rule.as_str()).collect::<Vec<_>>(), expected, "{asked}: {found:?}");
+        }
+    }
+}
+
 #[test]
 #[ignore = "downloads the official rules and runs Java (Saxon); run explicitly"]
 fn our_engine_decides_as_saxon_does() {
@@ -684,6 +702,10 @@ fn defects() -> (Vec<Defect>, Vec<Defect>) {
             v["type_code"] = json!("999");
             "type_code".into()
         }),
+        ("type code of what the buyer issues", |v| {
+            v["type_code"] = json!("389");
+            if v["self_billing"] == true { String::new() } else { "type_code".into() }
+        }),
         ("currency", |v| {
             v["currency"] = json!("EUX");
             "currency".into()
@@ -699,7 +721,7 @@ fn defects() -> (Vec<Defect>, Vec<Defect>) {
         ("accounting VAT the other way round", |v| {
             let p = json_doc::prepare(v.to_string().as_bytes(), usize::MAX).unwrap();
             let vat = p.totals.vat_total.unwrap().0;
-            if vat.is_zero() || v["specification"] == "nlcius" {
+            if vat.is_zero() {
                 return String::new();
             }
             let (own, total) = (v["currency"] == "CHF", if vat.is_sign_negative() { "1.00" } else { "-1.00" });
@@ -753,6 +775,11 @@ fn defects() -> (Vec<Defect>, Vec<Defect>) {
             v["buyer"]["identifiers"] = json!([{ "id": "1" }, { "id": "2" }]);
             "buyer.identifiers".into()
         }),
+        ("registration of the payee", |v| {
+            let (id, scheme) = ("123", "0192");
+            v["payee"] = json!({ "name": "P", "legal_registration_id": id, "legal_registration_scheme": scheme });
+            if bis(v) { "payee.legal_registration_id".into() } else { String::new() }
+        }),
         ("registration scheme", |v| {
             v["buyer"]["legal_registration"] = json!({ "id": "1", "scheme": "QQQQ" });
             "buyer.legal_registration.scheme".into()
@@ -801,6 +828,13 @@ fn defects() -> (Vec<Defect>, Vec<Defect>) {
             let Some(_) = line_in(v, &["K"]) else { return String::new() };
             without(v, "", &["billing_period", "tax_point_date_code"]);
             without(v, "/delivery", &["date"]);
+            "delivery.date".into()
+        }),
+        ("intra-community supply with a VAT point code for a date", |v| {
+            let Some(_) = line_in(v, &["K"]) else { return String::new() };
+            without(v, "", &["billing_period", "tax_point_date"]);
+            without(v, "/delivery", &["date"]);
+            v["tax_point_date_code"] = json!("3");
             "delivery.date".into()
         }),
         ("intra-community supply without a place", |v| {
@@ -867,6 +901,8 @@ fn defects() -> (Vec<Defect>, Vec<Defect>) {
         }),
         ("standard rate of nothing", |v| {
             let Some(i) = line_in(v, &["S"]) else { return String::new() };
+            // (Whose sign could be another one then.)
+            without(v, "", &["vat_accounting"]);
             v["lines"][i]["vat"]["rate"] = json!("0");
             format!("lines[{i}].vat.rate")
         }),
@@ -888,7 +924,23 @@ fn defects() -> (Vec<Defect>, Vec<Defect>) {
             without(v, "", &["allowances", "charges"]);
             v["lines"][0]["vat"] = json!({ "category": "E", "exemption_reason_code": "VATEX-EU-G" });
             v["lines"] = json!([v["lines"][0]]);
-            if bis(v) { "lines[0].vat.exemption_reason_code".into() } else { String::new() }
+            "lines[0].vat.exemption_reason_code".into()
+        }),
+        ("exemption code of what is not exempt but has a reason of its own", |v| {
+            let Some(i) = line_in(v, &["AE", "K", "G", "O"]) else { return String::new() };
+            v["lines"][i]["vat"]["exemption_reason_code"] = json!("VATEX-EU-132-1I");
+            format!("lines[{i}].vat.exemption_reason_code")
+        }),
+        ("exemption code of an allowance", |v| {
+            if v["seller"].get("vat_id").is_none() {
+                return String::new();
+            }
+            without(v, "", &["charges"]);
+            v["lines"] = json!([v["lines"][0]]);
+            v["lines"][0]["vat"] = json!({ "category": "E" });
+            let vat = json!({ "category": "E", "exemption_reason_code": "VATEX-QQ" });
+            v["allowances"] = json!([{ "amount": "1", "reason": "A", "vat": vat }]);
+            "allowances[0].vat.exemption_reason_code".into()
         }),
         ("no reason for an exemption", |v| {
             without(v, "", &["allowances", "charges"]);
@@ -985,10 +1037,32 @@ fn defects() -> (Vec<Defect>, Vec<Defect>) {
             v["seller"]["vat_id"] = json!("SE5560360793");
             "seller.vat_id".into()
         }),
+        ("Swedish rate", |v| {
+            if !seller_in(v, "SE") || v["seller"].get("vat_id").is_none() {
+                return String::new();
+            }
+            // (From release 3.1.0 on a rule of sales at home.)
+            v["buyer"]["address"]["country"] = json!("SE");
+            v["allowances"] = json!([{ "amount": "1", "reason": "A", "vat": { "category": "S", "rate": "19" } }]);
+            "allowances[0].vat.rate".into()
+        }),
         ("Danish payment code", |v| {
             v["payment_means"] = json!([{ "code": "30", "account": { "id": "1" } }]);
             let danish = at_home(v, "DK") && v["kind"] == "invoice";
             if danish { "payment_means[0].code".into() } else { String::new() }
+        }),
+        ("Danish giro account", |v| {
+            let account = |id: &str| json!({ "code": "50", "payment_id": "01#1234", "account": { "id": id } });
+            v["payment_means"] = json!([account("1234567"), account("123456")]);
+            let danish = at_home(v, "DK") && v["kind"] == "invoice";
+            if danish { "payment_means[1]".into() } else { String::new() }
+        }),
+        ("Danish tax as a charge", |v| {
+            let i = last(v);
+            v["charges"] =
+                json!([{ "amount": "1", "reason_code": "ZZZ", "reason": "3301", "vat": v["lines"][0]["vat"] }]);
+            v["lines"][i]["charges"] = json!([{ "amount": "1", "reason_code": "ZZZ", "reason": "Levy" }]);
+            if at_home(v, "DK") { format!("lines[{i}].charges[0].reason") } else { String::new() }
         }),
     ];
     (of_all, of_one_country)
@@ -1062,6 +1136,26 @@ fn a_defect_of_a_json_document_is_refused_at_its_field() {
     assert!(idle.is_empty(), "no document had {idle:?}");
 }
 
+/// What the next release will refuse is said at its field too: of several that a rule can be about at the wrong one.
+#[test]
+#[ignore = "downloads the official rules; run explicitly"]
+fn a_warning_of_the_next_release_is_said_at_its_field() {
+    let spec = of_json()[0];
+    let loaded = rules_of(&[spec]);
+    let mut doc = json_example(spec.name);
+    let payee = json!({ "name": "P", "legal_registration_id": "1234567", "legal_registration_scheme": "0106" });
+    doc["payee"] = payee;
+    let day = rules::releases(spec, false)[1].from.previous_day().unwrap();
+    let xml = prepared(&doc).unwrap();
+    assert_eq!(loaded.check(spec, false, day, &xml).unwrap().errors, []);
+    let ahead = loaded.ahead(spec, false, day, &xml);
+    let judge = json_doc::Judge { version: fiscenvo_asp::pint::CURRENT, official: &loaded, day };
+    let warnings = json_doc::errors(doc.to_string().as_bytes(), &ahead, judge);
+    let said = |w: &Value| (w["rule"].as_str().unwrap().to_string(), w["path"].as_str().unwrap_or("?").to_string());
+    let said: Vec<_> = warnings.as_array().unwrap().iter().map(said).collect();
+    assert_eq!(said, [("PEPPOL-COMMON-R054".to_string(), "payee.legal_registration_id".to_string())], "{warnings}");
+}
+
 /// Finding the fields of a large document costs no more than the search's budget and the check that it ends in: those
 /// of the document first, then those of its lines as far as the budget goes.
 #[test]
@@ -1099,15 +1193,16 @@ fn the_fields_of_a_large_json_document_are_found_within_the_budget() {
     assert!(!paths.iter().any(|p| p.starts_with("allowances") || p.starts_with("charges")), "{errors}");
 }
 
-/// The fatal rules that no document we write can break: what the model requires or has once, codes and identifiers of
-/// our own, totals and breakdowns that we calculate, and the rules of profiles that we do not write.
+/// The fatal rules that no document we write can break: what the model requires or has once or we check before, codes
+/// and identifiers of our own, totals and breakdowns that we calculate, and the rules of profiles that we do not write.
 const KEPT: &str = "? BR-01..16 BR-18..28 BR-31..32 BR-36..37 BR-41 BR-43 BR-45..50 BR-52..57 BR-62..63 BR-65 \
     BR-AE-01 BR-AE-08..10 BR-AF-01 BR-AF-08..10 BR-AG-01 BR-AG-08..10 BR-B-01..02 BR-CL-17..18 BR-CO-04..08 \
     BR-CO-10..14 BR-CO-16 BR-CO-18..20 BR-DE-14 BR-DE-CVD-01..05 BR-DE-CVD-06-a BR-DE-CVD-06-b BR-DEC-01..28 \
-    BR-DEX-01..14 BR-E-01 BR-E-08..10 BR-G-01 BR-G-08..10 BR-IC-01 BR-IC-08..10 BR-IG-01 BR-IG-08..10 BR-IP-01 \
+    BR-DEX-01..14 BR-E-01 BR-E-08..10 BR-G-01 BR-G-08..10 BR-IC-01 BR-IC-08..11 BR-IG-01 BR-IG-08..10 BR-IP-01 \
     BR-IP-08..10 BR-O-01 BR-O-08..10 BR-S-01 BR-S-08..10 BR-TMP-CVD-01 BR-Z-01 BR-Z-08..10 DE-R-014 \
-    PEPPOL-EN16931-F001 PEPPOL-EN16931-R001..002 PEPPOL-EN16931-R004 PEPPOL-EN16931-R007..010 PEPPOL-EN16931-R020 \
-    PEPPOL-EN16931-R040..046 PEPPOL-EN16931-R051..054 PEPPOL-EN16931-R080 PEPPOL-EN16931-R100..101 \
+    PEPPOL-EN16931-F001 PEPPOL-EN16931-P0104..0111 PEPPOL-EN16931-R001..002 PEPPOL-EN16931-R004 \
+    PEPPOL-EN16931-R007..010 PEPPOL-EN16931-R020 PEPPOL-EN16931-R040..046 PEPPOL-EN16931-R051..055 \
+    PEPPOL-EN16931-R080 PEPPOL-EN16931-R100..101 \
     PEPPOL-EN16931-R120..121 PEPPOL-EN16931-R130 PEPPOL-EN16931-R141..276 UBL-CR-666 UBL-CR-673 UBL-DT-01..07 \
     UBL-SR-01..15 UBL-SR-17..18 UBL-SR-22..28 UBL-SR-30..43 UBL-SR-45 UBL-SR-48..53 UBL-SR-56..59";
 

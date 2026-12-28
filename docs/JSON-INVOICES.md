@@ -131,11 +131,12 @@ A document whose UBL the rules of its specification refuse is stored as rejected
 we write for your field and the number of its business term, which most [fields](#fields) have too. There `link` is the
 official page of the rule.
 
-`path` names the field the rule is about: the first element of an array that raises it (`lines[21].unit_code`),
-or the object when the fix is to add something to it (`seller.address`). `[*]` means some element we could not
-single out: two that do not go together, or a document over 512 KiB, which is not searched (on a large document the
-search may stop early, and where the operator has a validation service of its own there is none for EN 16931). There is
-no `path` when the rule concerns no field of the JSON, or could be about several and nothing told which.
+`path` names the field the rule is about: the first element of an array that raises it (`lines[21].unit_code`), or the
+object when the fix is to add something to it (`seller.address`) or the rule is about several of its fields at once
+(`payment_means[0]`: `message` says which). `[*]` means some element we could not single out: two that do not go together, or
+a document over 512 KiB, which is not searched (on a large document the search may stop early, and where the operator has a
+validation service of its own there is none for EN 16931). There is no `path` when the rule concerns no field of the JSON, or
+could be about several and nothing told which.
 `POST /v1/validate` answers `200` with the same `errors`, `valid: false`, and the UBL when there is one. `warnings` in both
 answers refuse nothing ([API.md](API.md#what-is-wrong-and-what-will-be)).
 
@@ -143,7 +144,7 @@ answers refuse nothing ([API.md](API.md#what-is-wrong-and-what-will-be)).
 | ------ | ------- | --- |
 | `json-syntax` | Not JSON, or something after it. | Send one JSON object. |
 | `json-schema` | Unknown, missing or duplicate field, one of another specification, wrong type, blank text, a decimal with an exponent, a comma or too many decimals, a date that does not exist, a field that does not go with another (`percent` without `base_amount`, both `uri` and `content` on an attachment), something that the specification requires, more than 250 000 values in the document. | See the [fields](#fields); the message names the specification's rule where there is one. |
-| `json-value` | A value of the right form but impossible: `base_quantity` or `exchange_rate` 0, a negative price, a `gross_price` below the price, an endpoint without its scheme, `self_billing` where the specification has none, amounts too large to calculate with. | Correct the value. |
+| `json-value` | A value of the right form but impossible: `base_quantity` or `exchange_rate` 0, a negative price, a `gross_price` below the price, an endpoint without its scheme, `self_billing` where the specification has none, a `type_code` of self-billing without it, a `vat_accounting.vat_total` that is negative where the document's VAT is positive or the reverse, amounts too large to calculate with. | Correct the value. |
 | `json-total` | A figure you stated differs from ours. `expected` is ours. | Use our value, or fix your calculation (see above). |
 | `asp-specification` | This service does not exchange the `specification`. | One of those that the message names, or UBL. |
 | `asp-uae-issuer`, `asp-issuer`, `asp-sk-specification` | The issuer's country has a specification of its own, or a sale within Slovakia is not in BIS Billing 3.0. | `specification`. |
@@ -171,7 +172,7 @@ the rule's own text:
 | `PEPPOL-EN16931-R003` | Neither the buyer's reference nor its order. | `buyer_reference` or `order_reference`. |
 | `BR-S-02` and its like (`BR-Z-02`, `BR-E-02`, `BR-IC-02`, …) | VAT, or a reason for none, without the number that the category needs. | `seller.vat_id`, `buyer.vat_id`. |
 | `BR-CO-09` | A VAT identifier without its country prefix. | `DE123456788`, not `123456788`. |
-| `BR-IC-11`, `BR-IC-12` | An intra-community supply without its date or country. | `delivery.date` (or `billing_period`), `delivery.address`. |
+| `BR-IC-12` | An intra-community supply without the country it goes to. | `delivery.address`. |
 | `BR-S-05` and its like | A rate that the category does not have. | `vat.rate`. |
 | `PEPPOL-COMMON-R0…` | The check digit or form of an identifier is wrong (GLN, Belgian, Danish, Norwegian, … numbers). | The field `path` names. |
 | `BR-CL-*`, `PEPPOL-EN16931-CL0…` | A code not in its code list. | The field `path` names. |
@@ -206,7 +207,7 @@ so a retry of the same invoice gets the same UUID and is caught as a duplicate e
 | ----- | ----- |
 | `free_trade_zone` | `beneficiary_id` (BTAE-01) |
 | `deemed_supply` | the buyer endpoint `0235:9900000097` (PINT AE 1.5.3) |
-| `margin_scheme` | every VAT category `N` |
+| `margin_scheme` | every VAT category `N`, and so no `allowances` or `charges` of the document, which cannot have it: put them into the prices |
 | `summary_invoice` | `billing_period` |
 | `continuous_supply` | – |
 | `disclosed_agent_billing` | `principal_id` (BTAE-14), a TRN other than the seller's |
@@ -269,8 +270,12 @@ XML submission is; `pint_version` stays `null`.
 
 `type_code` says more where the specification has a code for it: 386 for a prepayment invoice, 393 for a factored one,
 396 for a factored credit note, and so on. 326 (partial invoice) and 384 (corrected invoice) are for sales within Germany
-in BIS Billing 3.0, 384 also within Slovakia. XRechnung has 326, 380, 381, 384, 389, 875, 876 and 877, a Dutch seller in
-NLCIUS 380, 381, 384 and 389.
+in BIS Billing 3.0, 384 also within Slovakia. XRechnung has 326, 380, 381, 384, 875, 876 and 877, a Dutch seller in
+NLCIUS 380, 381 and 384.
+
+The codes of a document that the buyer issues instead of the seller (389, 261, and 471, 473, 500, 501, 502 and 527) go with
+`self_billing` only, so that it is sent in the buyer's name. XRechnung and NLCIUS know the code 389, but have no self-billed
+document of their own on Peppol: send it in BIS Billing 3.0.
 
 A document may take back another one in two ways: a credit note with positive amounts, or an invoice with negative
 quantities (prices are never negative). `preceding_invoices` names what it corrects.
@@ -283,7 +288,7 @@ quantities (prices are never negative). `preceding_invoices` names what it corre
 | `Z` | Zero rated | 0 | `seller.vat_id` |
 | `E` | Exempt | 0 | `exemption_reason_code` (VATEX, such as `VATEX-EU-132-1I`) or `exemption_reason`; `seller.vat_id` |
 | `AE` | Reverse charge | 0 | `seller.vat_id`, and `buyer.vat_id` or `buyer.legal_registration` |
-| `K` | Intra-community supply | 0 | both `vat_id`, `delivery.date` or `billing_period`, and `delivery.address` |
+| `K` | Intra-community supply | 0 | both `vat_id`, `delivery.date` or a `billing_period` (a `tax_point_date_code` is no date), and `delivery.address` |
 | `G` | Export outside the EU | 0 | `seller.vat_id` |
 | `O` | Outside the scope of VAT | none | nothing else than `O` in the document, and neither party's `vat_id` |
 | `L`, `M` | IGIC (Canary Islands), IPSI (Ceuta and Melilla) | the rate | `seller.vat_id` |
@@ -294,9 +299,11 @@ for `K` and `G`) or a `tax_representative`; it then needs its `legal_registratio
 
 **Why there is no VAT** stands once for each category, in the VAT breakdown. Give the reason with any of its lines,
 allowances or charges: `exemption_reason_code`, `exemption_reason`, or both. Two different reasons in one category do not
-fit into one invoice and are refused. For `AE`, `K`, `G` and `O` you may leave it out: we then write the category's own
-(`VATEX-EU-AE`, `VATEX-EU-IC`, `VATEX-EU-G`, `VATEX-EU-O`; in NLCIUS, which advises against codes, its words). If your law
-wants certain words on the invoice, such as "Steuerschuldnerschaft des Leistungsempfängers", give them.
+fit into one invoice and are refused; the same code once with words and once without is one reason, with those words. For
+`AE`, `K`, `G` and `O` you may leave it out: we then write the category's own (`VATEX-EU-AE`, `VATEX-EU-IC`, `VATEX-EU-G`,
+`VATEX-EU-O`; in NLCIUS, which advises against codes, its words). These categories take no other `VATEX-EU-` code, and no
+other category takes theirs; the codes of a country (`VATEX-FR-…`) go with any. If your law wants certain words on the
+invoice, such as "Steuerschuldnerschaft des Leistungsempfängers", give them.
 
 ### Parties
 
@@ -817,7 +824,7 @@ neither mark belongs to all. The numbers are PINT AE's: IBT-005 is BT-5 of EN 16
 | `payee` | object | IBG-10 payee other than the seller (factoring). |  |
 | `payee.identifier` | Identifier (below) | IBT-060. |  |
 | `payee.legal_registration_id` | text | IBT-061. | `"FC-1122"` |
-| `payee.legal_registration_scheme` | text | EN 16931 only: BT-61-1 its scheme, an ISO 6523 ICD. | `"0060"` |
+| `payee.legal_registration_scheme` | text | EN 16931 only: BT-61-1 its scheme, an ISO 6523 ICD; needs legal_registration_id. | `"0060"` |
 | `payee.name` | text | IBT-059, another one than the seller's. Required. | `"Gulf Factoring PJSC"` |
 | `payment_means` | array of object | IBG-16. |  |
 | `payment_means[].account` | object | IBG-17 credit transfer account. |  |
@@ -857,11 +864,11 @@ neither mark belongs to all. The numbers are PINT AE's: IBT-005 is BT-5 of EN 16
 | `tender_reference` | text | IBT-017. | `"TN-2026-9"` |
 | `totals` | Totals (below) | Optional: every total given must equal ours (422 with the expected value otherwise). |  |
 | `transaction_type` | array of one of `free_trade_zone`, `deemed_supply`, `margin_scheme`, `summary_invoice`, `continuous_supply`, `disclosed_agent_billing`, `ecommerce`, `exports` | PINT AE only: BTAE-02 special transaction types that apply (none: a standard document). | `["continuous_supply"]` |
-| `type_code` | text | EN 16931 only: BT-3, the UNCL 1001 code of an invoice or credit note that is more than 380 or 381 (self-billed 389 or 261), such as 386 prepayment or 384 corrected. | `"380"` |
+| `type_code` | text | EN 16931 only: BT-3, the UNCL 1001 code of an invoice or credit note that is more than 380 or 381 (389 or 261 with self_billing), such as 386 prepayment or 384 corrected. | `"380"` |
 | `uuid` | UUID | PINT AE only: BTAE-07. Optional: derived from the issuer endpoint, kind and number when left out. | `"1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a"` |
 | `vat_accounting` | object | EN 16931 only: the VAT total in the currency of the seller's country, for a document in another one. |  |
 | `vat_accounting.currency` | text | BT-6 the currency of VAT in the seller's country, another one than the document's. Required. | `"SEK"` |
-| `vat_accounting.vat_total` | amount | BT-111 the VAT total in it, as your books have it (EN 16931 has no exchange rate). Required. | `"2110.90"` |
+| `vat_accounting.vat_total` | amount | BT-111 the VAT total in it, as your books have it (EN 16931 has no exchange rate), with the sign of the document's. Required. | `"2110.90"` |
 
 #### Document allowance or charge
 
@@ -950,9 +957,9 @@ neither mark belongs to all. The numbers are PINT AE's: IBT-005 is BT-5 of EN 16
 | `total_with_vat` | amount | IBT-112. | `"1060.50"` |
 | `total_with_vat_aed` | amount | PINT AE only: BTAE-20 (another currency only). | `"3894.69"` |
 | `total_without_vat` | amount | IBT-109. | `"1010.00"` |
-| `vat_breakdown` | array of object | IBG-23: when given, the same groups as ours. |  |
+| `vat_breakdown` | array of object | IBG-23: when given, the same groups as ours, each once. |  |
 | `vat_breakdown[].category` | one of `S`, `Z`, `E`, `O`, `AE`, `N`, `K`, `G`, `L`, `M` | The category. Required. | `"S"` |
-| `vat_breakdown[].rate` | decimal | The rate (S, Z, L, M; AE and N in PINT AE). | `"5"` |
+| `vat_breakdown[].rate` | decimal | The rate (S, Z, L, M; AE and N in PINT AE); of the others 0, or left out. | `"5"` |
 | `vat_breakdown[].tax_amount` | amount | IBT-117. Required. | `"50.50"` |
 | `vat_breakdown[].taxable_amount` | amount | IBT-116. Required. | `"1010.00"` |
 | `vat_total` | amount | IBT-110. | `"50.50"` |

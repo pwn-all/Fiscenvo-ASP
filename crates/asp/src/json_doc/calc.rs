@@ -397,6 +397,12 @@ pub fn compute(doc: &Document, interop: bool) -> Result<Computed, Vec<Problem>> 
         }
         vat_total = c.add(vat_total, s.tax, "lines");
     }
+    // (0 goes with either sign: PEPPOL-EN16931-R055, which the Dutch rules do not have.)
+    let opposite = |a: D| !a.is_zero() && !vat_total.is_zero() && a.is_sign_negative() != vat_total.is_sign_negative();
+    if doc.vat_accounting.as_ref().is_some_and(|a| !uae && opposite(a.vat_total.0)) {
+        let vat = format!("the VAT in {}, which is {}", doc.currency.as_str(), fixed2(vat_total));
+        c.problems.push(Problem::new("vat_accounting.vat_total", "json-value", format!("must have the sign of {vat}")));
+    }
     let adjustments = c.sub(charge_total, allowance_total, "allowances");
     let total_without_vat = c.add(line_total, adjustments, "lines");
     let total_with_vat = c.add(total_without_vat, vat_total, "lines");
@@ -465,16 +471,31 @@ fn compare(problems: &mut Vec<Problem>, uae: bool, stated: &Totals, ours: &Compu
     check("vat_total_aed", stated.vat_total_aed, ours.vat_total_aed);
     check("total_with_vat_aed", stated.total_with_vat_aed, ours.total_with_vat_aed);
     let Some(groups) = &stated.vat_breakdown else { return };
+    // Each of ours, and whether one of theirs is it.
+    let mut known: HashMap<_, _> = ours.breakdown.iter().map(|s| (key(s.category, s.rate), (s, false))).collect();
     for (k, g) in groups.iter().enumerate() {
         let rate = g.rate.map(|r| r.0);
-        let wanted = key(g.category, rate);
-        match ours.breakdown.iter().find(|s| key(s.category, s.rate) == wanted) {
+        let group = format!("{} group{}", g.category.code(), rate_text(rate));
+        match known.get_mut(&key(g.category, rate)) {
             None => problems.push(Problem::new(
                 &format!("totals.vat_breakdown[{k}]"),
                 "json-total",
-                format!("there is no {} group{} in this document", g.category.code(), rate_text(rate)),
+                format!("there is no {group} in this document"),
             )),
-            Some(s) => {
+            Some((_, true)) => problems.push(Problem::new(
+                &format!("totals.vat_breakdown[{k}]"),
+                "json-total",
+                format!("is the {group} once more"),
+            )),
+            Some((s, seen)) => {
+                *seen = true;
+                // (The key says nothing of the rate where a category is one group whatever its rate.)
+                let ours = s.rate.unwrap_or_default().normalize();
+                if let Some(rate) = rate.filter(|r| *r != ours) {
+                    let message = format!("is {}, but it is {ours}", rate.normalize());
+                    let path = format!("totals.vat_breakdown[{k}].rate");
+                    problems.push(Problem::new(&path, "json-total", message).expected(ours.to_string()));
+                }
                 for (field, stated, ours) in
                     [("taxable_amount", g.taxable_amount, s.taxable), ("tax_amount", g.tax_amount, s.tax)]
                 {
@@ -493,8 +514,7 @@ fn compare(problems: &mut Vec<Problem>, uae: bool, stated: &Totals, ours: &Compu
         }
     }
     for s in &ours.breakdown {
-        let listed = groups.iter().any(|g| key(g.category, g.rate.map(|r| r.0)) == key(s.category, s.rate));
-        if !listed {
+        if !known[&key(s.category, s.rate)].1 {
             problems.push(Problem::new(
                 "totals.vat_breakdown",
                 "json-total",

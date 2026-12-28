@@ -461,6 +461,13 @@ fn the_first_offending_line_of_many_is_named() {
     let mut doc = example("standard-invoice");
     doc["buyer"]["trn"] = json!("100765432100004");
     assert_eq!(refusal(&serde_json::to_vec(&doc).unwrap()), [("buyer.trn".to_string(), "ibr-132-ae".to_string())]);
+    // So is the identifier that is wrong under its scheme, not the first of those that could have been.
+    for party in ["seller", "buyer"] {
+        let mut doc = example("standard-invoice");
+        doc[party]["identifiers"] = json!([{ "id": "123", "scheme": "0192" }]);
+        let expected = (format!("{party}.identifiers[0].id"), "ibr-069".to_string());
+        assert_eq!(refusal(&serde_json::to_vec(&doc).unwrap()), [expected]);
+    }
 }
 
 // ==== Totals and rounding =========================================================================================
@@ -944,12 +951,188 @@ fn reasons_without_vat_go_into_the_breakdown() {
     assert_eq!(reason(&with(&[silent.clone(), exempt.clone()])), own("VATEX-EU-132-1I", ""));
     let other = json!({ "category": "E", "exemption_reason": "Insurance" });
     assert_eq!(paths(&with(&[exempt.clone(), silent.clone(), other])), ["lines[2].vat.exemption_reason"]);
+    // The same code once with words and once without is one reason; other words, or another code, are another one.
+    let of =
+        |code: &str, words: &str| json!({ "category": "E", "exemption_reason_code": code, "exemption_reason": words });
+    let (education, courses) = (of("VATEX-EU-132-1I", "Education"), of("VATEX-EU-132-1I", "Courses"));
+    for one in [[&exempt, &education, &exempt], [&education, &exempt, &silent]] {
+        assert_eq!(reason(&with(&one.map(Value::clone))), own("VATEX-EU-132-1I", "Education"));
+    }
+    for (last, field) in [(courses, "exemption_reason"), (of("VATEX-EU-132-1J", "Education"), "exemption_reason_code")]
+    {
+        let vats = [exempt.clone(), education.clone(), last];
+        assert_eq!(paths(&with(&vats)), [format!("lines[2].vat.{field}")]);
+    }
+    let words = json!({ "category": "E", "exemption_reason": "Education" });
+    assert_eq!(paths(&with(&[words.clone(), exempt.clone()])), ["lines[1].vat.exemption_reason_code"]);
+    assert_eq!(paths(&with(&[education, words])), ["lines[1].vat.exemption_reason"]);
     let standard = json!({ "category": "S", "rate": "21" });
     assert_eq!(paths(&with(&[standard, silent])), ["lines[1].vat.exemption_reason_code"]);
     let taxed = json!({ "category": "S", "rate": "21", "exemption_reason_code": "VATEX-EU-132-1I" });
     assert_eq!(paths(&with(&[taxed])), ["lines[0].vat.exemption_reason_code"]);
     for category in ["S", "L", "M"] {
         assert_eq!(paths(&with(&[json!({ "category": category })])), ["lines[0].vat.rate"]);
+    }
+}
+
+/// The category says why there is no VAT, or its code does: not two different things.
+#[test]
+fn a_category_takes_no_reason_of_another_one() {
+    let refused = |category: &str, code: &str| {
+        let mut doc = example("bis-billing-3");
+        doc.as_object_mut().unwrap().remove("allowances");
+        doc["lines"][0]["vat"] = json!({ "category": category, "exemption_reason_code": code });
+        doc["lines"] = json!([doc["lines"][0]]);
+        EN16931.map(|name| {
+            doc["specification"] = json!(name);
+            let found = problems(&doc).into_iter().filter(|(path, _)| path.contains(".vat."));
+            found.map(|(path, message)| format!("{path}|{message}")).collect::<Vec<_>>().join("\n")
+        })
+    };
+    for (category, code, says) in [
+        ("K", "VATEX-EU-132-1I", "VATEX-EU-IC is the one of category K"),
+        // (The published rules read a code in any case.)
+        ("K", "vatex-eu-132-1i", "VATEX-EU-IC is the one of category K"),
+        ("K", "VATEX-EU-AE", "VATEX-EU-AE is the one of category AE"),
+        ("G", "VATEX-EU-146-1E", "VATEX-EU-G is the one of category G"),
+        ("AE", "VATEX-EU-D", "VATEX-EU-AE is the one of category AE"),
+        ("O", "VATEX-EU-79-C", "VATEX-EU-O is the one of category O"),
+        ("E", "VATEX-EU-G", "VATEX-EU-G is the one of category G"),
+    ] {
+        let path = "lines[0].vat.exemption_reason_code";
+        let expected = format!("{path}|{path} does not go with category {category}: {says}");
+        assert_eq!(refused(category, code), [&expected; 3].map(String::clone), "{category} {code}");
+    }
+    for (category, code) in [
+        ("K", "VATEX-EU-IC"),
+        ("G", "VATEX-EU-G"),
+        ("AE", "vatex-eu-ae"),
+        ("O", "VATEX-EU-O"),
+        ("E", "VATEX-EU-132-1I"),
+        ("E", "VATEX-EU-J"),
+        // A country's own list says more of the same.
+        ("AE", "VATEX-FR-AE"),
+        ("K", "VATEX-FR-CGI262TER"),
+    ] {
+        assert_eq!(refused(category, code), [""; 3], "{category} {code}");
+    }
+}
+
+/// An intra-community supply has a date (BR-IC-11). That VAT is due at the delivery, says a code, is none.
+#[test]
+fn an_intra_community_supply_has_a_date() {
+    let mut doc = example("bis-intra-community");
+    doc["delivery"].as_object_mut().unwrap().remove("date");
+    doc.as_object_mut().unwrap().remove("billing_period");
+    assert_eq!(paths(&doc), ["delivery.date"]);
+    doc["tax_point_date_code"] = json!("35");
+    assert_eq!(paths(&doc), ["delivery.date"]);
+    for period in [json!({ "start_date": "2026-11-01" }), json!({ "end_date": "2026-11-30" })] {
+        doc["billing_period"] = period;
+        assert_eq!(problems(&doc), []);
+    }
+    // Also where only a charge is in the category.
+    let mut doc = example("bis-billing-3");
+    doc.as_object_mut().unwrap().remove("delivery");
+    assert_eq!(problems(&doc), []);
+    doc["charges"] = json!([{ "amount": "1", "reason": "Freight", "vat": { "category": "K" } }]);
+    assert_eq!(paths(&doc), ["delivery.date"]);
+}
+
+/// What the buyer issues instead of the seller goes out in the buyer's name: with `self_billing`, which XRechnung and
+/// NLCIUS do not have.
+#[test]
+fn a_type_code_of_self_billing_needs_self_billing() {
+    for (name, instead) in [
+        ("bis-billing-3", ""),
+        ("xrechnung", " in bis-billing-3, which has such documents"),
+        ("nlcius", " in bis-billing-3, which has such documents"),
+    ] {
+        let mut doc = example(name);
+        for code in ["389", "471", "473", "500", "501", "527", "261", "502"] {
+            doc["type_code"] = json!(code);
+            let message = format!("type_code {code} is of a document that the buyer issues: use self_billing{instead}");
+            assert_eq!(problems(&doc), [("type_code".to_string(), message)], "{name}");
+        }
+        for code in ["380", "384", "472"] {
+            doc["type_code"] = json!(code);
+            assert_eq!(problems(&doc), [], "{name} {code}");
+        }
+    }
+    let mut doc = example("bis-self-billing");
+    let xml = prepare(&doc).unwrap().xml;
+    doc["type_code"] = json!("389");
+    assert_eq!(prepare(&doc).unwrap().xml, xml);
+}
+
+/// VAT is asked for in both currencies, or taken back in both.
+#[test]
+fn the_vat_in_another_currency_has_the_sign_of_the_documents() {
+    for name in EN16931 {
+        let mut doc = example(name);
+        doc["currency"] = json!("USD");
+        let mut check = |vat: &str, refused: bool| {
+            doc["vat_accounting"] = json!({ "currency": "EUR", "vat_total": vat });
+            let expected = if refused { vec!["vat_accounting.vat_total"] } else { vec![] };
+            assert_eq!(paths(&doc), expected, "{name}: {vat} of {}", doc["lines"][0]["quantity"]);
+            doc["lines"].as_array_mut().unwrap().iter_mut().for_each(|line| {
+                let quantity = line["quantity"].as_str().unwrap();
+                let turned = quantity.strip_prefix('-').map_or(format!("-{quantity}"), str::to_string);
+                line["quantity"] = json!(turned);
+            });
+        };
+        // (Each on the invoice, then on the same one turned around.)
+        for (vat, invoice, turned) in [("150.00", false, true), ("-150.00", true, false), ("0", false, false)] {
+            check(vat, invoice);
+            check(vat, turned);
+        }
+    }
+}
+
+/// A scheme says nothing without its identifier: UBL has it nowhere.
+#[test]
+fn the_scheme_of_a_payees_registration_needs_the_registration() {
+    let mut doc = example("bis-intra-community");
+    doc["payee"]["legal_registration_scheme"] = json!("0208");
+    assert_eq!(problems(&doc), []);
+    doc["payee"].as_object_mut().unwrap().remove("legal_registration_id");
+    let message = "payee.legal_registration_scheme needs legal_registration_id";
+    assert_eq!(problems(&doc), [("payee.legal_registration_scheme".to_string(), message.to_string())]);
+}
+
+/// Each group that a client states is one of ours, with our rate too where the category is one group whatever its rate.
+#[test]
+fn a_stated_vat_breakdown_is_ours_group_by_group() {
+    let mut doc = example("bis-intra-community");
+    let taxable = prepare(&doc).unwrap().totals.vat_breakdown.unwrap()[0].taxable_amount.0.to_string();
+    let group = |rate: Value| json!({ "category": "K", "rate": rate, "taxable_amount": taxable, "tax_amount": "0.00" });
+    let mut refused = |groups: Value| {
+        doc["totals"] = json!({ "vat_breakdown": groups });
+        match prepare(&doc) {
+            Err(Refusal::Invalid(p)) => p.into_iter().map(|p| (p.path, p.expected)).collect::<Vec<_>>(),
+            other => other.map(|_| vec![]).unwrap(),
+        }
+    };
+    for right in [json!("0"), json!("0.00"), json!(null)] {
+        assert_eq!(refused(json!([group(right)])), []);
+    }
+    let rate = ("totals.vat_breakdown[0].rate".to_string(), Some("0".to_string()));
+    assert_eq!(refused(json!([group(json!("21"))])), [rate]);
+    let twice = ("totals.vat_breakdown[1]".to_string(), None);
+    assert_eq!(refused(json!([group(json!("0")), group(json!(null))])), [twice]);
+    // PINT AE writes no rate for what is exempt, and 0 is none.
+    let mut doc = example("standard-invoice");
+    let mut exempt = doc["lines"][0].clone();
+    exempt["vat"] = json!({ "category": "E", "exemption_reason_code": "DL8.46.2" });
+    doc["lines"].as_array_mut().unwrap().push(exempt);
+    for (rate, expected) in
+        [(json!(null), vec![]), (json!("0"), vec![]), (json!("5"), vec!["totals.vat_breakdown[1].rate"])]
+    {
+        doc["totals"] = json!({ "vat_breakdown": [
+            { "category": "S", "rate": "5", "taxable_amount": "1000.00", "tax_amount": "50.00" },
+            { "category": "E", "rate": rate, "taxable_amount": "1000.00", "tax_amount": "0.00" },
+        ] });
+        assert_eq!(paths(&doc), expected);
     }
 }
 

@@ -98,26 +98,35 @@ pub fn foreign(doc: &Document) -> Vec<Problem> {
 /// VATEX code and words of a reason why no VAT is charged (BT-121, BT-120).
 pub type Reason<'a> = (Option<&'a str>, Option<&'a str>);
 
+/// What a category itself says of why there is no VAT (BR-AE-10, BR-IC-10, BR-G-10, BR-O-10): the code, which the VATEX
+/// list has for this category only, and the words of those rules.
+const OWN_REASONS: [(Category, &str, &str); 4] = [
+    (Category::AE, "VATEX-EU-AE", "Reverse charge"),
+    (Category::K, "VATEX-EU-IC", "Intra-community supply"),
+    (Category::G, "VATEX-EU-G", "Export outside the EU"),
+    (Category::O, "VATEX-EU-O", "Not subject to VAT"),
+];
+
 /// The reasons that belong into the VAT breakdown, by category.
 pub fn reasons(doc: &Document) -> HashMap<Category, Reason<'_>> {
     let mut found = HashMap::new();
     for (.., vat) in vats(doc) {
         if let Some(reason) = given(vat) {
-            found.entry(vat.category).or_insert(reason);
+            let one = found.entry(vat.category).or_insert(reason);
+            *one = as_one(*one, reason).unwrap_or(*one);
         }
     }
-    // What the category itself says (BR-AE-10, BR-IC-10, BR-G-10, BR-O-10): as a code, which every language reads, or
-    // in the words of those rules where the codes are not recommended (NLCIUS, BR-NL-35).
-    for (category, code, words) in [
-        (Category::AE, "VATEX-EU-AE", "Reverse charge"),
-        (Category::K, "VATEX-EU-IC", "Intra-community supply"),
-        (Category::G, "VATEX-EU-G", "Export outside the EU"),
-        (Category::O, "VATEX-EU-O", "Not subject to VAT"),
-    ] {
+    // As a code, which every language reads, or in words where the codes are not recommended (NLCIUS, BR-NL-35).
+    for (category, code, words) in OWN_REASONS {
         let implied = if doc.specification.name == "nlcius" { (None, Some(words)) } else { (Some(code), None) };
         found.entry(category).or_insert(implied);
     }
     found
+}
+
+/// Two reasons of a category, when they are one: the same, or the same code once with words and once without.
+fn as_one<'a>(a: Reason<'a>, b: Reason<'a>) -> Option<Reason<'a>> {
+    (a.0 == b.0 && (a.1 == b.1 || a.1.is_none() || b.1.is_none())).then_some((a.0, a.1.or(b.1)))
 }
 
 /// The reason that a line, an allowance or a charge gives.
@@ -127,11 +136,21 @@ pub fn given(vat: &Vat) -> Option<Reason<'_>> {
     (reason != (None, None)).then_some(reason)
 }
 
+/// The codes of UNCL 1001 for what the buyer issues instead of the seller (the EU's code lists for EN 16931, v18).
+const SELF_BILLED: [&str; 8] = ["261", "389", "471", "473", "500", "501", "502", "527"];
+
 /// What the UBL of an EN 16931 document needs and neither the schema nor the official rules say at the field.
 pub fn check(doc: &Document, p: &mut Vec<Problem>) {
     let name = doc.specification.name;
     if doc.self_billing && !doc.specification.has(true) {
         p.push(Problem::new("self_billing", "json-value", format!("{name} has no self-billing document")));
+    }
+    // It would go out in the seller's name.
+    let code = doc.type_code.as_ref().map(Text::as_str).filter(|c| SELF_BILLED.contains(c));
+    if let Some(code) = code.filter(|_| !doc.self_billing) {
+        let instead = if doc.specification.has(true) { "" } else { " in bis-billing-3, which has such documents" };
+        let message = format!("{code} is of a document that the buyer issues: use self_billing{instead}");
+        p.push(Problem::new("type_code", "json-value", message));
     }
     if doc.kind == Kind::CreditNote && doc.due_date.is_some() && doc.payment_means.is_empty() {
         let message = "needs payment_means (UBL carries the due date of a credit note there)";
@@ -149,6 +168,17 @@ pub fn check(doc: &Document, p: &mut Vec<Problem>) {
     if doc.tax_representative.as_ref().is_some_and(|r| r.vat_id.is_none() && r.trn.is_none()) {
         p.push(Problem::new("tax_representative.vat_id", "json-schema", "is required"));
     }
+    let payee = doc.payee.as_ref();
+    if payee.is_some_and(|p| p.legal_registration_scheme.is_some() && p.legal_registration_id.is_none()) {
+        p.push(Problem::new("payee.legal_registration_scheme", "json-schema", "needs legal_registration_id"));
+    }
+    // The published BR-IC-11 is content with the VAT point code (BT-8), which UBL has in the period.
+    let dated = doc.delivery.as_ref().is_some_and(|d| d.date.is_some())
+        || doc.billing_period.as_ref().is_some_and(|b| b.start_date.is_some() || b.end_date.is_some());
+    if !dated && vats(doc).any(|(.., v)| v.category == Category::K) {
+        let message = "is required for category K, or a billing_period (EN 16931 BR-IC-11)";
+        p.push(Problem::new("delivery.date", "json-schema", message));
+    }
     // One breakdown, and so one reason, for all of a category (BR-E-01, BR-AE-01, ...).
     let mut reasons: HashMap<Category, Reason<'_>> = HashMap::new();
     let mut exempt = None;
@@ -164,15 +194,29 @@ pub fn check(doc: &Document, p: &mut Vec<Problem>) {
             exempt.get_or_insert((list, i));
         }
         let Some(reason) = given(vat) else { continue };
-        let field = if reason.0.is_some() { "exemption_reason_code" } else { "exemption_reason" };
+        let field = |code: bool| if code { "exemption_reason_code" } else { "exemption_reason" };
         if matches!(category, Category::S | Category::Z | Category::L | Category::M) {
-            say(field, format!("is not for category {} (only for E, AE, K, G and O)", category.code()));
-        } else if *reasons.entry(category).or_insert(reason) != reason {
-            let code = category.code();
-            say(
-                field,
-                format!("is another reason than the first one of category {code}: {name} has one for all of it"),
-            );
+            let message = format!("is not for category {} (only for E, AE, K, G and O)", category.code());
+            say(field(reason.0.is_some()), message);
+            continue;
+        }
+        // (The codes of a country pass: they say more of the same. The published rules take small letters too.)
+        let eu = reason.0.map(str::to_ascii_uppercase).filter(|code| code.starts_with("VATEX-EU-"));
+        let another = |code| OWN_REASONS.iter().find(|(of, own, _)| (*of == category) != (*own == code));
+        if let Some((of, own, _)) = eu.as_deref().and_then(another) {
+            let (category, of) = (category.code(), of.code());
+            say(field(true), format!("does not go with category {category}: {own} is the one of category {of}"));
+        }
+        let one = reasons.entry(category).or_insert(reason);
+        match as_one(*one, reason) {
+            Some(both) => *one = both,
+            None => {
+                let message = format!(
+                    "is another reason than the first one of category {}: {name} has one for all of it",
+                    category.code()
+                );
+                say(field(reason.0.is_some() && reason.0 != one.0), message);
+            }
         }
     }
     if let Some((list, i)) = exempt.filter(|_| !reasons.contains_key(&Category::E)) {

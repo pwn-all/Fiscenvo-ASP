@@ -174,6 +174,13 @@ fn every_example_validates_against_its_schema() {
     assert!(v.check("/components/schemas/Document", &json!({ "id": "not an id" })).is_err());
     let json_body = "/components/requestBodies/Document/content/application~1json/schema";
     assert!(v.check(json_body, &json!({ "kind": "invoice", "unknown": true })).is_err());
+    // A delivery that release 2.1 has queued goes out as it is, also after the upgrade.
+    let data = json!({ "id": "0d8c5e7a-1b2c-4d3e-8f9a-0b1c2d3e4f5a", "sender": SELLER, "receiver": BUYER });
+    let mut event = json!({ "id": "9a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d", "type": "document.received",
+                            "created_at": "2026-12-16T10:00:04.512345Z", "data": data });
+    assert_eq!(v.check("/components/schemas/DocumentReceivedEvent", &event), Ok(()));
+    event["data"]["amount_due"] = json!(1050);
+    assert!(v.check("/components/schemas/DocumentReceivedEvent", &event).is_err(), "what is there has its type");
     // Partner schemas accept explicit `null` for optional fields that handlers treat as omitted.
     assert!(v.check("/components/schemas/NewKey", &json!({ "scopes": null, "label": null })).is_ok());
     assert!(v.check("/components/schemas/Rotation", &json!({ "grace_seconds": null })).is_ok());
@@ -523,7 +530,8 @@ async fn real_answers_and_webhooks_match_the_document() {
     json_doc["totals"]["amount_due"] = json!("1050.00");
     let (code, v) = a.call(&env, M::POST, "/v1/validate", Some(&ka), Body::Json(json_doc)).await;
     assert_eq!((code, &v["valid"], v["ubl"].is_string()), (200, &json!(true), true), "{v}");
-    let (code, v) = a.call(&env, M::POST, "/v1/validate?on=2027-02-22", Some(&ka), xml(invoice(5))).await;
+    let on = format!("/v1/validate?on={}", time::OffsetDateTime::now_utc().date() + time::Duration::days(60));
+    let (code, v) = a.call(&env, M::POST, &on, Some(&ka), xml(invoice(5))).await;
     assert_eq!((code, &v["valid"]), (200, &json!(true)), "{v}");
     assert_eq!(a.call(&env, M::POST, "/v1/validate?on=soon", Some(&ka), xml(invoice(5))).await.0, 400);
     let legacy = xml(fixture("credit-note-legacy-only-1.0.4.xml"));

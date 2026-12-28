@@ -78,6 +78,8 @@ pub fn check(version: &str, ubl: &Ubl, doc: &Document) -> Vec<Violation> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
 
     const INVOICE: &str = include_str!("../tests/fixtures/invoice.xml");
@@ -195,7 +197,25 @@ mod tests {
                 &format!("<DocumentCurrencyCode xmlns=\"{}\">XYZ<", crate::ubl::CBC),
             )
             .replace("</cbc:DocumentCurrencyCode>", "</DocumentCurrencyCode>");
+        // The registration number in a group of its own, and beside it a tax number that is right.
+        let register = |name: &str, number: &str, type_: &str| {
+            let start = INVOICE.find(&format!("<cbc:RegistrationName>{name}")).unwrap();
+            let own = "</cac:PartyLegalEntity>\n      <cac:PartyLegalEntity>\n        <cbc:CompanyID";
+            let (before, after) = INVOICE.split_at(start);
+            let end = after.find(&format!(">{number}<")).unwrap();
+            let split = format!("{}{own}{type_}{}", &after[..after.find("<cbc:CompanyID").unwrap()], &after[end..]);
+            let tin = "<cac:PartyTaxScheme><cbc:CompanyID>1001234567</cbc:CompanyID><cac:TaxScheme><cbc:ID>TIN</cbc:ID>\
+                       </cac:TaxScheme></cac:PartyTaxScheme><cac:PartyLegalEntity>";
+            format!("{before}{split}").replacen("<cac:PartyLegalEntity>", tin, 1)
+        };
+        let buyers = |type_: &str| register("Oasis Retail LLC", "CN-998877", type_);
+        // (Where the buyer has no TIN of its own.)
+        let deemed = buyers(" schemeAgencyID=\"X\"").replace(">1007654321<", ">9900000097<");
+        let sellers = |type_: &str| register("Falcon Trading L.L.C", "1234567", type_);
+        const FULL: &str = include_str!("../tests/pint_corpus/full-invoice.xml");
+        let numbers = FULL.replacen(">100123456700003<", ">100123456700004<", 1).replace("555500003<", "555500004<");
         const PARTY: &str = "/Invoice/cac:AccountingSupplierParty/cac:Party";
+        const BUYER: &str = "/Invoice/cac:AccountingCustomerParty/cac:Party";
         const LINE: &str = "/Invoice/cac:InvoiceLine";
         for (xml, rule, xpath, line) in [
             (total, "ibr-co-15", "/Invoice/cac:LegalMonetaryTotal/cbc:TaxInclusiveAmount".to_string(), 71),
@@ -212,6 +232,18 @@ mod tests {
             (zero.clone(), "ibr-165-ae", format!("{LINE}/cac:ItemPriceExtension/cac:TaxTotal/cbc:TaxAmount"), 95),
             (zero, "aligned-ibrp-z-09", "/Invoice/cac:TaxTotal/cac:TaxSubtotal/cbc:TaxAmount".into(), 64),
             (own_names, "ibr-cl-04", "/Invoice/DocumentCurrencyCode".into(), 12),
+            // Not the first group of its name, but the one with the number.
+            (buyers(""), "ibr-180-ae", format!("{BUYER}/cac:PartyLegalEntity[2]/cbc:CompanyID"), 54),
+            (deemed, "ibr-183-ae", format!("{BUYER}/cac:PartyLegalEntity[2]/cbc:CompanyID"), 54),
+            (sellers(""), "ibr-181-ae", format!("{PARTY}/cac:PartyLegalEntity[2]/cbc:CompanyID"), 33),
+            (
+                sellers(" schemeAgencyID=\"X\""),
+                "ibr-173-ae",
+                format!("{PARTY}/cac:PartyLegalEntity[2]/cbc:CompanyID"),
+                33,
+            ),
+            // Two numbers are wrong: the seller's comes before that of the tax representative.
+            (numbers, "ibr-132-ae", format!("{PARTY}/cac:PartyTaxScheme/cbc:CompanyID"), 48),
         ] {
             let page = format!("https://docs.peppol.eu/poac/ae/v1.0.5/pint-ae/trn-invoice/rule/{rule}/");
             assert_eq!(found("1.0.5", &xml, rule), (xpath, line, page), "{rule}");
@@ -220,6 +252,42 @@ mod tests {
         let credit = CREDIT_NOTE_LEGACY_ONLY.replace("billing", "selfbilling");
         let page = "https://docs.peppol.eu/poac/ae/pint-ae-sb/trn-creditnote/rule/ibr-cl-01/";
         assert_eq!(found("1.0.4", &credit, "ibr-cl-01").2, page);
+    }
+
+    /// What a sentence says to write is accepted then: the margin scheme has no category for an allowance or charge of
+    /// the document, and self-billing has an identifier of its own.
+    #[test]
+    fn a_sentence_leads_out_of_the_mistake() {
+        let said = |version: &str, xml: &str| -> BTreeMap<String, String> {
+            let (u, d) = crate::ubl::parse(xml).unwrap_or_else(|v| panic!("{v:?}"));
+            check(version, &u, &d).into_iter().map(|v| (v.rule, v.message)).collect()
+        };
+        let margin = INVOICE_104
+            .replace("00000000</cbc:ProfileExecutionID>", "00100000</cbc:ProfileExecutionID>")
+            .replace("<cbc:ID>S<", "<cbc:ID>N<")
+            .replace(">50.00<", ">0<")
+            .replace(">1050.00<", ">1000.00<");
+        for version in BOTH {
+            assert_eq!(said(version, &margin), BTreeMap::new(), "without them");
+            for (charge, rule) in [("false", "ibr-115-ae"), ("true", "ibr-114-ae")] {
+                for (category, rule) in [("N", rule), ("S", "ibr-116-ae")] {
+                    let adjustment = format!(
+                        "<cac:AllowanceCharge><cbc:ChargeIndicator>{charge}</cbc:ChargeIndicator>\
+                         <cbc:AllowanceChargeReason>x</cbc:AllowanceChargeReason>\
+                         <cbc:Amount currencyID=\"AED\">0</cbc:Amount>\
+                         <cac:TaxCategory><cbc:ID>{category}</cbc:ID><cbc:Percent>5</cbc:Percent>\
+                         <cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:TaxCategory>\
+                         </cac:AllowanceCharge><cac:TaxTotal>"
+                    );
+                    let found = said(version, &margin.replacen("<cac:TaxTotal>", &adjustment, 1));
+                    let message = &found[rule];
+                    assert!(message.contains("put it into the price of the line"), "{version} {category}: {message}");
+                }
+            }
+            let any = INVOICE_104.replace("billing-1@ae-1<", "billing-1@ae-1*<");
+            let message = &said(version, &any)["ibr-sr-63"];
+            assert!(message.contains(crate::ubl::BILLING) && message.contains(crate::ubl::SELF_BILLING), "{message}");
+        }
     }
 
     /// The 1.0.4 artefacts never check a credit note's VAT breakdown against its VAT total (EN 16931 does), so

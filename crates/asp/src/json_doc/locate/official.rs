@@ -14,10 +14,11 @@ const IDENTIFIERS: &[&str] = &[
     "buyer.legal_registration",
     "payee.legal_registration_id",
 ];
+/// (Left out: a good one with a line would be the reason of the whole category, and hide a wrong one after it.)
 const REASONS: &[&str] = &[
-    "lines[].vat.exemption_reason_code",
-    "allowances[].vat.exemption_reason_code",
-    "charges[].vat.exemption_reason_code",
+    "-lines[].vat.exemption_reason_code",
+    "-allowances[].vat.exemption_reason_code",
+    "-charges[].vat.exemption_reason_code",
 ];
 const RATES: &[&str] = &["lines[].vat.rate", "allowances[].vat.rate", "charges[].vat.rate"];
 const LINE_RATE: &[&str] = &["lines[].vat.rate"];
@@ -25,14 +26,14 @@ const ALLOWANCE_RATE: &[&str] = &["allowances[].vat.rate"];
 const CHARGE_RATE: &[&str] = &["charges[].vat.rate"];
 const SELLER_VAT_ID: &[&str] = &["seller.vat_id"];
 
-/// Rules → the fields they may concern, as in `CANDIDATES`. With `-` before it: the rule wants the field left out.
+/// Rules → the fields they may concern, as in `CANDIDATES`. With `-` before it a field is put out of the way by leaving
+/// it out, as the rule wants it, and not by a good value.
 pub const CANDIDATES: &[(&str, &[&str])] = &[
     // Header and references.
     ("BR-CL-01 PEPPOL-EN16931-P0100 PEPPOL-EN16931-P0101 PEPPOL-EN16931-P0112 BR-NL-7 BR-NL-8", &["type_code"]),
     ("BR-CL-04", &["currency"]),
     ("BR-CL-03 PEPPOL-EN16931-CL007", &["currency", "vat_accounting.currency"]),
     ("BR-CL-05 BR-CO-15 PEPPOL-EN16931-R005", &["vat_accounting.currency"]),
-    ("PEPPOL-EN16931-R055", &["vat_accounting.vat_total"]),
     ("BR-CO-03 BR-CL-06 PEPPOL-EN16931-CL006", &["tax_point_date_code"]),
     ("BR-CL-07", &["invoiced_object.scheme"]),
     ("BR-CL-08", &["note"]),
@@ -94,7 +95,6 @@ pub const CANDIDATES: &[(&str, &[&str])] = &[
     ("DE-R-006 BR-DE-6", &["seller.contact.telephone"]),
     ("DE-R-007 BR-DE-7", &["seller.contact.email"]),
     // Delivery and payment.
-    ("BR-IC-11", &["delivery.date"]),
     ("BR-IC-12", &["delivery.address"]),
     ("DE-R-010 BR-DE-10", &["delivery.address.city"]),
     ("DE-R-011 BR-DE-11", &["delivery.address.postal_code"]),
@@ -102,7 +102,9 @@ pub const CANDIDATES: &[(&str, &[&str])] = &[
     ("DE-R-001 BR-DE-1 NL-R-007 BR-NL-11", &["payment_means"]),
     ("BR-CL-16 UBL-SR-47 DK-R-005 NL-R-008 BR-NL-12", &["payment_means[].code"]),
     ("UBL-SR-46", &["payment_means[].name"]),
-    ("UBL-SR-44 DK-R-008 DK-R-009 DK-R-010 DK-R-011", &["payment_means[].payment_id"]),
+    ("UBL-SR-44 DK-R-009 DK-R-011", &["payment_means[].payment_id"]),
+    // The reference and the account at once: either may be the wrong one, or both.
+    ("DK-R-008 DK-R-010", &["payment_means[]"]),
     ("BR-61 DE-R-023-1 BR-DE-23-a DK-R-006 IS-R-006 IS-R-007", &["payment_means[].account"]),
     ("UBL-SR-54 DE-R-024-1 BR-DE-24-a", &["payment_means[].card"]),
     ("UBL-SR-55 PEPPOL-EN16931-R061 DE-R-025-1 BR-DE-25-a DK-R-007", &["payment_means[].mandate"]),
@@ -136,8 +138,7 @@ pub const CANDIDATES: &[(&str, &[&str])] = &[
     ("BR-O-11 BR-O-12", &["lines[].vat.category"]),
     ("BR-O-13", &["allowances[].vat.category"]),
     ("BR-O-14", &["charges[].vat.category"]),
-    ("BR-CL-22 PEPPOL-EN16931-P0104 PEPPOL-EN16931-P0105 PEPPOL-EN16931-P0106 PEPPOL-EN16931-P0107", REASONS),
-    ("PEPPOL-EN16931-P0108 PEPPOL-EN16931-P0109 PEPPOL-EN16931-P0110 PEPPOL-EN16931-P0111", REASONS),
+    ("BR-CL-22", REASONS),
     // Lines.
     ("DK-R-016", &["lines"]),
     ("BR-30", &["lines[].period"]),

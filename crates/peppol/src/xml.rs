@@ -105,19 +105,25 @@ fn is_xml_char(c: char) -> bool {
     matches!(c, '\u{9}' | '\u{A}' | '\u{D}' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}')
 }
 
-fn check_chars(s: &str) -> Result<(), XmlError> {
-    match s.chars().find(|c| !is_xml_char(*c)) {
-        Some(c) => err(format!("character U+{:04X} is not allowed", c as u32)),
+/// `at`: where `s` is in the source; it moves to a character that is not allowed.
+fn check_chars(s: &str, at: &mut usize) -> Result<(), XmlError> {
+    match s.char_indices().find(|(_, c)| !is_xml_char(*c)) {
+        Some((i, c)) => {
+            *at += i;
+            err(format!("character U+{:04X} is not allowed", c as u32))
+        }
         None => Ok(()),
     }
 }
 
 /// Resolves `&name;` and `&#…;` in a raw attribute value or text run; in attribute values literal whitespace
-/// becomes a space (character references keep the character they name).
-fn unescape(raw: &str, attribute: bool) -> Result<String, XmlError> {
+/// becomes a space (character references keep the character they name). `at`: where `raw` is in the source; it moves on
+/// with the reading.
+fn unescape(raw: &str, attribute: bool, at: &mut usize) -> Result<String, XmlError> {
     let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
+    let (mut rest, begins) = (raw, *at);
     while let Some(i) = rest.find(['&', '\t', '\n', '<']) {
+        *at = begins + raw.len() - rest.len() + i;
         out.push_str(&rest[..i]);
         let c = rest.as_bytes()[i];
         match c {
@@ -264,8 +270,10 @@ impl Document {
                     for a in attrs_iter {
                         let a = a.map_err(|e| capped(e.to_string()))?;
                         let key = a.key.as_ref();
-                        check_chars(&a.value)?;
-                        let value = unescape(&a.value, true)?;
+                        *at = source.substr_range(&a.value).map_or(start, |r| r.start);
+                        check_chars(&a.value, at)?;
+                        let value = unescape(&a.value, true, at)?;
+                        *at = start;
                         if key == "xmlns" {
                             if value == XML_NS || value == XMLNS_NS {
                                 return err("reserved namespace bound as default");
@@ -351,7 +359,7 @@ impl Document {
                     set_end(&mut nodes, id, reader.buffer_position() as usize + offset);
                 }
                 Event::Text(t) => {
-                    check_chars(&t)?;
+                    check_chars(&t, at)?;
                     if t.contains('&') {
                         return err("stray '&'");
                     }
@@ -362,7 +370,8 @@ impl Document {
                     text(&mut nodes, &stack, c.encode_utf8(&mut [0; 4]), root.is_some(), max_nodes)?;
                 }
                 Event::CData(t) => {
-                    check_chars(&t)?;
+                    *at += "<![CDATA[".len();
+                    check_chars(&t, at)?;
                     if stack.is_empty() {
                         return err("CDATA outside the root element");
                     }
@@ -371,7 +380,8 @@ impl Document {
                 // Checked and dropped: nothing reads comments (canonicalisation leaves them out), so a flood of them
                 // builds no nodes, and the text on either side is one run, as canonicalisation writes it.
                 Event::Comment(c) => {
-                    check_chars(&c)?;
+                    *at += "<!--".len();
+                    check_chars(&c, at)?;
                     seen_markup = true;
                 }
                 Event::Eof => break,
@@ -692,6 +702,26 @@ mod tests {
         }
         let deep = "<a>".repeat(MAX_DEPTH + 1) + &"</a>".repeat(MAX_DEPTH + 1);
         assert!(Document::parse(&deep).is_err());
+    }
+
+    /// An error in a value or a text is on its own line, however many lines the tag or the text has; one of the tag
+    /// itself on the first of it.
+    #[test]
+    fn an_error_names_its_line() {
+        for (xml, line) in [
+            ("<r\n a='1'\n b='x\n&y;'/>", 4),
+            ("<r\n a='1'\n b='x\n&#1;\n&#2;'/>", 4),
+            ("<r\n a='1'\n b='x\n\u{1}'/>", 4),
+            ("<r\n a='1'\n b='\n<'/>", 4),
+            ("\u{FEFF}\r\n<r>\r\n<s>a\r\nb\r\nc\u{1}</s></r>", 5),
+            ("<r>\n<![CDATA[\na\n\u{1}]]></r>", 4),
+            ("<r>\n<!--\na\n\u{1}--></r>", 4),
+            ("<r>\na\nb &x;\n</r>", 3),
+            ("<r>\n<s\n a='1\n2'\n a='2'/></r>", 2),
+            ("<r>\n<s\n a='1\n2'\n p:b='2'/></r>", 2),
+        ] {
+            assert_eq!(Document::parse(xml).unwrap_err().1, Some(line), "{xml:?}");
+        }
     }
 
     #[test]

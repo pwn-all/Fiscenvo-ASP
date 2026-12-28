@@ -129,7 +129,10 @@ pub(crate) fn place_fields(doc: &Document, found: Vec<Violation>) -> Vec<Violati
         let steps = match rule {
             "asp-ibt-034" => "AccountingSupplierParty/Party/EndpointID",
             "asp-ibt-049" => "AccountingCustomerParty/Party/EndpointID",
-            "asp-btae-20" => "DocumentCurrencyCode",
+            "asp-btae-20" => {
+                let reference = aed_totals(doc).next();
+                return Some(reference.map_or(doc.root, |r| deepest(doc, r, "DocumentDescription")));
+            }
             "asp-om-uuid" => "UUID",
             "asp-process" => "ProfileID",
             "asp-issue-date" => "IssueDate",
@@ -139,6 +142,13 @@ pub(crate) fn place_fields(doc: &Document, found: Vec<Violation>) -> Vec<Violati
         Some(deepest(doc, doc.root, steps))
     };
     place(doc, found.into_iter().map(|v| (field(&v.rule), v)).collect())
+}
+
+/// The references that say the total with VAT in AED (BTAE-20), by the exact, untrimmed code of ibr-175-ae.
+fn aed_totals(doc: &Document) -> impl Iterator<Item = NodeId> + '_ {
+    let code = |adr: &NodeId| doc.child(*adr, CBC, "DocumentTypeCode");
+    doc.children_named(doc.root, CAC, "AdditionalDocumentReference")
+        .filter(move |adr| code(adr).is_some_and(|c| doc.text(c) == "aedtotal-incl-vat"))
 }
 
 /// The element that `steps` lead to from `from`: names with `/` between them, `a|b` for either, `..` for the parent.
@@ -486,16 +496,9 @@ pub fn parse(xml: &str) -> Result<(Ubl, Document), Vec<Violation>> {
     let tax_exclusive = lm("TaxExclusiveAmount");
     let tax_inclusive = lm("TaxInclusiveAmount");
     let payable = lm("PayableAmount");
-    let mut aed_total_incl_vat = None;
-    for adr in doc.children_named(root, CAC, "AdditionalDocumentReference") {
-        // Match the exact PINT rule (ibr-175-ae): exact untrimmed DocumentTypeCode and a valid decimal amount.
-        if doc.child(adr, CBC, "DocumentTypeCode").is_some_and(|c| doc.text(c) == "aedtotal-incl-vat")
-            && let Some(desc) = text(&doc, adr, CBC, "DocumentDescription")
-            && shape::decimal(&desc).is_some()
-        {
-            aed_total_incl_vat = aed_total_incl_vat.or(Some(desc));
-        }
-    }
+    let aed_total_incl_vat = aed_totals(&doc)
+        .filter_map(|adr| text(&doc, adr, CBC, "DocumentDescription"))
+        .find(|description| shape::decimal(description).is_some());
     let ubl = Ubl {
         kind,
         customization_id,
@@ -653,6 +656,13 @@ mod tests {
                 85,
             ),
             ("\n<a:Order xmlns:a=\"urn:a\"/>".into(), "asp-root", "/a:Order", 2),
+            // What is missing is not the fault of what follows it.
+            (
+                INVOICE.replacen("  <cac:InvoiceLine>\n    <cbc:ID>1</cbc:ID>\n", "  <cac:InvoiceLine>\n", 1),
+                "asp-ubl",
+                "/Invoice/cac:InvoiceLine",
+                74,
+            ),
         ] {
             let v = parse(&xml).unwrap_err().remove(0);
             assert_eq!((&*v.rule, v.xpath.as_deref(), v.line), (rule, Some(xpath), Some(line)), "{v:?}");
@@ -678,7 +688,7 @@ mod tests {
         for (rule, xpath) in [
             ("asp-ibt-034", Some("/Invoice/cac:AccountingSupplierParty/cac:Party/cbc:EndpointID")),
             ("asp-ibt-049", Some("/Invoice/cac:AccountingCustomerParty/cac:Party/cbc:EndpointID")),
-            ("asp-btae-20", Some("/Invoice/cbc:DocumentCurrencyCode")),
+            ("asp-btae-20", Some("/Invoice")),
             ("asp-om-uuid", Some("/Invoice/cbc:UUID")),
             ("asp-process", Some("/Invoice/cbc:ProfileID")),
             ("asp-issue-date", Some("/Invoice/cbc:IssueDate")),
@@ -686,6 +696,18 @@ mod tests {
             ("asp-sbdh-sender", None),
         ] {
             assert_eq!(place_fields(&doc, vec![fatal(rule, "")])[0].xpath.as_deref(), xpath, "{rule}");
+        }
+        // The total in AED: where it is wrong, where it is missing, or that nothing says it at all.
+        const TOTAL: &str = "<cbc:DocumentDescription>3856.13</cbc:DocumentDescription>";
+        const REFERENCE: &str = "/Invoice/cac:AdditionalDocumentReference";
+        for (xml, xpath, line) in [
+            (USD.replace(TOTAL, &TOTAL.replace("3856", "3,856")), &*format!("{REFERENCE}/cbc:DocumentDescription"), 18),
+            (USD.replace(TOTAL, ""), REFERENCE, 15),
+            (USD.replace("aedtotal-incl-vat", "other"), "/Invoice", 2),
+        ] {
+            let (u, doc) = parse(&xml).unwrap();
+            let v = place_fields(&doc, vec![submission_endpoints(&u).unwrap_err()]).remove(0);
+            assert_eq!((&*v.rule, v.xpath.as_deref(), v.line), ("asp-btae-20", Some(xpath), Some(line)));
         }
         // However long the document's own names are.
         let long = "n".repeat(5000);

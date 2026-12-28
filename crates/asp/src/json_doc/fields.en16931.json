@@ -112,7 +112,7 @@
       "percent": "1",
       "reason": "Discount",
       "reason_code": "95",
-      "vat": { "category": "S", "rate": "19", "exemption_reason_code": "VATEX-EU-132", "exemption_reason": "Medical care" }
+      "vat": { "category": "S", "rate": "25", "exemption_reason_code": "VATEX-EU-132", "exemption_reason": "Medical care" }
     }
   ],
   "charges": [
@@ -120,9 +120,9 @@
       "amount": "20.00",
       "base_amount": "2000.00",
       "percent": "1",
-      "reason": "Freight",
+      "reason": "3301#Freight",
       "reason_code": "FC",
-      "vat": { "category": "S", "rate": "19", "exemption_reason_code": "VATEX-EU-132", "exemption_reason": "Medical care" }
+      "vat": { "category": "S", "rate": "25", "exemption_reason_code": "VATEX-EU-132", "exemption_reason": "Medical care" }
     }
   ],
   "paid_amount": "0.00",
@@ -141,7 +141,7 @@
       "period": { "start_date": "2026-12-01", "end_date": "2026-12-31" },
       "order_line_reference": "3",
       "allowances": [{ "amount": "0.00", "base_amount": "1000.00", "percent": "0", "reason": "Discount", "reason_code": "95" }],
-      "charges": [{ "amount": "0.00", "base_amount": "1000.00", "percent": "0", "reason": "Handling", "reason_code": "ABK" }],
+      "charges": [{ "amount": "0.00", "base_amount": "1000.00", "percent": "0", "reason": "3301#Handling", "reason_code": "ABK" }],
       "item": {
         "name": "Installation service",
         "description": "Installation of a heat pump",
@@ -152,7 +152,7 @@
         "classifications": [{ "code": "45331000", "list_id": "STI", "list_version": "2008" }],
         "properties": [{ "name": "Technician", "value": "Level 2" }]
       },
-      "vat": { "category": "S", "rate": "19", "exemption_reason_code": "VATEX-EU-132", "exemption_reason": "Medical care" }
+      "vat": { "category": "S", "rate": "25", "exemption_reason_code": "VATEX-EU-132", "exemption_reason": "Medical care" }
     }
   ],
   "attachments": [
@@ -170,9 +170,9 @@
     "allowance_total": "10.00",
     "charge_total": "20.00",
     "total_without_vat": "1010.00",
-    "vat_total": "191.90",
-    "total_with_vat": "1201.90",
-    "amount_due": "1201.90",
-    "vat_breakdown": [{ "category": "S", "rate": "19", "taxable_amount": "1010.00", "tax_amount": "191.90" }]
+    "vat_total": "252.50",
+    "total_with_vat": "1262.50",
+    "amount_due": "1262.50",
+    "vat_breakdown": [{ "category": "S", "rate": "25", "taxable_amount": "1010.00", "tax_amount": "252.50" }]
   }
 }

@@ -265,7 +265,9 @@ fn aggregate(doc: &Document, n: NodeId, ty: usize) -> Result<(), Wrong> {
                 break p;
             }
             if seen == 0 && p.required {
-                return Err((c, fatal("asp-ubl", format!("{name} requires {} before {}", p.name, e.local))));
+                // It is not there at all, or this one is in the wrong place (or no element of UBL).
+                let at = if doc.child(n, p.ns, p.name).is_some() { c } else { n };
+                return Err((at, fatal("asp-ubl", format!("{name} requires {} before {}", p.name, e.local))));
             }
             (i, seen) = (i + 1, 0);
         };

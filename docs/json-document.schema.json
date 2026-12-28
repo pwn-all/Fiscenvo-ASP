@@ -34,7 +34,7 @@
     },
     "type_code": {
       "$ref": "#/$defs/text",
-      "description": "EN 16931 only: BT-3, the UNCL 1001 code of an invoice or credit note that is more than 380 or 381 (self-billed 389 or 261), such as 386 prepayment or 384 corrected."
+      "description": "EN 16931 only: BT-3, the UNCL 1001 code of an invoice or credit note that is more than 380 or 381 (389 or 261 with self_billing), such as 386 prepayment or 384 corrected."
     },
     "self_billing": {
       "type": "boolean",
@@ -97,7 +97,7 @@
         },
         "vat_total": {
           "$ref": "#/$defs/money",
-          "description": "BT-111 the VAT total in it, as your books have it (EN 16931 has no exchange rate)."
+          "description": "BT-111 the VAT total in it, as your books have it (EN 16931 has no exchange rate), with the sign of the document's."
         }
       },
       "description": "EN 16931 only: the VAT total in the currency of the seller's country, for a document in another one."
@@ -246,7 +246,7 @@
         },
         "legal_registration_scheme": {
           "$ref": "#/$defs/text",
-          "description": "EN 16931 only: BT-61-1 its scheme, an ISO 6523 ICD."
+          "description": "EN 16931 only: BT-61-1 its scheme, an ISO 6523 ICD; needs legal_registration_id."
         }
       },
       "description": "IBG-10 payee other than the seller (factoring)."
@@ -1027,7 +1027,7 @@
               },
               "rate": {
                 "$ref": "#/$defs/number",
-                "description": "The rate (S, Z, L, M; AE and N in PINT AE)."
+                "description": "The rate (S, Z, L, M; AE and N in PINT AE); of the others 0, or left out."
               },
               "taxable_amount": {
                 "$ref": "#/$defs/money",
@@ -1039,7 +1039,7 @@
               }
             }
           },
-          "description": "IBG-23: when given, the same groups as ours."
+          "description": "IBG-23: when given, the same groups as ours, each once."
         }
       }
     }

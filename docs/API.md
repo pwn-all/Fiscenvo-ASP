@@ -143,7 +143,9 @@ A refused document has `errors`, one for each rule that it breaks:
   document that satisfies only the release before the current one hears why the current one refuses it.
 
 To try a document with rules that are not in force yet, name a day: `POST /v1/validate?on=2027-02-22`. The service has the
-releases that were published before its own version; by the last of them it checks every later day.
+releases that were published before its own version; by the last of them it checks every later day. That day is also today
+for the rules that ask for it: Oman's refuse an invoice whose issue date is still to come. A day before today is refused
+(`400`): the service does not have the rules of the past.
 
 ### A document that is delayed
 
@@ -282,7 +284,8 @@ what it waits for.
 Documents for your participants arrive with `direction` `inbound`. Poll
 `GET /v1/documents?direction=inbound&acknowledged=false`, or wait for the `document.received` webhook. Both say who asks for
 how much and by when: `seller_name`, `buyer_name`, `currency`, `amount_due` and `due_date`, as every view of a document
-that you sent does (`null` for one stored before the service kept them). Fetch the UBL, then
+that you sent does (`null` for one stored before the service kept them; an event that was queued before the upgrade from
+2.1 comes without them). Fetch the UBL, then
 `POST /v1/documents/{id}/acknowledge`: the sender's access point then gets the MLS `AP` ("delivered, and the receiver has
 it"). Without an acknowledgement it gets `AB` after 5 minutes (`MLS_GRACE_SECONDS`, default `300` s), and one that comes
 later changes nothing about that.

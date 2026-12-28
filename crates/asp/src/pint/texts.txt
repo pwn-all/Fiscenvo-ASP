@@ -151,11 +151,11 @@ ibr-111-ae Item/ClassifiedTaxCategory The VAT rate of a line of category N must 
 ibr-112 /AccountingCustomerParty/Party/PartyName The buyer has more than one trading name: keep one cac:PartyName/cbc:Name (IBT-045)
 ibr-113 . The identifier under scheme 0208 is not a Belgian enterprise number: write its 10 digits, which begin with 0 or 1 and end with two check digits
 ibr-114 . The identifier under scheme 0201 is not an Italian IPA code: write its 6 letters and digits
-ibr-114-ae ID A charge cannot be of category N: write another VAT category in cac:TaxCategory/cbc:ID (IBT-102)
+ibr-114-ae ID A charge cannot be of category N: write another VAT category in cac:TaxCategory/cbc:ID (IBT-102), or under the profit margin scheme, which allows no other, leave the charge out and put it into the price of the line (IBT-146)
 ibr-115 . The identifier under this scheme is not an Italian codice fiscale: write its 16 characters, or 11 digits
-ibr-115-ae ID An allowance cannot be of category N: write another VAT category in cac:TaxCategory/cbc:ID (IBT-095)
+ibr-115-ae ID An allowance cannot be of category N: write another VAT category in cac:TaxCategory/cbc:ID (IBT-095), or under the profit margin scheme, which allows no other, leave the allowance out and put it into the price of the line (IBT-146)
 ibr-116 . The identifier under this scheme is not an Italian VAT number: write IT and its 11 digits, the last of which is a check digit
-ibr-116-ae . Under the profit margin scheme (third digit of cbc:ProfileExecutionID, BTAE-02) every VAT category is N: write N in cbc:ID (IBT-151, IBT-095, IBT-102 or IBT-118)
+ibr-116-ae . Under the profit margin scheme (third digit of cbc:ProfileExecutionID, BTAE-02) every VAT category is N: write N in cbc:ID of the line or of the VAT breakdown (IBT-151 or IBT-118), but leave out an allowance or charge of the document, which cannot be of category N, and put it into the price of the line (IBT-146)
 ibr-119-ae TaxCategory The rate does not go with the category of the VAT breakdown: write cbc:Percent (IBT-119), or none when cbc:ID (IBT-118) is E or O
 ibr-120 . The identifier under scheme 0151 is not an Australian ABN: write its 11 digits, the first two of which are check digits
 ibr-120-ae TaxCategory/Percent The VAT rate of category Z must be 0: write 0 in cac:TaxCategory/cbc:Percent (IBT-119)
@@ -210,16 +210,16 @@ ibr-167-ae . An exempt line has no exemption reason: add cbc:TaxExemptionReasonC
 ibr-168-ae . An exempt allowance has no exemption reason: add cbc:TaxExemptionReasonCode (IBT-196) to its cac:TaxCategory (under PINT AE 1.0.4 cbc:AllowanceChargeReasonCode, IBT-098, to the allowance)
 ibr-169-ae . An exempt charge has no exemption reason: add cbc:TaxExemptionReasonCode (IBT-198) to its cac:TaxCategory (under PINT AE 1.0.4 cbc:AllowanceChargeReasonCode, IBT-105, to the charge)
 ibr-172-ae . The seller's trade licence has no authority: write who issued it in the attribute schemeAgencyName of cbc:CompanyID (BTAE-12)
-ibr-173-ae /AccountingSupplierParty/Party/PartyLegalEntity/CompanyID The type of the seller's registration is not in the code list: write TL (trade licence), EID (Emirates ID), PAS (passport) or CD (cabinet decision) in the attribute schemeAgencyID of cbc:CompanyID (BTAE-15)
+ibr-173-ae . The type of the seller's registration is not in the code list: write TL (trade licence), EID (Emirates ID), PAS (passport) or CD (cabinet decision) in the attribute schemeAgencyID of cbc:CompanyID (BTAE-15)
 ibr-174-ae ../StandardItemIdentification/ID An item under the reverse charge needs its GTIN: write it in cac:Item/cac:StandardItemIdentification/cbc:ID (IBT-157) under schemeID 0160
 ibr-175-ae /TaxCurrencyCode A document in another currency than AED also states its VAT in AED: write AED in cbc:TaxCurrencyCode (IBT-006), a cac:TaxTotal in AED (IBT-111), and the total with VAT in AED (BTAE-20) in the cbc:DocumentDescription of a cac:AdditionalDocumentReference with cbc:DocumentTypeCode aedtotal-incl-vat
 ibr-176-ae /SellerSupplierParty The principal (BTAE-14) and the seller, its agent, have the same VAT number or one lacks it: cac:SellerSupplierParty/cac:Party/cac:PartyIdentification/cbc:ID must differ from the seller's cac:PartyTaxScheme/cbc:CompanyID (IBT-031)
 ibr-177-ae /AccountingSupplierParty/Party The seller has no tax number: write its TRN (IBT-031) or its TIN (IBT-032) in cac:PartyTaxScheme/cbc:CompanyID
 ibr-178-ae /AccountingSupplierParty/Party/PartyTaxScheme Of the seller's two tax numbers one is the VAT number: keep one cac:PartyTaxScheme with VAT in cac:TaxScheme/cbc:ID (IBT-031) and one with another code (IBT-032)
 ibr-179-ae /AccountingCustomerParty/Party/PartyTaxScheme The buyer has more than one VAT number: keep one cac:PartyTaxScheme/cbc:CompanyID (IBT-048)
-ibr-180-ae /AccountingCustomerParty/Party/PartyLegalEntity/CompanyID The buyer's registration has no type: write TL (trade licence), EID (Emirates ID), PAS (passport) or CD (cabinet decision) in the attribute schemeAgencyID of cbc:CompanyID (BTAE-16)
-ibr-181-ae /AccountingSupplierParty/Party/PartyLegalEntity/CompanyID The seller's registration has no type: write TL (trade licence), EID (Emirates ID), PAS (passport) or CD (cabinet decision) in the attribute schemeAgencyID of cbc:CompanyID (BTAE-15)
-ibr-183-ae /AccountingCustomerParty/Party/PartyLegalEntity/CompanyID The type of the buyer's registration is not in the code list: write TL (trade licence), EID (Emirates ID), PAS (passport) or CD (cabinet decision) in the attribute schemeAgencyID of cbc:CompanyID (BTAE-16)
+ibr-180-ae . The buyer's registration has no type: write TL (trade licence), EID (Emirates ID), PAS (passport) or CD (cabinet decision) in the attribute schemeAgencyID of cbc:CompanyID (BTAE-16)
+ibr-181-ae . The seller's registration has no type: write TL (trade licence), EID (Emirates ID), PAS (passport) or CD (cabinet decision) in the attribute schemeAgencyID of cbc:CompanyID (BTAE-15)
+ibr-183-ae . The type of the buyer's registration is not in the code list: write TL (trade licence), EID (Emirates ID), PAS (passport) or CD (cabinet decision) in the attribute schemeAgencyID of cbc:CompanyID (BTAE-16)
 ibr-184-ae CommodityClassification Goods (cbc:CommodityCode G, BTAE-13) need a classification: add cbc:ItemClassificationCode (IBT-158) with listID HS
 ibr-185-ae . A service (cbc:CommodityCode S, BTAE-13) needs its accounting code under PINT AE 1.0.4: add cac:AdditionalItemIdentification/cbc:ID (BTAE-17) with schemeID SAC
 ibr-186-ae CommodityClassification Goods with services (cbc:CommodityCode B, BTAE-13) need a classification: add cbc:ItemClassificationCode (IBT-158) with listID HS (under PINT AE 1.0.4 also the service accounting code, BTAE-17)
@@ -287,7 +287,7 @@ ibr-sr-58 . The line's VAT category has no code: write it in cbc:ID (IBT-151)
 ibr-sr-59 PayeeFinancialAccount/FinancialInstitutionBranch/Address/AddressLine The address of the payee's bank has more than one extra line: keep one cac:AddressLine/cbc:Line (IBT-174)
 ibr-sr-60 PaymentMeansID The payment terms name more than one means of payment: keep one cbc:PaymentMeansID (IBT-187)
 ibr-sr-61 TaxExemptionReason The allowance or charge has more than one exemption reason in words: keep one cbc:TaxExemptionReason (IBT-197 or IBT-199)
-ibr-sr-63 /CustomizationID cbc:CustomizationID (IBT-024) must not have a * in it: write the whole identifier, urn:peppol:pint:billing-1@ae-1
+ibr-sr-63 /CustomizationID cbc:CustomizationID (IBT-024) must not have a * in it: write the whole identifier, urn:peppol:pint:billing-1@ae-1, or urn:peppol:pint:selfbilling-1@ae-1 for self-billing
 ibr-sr-64 /TaxRepresentativeParty/PartyTaxScheme The tax representative has more than one tax scheme: keep one cac:PartyTaxScheme (IBT-063)
 ibr-sr-65 /TaxTotal The document needs exactly one VAT total in its own currency: write one cac:TaxTotal whose cbc:TaxAmount (IBT-110) is in that of cbc:DocumentCurrencyCode (IBT-005)
 ibr-sr-66 /TaxTotal The document has more than one VAT total in the accounting currency: keep one cac:TaxTotal whose cbc:TaxAmount (IBT-111) is in that of cbc:TaxCurrencyCode (IBT-006)

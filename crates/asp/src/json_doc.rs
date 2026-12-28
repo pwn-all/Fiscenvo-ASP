@@ -22,7 +22,8 @@ pub const SCHEMA: &str = include_str!("json_doc/document.schema.json");
 /// A known-good value for every field of a PINT AE document (some belong to credit notes only, so it is not one valid
 /// document): the values `locate` swaps in, and the field list the schema is tested against.
 pub const FIELDS: &str = include_str!("json_doc/fields.json");
-/// The same for the documents of EN 16931: what both have is a field of every specification.
+/// The same for the documents of EN 16931: what both have is a field of every specification. No country's rule refuses
+/// these values: 25 is a rate in Sweden too (SE-R-006), and a reason with # in it a tax in Denmark (DK-R-004).
 pub const FIELDS_EN16931: &str = include_str!("json_doc/fields.en16931.json");
 
 /// Why a JSON document was refused before any UBL existed: `path` names the field (`lines[2].vat.category`; empty

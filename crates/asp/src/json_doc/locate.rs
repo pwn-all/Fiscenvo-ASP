@@ -7,7 +7,7 @@ mod official;
 use std::collections::HashMap;
 
 use einvoice_xpath_eval::WorkLimit;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::ubl::{Found, Violation};
 
@@ -231,20 +231,19 @@ fn segments(template: &str) -> Vec<Seg<'_>> {
 }
 
 /// Replaces the field(s) `segs` name in `v` by `known`'s (every element of an array by its first one's); a
-/// field `known` lacks is removed.
+/// field `known` lacks is removed. An identifier goes with its scheme (`id` with `scheme`, `legal_registration_id` with
+/// `legal_registration_scheme`): a good one under another scheme would be a bad one.
 fn neutralize(v: &mut Value, known: &Value, segs: &[Seg<'_>]) {
     match segs {
         [] => {}
         [Seg::Key(k)] => {
-            if let Some(o) = v.as_object_mut() {
-                match known.get(*k) {
-                    Some(good) => {
-                        o.insert(k.to_string(), good.clone());
-                    }
-                    None => {
-                        o.remove(*k);
-                    }
-                }
+            let Some(o) = v.as_object_mut() else { return };
+            let scheme = k.strip_suffix("id").map(|of| format!("{of}scheme"));
+            for k in std::iter::once(k.to_string()).chain(scheme) {
+                match known.get(&k) {
+                    Some(good) => o.insert(k, good.clone()),
+                    None => o.remove(&k),
+                };
             }
         }
         [Seg::Key(k), rest @ ..] => {
@@ -399,9 +398,11 @@ fn locate_within(body: &[u8], violations: &[Violation], judge: Judge<'_>, budget
     let known: Value = serde_json::from_str(known).unwrap_or_default();
     let doc = parsed.map(|mut v| {
         plain(&mut v);
-        // Stated totals do not fit a cut-down variant.
+        // Stated totals do not fit a cut-down variant, nor may the sign of the VAT in another currency (0 fits any).
         neutralize(&mut v, &Value::Null, &segments("totals"));
         neutralize(&mut v, &Value::Null, &segments("lines[].net_amount"));
+        let none = json!({ "vat_accounting": { "vat_total": "0" } });
+        neutralize(&mut v, &none, &segments("vat_accounting.vat_total"));
         v
     });
     // Its first line alone, for the official rules that are not about lines: they take their time on thousands of them.
@@ -528,6 +529,101 @@ mod tests {
         doc["note"] = Value::from("x".repeat(MAX_SEARCHED));
         assert_eq!(located(&doc, "BR-CO-09"), None, "too large to be searched");
         assert_eq!(located(&doc, "BR-CL-23").as_deref(), Some("lines[*].unit_code"));
+    }
+
+    /// The field of `rule` in a document of BIS Billing 3.0 that breaks it: here a rule of ours, which finds `wrong`
+    /// elements as the published one does.
+    fn located(doc: &Value, rule: &str, wrong: &str) -> Option<String> {
+        let sheet = format!(
+            r#"<xsl:stylesheet version="2.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"
+                 xmlns:svrl="http://purl.oclc.org/dsdl/svrl" xmlns:cac="{}" xmlns:cbc="{}">
+               <xsl:template match="/"><svrl:schematron-output><xsl:if test="{wrong}">
+                 <svrl:failed-assert id="{rule}" flag="fatal"><svrl:text>wrong</svrl:text></svrl:failed-assert>
+               </xsl:if></svrl:schematron-output></xsl:template></xsl:stylesheet>"#,
+            crate::ubl::CAC,
+            crate::ubl::CBC,
+        );
+        let mut official = crate::rules::Rules::default();
+        let spec = crate::spec::parse_list(["bis-billing-3"].into_iter()).unwrap()[0];
+        let sheet = crate::rules::stylesheet(&sheet).unwrap();
+        official.add(spec, false, "1", time::macros::date!(2026 - 12 - 14), vec![sheet]);
+        let judge = Judge::today(crate::pint::CURRENT, &official);
+        let body = doc.to_string();
+        let xml = super::super::prepare(body.as_bytes(), usize::MAX).unwrap_or_else(|e| panic!("{e:?}")).xml;
+        let found = official.check(spec, false, judge.day, &xml).unwrap().errors;
+        assert_eq!(found.iter().map(|v| v.rule.as_str()).collect::<Vec<_>>(), [rule], "the document breaks it");
+        locate(body.as_bytes(), &found, judge).remove(0)
+    }
+
+    fn example(name: &str) -> Value {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/json/{name}.json"));
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    /// What takes the place of the other candidates breaks no rule itself, whatever stands beside it: an identifier
+    /// under its scheme, a rate and a reason that every country takes, a code that is the reason of all its category.
+    #[test]
+    fn what_takes_the_place_of_a_field_breaks_no_rule() {
+        const RATES: &str =
+            "//(cac:TaxCategory | cac:ClassifiedTaxCategory)[cbc:ID = 'S'][not(cbc:Percent = (25, 12, 6))]";
+        let mut discount = example("bis-billing-3");
+        discount["lines"][0]["vat"]["rate"] = json!("25");
+        discount["allowances"][0]["vat"]["rate"] = json!("19");
+        let mut line = discount.clone();
+        line["allowances"][0]["vat"]["rate"] = json!("25");
+        line["lines"][1]["vat"]["rate"] = json!("19");
+
+        const TAXES: &str = "//cac:AllowanceCharge[cbc:AllowanceChargeReasonCode = 'ZZZ']\
+                             [not(matches(cbc:AllowanceChargeReason, '^([0-9]{4}|[^#].*#.*[^#])$'))]";
+        let mut levy = example("bis-billing-3");
+        let tax = |reason: &str| json!([{ "amount": "1", "reason_code": "ZZZ", "reason": reason }]);
+        levy["charges"] = tax("3301");
+        levy["charges"][0]["vat"] = json!({ "category": "S", "rate": "21" });
+        levy["lines"][1]["charges"] = tax("Levy");
+
+        const KVK: &str = "//cbc:CompanyID[@schemeID = '0106'][not(matches(., '^[0-9]{8}$'))]";
+        let mut payee = example("bis-billing-3");
+        payee["payee"] =
+            json!({ "name": "Factor BV", "legal_registration_id": "1234567", "legal_registration_scheme": "0106" });
+
+        const CODES: &str = "//cbc:TaxExemptionReasonCode[. = 'VATEX-QQ']";
+        let mut exempt = example("bis-billing-3");
+        exempt["lines"].as_array_mut().unwrap().iter_mut().for_each(|l| l["vat"] = json!({ "category": "E" }));
+        exempt["allowances"][0]["vat"] = json!({ "category": "E", "exemption_reason_code": "VATEX-QQ" });
+
+        let cases = [
+            (discount, "SE-R-006", RATES, "allowances[0].vat.rate"),
+            (line, "SE-R-006", RATES, "lines[1].vat.rate"),
+            (levy, "DK-R-004", TAXES, "lines[1].charges[0].reason"),
+            (payee, "PEPPOL-COMMON-R054", KVK, "payee.legal_registration_id"),
+            (exempt, "BR-CL-22", CODES, "allowances[0].vat.exemption_reason_code"),
+        ];
+        let found = cases.each_ref().map(|(doc, rule, wrong, _)| located(doc, rule, wrong).unwrap_or_default());
+        assert_eq!(found, cases.map(|(.., field)| field));
+    }
+
+    /// A rule about the payment reference and the account at once says so in its text, and the path leads to both.
+    #[test]
+    fn a_rule_about_several_fields_leads_to_what_holds_them() {
+        const GIRO: &str = "//cac:PaymentMeans[cbc:PaymentMeansCode = '50'][not(starts-with(cbc:PaymentID, '01#') and \
+                            matches(cac:PayeeFinancialAccount/cbc:ID, '^[0-9]{7,8}$'))]";
+        let mut doc = example("bis-billing-3");
+        let means = |account: &str| json!({ "code": "50", "payment_id": "01#1234", "account": { "id": account } });
+        doc["payment_means"] = json!([means("1234567"), means("123456")]);
+        assert_eq!(located(&doc, "DK-R-008", GIRO).as_deref(), Some("payment_means[1]"));
+    }
+
+    /// A part of the document may ask for VAT where the whole takes it back: that does not end the search.
+    #[test]
+    fn the_vat_in_another_currency_fits_every_part_of_the_document() {
+        let mut doc = example("bis-billing-3");
+        doc["currency"] = json!("USD");
+        doc["vat_accounting"] = json!({ "currency": "EUR", "vat_total": "100.00" });
+        doc["lines"][0]["quantity"] = json!("-1");
+        doc["lines"][0]["unit_code"] = json!("QQQQ");
+        doc["lines"][1]["quantity"] = json!("300");
+        let unit = located(&doc, "BR-CL-23", "//cbc:InvoicedQuantity[@unitCode = 'QQQQ']");
+        assert_eq!(unit.as_deref(), Some("lines[0].unit_code"));
     }
 
     #[test]

@@ -108,15 +108,24 @@ async fn a_document_of_the_legacy_release_is_taken_with_a_warning() {
 
 /// Rules on the name of an item: the id and the severity of each, and the word that it finds.
 fn stylesheet(list: &[(&str, &str, &str)]) -> einvoice_xslt_exec::Executable {
-    let rule = |(id, flag, name): &(&str, &str, &str)| {
-        let location = r#"<xsl:attribute name="location"></xsl:attribute>"#;
-        let text = format!("<svrl:text>an item is called {name}</svrl:text>");
-        let finding = format!(r#"<svrl:failed-assert id="{id}" flag="{flag}">{location}{text}</svrl:failed-assert>"#);
-        format!(r#"<xsl:if test="contains(cbc:Name, '{name}')">{finding}</xsl:if>"#)
+    let named = |(id, flag, name): &(&str, &str, &str)| {
+        on_items(id, flag, &format!("contains(cbc:Name, '{name}')"), &format!("an item is called {name}"))
     };
-    let found: String = list.iter().map(rule).collect();
+    loaded(&list.iter().map(named).collect::<String>())
+}
+
+/// A rule that finds the items for which `wrong` is true.
+fn on_items(id: &str, flag: &str, wrong: &str, text: &str) -> String {
+    let location = r#"<xsl:attribute name="location"></xsl:attribute>"#;
+    let text = format!("<svrl:text>{text}</svrl:text>");
+    let finding = format!(r#"<svrl:failed-assert id="{id}" flag="{flag}">{location}{text}</svrl:failed-assert>"#);
+    format!(r#"<xsl:if test="{wrong}">{finding}</xsl:if>"#)
+}
+
+fn loaded(found: &str) -> einvoice_xslt_exec::Executable {
     rules::stylesheet(&format!(
         r#"<xsl:stylesheet version="2.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"
+             xmlns:xs="http://www.w3.org/2001/XMLSchema"
              xmlns:svrl="http://purl.oclc.org/dsdl/svrl" xmlns:cbc="{}" xmlns:cac="{}">
            <xsl:template match="/"><svrl:schematron-output><xsl:apply-templates
              select="//cac:Item"/></svrl:schematron-output></xsl:template>
@@ -190,7 +199,7 @@ async fn the_next_rules_are_told_before_their_day() {
         "{v}"
     );
     assert_eq!(listed(&v["warnings"], "mandatory_from"), [("T-ADVICE".to_string(), Value::Null)], "{v}");
-    for day in [today, from - Duration::days(1)] {
+    for day in [OffsetDateTime::now_utc().date(), from - Duration::days(1)] {
         let (_, v) = on(day.to_string(), "OLD ADVICE").await;
         assert_eq!(
             (&v["valid"], listed(&v["warnings"], "mandatory_from")),
@@ -202,6 +211,13 @@ async fn the_next_rules_are_told_before_their_day() {
     for wrong in ["tomorrow", "2027-02-30", "22.02.2027"] {
         let (code, v) = on(wrong.into(), "NEW").await;
         assert_eq!((code, &v["message"]), (400, &json!("on is YYYY-MM-DD")), "{v}");
+    }
+    // The rules of the past are not there: no verdict is better than today's under another name.
+    for past in [bis(3, "NEW"), invoice(1)] {
+        let yesterday = today - Duration::days(1);
+        let (code, v) = post(&env, &key, &format!("/v1/validate?on={yesterday}"), past).await;
+        assert_eq!((code, &v["error"]), (400, &json!("bad_request")), "{v}");
+        assert!(v["message"].as_str().unwrap().starts_with("on is today or a later day: "), "{v}");
     }
     // The field of a JSON document is looked for by the rules that say it.
     let mut doc: Value = serde_json::from_str(&fixture("../json/bis-billing-3.json")).unwrap();
@@ -218,6 +234,43 @@ async fn the_next_rules_are_told_before_their_day() {
     let received = pipeline::validate(&env.st, &bis(4, "OLD ADVICE"), None).await.unwrap();
     assert!(received.verdict.is_ok());
     assert_eq!(received.warnings.iter().map(|w| w.rule.as_str()).collect::<Vec<_>>(), ["T-ADVICE"]);
+}
+
+/// The day that a client names is today for the rules that ask for it, as Oman's do of the issue date, and for the
+/// search of a JSON field. A submission is of the day on which it comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invoice_of_a_day_to_come_is_checked_as_on_that_day() {
+    let later = OffsetDateTime::now_utc().date() + Duration::days(20);
+    let mut env =
+        need_db!(setup_with("feedback_day", |c| c.specifications = spec::parse_list(BOTH.into_iter()).unwrap()).await);
+    let from_the_future =
+        on_items("T-FUTURE", "fatal", "xs:date(//cbc:IssueDate) gt xs:date(current-dateTime())", "too early");
+    let of_the_day = format!("contains(cbc:Name, 'DATED') and xs:date(current-dateTime()) = xs:date('{later}')");
+    let of_the_day = on_items("BR-CL-23", "fatal", &of_the_day, "of this day");
+    let mut official = rules::Rules::default();
+    let bis_spec = spec::parse_list(["bis-billing-3"].into_iter()).unwrap()[0];
+    let since = later - Duration::days(100);
+    official.add(bis_spec, false, "3.8", since, vec![loaded(&(from_the_future + &of_the_day))]);
+    env.st.rules = Arc::new(official);
+    let (l, api) = bind().await;
+    serve(l, fiscenvo_asp::api_app(env.st.clone()));
+    env.api = api;
+    let key = nordic(&env).await;
+
+    let dated = bis(1, "i").replace("2026-12-15", &later.to_string());
+    let future = json!([("T-FUTURE".to_string(), "fatal")]);
+    for (day, expected) in [(None, &future), (Some(later - Duration::days(1)), &future), (Some(later), &json!([]))] {
+        let on = day.map(|day| format!("?on={day}")).unwrap_or_default();
+        let (_, v) = post(&env, &key, &format!("/v1/validate{on}"), dated.clone()).await;
+        assert_eq!(&json!(listed(&v["errors"], "severity")), expected, "{day:?}: {v}");
+    }
+    let (code, d) = env.submit(&key, &dated, None).await;
+    assert_eq!((code, &json!(listed(&d["errors"], "severity"))), (422, &future), "{d}");
+    let mut doc: Value = serde_json::from_str(&fixture("../json/bis-billing-3.json")).unwrap();
+    doc["lines"][1]["item"]["name"] = json!("DATED");
+    let (_, v) = post(&env, &key, &format!("/v1/validate?on={later}"), doc.to_string()).await;
+    assert_eq!(listed(&v["errors"], "path"), [("BR-CL-23".to_string(), json!("lines[1].unit_code"))], "{v}");
+    assert_eq!(post(&env, &key, "/v1/validate", doc.to_string()).await.1["valid"], true);
 }
 
 /// The operator's own validation service in place of the rules: its warnings are passed on, and it knows no other day.
@@ -241,11 +294,13 @@ async fn a_validation_service_warns_too_and_knows_only_today() {
     let (code, d) = env.submit(&key, &bis(1, "i"), None).await;
     let warning = json!([{ "rule": "W-1", "severity": "warning", "message": "m" }]);
     assert_eq!((code, &d["warnings"]), (202, &warning), "{d}");
+    let later = OffsetDateTime::now_utc().date() + Duration::days(30);
     for doc in [bis(2, "i"), invoice(1).replace("INV-2026-0001", &Uuid::new_v4().to_string())] {
         let (code, v) = post(&env, &key, "/v1/validate", doc.clone()).await;
         assert_eq!((code, &v["valid"], &v["warnings"]), (200, &json!(true), &warning), "{v}");
-        let (code, v) = post(&env, &key, "/v1/validate?on=2027-02-22", doc).await;
+        let (code, v) = post(&env, &key, &format!("/v1/validate?on={later}"), doc).await;
         assert_eq!((code, &v["error"]), (400, &json!("bad_request")), "{v}");
+        assert!(v["message"].as_str().unwrap().contains("validation service"), "{v}");
     }
     assert_eq!(env.call(&key, M::GET, "/v1/documents", None).await.1["items"].as_array().unwrap().len(), 1);
 }

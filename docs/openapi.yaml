@@ -934,9 +934,11 @@ paths:
         - name: on
           in: query
           description: >-
-            Checks as on this day instead of today: the official rules change on the day on which OpenPeppol makes a release
-            mandatory, and the next one is there before. PINT AE has none that is still to come. `400` where the operator has a
-            validation service of its own, which knows the rules of today only.
+            Checks as on this day, today or a later one, instead of now: the official rules change on the day on which OpenPeppol
+            makes a release mandatory, and the next one is there before. It is also today for the rules that ask for the day, as
+            Oman's do of an issue date to come. PINT AE has no release that is still to come. `400` for a day before today, whose
+            rules are not there any more, and where the operator has a validation service of its own, which knows the rules of
+            today only.
           schema:
             type: string
             format: date
@@ -3662,14 +3664,14 @@ components:
           type: integer
           minimum: 1
           description: >-
-            UBL documents only: the line of your document on which that element begins, or on which the XML cannot be read
+            UBL documents only: the line of your document on which that element begins, or from which on the XML cannot be read
             (`asp-xml`).
         path:
           type: string
           description: >-
-            JSON documents only: the field the rule is about (`lines[2].vat.category`; `[*]` for an element that
-            could not be singled out; empty for the document as a whole). Absent when the rule concerns no field, or one
-            of several and nothing told which.
+            JSON documents only: the field the rule is about (`lines[2].vat.category`), or the object that has them when it is
+            about several at once (`payment_means[0]`); `[*]` for an element that could not be singled out; empty for the
+            document as a whole. Absent when the rule concerns no field, or one of several and nothing told which.
         expected:
           type: string
           description: '`json-total` only: the value we calculated.'
@@ -4918,8 +4920,9 @@ components:
           format: date-time
         data:
           type: object
-          required: [id, sender, receiver, seller_name, buyer_name, currency, amount_due, due_date]
-          description: The last five as in `Document`.
+          required: [id, sender, receiver]
+          description: >-
+            The last five as in `Document`. An event that release 2.1 of the service had queued comes without them.
           properties:
             id:
               type: string
