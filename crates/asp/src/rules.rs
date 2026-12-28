@@ -179,8 +179,8 @@ pub fn archives(enabled: &[&'static Spec]) -> BTreeMap<&'static str, &'static Ar
 /// A specification's releases, ready to run: the first day of each and its stylesheets.
 type Ready = Vec<(Date, Vec<Executable>)>;
 
-/// The most units of work (nodes read, expressions evaluated) that a stylesheet may take on a document: twice what all those
-/// of a specification take together on the largest invoice of ordinary lines that the parser reads (18 000 of them, PINT EU).
+/// The most units of work (nodes read, expressions evaluated) that a stylesheet may take on a document: what all those
+/// of a specification take together on the largest invoice of ordinary lines that the parser reads (36 000, PINT EU).
 /// Some rules compare each element, or each digit of a number, with each other one: this many units are 10 s at most.
 const MAX_WORK: u32 = if cfg!(test) { 1_000_000 } else { 500_000_000 };
 

@@ -23,9 +23,10 @@ const MAX_ATTRS: usize = 256;
 pub const MAX_NS_DECLS: usize = 256;
 pub const MAX_NS_LEN: usize = 512;
 /// Nodes (elements and text runs) per document. A node costs about 200 bytes against 4 bytes of input
-/// (`<a/>`), so the count, not the input size, bounds memory. 500 000 covers invoices with thousands of lines;
-/// envelopes and SMP answers use far lower limits ([`Document::parse_limited`]).
-pub const MAX_NODES: usize = 500_000;
+/// (`<a/>`), so the count, not the input size, bounds memory. A million covers an invoice of 10 MB, as the Peppol
+/// Testbed sends and hands out one, also when it is indented (the blanks between two elements are a node: 500 000 to
+/// 810 000 of them); envelopes and SMP answers use far lower limits ([`Document::parse_limited`]).
+pub const MAX_NODES: usize = 1_000_000;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 #[error("XML: {0}")]
@@ -723,9 +724,11 @@ mod tests {
 
     #[test]
     fn node_count_is_capped() {
-        // 2.4 MB of empty elements would cost more than 100 MB as a tree.
-        let err = Document::parse(&format!("<r>{}</r>", "<a/>".repeat(600_000))).unwrap_err();
+        // 4 MB of empty elements would cost more than 200 MB as a tree.
+        let err = Document::parse(&format!("<r>{}</r>", "<a/>".repeat(MAX_NODES))).unwrap_err();
         assert!(err.0.contains("too many nodes"), "{err}");
+        // An indented invoice of 10 MB has as many as this.
+        assert!(Document::parse(&format!("<r>{}</r>", "<a> </a>".repeat(405_000))).is_ok());
         // Refused by the scan before any node is built; end tags are no nodes and do not count.
         assert!(Document::parse_limited("<r><a></a><a></a></r>", 3).is_ok());
         assert!(Document::parse_limited("<r><a/><a/><a/></r>", 3).is_err());

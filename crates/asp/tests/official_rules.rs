@@ -396,7 +396,7 @@ fn compare(s: &Sample, loaded: &rules::Rules, tmp: &Path) -> Tally {
 }
 
 /// The rules' bound of work (`rules::MAX_WORK`) is for what no invoice has: one of 5 000 lines is as far from it as it should
-/// be for the largest that the parser takes, of four times as many, to stay below too.
+/// be for the largest that the parser takes, of seven times as many, to stay below too.
 #[test]
 #[ignore = "downloads the official rules; run explicitly"]
 fn an_invoice_of_thousands_of_lines_is_read_by_every_rule() {
@@ -423,7 +423,7 @@ fn an_invoice_of_thousands_of_lines_is_read_by_every_rule() {
                     // Its totals are not those of its lines.
                     assert!(!found.is_empty() && found.iter().all(|v| v.rule != "asp-rules"), "{}: {found:?}", s.spec);
                     let units = work.used();
-                    assert!(units < 500_000_000 / 4, "{} {}: {units} units of work", s.spec, release.version);
+                    assert!(units < 500_000_000 / 7, "{} {}: {units} units of work", s.spec, release.version);
                 }
             });
         }

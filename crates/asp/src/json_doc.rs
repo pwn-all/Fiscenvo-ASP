@@ -84,9 +84,8 @@ pub fn prepare(body: &[u8], limit: usize) -> Result<Prepared, Refusal> {
 }
 
 /// Values one document may hold (objects, arrays and array elements): small array elements in a 20 MiB body
-/// would otherwise become a model about ten times its size before any limit applies. Each value becomes at least
-/// an element and its text in UBL, so a document with more would be over the XML node limit anyway.
-pub const MAX_VALUES: usize = peppol::xml::MAX_NODES / 2;
+/// would otherwise become a model about ten times its size before any limit applies.
+pub const MAX_VALUES: usize = 250_000;
 
 /// The objects, arrays and separators between values outside strings, at most `MAX_VALUES + 1` (one scan, nothing
 /// built).
