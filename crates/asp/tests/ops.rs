@@ -247,6 +247,18 @@ async fn status_watches_the_workers_the_certificates_and_the_end_users_too() {
         let row = row(&all["waiting"]["rows"], "what", kind);
         assert!(row["reason"].as_str().unwrap().contains(reason), "{row}");
     }
+    // Two providers whose certificates have lapsed: somebody has to talk to both.
+    exec(
+        &w.env,
+        "INSERT INTO jobs (kind, ref_id, max_attempts, run_at, waits_for, last_error)
+         SELECT 'send', gen_random_uuid(), 9, now() + interval '1 hour', 'certificate', name || ' expired'
+           FROM unnest(ARRAY['POP000333', 'POP000444']) name",
+    )
+    .await;
+    let rows = &status(st).await.0["waiting"]["rows"];
+    for expired in ["POP000333 expired", "POP000444 expired"] {
+        assert_eq!(row(rows, "reason", expired)["who"], "certificate");
+    }
     // A webhook that its client does not take is given up without a document.
     exec(
         &w.env,
