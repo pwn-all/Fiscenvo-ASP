@@ -682,7 +682,7 @@ async fn a_document_retried_before_its_late_receipt_is_recorded_gets_its_new_rep
     w.reaches(&id, "validated", "accepted").await;
     w.verdict(None);
     w.down(false);
-    w.c3.delay_ms.store(2500, Relaxed);
+    w.c3.delay_ms.store(15_000, Relaxed);
     w.sql("UPDATE jobs SET run_at = now() WHERE ref_id = $1 AND done_at IS NULL", &id).await;
     let cut_off = w.worker();
     while w.arrived(&id).await == 0 {
@@ -692,9 +692,9 @@ async fn a_document_retried_before_its_late_receipt_is_recorded_gets_its_new_rep
     let dead = "UPDATE jobs SET attempts = max_attempts, locked_until = now() - interval '1 second' WHERE ref_id = $1 AND kind = 'send'";
     w.sql(dead, &id).await;
     w.reaches(&id, "failed", "reported").await;
+    w.c3.delay_ms.store(0, Relaxed);
     cut_off.await.unwrap();
     w.retry(&id).await.unwrap();
-    w.c3.delay_ms.store(0, Relaxed);
     w.reaches(&id, "sent", "reported").await;
     w.verdict(Some(Code::Accepted));
     w.answer(&id, "tdd_withdraw_instance_id", &w.env.c5, Code::Accepted).await;
@@ -711,7 +711,7 @@ async fn what_follows_a_withdrawal_waits_until_its_receipt_is_recorded() {
         w.verdict(Some(Code::Accepted));
         let id = w.given_up("AE", n, "accepted").await;
         w.verdict(Some(code));
-        w.env.c5.delay_ms.store(1200, Relaxed);
+        w.env.c5.delay_ms.store(15_000, Relaxed);
         let worker = w.worker();
         w.becomes(&id, "fta_state", if n < 3 { "withdrawn" } else { "rejected" }).await;
         w.verdict(Some(Code::Accepted));
@@ -1091,16 +1091,16 @@ async fn a_correction_that_corner_5_accepts_late_can_be_cancelled() {
         w.retry_unanswered(&id).await.unwrap();
         if goes_out {
             w.env.c5.refuse.store(true, Relaxed);
-            w.env.c5.delay_ms.store(1500, Relaxed);
+            w.env.c5.delay_ms.store(15_000, Relaxed);
             let worker = w.worker();
             let on_its_way = "SELECT count(*) FROM documents WHERE state = 'failed' AND tdd_peer_ap IS NOT NULL AND tdd_receipt IS NULL";
             while w.env.count(on_its_way).await == 0 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             w.say(&first, &w.env.c5, Code::Accepted).await;
+            w.env.c5.delay_ms.store(0, Relaxed);
             worker.await.unwrap();
             w.env.c5.refuse.store(false, Relaxed);
-            w.env.c5.delay_ms.store(0, Relaxed);
             assert_eq!(w.cancel(&id).await.0, 202);
         } else {
             let mut turns = w.every_turn_at_c5().await;
@@ -1131,15 +1131,15 @@ async fn a_late_refusal_counts_when_the_repeat_never_got_there() {
         w.retry_unanswered(&id).await.unwrap();
         w.env.c5.refuse.store(true, Relaxed);
         if meanwhile {
-            w.env.c5.delay_ms.store(1500, Relaxed);
+            w.env.c5.delay_ms.store(15_000, Relaxed);
             let worker = w.worker();
             let on_its_way = "SELECT count(*) FROM documents WHERE fta_state = 'pending' AND tdd_peer_ap IS NOT NULL AND tdd_receipt IS NULL";
             while w.env.count(on_its_way).await == 0 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             w.say(&first, &w.env.c5, Code::Rejected).await;
-            worker.await.unwrap();
             w.env.c5.delay_ms.store(0, Relaxed);
+            worker.await.unwrap();
         } else {
             w.reaches(&id, "sent", "failed").await;
             w.say(&first, &w.env.c5, Code::Rejected).await;
@@ -1174,15 +1174,15 @@ async fn a_late_refusal_of_the_report_ends_its_withdrawal() {
         w.sql(overdue, &id).await;
         w.receiver_says(&id, Code::Rejected).await;
         if on_its_way {
-            w.env.c5.delay_ms.store(1500, Relaxed);
+            w.env.c5.delay_ms.store(15_000, Relaxed);
             let worker = w.worker();
             let there = "SELECT count(*) FROM documents WHERE tdd_withdraw_peer_ap IS NOT NULL AND tdd_withdraw_receipt IS NULL";
             while w.env.count(there).await == 0 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             w.say(&report, &w.env.c5, Code::Rejected).await;
-            worker.await.unwrap();
             w.env.c5.delay_ms.store(0, Relaxed);
+            worker.await.unwrap();
         } else {
             w.env.until("the withdrawal is there", async || w.reported(&id).await.0.len() == 2).await;
             if let Some((code, true)) = word {

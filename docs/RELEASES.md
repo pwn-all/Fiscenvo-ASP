@@ -132,7 +132,7 @@ Upgrading from 2.0.0:
 1. Take over `deploy/k8s/ap.yaml` (it mounts both certificate pairs) and `deploy/prometheus/alerts.yml` (new: `AspMlsWaiting`).
 2. Stop every worker of 2.0.0 (`asp-worker`, or `serve`). What is queued waits. Beside this release a worker of 2.0.0 would send a new
    report as a correction, and withdraw one that the tax authority has refused. Kubernetes: `kubectl -n fiscenvo-asp scale
-   deployment/asp-worker --replicas=0`, then `kubectl -n fiscenvo-asp wait --for=delete pod -l app.kubernetes.io/name=asp-worker`
+   deployment/asp-worker --replicas=0`, then `kubectl -n fiscenvo-asp wait --timeout=120s --for=delete pod -l app.kubernetes.io/name=asp-worker`
    (with KEDA, which would start them again, `kubectl -n fiscenvo-asp annotate scaledobject/asp-worker
    autoscaling.keda.sh/paused-replicas=0` in place of the first one); Compose: `docker compose --profile prod stop prod-worker`.
 3. Run `migrate` (migrations `0046` to `0048`) and roll `asp-ap`, `asp-api` and `asp-smp`. Then start the workers with this release

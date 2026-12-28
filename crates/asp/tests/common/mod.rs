@@ -499,8 +499,16 @@ impl Env {
         sqlx::query(later).execute(&self.st.db).await.unwrap();
     }
 
+    /// The document. A service that is too busy to answer in time is asked again, as the API guide says.
     pub async fn doc(&self, key: &str, id: &str) -> Value {
-        self.get(key, &format!("/v1/documents/{id}")).await.1
+        for _ in 0..50 {
+            let (code, v) = self.get(key, &format!("/v1/documents/{id}")).await;
+            if ![408, 503].contains(&code) {
+                return v;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("no answer about {id}");
     }
 
     /// A client company with one API key.
