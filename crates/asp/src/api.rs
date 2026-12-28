@@ -182,9 +182,12 @@ fn refused(st: &AppState, refusal: json_doc::Refusal) -> Response {
     res
 }
 
-/// The errors of a refused JSON submission with the field of each (off the async runtime: finding a field can
+/// The errors (or warnings) of a JSON submission with the field of each (off the async runtime: finding a field can
 /// validate variants of the document).
 async fn json_errors(st: &AppState, body: Bytes, violations: Vec<ubl::Violation>) -> Value {
+    if violations.is_empty() {
+        return json!([]);
+    }
     let version = crate::pint::order(&st.cfg.pint_versions).next().unwrap_or(crate::pint::CURRENT);
     let fallback = json!(violations);
     tokio::task::spawn_blocking(move || json_doc::errors(&body, &violations, version)).await.unwrap_or(fallback)
@@ -218,11 +221,8 @@ async fn submit(
             Ok(p) => p,
             Err(r) => return Ok(refused(&st, r)),
         };
-        let (state, raw) = (st.clone(), body.clone());
-        pipeline::submit_with(&st, c.client_id, c.sandbox, &prepared.xml, key, &hints, move |v| async move {
-            json_errors(&state, raw, v).await
-        })
-        .await?
+        let describe = |v| json_errors(&st, body.clone(), v);
+        pipeline::submit_with(&st, c.client_id, c.sandbox, &prepared.xml, key, &hints, describe).await?
     } else {
         pipeline::submit(&st, c.client_id, c.sandbox, xml_text(&body)?, key, &hints).await?
     };
@@ -238,22 +238,34 @@ async fn submit(
     Ok(res)
 }
 
+#[derive(Deserialize)]
+struct ValidateQuery {
+    on: Option<String>,
+}
+
 /// The checks of a submission without the submission: nothing is stored, sent or reported. Who may send as the
-/// seller is not checked (that is the account's participants, at submission).
+/// seller is not checked (that is the account's participants, at submission). `on`: by the rules of that day.
 /// A JSON document's answer also carries the generated UBL (`ubl`) and our totals (`totals`), refused or not.
 async fn validate(
     State(st): State<AppState>,
     c: Caller,
+    Params(q): Params<ValidateQuery>,
     headers: HeaderMap,
     RawBody(body): RawBody,
 ) -> ApiResult<Response> {
     c.require("documents:write")?;
+    let on = q.on.as_deref().map(|d| date(d, "on")).transpose()?;
+    if on.is_some() && st.cfg.validator_url.is_some() {
+        return Err(ApiError::bad_request(
+            "on: this service asks a validation service, which has the rules of today only",
+        ));
+    }
     let prepared = if is_json(&headers, &body)? {
         match prepare_json(&st, &body).await? {
             Ok(p) => Some(p),
             Err(json_doc::Refusal::Invalid(errors)) => {
-                let answer =
-                    json!({ "valid": false, "pint_version": null, "errors": errors, "ubl": null, "totals": null });
+                let answer = json!({ "valid": false, "pint_version": null, "errors": errors, "warnings": [],
+                                     "ubl": null, "totals": null });
                 let mut res = Json(answer).into_response();
                 res.extensions_mut().insert(crate::Repeatable);
                 return Ok(res);
@@ -267,7 +279,8 @@ async fn validate(
         Some(p) => p.xml.as_str(),
         None => xml_text(&body)?,
     };
-    let mut answer = match pipeline::check(&st, xml).await?.1 {
+    let checked = pipeline::check(&st, xml, on).await?.1;
+    let mut answer = match checked.verdict {
         Ok(u) => {
             let (s, r) = u.sender_receiver();
             // Another specification than PINT AE has no version here, and may have no UUID.
@@ -280,6 +293,10 @@ async fn validate(
             json!({ "valid": false, "pint_version": null, "errors": json_errors(&st, body.clone(), errors).await })
         }
         Err(errors) => json!({ "valid": false, "pint_version": null, "errors": errors }),
+    };
+    answer["warnings"] = match &prepared {
+        Some(_) => json_errors(&st, body.clone(), checked.warnings).await,
+        None => json!(checked.warnings),
     };
     if let Some(p) = prepared {
         answer["ubl"] = p.xml.into();
@@ -352,17 +369,18 @@ fn cursor(before: Option<&str>, before_id: Option<&str>) -> ApiResult<(Option<ti
     Ok((at, id))
 }
 
+/// A day in a query parameter.
+fn date(d: &str, name: &str) -> ApiResult<time::Date> {
+    time::Date::parse(d, time::macros::format_description!("[year]-[month]-[day]"))
+        .ok()
+        .filter(|d| (1..=9999).contains(&d.year()))
+        .ok_or_else(|| ApiError::bad_request(format!("{name} is YYYY-MM-DD")))
+}
+
 /// A date filter, as compared with `issue_date` (text, YYYY-MM-DD): the parsed date written back, so input
 /// the parser also takes (a sign, `+2026-01-01`) cannot compare as some other text.
 fn day(s: Option<&str>, name: &str) -> ApiResult<Option<String>> {
-    s.map(|d| {
-        time::Date::parse(d, time::macros::format_description!("[year]-[month]-[day]"))
-            .ok()
-            .filter(|d| (1..=9999).contains(&d.year()))
-            .map(|d| d.to_string())
-            .ok_or_else(|| ApiError::bad_request(format!("{name} is YYYY-MM-DD")))
-    })
-    .transpose()
+    s.map(|d| date(d, name).map(|d| d.to_string())).transpose()
 }
 
 async fn list(State(st): State<AppState>, c: Caller, Params(q): Params<ListQuery>) -> ApiResult<Json<Value>> {

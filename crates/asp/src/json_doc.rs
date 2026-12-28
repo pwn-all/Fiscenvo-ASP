@@ -244,11 +244,11 @@ fn uuid_for(doc: &Document) -> String {
 }
 
 /// The errors of a refused JSON submission as the API shows them: each violation with the field it is about
-/// (`path`), where one is known.
+/// (`path`), where one is known, instead of its place in the UBL that the client did not write.
 pub fn errors(body: &[u8], violations: &[Violation], version: &'static str) -> serde_json::Value {
     let paths = locate::locate(body, violations, version);
     let items = violations.iter().zip(paths).map(|(v, path)| {
-        let mut e = serde_json::json!({ "rule": v.rule, "severity": v.severity, "message": v.message });
+        let mut e = serde_json::json!(Violation { xpath: None, line: None, ..v.clone() });
         if let Some(p) = path {
             e["path"] = p.into();
         }

@@ -1,5 +1,6 @@
 //! The official rules as this service runs them (`asp::rules`) against Saxon-HE, the reference engine, on the same
-//! stylesheets: for each specification and each release, one valid document and every one-step damage of it.
+//! stylesheets: for each specification and each release, one valid document and every one-step damage of it. The same
+//! rules must refuse it, the same ones warn, and each at the same element.
 //! Needs java and network on first run: `cargo test -p fiscenvo-asp --test official_rules -- --ignored`.
 //! That the stylesheets are the publishers' own: scripts/compare-rules.py.
 mod common;
@@ -86,11 +87,25 @@ fn damaged(xml: &str) -> Vec<String> {
     out
 }
 
-/// The fatal rules Saxon-HE finds in each file of `dir`; None for a file on which a stylesheet stopped.
-fn saxon(sheets: &[PathBuf], dir: &Path) -> BTreeMap<String, Option<BTreeSet<String>>> {
-    let mut found: BTreeMap<String, Option<BTreeSet<String>>> = std::fs::read_dir(dir)
+/// The rules that a document breaks, each with whether that refuses it, and the first element in which it does: the
+/// name and the number of each step to it.
+type Broken = BTreeMap<(String, bool), Vec<(String, usize)>>;
+
+/// The steps of a place as we write it (`/Invoice/cac:Party[2]`) or as the stylesheets do
+/// (`/*:Invoice[namespace-uri()='…'][1]/*:Party[namespace-uri()='…'][2]`).
+fn steps(place: &str) -> Vec<(String, usize)> {
+    let step = |s: &str| {
+        let name = s.split('[').next().unwrap().rsplit(':').next().unwrap();
+        (name.to_string(), s.rsplit('[').next().unwrap().trim_end_matches(']').parse().unwrap_or(1))
+    };
+    place.split('/').skip(1).map(step).collect()
+}
+
+/// What Saxon-HE finds in each file of `dir`; None for a file on which a stylesheet stopped.
+fn saxon(sheets: &[PathBuf], dir: &Path) -> BTreeMap<String, Option<Broken>> {
+    let mut found: BTreeMap<String, Option<Broken>> = std::fs::read_dir(dir)
         .unwrap()
-        .map(|f| (f.unwrap().file_name().into_string().unwrap(), Some(BTreeSet::new())))
+        .map(|f| (f.unwrap().file_name().into_string().unwrap(), Some(Broken::new())))
         .collect();
     let out = dir.with_extension("svrl");
     for sheet in sheets {
@@ -113,13 +128,15 @@ fn saxon(sheets: &[PathBuf], dir: &Path) -> BTreeMap<String, Option<BTreeSet<Str
             }
             let Some(rules) = rules else { continue };
             let report = std::fs::read_to_string(out.join(name)).unwrap();
-            for hit in
-                report.split("<svrl:failed-assert").skip(1).chain(report.split("<svrl:successful-report").skip(1))
-            {
-                let tag = hit.split('>').next().unwrap();
+            for tag in report.split("<svrl:").filter_map(|hit| hit.split('>').next()) {
+                if !(tag.starts_with("failed-assert ") || tag.starts_with("successful-report ")) {
+                    continue;
+                }
                 let get = |k: &str| tag.split(&format!(" {k}=\"")).nth(1).map(|v| v.split('"').next().unwrap());
-                if !matches!(get("flag").or(get("role")), Some("warning" | "information")) {
-                    rules.insert(get("id").unwrap_or("?").to_string());
+                let severity = get("flag").or(get("role"));
+                if severity != Some("information") {
+                    let rule = (get("id").unwrap_or("?").to_string(), severity != Some("warning"));
+                    rules.entry(rule).or_insert_with(|| steps(get("location").unwrap()));
                 }
             }
         }
@@ -280,9 +297,10 @@ fn reports_satisfy_the_rules_of_oman_and_slovakia() {
                 }
             }
         }
-        for (file, refused) in saxon(&sheets, &dir) {
-            let refused = refused.unwrap_or_else(|| panic!("{file}: the rules stopped"));
-            assert_eq!(!refused.is_empty(), file.starts_with("damaged"), "{file} of {country}: {refused:?}");
+        for (file, broken) in saxon(&sheets, &dir) {
+            let broken = broken.unwrap_or_else(|| panic!("{file}: the rules stopped"));
+            let refused = broken.keys().any(|(_, refuses)| *refuses);
+            assert_eq!(refused, file.starts_with("damaged"), "{file} of {country}: {broken:?}");
         }
     }
     std::fs::remove_dir_all(tmp).unwrap();
@@ -302,7 +320,8 @@ fn a_malaysian_document_stays_valid_with_its_validation() {
             let validated = fiscenvo_asp::myinvois::document::enrich(xml, "F9D425P6DS7D8IU", link, at).unwrap();
             for xml in [xml, &validated] {
                 assert!(ubl::parse(xml).is_ok(), "{:?}", ubl::parse(xml).err());
-                assert_eq!(loaded.check(spec, false, release.from, xml).unwrap(), vec![], "{}", release.version);
+                let found = loaded.check(spec, false, release.from, xml).unwrap();
+                assert_eq!(found.errors, [], "{}", release.version);
             }
         }
     }
@@ -323,24 +342,29 @@ fn our_engine_decides_as_saxon_does() {
                 let t = t.join().unwrap();
                 total.documents += t.documents;
                 total.refused += t.refused;
+                total.warned += t.warned;
                 total.structure += t.structure;
                 total.rules.extend(t.rules);
                 total.wrong.extend(t.wrong);
             }
         });
     }
-    let Tally { documents, refused, structure, rules, wrong } = total;
-    eprintln!("{documents} documents ({structure} of a wrong structure), {refused} refused, {} rules hit", rules.len());
+    let Tally { documents, refused, warned, structure, rules, wrong } = total;
+    eprintln!(
+        "{documents} documents ({structure} of a wrong structure), {refused} refused, {warned} warned, {} rules hit",
+        rules.len()
+    );
     assert!(wrong.is_empty(), "{} of {documents} differ (in {}):\n{}", wrong.len(), tmp.display(), wrong.join("\n"));
     std::fs::remove_dir_all(tmp).unwrap();
     // The comparison is only worth something when both verdicts are common.
-    assert!(refused * 3 > documents && refused < documents);
+    assert!(refused * 3 > documents && refused < documents && warned > 0);
 }
 
 #[derive(Default)]
 struct Tally {
     documents: usize,
     refused: usize,
+    warned: usize,
     structure: usize,
     rules: BTreeSet<String>,
     wrong: Vec<String>,
@@ -363,7 +387,7 @@ fn compare(s: &Sample, loaded: &rules::Rules, tmp: &Path) -> Tally {
             let Some(good) = s.document(kind, 1) else { continue };
             let what = format!("{}{}-{name}-{}", s.spec, if s.self_billed { "-sb" } else { "" }, release.version);
             let check = |xml: &str| loaded.check(s.spec(), s.self_billed, release.from, xml);
-            let findings = (ubl::parse(&good).err(), check(&good).unwrap());
+            let findings = (ubl::parse(&good).err(), check(&good).unwrap().errors);
             if findings != (None, vec![]) {
                 t.wrong.push(format!("{what}: the sample is refused: {findings:?}"));
                 continue;
@@ -375,15 +399,25 @@ fn compare(s: &Sample, loaded: &rules::Rules, tmp: &Path) -> Tally {
                 std::fs::write(dir.join(format!("{i:04}.xml")), xml).unwrap();
             }
             for ((file, theirs), xml) in saxon(&sheets, &dir).into_iter().zip(&all) {
-                let ours = check(xml).map(|v| v.into_iter().map(|v| v.rule).collect::<BTreeSet<_>>());
+                let ours = check(xml).map(|f| {
+                    let mut broken = Broken::new();
+                    for (v, refuses) in f.errors.iter().map(|v| (v, true)).chain(f.warnings.iter().map(|v| (v, false)))
+                    {
+                        let place = steps(v.xpath.as_deref().unwrap_or_default());
+                        broken.entry((v.rule.clone(), refuses)).or_insert(place);
+                    }
+                    broken
+                });
                 let structure = ubl::parse(xml).is_err();
                 t.documents += 1;
                 t.structure += usize::from(structure);
-                t.refused += usize::from(theirs.as_ref().is_some_and(|r| !r.is_empty()));
-                t.rules.extend(theirs.iter().flatten().map(|r| format!("{} {r}", s.spec)));
+                let refusing = || theirs.iter().flatten().filter(|((_, refuses), _)| *refuses);
+                t.refused += usize::from(refusing().next().is_some());
+                t.warned += usize::from(theirs.as_ref().is_some_and(|b| b.keys().any(|(_, refuses)| !refuses)));
+                t.rules.extend(refusing().map(|((rule, _), _)| format!("{} {rule}", s.spec)));
                 // Where the rules stop with a type error, the document is refused: here, or by its structure before.
                 let same = match &theirs {
-                    None => structure || ours.as_ref().is_ok_and(|r| r.contains("asp-rules")),
+                    None => structure || ours.as_ref().is_ok_and(|b| b.contains_key(&("asp-rules".to_string(), true))),
                     Some(theirs) => ours.as_ref() == Ok(theirs),
                 };
                 if !same {
@@ -396,7 +430,8 @@ fn compare(s: &Sample, loaded: &rules::Rules, tmp: &Path) -> Tally {
 }
 
 /// The rules' bound of work (`rules::MAX_WORK`) is for what no invoice has: one of 5 000 lines is as far from it as it should
-/// be for the largest that the parser takes, of seven times as many, to stay below too.
+/// be for the largest that the parser takes, of seven times as many, to stay below too. The lower one of the look ahead
+/// is above what an invoice of 1 000 lines takes.
 #[test]
 #[ignore = "downloads the official rules; run explicitly"]
 fn an_invoice_of_thousands_of_lines_is_read_by_every_rule() {
@@ -415,11 +450,15 @@ fn an_invoice_of_thousands_of_lines_is_read_by_every_rule() {
                 let line = line.replacen(amount, &format!("{amount}{period}"), 1) + "\n";
                 let numbered = |n| line.replacen("ID>1<", &format!("ID>{n}<"), 1);
                 let after = &xml[xml.rfind(close).unwrap() + close.len()..];
-                let xml = format!("{}{}{after}", &xml[..start], (1..=5000).map(numbered).collect::<String>());
+                let of = |lines| format!("{}{}{after}", &xml[..start], (1..=lines).map(numbered).collect::<String>());
+                let ahead =
+                    loaded.ahead(s.spec(), s.self_billed, rules::releases(s.spec(), s.self_billed)[0].from, &of(1000));
+                assert!(ahead.iter().all(|v| v.rule != "asp-next-release"), "{}: {ahead:?}", s.spec);
+                let xml = of(5000);
                 assert!(ubl::parse(&xml).is_ok() && xml.contains("ID>5000<"));
                 for release in rules::releases(s.spec(), s.self_billed) {
                     let work = einvoice_xpath_eval::WorkLimit::from_here(0);
-                    let found = loaded.check(s.spec(), s.self_billed, release.from, &xml).unwrap();
+                    let found = loaded.check(s.spec(), s.self_billed, release.from, &xml).unwrap().errors;
                     // Its totals are not those of its lines.
                     assert!(!found.is_empty() && found.iter().all(|v| v.rule != "asp-rules"), "{}: {found:?}", s.spec);
                     let units = work.used();

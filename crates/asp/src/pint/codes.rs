@@ -358,10 +358,10 @@ impl Rules<'_> {
         }
     }
     pub fn codes(&mut self, doc: &Document) {
-        self.section = "UBL values and code lists";
         for i in 0..doc.nodes.len() {
             let Some(el) = doc.element(i) else { continue };
             let n = Node::new(doc, i);
+            self.at(n);
             let name = n.name();
             let parent = n.parent();
             if n.empty() && !(self.legacy && claimed_before_empty_check(n)) {

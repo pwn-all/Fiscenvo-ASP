@@ -84,7 +84,6 @@ impl Rules<'_> {
                 _ => {}
             }
         }
-        self.section = "VAT breakdown";
         for subtotal in self.all("TaxSubtotal") {
             self.any_subtotal(subtotal);
         }
@@ -92,6 +91,7 @@ impl Rules<'_> {
             self.subtotal(&mut b, subtotal);
         }
         for cat in all.iter().filter(|c| c.name() == "TaxCategory" && c.value("ID") == "S") {
+            self.at(*cat);
             self.require("ibr-190-ae", cat.fields("Percent").all(|p| p.num_text() == Some(D::from(5))));
         }
         self.require("ibr-151-ae", !matches!(self.type_code.as_str(), "380" | "381") || b.non_exempt);
@@ -107,7 +107,7 @@ impl Rules<'_> {
     }
 
     fn line_tax(&mut self, b: &mut Breakdown, l: Node<'_>, buyer_tax: bool) {
-        self.section = "Line VAT category and extension";
+        self.at(l);
         let item = l.group("Item");
         let cats: Vec<_> = item.groups("ClassifiedTaxCategory").collect();
         let extension = l.group("ItemPriceExtension");
@@ -124,6 +124,7 @@ impl Rules<'_> {
         let mut additional = false;
         let mut positive = false;
         for cat in cats {
+            self.at(cat);
             let raw = cat.value("ID");
             let code = category(&raw);
             let rate = cat.num("Percent");
@@ -164,17 +165,18 @@ impl Rules<'_> {
                 Additional => {}
             }
         }
+        self.at(l);
         self.require("ibr-111-ae", !additional || positive);
     }
 
     fn adjustment_tax(&mut self, b: &mut Breakdown, a: Node<'_>) {
-        self.section = "Allowance and charge VAT";
         let charge = matches!(a.value("ChargeIndicator").trim_matches(WS), "true" | "1");
         let rule = |discount, fee| if charge { fee } else { discount };
         let amount = a.num("Amount").unwrap_or_default();
         let document = matches!(a.parent().name(), "Invoice" | "CreditNote");
         let mut seen = HashSet::new();
         for cat in a.groups("TaxCategory") {
+            self.at(cat);
             let raw = cat.value("ID");
             let Some(c) = category(&raw) else { continue };
             let rate = cat.num("Percent");
@@ -207,6 +209,7 @@ impl Rules<'_> {
 
     /// Every VAT breakdown, a line's or an item price's too.
     fn any_subtotal(&mut self, s: Node<'_>) {
+        self.at(s);
         let cat = s.group("TaxCategory");
         let raw = cat.value("ID");
         self.require("aligned-ibrp-045", s.has("TaxableAmount"));
@@ -221,6 +224,7 @@ impl Rules<'_> {
     }
 
     fn subtotal(&mut self, b: &mut Breakdown, s: Node<'_>) {
+        self.at(s);
         let cat = s.group("TaxCategory");
         let raw = cat.value("ID");
         let code = category(&raw);

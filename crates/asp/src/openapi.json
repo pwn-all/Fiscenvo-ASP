@@ -1519,6 +1519,13 @@
               "string",
               "null"
             ]
+          },
+          "warnings": {
+            "description": "In the answer to the submission that stored the document only. What refuses nothing.",
+            "items": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -3935,13 +3942,29 @@
         "type": "object"
       },
       "Problem": {
-        "description": "One reason a document is refused.",
+        "description": "One thing that is wrong with a document: in `errors` it is refused for it, in `warnings` it is not.",
         "properties": {
           "expected": {
             "description": "`json-total` only: the value we calculated.",
             "type": "string"
           },
+          "line": {
+            "description": "UBL documents only: the line of your document on which that element begins, or on which the XML cannot be read (`asp-xml`).",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "link": {
+            "description": "PINT AE rules only: the page on which OpenPeppol publishes the rule.",
+            "format": "uri",
+            "type": "string"
+          },
+          "mandatory_from": {
+            "description": "In `warnings` only: the day on which the release of the rules is mandatory that refuses the document for this. It is past for a document that satisfies only the PINT AE release before the current one.",
+            "format": "date",
+            "type": "string"
+          },
           "message": {
+            "description": "What is wrong. For PINT AE also what to write instead, with the UBL element and the number of its business term (IBT, IBG or BTAE).",
             "type": "string"
           },
           "path": {
@@ -3953,7 +3976,15 @@
             "type": "string"
           },
           "severity": {
-            "const": "fatal",
+            "description": "`fatal` in `errors`, `warning` in `warnings`.",
+            "enum": [
+              "fatal",
+              "warning"
+            ],
+            "type": "string"
+          },
+          "xpath": {
+            "description": "UBL documents only: the element the rule is about, with the names as your document writes them (`/Invoice/cac:InvoiceLine[3]/cac:Item`; `[3]` is the third of that name), or the one that lacks something. The same mistake in many places is named once, at the first. Absent when the rule is about no one place.",
             "type": "string"
           }
         },
@@ -4350,12 +4381,20 @@
           },
           "valid": {
             "type": "boolean"
+          },
+          "warnings": {
+            "description": "What refuses nothing: what the rules only advise, and what another release of them refuses than the one the document satisfies (with `mandatory_from`). At most 100, those of the next release first.",
+            "items": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "type": "array"
           }
         },
         "required": [
           "valid",
           "pint_version",
-          "errors"
+          "errors",
+          "warnings"
         ],
         "type": "object"
       },
@@ -4756,7 +4795,7 @@
         ]
       },
       "post": {
-        "description": "Validates the document against PINT AE (the current release first, then the legacy one), stores it, and\nqueues its sending over Peppol and its report to the FTA. The document, its events and its jobs are stored\ntogether or not at all, so nothing that was accepted is forgotten: its `state` and `fta_state` say what became of it.\n\nA UBL document of another specification this service exchanges (`Specification`) is validated against that\none's official rules and sent the same way; `fta_state` is `not_required` unless its country gets reports (Oman, Singapore, Slovakia). Its\nsender is a participant with that specification, never a `0235:` one.\n\n* The seller's endpoint (the buyer's, for self-billing) must be a registered participant of this company\n  (`403` otherwise); in the sandbox, one of its sandbox participants.\n* The same UUID (BTAE-07) cannot be submitted twice (`409`), nor the same invoice or credit note number of\n  the same seller under another UUID (`409` naming the first document). Outside the UAE a document that the\n  receiver's access point refused with an MLS `RE` (`state` `failed`) is corrected under the same number: the\n  new one takes its place, and the refused one becomes `rejected`.\n* In the UAE and Oman the sale is reported while the document is on its way. So a receiver of whom the network says\n  that he cannot get it over Peppol is `422 receiver_not_on_peppol` before anything is stored; the message names the\n  endpoint that the authority has for such a buyer (or, for a self-billed import in Oman, seller), with which the sale is\n  only reported, where this service takes it. A receiver whose entry on Peppol cannot be used is\n  `422 receiver_unreachable`. When the network does not answer within seconds, or when it is only the certificate in\n  that entry that has expired or was revoked, the document is accepted, and tried for three days.\n* A refused document is stored as `rejected` and answered `422` with its `errors`. It is kept 30 days for\n  troubleshooting; it is no tax record.\n* A JSON document (`application/json`) is read strictly, its amounts and totals are calculated as PINT AE\n  defines them, and the UBL written from it goes through the same steps. One that cannot become UBL is\n  `422 invalid_document` and nothing is stored. Its stored errors also name the JSON field (`path`).\n  The body and the UBL written from it are each limited to `MAX_DOCUMENT_BYTES`.\n",
+        "description": "Validates the document against PINT AE (the current release first, then the legacy one), stores it, and\nqueues its sending over Peppol and its report to the FTA. The document, its events and its jobs are stored\ntogether or not at all, so nothing that was accepted is forgotten: its `state` and `fta_state` say what became of it.\n\nA UBL document of another specification this service exchanges (`Specification`) is validated against that\none's official rules and sent the same way; `fta_state` is `not_required` unless its country gets reports (Oman, Singapore, Slovakia). Its\nsender is a participant with that specification, never a `0235:` one.\n\n* The seller's endpoint (the buyer's, for self-billing) must be a registered participant of this company\n  (`403` otherwise); in the sandbox, one of its sandbox participants.\n* The same UUID (BTAE-07) cannot be submitted twice (`409`), nor the same invoice or credit note number of\n  the same seller under another UUID (`409` naming the first document). Outside the UAE a document that the\n  receiver's access point refused with an MLS `RE` (`state` `failed`) is corrected under the same number: the\n  new one takes its place, and the refused one becomes `rejected`.\n* In the UAE and Oman the sale is reported while the document is on its way. So a receiver of whom the network says\n  that he cannot get it over Peppol is `422 receiver_not_on_peppol` before anything is stored; the message names the\n  endpoint that the authority has for such a buyer (or, for a self-billed import in Oman, seller), with which the sale is\n  only reported, where this service takes it. A receiver whose entry on Peppol cannot be used is\n  `422 receiver_unreachable`. When the network does not answer within seconds, or when it is only the certificate in\n  that entry that has expired or was revoked, the document is accepted, and tried for three days.\n* A refused document is stored as `rejected` and answered `422` with its `errors`. It is kept 30 days for\n  troubleshooting; it is no tax record.\n* `warnings` in the answer refuse nothing: what the rules only advise, and what the next release of them will refuse, with\n  its day. They are not stored: a repeat of the request and `GET /v1/documents/{id}` do not have them.\n* A JSON document (`application/json`) is read strictly, its amounts and totals are calculated as PINT AE\n  defines them, and the UBL written from it goes through the same steps. One that cannot become UBL is\n  `422 invalid_document` and nothing is stored. Its stored errors also name the JSON field (`path`).\n  The body and the UBL written from it are each limited to `MAX_DOCUMENT_BYTES`.\n",
         "operationId": "submitDocument",
         "parameters": [
           {
@@ -4851,7 +4890,8 @@
                   "state": "validated",
                   "status": "submitted",
                   "updated_at": "2026-12-16T10:00:00.123456Z",
-                  "uuid": "6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+                  "uuid": "6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+                  "warnings": []
                 },
                 "schema": {
                   "$ref": "#/components/schemas/Document"
@@ -4925,16 +4965,19 @@
                       "document_type": "",
                       "errors": [
                         {
-                          "message": "Monetary totals failed PINT AE rule ibr-co-15",
+                          "line": 71,
+                          "link": "https://docs.peppol.eu/poac/ae/v1.0.5/pint-ae/trn-invoice/rule/ibr-co-15/",
+                          "message": "The total with VAT is wrong: cbc:TaxInclusiveAmount (IBT-112) must be cbc:TaxExclusiveAmount (IBT-109) plus the VAT total (IBT-110)",
                           "rule": "ibr-co-15",
-                          "severity": "fatal"
+                          "severity": "fatal",
+                          "xpath": "/Invoice/cac:LegalMonetaryTotal/cbc:TaxInclusiveAmount"
                         }
                       ],
                       "fta_state": "not_required",
                       "id": "7a1e2b3c-4d5e-4f60-8a1b-2c3d4e5f6a7b",
                       "issue_date": null,
                       "kind": "unknown",
-                      "message": "Rejected: Monetary totals failed PINT AE rule ibr-co-15",
+                      "message": "Rejected: The total with VAT is wrong: cbc:TaxInclusiveAmount (IBT-112) must be cbc:TaxExclusiveAmount (IBT-109) plus the VAT total (IBT-110)",
                       "number": null,
                       "pint_version": null,
                       "receiver": "",
@@ -4942,7 +4985,8 @@
                       "state": "rejected",
                       "status": "rejected",
                       "updated_at": "2026-12-16T10:00:00.123456Z",
-                      "uuid": null
+                      "uuid": null,
+                      "warnings": []
                     }
                   }
                 },
@@ -7846,11 +7890,21 @@
     },
     "/v1/validate": {
       "post": {
-        "description": "The checks of `POST /v1/documents` without the submission: nothing is stored, sent or reported, and the number stays free. Whether this company may send as the seller is not checked (that depends on its participants, at submission), nor what MyInvois asks for (`asp-myinvois-…`), nor whether the receiver can be reached (`receiver_not_on_peppol`, `receiver_unreachable`; `GET /v1/lookup` tells). `200` either way; `errors` are what a submission gets in its `422`. For a JSON document the answer adds `ubl` (the UBL written from it, or `null`) and `totals` (ours, or `null`).",
+        "description": "The checks of `POST /v1/documents` without the submission: nothing is stored, sent or reported, and the number stays free. Whether this company may send as the seller is not checked (that depends on its participants, at submission), nor what MyInvois asks for (`asp-myinvois-…`), nor whether the receiver can be reached (`receiver_not_on_peppol`, `receiver_unreachable`; `GET /v1/lookup` tells). `200` either way; `errors` are what a submission gets in its `422`, and `warnings` refuse nothing. For a JSON document the answer adds `ubl` (the UBL written from it, or `null`) and `totals` (ours, or `null`).",
         "operationId": "validateDocument",
         "parameters": [
           {
             "$ref": "#/components/parameters/traceparent"
+          },
+          {
+            "description": "Checks as on this day instead of today: the official rules change on the day on which OpenPeppol makes a release mandatory, and the next one is there before. PINT AE has none that is still to come. `400` where the operator has a validation service of its own, which knows the rules of today only.",
+            "example": "2027-02-22",
+            "in": "query",
+            "name": "on",
+            "schema": {
+              "format": "date",
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -7876,7 +7930,33 @@
                       "pint_version": null,
                       "totals": null,
                       "ubl": null,
-                      "valid": false
+                      "valid": false,
+                      "warnings": []
+                    }
+                  },
+                  "soon_refused": {
+                    "summary": "A UBL document that is valid today, and that the next release refuses",
+                    "value": {
+                      "document_type": "busdox-docid-qns::urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:cen.eu:en16931:2017#compliant#urn:fdc:peppol.eu:2017:poacc:billing:3.0::2.1",
+                      "errors": [],
+                      "issue_date": "2027-01-15",
+                      "kind": "invoice",
+                      "number": "2027-0117",
+                      "pint_version": null,
+                      "receiver": "9914:ATU12345675",
+                      "sender": "0106:12345678",
+                      "uuid": null,
+                      "valid": true,
+                      "warnings": [
+                        {
+                          "line": 34,
+                          "mandatory_from": "2027-02-22",
+                          "message": "Release 3.1.0, mandatory from 2027-02-22, refuses this: …",
+                          "rule": "PEPPOL-COMMON-R054",
+                          "severity": "warning",
+                          "xpath": "/Invoice/cac:AccountingSupplierParty/cac:Party/cac:PartyLegalEntity/cbc:CompanyID"
+                        }
+                      ]
                     }
                   },
                   "valid": {
@@ -7891,7 +7971,8 @@
                       "receiver": "0235:1007654321",
                       "sender": "0235:1001234567",
                       "uuid": "6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
-                      "valid": true
+                      "valid": true,
+                      "warnings": []
                     }
                   }
                 },

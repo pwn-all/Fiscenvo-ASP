@@ -14,12 +14,21 @@ mod parties;
 mod rules;
 mod vat;
 
-use crate::ubl::{Ubl, Violation};
+use crate::ubl::{Ubl, Violation, fatal};
 use peppol::xml::Document;
+use time::{Date, macros::date};
 
 /// Accepted PINT AE (Billing and Self-Billing) releases, current first, then legacy.
 pub const VERSIONS: &[&str] = &["1.0.5", "1.0.4"];
 pub const CURRENT: &str = VERSIONS[0];
+/// The first day it is the one to use (the table that [`crate::rules::Release::from`] names).
+pub const CURRENT_FROM: Date = date!(2026 - 12 - 03);
+
+/// Where OpenPeppol shows the rules of a release (1.0.4 has no address of its own: it is at the one without a version).
+fn pages(version: &str) -> String {
+    let version = if version == "1.0.4" { String::new() } else { format!("/v{version}") };
+    format!("https://docs.peppol.eu/poac/ae{version}")
+}
 
 /// Reads a list like `1.0.5,1.0.4` (PINT_AE_VERSIONS): known versions only, each once, at least one.
 pub fn parse_versions(list: &str) -> Result<Vec<&'static str>, String> {
@@ -55,10 +64,6 @@ pub fn first_satisfied(accepted: &[&'static str], ubl: &Ubl, doc: &Document) -> 
     Err(first.unwrap_or_else(|| vec![fatal("asp-pint-version", "no PINT AE version is accepted (PINT_AE_VERSIONS)")]))
 }
 
-fn fatal(rule: &str, message: &str) -> Violation {
-    Violation { rule: rule.into(), severity: "fatal", message: message.into() }
-}
-
 /// Apply one PINT AE release to a structurally parsed UBL document.
 pub fn check(version: &str, ubl: &Ubl, doc: &Document) -> Vec<Violation> {
     let mut rules = rules::Rules::new(version, ubl, doc);
@@ -68,7 +73,7 @@ pub fn check(version: &str, ubl: &Ubl, doc: &Document) -> Vec<Violation> {
     rules.money();
     rules.groups();
     rules.vat();
-    rules.finish()
+    rules.finish(&pages(version))
 }
 
 #[cfg(test)]
@@ -136,6 +141,85 @@ mod tests {
         assert_eq!(first(BOTH, CREDIT_NOTE), Ok("1.0.5"));
         let (u, d) = crate::ubl::read(INVOICE).unwrap();
         assert_eq!(first_satisfied(&[], &u, &d).unwrap_err()[0].rule, "asp-pint-version");
+    }
+
+    /// texts.txt has a sentence for each rule that the code can raise, and no other; what it leads through is UBL's.
+    #[test]
+    fn every_rule_has_a_sentence_of_its_own() {
+        let code = [
+            include_str!("pint/codes.rs"),
+            include_str!("pint/groups.rs"),
+            include_str!("pint/money.rs"),
+            include_str!("pint/parties.rs"),
+            include_str!("pint/rules.rs"),
+            include_str!("pint/vat.rs"),
+        ]
+        .concat();
+        let raised: std::collections::BTreeSet<&str> =
+            code.split('"').filter(|s| s.starts_with("ibr-") || s.starts_with("aligned-ibrp-")).collect();
+        let rows: Vec<Vec<&str>> = include_str!("pint/texts.txt")
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .map(|l| l.splitn(3, ' ').collect())
+            .collect();
+        assert_eq!(rows.iter().map(|r| r[0]).collect::<Vec<_>>(), raised.into_iter().collect::<Vec<_>>());
+        let ubl = include_str!("ubl/model.txt");
+        for row in rows {
+            let [rule, steps, text] = row[..] else { panic!("{row:?}") };
+            assert!((20..=400).contains(&text.len()) && !text.ends_with('.'), "{rule}: {text}");
+            for name in steps.split(['/', '|']).filter(|s| !matches!(*s, "" | "." | "..")) {
+                assert!(ubl.contains(&format!(":{name}")), "{rule}: {name} is no element");
+            }
+        }
+    }
+
+    /// The element that a rule is about, or that lacks something: with its place among those of its name, by the names
+    /// of the document; and the page of the rule.
+    #[test]
+    fn a_refusal_says_where_it_is() {
+        let found = |version: &str, xml: &str, rule: &str| {
+            let (u, d) = crate::ubl::parse(xml).unwrap_or_else(|v| panic!("{v:?}"));
+            let v = check(version, &u, &d).into_iter().find(|v| v.rule == rule).unwrap_or_else(|| panic!("no {rule}"));
+            (v.xpath.unwrap().to_string(), v.line.unwrap(), v.link.unwrap().to_string())
+        };
+        let start = INVOICE.find("  <cac:InvoiceLine>").unwrap();
+        let end = INVOICE.find("</Invoice>").unwrap();
+        let second =
+            INVOICE[start..end].replacen("      <cbc:Description>Installation service</cbc:Description>\n", "", 1);
+        let two = format!("{}{second}</Invoice>", &INVOICE[..end]);
+        let total = INVOICE.replace(">1050.00</cbc:TaxInclusiveAmount>", ">1050.01</cbc:TaxInclusiveAmount>");
+        let zero = INVOICE.replace("<cbc:ID>S<", "<cbc:ID>Z<").replace("<cbc:Percent>5<", "<cbc:Percent>0<");
+        let own_names = INVOICE
+            .replace(
+                "<cbc:DocumentCurrencyCode>AED<",
+                &format!("<DocumentCurrencyCode xmlns=\"{}\">XYZ<", crate::ubl::CBC),
+            )
+            .replace("</cbc:DocumentCurrencyCode>", "</DocumentCurrencyCode>");
+        const PARTY: &str = "/Invoice/cac:AccountingSupplierParty/cac:Party";
+        const LINE: &str = "/Invoice/cac:InvoiceLine";
+        for (xml, rule, xpath, line) in [
+            (total, "ibr-co-15", "/Invoice/cac:LegalMonetaryTotal/cbc:TaxInclusiveAmount".to_string(), 71),
+            (two.clone(), "ibr-125-ae", format!("{LINE}[2]/cac:Item"), 102),
+            // Nothing to point at: the element that lacks it.
+            (INVOICE.replace("  <cbc:DueDate>2027-01-14</cbc:DueDate>\n", ""), "ibr-127-ae", "/Invoice".into(), 2),
+            (
+                INVOICE.replace("<cbc:CityName>Dubai</cbc:CityName>", ""),
+                "ibr-143-ae",
+                format!("{PARTY}/cac:PostalAddress"),
+                18,
+            ),
+            // From the line's category to the line's own amounts, and from any line to the buyer.
+            (zero.clone(), "ibr-165-ae", format!("{LINE}/cac:ItemPriceExtension/cac:TaxTotal/cbc:TaxAmount"), 95),
+            (zero, "aligned-ibrp-z-09", "/Invoice/cac:TaxTotal/cac:TaxSubtotal/cbc:TaxAmount".into(), 64),
+            (own_names, "ibr-cl-04", "/Invoice/DocumentCurrencyCode".into(), 12),
+        ] {
+            let page = format!("https://docs.peppol.eu/poac/ae/v1.0.5/pint-ae/trn-invoice/rule/{rule}/");
+            assert_eq!(found("1.0.5", &xml, rule), (xpath, line, page), "{rule}");
+        }
+        // Other documents have pages of their own, and so has the release before.
+        let credit = CREDIT_NOTE_LEGACY_ONLY.replace("billing", "selfbilling");
+        let page = "https://docs.peppol.eu/poac/ae/pint-ae-sb/trn-creditnote/rule/ibr-cl-01/";
+        assert_eq!(found("1.0.4", &credit, "ibr-cl-01").2, page);
     }
 
     /// The 1.0.4 artefacts never check a credit note's VAT breakdown against its VAT total (EN 16931 does), so

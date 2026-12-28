@@ -87,6 +87,9 @@ authorities themselves. What the operator has to obtain in each country, and wha
   23 000 generated documents per release, verdicts and rule ids match the official XSD and Schematron, two deliberate stricter checks aside. Every other
   specification is checked by its official Schematron itself, in the same process and with the verdicts of Saxon-HE.
   [Validation](docs/ARCHITECTURE.md#validation)
+- **Errors that a developer can act on.** Each has the path and the line of its element; for PINT AE it says in plain words
+  what is wrong and what to write instead, and links the rule's official page. Warnings say what the next release of the
+  rules will refuse, and from which day. [What is wrong, and what will be](docs/API.md#what-is-wrong-and-what-will-be)
 - **Reports to the tax authorities.** In the UAE a Tax Data Document for every sent document and UAE-originated received
   document (`TDT-006`: `S` submit, `R` resubmit, `W` withdraw on C3 rejection, `F` failed inbound validation; dynamic
   `TDT-011` `D`/`IP`/`INP`; `MLS_TYPE=ALWAYS_SEND`), sent over Peppol to `0242:000773` (configurable); corner 5's receipt

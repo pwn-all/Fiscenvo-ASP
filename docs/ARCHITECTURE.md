@@ -298,7 +298,13 @@ the cases the current release refuses for ibr-co-14).
    and PINT AE Self-Billing Schematron of 1.0.5 and 1.0.4 (shared PINT rules `ibr-*`, `ibr-co-*`, `ibr-cl-*`,
    `ibr-sr-*`, the UAE rules `ibr-*-ae`, the aligned rules `aligned-ibrp-*`), reported with the official rule ids;
    arithmetic in checked `Decimal` (no overflow, no panic), rounding to the currency's precision where 1.0.5 asks for
-   it.
+   it. What a client reads is `pint/texts.txt`: for each of the 294 rules one sentence of ours (what is wrong, what to write
+   instead) and the way to the element that it is about. OpenPeppol's own texts are not shipped: the specification says that it
+   "may not be modified, re-distribute, sold or repackaged in any other way without the prior consent of OpenPEPPOL AISBL"
+   (PINT AE 1.0.5, "Statement of copyright"). `ubl::place` turns the element into a path and a line, once a rule has failed and in
+   one walk over the siblings, so a valid document pays nothing for it. The page of each rule (`link`) is
+   `https://docs.peppol.eu/poac/ae/v1.0.5/<pint-ae or pint-ae-sb>/<trn-invoice or trn-creditnote>/rule/<id>/`, that of 1.0.4 the
+   same without a version; every rule that a release can raise answered there on 2026-12-28.
 3. **Proof of equivalence: differential testing** (`crates/asp/tests/pint_differential.rs`, generator
    `crates/asp/tests/pint_corpus`): a seeded generator derives from our fixtures 23 042 documents for 1.0.5 and
    23 030 for 1.0.4 (billing and self-billing, invoice and credit note; 5 902 and 6 140 of them valid): every VAT
@@ -325,7 +331,9 @@ the cases the current release refuses for ibr-co-14).
    `replay_official_verdicts` checks our validator against them on every `cargo test`. `make pint-diff` (Java,
    the cached artefacts pinned by SHA-256 in `scripts/official-validate.sh`) runs the official artefacts again and
    fails on any disagreement or stale expectation (`UPDATE_PINT=1` rewrites them). On a new PINT AE release: add it
-   to `asp::pint::VERSIONS` and the script's pins, run `make pint-diff`, implement the differences until it passes.
+   to `asp::pint::VERSIONS` (with `CURRENT_FROM`, and `pages` when its rules are published elsewhere) and the script's
+   pins, run `make pint-diff`, implement the differences until it passes; `pint/texts.txt` gets a sentence for each new rule
+   (a test names those that have none).
 5. **Residual risk, and the other specifications** (below): a rule the corpus never triggers could be implemented wrongly
    (the untriggered list above);
    XPath subtleties outside the generated shapes; code lists that change between releases (pinned with the
@@ -344,7 +352,21 @@ the cases the current release refuses for ibr-co-14).
      text, and every helper definition. Run it when a release is added.
    * `crates/asp/tests/official_rules.rs` (`make official`) compares the engine with Saxon-HE on the same stylesheets:
      for each specification and release a valid document and every one-step damage of it, 47,318 documents and 1,087
-     different rules on 2026-12-27, no difference; and exchanges documents of every specification end to end.
+     different rules on 2026-12-28. The same rules refuse (19,763 documents), the same warn (15,750), and each at the same
+     element. It also exchanges documents of every specification end to end.
+   * **Where, at a bounded cost.** The published stylesheets write a location to each finding by counting the siblings
+     before its element, minutes of work for one mistake on thousands of lines. `rules::with_offsets` writes instead at which
+     byte the element begins, which the engine knows (`source-offset()`, `third_party/README.md`); for the at most 100 errors
+     and 100 warnings that are answered our own reading of the document gives path and line afterwards.
+   * **Warnings** (severity `warning`; `information` is left out: PINT OM sends its version with every document) go into the answer
+     to the client and refuse nothing. They are not stored.
+   * **The next release.** `rules::releases` names the first day of each. A client's document that passes is run through the
+     next release as well, in the same turn (`Rules::ahead`), and `POST /v1/validate?on=` takes any day. For the weeks until
+     that day it doubles what the rules cost: on one core, 1 to 3 ms more for an invoice of two lines, 10 to 35 ms for one of
+     100, by specification. It is bounded: at a fiftieth of `MAX_WORK` a stylesheet stops, which 1 250 lines of BIS Billing 3
+     do not reach nor 2 500 of PINT SG, and the client is told to ask with `on`. A received document is judged by today's
+     rules only. PINT AE has nothing to run ahead: a document that satisfies only the release before the current one was tried
+     with that one first, and gets its refusals as warnings.
    * Rules that stop with a type error on a document of a valid structure (Saxon-HE does too) refuse it
      (`asp-rules`), and so do those that take more work than twice that of the largest invoice of ordinary lines (some rules
      compare each element, or each digit of a number, with each other one; `rules::MAX_WORK` counts work, not time, so the
@@ -379,7 +401,7 @@ docs/JSON-INVOICES.md). It is a front end to the existing pipeline, not a second
 4. **Submit**: the UBL goes to `pipeline::submit_with` / `pipeline::check`, the same code as an XML submission:
    validation against every accepted version, idempotency (the digest is the UBL's), duplicate UUID and number,
    storage, sending, reporting. The JSON is not stored.
-5. **Name the field** (`json_doc::locate`): the validator reports rule ids, not places. A table maps each rule a client can cause to the JSON fields it may concern; where there are several, or
+5. **Name the field** (`json_doc::locate`): the validator names places in the UBL, which the client did not write. A table maps each rule a client can cause to the JSON fields it may concern; where there are several, or
    the field is in an array, the rule is reproduced on variants of the client's document (other candidates swapped
    for known-good values from `json_doc/fields.json`, arrays halved down to the first element that still raises it),
    at most 120 validations and 32 MiB of UBL written per request (so the search never costs more than checking one

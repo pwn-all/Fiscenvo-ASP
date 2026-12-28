@@ -5,7 +5,10 @@ use std::collections::{BTreeMap, HashSet};
 use peppol::xml::{Document, NodeId};
 use rust_decimal::Decimal;
 
-use crate::ubl::{CAC, CBC, Ubl, Violation, WS};
+use crate::ubl::{CAC, CBC, Kind, Ubl, Violation, WS, deepest, fatal, place};
+
+/// Where each rule looks, and what is wrong when it fails.
+const TEXTS: &str = include_str!("texts.txt");
 
 #[derive(Clone, Copy)]
 pub(super) struct Node<'a> {
@@ -94,8 +97,10 @@ pub(super) struct Rules<'a> {
     /// The type and currency codes as written: most rules compare them without normalize-space.
     pub type_code: String,
     pub currency: String,
-    errors: BTreeMap<&'static str, &'static str>,
-    pub section: &'static str,
+    /// Each rule that failed, with the first element in which it did.
+    errors: BTreeMap<&'static str, NodeId>,
+    /// The element that the rules look at.
+    at: NodeId,
 }
 
 impl<'a> Rules<'a> {
@@ -109,7 +114,7 @@ impl<'a> Rules<'a> {
                 *dst = b == b'1';
             }
         }
-        let invoice = u.kind == crate::ubl::Kind::Invoice;
+        let invoice = u.kind == Kind::Invoice;
         let type_code = root.value(if invoice { "InvoiceTypeCode" } else { "CreditNoteTypeCode" });
         let mut rules = Self {
             root,
@@ -121,7 +126,7 @@ impl<'a> Rules<'a> {
             type_code,
             currency: root.value("DocumentCurrencyCode"),
             errors: BTreeMap::new(),
-            section: "Document identifiers",
+            at: doc.root,
         };
         rules.require("ibr-154-ae", binary);
         rules
@@ -130,16 +135,28 @@ impl<'a> Rules<'a> {
         let doc = self.root.doc;
         (0..doc.nodes.len()).filter(move |&id| doc.is(id, CAC, name)).map(move |id| Node::new(doc, id))
     }
+    /// The rules that follow look at `n`: a failure is in it, or where texts.txt leads from it.
+    pub fn at(&mut self, n: Node<'_>) {
+        self.at = n.id.unwrap_or(self.root.doc.root);
+    }
     pub fn require(&mut self, rule: &'static str, valid: bool) {
         if !valid {
-            self.errors.entry(rule).or_insert(self.section);
+            self.errors.entry(rule).or_insert(self.at);
         }
     }
-    pub fn finish(self) -> Vec<Violation> {
-        self.errors
-            .into_iter()
-            .map(|(rule, section)| super::fatal(rule, &format!("{section} failed PINT AE rule {rule}")))
-            .collect()
+    /// What failed, with the page of each rule: `pages` is where its release has them.
+    pub fn finish(self, pages: &str) -> Vec<Violation> {
+        let doc = self.root.doc;
+        let profile = if self.u.self_billed { "pint-ae-sb" } else { "pint-ae" };
+        let transaction = if self.invoice { "trn-invoice" } else { "trn-creditnote" };
+        let found = self.errors.into_iter().map(|(rule, at)| {
+            let row = TEXTS.lines().find_map(|l| l.strip_prefix(rule)?.strip_prefix(' ')?.split_once(' '));
+            let (steps, text) = row.unwrap_or_default();
+            let (from, steps) = steps.strip_prefix('/').map_or((at, steps), |steps| (doc.root, steps));
+            let link = format!("{pages}/{profile}/{transaction}/rule/{rule}/");
+            (Some(deepest(doc, from, steps)), Violation { link: Some(link.into()), ..fatal(rule, text) })
+        });
+        place(doc, found.collect())
     }
     pub fn header(&mut self) {
         let r = self.root;
@@ -173,14 +190,16 @@ impl<'a> Rules<'a> {
         self.require("ibr-158-ae", self.type_code != "381" || !codes.is_empty());
         self.require("ibr-198-ae", self.legacy || codes.len() <= 1);
         // Credit note lines carry reason codes too.
-        let known = self.all("DiscrepancyResponse").flat_map(|d| d.fields("ResponseCode")).all(|code| {
-            matches!(
-                code.text().trim_matches(WS),
-                "VD" | "DL8.61.1.A" | "DL8.61.1.B" | "DL8.61.1.C" | "DL8.61.1.D" | "DL8.61.1.E"
-            )
-        });
-        self.require("ibr-001-ae", known);
-        self.section = "Dates and transaction flags";
+        for code in self.all("DiscrepancyResponse").flat_map(|d| d.fields("ResponseCode")) {
+            self.at(code);
+            self.require(
+                "ibr-001-ae",
+                matches!(
+                    code.text().trim_matches(WS),
+                    "VD" | "DL8.61.1.A" | "DL8.61.1.B" | "DL8.61.1.C" | "DL8.61.1.D" | "DL8.61.1.E"
+                ),
+            );
+        }
         self.require("ibr-124-ae", !credit || !r.has("TaxPointDate"));
         self.require("ibr-141-ae", !r.has("TaxPointDate") || r.value("TaxPointDate") < u.issue_date);
         let f = self.flags;

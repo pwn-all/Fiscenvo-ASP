@@ -5,15 +5,17 @@
 use std::borrow::Cow;
 
 use peppol::sbdh::{self, Header, Id};
+use peppol::xml::Document;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use time::Date;
 use uuid::Uuid;
 
 use crate::AppState;
 use crate::corner5;
 use crate::error::{ApiError, ApiResult};
 use crate::myinvois::document::Hints;
-use crate::ubl::{self, Ubl, Violation};
+use crate::ubl::{self, Found, Ubl, Violation, fatal};
 
 pub const OUTBOUND: &str = "outbound";
 pub const INBOUND: &str = "inbound";
@@ -1128,13 +1130,23 @@ fn retain_sandbox(st: &AppState, accepted: bool) -> time::OffsetDateTime {
 #[derive(Debug)]
 pub struct Unavailable(pub String);
 
+/// What the checks say of a document.
+#[derive(Debug)]
+pub struct Checked {
+    pub verdict: Result<Ubl, Vec<Violation>>,
+    /// What refuses nothing: what the rules only advise, and what another release of them refuses than the one that the
+    /// document satisfies.
+    pub warnings: Vec<Violation>,
+}
+
 /// Runs this service's checks (off the async runtime: large documents are CPU work) for each accepted PINT AE
 /// version (PINT_AE_VERSIONS, current first) and, when configured, the official artefacts of that version
 /// through the validation service. The document gets the first version it satisfies; it is refused only when
 /// it satisfies none, with the violations of the first version tried (the current one, when accepted).
 /// A document of another enabled specification gets `spec::check`, then always its official rules: here (`rules`), or
-/// at the validation service when one is configured.
-pub async fn validate(st: &AppState, xml: &str) -> Result<Result<Ubl, Vec<Violation>>, Unavailable> {
+/// at the validation service when one is configured. `on`: a client's document, judged by the rules of that day and
+/// told what the release after them will refuse; None: a received one, judged by those of today.
+pub async fn validate(st: &AppState, xml: &str, on: Option<Date>) -> Result<Checked, Unavailable> {
     let owned = xml.to_string();
     let accepted = st.cfg.pint_versions.clone();
     let enabled = st.cfg.specifications.clone();
@@ -1143,12 +1155,13 @@ pub async fn validate(st: &AppState, xml: &str) -> Result<Result<Ubl, Vec<Violat
         .compute(move || {
             let (u, doc) = ubl::parse(&owned)?;
             // Another specification has no version here ("").
+            let ours = |found: Vec<Violation>| vec![("", ubl::place_fields(&doc, found))];
             let per_version: Vec<(&'static str, Vec<Violation>)> = match u.spec() {
-                Some(s) if !s.is_uae() && enabled.contains(&s) => vec![("", crate::spec::check(s, &u))],
+                Some(s) if !s.is_uae() && enabled.contains(&s) => ours(crate::spec::check(s, &u)),
                 _ if enabled.contains(&&crate::spec::PINT_AE) => {
                     crate::pint::order(&accepted).map(|v| (v, crate::pint::check(v, &u, &doc))).collect()
                 }
-                _ => vec![("", vec![crate::spec::not_enabled(&u, &enabled)])],
+                _ => ours(vec![crate::spec::not_enabled(&u, &enabled)]),
             };
             Ok((u, per_version))
         })
@@ -1157,31 +1170,43 @@ pub async fn validate(st: &AppState, xml: &str) -> Result<Result<Ubl, Vec<Violat
     st.metrics.validate_latency.observe(started.elapsed().as_secs_f64());
     let (mut u, per_version) = match read {
         Ok(r) => r,
-        Err(v) => return Ok(Err(v)),
+        Err(v) => return Ok(Checked { verdict: Err(v), warnings: vec![] }),
     };
-    let mut first = None;
-    for (version, mut violations) in per_version {
-        if violations.is_empty() {
-            violations = match (&st.cfg.validator_url, version) {
+    let day = on.unwrap_or_else(today);
+    let mut first: Option<Found> = None;
+    for (version, errors) in per_version {
+        let mut found = Found { errors, warnings: vec![] };
+        if found.errors.is_empty() {
+            found = match (&st.cfg.validator_url, version) {
                 (Some(url), "") => crate::validator::official_customization(st, url, xml, &u.customization_id).await,
                 (Some(url), version) => crate::validator::official_for(st, url, xml, version).await,
                 (None, "") => match u.spec() {
-                    Some(s) => crate::rules::check(st, s, u.self_billed, xml).await,
+                    Some(s) => crate::rules::check(st, s, u.self_billed, day, on.is_some(), xml).await,
                     None => Err("no specification".into()),
                 },
-                (None, _) => Ok(violations),
+                (None, _) => Ok(found),
             }
             .map_err(Unavailable)?;
         }
-        if violations.is_empty() {
+        if found.errors.is_empty() {
             u.pint_version = version;
             // The day alone, as the API answers and filters: XRechnung and NLCIUS let a date name its time zone.
             u.issue_date.truncate(10);
-            return Ok(Ok(u));
+            // The current PINT AE release was tried before the legacy one that it satisfies.
+            let current = first.into_iter().flat_map(|f| f.errors);
+            let refused = current.map(|v| v.of_release(crate::pint::CURRENT, crate::pint::CURRENT_FROM));
+            let warnings = refused.chain(found.warnings).take(crate::rules::MAX_FINDINGS).collect();
+            return Ok(Checked { verdict: Ok(u), warnings });
         }
-        first.get_or_insert(violations);
+        first.get_or_insert(found);
     }
-    Ok(Err(first.unwrap_or_default()))
+    let Found { errors, mut warnings } = first.unwrap_or_default();
+    warnings.truncate(crate::rules::MAX_FINDINGS);
+    Ok(Checked { verdict: Err(errors), warnings })
+}
+
+fn today() -> Date {
+    time::OffsetDateTime::now_utc().date()
 }
 
 /// A document as the API shows it.
@@ -1362,9 +1387,10 @@ pub async fn refuse_in(conn: &mut Conn, st: &AppState, id: Uuid, found: &[Violat
     transition_in(conn, st, id, Some("rejected"), None, Some(&summary(found))).await
 }
 
-/// The checks of a submission (POST /v1/documents and POST /v1/validate): the profile, then our endpoint policy.
-/// With the document as it goes out: an Omani one gets the UUID its country computes ([`corner5::omani_uuid`]).
-pub async fn check<'a>(st: &AppState, xml: &'a str) -> ApiResult<(Cow<'a, str>, Result<Ubl, Vec<Violation>>)> {
+/// The checks of a submission (POST /v1/documents and POST /v1/validate, which may name the day): the profile, then our
+/// endpoint policy. With the document as it goes out: an Omani one gets the UUID its country computes
+/// ([`corner5::omani_uuid`]).
+pub async fn check<'a>(st: &AppState, xml: &'a str, on: Option<Date>) -> ApiResult<(Cow<'a, str>, Checked)> {
     let mut xml = Cow::Borrowed(xml);
     let mut wrong = None;
     if st.cfg.specifications.iter().any(|s| s.name == "pint-om") {
@@ -1375,7 +1401,8 @@ pub async fn check<'a>(st: &AppState, xml: &'a str) -> ApiResult<(Cow<'a, str>, 
             None => {}
         }
     }
-    let checked = validate(st, &xml).await.map_err(|Unavailable(e)| {
+    let day = on.unwrap_or_else(today);
+    let mut checked = validate(st, &xml, Some(day)).await.map_err(|Unavailable(e)| {
         tracing::warn!(error = %e, "validation service unavailable");
         ApiError::new(
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -1385,8 +1412,19 @@ pub async fn check<'a>(st: &AppState, xml: &'a str) -> ApiResult<(Cow<'a, str>, 
     })?;
     // A PINT-conformant endpoint need not be a participant we can send as or to.
     // Keep the local endpoint policy separate from the profile's scheme checks.
-    let checked = checked.and_then(|u| ubl::submission_endpoints(&u).map(|()| u).map_err(|v| vec![v]));
-    Ok((xml, checked.and_then(|u| wrong.map_or(Ok(u), Err))))
+    let refused = match &checked.verdict {
+        Ok(u) => ubl::submission_endpoints(u).err().map(|v| vec![v]).or(wrong),
+        Err(_) => None,
+    };
+    if let Some(found) = refused {
+        let owned = xml.to_string();
+        let placed = move || match Document::parse(&owned) {
+            Ok(doc) => ubl::place_fields(&doc, found),
+            Err(_) => found,
+        };
+        checked.verdict = Err(st.compute(placed).await.map_err(ApiError::internal)?);
+    }
+    Ok((xml, checked))
 }
 
 /// POST /v1/documents: a PINT AE invoice or credit note from a client's software. Stored with its events and
@@ -1403,8 +1441,8 @@ pub async fn submit(
     submit_with(st, client, sandbox, xml, idempotency_key, hints, |v| std::future::ready(json!(v))).await
 }
 
-/// [`submit`] with the stored errors of a refused document written by `describe` (a JSON submission names the
-/// field of each, `json_doc::errors`).
+/// [`submit`] with the errors of a refused document and the warnings written by `describe` (a JSON submission names the
+/// field of each, `json_doc::errors`). The warnings are in the answer to this request only: they are not stored.
 pub async fn submit_with<F: Future<Output = Value> + Send>(
     st: &AppState,
     client: Uuid,
@@ -1412,7 +1450,7 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
     xml: &str,
     idempotency_key: Option<&str>,
     hints: &Hints,
-    describe: impl FnOnce(Vec<Violation>) -> F + Send,
+    describe: impl Fn(Vec<Violation>) -> F + Send,
 ) -> ApiResult<(bool, Value)> {
     let digest = match hints == &Hints::default() {
         true => sha256(xml.as_bytes()),
@@ -1429,7 +1467,7 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
         }
         return Err(crate::sandbox::refuse(st, client).await);
     }
-    let (xml, mut checked) = check(st, xml).await?;
+    let (xml, Checked { verdict: mut checked, warnings }) = check(st, xml, None).await?;
     let (sender, receiver, doctype, process) = match &checked {
         Ok(u) => {
             let (s, r) = u.sender_receiver();
@@ -1790,7 +1828,9 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
             crate::metrics::inc(&st.metrics.rejected);
         }
     }
-    Ok((true, view(st, client, id, false).await?))
+    let mut v = view(st, client, id, false).await?;
+    v["warnings"] = describe(warnings).await;
+    Ok((true, v))
 }
 
 fn summary(v: &[Violation]) -> String {
@@ -2220,9 +2260,7 @@ fn envelope_matches(h: &Header, u: &Ubl) -> Result<(), Vec<Violation>> {
     let (s, r) = u.sender_receiver();
     let same = |e: &Option<String>, id: &Id| e.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(&id.value));
     let mut v = Vec::new();
-    let mut bad = |rule: &str, message: &str| {
-        v.push(Violation { rule: rule.into(), severity: "fatal", message: message.into() });
-    };
+    let mut bad = |rule: &str, message: &str| v.push(fatal(rule, message));
     if !same(&s.endpoint, &h.sender) {
         bad(
             "asp-sbdh-sender",
@@ -2367,11 +2405,11 @@ pub async fn receive_for(
     c4_country: &str,
     sandbox: bool,
 ) -> Result<Received, ReceiveError> {
-    let checked = validate(st, payload).await.map_err(|Unavailable(e)| {
+    let checked = validate(st, payload, None).await.map_err(|Unavailable(e)| {
         tracing::warn!(error = %e, "validation service unavailable; the sender will retry");
         ReceiveError::Unavailable("validation".into())
     })?;
-    let checked = checked.and_then(|u| envelope_matches(h, &u).map(|()| u));
+    let checked = checked.verdict.and_then(|u| envelope_matches(h, &u).map(|()| u));
     let id = Uuid::new_v4();
     let digest = sha256(payload.as_bytes());
     let stored = st.blobs.put(&st.vault, &format!("doc:{id}:payload"), payload.as_bytes()).await.map_err(|e| {

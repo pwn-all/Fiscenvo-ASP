@@ -24,7 +24,7 @@ use crate::blob::{unless_large, whole};
 use crate::cache::Entry;
 use crate::jobs::{Job, Outcome, db, fence, fence_done};
 use crate::pipeline::{self, Conn, transition_in};
-use crate::ubl::Violation;
+use crate::ubl::{Violation, fatal};
 use crate::{AppState, now_secs};
 
 /// The operator's connection: an ERP client id of the MyInvois portal, and the certificate that signs for every client.
@@ -134,7 +134,7 @@ fn errors(body: &Value) -> Vec<Violation> {
             c => format!("myinvois-{c}"),
         };
         if !message.is_empty() {
-            out.push(Violation { rule: code, severity: "fatal", message });
+            out.push(Violation { message, ..fatal(&code, "") });
         }
     }
     let mut out = vec![];
@@ -143,7 +143,7 @@ fn errors(body: &Value) -> Vec<Violation> {
         _ => walk(body, &mut out),
     }
     if out.is_empty() {
-        out.push(Violation { rule: "myinvois".into(), severity: "fatal", message: "no reason was given".into() });
+        out.push(fatal("myinvois", "no reason was given"));
     }
     out
 }

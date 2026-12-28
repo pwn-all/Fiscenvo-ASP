@@ -8,6 +8,7 @@
 //! the XML declaration, any encoding but UTF-8, undeclared prefixes, duplicate attributes, characters outside
 //! the XML `Char` production, nesting deeper than [`MAX_DEPTH`] and more than [`MAX_NODES`] nodes.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use quick_xml::events::Event;
@@ -28,9 +29,10 @@ pub const MAX_NS_LEN: usize = 512;
 /// 870 000 in all); envelopes and SMP answers use far lower limits ([`Document::parse_limited`]).
 pub const MAX_NODES: usize = 1_000_000;
 
+/// What is wrong, and on which line of the text (none for a question to a document that was read).
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 #[error("XML: {0}")]
-pub struct XmlError(pub String);
+pub struct XmlError(pub String, pub Option<u32>);
 
 /// Caps a reflected token (prefix, element/attribute/entity name) in parser errors so adversarial input cannot
 /// inflate error messages or HTTP responses.
@@ -47,7 +49,7 @@ fn capped(m: impl Into<String>) -> XmlError {
     let s = m.into();
     let mut chars = s.chars();
     let taken: String = chars.by_ref().take(MAX).collect();
-    if chars.next().is_some() { XmlError(format!("{taken}…")) } else { XmlError(s) }
+    XmlError(if chars.next().is_some() { format!("{taken}…") } else { s }, None)
 }
 
 fn err<T>(m: impl Into<String>) -> Result<T, XmlError> {
@@ -125,7 +127,7 @@ fn unescape(raw: &str, attribute: bool) -> Result<String, XmlError> {
                 rest = &rest[i + 1..];
             }
             _ => {
-                let end = rest[i..].find(';').ok_or_else(|| XmlError("unterminated reference".into()))? + i;
+                let end = rest[i..].find(';').ok_or_else(|| capped("unterminated reference"))? + i;
                 out.push(reference(&rest[i + 1..end])?);
                 rest = &rest[end + 1..];
             }
@@ -182,21 +184,34 @@ fn split_qname(q: &str) -> Result<(Option<String>, String), XmlError> {
     }
 }
 
+/// XML 1.0 §2.11: CRLF and lone CR become LF before anything else.
+pub fn line_ends(input: &str) -> Cow<'_, str> {
+    if input.contains('\r') { input.replace("\r\n", "\n").replace('\r', "\n").into() } else { input.into() }
+}
+
 impl Document {
     pub fn parse(input: &str) -> Result<Document, XmlError> {
         Self::parse_limited(input, MAX_NODES)
     }
 
     /// [`Document::parse`] with a lower node limit, for inputs whose shape is known to be small.
-    pub fn parse_limited(input: &str, mut max_nodes: usize) -> Result<Document, XmlError> {
+    pub fn parse_limited(input: &str, max_nodes: usize) -> Result<Document, XmlError> {
         // More start tags than the node budget are refused after one scan of the text, before any node is built
         // (a flood of empty elements would otherwise cost max_nodes allocations first).
         if start_tags(input) > max_nodes {
             return err("too many nodes");
         }
-        // XML 1.0 §2.11: CRLF and lone CR become LF before anything else.
-        let source =
-            if input.contains('\r') { input.replace("\r\n", "\n").replace('\r', "\n") } else { input.to_string() };
+        let source = line_ends(input).into_owned();
+        let mut at = 0;
+        let (nodes, root) = Self::nodes(&source, max_nodes, &mut at).map_err(|e| {
+            let before = &source.as_bytes()[..at.min(source.len())];
+            XmlError(e.0, Some(1 + before.iter().filter(|b| **b == b'\n').count() as u32))
+        })?;
+        Ok(Document { nodes, root, source })
+    }
+
+    /// The nodes of `source` and which one is the root. `at` is how far it was read: an error is there.
+    fn nodes(source: &str, mut max_nodes: usize, at: &mut usize) -> Result<(Vec<Node>, NodeId), XmlError> {
         let src = source.trim_start_matches('\u{FEFF}');
         let offset = source.len() - src.len();
         let mut reader = Reader::from_str(src);
@@ -213,7 +228,11 @@ impl Document {
         let mut decls_total = 0usize;
         loop {
             let start = reader.buffer_position() as usize + offset;
-            let ev = reader.read_event().map_err(|e| capped(format!("{e} at byte {}", reader.error_position())))?;
+            *at = start;
+            let ev = reader.read_event().map_err(|e| {
+                *at = reader.error_position() as usize + offset;
+                capped(format!("{e} at byte {}", reader.error_position()))
+            })?;
             match ev {
                 Event::Decl(d) => {
                     if seen_markup {
@@ -328,7 +347,7 @@ impl Document {
                     }
                 }
                 Event::End(_) => {
-                    let id = stack.pop().ok_or_else(|| XmlError("unexpected end tag".into()))?;
+                    let id = stack.pop().ok_or_else(|| capped("unexpected end tag"))?;
                     set_end(&mut nodes, id, reader.buffer_position() as usize + offset);
                 }
                 Event::Text(t) => {
@@ -361,8 +380,7 @@ impl Document {
         if !stack.is_empty() {
             return err("unclosed element");
         }
-        let root = root.ok_or_else(|| XmlError("no root element".into()))?;
-        Ok(Document { nodes, root, source })
+        Ok((nodes, root.ok_or_else(|| capped("no root element"))?))
     }
 
     pub fn element(&self, id: NodeId) -> Option<&Element> {

@@ -1,10 +1,13 @@
 //! Read UBL fields for transport and reporting. The PINT assertions run in `pint::check`.
 mod shape;
 
+use std::collections::{BTreeMap, HashMap, HashSet};
+
 use peppol::sbdh::Id;
 use peppol::xml::{Document, NodeId};
 use rust_decimal::Decimal;
 use serde::Serialize;
+use time::Date;
 
 use crate::spec::Spec;
 pub(crate) use shape::decimal;
@@ -24,20 +27,128 @@ pub const MAX_HEADER_ID_BYTES: usize = 512;
 /// (`str::trim` also removes U+00A0 and the like).
 pub const WS: [char; 4] = [' ', '\t', '\n', '\r'];
 
+/// What is wrong with a document. (Kept small: it goes up through every level of one as an error.)
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Violation {
     pub rule: String,
+    /// `fatal`, or `warning`: such a one refuses nothing.
     pub severity: &'static str,
     pub message: String,
+    /// Where it is ([`place`]), when it is about one place.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub xpath: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// The rule's page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<Box<str>>,
+    /// Of a warning: the first day of the release that refuses the document for it.
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "day")]
+    pub mandatory_from: Option<Date>,
+}
+
+fn day<S: serde::Serializer>(d: &Option<Date>, s: S) -> Result<S::Ok, S::Error> {
+    s.collect_str(&d.map(|d| d.to_string()).unwrap_or_default())
+}
+
+impl Violation {
+    /// What another release refuses than the one the document satisfies: a warning, with the first day of that release.
+    pub(crate) fn of_release(self, version: &str, from: Date) -> Violation {
+        let message = format!("Release {version}, mandatory from {from}, refuses this: {}", self.message);
+        Violation { severity: "warning", message, mandatory_from: Some(from), ..self }
+    }
+}
+
+/// What rules find in a document: what refuses it, and what does not.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Found {
+    pub errors: Vec<Violation>,
+    pub warnings: Vec<Violation>,
+}
+
+/// A text into which the document's own went, as long as a client can use it.
+fn brief(s: String) -> String {
+    const MAX: usize = 512;
+    let mut chars = s.chars();
+    let taken: String = chars.by_ref().take(MAX).collect();
+    if chars.next().is_some() { format!("{taken}…") } else { s }
 }
 
 pub(crate) fn fatal(rule: &str, message: impl Into<String>) -> Violation {
-    const MAX: usize = 512;
-    let s = message.into();
-    let mut chars = s.chars();
-    let taken: String = chars.by_ref().take(MAX).collect();
-    let message = if chars.next().is_some() { format!("{taken}…") } else { s };
-    Violation { rule: rule.into(), severity: "fatal", message }
+    let message = brief(message.into());
+    Violation {
+        rule: rule.into(),
+        severity: "fatal",
+        message,
+        xpath: None,
+        line: None,
+        link: None,
+        mandatory_from: None,
+    }
+}
+
+/// Says where each finding is: the path to its element, with the names as the document writes them, and the line on
+/// which the element begins (None: it is in no one place). The children of an element are walked over once, however
+/// many findings are among them.
+pub(crate) fn place(doc: &Document, found: Vec<(Option<NodeId>, Violation)>) -> Vec<Violation> {
+    let up = |n: NodeId| std::iter::successors(Some(n), |n| doc.parent(*n));
+    let name = |n: NodeId| (doc.el(n).local.as_str(), doc.el(n).ns.as_deref());
+    let step = |n: NodeId, position: String| {
+        let prefix = doc.el(n).prefix.as_ref().map(|p| format!("{p}:")).unwrap_or_default();
+        brief(format!("/{prefix}{}{position}", doc.el(n).local))
+    };
+    let places = || found.iter().filter_map(|(n, _)| *n);
+    let way: HashSet<NodeId> = places().flat_map(up).collect();
+    let mut steps = HashMap::from([(doc.root, step(doc.root, String::new()))]);
+    for parent in &way {
+        let mut count: HashMap<_, usize> = HashMap::new();
+        let number = |n: NodeId| (n, *count.entry(name(n)).and_modify(|c| *c += 1).or_insert(1));
+        let numbered: Vec<_> = doc.children(*parent).map(number).filter(|(n, _)| way.contains(n)).collect();
+        for (n, nth) in numbered {
+            steps.insert(n, step(n, if count[&name(n)] > 1 { format!("[{nth}]") } else { String::new() }));
+        }
+    }
+    let begins = |n: NodeId| doc.el(n).span.0;
+    let mut lines: BTreeMap<usize, u32> = places().map(|n| (begins(n), 0)).collect();
+    let (mut at, mut line) = (0, 1);
+    for (begins, l) in &mut lines {
+        line += doc.source[at..*begins].matches('\n').count() as u32;
+        (at, *l) = (*begins, line);
+    }
+    let placed = found.into_iter().map(|(n, v)| {
+        let Some(n) = n else { return v };
+        let way: Vec<&str> = up(n).map(|n| steps[&n].as_str()).collect();
+        Violation { xpath: Some(brief(way.into_iter().rev().collect()).into()), line: Some(lines[&begins(n)]), ..v }
+    });
+    placed.collect()
+}
+
+/// [`place`] for the findings about a [`Ubl`], which has values and no elements: each rule's field.
+pub(crate) fn place_fields(doc: &Document, found: Vec<Violation>) -> Vec<Violation> {
+    let field = |rule: &str| {
+        let steps = match rule {
+            "asp-ibt-034" => "AccountingSupplierParty/Party/EndpointID",
+            "asp-ibt-049" => "AccountingCustomerParty/Party/EndpointID",
+            "asp-btae-20" => "DocumentCurrencyCode",
+            "asp-om-uuid" => "UUID",
+            "asp-process" => "ProfileID",
+            "asp-issue-date" => "IssueDate",
+            "asp-specification" | "asp-uae-issuer" | "asp-issuer" | "asp-sk-specification" => "CustomizationID",
+            _ => return None,
+        };
+        Some(deepest(doc, doc.root, steps))
+    };
+    place(doc, found.into_iter().map(|v| (field(&v.rule), v)).collect())
+}
+
+/// The element that `steps` lead to from `from`: names with `/` between them, `a|b` for either, `..` for the parent.
+/// The last one on the way that is there, when something is missing: it is wanted in that one.
+pub(crate) fn deepest(doc: &Document, from: NodeId, steps: &str) -> NodeId {
+    let step = |n: NodeId, names: &str| match names {
+        ".." => doc.parent(n),
+        _ => doc.children(n).find(|c| names.split('|').any(|name| doc.el(*c).local == name)),
+    };
+    steps.split('/').try_fold(from, |n, names| step(n, names).ok_or(n)).unwrap_or_else(|n| n)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -166,9 +277,9 @@ fn party(doc: &Document, root: NodeId, role: &str) -> Party {
     Party { endpoint, vat_id, tax_registration_id, name, identifier }
 }
 
-/// The amounts (elements with a currencyID) that are not an xs:decimal, by element name (the UBL schema's
-/// cvc-datatype-valid; extension content is not schema-checked, so only cbc amounts): spreadsheet exports write "1,050.00" or "1050,00".
-fn not_decimal(doc: &Document) -> Vec<String> {
+/// The amounts (elements with a currencyID) that are not an xs:decimal (the UBL schema's cvc-datatype-valid; extension
+/// content is not schema-checked, so only cbc amounts): spreadsheet exports write "1,050.00" or "1050,00".
+fn not_decimal(doc: &Document) -> Vec<NodeId> {
     let decimal = |s: &str| {
         let s = s.trim();
         let s = s.strip_prefix(['+', '-']).unwrap_or(s);
@@ -177,16 +288,15 @@ fn not_decimal(doc: &Document) -> Vec<String> {
     };
     // Leaves only: an amount holding elements is the structure check's (and reading the text of nested ones
     // would copy the same text once per level).
-    let mut bad: Vec<String> = (0..doc.nodes.len())
+    let mut bad: Vec<NodeId> = (0..doc.nodes.len())
         .filter(|&n| {
             doc.element(n).is_some_and(|e| e.ns.as_deref() == Some(CBC))
                 && doc.attr(n, None, "currencyID").is_some()
                 && doc.children(n).next().is_none()
         })
         .filter(|&n| !decimal(&doc.text(n)))
-        .map(|n| doc.el(n).local.clone())
         .collect();
-    bad.dedup();
+    bad.dedup_by_key(|n| &doc.el(*n).local);
     bad.truncate(16);
     bad
 }
@@ -315,27 +425,27 @@ pub fn for_report(xml: &str) -> Result<(Option<Ubl>, Document), peppol::xml::Xml
 
 /// Parse safely and check UBL structure before collecting all business rule violations.
 pub fn parse(xml: &str) -> Result<(Ubl, Document), Vec<Violation>> {
-    let doc = Document::parse(xml).map_err(|e| vec![fatal("asp-xml", e.0)])?;
+    let doc = Document::parse(xml).map_err(|e| vec![Violation { line: e.1, ..fatal("asp-xml", e.0) }])?;
     let root = doc.root;
+    let refused = |n: NodeId, rule: &str, message: String| Err(place(&doc, vec![(Some(n), fatal(rule, message))]));
     let kind = if doc.is(root, INVOICE_NS, "Invoice") {
         Kind::Invoice
     } else if doc.is(root, CREDIT_NOTE_NS, "CreditNote") {
         Kind::CreditNote
     } else {
-        return Err(vec![fatal("asp-root", "the document must be a UBL 2.1 Invoice or CreditNote")]);
+        return refused(root, "asp-root", "the document must be a UBL 2.1 Invoice or CreditNote".into());
     };
     // Before the structure check, so a spreadsheet-formatted amount gets a readable rule (the XSD refuses it too).
     let bad = not_decimal(&doc);
-    if !bad.is_empty() {
-        return Err(vec![fatal(
-            "asp-amount",
-            format!(
-                "Amounts must be decimal numbers like 1050.00 (no thousands separators, decimal commas or currency signs): {}",
-                bad.join(", ")
-            ),
-        )]);
+    if let Some(&first) = bad.first() {
+        let names: Vec<&str> = bad.iter().map(|n| doc.el(*n).local.as_str()).collect();
+        let message = format!(
+            "Amounts must be decimal numbers like 1050.00 (no thousands separators, decimal commas or currency signs): {}",
+            names.join(", ")
+        );
+        return refused(first, "asp-amount", message);
     }
-    shape::validate(&doc).map_err(|e| vec![e])?;
+    shape::validate(&doc).map_err(|(n, v)| place(&doc, vec![(Some(n), v)]))?;
     let t = |l: &str| text(&doc, root, CBC, l);
     let customization_id = t("CustomizationID").unwrap_or_default();
     let self_billed = crate::spec::of_customization(&customization_id).is_some_and(|(_, self_billed)| self_billed);
@@ -347,7 +457,8 @@ pub fn parse(xml: &str) -> Result<(Ubl, Document), Vec<Violation>> {
         [("CustomizationID", &customization_id), ("ProfileID", &profile_id), ("ID", &number), ("UUID", &uuid)]
     {
         if value.len() > MAX_HEADER_ID_BYTES {
-            return Err(vec![fatal("asp-id-length", format!("{field} exceeds the {MAX_HEADER_ID_BYTES}-byte limit"))]);
+            let message = format!("{field} exceeds the {MAX_HEADER_ID_BYTES}-byte limit");
+            return refused(deepest(&doc, root, field), "asp-id-length", message);
         }
     }
     let issue_date = t("IssueDate").unwrap_or_default();
@@ -496,6 +607,74 @@ mod tests {
         // The profile does not restrict 0235 values to registered participants. Submission does.
         assert!(rules(&INVOICE.replace("1007654321</cbc:EndpointID>", "9900000097</cbc:EndpointID>")).is_empty());
         assert!(rules(&INVOICE.replace("1001234567</cbc:EndpointID>", "9900000097</cbc:EndpointID>")).is_empty());
+    }
+
+    /// What the structure check refuses is in the element that is wrong, or that lacks something.
+    #[test]
+    fn a_wrong_structure_says_where_it_is() {
+        for (xml, rule, xpath, line) in [
+            (
+                INVOICE.replace("<cbc:BuyerReference>", "<cbc:X>1</cbc:X><cbc:BuyerReference>"),
+                "asp-ubl",
+                "/Invoice/cbc:X",
+                13,
+            ),
+            (INVOICE.replace("2026-12-15", "15/12/2026"), "asp-ibt-002", "/Invoice/cbc:IssueDate", 8),
+            (
+                INVOICE.replace(
+                    "<cbc:Name>Installation service</cbc:Name>",
+                    "<cbc:Name>a</cbc:Name><cbc:Name>b</cbc:Name>",
+                ),
+                "asp-singleton",
+                "/Invoice/cac:InvoiceLine/cac:Item/cbc:Name[2]",
+                80,
+            ),
+            (
+                INVOICE
+                    .replace("<cbc:PriceAmount currencyID=\"AED\">250<", "<cbc:PriceAmount currencyID=\"AED\">2,50<"),
+                "asp-amount",
+                "/Invoice/cac:InvoiceLine/cac:Price/cbc:PriceAmount",
+                85,
+            ),
+            ("\n<a:Order xmlns:a=\"urn:a\"/>".into(), "asp-root", "/a:Order", 2),
+        ] {
+            let v = parse(&xml).unwrap_err().remove(0);
+            assert_eq!((&*v.rule, v.xpath.as_deref(), v.line), (rule, Some(xpath), Some(line)), "{v:?}");
+        }
+        // What the field wants, when its value has another form.
+        for (right, wrong, said) in [
+            (">2026-12-15<", ">15/12/2026<", "IssueDate must be a date like 2026-12-31, without spaces"),
+            (">10:30:00+04:00<", ">9:00<", "IssueTime must be a time like 10:30:00, without spaces"),
+            (
+                ">4</cbc:InvoicedQuantity>",
+                ">4,5</cbc:InvoicedQuantity>",
+                "InvoicedQuantity must be a number like 1050.00",
+            ),
+        ] {
+            assert_eq!(parse(&INVOICE.replace(right, wrong)).unwrap_err()[0].message, said);
+        }
+        // No element to name, but a line.
+        let v =
+            parse(&INVOICE.replace("Corniche Road</cbc:StreetName>", "Corniche & Road</cbc:StreetName>")).unwrap_err();
+        assert_eq!((&*v[0].rule, v[0].xpath.as_deref(), v[0].line), ("asp-xml", None, Some(41)), "{v:?}");
+        // Our own rules, each with its field; the envelope's have none in the document.
+        let doc = Document::parse(INVOICE).unwrap();
+        for (rule, xpath) in [
+            ("asp-ibt-034", Some("/Invoice/cac:AccountingSupplierParty/cac:Party/cbc:EndpointID")),
+            ("asp-ibt-049", Some("/Invoice/cac:AccountingCustomerParty/cac:Party/cbc:EndpointID")),
+            ("asp-btae-20", Some("/Invoice/cbc:DocumentCurrencyCode")),
+            ("asp-om-uuid", Some("/Invoice/cbc:UUID")),
+            ("asp-process", Some("/Invoice/cbc:ProfileID")),
+            ("asp-issue-date", Some("/Invoice/cbc:IssueDate")),
+            ("asp-specification", Some("/Invoice/cbc:CustomizationID")),
+            ("asp-sbdh-sender", None),
+        ] {
+            assert_eq!(place_fields(&doc, vec![fatal(rule, "")])[0].xpath.as_deref(), xpath, "{rule}");
+        }
+        // However long the document's own names are.
+        let long = "n".repeat(5000);
+        let v = parse(&format!("<{long}/>")).unwrap_err();
+        assert_eq!(v[0].xpath.as_ref().unwrap().chars().count(), 513);
     }
 
     #[test]

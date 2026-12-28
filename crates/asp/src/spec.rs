@@ -8,7 +8,7 @@
 use peppol::sbdh::Id;
 use peppol::smp::WILDCARD;
 
-use crate::ubl::{self, Kind, Ubl, Violation};
+use crate::ubl::{self, Kind, Ubl, Violation, fatal};
 
 /// One specification: billing and, where it exists, self-billing.
 #[derive(Debug, PartialEq, Eq)]
@@ -89,10 +89,6 @@ pub fn all() -> impl Iterator<Item = &'static Spec> {
 /// The names of all specifications.
 pub fn names() -> impl Iterator<Item = &'static str> {
     all().map(|s| s.name)
-}
-
-fn fatal(rule: &str, message: String) -> Violation {
-    Violation { rule: rule.into(), severity: "fatal", message }
 }
 
 /// Reads a list of names (`PEPPOL_SPECIFICATIONS`, a participant's `specifications`): known ones, each once, at

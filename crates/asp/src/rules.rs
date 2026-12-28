@@ -13,13 +13,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use einvoice_xslt_exec::{Executable, ResultObserver, TransformOptions};
+use peppol::xml::{Document, NodeId};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use time::{Date, macros::date};
 
 use crate::AppState;
 use crate::spec::Spec;
-use crate::ubl::Violation;
+use crate::ubl::{Found, Violation, fatal, place};
 
 /// An archive of phive-rules: its module and the SHA-256 of `<module>-5.1.4.jar`.
 #[derive(Debug, PartialEq, Eq)]
@@ -175,17 +176,23 @@ pub fn archives(enabled: &[&'static Spec]) -> BTreeMap<&'static str, &'static Ar
     wanted(enabled).flat_map(|(_, _, r)| r).flat_map(|r| r.stylesheets).map(|(a, _)| (a.sha256, *a)).collect()
 }
 
-/// A specification's releases, ready to run: the first day of each and its stylesheets.
-type Ready = Vec<(Date, Vec<Executable>)>;
+/// A release, ready to run.
+struct Ready {
+    version: &'static str,
+    from: Date,
+    stylesheets: Vec<Executable>,
+}
 
 /// The most units of work (nodes read, expressions evaluated) that a stylesheet may take on a document: what all those
 /// of a specification take together on the largest invoice of ordinary lines that the parser reads (36 000, PINT EU).
 /// Some rules compare each element, or each digit of a number, with each other one: this many units are 10 s at most.
 const MAX_WORK: u32 = if cfg!(test) { 1_000_000 } else { 500_000_000 };
+/// What a stylesheet of the next release may take beside those in force: more than an invoice of a thousand lines does.
+const MAX_WORK_AHEAD: u32 = MAX_WORK / 50;
 
-/// The rules a process has loaded.
+/// The rules a process has loaded: the releases of each specification, billing or self-billing, oldest first.
 #[derive(Default)]
-pub struct Rules(BTreeMap<(&'static str, bool), Ready>);
+pub struct Rules(BTreeMap<(&'static str, bool), Vec<Ready>>);
 
 fn hex_sum(b: &[u8]) -> String {
     crate::crypto::hex(&Sha256::digest(b))
@@ -257,7 +264,6 @@ pub async fn load(db: &PgPool, enabled: &[&'static Spec]) -> Result<Rules, Strin
 pub fn compile(jars: &BTreeMap<&'static str, Vec<u8>>, enabled: &[&'static Spec]) -> Result<Rules, String> {
     let mut rules = Rules::default();
     for (spec, self_billed, releases) in wanted(enabled) {
-        let mut ready = Ready::new();
         for r in releases {
             let mut sheets = Vec::new();
             for (archive, path) in r.stylesheets {
@@ -268,30 +274,37 @@ pub fn compile(jars: &BTreeMap<&'static str, Vec<u8>>, enabled: &[&'static Spec]
                     return Err(failed("the stored archive is damaged".into()));
                 }
                 let xslt = entry(jar, &format!("external/schematron/{path}")).map_err(failed)?;
-                let sheet = einvoice_xslt::load(&without_locations(&xslt)).map_err(|e| failed(e.to_string()))?;
-                sheets.push(Executable::new(&sheet).map_err(|e| failed(e.to_string()))?);
+                sheets.push(stylesheet(&xslt).map_err(failed)?);
             }
-            ready.push((r.from, sheets));
+            rules.add(spec, self_billed, r.version, r.from, sheets);
         }
-        rules.0.insert((spec.name, self_billed), ready);
     }
     Ok(rules)
 }
 
-/// The stylesheet without the location that it writes to each finding. We do not read it, and it counts the siblings before
-/// the element: a document with one mistake on thousands of lines would take a processor for many minutes.
-fn without_locations(xslt: &str) -> String {
+/// One of a release's stylesheets, compiled.
+pub fn stylesheet(xslt: &str) -> Result<Executable, String> {
+    let sheet = einvoice_xslt::load(&with_offsets(xslt)).map_err(|e| e.to_string())?;
+    Executable::new(&sheet).map_err(|e| e.to_string())
+}
+
+/// The stylesheet with another location of each finding: where its element begins in the document, which the engine
+/// knows (`source-offset()`, third_party/README.md). Its own counts the siblings before the element: a document with
+/// one mistake on thousands of lines would take a processor for many minutes.
+fn with_offsets(xslt: &str) -> String {
     let (open, close) = ("<xsl:attribute name=\"location\">", "</xsl:attribute>");
     let mut parts = xslt.split(open);
     let mut out = parts.next().unwrap_or_default().to_string();
     for part in parts {
+        out.push_str(open);
         match part.split_once(close) {
             // (With its line ends: an error names the line of the published stylesheet.)
             Some((cut, rest)) => {
+                out.push_str("<xsl:value-of select=\"source-offset(.)\"/>");
                 out.extend(cut.matches('\n'));
-                out.push_str(rest);
+                out.extend([close, rest]);
             }
-            None => out.extend([open, part]),
+            None => out.push_str(part),
         }
     }
     out
@@ -309,14 +322,23 @@ pub(crate) const MAX_FINDINGS: usize = 100;
 /// A finding's text is collected this far (a value of the document can stand in it), and then cut to fit.
 const MAX_TEXT: usize = 8 * 1024;
 
-/// The findings of an SVRL report that refuse a document, as they are written.
+/// The findings of an SVRL report, as they are written: each with the offset of its element ([`with_offsets`]).
 #[derive(Default)]
 struct Findings {
-    found: Vec<Violation>,
+    errors: Vec<(Option<usize>, Violation)>,
+    warnings: Vec<(Option<usize>, Violation)>,
     seen: BTreeSet<(String, String)>,
     depth: usize,
-    /// A finding being read: its depth, rule, whether it refuses, and its text.
-    open: Option<(usize, String, bool, String)>,
+    open: Option<Open>,
+}
+
+/// A finding being read.
+struct Open {
+    depth: usize,
+    rule: String,
+    refuses: bool,
+    at: Option<usize>,
+    text: String,
 }
 
 impl ResultObserver for Findings {
@@ -324,23 +346,29 @@ impl ResultObserver for Findings {
         self.depth += 1;
         if matches!(name.local.as_str(), "failed-assert" | "successful-report") {
             let get = |k: &str| attributes.iter().find(|(n, _)| n.local == k).map(|(_, v)| v.as_str());
-            // An unknown severity refuses: nothing else stands behind these rules. PINT OM puts it into the role.
-            let harmless = matches!(get("flag").or(get("role")), Some("warning" | "information"));
-            self.open = Some((self.depth, get("id").unwrap_or("?").to_string(), !harmless, String::new()));
+            // An unknown severity refuses: nothing else stands behind these rules. PINT OM puts it into the role, and
+            // informs about its own version on every document.
+            let refuses = match get("flag").or(get("role")) {
+                Some("information") => return,
+                severity => severity != Some("warning"),
+            };
+            let (rule, at) = (get("id").unwrap_or("?").to_string(), get("location").and_then(|l| l.parse().ok()));
+            self.open = Some(Open { depth: self.depth, rule, refuses, at, text: String::new() });
         }
     }
 
     fn end_element(&mut self) {
-        if let Some((depth, rule, refuses, text)) = self.open.take() {
-            if depth != self.depth {
-                self.open = Some((depth, rule, refuses, text));
-            } else if refuses {
-                let message = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                let v = crate::ubl::fatal(&rule, message);
+        if let Some(open) = self.open.take_if(|o| o.depth == self.depth) {
+            let found = if open.refuses { &mut self.errors } else { &mut self.warnings };
+            if found.len() < MAX_FINDINGS {
+                let mut v = fatal(&open.rule, open.text.split_whitespace().collect::<Vec<_>>().join(" "));
+                if !open.refuses {
+                    v.severity = "warning";
+                }
                 // Once each: an invoice can break one rule on every line. Many texts name a value of the line: of those
                 // the first are enough.
-                if self.found.len() < MAX_FINDINGS && self.seen.insert((v.rule.clone(), v.message.clone())) {
-                    self.found.push(v);
+                if self.seen.insert((v.rule.clone(), v.message.clone())) {
+                    found.push((open.at, v));
                 }
             }
         }
@@ -348,43 +376,118 @@ impl ResultObserver for Findings {
     }
 
     fn text(&mut self, text: &str) {
-        if let Some((.., t)) = &mut self.open
-            && t.len() < MAX_TEXT
+        if let Some(open) = &mut self.open
+            && open.text.len() < MAX_TEXT
         {
-            t.push_str(text);
+            open.text.push_str(text);
         }
     }
 
     fn comment(&mut self, _: &str) {}
 }
 
-impl Rules {
-    /// The official verdict on a document under the release in force on `day`; Err when there is none. CPU work.
-    pub fn check(&self, spec: &Spec, self_billed: bool, day: Date, xml: &str) -> Result<Vec<Violation>, String> {
-        let releases = self.0.get(&(spec.name, self_billed));
-        let sheets = releases.and_then(|r| r.iter().rev().find(|(from, _)| *from <= day).or(r.first()));
-        let (_, sheets) = sheets.ok_or_else(|| format!("the official rules of {} are not loaded", spec.name))?;
+impl Findings {
+    /// The findings with their places. The document is read again for them, once the engine's own reading of it is
+    /// gone, and only when there are any.
+    fn placed(self, xml: &str) -> Found {
+        let any = !(self.errors.is_empty() && self.warnings.is_empty());
+        let Some(doc) = any.then(|| Document::parse(xml).ok()).flatten() else {
+            let bare = |found: Vec<(_, Violation)>| found.into_iter().map(|(_, v)| v).collect();
+            return Found { errors: bare(self.errors), warnings: bare(self.warnings) };
+        };
+        let elements: Vec<NodeId> = (0..doc.nodes.len()).filter(|n| doc.element(*n).is_some()).collect();
+        // (A rule on the document itself, not on an element, looks at 0.)
+        let node = |at| elements.binary_search_by_key(&at, |n| doc.el(*n).span.0).map_or(doc.root, |i| elements[i]);
+        let placed = |found: Vec<(Option<usize>, Violation)>| {
+            place(&doc, found.into_iter().map(|(at, v)| (at.map(node), v)).collect())
+        };
+        Found { errors: placed(self.errors), warnings: placed(self.warnings) }
+    }
+}
+
+impl Ready {
+    /// What the release says of a document within `max_work` for each stylesheet, and whether a limit ended it; Err
+    /// when there is no verdict.
+    fn run(&self, xml: &str, max_work: u32) -> Result<(Found, bool), String> {
+        // Offsets as our own reading has them.
+        let xml = &*peppol::xml::line_ends(xml);
         let mut findings = Findings::default();
-        let options = TransformOptions { max_work: Some(MAX_WORK), ..TransformOptions::default() };
-        for sheet in sheets {
+        let mut limited = false;
+        let options = TransformOptions { max_work: Some(max_work), ..TransformOptions::default() };
+        for sheet in &self.stylesheets {
             let Err(e) = sheet.transform_compact(xml, None, &options, &mut findings) else {
                 continue;
             };
             // Ours, not the document's: another build of the engine may give a verdict.
             if matches!(e.code(), "INTERNAL" | "UNSUPPORTED") {
-                return Err(format!("the official rules of {} did not run: {e}", spec.name));
+                return Err(e.to_string());
             }
             // The rules stop on some documents of a valid structure (a line without a price where a price is
             // calculated with), on the reference engine too and on every attempt: the document's doing.
             let why = format!("The official rules cannot be evaluated on this document: {e}");
-            findings.found.push(crate::ubl::fatal("asp-rules", why));
+            findings.errors.push((None, fatal("asp-rules", why)));
             (findings.depth, findings.open) = (0, None);
-            if e.limit().is_some() {
+            limited = e.limit().is_some();
+            if limited {
                 // It is refused, and the next stylesheet would take as long again.
                 break;
             }
         }
-        Ok(findings.found)
+        Ok((findings.placed(xml), limited))
+    }
+}
+
+impl Rules {
+    /// Adds a release of a specification's rules after the earlier ones.
+    pub fn add(
+        &mut self,
+        spec: &Spec,
+        self_billed: bool,
+        version: &'static str,
+        from: Date,
+        stylesheets: Vec<Executable>,
+    ) {
+        self.0.entry((spec.name, self_billed)).or_default().push(Ready { version, from, stylesheets });
+    }
+
+    /// The official verdict on a document under the release in force on `day`; Err when there is none. CPU work.
+    pub fn check(&self, spec: &Spec, self_billed: bool, day: Date, xml: &str) -> Result<Found, String> {
+        let releases = self.0.get(&(spec.name, self_billed));
+        let release = releases.and_then(|r| r.iter().rev().find(|r| r.from <= day).or(r.first()));
+        let release = release.ok_or_else(|| format!("the official rules of {} are not loaded", spec.name))?;
+        let ran = release.run(xml, MAX_WORK);
+        ran.map(|(found, _)| found).map_err(|e| format!("the official rules of {} did not run: {e}", spec.name))
+    }
+
+    /// What the release after that one will refuse in a document that satisfies it, as warnings. It is no verdict, so
+    /// it may take little work, and a failure of the engine is only logged. CPU work.
+    pub fn ahead(&self, spec: &Spec, self_billed: bool, day: Date, xml: &str) -> Vec<Violation> {
+        // (The first one is in force on every day before the second.)
+        let later = |r: &&Ready| r.from > day;
+        let Some(next) = self.0.get(&(spec.name, self_billed)).and_then(|r| r.iter().skip(1).find(later)) else {
+            return vec![];
+        };
+        let (version, from) = (next.version, next.from);
+        let (mut found, limited) = match next.run(xml, MAX_WORK_AHEAD) {
+            Ok((found, limited)) => (found.errors, limited),
+            Err(e) => {
+                tracing::warn!(specification = spec.name, version, error = %e, "the next release's rules did not run");
+                return vec![];
+            }
+        };
+        if limited {
+            // Its last finding: this much work was not enough.
+            found.pop();
+        }
+        let mut warnings: Vec<_> = found.into_iter().map(|v| v.of_release(version, from)).collect();
+        if limited {
+            let why = format!(
+                "The document is too large to be checked against release {version} too, which is mandatory from {from}: POST /v1/validate?on={from} does it"
+            );
+            // (Without the day as a field: nothing says that the release refuses it.)
+            warnings.push(Violation { severity: "warning", ..fatal("asp-next-release", why) });
+        }
+        warnings
     }
 
     /// Whether the rules of every enabled specification are loaded.
@@ -393,11 +496,27 @@ impl Rules {
     }
 }
 
-/// [`Rules::check`] today, off the async runtime.
-pub async fn check(st: &AppState, spec: &'static Spec, self_billed: bool, xml: &str) -> Result<Vec<Violation>, String> {
+/// [`Rules::check`] on `day`, off the async runtime; with `ahead`, [`Rules::ahead`] of a document that passes.
+pub async fn check(
+    st: &AppState,
+    spec: &'static Spec,
+    self_billed: bool,
+    day: Date,
+    ahead: bool,
+    xml: &str,
+) -> Result<Found, String> {
     let (rules, xml) = (st.rules.clone(), xml.to_string());
-    let day = time::OffsetDateTime::now_utc().date();
-    st.compute(move || rules.check(spec, self_billed, day, &xml)).await?
+    let work = move || {
+        let mut found = rules.check(spec, self_billed, day, &xml)?;
+        if ahead && found.errors.is_empty() {
+            let next = rules.ahead(spec, self_billed, day, &xml);
+            // What is only advised today and refused then is said once.
+            found.warnings.retain(|w| !next.iter().any(|n| (&n.rule, &n.xpath) == (&w.rule, &w.xpath)));
+            found.warnings = next.into_iter().chain(found.warnings).take(MAX_FINDINGS).collect();
+        }
+        Ok(found)
+    };
+    st.compute(work).await?
 }
 
 #[cfg(test)]
@@ -415,18 +534,25 @@ mod tests {
     }
 
     fn rules(sheets: &[(Date, &str)]) -> Rules {
-        let sheet = |x: &str| Executable::new(&einvoice_xslt::load(&without_locations(x)).unwrap()).unwrap();
-        let ready = sheets.iter().map(|(from, x)| (*from, vec![sheet(x), sheet(SHEET)])).collect();
-        Rules(BTreeMap::from([(("pint-sg", false), ready)]))
+        let mut rules = Rules::default();
+        for (from, x) in sheets {
+            rules.add(spec("pint-sg"), false, "1.0", *from, vec![stylesheet(x).unwrap(), stylesheet(SHEET).unwrap()]);
+        }
+        rules
     }
 
     #[test]
     fn what_refuses_a_document() {
         let r = rules(&[(NOW, SHEET)]);
         let check = |xml: &str| r.check(spec("pint-sg"), false, NOW, xml);
-        let found = |xml: &str| check(xml).unwrap().into_iter().map(|v| (v.rule, v.message)).collect::<Vec<_>>();
+        let found = |xml: &str| check(xml).unwrap().errors.into_iter().map(|v| (v.rule, v.message)).collect::<Vec<_>>();
         assert_eq!(found("<a/>"), []);
-        assert_eq!(found(r#"<a><x id="W" flag="warning">1</x><x id="I" flag="information">1</x></a>"#), []);
+        let harmless =
+            r#"<a><x id="W" flag="warning">1</x><x id="W" flag="warning">1</x><x id="I" flag="information">1</x></a>"#;
+        assert_eq!(found(harmless), []);
+        let warned: Vec<_> =
+            check(harmless).unwrap().warnings.into_iter().map(|v| (v.rule, v.severity, v.message)).collect();
+        assert_eq!(warned, [("W".to_string(), "warning", "is 1".to_string())]);
         // Once each, though both stylesheets report it, and an unknown severity refuses.
         let one = |id: &str| (id.to_string(), "is 1".to_string());
         assert_eq!(
@@ -435,11 +561,13 @@ mod tests {
         );
         // PINT OM reports its own version on every document, with a role and no flag.
         let role = SHEET.replace("flag=", "role=");
-        let om = rules(&[(NOW, &role)]).0.remove(&("pint-sg", false)).unwrap().remove(0).1.remove(0);
-        let om = Rules(BTreeMap::from([(("pint-om", false), vec![(NOW, vec![om])])]));
+        let mut om = Rules::default();
+        om.add(spec("pint-om"), false, "1.0", NOW, vec![stylesheet(&role).unwrap()]);
         let found_om =
             om.check(spec("pint-om"), false, NOW, r#"<a><x flag="information">1</x><x id="F" flag="fatal">1</x></a>"#);
-        assert_eq!(found_om.unwrap().iter().map(|v| v.rule.as_str()).collect::<Vec<_>>(), ["F"]);
+        let found_om = found_om.unwrap();
+        assert_eq!(found_om.errors.iter().map(|v| v.rule.as_str()).collect::<Vec<_>>(), ["F"]);
+        assert_eq!(found_om.warnings, []);
         // Rules that stop on the document refuse it, and what they found before stands.
         let stopped = found(r#"<a><x id="F" flag="fatal">1</x><x id="W" flag="warning">one</x></a>"#);
         assert_eq!(stopped.iter().map(|(rule, _)| rule.as_str()).collect::<Vec<_>>(), ["F", "asp-rules", "asp-rules"]);
@@ -455,19 +583,22 @@ mod tests {
     fn as_many_and_as_long_findings_as_a_client_can_use() {
         let r = rules(&[(NOW, &SHEET.replace("xs:decimal(.)", "."))]);
         let long = "é".repeat(20_000);
-        let xml: String = (0..200).map(|n| format!(r#"<x id="F" flag="fatal">{n}{long}</x>"#)).collect();
-        let found = r.check(spec("pint-sg"), false, NOW, &format!("<a>{xml}</a>")).unwrap();
+        let of = |flag: &str| -> String {
+            (0..200).map(|n| format!(r#"<x id="F" flag="{flag}">{n}{long}</x>"#)).collect::<String>()
+        };
+        let xml = format!("<a>{}{}</a>", of("fatal"), of("warning").replace("\"F\"", "\"W\""));
+        let Found { errors, warnings } = r.check(spec("pint-sg"), false, NOW, &xml).unwrap();
         // (The second stylesheet stops on the text: that is said too.)
-        let (ours, stopped) = found.split_at(100);
+        let (ours, stopped) = errors.split_at(100);
         assert!(ours.iter().all(|v| v.rule == "F" && v.message.starts_with("is ") && v.message.ends_with('…')));
         assert_eq!(stopped.iter().map(|v| v.rule.as_str()).collect::<Vec<_>>(), ["asp-rules"]);
-        assert!(found.iter().all(|v| v.message.chars().count() <= 513));
+        assert!(warnings.len() == 100 && warnings.iter().all(|v| v.rule == "W" && v.message.ends_with('…')));
+        assert!(errors.iter().chain(&warnings).all(|v| v.message.chars().count() <= 513));
         // Nor does the engine keep what the observer has read.
-        let sheet = without_locations(&SHEET.replace("xs:decimal(.)", "."));
-        let sheet = Executable::new(&einvoice_xslt::load(&sheet).unwrap()).unwrap();
+        let sheet = stylesheet(&SHEET.replace("xs:decimal(.)", ".")).unwrap();
         let (options, mut findings) = (TransformOptions::default(), Findings::default());
-        let report = sheet.transform_compact(format!("<a>{xml}</a>"), None, &options, &mut findings).unwrap();
-        assert!(findings.found.len() == 100 && report.output.len() < 2);
+        let report = sheet.transform_compact(xml, None, &options, &mut findings).unwrap();
+        assert!(findings.errors.len() == 100 && report.output.len() < 2);
     }
 
     #[test]
@@ -483,7 +614,7 @@ mod tests {
             (&format!("count({codes})"), digits(100), digits(10_000)),
         ] {
             let r = rules(&[(NOW, &SHEET.replace("xs:decimal(.)", costly))]);
-            let found = |xml: &str| r.check(spec("pint-sg"), false, NOW, xml).unwrap();
+            let found = |xml: &str| r.check(spec("pint-sg"), false, NOW, xml).unwrap().errors;
             assert!(found(&few).iter().all(|v| v.rule == "F"), "{costly}: {:?}", found(&few));
             let refused = found(&many).pop().unwrap();
             assert!(refused.rule == "asp-rules" && refused.message.contains("units of work"), "{costly}: {refused:?}");
@@ -491,9 +622,10 @@ mod tests {
         // Each line asks for a period that the document has not: read from the index, not looked for among all of them.
         let period = SHEET.replace("xs:decimal(.)", "count(for $y in //y return $y/../period/date)");
         let found = rules(&[(NOW, &period)]).check(spec("pint-sg"), false, NOW, &elements(20_000)).unwrap();
-        assert!(found.iter().all(|v| v.rule == "F"), "{found:?}");
+        assert!(found.errors.iter().all(|v| v.rule == "F"), "{found:?}");
         // What costs far more than it reads.
-        let check = |sheet: &str, xml: &str| rules(&[(NOW, sheet)]).check(spec("pint-sg"), false, NOW, xml).unwrap();
+        let check =
+            |sheet: &str, xml: &str| rules(&[(NOW, sheet)]).check(spec("pint-sg"), false, NOW, xml).unwrap().errors;
         let number = SHEET.replace("xs:decimal(.)", ". castable as xs:decimal");
         for (n, said) in [(1000, "is true"), (1001, "is false"), (400_000, "is false")] {
             assert_eq!(check(&number, &digits(n))[0].message, said, "{n} digits");
@@ -520,8 +652,60 @@ mod tests {
             (date!(2030 - 01 - 01), "next"),
         ] {
             let found = r.check(spec("pint-sg"), false, day, r#"<x id="F" flag="fatal">1</x>"#).unwrap();
-            assert_eq!(found[0].rule, expected, "{day}");
+            assert_eq!(found.errors[0].rule, expected, "{day}");
         }
+    }
+
+    /// Each finding is in its own element of many with one name, whatever the line ends and whatever stands before; the
+    /// location that the stylesheet has for it is not evaluated (`SHEET`'s would stop the rules).
+    #[test]
+    fn a_finding_says_where_it_is() {
+        let r = rules(&[(NOW, SHEET)]);
+        let xml = "\u{FEFF}<?xml version=\"1.0\"?>\r\n<!-- <x/> -->\r\n<p:a xmlns:p=\"urn:p\">\r\n<b><x id=\"1\">1</x></b>\r\n<b>\r\n\
+                   <!-- c --><x xmlns=\"\" id=\"2\">2</x><p:x/>\r\n<x id=\"3\" flag=\"warning\">3</x></b></p:a>";
+        for xml in [xml.to_string(), xml.replace("\r\n", "\n"), xml.replace("\r\n", "\r")] {
+            let Found { errors, warnings } = r.check(spec("pint-sg"), false, NOW, &xml).unwrap();
+            let at = |v: &Violation| (v.rule.clone(), v.xpath.as_deref().unwrap().to_string(), v.line.unwrap());
+            let expected = [("1", "/p:a/b[1]/x", 4), ("2", "/p:a/b[2]/x[1]", 6), ("3", "/p:a/b[2]/x[2]", 7)];
+            let expected = expected.map(|(rule, xpath, line)| (rule.to_string(), xpath.to_string(), line));
+            assert_eq!(errors.iter().chain(&warnings).map(at).collect::<Vec<_>>(), expected, "{xml:?}");
+        }
+        // A rule on the document itself.
+        let whole =
+            SHEET.replace("select=\"//x\"", "select=\"/\" mode=\"m\"").replace("match=\"x\"", "match=\"/\" mode=\"m\"");
+        let whole = whole.replace("xs:decimal(.)", "1");
+        let found = rules(&[(NOW, &whole)]).check(spec("pint-sg"), false, NOW, "\n<a>\n<b/></a>").unwrap();
+        assert_eq!((found.errors[0].xpath.as_deref(), found.errors[0].line), (Some("/a"), Some(2)));
+    }
+
+    /// The next release's refusals come as warnings with its day, until that day; a document that takes it more work
+    /// than a thousand lines do is told so, and is not refused.
+    #[test]
+    fn what_the_next_release_will_refuse_is_said_before_its_day() {
+        let day_before = Q4_PINT.previous_day().unwrap();
+        let next = SHEET.replace("//x", "//y").replace("match=\"x\"", "match=\"y\"");
+        let r = rules(&[(NOW, SHEET), (Q4_PINT, &next)]);
+        let xml = "<a>\n<y id=\"N\" flag=\"fatal\">1</y><y id=\"W\" flag=\"warning\">1</y></a>";
+        assert_eq!(r.check(spec("pint-sg"), false, day_before, xml).unwrap(), Found::default());
+        let ahead = r.ahead(spec("pint-sg"), false, day_before, xml);
+        let said: Vec<_> =
+            ahead.iter().map(|v| (&*v.rule, v.severity, &*v.message, v.xpath.as_deref(), v.mandatory_from)).collect();
+        let message = "Release 1.0, mandatory from 2027-03-08, refuses this: is 1";
+        assert_eq!(said, [("N", "warning", message, Some("/a/y[1]"), Some(Q4_PINT))]);
+        assert_eq!(serde_json::json!(ahead[0])["mandatory_from"], "2027-03-08");
+        assert_eq!(r.ahead(spec("pint-sg"), false, date!(2020 - 01 - 01), xml), ahead, "the first applies until then");
+        assert_eq!(r.ahead(spec("pint-sg"), false, Q4_PINT, xml), []);
+        assert_eq!(r.ahead(spec("pint-my"), false, day_before, xml), []);
+        let costly = SHEET.replace("xs:decimal(.)", "count(for $y in //y return //y[. = $y])");
+        let r = rules(&[(NOW, SHEET), (Q4_PINT, &costly)]);
+        let xml = format!("<a><x id=\"F\" flag=\"fatal\">1</x>{}</a>", "<y/>".repeat(200));
+        let limited = r.ahead(spec("pint-sg"), false, day_before, &xml);
+        assert_eq!(
+            limited.iter().map(|v| (&*v.rule, v.severity, v.mandatory_from)).collect::<Vec<_>>(),
+            [("asp-next-release", "warning", None)]
+        );
+        assert!(limited[0].message.ends_with("POST /v1/validate?on=2027-03-08 does it"), "{limited:?}");
+        assert_eq!(r.check(spec("pint-sg"), false, Q4_PINT, &xml).unwrap().errors[0].rule, "F");
     }
 
     /// What PINT OM needs of the engine: the day in another time zone.
@@ -541,10 +725,9 @@ mod tests {
             ("2026-12-31-12:00", "2026-12-31 2026-12-31+04:00 2026-12-31-03:30"),
         ] {
             let found = r.check(spec("pint-sg"), false, NOW, &format!("<a><x d=\"{date}\"/></a>")).unwrap();
-            assert_eq!(found[0].message, expected, "{date}");
+            assert_eq!(found.errors[0].message, expected, "{date}");
         }
-        let odd = sheet.replace("'PT4H'", "'PT15H'");
-        assert!(Executable::new(&einvoice_xslt::load(&odd).unwrap()).is_err());
+        assert!(stylesheet(&sheet.replace("'PT4H'", "'PT15H'")).is_err());
     }
 
     #[test]

@@ -63,6 +63,8 @@ pub(crate) enum Builtin {
     Document,
     SystemProperty,
     GenerateId,
+    /// Not of XSLT: where an element begins in the text that its document was parsed from.
+    SourceOffset,
     ElementAvailable,
     FunctionAvailable,
     // Constructor functions.
@@ -165,6 +167,7 @@ const FN_TABLE: &[(&str, Builtin, usize, usize, bool)] = &[
     ("document", Builtin::Document, 1, 2, true),
     ("system-property", Builtin::SystemProperty, 1, 1, true),
     ("generate-id", Builtin::GenerateId, 0, 1, true),
+    ("source-offset", Builtin::SourceOffset, 1, 1, true),
     ("element-available", Builtin::ElementAvailable, 1, 1, true),
     ("function-available", Builtin::FunctionAvailable, 1, 2, true),
 ];
@@ -390,6 +393,7 @@ impl Builtin {
             | Self::AdjustDateTime
             | Self::SystemProperty
             | Self::GenerateId
+            | Self::SourceOffset
             | Self::XsDate
             | Self::XsString => Returns::NonNumeric,
             Self::Count
@@ -451,6 +455,7 @@ impl Builtin {
                 | Self::CurrentDateTime
                 | Self::SystemProperty
                 | Self::GenerateId
+                | Self::SourceOffset
                 | Self::ElementAvailable
                 | Self::FunctionAvailable
         )

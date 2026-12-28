@@ -238,7 +238,7 @@ async fn the_official_rules_decide_or_nothing_is_stored() {
     assert_eq!(code, 400, "{v}");
     // Without a validation service, and without the rules in this process, there is no verdict either.
     env.st.cfg = std::sync::Arc::new(fiscenvo_asp::config::Config { validator_url: None, ..(*env.st.cfg).clone() });
-    let verdict = fiscenvo_asp::pipeline::validate(&env.st, &bis_invoice(7, NO_SELLER, AT_BUYER)).await;
+    let verdict = fiscenvo_asp::pipeline::validate(&env.st, &bis_invoice(7, NO_SELLER, AT_BUYER), None).await;
     assert!(verdict.unwrap_err().0.contains("are not loaded"));
 }
 

@@ -390,12 +390,7 @@ mod tests {
         assert!(body.len() <= MAX_SEARCHED);
         let ubl = super::super::prepare(&body, usize::MAX).unwrap().xml.len();
         let rules = ["ibr-068", "ibr-127", "ibr-069", "ibr-070", "ibr-113", "ibr-114", "ibr-115", "ibr-116"];
-        let violations: Vec<_> = rules
-            .iter()
-            .cycle()
-            .take(30)
-            .map(|r| Violation { rule: r.to_string(), severity: "fatal", message: String::new() })
-            .collect();
+        let violations: Vec<_> = rules.iter().cycle().take(30).map(|r| crate::ubl::fatal(r, "")).collect();
         let mut budget = Budget { variants: BUDGET, ubl: UBL_BUDGET };
         let paths = locate_within(&body, &violations, "1.0.5", &mut budget);
         let validated = BUDGET - budget.variants;
@@ -439,7 +434,7 @@ mod tests {
         d["lines"] = Value::Array(vec![line, bad]);
         let body = d.to_string().replacen(r#""price":"250""#, r#""price":0.0000001"#, 1);
         assert!(body.contains("0.0000001"));
-        let v = crate::ubl::Violation { rule: "ibr-cl-23".into(), severity: "fatal", message: String::new() };
+        let v = crate::ubl::fatal("ibr-cl-23", "");
         assert_eq!(locate(body.as_bytes(), &[v], crate::pint::CURRENT), [Some("lines[1].unit_code".to_string())]);
     }
 }

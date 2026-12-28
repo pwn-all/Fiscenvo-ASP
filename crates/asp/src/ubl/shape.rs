@@ -189,63 +189,63 @@ fn language(s: &str) -> bool {
     })
 }
 
-fn wrong(name: &str, what: String) -> Violation {
-    fatal(if name == "IssueDate" { "asp-ibt-002" } else { "asp-ubl" }, what)
-}
+/// What is wrong, and in which element.
+type Wrong = (NodeId, Violation);
 
-fn leaf(doc: &Document, n: NodeId, leaf: &Leaf) -> Result<(), Violation> {
+fn leaf(doc: &Document, n: NodeId, leaf: &Leaf) -> Result<(), Wrong> {
     let el = doc.el(n);
     let name = el.local.as_str();
+    let wrong = |what: String| Err((n, fatal(if name == "IssueDate" { "asp-ibt-002" } else { "asp-ubl" }, what)));
     if doc.children(n).next().is_some() {
-        return Err(fatal("asp-ubl", format!("{name} must be simple content")));
+        return Err((n, fatal("asp-ubl", format!("{name} must be simple content"))));
     }
     for a in &el.attrs {
         let known = a.ns.is_none() && leaf.attributes.iter().any(|k| k.trim_end_matches('!') == a.local);
         if !(known || a.ns.as_deref() == Some(XSI) && a.local == "schemaLocation") {
-            return Err(wrong(name, format!("Unexpected attribute {} on {name}", a.local)));
+            return wrong(format!("Unexpected attribute {} on {name}", a.local));
         }
         if a.local == "languageID" && !language(&a.value) {
-            return Err(wrong(name, format!("Invalid languageID on {name}")));
+            return wrong(format!("Invalid languageID on {name}"));
         }
     }
     if let Some(missing) =
         leaf.attributes.iter().filter_map(|k| k.strip_suffix('!')).find(|k| doc.attr(n, None, k).is_none())
     {
-        return Err(wrong(name, format!("{name} requires the attribute {missing}")));
+        return wrong(format!("{name} requires the attribute {missing}"));
     }
     let text = doc.text(n);
-    let valid = match leaf.lexical {
-        "date" => date(&text),
-        "time" => clock_time(&text),
-        "boolean" => matches!(text.trim_matches(WS), "true" | "false" | "1" | "0"),
-        "decimal" => decimal(&text).is_some(),
-        "base64Binary" => base64(&text),
+    let wanted = match leaf.lexical {
+        "date" if !date(&text) => "a date like 2026-12-31, without spaces",
+        "time" if !clock_time(&text) => "a time like 10:30:00, without spaces",
+        "boolean" if !matches!(text.trim_matches(WS), "true" | "false" | "1" | "0") => "true or false",
+        "decimal" if decimal(&text).is_none() => "a number like 1050.00",
+        "base64Binary" if !base64(&text) => "a file in base64",
         // Codes and identifiers; free text is a "string".
         "normalizedString" if text.len() > MAX_CODE_BYTES => {
-            return Err(wrong(name, format!("{name} is longer than {MAX_CODE_BYTES} bytes")));
+            return wrong(format!("{name} is longer than {MAX_CODE_BYTES} bytes"));
         }
-        _ => true,
+        _ => return Ok(()),
     };
-    if valid { Ok(()) } else { Err(wrong(name, format!("Invalid UBL {name}"))) }
+    wrong(format!("{name} must be {wanted}"))
 }
 
 /// Element-only content: no attributes, no text (white space aside).
-fn plain(doc: &Document, n: NodeId) -> Result<(), Violation> {
+fn plain(doc: &Document, n: NodeId) -> Result<(), Wrong> {
     let el = doc.el(n);
     if el.attrs.iter().any(|a| !(a.ns.as_deref() == Some(XSI) && a.local == "schemaLocation")) {
-        return Err(fatal("asp-ubl", format!("{} has no attributes", el.local)));
+        return Err((n, fatal("asp-ubl", format!("{} has no attributes", el.local))));
     }
     let text = el
         .children
         .iter()
         .any(|&c| matches!(&doc.nodes[c].kind, peppol::xml::Kind::Text(t) if !t.trim_matches(WS).is_empty()));
     if text {
-        return Err(fatal("asp-ubl", format!("{} must not hold text", el.local)));
+        return Err((n, fatal("asp-ubl", format!("{} must not hold text", el.local))));
     }
     Ok(())
 }
 
-fn aggregate(doc: &Document, n: NodeId, ty: usize) -> Result<(), Violation> {
+fn aggregate(doc: &Document, n: NodeId, ty: usize) -> Result<(), Wrong> {
     plain(doc, n)?;
     let model = model();
     let name = doc.el(n).local.as_str();
@@ -255,17 +255,17 @@ fn aggregate(doc: &Document, n: NodeId, ty: usize) -> Result<(), Violation> {
         let e = doc.el(c);
         let p = loop {
             let Some(p) = parts.get(i) else {
-                return Err(fatal("asp-ubl", format!("Unexpected position for {} in {name}", e.local)));
+                return Err((c, fatal("asp-ubl", format!("Unexpected position for {} in {name}", e.local))));
             };
             if p.name == e.local && e.ns.as_deref() == Some(p.ns) {
                 if seen > 0 && !p.many {
-                    return Err(fatal("asp-singleton", format!("Duplicate {}", e.local)));
+                    return Err((c, fatal("asp-singleton", format!("Duplicate {}", e.local))));
                 }
                 seen += 1;
                 break p;
             }
             if seen == 0 && p.required {
-                return Err(fatal("asp-ubl", format!("{name} requires {}", p.name)));
+                return Err((c, fatal("asp-ubl", format!("{name} requires {} before {}", p.name, e.local))));
             }
             (i, seen) = (i + 1, 0);
         };
@@ -276,22 +276,22 @@ fn aggregate(doc: &Document, n: NodeId, ty: usize) -> Result<(), Violation> {
         }
     }
     if let Some(p) = parts.iter().skip(i + usize::from(seen > 0)).find(|p| p.required) {
-        return Err(fatal("asp-ubl", format!("{name} requires {}", p.name)));
+        return Err((n, fatal("asp-ubl", format!("{name} requires {}", p.name))));
     }
     Ok(())
 }
 
 /// Extension content (`xsd:any namespace="##other" processContents="lax"`): exactly one element, of a namespace
 /// other than the extension components'.
-fn any(doc: &Document, n: NodeId) -> Result<(), Violation> {
+fn any(doc: &Document, n: NodeId) -> Result<(), Wrong> {
     plain(doc, n)?;
     let name = &doc.el(n).local;
     let mut apex = doc.children(n);
     let (Some(apex), None) = (apex.next(), apex.next()) else {
-        return Err(fatal("asp-ubl", format!("{name} holds one element")));
+        return Err((n, fatal("asp-ubl", format!("{name} holds one element"))));
     };
     if doc.el(apex).ns.as_deref().is_none_or(|ns| ns == EXT) {
-        return Err(fatal("asp-ubl", format!("{name} holds an element of another namespace")));
+        return Err((n, fatal("asp-ubl", format!("{name} holds an element of another namespace"))));
     }
     lax(doc, apex)
 }
@@ -299,7 +299,7 @@ fn any(doc: &Document, n: NodeId) -> Result<(), Violation> {
 /// Lax validation: an element the UBL schemas declare is checked as declared (so a UBL field inside an extension
 /// is text only, as everywhere else, and the rules never read one nested in another); any other element only
 /// through its children.
-fn lax(doc: &Document, n: NodeId) -> Result<(), Violation> {
+fn lax(doc: &Document, n: NodeId) -> Result<(), Wrong> {
     let model = model();
     let e = doc.el(n);
     match e.ns.as_deref().and_then(|ns| model.global.get(&(ns, e.local.as_str()))) {
@@ -310,7 +310,7 @@ fn lax(doc: &Document, n: NodeId) -> Result<(), Violation> {
     }
 }
 
-pub(super) fn validate(doc: &Document) -> Result<(), Violation> {
+pub(super) fn validate(doc: &Document) -> Result<(), Wrong> {
     let root = doc.el(doc.root).local.as_str();
     aggregate(doc, doc.root, model().roots[root])
 }
