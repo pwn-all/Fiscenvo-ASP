@@ -559,7 +559,8 @@ session keeps from then. By those every index of the open jobs is equally good, 
 for each lane or for each job. So the claim runs in a transaction that forbids PostgreSQL to sort (`jobs::IN_INDEX_ORDER`;
 only the lanes' index has the order that it asks for), and a statement about one job names it in a form that only the
 primary key, or the index by kind and object, can serve (`jobs::open_job`). A new statement about a job has to do
-the same; `partitions::a_backlog_after_a_quiet_time_…` counts the blocks that they read.
+the same; `partitions::a_backlog_after_a_quiet_time_…` counts the blocks that they read. (A table of a few pages is read
+whole instead, until it has grown and autovacuum has analyzed it: about a minute.)
 
 A running job's lease is renewed every third of `JOB_LEASE_SECS`; when the renewal finds the lease gone (another
 worker took the job after it expired), the job is cancelled; so is one that runs for five leases (or five `HTTP_TIMEOUT_SECS`,
@@ -597,8 +598,9 @@ idempotent so that the outcome is exactly once:
   idempotent), never a registration the partner is not told about;
 * what a job records before sending (the access point it sends to) is written under the same lease check, so a
   worker that lost its lease cannot overwrite it; a receiver's signed refusal is recorded by message when it
-  arrives (`peer_refusals`; while the database is away, as soon as it is back), so a later EBMS:4001 after a refusal is never
-  taken as delivery;
+  arrives (`peer_refusals`; while the database is away, as soon as it is back), so a later EBMS:4001 after a refusal is
+  not taken as delivery (unless the database was away for longer than the lease, and the worker ended or another one sent
+  the message again before the refusal was recorded);
 * an object uploaded for a row (a document, a receipt) is deleted again only when the row surely was not stored:
   after an error from COMMIT it stays (an orphan at worst), never the only copy of a stored document.
 
