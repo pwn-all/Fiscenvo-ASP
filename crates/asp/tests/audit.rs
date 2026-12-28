@@ -581,6 +581,19 @@ async fn an_entry_is_neither_changed_nor_deleted_but_when_its_time_is_over() {
     assert_eq!(env.count("SELECT count(*) FROM audit_log").await, 10, "nothing goes that is evidence");
     sql(&env, &aged("+")).await;
 
+    // Or has the database say that two years are a day: the third entry is due then. (Behind PgBouncer nobody chooses a
+    // search_path.)
+    if pgbouncer().is_none() {
+        let url = format!("{},pg_catalog", url_for("audit_retention").unwrap().0);
+        let st = AppState::with_pool((*env.st.cfg).clone(), connect(&url).await).unwrap();
+        let a_day =
+            "CREATE FUNCTION make_interval(days int) RETURNS interval LANGUAGE sql AS $$ SELECT interval '1 day' $$";
+        sql(&env, a_day).await;
+        archive::purge_expired(&st).await.unwrap();
+        assert_eq!(env.count("SELECT count(*) FROM audit_log").await, 10, "how old it is says our clock too");
+        sql(&env, "DROP FUNCTION make_interval(int)").await;
+    }
+
     archive::purge_expired(&env.st).await.unwrap();
     // The two at the beginning are gone. The chain is in one piece: the third, still young, keeps the fourth.
     let said = verify(&env, Some(&kept)).await.unwrap();
@@ -598,25 +611,60 @@ async fn an_entry_is_neither_changed_nor_deleted_but_when_its_time_is_over() {
     // Put into the part that is gone: by its place in the chain, or as if it were from before all of it.
     let forged = "ALTER TABLE audit_log DISABLE TRIGGER USER;
                   INSERT INTO audit_log (actor, action) VALUES ('operator', 'forged')";
-    let undo = "DELETE FROM audit_chain WHERE entry IN (SELECT id FROM audit_log WHERE action = 'forged');
-                DELETE FROM audit_log WHERE action = 'forged'; ALTER TABLE audit_log ENABLE TRIGGER USER";
+    let undo =
+        "DELETE FROM audit_chain WHERE entry IN (SELECT id FROM audit_log WHERE action = 'forged' OR detail = '{}');
+                DELETE FROM audit_log WHERE action = 'forged' OR detail = '{}';
+                ALTER TABLE audit_log ENABLE TRIGGER USER";
     for (so, found) in [
         ("INSERT INTO audit_chain (entry, n) SELECT max(id), 1 FROM audit_log", "does not belong there"),
         ("UPDATE audit_head SET after = (SELECT max(id) FROM audit_log)", "no place in the chain (id "),
+        (
+            "INSERT INTO audit_log (actor, action, detail) VALUES ('system', 'audit.purge', '{}')",
+            "audit.purge by system)",
+        ),
     ] {
         sql(&env, &format!("{forged}; {so}")).await;
         let said = verify(&env, Some(&kept)).await.unwrap_err();
-        assert!(said.contains(found), "{found}: {said}");
+        assert!(said.contains(found) && !said.contains("removed: "), "{found}: {said}");
         sql(&env, undo).await;
     }
     // More of the beginning than the purge has said.
-    sql(
-        &env,
-        "ALTER TABLE audit_log DISABLE TRIGGER USER; DELETE FROM audit_log WHERE action = 'old';
-         ALTER TABLE audit_log ENABLE TRIGGER USER; DELETE FROM audit_chain WHERE n <= 4",
-    )
-    .await;
-    assert!(verify(&env, Some(&kept)).await.unwrap_err().contains("removed: entries 3 to 4"));
+    let fourth: String = sqlx::query_scalar("SELECT encode(mac, 'hex') FROM audit_chain WHERE n = 4")
+        .fetch_one(&env.st.db)
+        .await
+        .unwrap();
+    let without_triggers = |done: &str| {
+        format!("ALTER TABLE audit_log DISABLE TRIGGER USER; {done}; ALTER TABLE audit_log ENABLE TRIGGER USER")
+    };
+    let removed = "DELETE FROM audit_log WHERE action = 'old'; DELETE FROM audit_chain WHERE n <= 4";
+    sql(&env, &without_triggers(removed)).await;
+    let found = async || verify(&env, Some(&kept)).await.unwrap_err().contains("removed: entries 3 to 4");
+    assert!(found().await);
+    // To say it in the purge's place does not help: not where the leader's next purge would go on from it,
+    let forged = format!(
+        "INSERT INTO audit_log (actor, action, detail)
+         SELECT 'system', 'audit.purge', detail || '{{\"up_to\": 4, \"mac\": \"{fourth}\"}}'
+           FROM audit_log WHERE action = 'audit.purge' LIMIT 1"
+    );
+    let as_if_sealed = "INSERT INTO audit_chain (entry, n, key, mac) SELECT max(id), 1000, 't1', '' FROM audit_log";
+    let something_due =
+        "INSERT INTO audit_log (id, at, actor, action) VALUES (0, now() - interval '3 years', 'x', 'old')";
+    sql(&env, &without_triggers(&format!("{forged}; {as_if_sealed}; {something_due}"))).await;
+    archive::purge_expired(&env.st).await.unwrap();
+    let undo = "DELETE FROM audit_log WHERE id = 0 OR id = (SELECT entry FROM audit_chain WHERE n = 1000);
+                DELETE FROM audit_chain WHERE n = 1000";
+    sql(&env, &without_triggers(undo)).await;
+    assert!(found().await, "the purge vouches for nothing that it has not checked");
+    // and not in a transaction of the service, which seals it with its own entry.
+    let trigger = format!(
+        "CREATE FUNCTION forged() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN {forged}; RETURN NULL; END $$;
+         CREATE TRIGGER forged AFTER INSERT ON audit_log FOR EACH ROW WHEN (NEW.action <> 'audit.purge')
+         EXECUTE FUNCTION forged()"
+    );
+    sql(&env, &trigger).await;
+    op(&env, "client-create", &["Falcon Trading"]).await;
+    assert_eq!(env.count("SELECT count(*) FROM audit_log WHERE detail->>'up_to' = '4'").await, 1);
+    assert!(found().await);
 }
 
 /// Six entries after others that somebody has looked at; the head after them.
@@ -755,14 +803,17 @@ async fn a_change_that_cannot_be_sealed_is_not_made() {
     let mut gone = env.st.db.begin().await.unwrap();
     sqlx::query("SELECT 1 FROM audit_head FOR UPDATE").execute(&mut *gone).await.unwrap();
     let (hook, export) = (json!({ "url": env.hook_url }), format!("/v1/archive/export?{}", around_now()));
-    // Nor does an archive go out that nobody would know of.
-    let calls = tokio::join!(env.call(&key, M::PUT, "/v1/webhook", Some(hook.clone())), env.get(&key, &export));
-    for (code, v) in [calls.0, calls.1] {
+    let change = || env.call(&key, M::PUT, "/v1/webhook", Some(hook.clone()));
+    // Nor does an archive go out that nobody would know of. (One of the changes waits for what the other has locked.)
+    let reads = command(&env.st, "partner-list", &[]);
+    let calls = tokio::join!(change(), change(), env.get(&key, &export), reads);
+    for (code, v) in [calls.0, calls.1, calls.2] {
         assert_eq!((code, v["error"].as_str()), (503, Some("unavailable")), "{v}");
     }
+    assert_eq!(calls.3, Ok(()), "what only reads waits for nobody");
     assert_eq!(env.get(&key, "/v1/me").await.1["webhook_url"], Value::Null, "nothing was changed");
     drop(gone);
-    assert_eq!(env.call(&key, M::PUT, "/v1/webhook", Some(hook)).await.0, 200);
+    assert_eq!(change().await.0, 200);
     assert_eq!(entries(&env).await.len(), 1);
     verify(&env, None).await.unwrap();
 }

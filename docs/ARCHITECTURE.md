@@ -517,17 +517,18 @@ transaction: it locks the end of the chain (`audit_head`, one row), gives the en
 over the MAC before it, the number and every column, with a key derived from the current one of `ARCHIVE_KEYS`, whose id
 stands beside it) and commits. The lock is the last that a transaction takes, so nobody who holds it waits for anybody,
 and it is held for two statements and the COMMIT, never during a call to somebody else; whoever does not get it within
-ten seconds has changed nothing (`503`). A change takes about a millisecond longer for that (0.6 and 1.7 ms, median),
-and the whole cluster makes some 360 of them in a second, one after the other (`audit::sealed_changes_a_second`,
-PostgreSQL 18 on the same 8 vCPUs, busy with other work); 200 000 entries are checked in less than a second. Submitting,
-receiving and reporting documents writes no entry.
+five seconds has changed nothing (`503`), and has nothing locked any more. A change takes about a millisecond longer for
+that (0.6 and 1.7 ms, median), and the whole cluster makes some 360 of them in a second, one after the other
+(`audit::sealed_changes_a_second`, PostgreSQL 18 on the same 8 vCPUs, busy with other work); 200 000 entries are checked
+in less than a second. Submitting, receiving and reporting documents writes no entry.
 
 The seals are in a table of their own, `audit_chain`, to which a trigger adds a row for each entry. So `audit_log`
 itself is never updated (another trigger refuses that), and a node of the release before, which knows nothing of all
 this, writes as it did. What it has written, or somebody by hand, is sealed by the next transaction that seals or by the
 leader's hourly housekeeping, and marked as sealed by another; `audit-verify` names those entries, since nobody can tell
-the two apart. The retention purge takes a piece from the beginning of the chain, once it has checked it, and leaves an
-entry with the last MAC that went: there the check begins from then on.
+the two apart. The retention purge takes a piece from the beginning of the chain, once it has checked it and its age,
+and leaves an entry with the last MAC that went, sealed as documents are: nobody else can say that something is gone
+after its time. There the check begins from then on.
 
 **Sandbox accounts** ([SANDBOX.md](SANDBOX.md), `asp::sandbox`) are client companies with `clients.sandbox`, fixed
 when created (a trigger refuses a change). Their keys start `fasp_test_` and must match the account's kind. Their

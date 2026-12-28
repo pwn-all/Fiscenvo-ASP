@@ -560,7 +560,9 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String], actor: &str) -> Resu
         }
         _ => return Err(crate::cli::usage()),
     };
-    crate::audit::commit(tx, st).await.map_err(e)?;
+    if crate::cli::changes(cmd) {
+        crate::audit::commit(tx, st).await.map_err(e)?;
+    }
     Ok(out)
 }
 

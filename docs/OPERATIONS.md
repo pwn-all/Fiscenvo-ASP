@@ -690,7 +690,8 @@ fiscenvo-asp audit-export 2027-01-01 2027-02-01           # the days from the fi
 An entry has the time, who it was, the client and its partner, the action, its target and some details; never a secret,
 and not what the record of a company says. What is changed outside this database (the SML, a national SMP), or in many
 steps, has two: `"step":"begins"` before it, and `"done"`, or `"failed"` with the reason, after it. One that only begins
-was interrupted: see what has become of it. For your SIEM, run every night
+was interrupted: see what has become of it. For your SIEM, run every night, but not in the first minutes after midnight
+UTC (an entry has the time at which its change began)
 
 ```sh
 fiscenvo-asp audit-export "$(date -u -d yesterday +%F)" "$(date -u +%F)"
@@ -700,7 +701,9 @@ fiscenvo-asp audit-export "$(date -u -d yesterday +%F)" "$(date -u +%F)"
 
 The database refuses to change or delete an entry. Whoever owns the database can get past that, but not unseen: every
 entry is sealed over itself and the entry before it, with a key derived from `ARCHIVE_KEYS`, which the database does not
-have.
+have. That protects what the log holds: somebody who changes its tables or triggers can still have the entries that come
+after that written wrong, or not at all. `\d audit_log` in `psql` shows the triggers: `audit_log_chained`,
+`audit_log_stays` and `audit_log_stays_whole`, and no other.
 
 ```sh
 fiscenvo-asp audit-verify "$(cat head)" > said && sed -n 's/^head //p' said > head       # (the first time without a head)
@@ -731,7 +734,7 @@ head.
 
 **Retention:** with `PURGE_EXPIRED` entries go `RETENTION_YEARS` after they were written, the oldest first, and an entry
 `audit.purge` says up to where; `audit-verify` begins there. Nothing is deleted while the part that is due is not as it
-was written.
+was written, or not that old by the clock of the service.
 
 ## Monitoring
 
@@ -808,7 +811,9 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   after five times `HTTP_TIMEOUT_SECS` when that is longer, and go on with new connections: no restart is needed.
 * **The host of a service vanished** in the middle of a transaction: PostgreSQL ends it, and with it its locks, after two
   leases without a word (the services set `idle_in_transaction_session_timeout` and TCP keepalives for their sessions;
-  through PgBouncer `idle_transaction_timeout` does it), and another worker takes the work over.
+  through PgBouncer `idle_transaction_timeout` does it), and another worker takes the work over. If it was adding to the
+  [audit log](#who-did-what) at that moment, what is recorded there is refused until then (`503`; a command says "lock
+  timeout"): changes of clients, partners and participants, archive exports, cancellations. Documents go on.
 * **A receiving access point down for hours:** its documents stay `submitted`/`accepted` with the reason in
   `jobs.last_error` (in the document's events only once the attempts have run out); they are sent soon after its first successful answer, to an old document or a
   new one. They are retried for three days (22 attempts), longer than a weekend, before they fail; so are those to a receiver
