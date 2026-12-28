@@ -479,6 +479,14 @@ async fn the_way_of_a_document_is_shown_without_what_it_says() {
     let document = row(&shown["messages"], "message", "document");
     assert!(document["receipt"].is_null() && document["as4_id"].is_string(), "{document}");
 
+    // What its client reads of a failure comes first.
+    exec(&w.env, "UPDATE documents SET state = 'failed'").await;
+    let shown = ask(&w.env, "document-show", &[&id]).await;
+    assert_eq!((&shown["failure"]["code"], &shown["failure"]["repair"]), (&json!("not_delivered"), &json!("retry")));
+    let text = say(&w.env, "document-show", &[&id]).await.unwrap();
+    assert!(text.contains("not_delivered: It could not be delivered") && text.contains("retry"), "{text}");
+    exec(&w.env, "UPDATE documents SET state = 'validated'").await;
+
     w.down(false);
     w.reaches(&id, "sent", "accepted").await;
     let shown = ask(&w.env, "document-show", &[&id]).await;

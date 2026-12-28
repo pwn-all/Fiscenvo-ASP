@@ -266,6 +266,11 @@ async fn an_smp_answer_signed_outside_the_peppol_smp_ca_is_refused() {
     assert!(v["reason"].as_str().unwrap().contains("SMP signature"), "{v}");
     let (_, _, _, err, done) = one_send(&net.env, &ka, 1).await;
     assert!(done && err.contains("SMP signature"), "final: {err}");
+    // Its client hears whose fault it is, and not how this service has found out.
+    let (_, list) = net.env.get(&ka, "/v1/documents").await;
+    let failure = &list["items"][0]["failure"];
+    assert_eq!((&failure["code"], &failure["repair"]), (&json!("receiver_unreachable"), &json!("retry")), "{list}");
+    assert!(!failure.to_string().contains("signature"), "{failure}");
     // Where the sale would be reported, the sender hears it at once, and not that the buyer is not on Peppol.
     let stranger = Some(peppol::testpki::self_signed("PAE000666"));
     let net = need_db!(network_with("dsc_untrusted_reported", stranger, |c| c.fta_reporting = true).await);
@@ -838,8 +843,8 @@ async fn stale_smp_metadata_does_not_override_authoritative_withdrawal_or_404() 
     mark_stale().await;
     let err = transport::lookup(&net.env.st, &receiver, &doctype, &process).await.unwrap_err();
     assert!(
-        matches!(err, SendError::Permanent(_)),
-        "withdrawn document type must return Permanent, not serve stale metadata: {err:?}"
+        matches!(err, SendError::Unsupported(_)),
+        "withdrawn document type must return Unsupported, not serve stale metadata: {err:?}"
     );
 
     // 3. Re-populate from the real SMP, then mark stale and point at an authoritative SMP 404:
@@ -853,8 +858,8 @@ async fn stale_smp_metadata_does_not_override_authoritative_withdrawal_or_404() 
     mark_stale().await;
     let err = transport::lookup(&net.env.st, &receiver, &doctype, &process).await.unwrap_err();
     assert!(
-        matches!(err, SendError::Permanent(_)),
-        "live SMP 404 must return Permanent, not serve stale metadata: {err:?}"
+        matches!(err, SendError::Unsupported(_)),
+        "live SMP 404 must return Unsupported, not serve stale metadata: {err:?}"
     );
 }
 
@@ -891,19 +896,19 @@ async fn smp_404_with_oversized_or_interrupted_body_never_falls_back_to_stale_ca
     transport::lookup(&net.env.st, &receiver, &doctype, &process).await.expect("initial lookup succeeds");
 
     // 1. Live SMP returns 404 with an oversized error page (> 1 MiB MAX_SMP_ANSWER): must still classify as
-    // Permanent from the response status before reading the body, never falling back to stale cache.
+    // Unsupported from the response status before reading the body, never falling back to stale cache.
     let (l_big, url_big) = common::bind().await;
     common::serve(l_big, Router::new().fallback(get(|| async { (StatusCode::NOT_FOUND, vec![b'x'; 1_500_000]) })));
     switch(&url_big);
     mark_stale().await;
     let err = transport::lookup(&net.env.st, &receiver, &doctype, &process).await.unwrap_err();
     assert!(
-        matches!(err, SendError::Permanent(_)),
-        "oversized SMP 404 must return Permanent, not serve stale metadata: {err:?}"
+        matches!(err, SendError::Unsupported(_)),
+        "oversized SMP 404 must return Unsupported, not serve stale metadata: {err:?}"
     );
 
     // 2. Re-populate from the real SMP, then answer 404 with a truncated/interrupted body: must still classify
-    // as Permanent from the status line.
+    // as Unsupported from the status line.
     net.env.st.cache.forget(&net.env.st.db, &group_key).await;
     net.env.st.cache.forget(&net.env.st.db, &meta_key).await;
     switch(&net.smp_url);
@@ -926,8 +931,8 @@ async fn smp_404_with_oversized_or_interrupted_body_never_falls_back_to_stale_ca
     mark_stale().await;
     let err = transport::lookup(&net.env.st, &receiver, &doctype, &process).await.unwrap_err();
     assert!(
-        matches!(err, SendError::Permanent(_)),
-        "interrupted SMP 404 must return Permanent, not serve stale metadata: {err:?}"
+        matches!(err, SendError::Unsupported(_)),
+        "interrupted SMP 404 must return Unsupported, not serve stale metadata: {err:?}"
     );
 }
 

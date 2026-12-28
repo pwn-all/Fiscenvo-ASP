@@ -1018,6 +1018,13 @@ async fn a_validated_invoice_that_the_buyer_refused_is_cancelled_and_then_correc
     let buyers = Credentials::from_pem(&env.ap_cert_pem, env.st.cfg.ap_key_pem.as_deref().unwrap()).unwrap();
     assert_eq!(env.as4_send(&buyers, &h, &mls, &new_message_id()).await.0, 200);
     assert_eq!(env.doc(&key, &first).await["state"], "failed");
+    // After 72 hours it counts there for good.
+    for (ago, helps) in [("73 hours", "credit_note"), ("71 hours", "correct")] {
+        let sql = format!("UPDATE clearances SET validated_at = now() - interval '{ago}'");
+        sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&env.st.db).await.unwrap();
+        let failure = &env.doc(&key, &first).await["failure"];
+        assert_eq!((&failure["code"], &failure["repair"]), (&json!("refused_by_receiver"), &json!(helps)));
+    }
     // Both are told the way, the one with the old UUID too.
     let corrected = xml.replace("Buku teks", "Buku latihan");
     let uuid = |xml: &str| xml.split("<cbc:UUID>").nth(1).unwrap()[..36].to_string();
@@ -1214,6 +1221,7 @@ async fn a_busy_or_misconfigured_myinvois_is_waited_for_or_told() {
         d["events"].to_string().contains("MyInvois refused the submission (400): [myinvois-BadStructure] no"),
         "{d}"
     );
+    assert_eq!((&d["failure"]["code"], &d["failure"]["repair"]), (&json!("service_error"), &json!("operator")), "{d}");
     cli(&env.st, "document-retry", &[id]).await.unwrap();
     let refusals = "SELECT count(*) FROM document_events WHERE state = 'failed'";
     env.until("refused again", async || env.count(refusals).await == 2).await;
@@ -1260,7 +1268,16 @@ async fn a_busy_or_misconfigured_myinvois_is_waited_for_or_told() {
             .unwrap();
         fiscenvo_asp::jobs::run_due(&env.st).await.unwrap();
     }
-    assert_eq!((woken(&own[1]).await, woken(v["id"].as_str().unwrap()).await), (1, 0));
+    let id = v["id"].as_str().unwrap();
+    assert_eq!((woken(&own[1]).await, woken(id).await), (1, 0));
+    // Three days without a validation: its client can have it tried again.
+    let last = "UPDATE jobs SET attempts = max_attempts - 1 WHERE kind = 'clear' AND ref_id = $1::uuid";
+    sqlx::query(last).bind(id).execute(&env.st.db).await.unwrap();
+    env.until("given up", async || env.doc(&key, id).await["state"] == "failed").await;
+    let failure = &env.doc(&key, id).await["failure"];
+    assert_eq!((&failure["code"], &failure["repair"]), (&json!("not_validated"), &json!("retry")), "{failure}");
+    let (code, d) = env.call(&key, M::POST, &format!("/v1/documents/{id}/retry"), None).await;
+    assert_eq!((code, &d["state"], &d["failure"]), (202, &json!("validated"), &Value::Null), "{d}");
 }
 
 /// ARCHIVE_KEYS rotated one replica after the other: the one without the new key leaves the document to the others.
@@ -1299,6 +1316,7 @@ async fn a_validated_document_can_be_cancelled() {
     let d = env.doc(&key, id).await;
     assert_eq!(d["clearance"]["state"], "cancelled");
     assert!(d["events"].to_string().contains("cancelled at the tax authority before it was sent"), "{d}");
+    assert_eq!((&d["failure"]["code"], &d["failure"]["repair"]), (&json!("cancelled"), &Value::Null), "{d}");
     // Nobody can say whether it is cancelled until the attempts run out: it waits, and the client asks again.
     let (_, v) = env.submit(&key, &malaysian(5).replace(&MY_BUYER[5..], &MY_AWAY[5..]), None).await;
     let id = v["id"].as_str().unwrap();
@@ -1362,6 +1380,9 @@ async fn a_validated_document_can_be_cancelled() {
     let d = env.doc(&key, gone).await;
     assert_eq!(d["clearance"]["state"], "cancelled", "{d}");
     assert!(d["events"].to_string().contains("cancelled at MyInvois before it was sent"), "{d}");
+    assert_eq!((&d["failure"]["code"], &d["failure"]["repair"]), (&json!("cancelled"), &Value::Null), "{d}");
+    let (code, v) = env.call(&key, M::POST, &format!("/v1/documents/{gone}/retry"), None).await;
+    assert!(code == 409 && v["message"].as_str().unwrap().contains("it was cancelled"), "{v}");
     let queued = fiscenvo_asp::pipeline::retry(&env.st, Uuid::parse_str(gone).unwrap()).await.unwrap();
     assert!(queued.is_empty(), "{queued:?}");
     let (_, other) = env.client("Other", ALL).await;

@@ -20,6 +20,7 @@ pub mod directory;
 pub mod edelivery;
 pub mod end_user;
 pub mod error;
+pub mod failure;
 pub mod fake_peer;
 pub mod identifiers;
 pub mod iras;

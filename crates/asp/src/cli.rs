@@ -263,6 +263,9 @@ pub async fn command(st: &AppState, cmd: &str, args: &[String]) -> Result<(), St
                 );
             }
             println!("{id}: {} queued again", outcome.queued.join(" and "));
+            if let Some(why) = outcome.uncorrectable {
+                println!("{id}: its report, which corner 5 has refused, cannot be corrected: {why}");
+            }
             Ok(())
         }
         ("sml-smp-register" | "sml-smp-read" | "sml-smp-update", [ip]) => {

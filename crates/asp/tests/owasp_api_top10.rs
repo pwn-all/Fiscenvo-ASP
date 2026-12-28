@@ -80,7 +80,9 @@ async fn api1_no_document_route_serves_another_clients_document() {
         for path in ["", "/xml", "/tdd", "/evidence"] {
             assert_eq!(status(&env, key, M::GET, &format!("/v1/documents/{id}{path}")).await, 404, "{path}");
         }
-        assert_eq!(status(&env, key, M::POST, &format!("/v1/documents/{id}/acknowledge")).await, 404);
+        for path in ["acknowledge", "retry"] {
+            assert_eq!(status(&env, key, M::POST, &format!("/v1/documents/{id}/{path}")).await, 404, "{path}");
+        }
     }
     // The owners still see their own.
     for (key, id) in [(&ka, &a_doc), (&kb, &b_doc)] {
@@ -305,6 +307,7 @@ async fn api3_answers_expose_only_documented_properties() {
         "document_type",
         "due_date",
         "errors",
+        "failure",
         "fta_state",
         "id",
         "issue_date",
@@ -528,6 +531,7 @@ fn routes() -> Vec<(M, String, &'static str, Option<(&'static str, String)>)> {
         (M::GET, format!("/v1/documents/{doc}/tdd"), "documents:read", None),
         (M::GET, format!("/v1/documents/{doc}/evidence"), "documents:read", None),
         (M::POST, format!("/v1/documents/{doc}/acknowledge"), "documents:write", None),
+        (M::POST, format!("/v1/documents/{doc}/retry"), "documents:write", None),
         (
             M::POST,
             "/v1/participants".into(),
@@ -601,6 +605,7 @@ async fn api5_a_read_only_key_changes_nothing() {
     let attempts = [
         (M::POST, "/v1/documents".to_string(), Some(("application/xml", invoice(2)))),
         (M::POST, format!("/v1/documents/{inbound}/acknowledge"), None),
+        (M::POST, format!("/v1/documents/{inbound}/retry"), None),
         (
             M::POST,
             "/v1/participants".to_string(),

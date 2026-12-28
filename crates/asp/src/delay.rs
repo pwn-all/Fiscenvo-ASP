@@ -13,7 +13,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::jobs::{self, Job, Outcome, open_job};
+use crate::jobs::{self, Job, Outcome, open_job, present_transmission};
 use crate::pipeline::{self, Conn, JOB_DELAY};
 use crate::transport;
 
@@ -77,21 +77,26 @@ impl Sending {
         .await
     }
 
-    /// In words for the client: `jobs.last_error` has addresses and the state of this service in it.
     fn reason(&self) -> String {
-        match self.waits_for.as_deref().map(|who| who.split_once(':').unwrap_or((who, ""))) {
-            Some(("ap", name)) => {
-                format!("the receiver's access point {name} does not answer, or answers with an error")
-            }
-            Some((transport::CERTIFICATE, _)) => {
-                "a certificate of the receiver's provider is not valid, and its operator has to replace it".into()
-            }
-            Some((transport::REGISTRATION, _)) => "the Peppol directory does not know the receiver".into(),
-            // The SML or the receiver's SMP.
-            Some(_) => "the Peppol directory does not answer, so nobody knows the receiver's access point".into(),
-            None if self.failed => "a problem of this service, which its operator has to solve".into(),
-            None => "the receiver's access point has not taken it yet".into(),
+        reason(self.waits_for.as_deref(), self.failed)
+    }
+}
+
+/// Why a document has not arrived, in words for the client: `jobs.last_error` has addresses and the state of this
+/// service in it. `failed`: an attempt has.
+pub(crate) fn reason(waits_for: Option<&str>, failed: bool) -> String {
+    match waits_for.map(|who| who.split_once(':').unwrap_or((who, ""))) {
+        Some(("ap", name)) => {
+            format!("the receiver's access point {name} does not answer, or answers with an error")
         }
+        Some((transport::CERTIFICATE, _)) => {
+            "a certificate of the receiver's provider is not valid, and its operator has to replace it".into()
+        }
+        Some((transport::REGISTRATION, _)) => "the Peppol directory does not know the receiver".into(),
+        // The SML or the receiver's SMP.
+        Some(_) => "the Peppol directory does not answer, so nobody knows the receiver's access point".into(),
+        None if failed => "a problem of this service, which its operator has to solve".into(),
+        None => "the receiver's access point has not taken it yet".into(),
     }
 }
 
@@ -108,12 +113,14 @@ pub(crate) async fn run(st: &AppState, job: &Job) -> Outcome {
             }
             // Not one whose receipt is only not recorded yet, nor one whose cancellation its client waits for. (Nor one
             // told already: a `watch` beside the job before this one could not see that yet.)
-            let waits = sqlx::query(
+            let waits = sqlx::query(concat!(
                 "UPDATE documents d SET delayed_at = now(), send_tried_at = coalesce($2, send_tried_at), updated_at = now()
                   WHERE id = $1 AND delayed_at IS NULL AND state = 'validated' AND NOT report_only AND receipt IS NULL
-                    AND NOT EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = d.id AND transmission = 'document')
-                    AND NOT EXISTS (SELECT 1 FROM clearances WHERE document_id = d.id AND cancel_reason IS NOT NULL)",
-            )
+                    AND NOT EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = d.id AND transmission = ",
+                present_transmission!(),
+                ")
+                    AND NOT EXISTS (SELECT 1 FROM clearances WHERE document_id = d.id AND cancel_reason IS NOT NULL)"
+            ))
             .bind(job.ref_id)
             .bind(s.first_attempt_at)
             .execute(&mut *tx)

@@ -13,7 +13,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::directory::{self, untold};
-use crate::jobs::open_job;
+use crate::jobs::{open_job, present_transmission};
 use crate::partner::audit;
 use crate::pipeline::{self, JOB_MLS, Only};
 use crate::{AppState, deadlines, end_user, metrics, national_smp, peppol_reporting, transport};
@@ -704,6 +704,7 @@ const FIND: &str = "
     )
     SELECT id FROM documents WHERE id = $2
     UNION SELECT id FROM documents WHERE sbdh_instance_id = $1 AND direction = 'outbound'
+    UNION SELECT document_id FROM earlier_transmissions WHERE instance_id = $1
     UNION SELECT d.id FROM peers JOIN documents d ON d.peer_ap = ap AND d.sbdh_instance_id = $1 AND d.direction = 'inbound'
     UNION SELECT r.document_id FROM senders JOIN as4_received r ON r.peer_ap = ap AND r.message_id = $1 WHERE r.document_id IS NOT NULL
     UNION SELECT document_id FROM tdd_attempts WHERE instance_id = $1
@@ -759,13 +760,18 @@ async fn sent_under(st: &AppState, id: &str) -> Result<Option<Uuid>, sqlx::Error
     const NAMES: [&str; 9] = ["document", "tdd", "tdd-w", "mls-AP", "mls-AB", "mls-RE", "AP", "AB", "RE"];
     let made = id.split('@').next().and_then(|id| Uuid::parse_str(id).ok()).filter(|id| id.get_version_num() == 5);
     let Some(made) = made else { return Ok(None) };
-    let mut from = sqlx::query_as::<_, (Uuid, Option<String>)>(
-        "SELECT document_id, transmission_key FROM tdd_attempts WHERE attempt_no > 0 UNION ALL SELECT id, NULL FROM documents",
-    )
+    // (Every transmission of a document but the last is among the earlier ones, unless it has not gone out.)
+    let mut from = sqlx::query_as::<_, (Uuid, Option<String>)>(concat!(
+        "SELECT document_id, transmission_key FROM tdd_attempts WHERE attempt_no > 0
+         UNION ALL SELECT document_id, 'document-' || send_no FROM earlier_transmissions WHERE send_no > 0
+         UNION ALL SELECT id, CASE WHEN send_no > 0 THEN ",
+        present_transmission!(),
+        " END FROM documents d"
+    ))
     .fetch(&st.db);
     while let Some((document, name)) = from.try_next().await? {
         let is = |name: &str| Uuid::new_v5(&document, name.as_bytes()) == made;
-        if name.map_or_else(|| NAMES.into_iter().any(is), |name| is(&name)) {
+        if name.is_some_and(|name| is(&name)) || NAMES.into_iter().any(is) {
             return Ok(Some(document));
         }
     }
@@ -783,6 +789,10 @@ async fn show(st: &AppState, id: Uuid) -> Result<Value, String> {
     let (client, name) =
         owner.ok_or("no document with this id (document-find looks for its number and its other ids)")?;
     let mut shown = pipeline::view(st, client, id, true).await.map_err(|e| e.message)?;
+    // Without what its client's own list shows of the contents.
+    if let Some(shown) = shown.as_object_mut() {
+        shown.retain(|k, _| !["seller_name", "buyer_name", "currency", "amount_due", "due_date"].contains(&k.as_str()));
+    }
     shown["client"] = json!({ "id": client, "name": name });
     // `answer`: what its receiver, or corner 5, said of it in a status message.
     let mut messages: Vec<Value> = sqlx::query_scalar(concat!(
@@ -796,17 +806,24 @@ async fn show(st: &AppState, id: Uuid) -> Result<Value, String> {
         " AS refused, m.answer, ",
         utc!("m.answered"),
         " AS answered
-             FROM (SELECT 1 AS n, 'document' AS message, 'document' AS transmission, peer_ap, sbdh_instance_id AS sbdh_id, as4_message_id AS as4_id,
+             FROM (SELECT 1 AS n, 'document' AS message, ",
+        present_transmission!(),
+        " AS transmission, peer_ap, sbdh_instance_id AS sbdh_id, as4_message_id AS as4_id,
                           NULL::timestamptz AS dispatched, CASE direction WHEN 'inbound' THEN created_at ELSE sent_at END AS received,
                           NULL AS answer, NULL::timestamptz AS answered, created_at AS at
-                     FROM documents WHERE id = $1
+                     FROM documents d WHERE id = $1
+                   UNION ALL
+                   SELECT 0, 'earlier document', CASE e.send_no WHEN 0 THEN 'document' ELSE 'document-' || e.send_no END, e.peer_ap, e.instance_id,
+                          NULL, e.sent_at, NULL, NULL, e.confirmed_at, e.sent_at
+                     FROM earlier_transmissions e JOIN documents d ON d.id = e.document_id
+                    WHERE d.id = $1 AND (e.send_no, e.peer_ap) IS DISTINCT FROM (d.send_no, d.peer_ap)
                    UNION ALL
                    SELECT 2, 'report ' || kind, transmission_key, peer_ap, instance_id, as4_message_id, dispatched_at, sent_at, mls_code, mls_at, created_at
                      FROM tdd_attempts WHERE document_id = $1
                    UNION ALL
                    SELECT 3, 'status message ' || mls_outcome, 'mls-' || mls_outcome, peer_ap, mls_instance_id, NULL, NULL, mls_sent_at, NULL, NULL, created_at
                      FROM documents WHERE id = $1 AND mls_instance_id IS NOT NULL) m
-             LEFT JOIN peer_acceptances a ON a.ref_id = $1 AND a.transmission = m.transmission
+             LEFT JOIN peer_acceptances a ON a.ref_id = $1 AND a.transmission = m.transmission AND (m.n > 0 OR a.peer_ap = m.peer_ap)
              LEFT JOIN peer_refusals r ON r.ref_id = $1 AND r.transmission = m.transmission
             ORDER BY m.n, m.at) t"
     ))
@@ -842,15 +859,24 @@ async fn show(st: &AppState, id: Uuid) -> Result<Value, String> {
 fn document_text(d: &Value) -> String {
     let mut head = d.clone();
     head["client"] = json!(format!("{} ({})", cell(&d["client"]["name"]), cell(&d["client"]["id"])));
-    let names =
-        "id client direction state fta_state kind number uuid issue_date sender receiver document_type acknowledged_at";
-    [
+    let failure = &d["failure"];
+    if !failure.is_null() {
+        head["failure"] = json!(format!("{}: {}", cell(&failure["code"]), cell(&failure["message"])));
+        head["repair"] = failure["repair"].clone();
+    }
+    let names = "id client direction state fta_state failure repair kind number uuid issue_date sender receiver document_type acknowledged_at";
+    let mut said = String::new();
+    if failure["reasons"].as_array().is_some_and(|r| !r.is_empty()) {
+        said = section(failure, "reasons", "code text location");
+    }
+    let parts = [
         fields(&head, names),
+        said,
         section(d, "events", "at event detail"),
         section(d, "messages", "message access_point sbdh_id as4_id sent receipt refused answer answered"),
         section(d, "jobs", "job attempts first_attempt next_attempt ended waits_for last_error"),
-    ]
-    .join("\n\n")
+    ];
+    parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n")
 }
 
 /// The list `name` of `v` under its name.
@@ -967,7 +993,10 @@ async fn retry(st: &AppState, mut args: Vec<String>, json: bool, actor: &str) ->
                 None => match pipeline::retry_only(st, c.id, confirmed, only, actor).await {
                     Ok(done) if !done.queued.is_empty() => {
                         queued.push(json!({ "document": c.id, "jobs": done.queued }));
-                        continue;
+                        match done.uncorrectable {
+                            Some(why) => format!("its refused report cannot be corrected: {why}"),
+                            None => continue,
+                        }
                     }
                     Ok(done) if done.withdrawing => {
                         "its report is being taken back: send it again once that is over".into()

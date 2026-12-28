@@ -78,7 +78,7 @@ created by the operator (`fiscenvo-asp key-create`) or by the company's partner,
 keyed hash. A key has scopes (`documents:write`, `documents:read`, `participants:write`, `participants:read`,
 `webhooks:write`, `archive:read`); the reference names the one each operation needs. Give each installation its
 own key with the scopes it uses: the operator's log says which key has changed a participant or the webhook, cancelled a document or
-exported the archive.
+had it sent again, or exported the archive.
 
 ## A document's life
 
@@ -96,7 +96,8 @@ Three fields follow it:
 * `state`, the Peppol side: `received`, `validated` (or `rejected`), `sent` (the receiving access point signed a
   receipt; `GET /v1/documents/{id}/evidence`), `delivered` (its MLS said accepted) or `failed`: refused by the receiver's
   access point, or not delivered in three days (`delivered` after all when that MLS arrives later: only the receipts were
-  lost). What becomes of the report then is [below](#a-document-that-does-not-arrive).
+  lost). [`failure`](#why-a-document-has-failed) says which; what becomes of the report then is
+  [below](#a-document-that-does-not-arrive).
 * `fta_state`, the report to the tax authority: `pending`, `reported` (the Tax Data Document reached its corner 5;
   `GET /v1/documents/{id}/tdd`), `accepted`, `rejected`, `withdrawn` (corner 5 has confirmed that the report is taken
   back), `not_required` or `failed`.
@@ -165,6 +166,71 @@ You need do nothing: it is tried for three days, sooner than `next_attempt_at` o
 is `sent` like any other. Tell the buyer, or his provider, when it is urgent, or give it up as below. In the sandbox a document for
 `0235:1999999904` is delayed ([SANDBOX.md](SANDBOX.md#5-force-the-failures-your-software-must-handle)).
 
+### Why a document has failed
+
+`status` is `failed` when the document has failed (`state`), or its report to the tax authority (`fta_state` `rejected` or
+`failed`). `failure` says why, and what helps: in `GET /v1/documents/{id}`, in the list, and in every `document.updated`. It
+is `null` as long as nothing has failed. (A received document that was refused here stays `rejected` when its report fails.)
+
+```json
+"failure": {
+  "code": "refused_by_receiver",
+  "message": "The receiver's access point has refused the document",
+  "reasons": [{"code": "BV", "text": "[ibr-co-15] The total with VAT is wrong", "location": "/Invoice/cac:LegalMonetaryTotal"}],
+  "repair": "credit_note"
+}
+```
+
+`message` is for people. `reasons` are the other side's own words: from the receiver's status message, from its access
+point or from the tax authority; often there are none. `repair` is what helps:
+
+| `repair` | What to do |
+| --- | --- |
+| `retry` | [send it again](#sending-it-again), once the reason is gone |
+| `correct` | submit the corrected document under the same number |
+| `credit_note` | its number stays taken: take the document back with a credit note, and issue the corrected one under another number |
+| `operator` | tell your service provider, who has to look at it first |
+| `null` | nothing, or not here |
+
+| `code` | What has happened | `repair` |
+| --- | --- | --- |
+| `refused_by_receiver` | the receiver's access point has refused the document (MLS `RE`) | `correct`; `credit_note` in the UAE, and in Malaysia after 72 hours |
+| `cancelled` | you have cancelled it, or it was cancelled at MyInvois before it was sent | `correct` where its number is free again, else `null` |
+| `receiver_not_on_peppol` | the receiver is not registered there, or not for this document | `retry` |
+| `receiver_unreachable` | the receiver is registered, and that entry cannot be used: their provider has to mend it | `retry` |
+| `refused_by_access_point` | the receiver's access point has refused the message itself, whatever is in it: its operator has to see to that | `retry`; `operator` when an earlier attempt had no answer |
+| `not_delivered` | somebody on the way has not answered for three days: `message` says who | `retry` |
+| `not_validated` | MyInvois has not validated it in that time | `retry` |
+| `service_error` | this service could not send the document, or its report | `operator` |
+| `report_refused` | the tax authority has refused the report | `operator`; `null` in Singapore |
+| `report_not_delivered` | the report could not be delivered to the tax authority | `retry` |
+
+A later version may know more codes: go by `repair` then. What an older version made fail has a `message` that names its
+events instead of the reasons. In the sandbox a document for `0235:1999999902`, `…903` or `…905` fails
+([SANDBOX.md](SANDBOX.md#5-force-the-failures-your-software-must-handle)).
+
+### Sending it again
+
+`POST /v1/documents/{id}/retry` (`documents:write`, no body) sends a document again that could not be delivered, or whose
+report could not: for another three days, under the same number, and with a new report where the first one was taken
+back. It is also for what your service provider has mended (`repair` `operator`), but for a refused report.
+
+```sh
+curl -sS -X POST $ASP_API/v1/documents/$ID/retry -H "Authorization: Bearer $ASP_KEY"   # 202: the document, `validated` again
+```
+
+* It answers `409`, with the reason, when nothing has failed; when the receiver has refused the document or you have
+  cancelled it; when the tax authority has refused the report, which only your service provider sends again; and while
+  the report of a document that could not be delivered is being taken back. That one can be sent once `fta_state` is
+  `withdrawn` or `not_required`.
+* The receiver does not book it twice. It is another message only when their access point has refused every earlier one
+  with a signed error; such an access point refuses a repeat of the same one for ever. After an attempt without an answer
+  it stays the same message: an access point that has it already says so, and the document is `sent`.
+* When the answer is lost, look at the document before you repeat the call: the repeat of a retry that was taken is
+  `409`.
+* Five times an hour for each document; then `429`. When it fails again for the same reason, more attempts do not help:
+  tell the receiver, whose provider has to act.
+
 ### A document that does not arrive
 
 In the UAE, Oman and Slovakia the report to the tax authority goes out beside the document, so it must not be left standing for a
@@ -179,7 +245,7 @@ sale that the buyer never got:
   Slovakia the buyer's own identifier stays, and the document is only reported ([below](#oman-and-slovakia-reports-and-corrections)).
 * **The buyer's access point does not answer.** The document is tried for three days (`state` `validated`, `fta_state` as the
   authority has answered), then it is `failed` and its report is withdrawn (`fta_state` `withdrawn`, or `not_required` when the
-  authority has none; in Slovakia it stands until you decide). The operator can send it again, under the same
+  authority has none; in Slovakia it stands until you decide). You can [send it again](#sending-it-again), under the same
   number: with a new report, or its first one when that has not been withdrawn yet.
 * **You do not want to wait, or not have it sent any more:** `POST /v1/documents/{id}/cancel` with a `reason`, also when it is
   `failed` already. Nobody can send it again then, and its report is withdrawn: do that before you invoice the same sale anew.
@@ -232,8 +298,8 @@ you cancel in the portal while its buyer cannot be reached is still delivered, a
 
 For a participant with a `tax_id` (its GST registration number; [Participants](#participants)) the service sends IRAS the same
 envelope as the receiver, once the receiver's access point has signed for it. `fta_state` is `pending` until then, then
-`accepted` (the event has IRAS's acknowledgement id), `rejected` (the event has its reasons) or `failed` (it was not submitted, for
-the reason in the event; the operator can repeat it). While IRAS cannot be reached it stays `pending`. Nothing goes to IRAS that did not reach the receiver. A document that the receiver's access point refused
+`accepted` (the event has IRAS's acknowledgement id), `rejected` (`failure` has its reasons) or `failed` (it was not submitted, for
+the reason in `failure`: [send it again](#sending-it-again)). While IRAS cannot be reached it stays `pending`. Nothing goes to IRAS that did not reach the receiver. A document that the receiver's access point refused
 is corrected by submitting it again under the same number **and the same UUID**: IRAS takes the last one (`409` with another
 UUID or with `iras=false`, and for a moment while the refused one is on its way to IRAS).
 
@@ -256,8 +322,8 @@ an access point alone and is not submitted here.
 | Buyer not on Peppol | the substitute identifiers of the authority (`REPORT_ONLY_ENDPOINTS`) as the buyer's endpoint | his own identifier: the report goes out at once; when the network has said three times in a row, 20 minutes apart, that he is not there, the document is only reported, and an event says that he has to get it another way |
 | The receiver's access point refuses it (`state` `failed`) | the report is withdrawn, as soon as the authority has answered it or `MLS_DEADLINE_MINUTES` are over; one never sent is not (`not_required`) | the report stands until the document is corrected or cancelled |
 | Correction | submit it again under the same number once `fta_state` is `withdrawn` or `not_required` (`409` before) | submit it again under the same number: its report replaces the refused one's (`409` until the authority has that one and has answered it, or the same time is over) |
-| Its receiver cannot be reached for three days (`state` `failed`) | the report is withdrawn in the same way | the report stands until the document is sent again (the operator can), corrected or cancelled |
-| Giving it up | `POST /v1/documents/{id}/cancel`, also once it is `failed`: the operator cannot send it again then | `POST /v1/documents/{id}/cancel`: the report is withdrawn in the same way (`409` when you ask again) |
+| Its receiver cannot be reached for three days (`state` `failed`) | the report is withdrawn in the same way | the report stands until the document is [sent again](#sending-it-again), corrected or cancelled |
+| Giving it up | `POST /v1/documents/{id}/cancel`, also once it is `failed`: it cannot be sent again then | `POST /v1/documents/{id}/cancel`: the report is withdrawn in the same way (`409` when you ask again) |
 
 A corrected document takes the place of the refused one, which becomes `rejected` with an event that names it. A Slovak
 correction that would not be reported (another buyer abroad, say) gets `409` until you have cancelled the refused document. What
@@ -276,8 +342,8 @@ Send an `Idempotency-Key` with every submission (ASCII, at most 200 bytes; Fisce
 body, back off, and honour `Retry-After`. A repeat that reaches a stored submission gets `200` with that document,
 never a second one (`422` with its view when it is `rejected` by then); concurrent repeats get
 the same document. The same key with another body or other query parameters is `409`: a corrected document needs a key of its own, also where it keeps its
-UUID. Other `4xx` answers are final, but for the `409` of a correction or a cancellation that comes too early: its message says
-what it waits for.
+UUID. Other `4xx` answers are final, but for the `409` of a correction, a cancellation or a [retry](#sending-it-again) that comes too
+early: its message says what it waits for.
 
 ## Receiving
 
@@ -407,7 +473,7 @@ X-ASP-Signature: t=1765879200,v1=5d41…
 traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-…-01
 
 {"id":"9a0b…","type":"document.updated","created_at":"2026-12-16T10:00:03Z",
- "data":{"id":"0d8c…","event":"fta_accepted","state":"sent","fta_state":"accepted","status":"accepted","detail":"MLS AP"}}
+ "data":{"id":"0d8c…","event":"fta_accepted","state":"sent","fta_state":"accepted","status":"accepted","detail":"MLS AP","failure":null}}
 ```
 
 Answer `2xx` within 15 seconds; anything else is retried with backoff (30 seconds doubling to 6 hours, up to 15
@@ -418,8 +484,8 @@ repeats, and `GET /v1/documents/{id}` for the current state.
 ## Archive and usage
 
 `GET /v1/archive/export?from=&to=` streams every document of a range as NDJSON, one line per document with the
-UBL, the Tax Data Document, both receipts (base64) and every event: your own copy of the archive the service keeps
-for at least `RETENTION_YEARS`. A range is at most 366 days. `GET /v1/usage` counts documents sent, refused and
+UBL, the Tax Data Document, both receipts (base64), every event and where it went before: your own copy of the archive
+the service keeps for at least `RETENTION_YEARS`. A range is at most 366 days. `GET /v1/usage` counts documents sent, refused and
 received per day, week or month.
 
 ## Errors and limits
@@ -427,8 +493,8 @@ received per day, week or month.
 Errors are JSON, `{"error": "<code>", "message": "<text>"}`, malformed bodies and query strings included; the
 reference lists the codes and which answer can carry which. Every answer has an `X-Request-Id` (and a W3C
 `traceparent`; send your own to join our trace): quote it when you report a problem. Each key has a rate limit per
-minute across every replica, each company a limit of requests in progress, and bodies a size limit; the reference's
-"Limits" gives the settings and their defaults.
+minute across every replica, each company a limit of requests in progress, each document one of retries, and bodies a
+size limit; the reference's "Limits" gives the settings and their defaults.
 
 ## Not this API
 

@@ -1443,6 +1443,22 @@ async fn lost_receipt_c5_re_first_verdict_wins_historical_evidence_retention_and
         0,
         "no report job may be queued when TDT-006=R pre-validation fails"
     );
+    // Its status message was given up as well: that one goes, and the operator hears of both.
+    for given_up in [
+        "UPDATE jobs SET done_at = now() WHERE kind = 'mls' AND ref_id = $1 AND done_at IS NULL",
+        "UPDATE documents SET mls_required = true, mls_sent_at = NULL WHERE id = $1",
+    ] {
+        sqlx::query(given_up).bind(in_rej_uuid).execute(&env.st.db).await.unwrap();
+    }
+    let args = [in_rej_id.clone(), "--json".into()];
+    let said = fiscenvo_asp::ops::cli(&env.st, "document-retry", &args, "operator").await.unwrap();
+    let said: serde_json::Value = serde_json::from_str(&said).unwrap();
+    assert_eq!(said["queued"], json!([{ "document": in_rej_id, "jobs": ["mls"] }]), "{said}");
+    let why = said["left_out"][0]["why"].as_str().unwrap();
+    assert!(why.contains("cannot be corrected") && why.contains("missing required reporting fields"), "{why}");
+    let mls = "SELECT count(*) FROM jobs j JOIN documents d ON d.id = j.ref_id
+                WHERE j.kind = 'mls' AND j.done_at IS NULL AND d.fta_state = 'rejected' AND d.tdd_attempt = 0";
+    assert_eq!(env.count(mls).await, 1, "and its report stays as it is");
     // Now backdate retain_until to yesterday on BOTH the inbound rejected doc and a refused outbound doc.
     let (refused_code, refused_doc) = env.submit(&ka, &invoice(100).replace("380", "999"), None).await;
     assert_eq!(refused_code, 422);

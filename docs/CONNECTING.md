@@ -137,9 +137,30 @@ curl -sS https://api.example.ae/v1/documents/$ID/evidence -H "Authorization: Bea
 curl -sS https://api.example.ae/v1/documents/$ID/tdd -H "Authorization: Bearer $ASP_KEY"       # what the FTA got
 ```
 
-`status = failed` needs attention: the buyer's access point refused it, every retry failed, or the FTA refused the
-report (`fta_state = rejected`/`failed`); the events say why. The event `delayed` does not: the buyer's provider has not taken the
-document for ten minutes, and it is tried on ([API.md](API.md#a-document-that-is-delayed)).
+`status = failed` needs attention, and `failure` says why, here and in the webhook:
+
+```json
+"failure": {
+  "code": "not_delivered",
+  "message": "It could not be delivered in three days: the receiver's access point POP000123 does not answer, or answers with an error",
+  "reasons": [],
+  "repair": "retry"
+}
+```
+
+Show `message` and `reasons` to the user, and do what `repair` says ([API.md](API.md#why-a-document-has-failed)):
+
+* `retry`: send it again once the reason is gone. `409` says why it cannot be, `429` that it was five times within the hour.
+
+  ```sh
+  curl -sS -X POST https://api.example.ae/v1/documents/$ID/retry -H "Authorization: Bearer $ASP_KEY"
+  ```
+* `credit_note`: its number stays taken. Take the document back with a credit note, and issue the corrected one under another
+  number. Outside the UAE it is mostly `correct`: submit the corrected document under the same number.
+* `operator`: tell your service provider, who has to look at it first.
+
+The event `delayed` needs nothing: the buyer's provider has not taken the document for ten minutes, and it is tried on
+([API.md](API.md#a-document-that-is-delayed)).
 
 ## 6. Receive invoices
 

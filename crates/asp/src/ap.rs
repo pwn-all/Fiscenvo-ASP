@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 use crate::AppState;
 use crate::corner5;
 use crate::edelivery::{self, Partner};
+use crate::failure::{self, Failure};
 use crate::pipeline::{self, By, Received};
 
 /// The largest AS4 message: the document, encrypted and in MIME, plus the SOAP envelope.
@@ -480,6 +481,8 @@ async fn on_mls(
              OR tdd_withdraw_instance_id = $1
          UNION
          SELECT document_id FROM tdd_attempts WHERE instance_id = $1
+         UNION
+         SELECT document_id FROM earlier_transmissions WHERE instance_id = $1
          LIMIT 1",
     )
     .bind(parsed_mls.as_ref().map(|m| &m.reference))
@@ -524,7 +527,8 @@ async fn on_mls(
                     Option<String>,
                     i32,
                 )> = sqlx::query_as(
-                    "SELECT direction, CASE direction WHEN 'outbound' THEN sender ELSE receiver END, state, fta_state, undelivered,
+                    "SELECT direction, CASE direction WHEN 'outbound' THEN sender ELSE receiver END, state, fta_state,
+                            (mls_rejected OR report_stands) AND NOT undelivered,
                             mls_rejected, tdd_withdraw_mls_rejected, sbdh_instance_id, peer_ap,
                             tdd_instance_id, tdd_peer_ap,
                             tdd_withdraw_instance_id, tdd_withdraw_peer_ap, tdd_report_no
@@ -539,7 +543,7 @@ async fn on_mls(
                     reporter,
                     cur_state,
                     cur_fta,
-                    cur_undelivered,
+                    cur_refused,
                     cur_mls_rejected,
                     cur_withdraw_mls_rejected,
                     sbdh_instance_id,
@@ -567,20 +571,28 @@ async fn on_mls(
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(db)?;
-                let about_document = direction == pipeline::OUTBOUND && sbdh_instance_id == m.reference;
+                let accepted = m.code != mls::Code::Rejected;
+                // Another access point than that of its last transmission may have it: the one that the receiver has
+                // left, after a lost receipt. That it has not says nothing about the last one.
+                let confirms_earlier = accepted
+                    && (sbdh_instance_id != m.reference || peer_ap.as_deref() != Some(msg.peer))
+                    && crate::jobs::confirmed_earlier_in(&mut tx, id, &m.reference, msg.peer).await.map_err(db)?;
+                let about_document =
+                    confirms_earlier || direction == pipeline::OUTBOUND && sbdh_instance_id == m.reference;
                 let about_withdraw = tdd_withdraw_instance_id.as_deref() == Some(m.reference.as_str());
                 let about_current_tdd =
                     !about_document && !about_withdraw && tdd_instance_id.as_deref() == Some(m.reference.as_str());
                 let about_superseded_tdd =
                     !about_document && !about_withdraw && !about_current_tdd && attempt_row.is_some();
-                let accepted = m.code != mls::Code::Rejected;
                 // An earlier attempt at the present report's withdrawal, that corner 5 had not answered, so that another one
                 // followed. That it has this one settles both. That it has refused it does not: the later one has an answer of its
                 // own to come.
                 let earlier_withdrawal = about_superseded_tdd
                     && attempt_row.as_ref().is_some_and(|a| a.1 == "W" && a.4 == tdd_report_no && a.3.is_none());
                 let attempt_peer = attempt_row.as_ref().and_then(|r| r.2.as_deref());
-                let expected = if about_document {
+                let expected = if confirms_earlier {
+                    Some(msg.peer)
+                } else if about_document {
                     peer_ap.as_deref()
                 } else if about_withdraw {
                     tdd_withdraw_peer_ap.as_deref().or(attempt_peer)
@@ -637,6 +649,9 @@ async fn on_mls(
                             mls::Code::Accepted | mls::Code::AcknowledgedOnly => Some("delivered"),
                             mls::Code::Rejected => Some("failed"),
                         };
+                        if !accepted {
+                            failure::keep_refusal_in(&mut tx, st, id, &m).await.map_err(db)?;
+                        }
                         pipeline::transition_in_by(&mut tx, st, id, state, None, Some(&detail), By::Receiver)
                             .await
                             .map_err(db)?;
@@ -664,7 +679,7 @@ async fn on_mls(
                         }
                         if m.code == mls::Code::Rejected {
                             // Given up before: it is `failed` already, but its client could have had it sent again until now.
-                            if cur_state == "failed" && cur_undelivered {
+                            if cur_state == "failed" && !cur_refused {
                                 pipeline::record_event_in(&mut tx, st, id, "failed", Some(&detail))
                                     .await
                                     .map_err(db)?;
@@ -748,6 +763,10 @@ async fn on_mls(
                         // (A document from before migration 0030 has no attempts.)
                         let answer = pipeline::settled_in(&mut tx, id).await.map_err(db)?;
                         let present = attempt_row.as_ref().is_none_or(|a| a.1 != "W" && a.4 == tdd_report_no);
+                        if present && !accepted {
+                            let failure = Failure::report_refused(&reporter).because(failure::said(&m));
+                            failure::keep_of_report_in(&mut tx, st, id, &failure).await.map_err(db)?;
+                        }
                         let counts =
                             present && answer.as_deref().map_or(about_current_tdd, |code| (code != "RE") == accepted);
                         let withdraw_active =
