@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::Caller;
+use crate::blob::{self, unless_large};
 use crate::config::Stage;
 use crate::corner5;
 use crate::end_user::EndUser;
@@ -445,9 +446,19 @@ fn room(st: &AppState, bytes: Option<i32>) -> ApiResult<tokio::sync::OwnedSemaph
 /// A sealed column of one of the caller's documents, opened.
 async fn sealed_field(st: &AppState, client: Uuid, id: Uuid, field: &str) -> ApiResult<Option<String>> {
     let sql = match field {
-        "payload" => "SELECT payload, envelope_bytes FROM documents WHERE id = $1 AND client_id = $2",
-        "tdd" => "SELECT tdd, envelope_bytes FROM documents WHERE id = $1 AND client_id = $2",
-        "tdd_withdraw" => "SELECT tdd_withdraw, envelope_bytes FROM documents WHERE id = $1 AND client_id = $2",
+        "payload" => concat!(
+            "SELECT ",
+            unless_large!("payload"),
+            ", envelope_bytes FROM documents WHERE id = $1 AND client_id = $2"
+        ),
+        "tdd" => {
+            concat!("SELECT ", unless_large!("tdd"), ", envelope_bytes FROM documents WHERE id = $1 AND client_id = $2")
+        }
+        "tdd_withdraw" => concat!(
+            "SELECT ",
+            unless_large!("tdd_withdraw"),
+            ", envelope_bytes FROM documents WHERE id = $1 AND client_id = $2"
+        ),
         "receipt" => "SELECT receipt, NULL::integer FROM documents WHERE id = $1 AND client_id = $2",
         "tdd_receipt" => "SELECT tdd_receipt, NULL::integer FROM documents WHERE id = $1 AND client_id = $2",
         "tdd_withdraw_receipt" => {
@@ -460,6 +471,7 @@ async fn sealed_field(st: &AppState, client: Uuid, id: Uuid, field: &str) -> Api
     let (sealed, bytes) = row.ok_or_else(ApiError::not_found)?;
     let Some(sealed) = sealed else { return Ok(None) };
     let _room = room(st, bytes)?;
+    let sealed = blob::whole(&st.db, id, field, &sealed).await?;
     match st.blobs.get_string(&st.vault, &format!("doc:{id}:{field}"), &sealed).await {
         Ok(x) => Ok(Some(x)),
         Err(crate::blob::BlobError::Unavailable(e)) => {
@@ -547,13 +559,14 @@ async fn evidence(
                 Option<Value>,
                 Option<Vec<u8>>,
                 Option<i32>,
-            )> = sqlx::query_as(
-                "SELECT as4_message_id, sent_ref_digests, receipt,
-                        tdd, tdd_as4_message_id, tdd_ref_digests, tdd_receipt,
-                        tdd_withdraw, tdd_withdraw_as4_message_id, tdd_withdraw_ref_digests, tdd_withdraw_receipt,
-                        envelope_bytes
-                   FROM documents WHERE id = $1 AND client_id = $2",
-            )
+            )> = sqlx::query_as(concat!(
+                "SELECT as4_message_id, sent_ref_digests, receipt, ",
+                unless_large!("tdd"),
+                ", tdd_as4_message_id, tdd_ref_digests, tdd_receipt, ",
+                unless_large!("tdd_withdraw"),
+                ", tdd_withdraw_as4_message_id, tdd_withdraw_ref_digests, tdd_withdraw_receipt, envelope_bytes
+                   FROM documents WHERE id = $1 AND client_id = $2"
+            ))
             .bind(id)
             .bind(c.client_id)
             .fetch_optional(&st.db)
@@ -575,7 +588,11 @@ async fn evidence(
             let _room = room(&st, bytes)?;
             let open = async |field: &str, s: Option<Vec<u8>>| -> ApiResult<Option<String>> {
                 match s {
-                    Some(s) => match st.blobs.get(&st.vault, &format!("doc:{id}:{field}"), &s).await {
+                    Some(s) => match st
+                        .blobs
+                        .get(&st.vault, &format!("doc:{id}:{field}"), &blob::whole(&st.db, id, field, &s).await?)
+                        .await
+                    {
                         Ok(bytes) => Ok(Some(b64(bytes))),
                         Err(crate::blob::BlobError::Unavailable(e)) => {
                             tracing::warn!(error = %e, "document store unavailable");

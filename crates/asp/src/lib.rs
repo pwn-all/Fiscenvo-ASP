@@ -197,8 +197,12 @@ fn options(cfg: &config::Cluster, writes: bool) -> sqlx::postgres::PgPoolOptions
         .before_acquire(move |conn, meta| {
             Box::pin(async move { Ok(meta.idle_for < POOL_IDLE_CHECK || usable(conn, writes).await?) })
         })
-        // sqlx pings what comes back to the pool, however long that takes: a dead connection would keep its place.
-        .after_release(move |conn, _| Box::pin(usable(conn, writes)))
+        // sqlx pings what comes back to the pool, however long that takes: a dead connection would keep its place. And
+        // each would keep the buffers of its largest statement: with the documents in the database three times one.
+        .after_release(move |conn, _| {
+            sqlx::Connection::shrink_buffers(conn);
+            Box::pin(usable(conn, writes))
+        })
         .after_connect(move |conn, _| {
             let told = told.clone();
             Box::pin(async move {
@@ -667,6 +671,12 @@ impl AppState {
     /// (One that is larger than all of it, from before the setting was lowered, has it alone.)
     fn share(&self, bytes: usize) -> u32 {
         if bytes <= server::ANSWER_PIECE { 0 } else { bytes.min(self.cfg.documents_in_hand()) as u32 }
+    }
+
+    /// The message is built and goes out: from here on it takes about its size, no longer several times that. A
+    /// receiver that hangs keeps it for minutes, and the documents for others must not have to wait for that.
+    fn on_its_way(room: &mut tokio::sync::OwnedSemaphorePermit) {
+        drop(room.split(room.num_permits() / 4 * 3));
     }
 
     /// Connects for `service`. The all-in-one process and `fiscenvo-asp migrate` apply the migrations (sqlx

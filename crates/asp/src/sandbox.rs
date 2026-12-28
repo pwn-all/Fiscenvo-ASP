@@ -26,6 +26,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::{Caller, SANDBOX_KEY_PREFIX};
+use crate::blob::{unless_large, whole};
 use crate::error::{ApiError, ApiResult};
 use crate::jobs::{Job, Outcome};
 use crate::pipeline::{self, ReceiveError, Received};
@@ -528,12 +529,13 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
 
 async fn build_tdd(st: &AppState, id: Uuid, d: &Doc) -> Result<(), Outcome> {
     let (column, bytes): (Vec<u8>, Option<i32>) =
-        sqlx::query_as("SELECT payload, envelope_bytes FROM documents WHERE id = $1")
+        sqlx::query_as(concat!("SELECT ", unless_large!("payload"), ", envelope_bytes FROM documents WHERE id = $1"))
             .bind(id)
             .fetch_one(&st.db)
             .await
             .map_err(db)?;
     let _room = st.room(bytes).ok_or_else(crate::jobs::no_room)?;
+    let column = whole(&st.db, id, "payload", &column).await.map_err(db)?;
     let payload = st.blobs.get_string(&st.vault, &format!("doc:{id}:payload"), &column).await.map_err(|e| match e {
         crate::blob::BlobError::Unavailable(m) => Outcome::Retry(m),
         crate::blob::BlobError::Corrupt(m) => Outcome::Fail(m),
@@ -631,11 +633,15 @@ pub async fn cleanup(st: &AppState) -> Result<u64, sqlx::Error> {
     let mut after: Option<(time::OffsetDateTime, Uuid)> = None;
     loop {
         #[allow(clippy::type_complexity)]
-        let batch: Vec<(Uuid, time::OffsetDateTime, Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(
-            "SELECT id, retain_until, payload, tdd FROM documents
+        let batch: Vec<(Uuid, time::OffsetDateTime, Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(concat!(
+            "SELECT id, retain_until, ",
+            unless_large!("payload"),
+            ", ",
+            unless_large!("tdd"),
+            " FROM documents
              WHERE sandbox AND retain_until < now() AND ($1::timestamptz IS NULL OR (retain_until, id) > ($1, $2))
-             ORDER BY retain_until, id LIMIT 500",
-        )
+             ORDER BY retain_until, id LIMIT 500"
+        ))
         .bind(after.map(|a| a.0))
         .bind(after.map(|a| a.1))
         .fetch_all(&st.db)

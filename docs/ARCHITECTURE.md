@@ -123,7 +123,8 @@ It implements no cryptographic primitive and no certificate arithmetic; those co
   authentication), and as many bytes of answers over 64 KiB waiting for their readers (an account's first answer whatever
   its size, more of them within a quarter; held until taken: handed to the connection 64 KiB at a time); as many bytes of
   stored documents that a process has in hand to send, report, export or hand out (`AppState::room`; without room a job comes back
-  some seconds later, a reader gets `503`, an export waits), and of received ones from before they are unpacked until they are
+  some seconds later, a reader gets `503`, an export waits; once a message is built and on its way it takes a quarter, so that a
+  receiver that hangs does not hold up what goes to others), and of received ones from before they are unpacked until they are
   answered (the next ones wait: a message of one megabyte may unpack to a hundred), documents up to 64 KiB not counted; oversized
   bodies drained outside the request slots
   and for a bounded time, at most `MAX_CONNECTIONS` connections and
@@ -685,7 +686,8 @@ installations). Either way the data is sealed first (XChaCha20-Poly1305, `ARCHIV
 authenticated, so a swapped object does not open); the store never sees a document. Requests are signed with AWS
 Signature V4 over RustCrypto HMAC-SHA256 (the AWS documentation's examples are unit tests). Each write gets its own
 object name, so two workers racing on a document never overwrite each other's object; the database column holds
-the sealed value or a pointer, and both can coexist. The retention purge deletes a document's objects before its
+the sealed value or a pointer, and both can coexist. A row is read without a sealed value of more than 64 KiB, which
+follows once there is room for it (`blob::unless_large`). The retention purge deletes a document's objects before its
 row (an interrupted purge finishes on its next run); `fiscenvo-asp migrate` creates the bucket when missing.
 
 ### Database

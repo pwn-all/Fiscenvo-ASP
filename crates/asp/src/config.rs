@@ -1351,7 +1351,8 @@ mod tests {
             if service != Service::Smp {
                 let limit = own.split("limits:").nth(1).unwrap().split("memory: ").nth(1).unwrap();
                 let gib = limit.split("Gi").next().unwrap().parse::<usize>().unwrap();
-                let takes = 10 * number(set(&k8s, "MAX_BODY_BYTES_IN_FLIGHT"));
+                let times = if service == Service::Api { 15 } else { 10 };
+                let takes = times * number(set(&k8s, "MAX_BODY_BYTES_IN_FLIGHT"));
                 assert!(gib << 30 >= takes, "{name}: memory for its documents (docs/DEPLOYMENT.md)");
             }
             let block = compose.split(&format!("\n  prod-{name}:\n")).nth(1).unwrap().split("\n\n").next().unwrap();

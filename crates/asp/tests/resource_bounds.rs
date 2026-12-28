@@ -12,15 +12,20 @@ use std::cell::Cell;
 
 use fiscenvo_asp::ubl;
 
-/// Counts the bytes each thread allocates (reallocations count their new size).
+/// Counts the bytes each thread allocates (reallocations count their new size), and those that it has given back.
 struct Counting;
 
 thread_local! {
     static ALLOCATED: Cell<u64> = const { Cell::new(0) };
+    static FREED: Cell<u64> = const { Cell::new(0) };
 }
 
 fn count(n: usize) {
     let _ = ALLOCATED.try_with(|a| a.set(a.get() + n as u64));
+}
+
+fn uncount(n: usize) {
+    let _ = FREED.try_with(|a| a.set(a.get() + n as u64));
 }
 
 unsafe impl GlobalAlloc for Counting {
@@ -29,10 +34,12 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.alloc(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        uncount(l.size());
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
         count(new);
+        uncount(l.size());
         unsafe { System.realloc(p, l, new) }
     }
 }
@@ -436,6 +443,98 @@ async fn a_process_has_only_so_many_large_documents_in_hand() {
     assert_eq!(env.call(&b, reqwest::Method::POST, &path, None).await.0, 200);
     env.run_jobs().await;
     assert_eq!(env.count("SELECT count(*) FROM documents WHERE mls_sent_at IS NOT NULL").await, 1);
+}
+
+/// With the documents in the database, the default, their rows hold them: what there is no room for is not read with
+/// its row either. (All on one thread, whose allocations are counted.)
+#[tokio::test]
+async fn a_document_in_the_database_is_read_only_once_there_is_room_for_it() {
+    let env = need_db!(common::setup("rb_inline").await);
+    let ((_, key), _) = env.seller_and_buyer().await;
+    let size = 4 << 20;
+    let (code, d) = env.submit(&key, &common::large_invoice(1, size), None).await;
+    assert_eq!(code, 202, "{d}");
+    let id = d["id"].as_str().unwrap();
+    let xml = async || {
+        let get = env.http.get(format!("{}/v1/documents/{id}/xml", env.api)).bearer_auth(&key);
+        let res = get.send().await.unwrap();
+        (res.status().as_u16(), res.bytes().await.unwrap().len())
+    };
+    let others = env.st.room(Some(i32::MAX)).unwrap();
+    let before = ALLOCATED.with(Cell::get);
+    env.run_jobs().await;
+    assert_eq!(xml().await.0, 503);
+    let read = ALLOCATED.with(Cell::get) - before;
+    assert!(read < size as u64 / 2, "{read} bytes for a document that has to wait");
+    drop(others);
+    env.until("sent and reported", async || {
+        let d = env.doc(&key, id).await;
+        d["state"] == "sent" && d["fta_state"] == "accepted"
+    })
+    .await;
+    let (code, bytes) = xml().await;
+    assert!(code == 200 && bytes > size, "{code}, {bytes} bytes");
+}
+
+/// A connection of the pool lives for half an hour, and there are ten or more in each process.
+#[tokio::test]
+async fn an_idle_connection_keeps_nothing_of_a_large_document() {
+    let (url, _) = need_db!(common::fresh("rb_buffers").await);
+    let pool = common::connect(&url).await;
+    let held = || ALLOCATED.with(Cell::get) - FREED.with(Cell::get);
+    let before = held();
+    let document = vec![7u8; 8 << 20];
+    let back: Vec<u8> = sqlx::query_scalar("SELECT $1::bytea").bind(&document).fetch_one(&pool).await.unwrap();
+    assert!(back == document);
+    drop((back, document));
+    while pool.num_idle() < pool.size() as usize {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let kept = held().saturating_sub(before);
+    assert!(kept < 1 << 20, "{kept} bytes");
+}
+
+/// The documents on their way to a receiver that hangs leave room for the others: here for their own reports, which go
+/// to somebody who answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_receiver_that_hangs_does_not_hold_up_the_large_documents_of_others() {
+    let hangs = |c: &mut fiscenvo_asp::config::Config| {
+        c.max_document_bytes = 1 << 20;
+        c.cluster.max_body_bytes_in_flight = 3 << 20;
+        c.http_timeout = std::time::Duration::from_secs(300);
+    };
+    let (env, f) = need_db!(common::setup_faulty("rb_hangs", hangs).await);
+    let ((_, key), _) = env.seller_and_buyer().await;
+    // It takes the connection, and never a word is heard from it.
+    let (silent, _) = common::bind().await;
+    *f.peer.upstreams.lock().unwrap() = vec![silent.local_addr().unwrap()];
+    for n in 1..=4 {
+        let (code, d) = env.submit(&key, &common::large_invoice(n, 900 << 10), None).await;
+        assert_eq!(code, 202, "{d}");
+    }
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(fiscenvo_asp::jobs::worker(env.st.clone(), stopped));
+    let mut out = (0i64, 0i64);
+    for _ in 0..300 {
+        // (Without the seconds that a job without room waits.)
+        sqlx::query(
+            "UPDATE jobs SET run_at = now() WHERE done_at IS NULL AND kind IN ('send', 'report') AND run_at > now()",
+        )
+        .execute(&f.direct)
+        .await
+        .unwrap();
+        out = sqlx::query_as("SELECT count(send_tried_at), count(tdd_sent_at) FROM documents")
+            .fetch_one(&f.direct)
+            .await
+            .unwrap();
+        if out == (4, 4) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(out, (4, 4), "on their way, and reported");
+    assert_eq!(env.count("SELECT count(*) FROM documents WHERE state = 'validated'").await, 4, "nobody has answered");
+    worker.abort();
 }
 
 /// A message of one megabyte may unpack to a hundred, and as many as there are request slots may come at once: they wait for
@@ -888,6 +987,11 @@ async fn archive_exports_hold_no_database_connection_while_the_client_reads_and_
         .await
         .unwrap();
     }
+    sqlx::query("UPDATE documents SET envelope_bytes = 1 << 20 WHERE id <> $1")
+        .bind(src)
+        .execute(&env.st.db)
+        .await
+        .unwrap();
     // An API replica on a pool of four connections.
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(4)
@@ -913,16 +1017,19 @@ async fn archive_exports_hold_no_database_connection_while_the_client_reads_and_
         s.write_all(head.as_bytes()).await.unwrap();
         stalled.push(s);
     }
-    // Once both have filled what the client side can buffer, they wait for it holding no connection.
-    let mut in_use = usize::MAX;
+    // Once both have filled what the client side can buffer, they wait for it (for a second here) holding no connection, nor
+    // room that others need for their documents.
+    let (mut held, mut waited) = ((usize::MAX, usize::MAX), 0);
     for _ in 0..120 {
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        in_use = pool.size() as usize - pool.num_idle();
-        if in_use == 0 {
+        let room = st.cfg.documents_in_hand() - st.room.available_permits();
+        held = (pool.size() as usize - pool.num_idle(), room);
+        waited = if held == (0, 0) { waited + 1 } else { 0 };
+        if waited == 4 {
             break;
         }
     }
-    assert_eq!(in_use, 0, "no connection held while exports wait for their client");
+    assert_eq!((held, waited), ((0, 0), 4), "connections and bytes held while exports wait for their client");
     // A third export of this account waits for one to end; the account and the others keep working.
     let third = env.http.get(format!("{api}{path}")).bearer_auth(&ka).send().await.unwrap();
     assert_eq!(third.status().as_u16(), 429);

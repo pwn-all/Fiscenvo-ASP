@@ -20,6 +20,7 @@ use peppol::sbdh::{self, Header, Id};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::blob::unless_large;
 use crate::corner5::{self, Authority};
 use crate::iras::Verdict;
 use crate::national_smp::{self, Trouble};
@@ -1073,8 +1074,8 @@ struct Doc {
     doctype: String,
     process: String,
     sbdh_instance_id: String,
-    /// The document and its reports as they are stored: opened (`blob`) by the job that needs one, which takes
-    /// `st.room(envelope_bytes)` for as long as it works on it.
+    /// The document and its reports as they are stored, without the large ones (`blob::unless_large`): opened (`blob`)
+    /// by the job that needs one, which takes `st.room(envelope_bytes)` for as long as it works on it.
     payload: Vec<u8>,
     envelope_bytes: Option<i32>,
     tdd: Option<Vec<u8>>,
@@ -1164,17 +1165,23 @@ struct Row {
 }
 
 async fn load(st: &AppState, id: Uuid) -> Result<Doc, Outcome> {
-    let row: Option<Row> = sqlx::query_as(
+    let row: Option<Row> = sqlx::query_as(concat!(
         "SELECT direction, state, report_only, mls_rejected, kind, sender, sender_country, receiver, doctype, process,
-                sbdh_instance_id, payload, envelope_bytes, tdd, tdd_instance_id, tdd_attempt, tdd_kind, tdd_uuid, tdd_report_no, tdd_peer_ap, tdd_dispatched_at,
-                tdd_withdraw, tdd_withdraw_instance_id, tdd_withdraw_attempt, acknowledged_at, created_at, peer_ap, mls_type,
+                sbdh_instance_id, envelope_bytes, ",
+        unless_large!("payload"),
+        ", ",
+        unless_large!("tdd"),
+        ", ",
+        unless_large!("tdd_withdraw"),
+        ", tdd_instance_id, tdd_attempt, tdd_kind, tdd_uuid, tdd_report_no, tdd_peer_ap, tdd_dispatched_at,
+                tdd_withdraw_instance_id, tdd_withdraw_attempt, acknowledged_at, created_at, peer_ap, mls_type,
                 mls_to, mls_sent_at, mls_outcome, mls_target, mls_instance_id, errors, fta_state,
                 receipt IS NOT NULL AS has_receipt,
                 tdd_receipt IS NOT NULL AS has_tdd_receipt,
                 tdd_withdraw_receipt IS NOT NULL AS has_tdd_withdraw_receipt,
                 EXISTS (SELECT 1 FROM clearances WHERE document_id = $1 AND state = 'cancelled') AS cancelled
-         FROM documents WHERE id = $1",
-    )
+         FROM documents WHERE id = $1"
+    ))
     .bind(id)
     .fetch_optional(&st.db)
     .await
@@ -1232,7 +1239,8 @@ async fn load(st: &AppState, id: Uuid) -> Result<Doc, Outcome> {
 /// A document's payload, TDD or receipt from wherever it is kept: a store without an answer or without the object and a key
 /// this worker does not have yet are retried, damaged data is final.
 async fn blob(st: &AppState, id: Uuid, field: &str, column: &[u8]) -> Result<String, Outcome> {
-    st.blobs.get_string(&st.vault, &format!("doc:{id}:{field}"), column).await.map_err(|e| match e {
+    let column = crate::blob::whole(&st.db, id, field, column).await.map_err(db)?;
+    st.blobs.get_string(&st.vault, &format!("doc:{id}:{field}"), &column).await.map_err(|e| match e {
         crate::blob::BlobError::Unavailable(m) => Outcome::Retry(m),
         crate::blob::BlobError::Corrupt(m) => Outcome::Fail(m),
     })
@@ -1373,7 +1381,7 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
                 return Outcome::Fail("the receiver has moved to another access point".into());
             }
             let bare = ep.partner.as_ref().is_some_and(|p| p.bare);
-            let Some(_room) = st.room(d.envelope_bytes) else { return no_room() };
+            let Some(room) = &mut st.room(d.envelope_bytes) else { return no_room() };
             let sbd = match blob(st, id, "payload", &d.payload).await {
                 Ok(text) => if bare { text } else { sbdh::wrap(&h, &text) }.into_bytes(),
                 Err(o) => return o,
@@ -1391,6 +1399,7 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
                 &process,
                 sbd,
                 |going| async move {
+                    AppState::on_its_way(room);
                     match record_dispatch(st, job, &going, bytes).await {
                         Ok(true) => Ok(()),
                         Ok(false) => Err(transport::PostError::Aborted),
@@ -1577,11 +1586,12 @@ async fn report_to_iras(st: &AppState, job: &Job) -> Outcome {
         Err(e) => return db(e),
     }
     let h = document_header(st, &d, &doctype, &process, d.sender_country.as_deref().unwrap_or("SG"));
-    let Some(_room) = st.room(d.envelope_bytes) else { return no_room() };
+    let Some(room) = &mut st.room(d.envelope_bytes) else { return no_room() };
     let envelope = match blob(st, id, "payload", &d.payload).await {
         Ok(text) => sbdh::wrap(&h, &text),
         Err(o) => return o,
     };
+    AppState::on_its_way(room);
     let (fta, detail) = match crate::iras::submit(st, to, &d.sender, &d.sbdh_instance_id, envelope).await {
         Ok(Verdict::Accepted(acknowledgement)) => ("accepted", format!("acknowledged by IRAS: {acknowledgement}")),
         Ok(Verdict::Rejected(why)) => ("rejected", format!("refused by IRAS: {why}")),
@@ -1787,7 +1797,7 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                 Ok(v) => v,
                 Err(o) => return o,
             };
-            let Some(_room) = st.room(d.envelope_bytes) else { return no_room() };
+            let Some(room) = &mut st.room(d.envelope_bytes) else { return no_room() };
             // Build once per attempt; retries resend the same report (same SBDH instance id, so C5 can drop duplicates).
             let (xml, instance) = match (&d.tdd, d.tdd_instance_id.clone()) {
                 (Some(stored), Some(i)) => match blob(st, id, "tdd", stored).await {
@@ -1952,6 +1962,7 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                 &process,
                 sbd,
                 |transport::Dispatch { peer, .. }| async move {
+                    AppState::on_its_way(room);
                     let mut tx = match st.db.begin().await {
                         Ok(t) => t,
                         Err(e) => {
@@ -2333,7 +2344,7 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
                 Ok(v) => v,
                 Err(o) => return o,
             };
-            let Some(_room) = st.room(d.envelope_bytes) else { return no_room() };
+            let Some(room) = &mut st.room(d.envelope_bytes) else { return no_room() };
             let (xml, instance) = match (&d.tdd_withdraw, d.tdd_withdraw_instance_id.clone()) {
                 (Some(stored), Some(i)) => match blob(st, id, "tdd_withdraw", stored).await {
                     Ok(x) => (x, i),
@@ -2455,6 +2466,7 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
                 &process,
                 sbd,
                 |transport::Dispatch { peer, .. }| async move {
+                    AppState::on_its_way(room);
                     let marked = async {
                         let mut tx = st.db.begin().await?;
                         fence(&mut tx, job).await?;

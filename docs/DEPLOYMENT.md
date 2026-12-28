@@ -141,7 +141,8 @@ others.
 The Peppol Service Level Requirements 1.0.1 (1 and 2; [ACCREDITATION.md](ACCREDITATION.md), requirement 34) ask an access point to
 take documents of 100 MB and not to end a connection for 120 s because nothing moves on it, an SMP for 20 s. The defaults are lower,
 so that a small installation needs little memory: a production service says at its start which of them are below that, and goes on.
-`deploy/k8s` and the Compose profile `prod` (`deploy/peppol.env`; your own settings win) are set to it:
+`deploy/k8s` and the Compose profile `prod` are set to it (`deploy/peppol.env`, where your own settings win, and
+`HEADER_READ_TIMEOUT_SECS` of `asp-ap` and `asp-smp` in `docker-compose.yml` itself):
 
 | Setting | Default | Peppol asks for | `deploy/k8s`, profile `prod` |
 | ------- | ------: | --------------: | ---------------------------: |
@@ -151,26 +152,34 @@ so that a small installation needs little memory: a production service says at i
 | `REQUEST_TIMEOUT_SECS` | 120 | 120 | 300 |
 | `HTTP_TIMEOUT_SECS` | 60 | 120 | 120 |
 
-**It takes 2 GiB of memory for each of `asp-api`, `asp-ap` and `asp-worker`**, only while large documents are there (`deploy/k8s`
-requests far less and has 2 GiB as the limit: the nodes need the difference to spare). Handling one takes several times its size, so
-a process has no more of them in hand at once than `MAX_BODY_BYTES_IN_FLIGHT` bytes: other jobs of the worker come back some seconds
-later, received messages wait before they are unpacked, and whoever sends, submits or reads one too many gets `503` with
-`Retry-After`. Documents up to 64 KiB do not count and go on meanwhile. Measured with the release binaries and invoices that carry a
-scan, the most memory that a process had:
+**It takes 2 GiB of memory for each of `asp-ap` and `asp-worker` and 3 GiB for `asp-api`**, only while large documents are there
+(`deploy/k8s` requests far less and has these as the limits: the nodes need the difference to spare). Handling one takes several times
+its size, so a process has no more of them in hand at once than `MAX_BODY_BYTES_IN_FLIGHT` bytes (one on its way to its receiver takes
+a quarter of its size): other jobs of the worker come back some seconds later, received messages wait before they are unpacked, and
+whoever sends, submits or reads one too many gets `503` with `Retry-After`. Documents up to 64 KiB do not count and go on meanwhile.
+Measured with the release binaries and invoices that carry a scan, in an object store and in the database (`BLOB_STORE`; the larger
+figure), the most memory that a process had:
 
 | At once | `asp-api` | `asp-ap` | `asp-worker` |
 | ------- | --------: | -------: | -----------: |
 | nothing | 21 MiB | 20 MiB | 22 MiB |
-| 1 document of 100 MB | 570 MiB | 540 MiB | 550 MiB |
-| 2 of them | 1 150 MiB (as JSON 1 330) | 1 110 MiB | 840 MiB |
-| 8 of them; delivered and reported after 43 s | 1 150 MiB | 1 080 MiB | 840 MiB |
-| 24 of 30 MB; after 27 s | 1 200 MiB | 1 200 MiB | 1 190 MiB |
+| 1 document of 100 MB | 590 MiB | 560 MiB | 590 MiB |
+| 2 of them | 1 150 MiB (as JSON 1 330) | 1 110 MiB | 790 MiB |
+| 8 of them; delivered and reported after a minute | 1 150 MiB | 1 080 MiB | 800 MiB |
+| 24 of 30 MB; after half a minute | 1 610 MiB | 1 280 MiB | 1 200 MiB |
+| 12 of 100 MB that a worker finds when it starts | – | – | 810 MiB |
 | 16 received ones of 100 MB that were 1 MB on their way | – | 1 060 MiB | – |
+| 2 of 100 MB submitted, 8 read, and 4 archives of such documents exported | 2 040 MiB | – | – |
 
-Before there was this bound, eight of 100 MB ended a worker of 2 GiB, and eight of the last kind an access point. With other settings
-give each of the three about ten times `MAX_BODY_BYTES_IN_FLIGHT`; with the defaults 1 GiB is enough. More replicas take more documents
-at once, and one process for everything needs the sum. A host with less memory is better off with the defaults: a larger document is
+Before there was this bound, eight of 100 MB ended a worker of 2 GiB, and eight that were 1 MB on their way an access point. With
+other settings give `asp-ap` and `asp-worker` about ten times `MAX_BODY_BYTES_IN_FLIGHT` and `asp-api` fifteen times; with the defaults
+1 GiB is enough for each. An archive export has up to two documents more in memory for as long as it runs, and a client may run two:
+where many export documents of that size at once, `asp-api` needs more. More replicas take more documents at once, and one process for
+everything needs the sum. A host with less memory is better off with the defaults: a larger document is
 refused then, with `413` or `EBMS:0303`.
+
+**Not every document of 100 MB is taken.** Whatever the settings say, a document has at most a million XML nodes. An invoice of
+nothing but lines has that many at about 11 MB; what is larger than that has to be so by its attachments.
 
 **100 MB take their time.** Our receipt for them took 2.3 to 3 s after the last byte, where Peppol allows 2: the
 [service report](OPERATIONS.md#service-levels) will list it. To send them, a worker needs a line of more than 1 Mbit/s (a job has five

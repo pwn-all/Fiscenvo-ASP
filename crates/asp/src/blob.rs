@@ -4,6 +4,10 @@
 //! zero byte, so both kinds can live side by side (an installation moves to object storage without rewriting
 //! old rows).
 
+use std::borrow::Cow;
+
+use uuid::Uuid;
+
 use crate::config::BlobStore;
 use crate::crypto::{Vault, VaultError};
 use crate::s3::{Bucket, S3Error};
@@ -26,6 +30,26 @@ pub enum BlobError {
 }
 
 const POINTER: &[u8] = b"\0s3:";
+
+/// A sealed column of `documents` in a row that is read before there is room for what it holds (`AppState::room`):
+/// empty instead of a large value, which only the database store has there. [`whole`] reads that one then.
+macro_rules! unless_large {
+    ($column:literal) => {
+        concat!("CASE WHEN octet_length(", $column, ") > 65536 THEN '' ELSE ", $column, " END AS ", $column)
+    };
+}
+pub(crate) use unless_large;
+
+/// What [`unless_large`] gave for the `field` of a document, or what it left out.
+pub async fn whole<'a>(db: &sqlx::PgPool, id: Uuid, field: &str, column: &'a [u8]) -> sqlx::Result<Cow<'a, [u8]>> {
+    let sql = match field {
+        "payload" if column.is_empty() => "SELECT payload FROM documents WHERE id = $1",
+        "tdd" if column.is_empty() => "SELECT tdd FROM documents WHERE id = $1",
+        "tdd_withdraw" if column.is_empty() => "SELECT tdd_withdraw FROM documents WHERE id = $1",
+        _ => return Ok(column.into()),
+    };
+    sqlx::query_scalar::<_, Vec<u8>>(sql).bind(id).fetch_one(db).await.map(Cow::Owned)
+}
 
 impl Blobs {
     pub fn new(store: &BlobStore, timeout: std::time::Duration) -> Blobs {
