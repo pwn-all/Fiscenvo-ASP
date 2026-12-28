@@ -102,6 +102,7 @@ async fn a_json_invoice_of_another_specification_reaches_its_receiver() {
         let error = &v["errors"][0];
         assert_eq!((code, error["rule"].as_str(), error["path"].as_str()), (422, Some(rule), path), "{v}");
     };
+    refused(&|d| d["specification"] = json!("nlcius"), "asp-specification", Some("specification")).await;
     refused(&|d| d["specification"] = json!("ubl"), "json-schema", Some("specification")).await;
     refused(&|d| d["uuid"] = json!("5b0b1b7e-0000-4000-8000-000000000000"), "json-schema", Some("uuid")).await;
     refused(&|d| d["buyer"]["endpoint"] = json!("0037:01234567"), "asp-ibt-049", Some("buyer.endpoint")).await;

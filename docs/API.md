@@ -82,7 +82,7 @@ own key with the scopes it uses.
 ## A document's life
 
 `POST /v1/documents` takes an invoice or credit note of a specification the operator exchanges, PINT AE by default, as
-UBL 2.1 (`application/xml`); one of PINT AE or BIS Billing 3.0 also as our JSON document
+UBL 2.1 (`application/xml`); one of PINT AE, BIS Billing 3.0, XRechnung or NLCIUS also as our JSON document
 (`application/json`, [JSON-INVOICES.md](JSON-INVOICES.md)). The service validates it against the rules of that
 specification (of PINT AE the current release first, then the legacy one; `pint_version` says which one it satisfied),
 stores it, sends it over Peppol and reports it where the country's tax authority wants that (in the UAE the FTA). The

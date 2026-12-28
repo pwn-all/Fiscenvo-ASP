@@ -264,7 +264,7 @@ mod tests {
 
     fn document() -> String {
         let mut out = format!(
-            "# Countries\n\nWhat `COUNTRY` presets, what the operator has to obtain, and what this release does not do. Written from\n`asp::country`; `fiscenvo-asp country <code>` prints the same. The plan for the rest is [ROADMAP.md](ROADMAP.md), the\nsettings are in [CONFIGURATION.md](CONFIGURATION.md#country), the way through the Testbed is [TESTBED.md](TESTBED.md).\n\nEverywhere: {EVERYWHERE}.\n\nDocuments come in as UBL; those of `pint-ae` and `bis-billing-3` also as JSON\n([JSON-INVOICES.md](JSON-INVOICES.md)).\n"
+            "# Countries\n\nWhat `COUNTRY` presets, what the operator has to obtain, and what this release does not do. Written from\n`asp::country`; `fiscenvo-asp country <code>` prints the same. The plan for the rest is [ROADMAP.md](ROADMAP.md), the\nsettings are in [CONFIGURATION.md](CONFIGURATION.md#country), the way through the Testbed is [TESTBED.md](TESTBED.md).\n\nEverywhere: {EVERYWHERE}.\n\nDocuments come in as UBL; those of `pint-ae`, `bis-billing-3`, `xrechnung` and `nlcius` also as JSON\n([JSON-INVOICES.md](JSON-INVOICES.md)).\n"
         );
         for c in &COUNTRIES {
             let code = |l: &[&str]| l.iter().map(|x| format!("`{x}`")).collect::<Vec<_>>().join(", ");

@@ -1,6 +1,7 @@
-//! What sets the documents of EN 16931 (BIS Billing 3.0) apart from PINT AE ones: the fields that one of the two has and
-//! the other has not, and the reasons why no VAT is charged.
-use std::collections::HashMap;
+//! What sets the documents of EN 16931 (BIS Billing 3.0, XRechnung, NLCIUS) apart from PINT AE ones: the fields that
+//! one of the two has and the other has not, the reasons why no VAT is charged, and what XRechnung asks for beyond
+//! them all, in our own words because its rules speak German.
+use std::collections::{HashMap, HashSet};
 
 use super::Problem;
 use super::model::{Category, Document, Kind, Line, Text, Vat};
@@ -105,14 +106,16 @@ pub fn reasons(doc: &Document) -> HashMap<Category, Reason<'_>> {
             found.entry(vat.category).or_insert(reason);
         }
     }
-    // What the category itself says (BR-AE-10, BR-IC-10, BR-G-10, BR-O-10), as a code, which every language reads.
-    for (category, code) in [
-        (Category::AE, "VATEX-EU-AE"),
-        (Category::K, "VATEX-EU-IC"),
-        (Category::G, "VATEX-EU-G"),
-        (Category::O, "VATEX-EU-O"),
+    // What the category itself says (BR-AE-10, BR-IC-10, BR-G-10, BR-O-10): as a code, which every language reads, or
+    // in the words of those rules where the codes are not recommended (NLCIUS, BR-NL-35).
+    for (category, code, words) in [
+        (Category::AE, "VATEX-EU-AE", "Reverse charge"),
+        (Category::K, "VATEX-EU-IC", "Intra-community supply"),
+        (Category::G, "VATEX-EU-G", "Export outside the EU"),
+        (Category::O, "VATEX-EU-O", "Not subject to VAT"),
     ] {
-        found.entry(category).or_insert((Some(code), None));
+        let implied = if doc.specification.name == "nlcius" { (None, Some(words)) } else { (Some(code), None) };
+        found.entry(category).or_insert(implied);
     }
     found
 }
@@ -180,4 +183,103 @@ pub fn check(doc: &Document, p: &mut Vec<Problem>) {
             "is required for category E (or exemption_reason: EN 16931 BR-E-10)",
         ));
     }
+    if name == "xrechnung" {
+        xrechnung(doc, p);
+    }
+}
+
+/// XRechnung 3.0.2, 12.6 "Ergänzende nationale Geschäftsregeln".
+fn xrechnung(doc: &Document, p: &mut Vec<Problem>) {
+    let mut say = |wrong: bool, path: &str, message: &str| {
+        if wrong {
+            p.push(Problem::new(path, "json-schema", message));
+        }
+    };
+    let leitweg = "is required by xrechnung (BR-DE-15): the Leitweg-ID that a public buyer has given you, or the \
+                   reference that another buyer asks for";
+    say(doc.buyer_reference.is_none(), "buyer_reference", leitweg);
+    let seller = &doc.seller;
+    match &seller.contact {
+        None => say(true, "seller.contact", "is required by xrechnung (BR-DE-2): name, telephone and email"),
+        Some(c) => {
+            say(c.name.is_none(), "seller.contact.name", "is required by xrechnung (BR-DE-5)");
+            say(c.telephone.is_none(), "seller.contact.telephone", "is required by xrechnung (BR-DE-6)");
+            say(c.email.is_none(), "seller.contact.email", "is required by xrechnung (BR-DE-7)");
+        }
+    }
+    let untaxed = vats(doc).all(|(.., v)| v.category == Category::O);
+    let known = seller.vat_id.is_some() || seller.tax_registration_id.is_some() || doc.tax_representative.is_some();
+    let tax_id = "is required by xrechnung (BR-DE-16), or seller.tax_registration_id, or tax_representative";
+    say(!untaxed && !known, "seller.vat_id", tax_id);
+    let delivery = doc.delivery.as_ref().and_then(|d| d.address.as_ref());
+    for (at, address, city, postal_code) in [
+        ("seller.address", Some(&seller.address), 3, 4),
+        ("buyer.address", Some(&doc.buyer.address), 8, 9),
+        ("delivery.address", delivery, 10, 11),
+    ] {
+        let Some(a) = address else { continue };
+        let required = |rule| format!("is required by xrechnung (BR-DE-{rule})");
+        say(a.city.is_none(), &format!("{at}.city"), &required(city));
+        say(a.postal_code.is_none(), &format!("{at}.postal_code"), &required(postal_code));
+    }
+    say(doc.payment_means.is_empty(), "payment_means", "is required by xrechnung (BR-DE-1)");
+    for (i, m) in doc.payment_means.iter().enumerate() {
+        let at = |field: &str| format!("payment_means[{i}].{field}");
+        let code = m.code.as_str();
+        // (What is paid how, the group that says where, and the rule.)
+        let wanted = match code {
+            "30" | "58" => Some(("account", 23)),
+            "48" | "54" | "55" => Some(("card", 24)),
+            "59" => Some(("mandate", 25)),
+            _ => None,
+        };
+        let groups = [("account", m.account.is_some()), ("card", m.card.is_some()), ("mandate", m.mandate.is_some())];
+        for (group, given) in groups {
+            let Some((only, rule)) = wanted else { break };
+            let what = if group == only { "is required" } else { "must be left out" };
+            say((group == only) != given, &at(group), &format!("{what} with code {code} (xrechnung BR-DE-{rule})"));
+        }
+        if let Some(d) = &m.mandate {
+            say(d.creditor_id.is_none(), &at("mandate.creditor_id"), "is required by xrechnung (BR-DE-30)");
+            say(d.payer_account.is_none(), &at("mandate.payer_account"), "is required by xrechnung (BR-DE-31)");
+        }
+    }
+    let terms = doc.payment_terms.as_ref().map_or("", Text::as_str);
+    let discounts = terms.lines().map(str::trim).filter(|l| l.starts_with('#'));
+    let spelt = "has a line that begins with # and is no cash discount as xrechnung spells it (BR-DE-18): \
+                 #SKONTO#TAGE=14#PROZENT=2.25#, with #BASISBETRAG=357.93# at its end for a part of the amount";
+    say(!discounts.into_iter().all(is_discount), "payment_terms", spelt);
+    let mut names = HashSet::new();
+    for (i, a) in doc.attachments.iter().enumerate() {
+        let repeated = a.filename.as_ref().is_some_and(|f| !names.insert(f.as_str()));
+        let filename = "is the name of an attachment before it: xrechnung wants each once (BR-DE-22)";
+        say(repeated, &format!("attachments[{i}].filename"), filename);
+        let relative = a.uri.as_ref().is_some_and(|u| !is_absolute(u.as_str()));
+        let uri = "must be an absolute URL, such as https://seller.example/timesheet.pdf (xrechnung BR-TMP-2)";
+        say(relative, &format!("attachments[{i}].uri"), uri);
+    }
+}
+
+/// `#SKONTO#TAGE=14#PROZENT=2.25#`, or with `BASISBETRAG=357.93#` after it.
+fn is_discount(line: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let places = |s: &str| s.split_once('.').is_some_and(|(a, b)| digits(a) && digits(b) && b.len() == 2);
+    let parts: Vec<&str> = line.split('#').collect();
+    let (days, percent, base) = match parts[..] {
+        ["", "SKONTO", days, percent, ""] => (days, percent, None),
+        ["", "SKONTO", days, percent, base, ""] => (days, percent, Some(base)),
+        _ => return false,
+    };
+    days.strip_prefix("TAGE=").is_some_and(digits)
+        && percent.strip_prefix("PROZENT=").is_some_and(places)
+        && base.is_none_or(|b| b.strip_prefix("BASISBETRAG=").is_some_and(|b| places(b.strip_prefix('-').unwrap_or(b))))
+}
+
+/// Whether it begins with a scheme.
+fn is_absolute(uri: &str) -> bool {
+    uri.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.len() > 1
+            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || b"+.-".contains(&b))
+    })
 }

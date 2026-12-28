@@ -11,13 +11,15 @@ tax authority, with the same statuses and errors. The UBL is the tax record; the
 | --------------- | --- | --------------- |
 | `pint-ae`, or left out | The UAE | [PINT AE](#pint-ae) |
 | `bis-billing-3` | Peppol BIS Billing 3.0, the usual one between European companies; also self-billed | [EN 16931](#en-16931) |
+| `xrechnung` | Germany, above all its public buyers | EN 16931, and [XRechnung](#xrechnung) |
+| `nlcius` | The Netherlands (SI-UBL 2.0) | EN 16931, and [NLCIUS](#nlcius) |
 
-The second is a use of the European standard EN 16931. What both share comes first here: [the steps](#step-by-step),
-[the format](#rules-of-the-format), [the totals](#how-the-totals-are-calculated) and [the errors](#errors). Then comes
-what is their own, then [examples](#examples), and at the end [every field](#fields). The service has to exchange the
-specification and your participant has to be registered for it ([CONFIGURATION.md](CONFIGURATION.md#country)). The other
-specifications (XRechnung, NLCIUS, the PINT ones of the EU, Singapore, Malaysia, Oman, Australia and New Zealand, and
-Japan) are submitted as UBL.
+The last three are uses of one European standard, EN 16931, and have the same fields. What every specification shares
+comes first here: [the steps](#step-by-step), [the format](#rules-of-the-format),
+[the totals](#how-the-totals-are-calculated) and [the errors](#errors). Then comes what is their own, then
+[examples](#examples), and at the end [every field](#fields). The service has to exchange the specification and your
+participant has to be registered for it ([CONFIGURATION.md](CONFIGURATION.md#country)). The other specifications (the PINT
+ones of the EU, Singapore, Malaysia, Oman, Australia and New Zealand, and Japan) are submitted as UBL.
 
 Endpoints (reference in [API.md](API.md)):
 
@@ -155,7 +157,8 @@ Rules of PINT AE:
 | `ibr-166-ae`, `ibr-174-ae` | Reverse charge without the nature code or the GTIN. | `item.nature_code`, `item.standard_id`. |
 | `ibr-cl-*` | A code not in its code list (currency, country, unit, payment means, reason). | The field `path` names. |
 
-Rules of EN 16931 (`BR-…`) and of Peppol (`PEPPOL-…`). The message is the rule's own text:
+Rules of EN 16931 (`BR-…`) and of Peppol, Germany and the Netherlands (`PEPPOL-…`, `BR-DE-…`, `BR-NL-…`). The message is
+the rule's own text:
 
 | `rule` | Meaning | Fix |
 | ------ | ------- | --- |
@@ -246,7 +249,7 @@ document, we then write the 1.0.4 value, which is one cent lower. If you state y
 
 ## EN 16931
 
-As BIS Billing 3.0. The UBL we write is checked against the official rules in force on the day, as an
+BIS Billing 3.0, XRechnung and NLCIUS. The UBL we write is checked against the official rules in force on the day, as an
 XML submission is; `pint_version` stays `null`.
 
 ### Document types
@@ -260,7 +263,8 @@ XML submission is; `pint_version` stays `null`.
 
 `type_code` says more where the specification has a code for it: 386 for a prepayment invoice, 393 for a factored one,
 396 for a factored credit note, and so on. 326 (partial invoice) and 384 (corrected invoice) are for sales within Germany
-in BIS Billing 3.0, 384 also within Slovakia.
+in BIS Billing 3.0, 384 also within Slovakia. XRechnung has 326, 380, 381, 384, 389, 875, 876 and 877, a Dutch seller in
+NLCIUS 380, 381, 384 and 389.
 
 A document may take back another one in two ways: a credit note with positive amounts, or an invoice with negative
 quantities (prices are never negative). `preceding_invoices` names what it corrects.
@@ -284,7 +288,7 @@ for `K` and `G`) or a `tax_representative`.
 **Why there is no VAT** stands once for each category, in the VAT breakdown. Give the reason with any of its lines,
 allowances or charges: `exemption_reason_code`, `exemption_reason`, or both. Two different reasons in one category do not
 fit into one invoice and are refused. For `AE`, `K`, `G` and `O` you may leave it out: we then write the category's own
-(`VATEX-EU-AE`, `VATEX-EU-IC`, `VATEX-EU-G`, `VATEX-EU-O`). If your law
+(`VATEX-EU-AE`, `VATEX-EU-IC`, `VATEX-EU-G`, `VATEX-EU-O`; in NLCIUS, which advises against codes, its words). If your law
 wants certain words on the invoice, such as "Steuerschuldnerschaft des Leistungsempfängers", give them.
 
 ### Parties
@@ -309,6 +313,36 @@ wants certain words on the invoice, such as "Steuerschuldnerschaft des Leistungs
   amount is yours, at the rate that your law prescribes; only its currency and its sign are checked.
 * An entry of `attachments` with neither `uri` nor `content` refers to a document that the buyer has. A Greek seller
   gives its MARK number so: `{ "id": "400001234567890", "description": "##M.AR.K##" }`.
+
+### XRechnung
+
+What the German rules want beyond EN 16931 is checked first, because their own messages are in German. All of it is said
+at once, at the field:
+
+| Field | Rule |
+| ----- | ---- |
+| `buyer_reference` | Always. For a public buyer it is the Leitweg-ID that it has given you, such as `04011000-12345-03` (BR-DE-15). |
+| `seller.contact` | With `name`, `telephone` and `email` (BR-DE-2, 5, 6, 7). |
+| `seller.vat_id` | Or `seller.tax_registration_id`, or a `tax_representative`, unless everything is `O` (BR-DE-16). |
+| `seller.address`, `buyer.address`, `delivery.address` | With `city` and `postal_code` (BR-DE-3, 4, 8 to 11). |
+| `payment_means` | Always (BR-DE-1), and each with the group of its code only: 30 and 58 `account`; 48, 54 and 55 `card`; 59 `mandate` with `creditor_id` and `payer_account` (BR-DE-23 to 25, 30, 31). |
+| `payment_terms` | A cash discount on a line of its own, `#SKONTO#TAGE=14#PROZENT=2.00#`, or with the part of the amount that it is for, `#SKONTO#TAGE=14#PROZENT=2.00#BASISBETRAG=357.93#` (BR-DE-18). |
+| `attachments` | Each `filename` once (BR-DE-22); an absolute `uri` (BR-TMP-2). |
+
+### NLCIUS
+
+What the Dutch rules want from a seller in the Netherlands (their messages are in English):
+
+| Field | Rule |
+| ----- | ---- |
+| `seller.legal_registration` | The KvK number (`scheme` `0106`) or the OIN (`0190`); a Dutch buyer's too (BR-NL-1, 10). |
+| `seller.address` | With `street`, `city` and `postal_code`; a Dutch buyer's too (BR-NL-3, 4). |
+| `payment_means` | When there is something to pay, with code 30, 48, 49, 57, 58 or 59 (BR-NL-11, 12). |
+| `order_reference` | With any `lines[].order_line_reference` (BR-NL-13). |
+| `preceding_invoices` | With `type_code` 384 (BR-NL-9). |
+
+They advise against some fields, which are accepted all the same: `vat_accounting`, `tax_point_date`,
+`tax_point_date_code`, `line` and `subdivision` of an address, and the reason codes of allowances and exemptions.
 
 ## Examples
 
@@ -589,6 +623,108 @@ More, each with its UBL beside it: [a credit note](../crates/asp/tests/json/bis-
 [a self-billed invoice in US dollars with its VAT in kroner](../crates/asp/tests/json/bis-self-billing.json) and
 [an intra-community supply by direct debit to a factor](../crates/asp/tests/json/bis-intra-community.json).
 
+### An XRechnung to a German town
+
+With its Leitweg-ID, a cash discount and a file. UBL: [xrechnung.xml](../crates/asp/tests/json/xrechnung.xml).
+
+```json
+{
+  "specification": "xrechnung",
+  "kind": "invoice",
+  "number": "R-2026-1182",
+  "issue_date": "2026-12-15",
+  "due_date": "2027-01-14",
+  "currency": "EUR",
+  "buyer_reference": "04011000-12345-03",
+  "contract_reference": "V-2025-77",
+  "seller": {
+    "name": "Nordlicht Technik GmbH",
+    "endpoint": "9930:DE123456788",
+    "vat_id": "DE123456788",
+    "legal_form": "Amtsgericht Hamburg, HRB 12345",
+    "address": { "street": "Hafenstraße 1", "city": "Hamburg", "postal_code": "20095", "country": "DE" },
+    "contact": { "name": "Rechnungswesen", "telephone": "+49 40 123456", "email": "rechnung@nordlicht.example" }
+  },
+  "buyer": {
+    "name": "Stadt Musterhafen, Schulamt",
+    "endpoint": "0204:04011000-12345-03",
+    "address": { "street": "Rathausplatz 1", "city": "Musterhafen", "postal_code": "28195", "country": "DE" }
+  },
+  "billing_period": { "start_date": "2026-11-01", "end_date": "2026-11-30" },
+  "payment_means": [
+    { "code": "58", "account": { "id": "DE75512108001245126199", "name": "Nordlicht Technik GmbH" } }
+  ],
+  "payment_terms": "Zahlbar bis 14.01.2027\n#SKONTO#TAGE=14#PROZENT=2.00#",
+  "lines": [
+    {
+      "quantity": "18.5",
+      "unit_code": "HUR",
+      "price": "96.50",
+      "item": { "name": "Wartung der Schulserver", "description": "November 2026, vor Ort" },
+      "vat": { "category": "S", "rate": "19" }
+    },
+    {
+      "quantity": "24",
+      "unit_code": "H87",
+      "price": "18.90",
+      "item": { "name": "Lehrbuch Informatik" },
+      "vat": { "category": "S", "rate": "7" }
+    }
+  ],
+  "attachments": [
+    { "id": "Stundennachweis", "filename": "stunden.csv", "mime_code": "text/csv", "content": "RGF0dW07U3R1bmRlbgoyMDI2LTExLTAzOzE4LDUK" }
+  ]
+}
+```
+
+### An NLCIUS invoice to a Dutch town
+
+UBL: [nlcius.xml](../crates/asp/tests/json/nlcius.xml).
+
+```json
+{
+  "specification": "nlcius",
+  "kind": "invoice",
+  "number": "F2026-3305",
+  "issue_date": "2026-12-15",
+  "due_date": "2027-01-14",
+  "currency": "EUR",
+  "order_reference": "4500123456",
+  "seller": {
+    "name": "Polderbouw B.V.",
+    "endpoint": "0106:12345678",
+    "vat_id": "NL123456789B01",
+    "legal_registration": { "id": "12345678", "scheme": "0106" },
+    "address": { "street": "Dijkweg 8", "city": "Lelystad", "postal_code": "8242 AB", "country": "NL" }
+  },
+  "buyer": {
+    "name": "Gemeente Voorbeeld",
+    "endpoint": "0190:00000001234567890123",
+    "legal_registration": { "id": "00000001234567890123", "scheme": "0190" },
+    "address": { "street": "Raadhuisplein 1", "city": "Voorbeeld", "postal_code": "1234 AB", "country": "NL" }
+  },
+  "payment_means": [{ "code": "58", "account": { "id": "NL91ABNA0417164300" } }],
+  "lines": [
+    {
+      "quantity": "160",
+      "unit_code": "MTK",
+      "price": "41.75",
+      "order_line_reference": "10",
+      "item": { "name": "Bestrating vervangen" },
+      "vat": { "category": "S", "rate": "21" }
+    },
+    {
+      "quantity": "1",
+      "unit_code": "C62",
+      "price": "1250",
+      "order_line_reference": "20",
+      "item": { "name": "Grondwerk door onderaannemer" },
+      "vat": { "category": "S", "rate": "21" }
+    }
+  ]
+}
+```
+
 ## Trying it with `make quickstart`
 
 After `make quickstart` (see the [README](../README.md)), from the repository:
@@ -614,7 +750,7 @@ curl -s "$ASP_API/v1/schemas/document" -H "Authorization: Bearer $SELLER_KEY"
 The JSON model covers what the specifications need and what their examples use. It does not cover: more than one VAT
 category on a line (PINT AE 1.0.5 allows it on out-of-scope documents only, 1.0.4 on all others), line-level delivery and
 document references (despatch lines, line objects), several notes, prepaid payment details (only `paid_amount`), per-unit
-tax amounts, Italy's split payment (category `B`), and the UBL extension points. Send UBL for
+tax amounts, Italy's split payment (category `B`), XRechnung's extension, and the UBL extension points. Send UBL for
 those. There is no JSON view of a received (inbound) document: `GET /v1/documents/{id}/xml` gives its UBL.
 
 ## Fields
@@ -643,7 +779,7 @@ neither mark belongs to all. The numbers are PINT AE's: IBT-005 is BT-5 of EN 16
 | `billing_period.frequency` | text | PINT AE only: IBT-008 frequency of billing: DLY, WKY, Q15, MTH, Q45, Q60, QTR, YRL, HYR or OTH. | `"MTH"` |
 | `billing_period.start_date` | date | IBT-073. | `"2026-12-01"` |
 | `buyer` | Party (below) | IBG-07. Required. |  |
-| `buyer_reference` | text | IBT-010. EN 16931 wants it or order_reference. | `"PO-7781"` |
+| `buyer_reference` | text | IBT-010. EN 16931 wants it or order_reference; XRechnung wants it: for a public buyer its Leitweg-ID. | `"PO-7781"` |
 | `charges` | array of Document allowance or charge (below) | IBG-21 document level charges. |  |
 | `contract_reference` | text | IBT-012. | `"CT-2026-04"` |
 | `contract_value` | text | PINT AE only: BTAE-05 contract value (text); needs contract_reference. | `"AED200000"` |
@@ -702,7 +838,7 @@ neither mark belongs to all. The numbers are PINT AE's: IBT-005 is BT-5 of EN 16
 | `sales_order_reference` | text | IBT-014; needs order_reference ("NA" when there is none). | `"SO-1200"` |
 | `self_billing` | boolean | Self-billed document: the buyer issues it (PINT AE and BIS Billing 3.0). | `false` |
 | `seller` | Party (below) | IBG-04. Required. |  |
-| `specification` | one of `pint-ae`, `bis-billing-3` | What the document is written in: PINT AE (the UAE), or Peppol BIS Billing 3.0, a use of EN 16931. The service has to exchange it. | `"pint-ae"` |
+| `specification` | one of `pint-ae`, `bis-billing-3`, `xrechnung`, `nlcius` | What the document is written in: PINT AE (the UAE), Peppol BIS Billing 3.0, XRechnung (Germany) or NLCIUS (the Netherlands), the last three being uses of EN 16931. The service has to exchange it. | `"pint-ae"` |
 | `tax_point_date` | date | IBT-007 date of supply (PINT AE) or VAT point date, when it differs from the issue date (PINT AE: invoices only). | `"2026-12-14"` |
 | `tax_point_date_code` | text | EN 16931 only: BT-8 instead of tax_point_date: 3 issue date, 35 delivery, 432 payment. | `"35"` |
 | `tax_representative` | object | IBG-11 seller tax representative. |  |
@@ -735,7 +871,7 @@ neither mark belongs to all. The numbers are PINT AE's: IBT-005 is BT-5 of EN 16
 | Field | Type | Rule | Example |
 | ----- | ---- | ---- | ------- |
 | `address` | Address (below) | IBG-05 / IBG-08. Required. |  |
-| `contact` | object | IBG-06 / IBG-09; at least one of its fields. |  |
+| `contact` | object | IBG-06 / IBG-09; at least one of its fields. XRechnung requires the seller's with all three. |  |
 | `contact.email` | text | IBT-043. | `"ap@oasis.example"` |
 | `contact.name` | text | IBT-041 contact name. | `"Purchasing"` |
 | `contact.telephone` | text | IBT-042. | `"+97126001234"` |
@@ -759,10 +895,10 @@ neither mark belongs to all. The numbers are PINT AE's: IBT-005 is BT-5 of EN 16
 | Field | Type | Rule | Example |
 | ----- | ---- | ---- | ------- |
 | `additional_street` | text | IBT-036. | `"Gate 4"` |
-| `city` | text | IBT-037. PINT AE requires it for the seller and buyer. | `"Abu Dhabi"` |
+| `city` | text | IBT-037. PINT AE and XRechnung require it for the seller and buyer. | `"Abu Dhabi"` |
 | `country` | text | IBT-040, ISO 3166-1 alpha-2, such as AE or DE. Required. | `"AE"` |
 | `line` | text | IBT-162, one more address line. | `"Loading bay 2"` |
-| `postal_code` | text | IBT-038. | `"00000"` |
+| `postal_code` | text | IBT-038. XRechnung requires it for the seller and buyer. | `"00000"` |
 | `street` | text | IBT-035 (and the same term of the other addresses). PINT AE requires it for the seller and buyer. | `"Khalifa Street"` |
 | `subdivision` | text | IBT-039; for an AE address the emirate: AUH, DXB, SHJ, UAQ, FUJ, AJM or RAK (PINT AE requires it for the seller and buyer). | `"AUH"` |
 

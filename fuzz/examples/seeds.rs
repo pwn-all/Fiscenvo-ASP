@@ -56,7 +56,7 @@ fn main() {
     // from both sides of the checks).
     let pint_ae = ["standard-invoice", "credit-note", "foreign-currency"];
     let bis = ["bis-billing-3", "bis-credit-note", "bis-self-billing", "bis-intra-community"];
-    for n in pint_ae.into_iter().chain(bis) {
+    for n in pint_ae.into_iter().chain(bis).chain(["xrechnung", "nlcius"]) {
         let j = std::fs::read(format!("{}/../crates/asp/tests/json/{n}.json", env!("CARGO_MANIFEST_DIR"))).unwrap();
         put("json_document", n, &j);
     }

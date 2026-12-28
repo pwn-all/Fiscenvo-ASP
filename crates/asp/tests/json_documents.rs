@@ -654,7 +654,7 @@ fn amounts_too_large_to_calculate_are_refused_not_a_panic() {
 
 // ==== EN 16931 ====================================================================================================
 
-const EN16931: [&str; 1] = ["bis-billing-3"];
+const EN16931: [&str; 3] = ["bis-billing-3", "xrechnung", "nlcius"];
 
 /// Path and message of each problem that a document is refused with before any UBL is written.
 fn problems(doc: &Value) -> Vec<(String, String)> {
@@ -681,7 +681,7 @@ fn generated_en16931_documents_are_valid_ubl_with_exact_amounts() {
     let number = |v: &Value| v.as_str().map(decimal);
     let mut seen = std::collections::BTreeSet::new();
     for seed in 0..900u64 {
-        let specification = EN16931[seed as usize % EN16931.len()];
+        let specification = EN16931[seed as usize % 3];
         let doc = european(&mut Rng::new(seed), specification);
         let p = prepare(&doc).unwrap_or_else(|e| panic!("seed {seed}: {e:?}\n{doc:#}"));
         let (u, _) = ubl::parse(&p.xml).unwrap_or_else(|e| panic!("seed {seed}: {e:?}\n{}", p.xml));
@@ -785,6 +785,8 @@ fn a_field_of_another_specification_is_refused_by_its_name() {
     for (name, own, foreign, from, says) in [
         ("standard-invoice", &uae, &en16931, "EN 16931 only", "pint-ae"),
         ("bis-billing-3", &en16931, &uae, "PINT AE only", "bis-billing-3"),
+        ("xrechnung", &en16931, &uae, "PINT AE only", "xrechnung"),
+        ("nlcius", &en16931, &uae, "PINT AE only", "nlcius"),
     ] {
         let (own, foreign_paths) = (of(own), of(foreign));
         let only: std::collections::BTreeSet<_> = foreign_paths.difference(&own).collect();
@@ -828,6 +830,14 @@ fn a_field_of_another_specification_is_refused_by_its_name() {
     let mut doc = example("bis-billing-3");
     doc["allowances"][0]["vat"] = json!({ "category": "N", "rate": "21" });
     assert_eq!(problems(&doc)[0].1, "allowances[0].vat.category N is not a category of bis-billing-3");
+    for name in ["xrechnung", "nlcius"] {
+        let mut doc = example(name);
+        doc["self_billing"] = json!(true);
+        assert_eq!(
+            problems(&doc),
+            [("self_billing".into(), format!("self_billing {name} has no self-billing document"))]
+        );
+    }
     let mut doc = example("bis-billing-3");
     doc["buyer"]["tax_registration_id"] = json!("1");
     assert_eq!(paths(&doc), ["buyer.tax_registration_id"], "the seller's only (BT-32)");
@@ -846,7 +856,7 @@ fn a_field_of_another_specification_is_refused_by_its_name() {
     doc["specification"] = json!("pint-sg");
     let (path, message) = problems(&doc).remove(0);
     assert_eq!(path, "specification");
-    assert!(message.contains("must be one of pint-ae, bis-billing-3"), "{message}");
+    assert!(message.contains("must be one of pint-ae, bis-billing-3, xrechnung, nlcius"), "{message}");
 }
 
 /// The schema's description of the field at `path`.
@@ -902,6 +912,9 @@ fn reasons_without_vat_go_into_the_breakdown() {
         let words = json!({ "category": category, "exemption_reason": "Steuerfrei" });
         assert_eq!(reason(&with(&[json!({ "category": category }), words])), own("", "Steuerfrei"));
     }
+    let mut dutch = example("nlcius");
+    dutch["lines"][0]["vat"] = json!({ "category": "AE" });
+    assert_eq!(reason(&dutch), own("", "Reverse charge"), "NLCIUS recommends no codes (BR-NL-35)");
     // Given with one line, it is the reason of all; two different ones do not fit into one breakdown.
     let exempt = json!({ "category": "E", "exemption_reason_code": "VATEX-EU-132-1I" });
     let silent = json!({ "category": "E" });
@@ -938,6 +951,90 @@ fn a_negative_invoice_is_the_invoice_turned_around() {
         };
         assert_eq!(all(&back), all(&there).map(|x| -x), "{quantity} x {price}");
     }
+}
+
+/// What XRechnung asks for is said at the field and in English, all of it at once, before its own rules say it in
+/// German.
+#[test]
+fn what_xrechnung_requires_is_said_at_the_field() {
+    let good = example("xrechnung");
+    assert_eq!(problems(&good), []);
+    let mut bare = good.clone();
+    for (parent, field) in [("", "buyer_reference"), ("", "payment_means"), ("seller", "contact"), ("seller", "vat_id")]
+    {
+        remove(&mut bare, parent, field);
+    }
+    for party in ["seller", "buyer"] {
+        bare[party]["address"] = json!({ "country": "DE" });
+    }
+    bare["delivery"] = json!({ "address": { "country": "DE" } });
+    let found = problems(&bare);
+    let expected = [
+        ("buyer_reference", "BR-DE-15"),
+        ("seller.contact", "BR-DE-2"),
+        ("seller.vat_id", "BR-DE-16"),
+        ("seller.address.city", "BR-DE-3"),
+        ("seller.address.postal_code", "BR-DE-4"),
+        ("buyer.address.city", "BR-DE-8"),
+        ("buyer.address.postal_code", "BR-DE-9"),
+        ("delivery.address.city", "BR-DE-10"),
+        ("delivery.address.postal_code", "BR-DE-11"),
+        ("payment_means", "BR-DE-1"),
+    ];
+    assert_eq!(found.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), expected.map(|(p, _)| p));
+    for ((_, message), (_, rule)) in found.iter().zip(expected) {
+        assert!(message.contains(&format!("({rule})")), "{message}");
+    }
+    let account = json!({ "id": "DE75512108001245126199" });
+    let card = json!({ "number": "1234", "network": "VISA" });
+    let mandate = json!({ "id": "MD-1" });
+    let discount = |terms: &str| json!({ "payment_terms": terms });
+    let file = json!({ "id": "A", "filename": "a.csv", "mime_code": "text/csv", "content": "ZGF0ZQo=" });
+    for (change, expected) in [
+        (json!({ "payment_means": [{ "code": "58" }] }), vec!["payment_means[0].account"]),
+        (
+            json!({ "payment_means": [{ "code": "30", "account": account, "card": card }] }),
+            vec!["payment_means[0].card"],
+        ),
+        (
+            json!({ "payment_means": [{ "code": "48", "account": account }] }),
+            vec!["payment_means[0].account", "payment_means[0].card"],
+        ),
+        (
+            json!({ "payment_means": [{ "code": "59", "mandate": mandate }] }),
+            vec!["payment_means[0].mandate.creditor_id", "payment_means[0].mandate.payer_account"],
+        ),
+        // (Neither rule speaks of other ways to pay.)
+        (json!({ "payment_means": [{ "code": "10" }] }), vec![]),
+        (json!({ "seller": { "contact": { "name": "A" } } }), vec!["seller.contact.telephone", "seller.contact.email"]),
+        (discount("#SKONTO#TAGE=14#PROZENT=2.00#BASISBETRAG=-357.93#\n30 days"), vec![]),
+        (discount("30 days, 2 % within 14"), vec![]),
+        (discount("#SKONTO#TAGE=14#PROZENT=2#"), vec!["payment_terms"]),
+        (discount("30 days\n #SKONTO#TAGE=x#PROZENT=2.00#"), vec!["payment_terms"]),
+        (discount("#Skonto#TAGE=14#PROZENT=2.00#"), vec!["payment_terms"]),
+        (json!({ "attachments": [file, file] }), vec!["attachments[1].filename"]),
+        (json!({ "attachments": [{ "id": "B", "uri": "seller.example/b.pdf" }] }), vec!["attachments[0].uri"]),
+        (json!({ "attachments": [{ "id": "B", "uri": "https://seller.example/b.pdf" }] }), vec![]),
+    ] {
+        let mut doc = good.clone();
+        for (field, value) in change.as_object().unwrap() {
+            match value.as_object() {
+                Some(inner) => inner.iter().for_each(|(k, v)| doc[field][k] = v.clone()),
+                None => doc[field] = value.clone(),
+            }
+        }
+        assert_eq!(paths(&doc), expected, "{change}");
+    }
+    // A cash discount ends with its line break, which reading the text took away (BR-DE-18).
+    let mut indented = good.clone();
+    indented["payment_terms"] = json!("30 days\n  #SKONTO#TAGE=14#PROZENT=2.00#");
+    for doc in [&good, &indented] {
+        assert!(prepare(doc).unwrap().xml.contains("PROZENT=2.00#\n</cbc:Note>"));
+    }
+    // A seller outside the scope of VAT has no number to give.
+    let mut free = bare;
+    free["lines"].as_array_mut().unwrap().iter_mut().for_each(|l| l["vat"] = json!({ "category": "O" }));
+    assert!(!paths(&free).contains(&"seller.vat_id".to_string()));
 }
 
 /// What UBL carries at another place, or not at all, for a credit note, a direct debit and a mere reference.
@@ -1167,7 +1264,7 @@ fn the_schema_the_model_and_the_guide_agree() {
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/json-document.schema.json"))
             .unwrap();
     assert_eq!(published, json_doc::SCHEMA, "docs/json-document.schema.json is a copy of the served schema");
-    for name in ["standard-invoice", "credit-note", "foreign-currency", "bis-billing-3"] {
+    for name in ["standard-invoice", "credit-note", "foreign-currency", "bis-billing-3", "xrechnung", "nlcius"] {
         let text =
             std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/json/{name}.json")))
                 .unwrap();

@@ -6,7 +6,7 @@ info:
   description: |
     The HTTP API of Fiscenvo-ASP, the software of an e-invoicing service provider. Client software submits invoices and
     credit notes: UBL 2.1 of any `Specification` that the service exchanges, or a JSON document from which it writes one of
-    PINT AE or BIS Billing 3.0. The service validates them, sends them over Peppol, gives the tax
+    PINT AE, BIS Billing 3.0, XRechnung or NLCIUS. The service validates them, sends them over Peppol, gives the tax
     authority what the country asks for (in the UAE a report of each document to the FTA), and receives documents for the
     client's Peppol participants.
     Partners (ERP and accounting vendors) manage their client companies under `/v1/partner`. A sandbox company runs the
@@ -304,7 +304,7 @@ paths:
         * A refused document is stored as `rejected` and answered `422` with its `errors`. It is kept 30 days for
           troubleshooting; it is no tax record.
         * A JSON document (`application/json`) is read strictly, its amounts and totals are calculated as its
-          `specification` defines them (PINT AE when it names none, or `bis-billing-3`), and the UBL
+          `specification` defines them (PINT AE when it names none; `bis-billing-3`, `xrechnung` or `nlcius`), and the UBL
           written from it goes through the same steps. One that cannot become UBL, or not one that this service exchanges,
           is `422 invalid_document` and nothing is stored. Its stored errors also name the JSON field (`path`).
           The body and the UBL written from it are each limited to `MAX_DOCUMENT_BYTES`.

@@ -1,0 +1,41 @@
+{
+  "specification": "nlcius",
+  "kind": "invoice",
+  "number": "F2026-3305",
+  "issue_date": "2026-12-15",
+  "due_date": "2027-01-14",
+  "currency": "EUR",
+  "order_reference": "4500123456",
+  "seller": {
+    "name": "Polderbouw B.V.",
+    "endpoint": "0106:12345678",
+    "vat_id": "NL123456789B01",
+    "legal_registration": { "id": "12345678", "scheme": "0106" },
+    "address": { "street": "Dijkweg 8", "city": "Lelystad", "postal_code": "8242 AB", "country": "NL" }
+  },
+  "buyer": {
+    "name": "Gemeente Voorbeeld",
+    "endpoint": "0190:00000001234567890123",
+    "legal_registration": { "id": "00000001234567890123", "scheme": "0190" },
+    "address": { "street": "Raadhuisplein 1", "city": "Voorbeeld", "postal_code": "1234 AB", "country": "NL" }
+  },
+  "payment_means": [{ "code": "58", "account": { "id": "NL91ABNA0417164300" } }],
+  "lines": [
+    {
+      "quantity": "160",
+      "unit_code": "MTK",
+      "price": "41.75",
+      "order_line_reference": "10",
+      "item": { "name": "Bestrating vervangen" },
+      "vat": { "category": "S", "rate": "21" }
+    },
+    {
+      "quantity": "1",
+      "unit_code": "C62",
+      "price": "1250",
+      "order_line_reference": "20",
+      "item": { "name": "Grondwerk door onderaannemer" },
+      "vat": { "category": "S", "rate": "21" }
+    }
+  ]
+}

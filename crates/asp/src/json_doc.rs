@@ -289,7 +289,8 @@ mod tests {
 
     const EXAMPLES: &[&str] = &["standard-invoice", "credit-note", "foreign-currency"];
     /// Of the other specifications: their official rules judge them in tests/official_rules.rs.
-    const EN16931: &[&str] = &["bis-billing-3", "bis-credit-note", "bis-self-billing", "bis-intra-community"];
+    const EN16931: &[&str] =
+        &["bis-billing-3", "bis-credit-note", "bis-self-billing", "bis-intra-community", "xrechnung", "nlcius"];
 
     fn dir() -> std::path::PathBuf {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/json")

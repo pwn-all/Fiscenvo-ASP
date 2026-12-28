@@ -252,8 +252,8 @@ fn bool_or_null<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     Ok(Option::<bool>::deserialize(d)?.unwrap_or(false))
 }
 
-/// The specifications this model can say, by their names (`spec`): PINT AE, and EN 16931 as BIS Billing 3.0.
-pub const SPECIFICATIONS: [&str; 2] = ["pint-ae", "bis-billing-3"];
+/// The specifications this model can say, by their names (`spec`): PINT AE, and EN 16931 in three of its uses.
+pub const SPECIFICATIONS: [&str; 4] = ["pint-ae", "bis-billing-3", "xrechnung", "nlcius"];
 
 fn pint_ae() -> &'static Spec {
     &spec::PINT_AE

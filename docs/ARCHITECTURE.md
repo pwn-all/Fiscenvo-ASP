@@ -357,7 +357,7 @@ the cases the current release refuses for ibr-co-14).
 ## JSON documents
 
 Clients without a UBL writer send a JSON model of the invoice or credit note (`crates/asp/src/json_doc`,
-docs/JSON-INVOICES.md): of PINT AE, or of EN 16931 as BIS Billing 3.0, which `specification` names. It
+docs/JSON-INVOICES.md): of PINT AE, or of EN 16931 as BIS Billing 3.0, XRechnung or NLCIUS, which `specification` names. It
 is a front end to the existing pipeline, not a second one:
 
 1. **Read** (`json_doc::model`): serde structs with `deny_unknown_fields`; duplicate keys refused (serde); text
@@ -365,7 +365,7 @@ is a front end to the existing pipeline, not a second one:
    a float, at most 28 significant digits; dates and times in their lexical forms. `serde_path_to_error` gives the
    path of the first error. Field combinations the schema cannot express are checked next (`json_doc::check`). The model
    is one for all specifications: a field that the document's does not have is refused by its name, and what sets
-   EN 16931 apart is in one place (`json_doc::en16931`).
+   EN 16931 and XRechnung apart is in one place (`json_doc::en16931`).
 2. **Calculate** (`json_doc::calc`): line net amounts, allowances and charges, the VAT breakdown and the totals as
    PINT AE 4.1 and 4.3 and BIS Billing 3.0 chapter 10 define them, in checked `Decimal`. PINT AE rounds half up as its
    rules' XPath `round()`, EN 16931 half away from zero: a negative invoice has to take back what the invoice asked for. One

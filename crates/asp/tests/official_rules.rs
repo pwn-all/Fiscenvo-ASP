@@ -492,7 +492,7 @@ fn json_documents_pass_the_schema_and_every_release_of_their_rules() {
             }
         }
     }
-    assert!(documents.len() >= 4);
+    assert!(documents.len() >= 6);
     for seed in 0..900u64 {
         let spec = specs[seed as usize % specs.len()];
         documents.push((format!("seed-{seed}"), european(&mut Rng::new(seed), spec.name)));
@@ -548,7 +548,8 @@ fn json_documents_pass_the_schema_and_every_release_of_their_rules() {
 #[ignore = "downloads the official rules; run explicitly"]
 async fn json_documents_are_exchanged_under_the_official_rules() {
     let _ = RULES.set(std::sync::Arc::new(tokio::task::spawn_blocking(loaded).await.unwrap()));
-    let examples = ["bis-billing-3", "bis-credit-note", "bis-self-billing", "bis-intra-community"].map(json_example);
+    let bis = ["bis-billing-3", "bis-credit-note", "bis-self-billing", "bis-intra-community"];
+    let examples: Vec<Value> = bis.into_iter().chain(["xrechnung", "nlcius"]).map(json_example).collect();
     let text = |v: &Value| v.as_str().unwrap().to_string();
     let parties: BTreeMap<String, String> = examples
         .iter()

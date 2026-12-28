@@ -6,7 +6,7 @@ settings are in [CONFIGURATION.md](CONFIGURATION.md#country), the way through th
 
 Everywhere: OpenPeppol membership, a service provider agreement with the country's Peppol authority, the OpenPeppol testbed (docs/TESTBED.md), production certificates, ISO/IEC 27001 or a recognised equivalent (from 2027-01-01 before the first production certificate, for everyone by 2027-10-01), and a checked record of every company you serve, checked again every year (docs/OPERATIONS.md, "Who your end users are").
 
-Documents come in as UBL; those of `pint-ae` and `bis-billing-3` also as JSON
+Documents come in as UBL; those of `pint-ae`, `bis-billing-3`, `xrechnung` and `nlcius` also as JSON
 ([JSON-INVOICES.md](JSON-INVOICES.md)).
 
 ## United Arab Emirates (`AE`)

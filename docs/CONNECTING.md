@@ -117,7 +117,7 @@ the system, export) are reported to the FTA only, and the document becomes `deli
 
 **Without a UBL writer**, send our JSON document instead (`Content-Type: application/json`, same calls, same
 answers): we calculate the amounts and totals and write the UBL, which is what is sent, reported and kept. It is PINT AE;
-`"specification": "bis-billing-3"` makes it one of BIS Billing 3.0, where the operator exchanges that.
+`"specification": "bis-billing-3"`, `"xrechnung"` or `"nlcius"` makes it one of those, where the operator exchanges them.
 Errors name the JSON field (`lines[2].vat.category`). Step by step, every field, the calculation and examples:
 [JSON-INVOICES.md](JSON-INVOICES.md).
 

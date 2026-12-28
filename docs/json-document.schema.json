@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://fiscenvo-asp/schemas/json-document-1.json",
   "title": "Fiscenvo-ASP JSON document (invoice or credit note)",
-  "description": "POST /v1/documents and POST /v1/validate with Content-Type: application/json. The document names its specification: PINT AE when it names none, or EN 16931 as Peppol BIS Billing 3.0. A field that is marked as the other's is refused. Unknown fields, duplicate keys and blank strings are refused too. IBT-005 of PINT AE is BT-5 of EN 16931, and so on. Amounts are decimal strings or JSON numbers in plain notation; they are never read through a float. See docs/JSON-INVOICES.md.",
+  "description": "POST /v1/documents and POST /v1/validate with Content-Type: application/json. The document names its specification: PINT AE when it names none, or one of EN 16931 (Peppol BIS Billing 3.0, XRechnung, NLCIUS). A field that is marked as the other's is refused. Unknown fields, duplicate keys and blank strings are refused too. IBT-005 of PINT AE is BT-5 of EN 16931, and so on. Amounts are decimal strings or JSON numbers in plain notation; they are never read through a float. See docs/JSON-INVOICES.md.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -18,10 +18,12 @@
     "specification": {
       "enum": [
         "pint-ae",
-        "bis-billing-3"
+        "bis-billing-3",
+        "xrechnung",
+        "nlcius"
       ],
       "default": "pint-ae",
-      "description": "What the document is written in: PINT AE (the UAE), or Peppol BIS Billing 3.0, a use of EN 16931. The service has to exchange it."
+      "description": "What the document is written in: PINT AE (the UAE), Peppol BIS Billing 3.0, XRechnung (Germany) or NLCIUS (the Netherlands), the last three being uses of EN 16931. The service has to exchange it."
     },
     "kind": {
       "enum": [
@@ -122,7 +124,7 @@
     },
     "buyer_reference": {
       "$ref": "#/$defs/text",
-      "description": "IBT-010. EN 16931 wants it or order_reference."
+      "description": "IBT-010. EN 16931 wants it or order_reference; XRechnung wants it: for a public buyer its Leitweg-ID."
     },
     "accounting_cost": {
       "$ref": "#/$defs/text",
@@ -552,11 +554,11 @@
         },
         "city": {
           "$ref": "#/$defs/text",
-          "description": "IBT-037. PINT AE requires it for the seller and buyer."
+          "description": "IBT-037. PINT AE and XRechnung require it for the seller and buyer."
         },
         "postal_code": {
           "$ref": "#/$defs/text",
-          "description": "IBT-038."
+          "description": "IBT-038. XRechnung requires it for the seller and buyer."
         },
         "subdivision": {
           "$ref": "#/$defs/text",
@@ -667,7 +669,7 @@
               "description": "IBT-043."
             }
           },
-          "description": "IBG-06 / IBG-09; at least one of its fields."
+          "description": "IBG-06 / IBG-09; at least one of its fields. XRechnung requires the seller's with all three."
         }
       }
     },
