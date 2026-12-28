@@ -934,7 +934,7 @@ can be asked for too.
 | Level | From | To | Within | Of all messages |
 | ----- | ---- | -- | ------ | --------------- |
 | `mls-sent` | a received document's AS4 timestamp | that of our status message (MLS) about it, when it went out for the **first** time | 20 min | 99.5 % |
-| `mls-received` | our AS4 timestamp of a document or report, when it went out for the **first** time | the arrival of the status message of its receiver or of corner 5 | 25 min | 99.5 % |
+| `mls-received` | our AS4 timestamp of a document or report, from the **first** attempt that may have arrived | the arrival of the status message of its receiver or of corner 5 | 25 min | 99.5 % |
 | `receipt` | the last byte of a received document | our receipt | 2 s | all |
 | `client-told` | our first attempt to send a document that then has no receipt | its client is told ([API.md](API.md#a-document-that-is-delayed)) | 10 min | all |
 | `ae-mls-sent`, `ae-mls-received` | as above, UAE | the arrival of the status message, ours and theirs | 10 min | all |
@@ -945,10 +945,10 @@ can be asked for too.
 The first two are the service levels MLS-1 and MLS-2 of the Peppol Network Policy 1.0.0 (4.3), for documents and reports below 10 MB,
 each by its own size, and are judged monthly. M2 is "the first sending attempt" (Service Provider Operational Guideline on MLS 1.0.0,
 5.4), so that a sender whose access point is down does not count against you. Nothing has gone out, though, as long as that access
-point has no address for status messages, or a certificate of yours has expired. M1 is the first transmission as well: where only its
-receipt was lost the receiver counts from there (7.1), and a repeat starts no new clock. A receiver whose access point was away for hours is
-therefore in the list of `mls-received`, with the first attempt under `from`. What had failed for good and you send again with
-`document-retry` is another transmission, with a clock of its own.
+point has no address for status messages, or a certificate of yours has expired. M1 is in the message that the receiver has got (7.2). That
+is the first one that may have arrived: where only its receipt was lost a repeat starts no new clock, and an attempt that found no
+connection starts none. (Where a proxy in front of an access point that is down took the message, nobody can tell, and `mls-received`
+counts from there.) What had failed for good and you send again with `document-retry` is another transmission, with a clock of its own.
 
 The next two are from the Peppol Service Level Requirements 1.0.1 (6 and 7). Then those of the authorities: the UAE's requirements
 2025.06.10 (annexure, 1 to 4), Oman's (annex A), and the times of Slovakia's testbed (solution architecture 1.2.2, appendix C), as its

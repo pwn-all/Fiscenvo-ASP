@@ -213,7 +213,7 @@ pub async fn queue(db: &PgPool, fta_deadline: std::time::Duration, mls_deadline:
                        AND coalesce(sent_at, created_at) < now() - make_interval(secs => $2)
                     UNION
                     SELECT id FROM documents
-                     WHERE fta_state = 'reported' AND NOT sandbox
+                     WHERE fta_state = 'reported' AND NOT sandbox AND NOT (direction = 'outbound' AND state = 'rejected')
                        AND coalesce(tdd_withdraw_sent_at, tdd_sent_at, created_at)
                            < now() - make_interval(secs => $2)
                     UNION

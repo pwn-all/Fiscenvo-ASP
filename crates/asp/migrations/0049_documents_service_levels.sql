@@ -1,7 +1,8 @@
 -- What the service levels of a month are measured from (asp::levels), kept with the document by the statements that
 -- change it anyway. NULL in what an older release stored or did: that is not measured.
 -- as4_timestamp: when the document was sent, by its sender's clock (AS4 MessageInfo/Timestamp); of a document of ours
---   when it went out for the first time. A repeat does not change it, a new sending by the operator has its own.
+--   when it went out for the first time and may have arrived. A repeat does not change it, a new sending by the
+--   operator has its own.
 -- envelope_bytes: its SBDH envelope, uncompressed; of a document of ours its own size until it is sent. Also how much
 --   room it takes in a service that has it in hand (asp::AppState::size_of). Set by whoever stores a document, never
 --   filled in later: NULL says that an older release has stored it.

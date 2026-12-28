@@ -597,6 +597,41 @@ async fn an_answer_counts_from_the_first_transmission_until_the_operator_sends_a
     assert_eq!(anew, 2);
 }
 
+/// "M1 ... is part of the AS4 message received by C3" (7.2): an attempt that finds nobody there starts no clock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attempt_that_reaches_nobody_starts_no_clock() {
+    // The ports of the buyer's access point and of corner 5, taken, but nobody listens yet.
+    let closed = || {
+        let s = tokio::net::TcpSocket::new_v4().unwrap();
+        s.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        s
+    };
+    let (buyers, c5) = (closed(), closed());
+    let elsewhere = |c: &mut fiscenvo_asp::config::Config| {
+        let fiscenvo_asp::config::Directory::Static { path } = &c.directory else { unreachable!() };
+        let mut known: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        for (who, port) in [(BUYER, &buyers), ("0242:000773", &c5)] {
+            known[who]["url"] = json!(format!("http://{}/as4", port.local_addr().unwrap()));
+        }
+        std::fs::write(path, known.to_string()).unwrap();
+    };
+    let env = need_db!(setup_with("lv_nobody", elsewhere).await);
+    let ((_, a), _) = env.seller_and_buyer().await;
+    submitted(&env, &a, 1).await;
+    let in_vain = "SELECT count(*) FROM jobs WHERE kind IN ('send', 'report') AND last_error LIKE '%AS4 POST%'";
+    env.until("tried in vain", async || env.count(in_vain).await == 2).await;
+    let begun = "SELECT count(*) FROM documents d JOIN tdd_attempts r ON r.document_id = d.id
+                  WHERE d.send_tried_at IS NOT NULL AND r.dispatched_at IS NOT NULL";
+    assert_eq!(env.count(&format!("{begun} AND d.as4_timestamp IS NULL AND r.as4_timestamp IS NULL")).await, 1);
+
+    serve(buyers.listen(64).unwrap(), fiscenvo_asp::ap::as4_router(env.st.clone()));
+    serve(c5.listen(64).unwrap(), env.c5.clone().router());
+    exec(&env.st.db, "UPDATE jobs SET run_at = now() WHERE done_at IS NULL").await;
+    let there = format!("{begun} AND d.receipt IS NOT NULL AND r.receipt IS NOT NULL");
+    env.until("there", async || env.count(&there).await == 1).await;
+    assert_eq!(env.count(&format!("{there} AND least(d.as4_timestamp, r.as4_timestamp) > d.send_tried_at")).await, 1);
+}
+
 /// Peppol allows two seconds from the last byte to our receipt. What takes longer is counted and kept with the document.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_receipt_that_takes_longer_than_two_seconds_is_a_breach() {

@@ -441,7 +441,8 @@ async fn given_up(st: &AppState) -> Result<Part, String> {
     Ok(Part { name: "given_up", needs_somebody: !rows.is_empty(), says, rows, columns })
 }
 
-/// What `asp_fta_reports_overdue` and `asp_mls_overdue` count, by what it is and who has to answer.
+/// What `asp_fta_reports_overdue` and `asp_mls_overdue` count, by what it is and who has to answer. (Not the report of a
+/// document whose correction has taken its place: the correction's stands for both.)
 async fn overdue(st: &AppState) -> Result<Part, String> {
     let c = &st.cfg.cluster;
     let rows: Vec<Value> = sqlx::query_scalar(concat!(
@@ -459,7 +460,7 @@ async fn overdue(st: &AppState) -> Result<Part, String> {
            UNION ALL
            SELECT id, 'report not answered', CASE direction WHEN 'outbound' THEN sender ELSE receiver END, NULL,
                   coalesce(tdd_withdraw_sent_at, tdd_sent_at, created_at), $2
-             FROM documents WHERE fta_state = 'reported' AND NOT sandbox
+             FROM documents WHERE fta_state = 'reported' AND NOT sandbox AND NOT (direction = 'outbound' AND state = 'rejected')
            UNION ALL
            SELECT id, 'document not answered', NULL, peer_ap, coalesce(sent_at, created_at), $2
              FROM documents
@@ -1027,8 +1028,8 @@ async fn given_up_since(st: &AppState, since: OffsetDateTime, of: Option<&str>) 
     .map_err(text)
 }
 
-/// The reports that corner 5 should have answered `by` then, and has not. An Omani one is never sent again without an
-/// answer.
+/// The reports that corner 5 should have answered `by` then, and has not ([`overdue`]). An Omani one is never sent again
+/// without an answer.
 async fn unanswered_reports(st: &AppState, by: OffsetDateTime) -> Result<Vec<Candidate>, String> {
     sqlx::query_as(
         "SELECT id, CASE WHEN mls_rejected THEN 'report_withdraw' ELSE 'report' END AS what,
@@ -1037,7 +1038,7 @@ async fn unanswered_reports(st: &AppState, by: OffsetDateTime) -> Result<Vec<Can
                      THEN 'the OTA has to repeat its answer: its architecture forbids a second report without one'
                      WHEN mls_rejected AND tdd_withdraw_receipt IS NULL THEN 'its withdrawal is still to go out' END AS left_out
            FROM documents
-          WHERE fta_state = 'reported' AND NOT sandbox
+          WHERE fta_state = 'reported' AND NOT sandbox AND NOT (direction = 'outbound' AND state = 'rejected')
             AND coalesce(tdd_withdraw_sent_at, tdd_sent_at, created_at) < $2 - make_interval(secs => $1)
           ORDER BY id",
     )

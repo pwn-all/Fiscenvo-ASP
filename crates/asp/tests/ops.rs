@@ -340,7 +340,8 @@ async fn status_watches_the_workers_the_certificates_and_the_end_users_too() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_is_overdue_is_what_the_gauges_count_by_who_has_to_answer() {
     let w = need_db!(world("ops_overdue").await);
-    // Each of them late, not late yet, and of a sandbox account.
+    // Each of them late, not late yet, and of a sandbox account. (The one that is `rejected` has been corrected: nobody
+    // waits for the answer to its report.)
     let insert = "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, sender, receiver, doctype, process,
                                 request_sha256, payload, sbdh_instance_id, retain_until, peer_ap, sandbox, created_at, updated_at,
                                 sent_at, tdd_sent_at, tdd_withdraw_requested_at, positive_mls_expected, mls_required)
@@ -352,6 +353,7 @@ async fn what_is_overdue_is_what_the_gauges_count_by_who_has_to_answer() {
                         ('inbound',  'received',  'pending',  '0192:2', '0235:1', false, false),
                         ('outbound', 'failed',    'pending',  '0235:1', '0235:2', true,  false),
                         ('outbound', 'delivered', 'reported', '0248:1', '0192:2', false, false),
+                        ('outbound', 'rejected',  'reported', '0245:1', '0245:2', false, false),
                         ('outbound', 'sent',      'accepted', '0235:1', '0235:2', false, true),
                         ('outbound', 'sent',      'accepted', '0248:1', '0248:2', false, true),
                         ('outbound', 'sent',      'accepted', '0235:1', '0192:2', false, true),
@@ -382,6 +384,8 @@ async fn what_is_overdue_is_what_the_gauges_count_by_who_has_to_answer() {
     let minutes = |m: u64| Duration::from_secs(60 * m);
     let gauges = metrics::queue(&w.env.st.db, minutes(15), minutes(10)).await.unwrap();
     assert_eq!((gauges.fta_overdue, gauges.mls_overdue), (5, 4), "as many as the rows say");
+    let unanswered = ask(&w.env, "document-retry", &["--reports-unanswered"]).await;
+    assert_eq!(crate::all(&unanswered, "documents"), ["1"], "{unanswered:#}");
 }
 
 /// Whatever somebody quotes from their side, also before anybody has answered.
