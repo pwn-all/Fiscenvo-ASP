@@ -629,8 +629,12 @@ async fn valid(client: &Client<'_>, job: &Job, summary: &Value) -> Result<Outcom
         return Err(Trouble::Retry("MyInvois validated the document without its link or time".into()));
     };
     let link = format!("{}/{uuid}/share/{long}", client.connection.portal);
-    let (old, report_only): (Vec<u8>, bool) =
-        sqlx::query_as("SELECT payload, report_only FROM documents WHERE id = $1").bind(id).fetch_one(&st.db).await?;
+    let (old, bytes, report_only): (Vec<u8>, Option<i32>, bool) =
+        sqlx::query_as("SELECT payload, envelope_bytes, report_only FROM documents WHERE id = $1")
+            .bind(id)
+            .fetch_one(&st.db)
+            .await?;
+    let Some(_room) = st.room(bytes) else { return Ok(crate::jobs::no_room()) };
     let blob = format!("doc:{id}:payload");
     let payload = st.blobs.get_string(&st.vault, &blob, &old).await.map_err(|e| Trouble::Retry(e.to_string()))?;
     let payload = document::enrich(&payload, uuid, &link, at).map_err(Trouble::Fail)?;

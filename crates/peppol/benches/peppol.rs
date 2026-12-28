@@ -121,7 +121,7 @@ fn benches(c: &mut Criterion) {
                 as4::build_user_message(&sender, &receiver.cert, &meta(&h), sbd.as_bytes(), "bench.test").unwrap()
             })
         });
-        let limits = Limits { max_payload: 20 * 1024 * 1024, max_ratio: 1000 };
+        let limits = Limits { max_payload: 20 * 1024 * 1024, ..Limits::default() };
         g.bench_function("as4_receive_verify_decrypt", |b| {
             b.iter(|| as4::receive(&sent.content_type, &sent.body, &receiver, &|_| Ok(()), limits).unwrap())
         });

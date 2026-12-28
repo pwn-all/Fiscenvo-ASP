@@ -743,7 +743,7 @@ left out in a month without such a message.
 
 `asp_as4_receipts_late_total` (alert `AspReceiptsLate`) tells of a receipt that took longer than 2 s while there is still something to
 be done about it: look at the time to the database and the object store, and at the processors of `asp-ap`; documents of tens of
-megabytes take that long by themselves.
+megabytes take that long by themselves ([DEPLOYMENT.md](DEPLOYMENT.md#what-peppol-asks-for)).
 
 ## Incidents
 

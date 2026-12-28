@@ -527,8 +527,13 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
 }
 
 async fn build_tdd(st: &AppState, id: Uuid, d: &Doc) -> Result<(), Outcome> {
-    let (column,): (Vec<u8>,) =
-        sqlx::query_as("SELECT payload FROM documents WHERE id = $1").bind(id).fetch_one(&st.db).await.map_err(db)?;
+    let (column, bytes): (Vec<u8>, Option<i32>) =
+        sqlx::query_as("SELECT payload, envelope_bytes FROM documents WHERE id = $1")
+            .bind(id)
+            .fetch_one(&st.db)
+            .await
+            .map_err(db)?;
+    let _room = st.room(bytes).ok_or_else(crate::jobs::no_room)?;
     let payload = st.blobs.get_string(&st.vault, &format!("doc:{id}:payload"), &column).await.map_err(|e| match e {
         crate::blob::BlobError::Unavailable(m) => Outcome::Retry(m),
         crate::blob::BlobError::Corrupt(m) => Outcome::Fail(m),

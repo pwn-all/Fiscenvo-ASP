@@ -140,6 +140,7 @@ type ExportRow = (
     Option<Vec<u8>>,
     Option<Vec<u8>>,
     Option<String>,
+    Option<i32>,
 );
 
 /// Loads and decrypts all immutable TDD attempts (S, F, R, W) for `id` in chronological order.
@@ -242,7 +243,7 @@ async fn write_lines(
         // One document per query, after the last one sent: the connection goes back to the pool at once.
         let row: Option<ExportRow> = sqlx::query_as(
             "SELECT id, direction, state, fta_state, number, sender, receiver, payload, tdd, receipt, created_at,
-                    tdd_receipt, tdd_withdraw, tdd_withdraw_receipt, pint_version
+                    tdd_receipt, tdd_withdraw, tdd_withdraw_receipt, pint_version, envelope_bytes
                FROM documents
               WHERE client_id = $1 AND created_at >= $2 AND created_at < $3
                 AND ($4::timestamptz IS NULL OR (created_at, id) > ($4, $5))
@@ -272,11 +273,13 @@ async fn write_lines(
             tdd_withdraw,
             tdd_withdraw_receipt,
             pint,
+            bytes,
         )) = row
         else {
             return Ok(());
         };
         after = Some((created, id));
+        let _room = st.wait_for_room(bytes).await;
         let open = async |field: &str, s: Option<Vec<u8>>| match s {
             Some(s) => {
                 st.blobs.get(&st.vault, &format!("doc:{id}:{field}"), &s).await.map(Some).map_err(|e| e.to_string())

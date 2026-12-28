@@ -1515,8 +1515,8 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
         && corner5::of(&sender).is_some_and(|a| a.country != "SK" && a.has(&receiver))
         && st.cfg.mls_type.eq_ignore_ascii_case("ALWAYS_SEND");
     let inserted = sqlx::query(
-        "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, number, doc_uuid, issue_date, sender, receiver, doctype, process, idempotency_key, request_sha256, payload, sbdh_instance_id, retain_until, report_only, pint_version, sandbox, positive_mls_expected, sender_country, mls_type, peer_ap)
-         VALUES ($1, $2, 'outbound', 'received', $20, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $21, $22, $23)",
+        "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, number, doc_uuid, issue_date, sender, receiver, doctype, process, idempotency_key, request_sha256, payload, sbdh_instance_id, retain_until, report_only, pint_version, sandbox, positive_mls_expected, sender_country, mls_type, peer_ap, envelope_bytes)
+         VALUES ($1, $2, 'outbound', 'received', $20, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $21, $22, $23, $24)",
     )
     .bind(id)
     .bind(client)
@@ -1545,6 +1545,7 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
     .bind(sender_country)
     .bind(&st.cfg.mls_type)
     .bind(partner.map(|p| p.peer()))
+    .bind(xml.len() as i32)
     .execute(&mut *tx)
     .await;
     if let Err(e) = &inserted

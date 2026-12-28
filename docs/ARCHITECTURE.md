@@ -121,8 +121,11 @@ It implements no cryptographic primitive and no certificate arithmetic; those co
   than `HEADER_READ_TIMEOUT_SECS` ahead, each answer on a kept-alive connection afresh) cut off,
   request bodies in memory at once within `MAX_BODY_BYTES_IN_FLIGHT` per listener (reserved as they arrive, before
   authentication), and as many bytes of answers over 64 KiB waiting for their readers (an account's first answer whatever
-  its size, more of them within a quarter; held until taken: handed to the connection 64 KiB at a time), oversized bodies
-  drained outside the request slots
+  its size, more of them within a quarter; held until taken: handed to the connection 64 KiB at a time); as many bytes of
+  stored documents that a process has in hand to send, report, export or hand out (`AppState::room`; without room a job comes back
+  some seconds later, a reader gets `503`, an export waits), and of received ones from before they are unpacked until they are
+  answered (the next ones wait: a message of one megabyte may unpack to a hundred), documents up to 64 KiB not counted; oversized
+  bodies drained outside the request slots
   and for a bounded time, at most `MAX_CONNECTIONS` connections and
   `MAX_CONNECTIONS_PER_IP` from one address, heads of 64 KiB (`crates/asp/tests/slow_clients.rs`: slowloris, slow
   POST, idle and excess connections on /v1, /as4 and the SMP; `crates/asp/tests/resource_bounds.rs`: bytes in

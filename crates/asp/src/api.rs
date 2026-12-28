@@ -433,20 +433,33 @@ async fn one(State(st): State<AppState>, c: Caller, Path(id): Path<String>) -> A
     Ok(Json(pipeline::view(&st, c.client_id, parse_id(&id)?, true).await?))
 }
 
+/// [`AppState::room`] to read a document.
+fn room(st: &AppState, bytes: Option<i32>) -> ApiResult<tokio::sync::OwnedSemaphorePermit> {
+    st.room(bytes).ok_or_else(|| {
+        crate::metrics::inc(&st.metrics.requests_shed);
+        let why = "too many large documents are being read at once; retry shortly";
+        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", why)
+    })
+}
+
 /// A sealed column of one of the caller's documents, opened.
 async fn sealed_field(st: &AppState, client: Uuid, id: Uuid, field: &str) -> ApiResult<Option<String>> {
     let sql = match field {
-        "payload" => "SELECT payload FROM documents WHERE id = $1 AND client_id = $2",
-        "tdd" => "SELECT tdd FROM documents WHERE id = $1 AND client_id = $2",
-        "tdd_withdraw" => "SELECT tdd_withdraw FROM documents WHERE id = $1 AND client_id = $2",
-        "receipt" => "SELECT receipt FROM documents WHERE id = $1 AND client_id = $2",
-        "tdd_receipt" => "SELECT tdd_receipt FROM documents WHERE id = $1 AND client_id = $2",
-        "tdd_withdraw_receipt" => "SELECT tdd_withdraw_receipt FROM documents WHERE id = $1 AND client_id = $2",
+        "payload" => "SELECT payload, envelope_bytes FROM documents WHERE id = $1 AND client_id = $2",
+        "tdd" => "SELECT tdd, envelope_bytes FROM documents WHERE id = $1 AND client_id = $2",
+        "tdd_withdraw" => "SELECT tdd_withdraw, envelope_bytes FROM documents WHERE id = $1 AND client_id = $2",
+        "receipt" => "SELECT receipt, NULL::integer FROM documents WHERE id = $1 AND client_id = $2",
+        "tdd_receipt" => "SELECT tdd_receipt, NULL::integer FROM documents WHERE id = $1 AND client_id = $2",
+        "tdd_withdraw_receipt" => {
+            "SELECT tdd_withdraw_receipt, NULL::integer FROM documents WHERE id = $1 AND client_id = $2"
+        }
         _ => unreachable!("fixed field list"),
     };
-    let row: Option<(Option<Vec<u8>>,)> = sqlx::query_as(sql).bind(id).bind(client).fetch_optional(&st.db).await?;
-    let (sealed,) = row.ok_or_else(ApiError::not_found)?;
+    let row: Option<(Option<Vec<u8>>, Option<i32>)> =
+        sqlx::query_as(sql).bind(id).bind(client).fetch_optional(&st.db).await?;
+    let (sealed, bytes) = row.ok_or_else(ApiError::not_found)?;
     let Some(sealed) = sealed else { return Ok(None) };
+    let _room = room(st, bytes)?;
     match st.blobs.get_string(&st.vault, &format!("doc:{id}:{field}"), &sealed).await {
         Ok(x) => Ok(Some(x)),
         Err(crate::blob::BlobError::Unavailable(e)) => {
@@ -533,10 +546,12 @@ async fn evidence(
                 Option<String>,
                 Option<Value>,
                 Option<Vec<u8>>,
+                Option<i32>,
             )> = sqlx::query_as(
                 "SELECT as4_message_id, sent_ref_digests, receipt,
                         tdd, tdd_as4_message_id, tdd_ref_digests, tdd_receipt,
-                        tdd_withdraw, tdd_withdraw_as4_message_id, tdd_withdraw_ref_digests, tdd_withdraw_receipt
+                        tdd_withdraw, tdd_withdraw_as4_message_id, tdd_withdraw_ref_digests, tdd_withdraw_receipt,
+                        envelope_bytes
                    FROM documents WHERE id = $1 AND client_id = $2",
             )
             .bind(id)
@@ -555,7 +570,9 @@ async fn evidence(
                 tdd_withdraw_as4_message_id,
                 tdd_withdraw_ref_digests,
                 tdd_withdraw_receipt,
+                bytes,
             ) = row.ok_or_else(ApiError::not_found)?;
+            let _room = room(&st, bytes)?;
             let open = async |field: &str, s: Option<Vec<u8>>| -> ApiResult<Option<String>> {
                 match s {
                     Some(s) => match st.blobs.get(&st.vault, &format!("doc:{id}:{field}"), &s).await {

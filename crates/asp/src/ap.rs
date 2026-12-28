@@ -156,11 +156,15 @@ async fn receive(st: AppState, partner: Option<Arc<Partner>>, ct: String, body: 
     let (our2, partner2) = (our.clone(), partner.clone());
     let st2 = st.clone();
     let rt = tokio::runtime::Handle::current();
-    let limits = Limits { max_payload: st.cfg.max_document_bytes, max_ratio: 1000 };
+    let max_payload = st.cfg.max_document_bytes;
     let started = std::time::Instant::now();
     // Verification and decryption are CPU work; the trust check may fetch a CRL (blocking on the runtime from this
     // blocking thread is allowed).
     let received = tokio::task::spawn_blocking(move || {
+        // A message of one megabyte may unpack to a hundred: they take turns, and have theirs until they are answered.
+        let turn = std::cell::Cell::new(None);
+        let wait = |bytes: usize| turn.set(rt.block_on(st2.wait_to_unpack(bytes)));
+        let limits = Limits { max_payload, max_ratio: 1000, room: &wait };
         let crl_unavailable = std::cell::Cell::new(false);
         // The reason stays in our log; the sender only learns that the certificate is not trusted.
         let trust = |c: &Cert| {
@@ -181,13 +185,14 @@ async fn receive(st: AppState, partner: Option<Arc<Partner>>, ct: String, body: 
             Some(p) => as4::receive_in(&p.pmode, &ct, &body, &our2, &pinned, limits),
             None => as4::receive(&ct, &body, &our2, &trust, limits),
         }
+        .map(|inbound| (inbound, turn.take()))
         .map_err(|r| (r, crl_unavailable.get()))
     })
     .await;
     let from_partner = partner.is_some();
     let result = match received {
         // Read in turns, as it is checked: a large document takes many times its size meanwhile.
-        Ok(Ok(mut inbound)) => {
+        Ok(Ok((mut inbound, turn))) => {
             let read = move || {
                 let sbd = std::mem::take(&mut inbound.sbd);
                 let parsed = std::str::from_utf8(&sbd)
@@ -196,7 +201,7 @@ async fn receive(st: AppState, partner: Option<Arc<Partner>>, ct: String, body: 
                         true => edelivery::unwrap(&inbound.meta, sbd),
                         false => sbdh::parse(sbd).map_err(|e| e.0),
                     });
-                (inbound, sbd.len(), parsed)
+                (inbound, sbd.len(), parsed, turn)
             };
             st.compute(read).await.map(Ok)
         }
@@ -213,7 +218,7 @@ async fn receive(st: AppState, partner: Option<Arc<Partner>>, ct: String, body: 
     if second && authenticated {
         crate::metrics::inc(&st.metrics.as4_inbound_second);
     }
-    let (inbound, bytes, parsed) = match result {
+    let (inbound, bytes, parsed, _turn) = match result {
         Ok(Ok(v)) => v,
         Ok(Err((_, true))) => return unavailable("certificate revocation status"),
         Ok(Err((r, false))) if partner.is_some() && !r.authenticated => return not_a_partner(&st, r.error).await,

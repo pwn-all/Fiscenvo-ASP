@@ -58,6 +58,7 @@ spec:
             - { name: SMP_CERT_PATH, value: /run/secrets/asp/smp/tls.crt }
             - { name: SMP_KEY_PATH, value: /run/secrets/asp/smp/tls.key }
             - { name: SMP_ADDR, value: "0.0.0.0:8082" }
+            - { name: HEADER_READ_TIMEOUT_SECS, value: "20" }
           ports:
             - { name: smp, containerPort: 8082 }
             - { name: ops, containerPort: 9090 }

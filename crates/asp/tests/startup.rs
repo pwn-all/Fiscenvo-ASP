@@ -405,6 +405,37 @@ async fn serve_answers_until_sigterm_then_drains_and_exits_cleanly() {
     assert!(log.contains("listening") && log.contains("\"stopped\""), "{log}");
     assert!(log.contains("PEPPOL_AP_SECOND_CERT_PATH is used"), "docs/OPERATIONS.md waits for it: {log}");
     assert!(http.get(format!("http://{api}/healthz")).send().await.is_err(), "the listener is closed");
+    assert!(!log.contains("Peppol asks for"), "the test stage may have any limits: {log}");
+}
+
+/// Peppol asks a provider to keep a silent connection for 120 seconds and to take documents of 100 MB.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_says_at_its_start_which_settings_are_below_what_peppol_asks_for() {
+    let Some(db) = schema_url("st_below").await else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let f = Files::new();
+    let mut env = production(&f, &db);
+    env.extend(database(&db).into_iter().skip(1));
+    let ports = ["API_ADDR", "AP_ADDR", "OPS_ADDR"].map(|a| (a, format!("127.0.0.1:{}", common::free_port())));
+    let ops = ports[2].1.clone();
+    env.extend(ports);
+    let mut child = cmd(&env, &["serve"]).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    let http = reqwest::Client::new();
+    for _ in 0..200 {
+        if http.get(format!("http://{ops}/healthz")).send().await.is_ok() || child.try_wait().unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    child.kill().unwrap();
+    let mut log = String::new();
+    child.stderr.take().unwrap().read_to_string(&mut log).unwrap();
+    child.wait().unwrap();
+    for setting in ["MAX_DOCUMENT_BYTES=20971520", "HEADER_READ_TIMEOUT_SECS=10", "HTTP_TIMEOUT_SECS=60"] {
+        assert!(log.contains(&format!("{setting} is less than Peppol asks for")), "{setting}: {log}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

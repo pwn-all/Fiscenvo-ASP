@@ -27,6 +27,12 @@ data:
   # Through PgBouncer in transaction mode (docs/DEPLOYMENT.md, "Database"); the migrate Job connects directly.
   DATABASE_PGBOUNCER: "on"
   OPS_ADDR: "0.0.0.0:9090"
+  # What Peppol asks of a provider (docs/DEPLOYMENT.md, "What Peppol asks for"): documents of 100 MB, which the memory limits
+  # of asp-api, asp-ap and asp-worker are made for, and 120 s of patience (asp-ap and asp-smp have their part of it).
+  MAX_DOCUMENT_BYTES: "104857600"
+  MAX_BODY_BYTES_IN_FLIGHT: "210763776"
+  REQUEST_TIMEOUT_SECS: "300"
+  HTTP_TIMEOUT_SECS: "120"
   # Every connection comes from the ingress controller's few pods (its keep-alive pool holds hundreds): the
   # per-address cap would refuse them under load and protects nobody; the ingress limits clients.
   MAX_CONNECTIONS_PER_IP: "4096"

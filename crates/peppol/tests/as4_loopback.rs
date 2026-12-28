@@ -194,7 +194,7 @@ fn payload_attacks_are_refused() {
         &sent.body,
         &aps.b,
         &trust_all,
-        Limits { max_payload: 1024 * 1024, max_ratio: 1000 },
+        Limits { max_payload: 1024 * 1024, ..Limits::default() },
     );
     assert!(code(r).starts_with("EBMS:0303"));
 }

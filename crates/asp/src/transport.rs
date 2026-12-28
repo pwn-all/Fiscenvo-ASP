@@ -760,7 +760,7 @@ where
     let domain = st.cfg.message_domain.clone();
     let built = std::time::Instant::now();
     let partner = ep.partner.clone();
-    let sent = tokio::task::spawn_blocking(move || {
+    let mut sent = tokio::task::spawn_blocking(move || {
         let pmode = partner.as_ref().map_or(&as4::PEPPOL, |p| &p.pmode);
         as4::build_user_message_in(pmode, &creds, &cert, &meta, &sbd, &domain)
     })
@@ -786,7 +786,7 @@ where
     };
     let res = req
         .timeout(allowed(st, sent.body.len()))
-        .body(sent.body.clone())
+        .body(std::mem::take(&mut sent.body))
         .send()
         .await
         .map_err(|e| failed(format!("AS4 POST {}: {}", ep.url, net::why(e))))?;

@@ -744,7 +744,7 @@ impl Config {
         if cfg.max_document_bytes < 64 * 1024 || cfg.max_document_bytes > 100 * 1024 * 1024 {
             return Err(ConfigError("MAX_DOCUMENT_BYTES must be between 64 KiB and 100 MiB".into()));
         }
-        if service.takes_bodies() && cfg.cluster.max_body_bytes_in_flight < 2 * cfg.max_document_bytes + 1024 * 1024 {
+        if service.takes_bodies() && cfg.cluster.max_body_bytes_in_flight < cfg.documents_in_hand() {
             return Err(ConfigError(
                 "MAX_BODY_BYTES_IN_FLIGHT must hold the largest AS4 message: at least 2 x MAX_DOCUMENT_BYTES + 1 MiB"
                     .into(),
@@ -806,6 +806,37 @@ impl Config {
     /// Whether it has anybody's documents to report.
     pub fn reports(&self) -> bool {
         corner5::AUTHORITIES.iter().any(|a| self.reports_to(a))
+    }
+
+    /// Bytes of large documents that a service has in hand at once (`AppState::room`): with one of the largest there is always
+    /// room for another, also in a worker, which may have been given only the larger MAX_DOCUMENT_BYTES.
+    pub fn documents_in_hand(&self) -> usize {
+        self.cluster.max_body_bytes_in_flight.max(2 * self.max_document_bytes + 1024 * 1024)
+    }
+
+    /// Which settings of `service` are below what Peppol asks of a provider (Peppol Service Level Requirements 1.0.1, 1 and 2);
+    /// production says so at its start.
+    pub fn below_peppol(&self, service: Service) -> Vec<String> {
+        let access_point = matches!(service, Service::All | Service::Ap);
+        let idle = self.cluster.header_read_timeout.as_secs();
+        let patience = "seconds that a connection is kept without activity";
+        [
+            (
+                service.takes_bodies(),
+                "MAX_DOCUMENT_BYTES",
+                self.max_document_bytes as u64,
+                100_000_000,
+                "documents of 100 MB",
+            ),
+            (access_point, "HEADER_READ_TIMEOUT_SECS", idle, 120, patience),
+            (access_point, "REQUEST_TIMEOUT_SECS", self.request_timeout.as_secs(), 120, patience),
+            (service == Service::Smp, "HEADER_READ_TIMEOUT_SECS", idle, 20, patience),
+            (service.runs_jobs(), "HTTP_TIMEOUT_SECS", self.http_timeout.as_secs(), 120, patience),
+        ]
+        .into_iter()
+        .filter(|(here, _, set, asked, _)| *here && set < asked)
+        .map(|(_, name, set, asked, what)| format!("{name}={set} is less than Peppol asks for: {asked}, {what}"))
+        .collect()
     }
 
     /// Whether it has this authority's documents to report.
@@ -1265,6 +1296,91 @@ mod tests {
     }
 
     #[test]
+    fn production_names_the_settings_that_are_below_what_peppol_asks_for() {
+        let mut m = base();
+        m.insert("SMP_ADDR", "0.0.0.0:8082".into());
+        let named = |m: &HashMap<&'static str, String>, s: Service| -> Vec<String> {
+            let c = Config::from_lookup_for(&|n| m.get(n).cloned(), s).unwrap();
+            c.below_peppol(s).iter().map(|w| w.split('=').next().unwrap().to_string()).collect()
+        };
+        assert_eq!(named(&m, Service::All), ["MAX_DOCUMENT_BYTES", "HEADER_READ_TIMEOUT_SECS", "HTTP_TIMEOUT_SECS"]);
+        assert_eq!(named(&m, Service::Ap), ["MAX_DOCUMENT_BYTES", "HEADER_READ_TIMEOUT_SECS"]);
+        assert_eq!(named(&m, Service::Api), ["MAX_DOCUMENT_BYTES"]);
+        assert_eq!(named(&m, Service::Worker), ["HTTP_TIMEOUT_SECS"]);
+        assert_eq!(named(&m, Service::Smp), ["HEADER_READ_TIMEOUT_SECS"]);
+        // A little less is less.
+        for (name, value) in [
+            ("MAX_DOCUMENT_BYTES", "99999999"),
+            ("MAX_BODY_BYTES_IN_FLIGHT", "268435456"),
+            ("HEADER_READ_TIMEOUT_SECS", "119"),
+            ("REQUEST_TIMEOUT_SECS", "119"),
+            ("HTTP_TIMEOUT_SECS", "119"),
+        ] {
+            m.insert(name, value.into());
+        }
+        assert_eq!(named(&m, Service::All).len(), 4);
+        for (name, value) in [
+            ("MAX_DOCUMENT_BYTES", "100000000"),
+            ("HEADER_READ_TIMEOUT_SECS", "120"),
+            ("REQUEST_TIMEOUT_SECS", "120"),
+            ("HTTP_TIMEOUT_SECS", "120"),
+        ] {
+            m.insert(name, value.into());
+        }
+        for s in [Service::All, Service::Api, Service::Ap, Service::Smp, Service::Worker, Service::Cli] {
+            assert!(named(&m, s).is_empty(), "{s:?}");
+        }
+    }
+
+    /// What production is started from: the manifests, and the Compose profile `prod`.
+    #[test]
+    fn the_deployment_files_meet_what_peppol_asks_for() {
+        let read = |p: &str| std::fs::read_to_string(format!("{}/../../{p}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        // `NAME: "1"`, `NAME=1` and `{ name: NAME, value: "1" }`.
+        let set = |text: &str, name: &str| -> Option<String> {
+            let line = text.lines().find(|l| !l.trim_start().starts_with('#') && l.contains(name))?;
+            Some(line.split_once(name)?.1.chars().filter(char::is_ascii_digit).collect())
+        };
+        let compose = read("docker-compose.yml");
+        let k8s = read("deploy/k8s/config.yaml");
+        let number = |v: Option<String>| v.unwrap().parse::<usize>().unwrap();
+        for (service, name) in
+            [(Service::Api, "api"), (Service::Ap, "ap"), (Service::Smp, "smp"), (Service::Worker, "worker")]
+        {
+            let own = read(&format!("deploy/k8s/{name}.yaml"));
+            if service != Service::Smp {
+                let limit = own.split("limits:").nth(1).unwrap().split("memory: ").nth(1).unwrap();
+                let gib = limit.split("Gi").next().unwrap().parse::<usize>().unwrap();
+                let takes = 10 * number(set(&k8s, "MAX_BODY_BYTES_IN_FLIGHT"));
+                assert!(gib << 30 >= takes, "{name}: memory for its documents (docs/DEPLOYMENT.md)");
+            }
+            let block = compose.split(&format!("\n  prod-{name}:\n")).nth(1).unwrap().split("\n\n").next().unwrap();
+            for files in [[own, k8s.clone()], [block.to_string(), read("deploy/peppol.env")]] {
+                let mut m = base();
+                m.insert("SMP_ADDR", "0.0.0.0:8082".into());
+                for setting in [
+                    "MAX_DOCUMENT_BYTES",
+                    "MAX_BODY_BYTES_IN_FLIGHT",
+                    "HEADER_READ_TIMEOUT_SECS",
+                    "REQUEST_TIMEOUT_SECS",
+                    "HTTP_TIMEOUT_SECS",
+                ] {
+                    if let Some(value) = files.iter().find_map(|f| set(f, setting)) {
+                        m.insert(setting, value);
+                    }
+                }
+                let c = Config::from_lookup_for(&|n| m.get(n).cloned(), service).unwrap();
+                assert_eq!(c.below_peppol(service), [""; 0], "{name}");
+            }
+        }
+        // The largest AS4 message passes the ingress, and the service answers before that gives up.
+        let mib = number(set(&k8s, "MAX_DOCUMENT_BYTES")) >> 20;
+        let ingress = read("deploy/k8s/ingress.yaml");
+        assert_eq!(set(&ingress, "proxy-body-size"), Some((2 * mib + 1).to_string()));
+        assert!(number(set(&ingress, "proxy-read-timeout")) > number(set(&k8s, "REQUEST_TIMEOUT_SECS")));
+    }
+
+    #[test]
     fn a_stage_must_be_chosen_and_trusting_everyone_must_be_explicit() {
         let mut m = base();
         m.remove("PEPPOL_STAGE");
@@ -1317,11 +1433,12 @@ mod tests {
         let mut m = base();
         m.insert("MAX_DOCUMENT_BYTES", (40 << 20).to_string());
         refused(&m, "MAX_BODY_BYTES_IN_FLIGHT");
-        // Only the services that take request bodies need room for one; the others never read it.
+        // Only the services that take request bodies are refused; a worker makes room for two of the largest by itself.
         for s in [Service::Worker, Service::Smp, Service::Cli, Service::Migrate] {
             let mut ms = m.clone();
             ms.insert("SMP_ADDR", "0.0.0.0:8082".into());
-            assert!(Config::from_lookup_for(&|n| ms.get(n).cloned(), s).is_ok(), "{s:?}");
+            let c = Config::from_lookup_for(&|n| ms.get(n).cloned(), s).unwrap();
+            assert_eq!(c.documents_in_hand(), 81 << 20, "{s:?}");
         }
         m.insert("MAX_BODY_BYTES_IN_FLIGHT", (81 << 20).to_string());
         assert!(load(&m).is_ok());

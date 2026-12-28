@@ -389,6 +389,81 @@ async fn the_access_point_and_the_worker_read_documents_in_turns() {
     assert_eq!(env.count(reported).await, 1);
 }
 
+/// What is made of a stored document takes several times its size, and a worker runs 32 jobs at once, a client may read as many:
+/// a process has no more of the large ones in hand than it has room for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_process_has_only_so_many_large_documents_in_hand() {
+    let env = need_db!(common::setup("rb_room").await);
+    let ((_, a), (_, b)) = env.seller_and_buyer().await;
+    let after = "</cbc:InvoiceTypeCode>";
+    let note = format!("{after}<cbc:Note>{}</cbc:Note>", "x".repeat(100 << 10));
+    let submitted = async |xml: &str| {
+        let (code, d) = env.submit(&a, xml, None).await;
+        assert_eq!(code, 202, "{d}");
+        d["id"].as_str().unwrap().to_string()
+    };
+    let large = submitted(&common::invoice(1).replacen(after, &note, 1)).await;
+    let small = submitted(&common::invoice(2)).await;
+    // As if others had all of it: the jobs of the large one come back later, with no attempt counted.
+    let others = env.st.room(Some(i32::MAX)).unwrap();
+    env.run_jobs().await;
+    assert_eq!(env.doc(&a, &small).await["state"], "sent");
+    let waiting = "SELECT kind, attempts, last_error IS NULL AND run_at > now() FROM jobs
+                    WHERE ref_id = $1 AND done_at IS NULL ORDER BY kind";
+    let waiting: Vec<(String, i32, bool)> =
+        sqlx::query_as(waiting).bind(large.parse::<uuid::Uuid>().unwrap()).fetch_all(&env.st.db).await.unwrap();
+    assert_eq!(waiting, [("report".to_string(), 0, true), ("send".to_string(), 0, true)]);
+    let get = async |path: &str| env.http.get(format!("{}{path}", env.api)).bearer_auth(&a).send().await.unwrap();
+    let read = async |id: &str| get(&format!("/v1/documents/{id}/xml")).await;
+    let refused = read(&large).await;
+    assert_eq!((refused.status().as_u16(), refused.headers()["retry-after"].to_str().unwrap()), (503, "5"));
+    assert_eq!(read(&small).await.status(), 200);
+    let today = time::OffsetDateTime::now_utc().date();
+    let (from, to) = (today.previous_day().unwrap(), today + time::Duration::days(2));
+    let export = get(&format!("/v1/archive/export?from={from}&to={to}")).await.text();
+    tokio::pin!(export);
+    let soon = tokio::time::timeout(std::time::Duration::from_millis(500), &mut export);
+    assert!(soon.await.is_err(), "an export waits for its turn");
+    drop(others);
+    assert_eq!(export.await.unwrap().lines().count(), 2);
+    env.until("sent", async || env.doc(&a, &large).await["state"] == "sent").await;
+    assert_eq!(read(&large).await.status(), 200);
+    // The status message about it needs nothing of it, so it does not wait.
+    let _others = env.st.wait_for_room(Some(i32::MAX)).await;
+    let received = env.get(&b, "/v1/documents?direction=inbound").await.1;
+    let received = received["items"].as_array().unwrap().iter().find(|d| d["number"] == "INV-2026-0001").unwrap();
+    let path = format!("/v1/documents/{}/acknowledge", received["id"].as_str().unwrap());
+    assert_eq!(env.call(&b, reqwest::Method::POST, &path, None).await.0, 200);
+    env.run_jobs().await;
+    assert_eq!(env.count("SELECT count(*) FROM documents WHERE mls_sent_at IS NOT NULL").await, 1);
+}
+
+/// A message of one megabyte may unpack to a hundred, and as many as there are request slots may come at once: they wait for
+/// those before them, and small ones do not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_access_point_unpacks_large_documents_in_turns() {
+    let env = need_db!(common::setup("rb_unpack").await);
+    env.seller_and_buyer().await;
+    let after = "</cbc:InvoiceTypeCode>";
+    let note = format!("{after}<cbc:Note>{}</cbc:Note>", "x".repeat(100 << 10));
+    let send = async |xml: String| {
+        let h = common::invoice_header(common::SELLER, common::BUYER, &uuid::Uuid::new_v4().to_string());
+        let (code, answer) = env.as4_send(&env.c5.creds, &h, &xml, &common::new_message_id()).await;
+        assert!(code == 200 && answer.contains("Receipt"), "{answer}");
+    };
+    let all = env.st.unpacked.available_permits();
+    let others = env.st.unpacked.acquire_many(all as u32).await.unwrap();
+    let large = send(common::invoice(1).replacen(after, &note, 1));
+    tokio::pin!(large);
+    assert!(tokio::time::timeout(std::time::Duration::from_secs(1), &mut large).await.is_err(), "out of turn");
+    send(common::invoice(2)).await;
+    assert_eq!(env.count("SELECT count(*) FROM documents").await, 1);
+    drop(others);
+    large.await;
+    assert_eq!(env.count("SELECT count(*) FROM documents").await, 2);
+    assert_eq!(env.st.unpacked.available_permits(), all, "its turn is over");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn oversized_bodies_being_drained_hold_no_request_slot_and_are_cut_off() {
     let env = need_db!(

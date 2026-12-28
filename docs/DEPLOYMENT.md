@@ -136,6 +136,55 @@ participant outside the sandbox, no service starts without `pint-ae`. Before tha
 does not say which rules ran, so nothing here notices others. A worker without `pint-ae` leaves the FTA reports to the
 others.
 
+## What Peppol asks for
+
+The Peppol Service Level Requirements 1.0.1 (1 and 2; [ACCREDITATION.md](ACCREDITATION.md), requirement 34) ask an access point to
+take documents of 100 MB and not to end a connection for 120 s because nothing moves on it, an SMP for 20 s. The defaults are lower,
+so that a small installation needs little memory: a production service says at its start which of them are below that, and goes on.
+`deploy/k8s` and the Compose profile `prod` (`deploy/peppol.env`; your own settings win) are set to it:
+
+| Setting | Default | Peppol asks for | `deploy/k8s`, profile `prod` |
+| ------- | ------: | --------------: | ---------------------------: |
+| `MAX_DOCUMENT_BYTES` | 20 MiB | 100 MB | 100 MiB |
+| `MAX_BODY_BYTES_IN_FLIGHT` | 64 MiB | – | 201 MiB: 2 × `MAX_DOCUMENT_BYTES` + 1 MiB, the least that goes with it |
+| `HEADER_READ_TIMEOUT_SECS` | 10 | 120 (`asp-ap`), 20 (`asp-smp`) | the same; `asp-api` keeps the 10 |
+| `REQUEST_TIMEOUT_SECS` | 120 | 120 | 300 |
+| `HTTP_TIMEOUT_SECS` | 60 | 120 | 120 |
+
+**It takes 2 GiB of memory for each of `asp-api`, `asp-ap` and `asp-worker`**, only while large documents are there (`deploy/k8s`
+requests far less and has 2 GiB as the limit: the nodes need the difference to spare). Handling one takes several times its size, so
+a process has no more of them in hand at once than `MAX_BODY_BYTES_IN_FLIGHT` bytes: other jobs of the worker come back some seconds
+later, received messages wait before they are unpacked, and whoever sends, submits or reads one too many gets `503` with
+`Retry-After`. Documents up to 64 KiB do not count and go on meanwhile. Measured with the release binaries and invoices that carry a
+scan, the most memory that a process had:
+
+| At once | `asp-api` | `asp-ap` | `asp-worker` |
+| ------- | --------: | -------: | -----------: |
+| nothing | 21 MiB | 20 MiB | 22 MiB |
+| 1 document of 100 MB | 570 MiB | 540 MiB | 550 MiB |
+| 2 of them | 1 150 MiB (as JSON 1 330) | 1 110 MiB | 840 MiB |
+| 8 of them; delivered and reported after 43 s | 1 150 MiB | 1 080 MiB | 840 MiB |
+| 24 of 30 MB; after 27 s | 1 200 MiB | 1 200 MiB | 1 190 MiB |
+| 16 received ones of 100 MB that were 1 MB on their way | – | 1 060 MiB | – |
+
+Before there was this bound, eight of 100 MB ended a worker of 2 GiB, and eight of the last kind an access point. With other settings
+give each of the three about ten times `MAX_BODY_BYTES_IN_FLIGHT`; with the defaults 1 GiB is enough. More replicas take more documents
+at once, and one process for everything needs the sum. A host with less memory is better off with the defaults: a larger document is
+refused then, with `413` or `EBMS:0303`.
+
+**100 MB take their time.** Our receipt for them took 2.3 to 3 s after the last byte, where Peppol allows 2: the
+[service report](OPERATIONS.md#service-levels) will list it. To send them, a worker needs a line of more than 1 Mbit/s (a job has five
+times `HTTP_TIMEOUT_SECS`).
+
+**Patience has a price.** Somebody who sends the head of a request and then nothing holds one of the `MAX_CONCURRENT_REQUESTS` (64) of
+`asp-ap` for two minutes instead of ten seconds. So let what stands in front take the whole request before it passes it on, and limit
+the connections of each address there. The patience with the sender is then its own:
+
+* ingress-nginx takes the whole request by default. Set `client-body-timeout: "120"` in the controller's ConfigMap (it has 60);
+  `deploy/k8s/ingress.yaml` has the rest.
+* nginx the same: `client_max_body_size 201m; client_body_timeout 120s; proxy_read_timeout 310s;`.
+* Caddy with `request_buffers 201MiB` in `reverse_proxy`.
+
 ## docker compose: the `cluster` profile
 
 On one machine, for testing the scaled setup and for the benchmark: PostgreSQL, MinIO, 2× `asp-api`, 2× `asp-ap`,
@@ -199,9 +248,9 @@ ASP_PROD_ENV_FILE=/etc/fiscenvo-asp/asp.env ASP_SECRETS_DIR=/etc/fiscenvo-asp/se
   every user can read, and Kubernetes' default (`0644`) is that. No `replicas` in the Deployments: the
   autoscalers own them;
 * Services, an Ingress for the `nginx` class (TLS ends there: a public CA, TLS 1.2+, short header timeouts; the
-  AS4 host (`/as4`, and `/edelivery/as4` for eDelivery partners) must allow bodies of 2 × `MAX_DOCUMENT_BYTES` + 1 MiB; proxy timeouts 130 s, above
-  `REQUEST_TIMEOUT_SECS`); behind it every connection comes from the ingress pods, so `MAX_CONNECTIONS_PER_IP` is
-  raised to 4096;
+  AS4 host (`/as4`, and `/edelivery/as4` for eDelivery partners) must allow bodies of 2 × `MAX_DOCUMENT_BYTES` + 1 MiB; proxy timeouts 310 s, above
+  `REQUEST_TIMEOUT_SECS`; [what else it has to be told](#what-peppol-asks-for)); behind it every connection comes from the ingress
+  pods, so `MAX_CONNECTIONS_PER_IP` is raised to 4096;
 * PodDisruptionBudgets (`minAvailable: 1`);
 * HorizontalPodAutoscalers: CPU for all; for the workers also the queue (`asp_jobs_ready` per worker, and
   `asp_jobs_oldest_ready_seconds`, one worker per minute of waiting, both `AverageValue`) as External metrics — this needs an external metrics adapter, e.g.

@@ -277,7 +277,7 @@ impl Metrics {
             ("asp_jobs_retried_total", "Job attempts that failed and will be retried", &self.jobs_retried),
             (
                 "asp_jobs_deferred_total",
-                "Jobs put back without a failure: a full concurrency quota, or an answer that says not yet",
+                "Jobs put back without a failure: a full quota, no room for a large document, an answer that says not yet",
                 &self.jobs_deferred,
             ),
             (
@@ -291,7 +291,7 @@ impl Metrics {
             ("asp_quota_refused_total", "Requests refused by a cluster-wide concurrency quota", &self.quota_refused),
             (
                 "asp_requests_shed_total",
-                "Requests answered 503 at once because MAX_CONCURRENT_REQUESTS were in progress",
+                "Requests answered 503 at once: MAX_CONCURRENT_REQUESTS in progress, or no room for their data",
                 &self.requests_shed,
             ),
             ("asp_leader_terms_total", "Times this process became the leader", &self.leader_terms),
