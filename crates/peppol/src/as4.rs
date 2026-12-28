@@ -199,9 +199,20 @@ impl Default for Limits {
 }
 
 pub fn now() -> String {
-    let t = time::OffsetDateTime::now_utc();
+    timestamp(time::OffsetDateTime::now_utc())
+}
+
+/// A UTC time as `MessageInfo/Timestamp` has it.
+pub fn timestamp(t: time::OffsetDateTime) -> String {
     let f = time::macros::format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z");
     t.format(&f).expect("formatting a UTC timestamp")
+}
+
+/// The time that a `MessageInfo/Timestamp` names: an xsd:dateTime, in UTC (ebMS 3.0 §5.2.2.1) also where it does not say so.
+/// None for anything else: a sender's clock is no reason to refuse its message.
+pub fn read_timestamp(s: &str) -> Option<time::OffsetDateTime> {
+    let read = |s: &str| time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok();
+    read(s.trim()).or_else(|| read(&format!("{}Z", s.trim())))
 }
 
 pub fn new_id(domain: &str) -> String {

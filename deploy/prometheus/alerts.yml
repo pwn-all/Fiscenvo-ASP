@@ -26,6 +26,14 @@ groups:
         for: 15m
         labels: { severity: warn }
         annotations: { summary: "a document or its report has waited for more than a day (docs/OPERATIONS.md, Incidents)" }
+      - alert: AspDocumentsDelayed
+        expr: max(asp_documents_delayed) > 0
+        labels: { severity: warn }
+        annotations: { summary: "documents without a receipt 10 minutes after their sending began, as their clients have been told: Peppol asks for an investigation at once (docs/OPERATIONS.md, Incidents)" }
+      - alert: AspReceiptsLate
+        expr: sum(increase(asp_as4_receipts_late_total[1h])) > 0
+        labels: { severity: warn }
+        annotations: { summary: "the access point took more than 2 seconds for a receipt, which Peppol does not allow: its database, object store or processors are too slow (docs/OPERATIONS.md, Service levels)" }
       - alert: AspMlsWaiting
         expr: max(asp_mls_oldest_open_seconds) > 86400
         for: 15m

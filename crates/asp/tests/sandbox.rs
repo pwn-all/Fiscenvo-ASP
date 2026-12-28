@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::*;
 use fiscenvo_asp::config::Directory;
-use fiscenvo_asp::sandbox::{FTA_REJECTS, RECEIVER_REJECTS, REFUSED, UNREACHABLE};
-use fiscenvo_asp::{net, transport};
+use fiscenvo_asp::sandbox::{ANSWERS_LATE, FTA_REJECTS, RECEIVER_REJECTS, REFUSED, UNREACHABLE};
+use fiscenvo_asp::{jobs, net, transport};
 use peppol::sbdh::Id;
 use peppol::testpki::self_signed;
 use reqwest::Method as M;
@@ -253,6 +253,33 @@ async fn test_triggers_force_a_delivery_failure_a_rejection_and_an_fta_refusal()
     .await;
     let tdd = env.http.get(format!("{}/v1/documents/{rid}/tdd", env.api)).bearer_auth(&key).send().await.unwrap();
     assert!(tdd.text().await.unwrap().contains(">F<"), "type F for a document that failed validation");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+/// As in production the client hears of the delay while the document waits for its next attempt, only sooner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_test_trigger_delays_a_document_until_its_second_attempt() {
+    let (env, hits, _) = need_db!(trapped("sb_delay").await);
+    let (_, pkey) = env.partner("Desert ERP", false).await;
+    let (_, key) = env.sandbox_client(&pkey, "Falcon Trading (test)").await;
+    let id = submit_ok(&env, &key, &invoice_to(1, ANSWERS_LATE)).await;
+    for _ in 0..200 {
+        jobs::run_due(&env.st).await.unwrap();
+        if events(&env, &key, &id).await.iter().any(|e| e == "delayed") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let d = env.doc(&key, &id).await;
+    assert_eq!(d["state"], "validated", "{d}");
+    let reason = d["delay"]["reason"].as_str().unwrap();
+    assert!(reason.contains("access point SANDBOX does not answer"), "{reason}");
+    let next = d["delay"]["next_attempt_at"].as_str().unwrap();
+    assert!(next > d["delay"]["since"].as_str().unwrap(), "{d}");
+    env.until("delivered", async || env.doc(&key, &id).await["state"] == "delivered").await;
+    let ev: Vec<String> = events(&env, &key, &id).await.into_iter().filter(|e| !e.starts_with("fta_")).collect();
+    assert_eq!(ev, ["received", "validated", "delayed", "sent", "delivered"].map(String::from));
+    assert!(env.doc(&key, &id).await["delay"].is_null(), "it is over");
     assert_eq!(hits.load(Ordering::SeqCst), 0);
 }
 

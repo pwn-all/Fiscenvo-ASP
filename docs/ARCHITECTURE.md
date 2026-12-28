@@ -562,7 +562,7 @@ flowchart LR
 
 PostgreSQL (a primary; a read replica and PgBouncer are optional) holds the documents' records, events, jobs, leases, rate
 buckets, quota slots, the shared cache and the validation rules; the S3-compatible object store the sealed documents, reports and receipts. The
-workers' jobs: `clear` (MyInvois), `send` (AS4), `report` (Tax Data Documents to corner 5), `iras`, MLS, webhooks, registrations
+workers' jobs: `clear` (MyInvois), `send` (AS4), `delay` (a client hears that its document has not arrived yet), `report` (Tax Data Documents to corner 5), `iras`, MLS, webhooks, registrations
 at the SML and the national SMPs, the Peppol Directory, Peppol Reporting. The leader, one worker at a time, runs the periodic tasks: the monthly
 TSR and EUSR, retention purge, revocation refresh, comparison with the SML's DNS, sandbox clean-up, partitions, housekeeping.
 
@@ -606,10 +606,17 @@ kind's attempt budget is spent (22 attempts for a document: three days; more tha
 and IRAS). An answer that says
 "not yet" (a national SMP, MyInvois) is no failure and ends a row of them. A job whose worker dies during its last
 attempt is failed when its lease expires; a poison job therefore stops at its budget, its document or its report becomes `failed` (a withdrawal or an MLS that was given up is a note; until the operator retries it, or a positive
-MLS comes after all), and the job stays as a dead letter with its last error (`asp_jobs_dead`). Priorities: MLS (10-minute UAE PASR SLA) before sending
+MLS comes after all), and the job stays as a dead letter with its last error (`asp_jobs_dead`). Priorities: MLS (10-minute UAE PASR SLA) and the
+word to a client that its document is delayed before sending
 and MyInvois's clearance, before reporting (IRAS too), before webhooks and registrations, before monthly statistics. A worker that is stopped claims
 nothing more, lets running jobs finish within `SHUTDOWN_DRAIN_SECS`, then hands the others back (the attempt not
 counted) so another worker takes them at once.
+
+**A delay is told in time.** Peppol gives ten minutes from the first attempt to telling a client that its document has no receipt
+(Service Level Requirements 1.0.1, 7), and the `send` job may be asleep for hours by then, or hang in an attempt, or its worker is
+dead. So another job watches (`asp::delay`): queued after the first attempt that failed, or when a sending is not looked at again
+before its eighth minute is over, due at the ninth. It tells the client once for each sending, unless the document has arrived,
+failed or been given up meanwhile. A document that gets through at the first attempt, as nearly all do, costs nothing.
 
 **Exactly once.** Delivery is at least once (a worker can die after sending and before recording); every effect is
 idempotent so that the outcome is exactly once:
@@ -692,11 +699,16 @@ row (an interrupted purge finishes on its next run); `fiscenvo-asp migrate` crea
   (each test in a database of its own: a `search_path` does not survive transaction pooling either);
   `crates/asp/tests/pgbouncer.rs` holds the interleaving case (with unnamed statements, 1 933 of 3 600 of its
   queries fail).
-* **Read replica**: `DATABASE_READ_URL` serves document lists, archive exports, usage counts, a partner's list of clients and the SMP read API; everything a
+* **Read replica**: `DATABASE_READ_URL` serves document lists, archive exports, usage counts, a partner's list of clients, the SMP read API and the
+  `service-report`; everything a
   client must read back at once after writing (a submission's answer, a document by id, the list of what is not
   acknowledged) uses the primary, the SMP asks it before it says that a participant is not here, and so
   does the monthly Peppol Reporting (a lagging replica would miss the month's last transmissions; the month is
   counted, grouped by the database, two hours into the next month by the database's clock).
+* **Service levels** (`asp::levels`): the times that they are measured from stand on the document (migration 0049), written by the
+  statements that change it anyway, so that no message costs a write more; only a receipt that took too long is written down
+  afterwards. The report reads the month through the index on client and time, a day per statement: a longer one would keep the
+  primary from cleaning up behind its queue, and a replica would cancel it.
 * **Hot queries are indexed**: the claim (`jobs (priority, client_id, run_at) WHERE done_at IS NULL`), job lookups
   by object and by whom they wait for, open-job uniqueness, finished-job purge; documents by client, idempotency key,
   invoice UUID and number, SBDH and TDD instance ids, retention date; events by document; duplicate markers by (peer, MessageId); transmissions by

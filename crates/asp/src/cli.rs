@@ -32,6 +32,7 @@ pub const USAGE: &str = "usage: (and the partner and account commands below)
   fiscenvo-asp participant-migrate-finish <participant-id> <new-smp-url>   (old SMP after DNS cutover)
   fiscenvo-asp report-preview <YYYY-MM>   (prints that month's Peppol TSR and EUSR without sending them)
   fiscenvo-asp testbed-send <file> [evidence directory] [instance identifier]   (test stage only: sends an envelope of the Peppol Testbed, or a ZIP of them, byte for byte, or a TSR or EUSR in the monthly job's envelope, and keeps the evidence, docs/TESTBED.md)
+  fiscenvo-asp service-report <YYYY-MM> [--json]   (that month's service levels: how many messages kept each, and which did not)
   fiscenvo-asp document-retry <document-id> [--confirm-c5-missing]   (retries a failed send/report/withdraw, resubmits a C5-rejected TDD as TDT-006=R, reconciles a pending receipt, or with --confirm-c5-missing retries an overdue missing-C5-MLS TDD after status reconciliation)
   fiscenvo-asp country [code]    (what COUNTRY=<code> sets, what you have to obtain, what this release does not do)
   fiscenvo-asp rules-import <file.jar>   (validation rules from a file, for `migrate` without internet access)
@@ -80,6 +81,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
                 | "participants-republish"
                 | "report-preview"
                 | "testbed-send"
+                | "service-report"
                 | "rules-import"
                 | "document-retry"
                 | "sml-smp-register"
@@ -149,6 +151,10 @@ pub async fn command(st: &AppState, cmd: &str, args: &[String]) -> Result<(), St
         ("testbed-send", [file, rest @ ..]) if rest.len() < 3 => {
             let dir = rest.first().map_or("testbed-evidence", String::as_str);
             crate::testbed::send(st, file, dir, rest.get(1).map(String::as_str)).await
+        }
+        ("service-report", args) => {
+            println!("{}", crate::levels::cli(st, args).await?);
+            Ok(())
         }
         ("document-retry", [_]) | ("document-retry", [_, _]) => {
             let (id_str, confirm_c5_missing) = match args {

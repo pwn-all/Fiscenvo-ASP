@@ -59,9 +59,10 @@ Upgrading from a pre-PASR release (migration `0026` or earlier): raise `RETENTIO
 `fiscenvo-asp document-retry` for any withdrawals requested during cutover), or roll **all** `asp-worker` replicas
 strictly before rolling `asp-ap` ([RELEASES.md](RELEASES.md), [OPERATIONS.md](OPERATIONS.md)).
 
-Going back from a release with the Peppol Directory (migration `0055`) to an older one: its workers leave `directory`
-jobs alone, and one that stays open counts as work that nobody takes (`asp_jobs_oldest_ready_seconds`, the autoscaler).
-Wait until none is open, or end them: `UPDATE jobs SET done_at = now() WHERE kind = 'directory' AND done_at IS NULL`.
+Going back from a release with the service levels and the Peppol Directory (migrations `0049` and `0055`) to an older one: its
+workers leave `delay` and `directory` jobs alone, and one that stays open counts as work that nobody takes
+(`asp_jobs_oldest_ready_seconds`, the autoscaler). Wait until none is open, or end them: `UPDATE jobs SET done_at = now() WHERE kind
+IN ('delay', 'directory') AND done_at IS NULL`.
 
 ### Specifications and tax authorities: on, off and back
 
@@ -302,8 +303,8 @@ to PostgreSQL itself (`fiscenvo-asp migrate` with the direct URL, or `DATABASE_D
 
 ## Database
 
-* One PostgreSQL primary (managed; for the UAE in a UAE region), optionally a streaming replica for `DATABASE_READ_URL` (only `asp-api` and
-  `asp-smp` read from it; they are not ready without it).
+* One PostgreSQL primary (managed; for the UAE in a UAE region), optionally a streaming replica for `DATABASE_READ_URL` (only `asp-api`,
+  `asp-smp`, which are not ready without it, and `fiscenvo-asp service-report` read from it).
 * **Replication for production has to be synchronous.** PostgreSQL's standbys are asynchronous by default: a failover then loses
   the last transactions that the primary had confirmed. A client holds a `202` for an invoice that no longer exists, another
   access point our signed receipt for one that its buyer never sees, and neither sends it again. Set

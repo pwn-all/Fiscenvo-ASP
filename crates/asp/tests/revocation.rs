@@ -175,7 +175,8 @@ async fn a_receiver_whose_certificate_was_revoked_is_waited_for() {
     let h = invoice_header(SELLER, BUYER, "x");
     let e = transport::resolve(&env.st, &h.receiver, &h.document_type, &h.process).await.unwrap_err();
     assert!(matches!(&e, SendError::Lapsed(why) if why.contains("revoked")), "{e:?}");
-    assert!(matches!(e.into(), fiscenvo_asp::jobs::Outcome::Retry(_)), "retried until its operator replaces it");
+    let waits = |o| matches!(o, fiscenvo_asp::jobs::Outcome::Unanswered { who, .. } if who == "certificate");
+    assert!(waits(e.into()), "retried until its operator replaces it");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

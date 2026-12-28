@@ -288,6 +288,14 @@ async fn the_operator_commands_manage_clients_keys_participants_and_report_previ
     let (code, out, err) = run(&env, &["participant-verify", &pid, "--against", "EmaraTax"]);
     assert_eq!((code, out.contains("verified")), (0, true), "{err}");
 
+    // The report of the service levels is all there is on stdout.
+    let out = cmd(&env, &["service-report", "2026-12", "--json"]).output().unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((&report["period"], &report["levels"][0]["met"]), (&"2026-12".into(), &serde_json::Value::Null));
+    let (code, out, _) = run(&env, &["service-report", "2026-12"]);
+    assert_eq!((code, out.starts_with("* Backups")), (0, true), "{out}");
+    assert_eq!(run(&env, &["service-report"]).0, 1);
+
     let (code, out, _) = run(&env, &["report-preview", "2026-12"]);
     assert_eq!(code, 0);
     assert!(out.contains("TransactionStatisticsReport") && out.contains("EndUserStatisticsReport"), "{out}");

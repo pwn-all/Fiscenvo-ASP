@@ -316,7 +316,13 @@ async fn a_lost_commit_answer_never_deletes_the_stored_document_or_its_evidence(
         let (h, p, m) = (h2.clone(), p2.clone(), m2.clone());
         Box::pin(async move {
             let refs = fiscenvo_asp::pipeline::envelope_digest(&h, &p);
-            let msg = fiscenvo_asp::pipeline::As4Message { message_id: &m, peer: "POP000222", refs_sha256: &refs };
+            let msg = fiscenvo_asp::pipeline::As4Message {
+                message_id: &m,
+                peer: "POP000222",
+                refs_sha256: &refs,
+                sent: None,
+                bytes: p.len(),
+            };
             assert!(fiscenvo_asp::pipeline::receive(&r, &h, &p, &msg).await.is_err());
         })
     })

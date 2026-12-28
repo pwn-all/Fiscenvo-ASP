@@ -102,7 +102,8 @@ Three fields follow it:
   is the vocabulary of Fiscenvo's generic `http` ASP connector, so Fiscenvo works with endpoint `https://<host>/v1`
   and no code change.
 
-`GET /v1/documents/{id}` adds every event with its time and detail. The stored tax record is the UBL
+`GET /v1/documents/{id}` adds every event with its time and detail, and `delay` while the receiver cannot be reached
+([below](#a-document-that-is-delayed)). The stored tax record is the UBL
 (`GET /v1/documents/{id}/xml`); for a JSON submission that is the UBL written from it, and the JSON is not kept.
 `POST /v1/validate` runs the same checks and stores nothing. It does not ask whether the buyer can be reached
 (`receiver_not_on_peppol` below).
@@ -111,6 +112,24 @@ The same UUID (BTAE-07) cannot be submitted twice, nor the same invoice or credi
 under another UUID: an ERP that exports an invoice again after a timeout must not create a second tax invoice. Outside
 the UAE there is one exception: a document that the receiver's access point refused with an MLS `RE` (`state` `failed`)
 is corrected under the same number, and the new one takes its place (what some countries ask for beside is below).
+
+### A document that is delayed
+
+Nearly every document has its receipt within a second. When one has none ten minutes after its sending began, you hear of it, once:
+the event `delayed` (`document.updated`) says why, and when the document is tried next. It keeps `state` `validated`, and as long as
+it waits `GET /v1/documents/{id}` says the same, brought up to date:
+
+```json
+"delay": {
+  "since": "2026-12-28T10:00:00.512345Z",
+  "reason": "the receiver's access point POP000123 does not answer, or answers with an error",
+  "next_attempt_at": "2026-12-28T10:16:04.080706Z"
+}
+```
+
+You need do nothing: it is tried for three days, sooner than `next_attempt_at` once the receiver answers something else, and then it
+is `sent` like any other. Tell the buyer, or his provider, when it is urgent, or give it up as below. In the sandbox a document for
+`0235:1999999904` is delayed ([SANDBOX.md](SANDBOX.md#5-force-the-failures-your-software-must-handle)).
 
 ### A document that does not arrive
 
@@ -293,7 +312,7 @@ history: each version, and what the operator compared it with. It is kept sealed
 ## Webhooks
 
 `PUT /v1/webhook` sets a public `https` URL and returns a signing secret, shown once. Every event of a
-document (`document.updated`: a change of state, or a `note`) and every received document that passed validation
+document (`document.updated`: a change of state, a `note`, or `delayed`) and every received document that passed validation
 (`document.received`) is then posted to it; the reference
 describes each payload under `webhooks`. `POST /v1/webhook/test` sends a test event now;
 `GET /v1/webhook/deliveries` shows what was sent, failed or is waiting, to find what your endpoint missed.

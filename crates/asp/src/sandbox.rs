@@ -3,13 +3,15 @@
 //! the sealed archive, events and webhooks, and the job queue; there its jobs run here instead of on the Peppol
 //! network: a simulated receiving access point (delivery, then its MLS) and a simulated corner 5 (the Tax Data
 //! Document is built and kept, then a verdict). A few receiver ids force failures (`UNREACHABLE`,
-//! `RECEIVER_REJECTS`, `FTA_REJECTS`). Its participants need no verification and are never published.
+//! `RECEIVER_REJECTS`, `FTA_REJECTS`, `ANSWERS_LATE`). Its participants need no verification and are never published.
 //!
 //! Defence in depth: a sandbox account's API requests and jobs run inside `net::sandboxed`, where the Peppol
 //! client, the transport, the clients of the SML and the Peppol Directory and the corner-5 sender all refuse to act; the
 //! transport and the corner-5 sender also refuse any sandbox document ([`guard`]), the jobs of those clients and the SML
 //! commands a sandbox participant ([`sml_guard`]). Sandbox data is kept SANDBOX_RETENTION_DAYS and
 //! removed by the leader ([`cleanup`]).
+
+use std::time::Duration;
 
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -37,6 +39,8 @@ pub const REFUSED: &str = "a sandbox account never reaches the Peppol network, t
 pub const UNREACHABLE: &str = "0235:1999999901";
 pub const RECEIVER_REJECTS: &str = "0235:1999999902";
 pub const FTA_REJECTS: &str = "0235:1999999903";
+/// Its access point takes a document at the second attempt only, and the client is told of the delay before.
+pub const ANSWERS_LATE: &str = "0235:1999999904";
 
 /// The access point a simulated inbound document comes from, as events name it.
 pub const SANDBOX_PEER: &str = "SANDBOX";
@@ -244,7 +248,13 @@ async fn simulate_inbound(
     let keyed = |what: &str| key.map(|k| Uuid::new_v5(&c.client_id, format!("{what}:{k}").as_bytes()));
     let message_id = format!("{}@sandbox", keyed("message").unwrap_or_else(Uuid::new_v4));
     let digest = Sha256::digest(xml.as_bytes());
-    let m = pipeline::As4Message { message_id: &message_id, peer: SANDBOX_PEER, refs_sha256: &digest };
+    let m = pipeline::As4Message {
+        message_id: &message_id,
+        peer: SANDBOX_PEER,
+        refs_sha256: &digest,
+        sent: None,
+        bytes: xml.len(),
+    };
     // A retry of a message already stored is answered whatever the quota (receive_for finds it). Re-check
     // seen_before if the quota looks full, in case a concurrent identical request just used the last slot.
     if pipeline::seen_before(&st, &m).await?.is_none()
@@ -341,6 +351,7 @@ async fn simulate_inbound(
 pub async fn run(st: &AppState, job: &Job) -> Outcome {
     match job.kind.as_str() {
         "send" => send(st, job).await,
+        "delay" => crate::delay::run(st, job).await,
         "sim_mls" => receiver_answers(st, job).await,
         "report" => report(st, job).await,
         "sim_fta" => fta_answers(st, job).await,
@@ -362,6 +373,8 @@ struct Doc {
     receiver: String,
     acknowledged: bool,
     has_tdd: bool,
+    /// Its client was told that it has not arrived yet.
+    delayed: bool,
 }
 
 impl Doc {
@@ -374,15 +387,16 @@ impl Doc {
 /// A sandbox document (never a production one, whatever the job says).
 async fn doc(st: &AppState, id: Uuid) -> Result<Doc, Outcome> {
     #[allow(clippy::type_complexity)]
-    let row: Option<(String, bool, String, String, String, String, bool, bool)> = sqlx::query_as(
-        "SELECT direction, report_only, state, fta_state, sender, receiver, acknowledged_at IS NOT NULL, tdd IS NOT NULL
+    let row: Option<(String, bool, String, String, String, String, bool, bool, bool)> = sqlx::query_as(
+        "SELECT direction, report_only, state, fta_state, sender, receiver, acknowledged_at IS NOT NULL, tdd IS NOT NULL,
+                delayed_at IS NOT NULL
            FROM documents WHERE id = $1 AND sandbox",
     )
     .bind(id)
     .fetch_optional(&st.db)
     .await
     .map_err(db)?;
-    let (direction, report_only, state, fta_state, sender, receiver, acknowledged, has_tdd) =
+    let (direction, report_only, state, fta_state, sender, receiver, acknowledged, has_tdd, delayed) =
         row.ok_or_else(|| Outcome::Fail("no such sandbox document".into()))?;
     Ok(Doc {
         outbound: direction == pipeline::OUTBOUND,
@@ -393,6 +407,7 @@ async fn doc(st: &AppState, id: Uuid) -> Result<Doc, Outcome> {
         receiver,
         acknowledged,
         has_tdd,
+        delayed,
     })
 }
 
@@ -452,6 +467,14 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
     }
     if let Some(why) = unreachable(&d.receiver) {
         return Outcome::Fail(why);
+    }
+    if d.receiver.eq_ignore_ascii_case(ANSWERS_LATE) && !d.delayed {
+        let step = st.cfg.cluster.sandbox_step.as_secs() as i64;
+        if let Err(e) = pipeline::enqueue(st, pipeline::JOB_DELAY, job.ref_id, step).await {
+            return db(e);
+        }
+        let why = format!("the simulated access point does not answer (sandbox test trigger {ANSWERS_LATE})");
+        return Outcome::Unanswered { who: format!("ap:{SANDBOX_PEER}"), why, after: Duration::ZERO };
     }
     let detail = "taken by the sandbox's simulated receiving access point (nothing left this service)";
     // As in the real network: a refusal always comes, a confirmation for PINT AE, or where we ask for it

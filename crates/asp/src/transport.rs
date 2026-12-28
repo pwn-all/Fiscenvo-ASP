@@ -159,7 +159,13 @@ fn smp_at(url: &str) -> String {
     format!("smp:{}", reqwest::Url::parse(url).map(|u| u.authority().to_string()).unwrap_or_default())
 }
 
-/// Whether `who` is one of these, which are asked before the access point.
+/// What else a message may wait for. Nobody answers by these names; a client is told what they stand for ([`crate::delay`]).
+/// Another certificate on the receiver's side:
+pub(crate) const CERTIFICATE: &str = "certificate";
+/// The receiver in the SML:
+pub(crate) const REGISTRATION: &str = "registration";
+
+/// Whether `who` is the SML or an SMP, which are asked before the access point.
 pub(crate) fn is_lookup(who: &str) -> bool {
     who == SML || who.starts_with("smp:")
 }
@@ -385,6 +391,12 @@ pub struct Delivered {
     pub accepted_at: Option<time::OffsetDateTime>,
     /// Base64-encoded SHA-256 non-repudiation reference digests (`(uri, base64_sha256)`) signed on the wire.
     pub ref_digests: Vec<(String, String)>,
+}
+
+/// A message that is about to go out: to which access point, and the time that its AS4 header names.
+pub(crate) struct Dispatch {
+    pub peer: String,
+    pub timestamp: time::OffsetDateTime,
 }
 
 /// Outcome of [`post_with_preflight`], distinguishing transport errors from pre-dispatch fencing/abort checks.
@@ -692,7 +704,7 @@ pub(crate) async fn post_with_preflight<F, Fut>(
     before_post: F,
 ) -> Result<Delivered, PostError>
 where
-    F: FnOnce(String) -> Fut,
+    F: FnOnce(Dispatch) -> Fut,
     Fut: std::future::Future<Output = Result<(), PostError>>,
 {
     // Nothing of a sandbox account leaves this service, however it got here.
@@ -703,9 +715,10 @@ where
         Some(p) => p.collaboration(doctype, process),
         None => (process.clone(), doctype.uri()),
     };
+    let timestamp = time::OffsetDateTime::now_utc();
     let meta = UserMessage {
         message_id: format!("{}@{}", uuid::Uuid::new_v5(&key.0, key.1.as_bytes()), st.cfg.message_domain),
-        timestamp: as4::now(),
+        timestamp: as4::timestamp(timestamp),
         conversation_id: uuid::Uuid::new_v4().to_string(),
         from_party: String::new(),
         to_party: String::new(),
@@ -759,7 +772,7 @@ where
     let http = st.http.client().map_err(|e| PostError::Send(SendError::Permanent(e)))?;
     // Preflight and quota admission succeeded; commit dispatch intent (with final locked rejection check) right
     // before the HTTP POST goes on the wire.
-    before_post(peer.clone()).await?;
+    before_post(Dispatch { peer: peer.clone(), timestamp }).await?;
     let mut req = http.post(target).header("Content-Type", &sent.content_type).header("MIME-Version", "1.0");
     if let Some(tp) = crate::trace::current_traceparent() {
         req = req.header("traceparent", tp);

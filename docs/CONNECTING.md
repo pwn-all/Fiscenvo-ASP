@@ -132,7 +132,8 @@ curl -sS https://api.example.ae/v1/documents/$ID/tdd -H "Authorization: Bearer $
 ```
 
 `status = failed` needs attention: the buyer's access point refused it, every retry failed, or the FTA refused the
-report (`fta_state = rejected`/`failed`); the events say why.
+report (`fta_state = rejected`/`failed`); the events say why. The event `delayed` does not: the buyer's provider has not taken the
+document for ten minutes, and it is tried on ([API.md](API.md#a-document-that-is-delayed)).
 
 ## 6. Receive invoices
 
