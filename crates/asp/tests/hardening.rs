@@ -197,6 +197,17 @@ fn the_commands_for_the_upgrade_from_2_0_roll_the_workers_first() {
     }
 }
 
+/// `document-retry` opens a document of any size that `asp-api` takes, as a worker does.
+#[test]
+fn an_operators_command_may_take_as_much_memory_as_a_worker() {
+    let limit = |file: &str| -> String {
+        let text = read(&format!("deploy/k8s/{file}"));
+        let line = text.lines().find(|l| l.trim_start().starts_with("limits:")).unwrap();
+        line.split("memory: ").nth(1).unwrap().trim_end_matches([' ', '}']).to_string()
+    };
+    assert_eq!(limit("operator.yaml"), limit("worker.yaml"));
+}
+
 #[test]
 fn shell_scripts_guard_host_names_and_unpacking_and_pass_python_args_via_argv() {
     let hosts = read("scripts/hosts/asp-hosts.sh");

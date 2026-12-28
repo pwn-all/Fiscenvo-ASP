@@ -239,7 +239,8 @@ so that a small installation needs little memory: a production service says at i
 | `HTTP_TIMEOUT_SECS` | 60 | 120 | 120 |
 
 **It takes 2 GiB of memory for each of `asp-ap` and `asp-worker` and 3 GiB for `asp-api`**, only while large documents are there
-(`deploy/k8s` requests far less and has these as the limits: the nodes need the difference to spare). Handling one takes several times
+(`deploy/k8s` requests far less and has these as the limits: the nodes need the difference to spare), and 2 GiB for an operator's command
+that opens one (`document-retry`). Handling one takes several times
 its size, so a process has no more of them in hand at once than `MAX_BODY_BYTES_IN_FLIGHT` bytes (one on its way to its receiver takes
 a quarter of its size): other jobs of the worker come back some seconds later, received messages wait before they are unpacked, and
 whoever sends, submits or reads one too many gets `503` with `Retry-After`. Documents up to 64 KiB do not count and go on meanwhile.

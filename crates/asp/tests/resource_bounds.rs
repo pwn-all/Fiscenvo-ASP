@@ -115,6 +115,9 @@ fn a_report_reads_its_document_once() {
     assert!(read && reported && taken < once + once / 10, "{taken} bytes, where reading it takes {once}");
     // One that is no invoice is reported as it is.
     assert!(matches!(ubl::for_report("<other/>"), Ok((None, doc)) if doc.nodes.len() == 1));
+    // `document-retry` looks at it before a refused report goes again.
+    let (complete, taken) = allocated_by(|| fiscenvo_asp::tdd::validate_resubmit_payload(&xml));
+    assert!(complete.is_ok() && taken < once + once / 10, "{taken} bytes, where reading it takes {once}");
 }
 
 /// The fixture invoice with `content` as the content of its one extension.
