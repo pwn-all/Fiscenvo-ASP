@@ -15,7 +15,7 @@ service binaries in `/usr/local/bin/`, `LICENSE` and `THIRD-PARTY-LICENSES` in `
 
 | Tag | Updated for |
 | --- | ----------- |
-| `ghcr.io/pwn-all/fiscenvo-asp:<version>` (e.g. `2.0.1`) | Every release and pre-release |
+| `ghcr.io/pwn-all/fiscenvo-asp:<version>` (e.g. `2.1.0`) | Every release and pre-release |
 | `ghcr.io/pwn-all/fiscenvo-asp:latest` | Highest stable release only (never pre-releases or older patch lines) |
 
 ### Linux archives
@@ -54,7 +54,7 @@ before publishing.
 Download the archive, `SHA256SUMS` and `SHA256SUMS.sigstore.json` into an empty directory, then:
 
 ```sh
-V=v2.0.1
+V=v2.1.0
 
 # 1. Verify that SHA256SUMS was signed by the release workflow for this tag.
 cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
@@ -70,7 +70,7 @@ Both commands must succeed (`Verified OK` and `OK` for the archive).
 ### Container image
 
 ```sh
-V=v2.0.1
+V=v2.1.0
 
 cosign verify "ghcr.io/pwn-all/fiscenvo-asp:${V#v}" \
   --certificate-identity "https://github.com/pwn-all/Fiscenvo-ASP/.github/workflows/release.yml@refs/tags/$V" \
@@ -89,7 +89,7 @@ SLSA provenance) says from which commit and in which run of the workflow each fi
 GitHub's [`gh`](https://cli.github.com), signed in to any account:
 
 ```sh
-V=v2.0.1
+V=v2.1.0
 ID="https://github.com/pwn-all/Fiscenvo-ASP/.github/workflows/release.yml@refs/tags/$V"
 
 gh attestation verify "fiscenvo-asp-${V#v}-linux-x86_64.tar.gz" --repo pwn-all/Fiscenvo-ASP --cert-identity "$ID"
@@ -105,7 +105,7 @@ Each command must exit 0. With `--format json --jq '.[0].verificationResult.sign
   `0.1.0-rc.1`).
 - `[workspace.package].version` in [`Cargo.toml`](../Cargo.toml) is the single source of truth; every crate
   inherits it via `version.workspace = true`, and every binary prints it on `--version`.
-- Release tags are `v<version>` (for example `v2.0.1`). The release workflow refuses to publish if the tag
+- Release tags are `v<version>` (for example `v2.1.0`). The release workflow refuses to publish if the tag
   does not match `Cargo.toml`, if this file has no matching section under **Release notes**, if `ci.yml` has not passed
   for the tag's commit within an hour, or if the tag was moved or deleted meanwhile.
 - Pre-releases (versions containing `-`) are marked as GitHub Pre-releases and publish only the versioned image
@@ -121,6 +121,63 @@ Each command must exit 0. With `--format json --jq '.[0].verificationResult.sign
 - Any `/v1` API change is recorded in [`openapi.yaml`](openapi.yaml) and the release notes below.
 
 ## Release notes
+
+### 2.1.0
+
+What Peppol and the tax authorities ask of an accredited provider, and commands instead of SQL for whoever runs one.
+
+Upgrading from 2.0.1:
+
+1. Take over `deploy/k8s` (memory, limits, `AP_CONTACT_URL`; new: `operator.yaml`), the Compose file with `deploy/peppol.env`, and
+   `deploy/prometheus/alerts.yml`. Both now take documents of 100 MB and wait 120 seconds, as Peppol asks: `asp-ap` and `asp-worker` may
+   use 2 GiB of memory each and `asp-api` 3 GiB, your ingress controller needs `client-body-timeout: "120"`, and a smaller
+   `MAX_BODY_BYTES_IN_FLIGHT` of your own has to go up ([DEPLOYMENT.md](DEPLOYMENT.md#what-peppol-asks-for)).
+2. Set `AP_CONTACT_URL`, a page or `mailto:` address where other providers reach you: our SMP publishes it.
+3. Workers connect to `directory.peppol.eu` now (test stage: `test-directory.peppol.eu`), port 443. Open that, or set
+   `DIRECTORY_API_URL=off`.
+4. In production every command that changes something wants to know who runs it: give your scripts `--by "<name>"`, or set `OPERATOR`.
+   `participant-verify` and `participant-migrate-in` also need `--against <register or document>` and a complete record of the company.
+5. Run `migrate` (migrations `0049` to `0057`), and right after it `fiscenvo-asp end-users-deadline <day>`: by then everybody whom you
+   serve already has to be checked ([OPERATIONS.md](OPERATIONS.md#who-your-end-users-are)). Without it they are due at once.
+6. Roll `asp-worker` first if your clients send invoices of more than 500 000 XML nodes (some 7 MB of lines), the others in any order.
+7. When the last node of 2.0 is gone: `fiscenvo-asp audit-verify`. It names what those wrote into the audit log during the upgrade;
+   look at it, and keep the head that it prints somewhere else.
+
+What is new:
+
+- **The person on call needs no SQL.** `fiscenvo-asp status` says on one screen what needs somebody and why (exit code 1 when anything
+  does), also which reports a tax authority has refused (new alert `AspFtaReportsRefused`). `document-find` and `document-show` follow a
+  document by any id that the other side quotes, and `document-retry --failed-since <time>` counts what an outage has left behind and
+  sends it again with `--yes`. Further commands deal with status messages, clients, participants, the Peppol Directory and the monthly
+  reports. All answer in JSON too (`--json`), and each deployment has a place for them
+  ([OPERATIONS.md](OPERATIONS.md#operator-commands)).
+- **Whom you serve, on record.** Every participant has a sealed record of the company behind it, with the items that Peppol's Internal
+  Regulations ask for, its consent and the date of its contract. Clients and partners send it (`end_user`, or `PATCH …/end-user`), or you
+  enter it. A change and a year make a check due again (`end-users-due`, alert `AspEndUsersDue`), and `end-user-evidence` prints everything
+  for an authority. Every participant in an answer carries `end_user_status`. With `PURGE_EXPIRED` it all goes `RETENTION_YEARS` after the
+  participant was removed.
+- **Who did what.** The audit log has an entry, with a name, for every command that changes something, every change with a partner key and
+  what a client changes with its own (participants, webhook, archive export, cancellation). It shows when somebody with access to the
+  database has changed, removed or put in an entry, or cut off its end: run `audit-verify` every day. `audit-log` lists it, `audit-export`
+  writes it for your SIEM. Keep old `ARCHIVE_KEYS` as long as the entries: with `PURGE_EXPIRED` these go after `RETENTION_YEARS`.
+- **Service levels.** `fiscenvo-asp service-report <YYYY-MM>` says how a month kept those of Peppol, the UAE, Oman and Slovakia, with every
+  message that did not. Documents of earlier releases are not measured.
+- **A delay is told.** A client hears within ten minutes that a document has not reached its receiver yet: the event `delayed`, and `delay` in
+  `GET /v1/documents/{id}`, have the reason and the next attempt. In the sandbox a buyer `0235:1999999904` shows it.
+- **Removals in time.** The operator takes a participant off the network with `participant-remove`, a partner with
+  `DELETE /v1/partner/clients/{id}/participants/{participant_id}`. One that is open longer than its country allows (1 working day in Oman, 2 in
+  Italy, 3 elsewhere) raises an alert.
+- **Business cards and the Peppol Directory.** A participant whose claim says `"directory": true` is found in directory.peppol.eu by name and
+  country; `participant-directory <id> on|off` changes it. Off by default, but on for Belgium's `0208:` and Germany's `0204:`
+  participants, whose authorities want it. Those registered before stay as they are ([OPERATIONS.md](OPERATIONS.md) says how to find them).
+- **An SMP's redirect is followed**, once, as SMP 1.4.0 asks: a receiver that has a document type at another SMP gets its documents; they
+  failed for good.
+- **The Peppol Testbed:** `testbed-send` (test stage only) sends the files that the Testbed hands out as they are and keeps the evidence;
+  [TESTBED.md](TESTBED.md) leads through every test case, and names the MLS suite that is due by 28 February 2027.
+- **Large documents.** An invoice of 10 MB is taken also when it is indented (a million XML nodes, attributes included; it was 500 000), and
+  many at once no longer take down a service: each handles as many as it has memory for, the others wait or are answered `503`.
+- **Whom to call.** Our SMP's entries name `AP_CONTACT_URL`; it was the AS4 address.
+- A production service names at its start each setting that is below what Peppol asks for. The defaults have not changed.
 
 ### 2.0.1
 

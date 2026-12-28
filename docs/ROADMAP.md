@@ -51,11 +51,11 @@ Response, Advanced Ordering, Order Balance).
 
 ## Next releases
 
-2.0.1 mends 2.0.0 ([RELEASES.md](RELEASES.md)). No country is added before the next two are out.
+2.1 has what Peppol and the tax authorities ask of an accredited provider ([RELEASES.md](RELEASES.md)). No country is added before the
+next one is out.
 
 | Release | Content |
 | ------- | ------- |
-| 2.1: passing accreditation | What Peppol asks of every SMP and sender: the first redirect followed, business cards, the Peppol Directory. The Testbed's own files sent by a command, with evidence. Service levels measured by the month, and a client told of a delay within ten minutes. Operators by name in an audit log that shows tampering; commands instead of SQL for the person on call. A register of end users: identity, consent, yearly check, removal |
 | 2.2: connecting software | The JSON document for BIS Billing 3.0, then XRechnung and NLCIUS; names and amounts in the list of documents. Errors in plain words with their place, warnings, and a check against rules that are not mandatory yet. Why a document failed, as a code, and its repair by the client |
 
 These wait for somebody who needs them, or for a text that is not published:

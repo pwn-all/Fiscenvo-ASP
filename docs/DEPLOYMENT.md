@@ -144,7 +144,7 @@ others.
 
 ## What Peppol asks for
 
-The Peppol Service Level Requirements 1.0.1 (1 and 2; [ACCREDITATION.md](ACCREDITATION.md), requirement 34) ask an access point to
+The Peppol Service Level Requirements 1.0.1 (1 and 2; [ACCREDITATION.md](ACCREDITATION.md), requirement 35) ask an access point to
 take documents of 100 MB and not to end a connection for 120 s because nothing moves on it, an SMP for 20 s. The defaults are lower,
 so that a small installation needs little memory: a production service says at its start which of them are below that, and goes on.
 `deploy/k8s` and the Compose profile `prod` are set to it (`deploy/peppol.env`, where your own settings win, and
@@ -244,7 +244,7 @@ own certificate and key with a partner, where it is not the access point's.
 
 ```sh
 ASP_PROD_ENV_FILE=/etc/fiscenvo-asp/asp.env ASP_SECRETS_DIR=/etc/fiscenvo-asp/secrets \
-  ASP_IMAGE=registry/fiscenvo-asp:2.0.1 docker compose --profile prod up -d
+  ASP_IMAGE=registry/fiscenvo-asp:2.1.0 docker compose --profile prod up -d
 docker compose run --rm prod-cli status   # with the same three variables
 ```
 
