@@ -724,7 +724,8 @@ row (an interrupted purge finishes on its next run); `fiscenvo-asp migrate` crea
   the months from then on are searched. Not partitioned, on purpose: `documents` (each has its own retention date,
   30 days for refused submissions; unique keys over all time: idempotency key, invoice UUID, SBDH ids),
   `as4_received` (duplicate detection needs `(peer, MessageId)` unique over all time; kept 400 days, purged in
-  batches by its index), `audit_log` and `audit_chain` (one chain; changes are few), `singleton_runs` (`(task, period)` fences the leader; small), `jobs` (the queue, updated in place).
+  batches by its index), `audit_log` and `audit_chain` (one chain; changes are few), `singleton_runs`
+  (`(task, period)` fences the leader; small), `jobs` (the queue, updated in place).
   `crates/asp/tests/partitions.rs`: conversion of populated tables, rows in their month, months ahead, retention
   (a month holding a retained document's events stays), EXPLAIN: the hot queries use indexes and touch only their
   months.
