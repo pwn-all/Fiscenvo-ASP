@@ -222,7 +222,8 @@ Send an `Idempotency-Key` with every submission (ASCII, at most 200 bytes; Fisce
 body, back off, and honour `Retry-After`. A repeat that reaches a stored submission gets `200` with that document,
 never a second one (`422` with its view when it is `rejected` by then); concurrent repeats get
 the same document. The same key with another body or other query parameters is `409`: a corrected document needs a key of its own, also where it keeps its
-UUID. Other `4xx` answers are final, but for the `409` of a correction that comes too early: its message says what it waits for.
+UUID. Other `4xx` answers are final, but for the `409` of a correction or a cancellation that comes too early: its message says
+what it waits for.
 
 ## Receiving
 

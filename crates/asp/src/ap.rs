@@ -224,6 +224,7 @@ async fn receive(st: AppState, partner: Option<Arc<Partner>>, ct: String, body: 
                                   WHERE kind = 'mls'
                                     AND ref_id = $1
                                     AND attempts = 0
+                                    AND woken = 0
                                     AND run_at > now() + interval '1 second'
                                     AND ",
                                 crate::jobs::open_job!()
@@ -638,6 +639,15 @@ async fn on_mls(
                         pipeline::record_event_in(&mut tx, st, id, "note", Some(&note)).await.map_err(db)?;
                     } else if earlier_withdrawal {
                         if accepted && cur_fta != "withdrawn" {
+                            if let Some((attempt, ..)) = &attempt_row {
+                                let settled = "UPDATE documents d SET tdd_withdraw = a.xml, tdd_withdraw_instance_id = a.instance_id,
+                                                      tdd_withdraw_receipt = a.receipt, tdd_withdraw_as4_message_id = a.as4_message_id,
+                                                      tdd_withdraw_ref_digests = a.ref_digests, tdd_withdraw_peer_ap = a.peer_ap,
+                                                      tdd_withdraw_dispatched_at = a.dispatched_at, tdd_withdraw_sent_at = a.sent_at
+                                                 FROM tdd_attempts a
+                                                WHERE d.id = $1 AND a.id = $2 AND a.receipt IS NOT NULL AND d.tdd_withdraw_peer_ap IS NULL";
+                                sqlx::query(settled).bind(id).bind(attempt).execute(&mut *tx).await.map_err(db)?;
+                            }
                             pipeline::transition_in(&mut tx, st, id, None, Some("withdrawn"), Some(&detail))
                                 .await
                                 .map_err(db)?;
@@ -743,6 +753,21 @@ async fn on_mls(
                                     "Late C5 {detail} for superseded Tax Data Document ignored while withdrawal is active"
                                 );
                                 pipeline::record_event_in(&mut tx, st, id, "note", Some(&note)).await.map_err(db)?;
+                                if accepted && about_current_tdd {
+                                    // It has a correction whose repeat was refused at the door (`jobs::still_owed`), and whose
+                                    // withdrawal had ended for that reason.
+                                    let there = sqlx::query(concat!(
+                                        "UPDATE documents SET tdd_dispatched_at = now() WHERE id = $1 AND tdd_dispatched_at IS NULL AND ",
+                                        pipeline::correction!()
+                                    ))
+                                    .bind(id)
+                                    .execute(&mut *tx)
+                                    .await
+                                    .map_err(db)?;
+                                    if there.rows_affected() == 1 && cur_mls_rejected {
+                                        pipeline::request_withdrawal_in(&mut tx, st, id).await.map_err(db)?;
+                                    }
+                                }
                             }
                         } else if about_superseded_tdd {
                             let note = format!("Late C5 {detail} for superseded Tax Data Document attempt ignored");
@@ -762,6 +787,15 @@ async fn on_mls(
                             pipeline::transition_in(&mut tx, st, id, None, Some(fta), Some(&detail))
                                 .await
                                 .map_err(db)?;
+                            if accepted && let Some((attempt, ..)) = &attempt_row {
+                                // The one that was to repeat it does not go out any more: the evidence is this one's.
+                                let settled = "UPDATE documents d SET tdd = a.xml, tdd_instance_id = a.instance_id, tdd_receipt = a.receipt,
+                                                      tdd_as4_message_id = a.as4_message_id, tdd_ref_digests = a.ref_digests,
+                                                      tdd_peer_ap = a.peer_ap, tdd_dispatched_at = a.dispatched_at, tdd_sent_at = a.sent_at
+                                                 FROM tdd_attempts a
+                                                WHERE d.id = $1 AND a.id = $2 AND a.receipt IS NOT NULL AND d.tdd_peer_ap IS NULL";
+                                sqlx::query(settled).bind(id).bind(attempt).execute(&mut *tx).await.map_err(db)?;
+                            }
                             // It has the report, also when a repeat was refused before this answer (`jobs::still_owed`).
                             sqlx::query("UPDATE documents SET tdd_dispatched_at = coalesce(tdd_dispatched_at, now()) WHERE id = $1")
                                 .bind(id)

@@ -1801,7 +1801,8 @@ async fn pasr_backfill_withdraw_give_up_duplicate_digests_and_withdraw_gate() {
         .expect("document-retry must recover failed withdraw while fta_state='reported'");
     env.until("d_rep withdrawn after retry", async || env.doc(&ka, &id_rep).await["fta_state"] == "withdrawn").await;
 
-    // 5. Signed EBMS:4001 delivery preserves computed ref_digests in peer_acceptances and documents.
+    // 5. A receipt for the repeat preserves computed ref_digests in peer_acceptances and documents. (A signed duplicate
+    // notice instead of a receipt: real_world.rs.)
     let (_, d_dup) = env.submit(&ka, &invoice(23), None).await;
     let id_dup = d_dup["id"].as_str().unwrap().to_string();
     let u_dup = Uuid::parse_str(&id_dup).unwrap();
@@ -1828,7 +1829,7 @@ async fn pasr_backfill_withdraw_give_up_duplicate_digests_and_withdraw_gate() {
         .execute(&env.st.db)
         .await
         .unwrap();
-    env.until("d_dup recovered via signed EBMS:4001", async || env.doc(&ka, &id_dup).await["state"] == "sent").await;
+    env.until("d_dup recovered by its repeat", async || env.doc(&ka, &id_dup).await["state"] == "sent").await;
     let pa_digests: Option<serde_json::Value> =
         sqlx::query_scalar("SELECT ref_digests FROM peer_acceptances WHERE ref_id = $1 AND transmission = 'document'")
             .bind(u_dup)
@@ -1843,11 +1844,11 @@ async fn pasr_backfill_withdraw_give_up_duplicate_digests_and_withdraw_gate() {
             .unwrap();
     assert!(
         pa_digests.as_ref().and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty()),
-        "signed EBMS:4001 must persist non-empty ref_digests in peer_acceptances: {pa_digests:?}"
+        "the repeat must persist non-empty ref_digests in peer_acceptances: {pa_digests:?}"
     );
     assert!(
         doc_digests.as_ref().and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty()),
-        "signed EBMS:4001 must persist non-empty sent_ref_digests on documents: {doc_digests:?}"
+        "the repeat must persist non-empty sent_ref_digests on documents: {doc_digests:?}"
     );
 
     // 6. ENABLE_TDD_WITHDRAW=false defers report_withdraw while recording clock & allowing document-retry.

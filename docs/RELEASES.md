@@ -132,12 +132,14 @@ Upgrading from 2.0.0:
 1. Take over `deploy/k8s/ap.yaml` (it mounts both certificate pairs) and `deploy/prometheus/alerts.yml` (new: `AspMlsWaiting`).
 2. Stop every worker of 2.0.0 (`asp-worker`, or `serve`). What is queued waits. Beside this release a worker of 2.0.0 would send a new
    report as a correction, and withdraw one that the tax authority has refused. Kubernetes: `kubectl -n fiscenvo-asp scale
-   deployment/asp-worker --replicas=0`, then `kubectl -n fiscenvo-asp wait --for=delete pod -l app.kubernetes.io/name=asp-worker`;
-   Compose: `docker compose --profile prod stop prod-worker`.
-3. Run `migrate` (migrations `0046` to `0048`), roll `asp-ap`, `asp-api` and `asp-smp`, and then start the workers of this release
-   (Kubernetes: `kubectl -n fiscenvo-asp scale deployment/asp-worker --replicas=2`; the autoscaler goes on from there). `migrate` also
-   gives status messages and reports that are queued their new number of attempts: run it once more now, for those that 2.0.0 queued
-   in the meantime.
+   deployment/asp-worker --replicas=0`, then `kubectl -n fiscenvo-asp wait --for=delete pod -l app.kubernetes.io/name=asp-worker`
+   (with KEDA, which would start them again, `kubectl -n fiscenvo-asp annotate scaledobject/asp-worker
+   autoscaling.keda.sh/paused-replicas=0` in place of the first one); Compose: `docker compose --profile prod stop prod-worker`.
+3. Run `migrate` (migrations `0046` to `0048`) and roll `asp-ap`, `asp-api` and `asp-smp`. Then start the workers with this release
+   too (Kubernetes: once the Deployment has the new image, `kubectl -n fiscenvo-asp scale deployment/asp-worker --replicas=2`, and the
+   autoscaler goes on from there; with KEDA `annotate scaledobject/asp-worker autoscaling.keda.sh/paused-replicas-`). `migrate` also gives
+   status messages and reports that are queued their new number of attempts: run it once more now, for those that 2.0.0 queued in the
+   meantime.
 4. The reports of documents that 2.0.0 gave up still stand. Have each document sent again (`fiscenvo-asp document-retry <id>`) or
    cancelled by its client. This finds them: `SELECT id, client_id, sender, number, fta_state FROM documents
    WHERE direction = 'outbound' AND state = 'failed' AND NOT (mls_rejected OR report_stands OR undelivered OR sandbox)

@@ -459,7 +459,7 @@ what is encrypted to them, and sign the answer to that. Three steps; let each re
 
 After step 1 every replica of `asp-ap` opens messages for either certificate. That is why it does not matter in step 2 which
 replica has restarted already and which certificate an SMP names. (With one all-in-one process and no other replica begin with
-step 2.)
+step 2: put both pairs in place and add the two settings to `asp.env`, then restart it once.)
 
 * **Before step 1, eDelivery partners** without an `own_cert_path`: they know the access point's certificate. Give each of them
   the old files as `own_cert_path` and `own_key_path` in `EDELIVERY_PARTNERS_PATH`, restart `asp-api`, `asp-ap` and `asp-worker`,
