@@ -21,6 +21,9 @@ Everywhere: OpenPeppol membership, a service provider agreement with the country
 * Participants: `0151`.
 * The operator obtains or does:
   * the ATO's accreditation: due diligence, insurance, security questionnaire, yearly review
+  * an entry in the Peppol Directory for every client that agrees (A-NZ Guidance Note 09): "directory": true in its claim
+* Not in this release:
+  * the registration date on a business card, beside name and country (A-NZ Guidance Note 09)
 
 ## Austria (`AT`)
 
@@ -128,6 +131,9 @@ Everywhere: OpenPeppol membership, a service provider agreement with the country
 * Participants: `0088`.
 * The operator obtains or does:
   * MBIE's agreement and tests (shorter for a provider accredited in Australia)
+  * an entry in the Peppol Directory for every client that agrees (A-NZ Guidance Note 09): "directory": true in its claim
+* Not in this release:
+  * the registration date on a business card, beside name and country (A-NZ Guidance Note 09)
 
 ## Norway (`NO`)
 

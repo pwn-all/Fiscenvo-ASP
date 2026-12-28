@@ -61,8 +61,14 @@ pub static COUNTRIES: [Country; 23] = [
         ],
     },
     Country {
-        operator: &["the ATO's accreditation: due diligence, insurance, security questionnaire, yearly review"],
+        // (The guidance note takes the Directory for mandatory, the PASR of 2025-03-20 does not, and neither does New
+        // Zealand's: so the client has to say it.)
+        operator: &[
+            "the ATO's accreditation: due diligence, insurance, security questionnaire, yearly review",
+            "an entry in the Peppol Directory for every client that agrees (A-NZ Guidance Note 09): \"directory\": true in its claim",
+        ],
         specifications: &["pint-aunz"],
+        missing: &["the registration date on a business card, beside name and country (A-NZ Guidance Note 09)"],
         ..bis("AU", "Australia", &["0151"])
     },
     bis("AT", "Austria", &["9914", "9915"]),
@@ -137,7 +143,11 @@ pub static COUNTRIES: [Country; 23] = [
     },
     Country {
         specifications: &["pint-aunz"],
-        operator: &["MBIE's agreement and tests (shorter for a provider accredited in Australia)"],
+        operator: &[
+            "MBIE's agreement and tests (shorter for a provider accredited in Australia)",
+            "an entry in the Peppol Directory for every client that agrees (A-NZ Guidance Note 09): \"directory\": true in its claim",
+        ],
+        missing: &["the registration date on a business card, beside name and country (A-NZ Guidance Note 09)"],
         ..bis("NZ", "New Zealand", &["0088"])
     },
     Country {

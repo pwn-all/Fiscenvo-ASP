@@ -121,7 +121,7 @@ What would settle each is a document or an account, not more code.
 | MyInvois itself: our submissions are proven against an emulator and the SDK's samples only; an intermediary's certificate of a foreign operator; rejection on behalf of a buyer | an account in the MyInvois sandbox, a certificate of a licensed Malaysian CA |
 | IRAS itself: our submissions are proven against an emulator only. After a lost answer we take `DUPLICATE_RECORD` for "it has it" and ask for the acknowledgement; the text does not say it so. Rate limits are not published | the IRAS sandbox |
 | MLS policies: Germany asks for `ALWAYS_SEND`; Luxembourg's and Belgium's texts are release candidates | the approved PASRs |
-| The Peppol Directory: the texts that want participants there, Belgium's PASR V2 (a card with all identifiers of a company; ours has the one it is registered under) and Germany's 1.1.1, are release candidates. Its indexer has seen no certificate of ours that it knows | the approved PASRs; a Peppol test SMP certificate |
+| The Peppol Directory: the texts that want participants there, Belgium's PASR V2 (a card with all identifiers of a company; ours has the one it is registered under) and Germany's 1.1.1, are release candidates; A-NZ Guidance Note 09 takes it for mandatory, Australia's and New Zealand's PASRs of 2025-03-20 do not. Its indexer has seen no certificate of ours that it knows | the approved PASRs; the ATO and MBIE; a Peppol test SMP certificate |
 | Croatia: whether `eb:AgreementRef` is required, and other contradictions between text and samples | the test portal of the tax administration |
 | Consent to redistribute the OpenPeppol Schematron files (they are fetched, never shipped) | OpenPeppol |
 
