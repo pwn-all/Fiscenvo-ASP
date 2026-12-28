@@ -618,6 +618,9 @@ async fn a_slovak_report_is_never_abandoned() {
         if cancelled {
             w.refuse(&second).await;
             assert_eq!(w.cancel(&second).await.0, 202);
+            for _ in 0..3 {
+                w.env.run_jobs().await;
+            }
             assert_eq!(w.story("SK", &uuid), "SR", "it is perhaps there: the withdrawal waits for the answer");
             w.answered(&second, "0242:000773").await;
             w.verdict(Some(Code::Accepted));

@@ -1755,10 +1755,7 @@ async fn pasr_backfill_withdraw_give_up_duplicate_digests_and_withdraw_gate() {
     let ev_acc = v_acc["events"].as_array().unwrap();
     assert!(
         ev_acc.iter().any(|e| e["event"] == "note"
-            && e["detail"]
-                .as_str()
-                .unwrap_or("")
-                .contains("Withdraw Tax Data Document (TDT-006=W) delivery failed after retries")),
+            && e["detail"].as_str().unwrap_or("").contains("Withdraw Tax Data Document delivery failed after retries")),
         "give_up must record audit note for failed withdraw: {ev_acc:?}"
     );
     assert!(!ev_acc.iter().any(|e| e["event"] == "fta_failed"), "must not emit fta_failed on accepted doc");
@@ -1992,10 +1989,7 @@ async fn pasr_backfill_withdraw_give_up_duplicate_digests_and_withdraw_gate() {
     );
     assert!(
         v_pend["events"].as_array().unwrap().iter().any(|e| e["event"] == "note"
-            && e["detail"]
-                .as_str()
-                .unwrap_or("")
-                .contains("Withdraw Tax Data Document (TDT-006=W) delivery failed after retries")),
+            && e["detail"].as_str().unwrap_or("").contains("Withdraw Tax Data Document delivery failed after retries")),
         "give_up on pending report_withdraw must record audit note"
     );
 }

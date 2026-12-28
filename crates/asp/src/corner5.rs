@@ -113,6 +113,17 @@ pub struct Facts<'a> {
 }
 
 impl Authority {
+    /// What a submission is told whose receiver is not on Peppol. `taken`: the substitute endpoints that this service takes
+    /// (REPORT_ONLY_ENDPOINTS).
+    pub fn instead(&self, self_billed: bool, taken: &[String]) -> &'static str {
+        let advice = if self_billed { self.instead_self_billed } else { self.instead };
+        let missing = |e: &&&str| advice.contains(**e) && !taken.iter().any(|t| t.eq_ignore_ascii_case(e));
+        if self.report_only.iter().any(|e| missing(&e)) {
+            return "Your service provider can tell whether it takes such a sale to be reported only";
+        }
+        advice
+    }
+
     pub fn has(&self, participant: &str) -> bool {
         participant.split_once(':').is_some_and(|(scheme, _)| scheme == self.scheme)
     }
@@ -628,6 +639,13 @@ mod tests {
         ] {
             let why = a.exempt(&f);
             assert_eq!(why.is_none(), reported, "{} {} -> {}: {why:?}", a.country, f.sender, f.receiver);
+        }
+        let endpoints = |a: &Authority| a.report_only.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+        assert!(ae.instead(false, &endpoints(ae)).contains("0235:9900000098"));
+        assert!(ae.instead(true, &[]).contains("has no endpoint"));
+        assert!(om.instead(true, &endpoints(om)).contains("0248:997770000098"));
+        for (a, self_billed, taken) in [(ae, false, &endpoints(ae)[2..]), (om, false, &[]), (om, true, &[])] {
+            assert!(a.instead(self_billed, taken).starts_with("Your service provider"), "{}", a.country);
         }
         assert_eq!(om.scope(true, false, false, OMAN), "D");
         assert_eq!(om.scope(true, true, false, "0248:997770000099"), "D", "a consumer");

@@ -506,7 +506,7 @@ pub async fn retry_with(st: &AppState, id: Uuid, confirm_c5_missing: bool) -> Re
         let detail = if reconcile && !need_reset {
             "evidence reconciliation woken by the operator"
         } else if job.0 == "report_withdraw" && !need_reset {
-            "Withdraw Tax Data Document (TDT-006=W) queued by the operator"
+            "Withdraw Tax Data Document queued by the operator"
         } else {
             "retried by the operator after the attempts ran out"
         };
@@ -635,14 +635,14 @@ pub async fn retry_with(st: &AppState, id: Uuid, confirm_c5_missing: bool) -> Re
                 id,
                 "note",
                 &cur,
-                Some("Operator confirmed missing C5 MLS past deadline (--confirm-c5-missing); minting fresh Withdraw TDD (TDT-006=W)"),
+                Some("Operator confirmed missing C5 MLS past deadline (--confirm-c5-missing); minting fresh Withdraw TDD"),
             )
             .await?;
         }
         let reason = if tdd_withdraw_mls_rejected {
-            "Withdraw Tax Data Document retry (TDT-006=W) queued by the operator after C5 rejection"
+            "Withdraw Tax Data Document retry queued by the operator after C5 rejection"
         } else {
-            "Withdraw Tax Data Document retry (TDT-006=W) queued by the operator after confirmed missing C5 MLS past deadline"
+            "Withdraw Tax Data Document retry queued by the operator after confirmed missing C5 MLS past deadline"
         };
         (state, fta) = sqlx::query_as(
             "UPDATE documents
@@ -763,9 +763,9 @@ pub(crate) async fn request_withdrawal_in(conn: &mut Conn, st: &AppState, id: Uu
         return enqueue_in(conn, JOB_REPORT_WITHDRAW, id, 0).await;
     }
     let note = if undelivered {
-        "Withdraw Tax Data Document (TDT-006=W) deferred (ENABLE_TDD_WITHDRAW=false); once enabled, cancel the document to have its report withdrawn, or run document-retry to have it sent again"
+        "Withdraw Tax Data Document deferred (ENABLE_TDD_WITHDRAW=false); once enabled, cancel the document to have its report withdrawn, or run document-retry to have it sent again"
     } else {
-        "Withdraw Tax Data Document (TDT-006=W) deferred (ENABLE_TDD_WITHDRAW=false); run document-retry once enabled"
+        "Withdraw Tax Data Document deferred (ENABLE_TDD_WITHDRAW=false); run document-retry once enabled"
     };
     record_event_in(conn, st, id, "note", Some(note)).await
 }
@@ -866,29 +866,41 @@ async fn hurry_withdrawal_in(conn: &mut Conn, id: Uuid) -> Result<(), sqlx::Erro
 }
 
 /// Corner 5 has answered an earlier attempt at the present report or its withdrawal, and the present one has not gone out: it does
-/// not any more, and the evidence is that of the answered one.
+/// not any more, and the evidence is that of the answered one. (Also when corner 5 has accepted the earlier one, and refuses the
+/// present one at the door.)
 pub(crate) async fn settled_in(conn: &mut Conn, id: Uuid) -> Result<(), sqlx::Error> {
     for sql in [
-        "WITH answered AS (
-             SELECT a.* FROM documents d JOIN tdd_attempts a ON a.document_id = d.id AND a.report_no = d.tdd_report_no
-              WHERE d.id = $1 AND d.tdd_peer_ap IS NULL AND a.kind <> 'W' AND a.mls_code IS NOT NULL AND a.receipt IS NOT NULL
-              ORDER BY a.mls_code = 'RE', a.attempt_no DESC LIMIT 1
-         )
-         UPDATE documents SET tdd = a.xml, tdd_instance_id = a.instance_id, tdd_receipt = a.receipt, tdd_peer_ap = a.peer_ap,
-                tdd_as4_message_id = a.as4_message_id, tdd_ref_digests = a.ref_digests, tdd_dispatched_at = a.dispatched_at,
-                tdd_sent_at = a.sent_at
-           FROM answered a WHERE documents.id = $1",
-        "WITH answered AS (
-             SELECT a.* FROM documents d JOIN tdd_attempts a ON a.document_id = d.id AND a.report_no = d.tdd_report_no
-              WHERE d.id = $1 AND d.tdd_withdraw_peer_ap IS NULL AND a.kind = 'W' AND a.mls_code IN ('AP', 'AB')
-                AND a.receipt IS NOT NULL
-              ORDER BY a.attempt_no DESC LIMIT 1
-         )
-         UPDATE documents SET tdd_withdraw = a.xml, tdd_withdraw_instance_id = a.instance_id, tdd_withdraw_receipt = a.receipt,
-                tdd_withdraw_peer_ap = a.peer_ap, tdd_withdraw_as4_message_id = a.as4_message_id,
-                tdd_withdraw_ref_digests = a.ref_digests, tdd_withdraw_dispatched_at = a.dispatched_at,
-                tdd_withdraw_sent_at = a.sent_at
-           FROM answered a WHERE documents.id = $1",
+        concat!(
+            "WITH answered AS (
+                 SELECT e.* FROM documents d JOIN tdd_attempts e ON e.document_id = d.id AND e.report_no = d.tdd_report_no
+                                             LEFT JOIN tdd_attempts a ON a.document_id = d.id AND a.instance_id = d.tdd_instance_id
+                  WHERE d.id = $1 AND e.kind <> 'W' AND e.mls_code IS NOT NULL AND e.receipt IS NOT NULL
+                    AND (d.tdd_peer_ap IS NULL OR e.mls_code <> 'RE' AND ",
+            refused_at_the_door!(),
+            ")
+                  ORDER BY e.mls_code = 'RE', e.attempt_no DESC LIMIT 1
+             )
+             UPDATE documents SET tdd = a.xml, tdd_instance_id = a.instance_id, tdd_receipt = a.receipt, tdd_peer_ap = a.peer_ap,
+                    tdd_as4_message_id = a.as4_message_id, tdd_ref_digests = a.ref_digests, tdd_dispatched_at = a.dispatched_at,
+                    tdd_sent_at = a.sent_at
+               FROM answered a WHERE documents.id = $1"
+        ),
+        concat!(
+            "WITH answered AS (
+                 SELECT e.* FROM documents d JOIN tdd_attempts e ON e.document_id = d.id AND e.report_no = d.tdd_report_no
+                                             LEFT JOIN tdd_attempts a ON a.document_id = d.id AND a.instance_id = d.tdd_withdraw_instance_id
+                  WHERE d.id = $1 AND e.kind = 'W' AND e.mls_code <> 'RE' AND e.receipt IS NOT NULL
+                    AND (d.tdd_withdraw_peer_ap IS NULL OR ",
+            refused_at_the_door!(),
+            ")
+                  ORDER BY e.attempt_no DESC LIMIT 1
+             )
+             UPDATE documents SET tdd_withdraw = a.xml, tdd_withdraw_instance_id = a.instance_id, tdd_withdraw_receipt = a.receipt,
+                    tdd_withdraw_peer_ap = a.peer_ap, tdd_withdraw_as4_message_id = a.as4_message_id,
+                    tdd_withdraw_ref_digests = a.ref_digests, tdd_withdraw_dispatched_at = a.dispatched_at,
+                    tdd_withdraw_sent_at = a.sent_at
+               FROM answered a WHERE documents.id = $1"
+        ),
     ] {
         sqlx::query(sql).bind(id).execute(&mut *conn).await?;
     }
@@ -1427,7 +1439,7 @@ pub async fn submit_with<F: Future<Output = Value> + Send>(
         if let Some(v) = idempotent_repeat(st, client, idempotency_key, &digest).await? {
             return Ok((false, v));
         }
-        let instead = if u.is_some_and(|u| u.self_billed) { a.instead_self_billed } else { a.instead };
+        let instead = a.instead(u.is_some_and(|u| u.self_billed), &st.cfg.report_only_endpoints);
         return Err(if registered {
             ApiError::new(
                 axum::http::StatusCode::UNPROCESSABLE_ENTITY,

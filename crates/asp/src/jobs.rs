@@ -126,7 +126,7 @@ pub(crate) async fn duplicate(
                     }
                     Ok(*d)
                 }
-                Ok(true) => match transport::record_refusal(st, key).await {
+                Ok(true) => match transport::record_refusal(st, key, Uuid::new_v4()).await {
                     Ok(()) => Err(SendError::Permanent(
                         "the receiving access point refused our earlier attempt and now refuses the repeat as a duplicate (EBMS:4001): it does not have the document; ask its operator".into(),
                     )),
@@ -966,7 +966,7 @@ async fn give_up(
             if !settled && !accepted_in(conn, ref_id, &w_key).await? {
                 // Leave fta_state unchanged (whether accepted, reported, rejected, or pending after a retry) so an
                 // undelivered withdrawal never misreports C5's state; document-retry (withdraw_failed) still recovers it.
-                let detail = format!("Withdraw Tax Data Document (TDT-006=W) delivery failed after retries: {msg}");
+                let detail = format!("Withdraw Tax Data Document delivery failed after retries: {msg}");
                 pipeline::record_event_in(conn, st, ref_id, "note", Some(&detail)).await?;
             }
             pipeline::arrived_after_all_in(conn, st, ref_id).await?;
@@ -1657,23 +1657,25 @@ fn c5(st: &AppState, a: &Authority) -> Result<(String, String), Outcome> {
     Ok((p.clone(), spid))
 }
 
-/// Corner 5 refused a report for good, so it does not have it, unless it has answered it: one that replaces an earlier
-/// document's is still owed (`Refused::owes_report`).
-async fn still_owed(st: &AppState, job: &Job, transmission: &str) -> Result<(), Outcome> {
+/// Corner 5 refused a report for good. One that replaces an earlier document's is still owed (`Refused::owes_report`), unless
+/// corner 5 has an earlier attempt at it, or may have one.
+async fn still_owed(st: &AppState, job: &Job) -> Result<(), Outcome> {
     let undone = async {
         let mut tx = st.db.begin().await?;
         fence(&mut tx, job).await?;
+        sqlx::query("SELECT 1 FROM documents WHERE id = $1 FOR UPDATE").bind(job.ref_id).execute(&mut *tx).await?;
         sqlx::query(concat!(
-            "UPDATE documents d SET tdd_dispatched_at = NULL FROM tdd_attempts a
-              WHERE d.id = $1 AND a.document_id = d.id AND a.transmission_key = $2 AND ",
+            "UPDATE documents d SET tdd_dispatched_at = NULL WHERE id = $1 AND tdd_receipt IS NULL AND ",
             correction!(),
-            " AND ",
-            refused_at_the_door!()
+            " AND NOT EXISTS (SELECT 1 FROM tdd_attempts a WHERE a.document_id = d.id AND a.report_no = d.tdd_report_no AND a.kind <> 'W'
+                                 AND (a.mls_code IN ('AP', 'AB') OR a.dispatched_at IS NOT NULL AND NOT ",
+            refused_at_the_door!(),
+            "))"
         ))
         .bind(job.ref_id)
-        .bind(transmission)
         .execute(&mut *tx)
         .await?;
+        pipeline::settled_in(&mut tx, job.ref_id).await?;
         tx.commit().await
     };
     undone.await.map_err(db)
@@ -1905,13 +1907,17 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                         });
                     }
                     // `rejected` after it was sent: a corrected document has taken its place. Another instance: corner 5 has
-                    // answered the attempt that this one repeats (`pipeline::settled_in`).
+                    // answered the attempt that this one repeats (`pipeline::settled_in`; without its receipt only `mls_code`
+                    // tells).
                     let unwanted: Result<bool, sqlx::Error> = sqlx::query_scalar(concat!(
                         "SELECT tdd_receipt IS NOT NULL OR tdd_instance_id IS DISTINCT FROM $2
-                             OR tdd_peer_ap IS NULL AND (fta_state IN ('accepted', 'rejected') OR direction = 'outbound'
+                             OR tdd_peer_ap IS NULL AND (fta_state IN ('accepted', 'rejected')
+                                OR EXISTS (SELECT 1 FROM tdd_attempts a WHERE a.document_id = d.id AND a.report_no = d.tdd_report_no
+                                                                          AND a.kind <> 'W' AND a.mls_code IN ('AP', 'AB'))
+                                OR direction = 'outbound'
                                 AND tdd_dispatched_at IS NULL AND (state = 'rejected' OR mls_rejected AND NOT ",
                         correction!(),
-                        ")) FROM documents WHERE id = $1 FOR UPDATE"
+                        ")) FROM documents d WHERE id = $1 FOR UPDATE"
                     ))
                     .bind(id)
                     .bind(instance_ref)
@@ -1968,7 +1974,7 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                 Ok(delivered) => delivered,
                 Err(e) => {
                     if matches!(e, SendError::Permanent(_))
-                        && let Err(o) = still_owed(st, job, &transmission).await
+                        && let Err(o) = still_owed(st, job).await
                     {
                         return o;
                     }

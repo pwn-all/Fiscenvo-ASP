@@ -724,11 +724,11 @@ async fn on_mls(
                                         .await
                                         .map_err(db)?;
                                     format!(
-                                        "Late C5 {detail} arrived after not_required; queueing Withdraw Tax Data Document (TDT-006=W)"
+                                        "Late C5 {detail} arrived after not_required; queueing Withdraw Tax Data Document"
                                     )
                                 } else {
                                     format!(
-                                        "Late C5 {detail} arrived after not_required; Withdraw Tax Data Document (TDT-006=W) deferred (ENABLE_TDD_WITHDRAW=false); run document-retry once enabled"
+                                        "Late C5 {detail} arrived after not_required; Withdraw Tax Data Document deferred (ENABLE_TDD_WITHDRAW=false); run document-retry once enabled"
                                     )
                                 };
                                 pipeline::record_event_in(&mut tx, st, id, "note", Some(&note)).await.map_err(db)?;
@@ -748,6 +748,7 @@ async fn on_mls(
                                     .execute(&mut *tx)
                                     .await
                                     .map_err(db)?;
+                                    pipeline::settled_in(&mut tx, id).await.map_err(db)?;
                                     if there.rows_affected() == 1 && cur_mls_rejected {
                                         pipeline::request_withdrawal_in(&mut tx, st, id).await.map_err(db)?;
                                     }

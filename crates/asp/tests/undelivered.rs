@@ -53,6 +53,8 @@ async fn world_with(schema: &str, change: impl FnOnce(&mut fiscenvo_asp::config:
         international(c);
         c.specifications = fiscenvo_asp::spec::parse_list(["pint-ae", "pint-om", "bis-billing-3"].into_iter()).unwrap();
         c.c5 = ["AE", "OM", "SK"].map(|country| (country, "0242:000773".to_string())).into();
+        let endpoints = fiscenvo_asp::corner5::AUTHORITIES.iter().flat_map(|a| a.report_only);
+        c.report_only_endpoints = endpoints.map(|e| e.to_string()).collect();
         let fiscenvo_asp::config::Directory::Static { path } = &c.directory else { unreachable!() };
         let mut peers: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         for buyer in [BUYER, omani().buyer.endpoint, SLOVAK.buyer.endpoint] {
@@ -242,6 +244,23 @@ impl World {
             "DELETE FROM quota_slots WHERE key = 'send:POP000773'"
         };
         sqlx::raw_sql(statement).execute(&self.env.st.db).await.unwrap();
+    }
+
+    /// Somebody is about to take every turn at corner 5: a worker that has a report ready waits until this is rolled back.
+    async fn every_turn_at_c5(&self) -> sqlx::Transaction<'static, sqlx::Postgres> {
+        while self.env.count("SELECT count(*) FROM quota_slots WHERE key = 'send:POP000773'").await > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut turns = self.env.st.db.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO quota_slots (key, slot, holder, expires_at)
+             SELECT 'send:POP000773', s, gen_random_uuid(), now() FROM generate_series(0, $1 - 1) s",
+        )
+        .bind(self.env.st.cfg.cluster.peer_send_max_concurrent as i32)
+        .execute(&mut *turns)
+        .await
+        .unwrap();
+        turns
     }
 
     /// The operator says that corner 5 has not got what it does not answer.
@@ -979,24 +998,12 @@ async fn an_answer_stops_the_repeat_at_the_last_moment() {
         };
         let first = w.instance(&id, column).await;
         w.retry_unanswered(&id).await.unwrap();
-        // The worker waits for its turn at corner 5: somebody is about to take every one, and then does not.
-        let taken = "SELECT count(*) FROM quota_slots WHERE key LIKE 'send:%'";
-        w.env.until("no turn taken", async || w.env.count(taken).await == 0).await;
-        let mut turn = w.env.st.db.begin().await.unwrap();
-        sqlx::query(
-            "INSERT INTO quota_slots (key, slot, holder, expires_at)
-             SELECT 'send:' || $1, s, gen_random_uuid(), now() FROM generate_series(0, $2 - 1) s",
-        )
-        .bind(w.env.c5.creds.cert.common_name().unwrap())
-        .bind(w.env.st.cfg.cluster.peer_send_max_concurrent as i32)
-        .execute(&mut *turn)
-        .await
-        .unwrap();
+        let mut turns = w.every_turn_at_c5().await;
         let worker = w.worker();
-        w.waited_for(&mut turn).await;
+        w.waited_for(&mut turns).await;
         assert_ne!(w.instance(&id, column).await, first, "the second one is built");
         w.say(&first, &w.env.c5, Code::Accepted).await;
-        turn.rollback().await.unwrap();
+        turns.rollback().await.unwrap();
         worker.await.unwrap();
         w.reaches(&id, if back { "failed" } else { "sent" }, if back { "withdrawn" } else { "accepted" }).await;
         w.rounds().await;
@@ -1026,16 +1033,69 @@ async fn a_late_confirmation_of_a_replaced_document_is_told() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_withdrawal_refused_at_the_door_holds_nothing_up() {
     let w = need_db!(world("und_door").await);
-    let id = w.given_up("AE", 1, "accepted").await;
-    w.env.c5.refuse.store(true, Relaxed);
-    let open = "SELECT count(*) FROM jobs WHERE kind = 'report_withdraw' AND done_at IS NULL";
-    w.env.until("refused", async || w.env.count(open).await == 0).await;
-    w.env.c5.refuse.store(false, Relaxed);
-    w.down(false);
-    w.retry(&id).await.unwrap();
-    w.reaches(&id, "sent", "accepted").await;
-    w.rounds().await;
-    assert_eq!((w.reported(&id).await.0.as_str(), w.arrived(&id).await), ("S", 1));
+    for n in [1, 2] {
+        if n == 2 {
+            // The database takes the refusal down and does not say so in time (10 s): it is told again, and counts once.
+            let slow = "CREATE FUNCTION slowly() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(11); RETURN NULL; END $$;
+                        CREATE TRIGGER slowly AFTER INSERT ON peer_refusals FOR EACH ROW EXECUTE FUNCTION slowly()";
+            sqlx::raw_sql(slow).execute(&w.env.st.db).await.unwrap();
+        }
+        let id = w.given_up("AE", n, "accepted").await;
+        w.env.c5.refuse.store(true, Relaxed);
+        let open = "SELECT count(*) FROM jobs WHERE kind = 'report_withdraw' AND done_at IS NULL";
+        w.env.until("refused", async || w.env.count(open).await == 0).await;
+        w.env.c5.refuse.store(false, Relaxed);
+        w.down(false);
+        w.retry(&id).await.unwrap();
+        w.reaches(&id, "sent", "accepted").await;
+        w.rounds().await;
+        assert_eq!((w.reported(&id).await.0.as_str(), w.arrived(&id).await), ("S", 1), "{n}");
+    }
+}
+
+/// Corner 5 accepts the report of a Slovak correction late, while the operator has it sent again: the second one is refused at
+/// the door, or has not gone out and does not any more. The report is there, and a cancellation takes it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_correction_that_corner_5_accepts_late_can_be_cancelled() {
+    let w = need_db!(world("und_correction").await);
+    for (n, goes_out) in [(1, true), (2, false)] {
+        w.verdict(Some(Code::Accepted));
+        let old = w.accepted(&document("SK", n)).await;
+        w.reaches(&old, "sent", "accepted").await;
+        w.receiver_says(&old, Code::Rejected).await;
+        w.verdict(None);
+        let id = w.accepted(&document("SK", n)).await;
+        w.reaches(&id, "sent", "reported").await;
+        w.receiver_says(&id, Code::Rejected).await;
+        let first = w.instance(&id, "tdd_instance_id").await;
+        w.retry_unanswered(&id).await.unwrap();
+        if goes_out {
+            w.env.c5.refuse.store(true, Relaxed);
+            w.env.c5.delay_ms.store(1500, Relaxed);
+            let worker = w.worker();
+            let on_its_way = "SELECT count(*) FROM documents WHERE state = 'failed' AND tdd_peer_ap IS NOT NULL AND tdd_receipt IS NULL";
+            while w.env.count(on_its_way).await == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            w.say(&first, &w.env.c5, Code::Accepted).await;
+            worker.await.unwrap();
+            w.env.c5.refuse.store(false, Relaxed);
+            w.env.c5.delay_ms.store(0, Relaxed);
+            assert_eq!(w.cancel(&id).await.0, 202);
+        } else {
+            let mut turns = w.every_turn_at_c5().await;
+            let worker = w.worker();
+            w.waited_for(&mut turns).await;
+            assert_eq!(w.cancel(&id).await.0, 202);
+            w.say(&first, &w.env.c5, Code::Accepted).await;
+            turns.rollback().await.unwrap();
+            worker.await.unwrap();
+        }
+        w.has_evidence(&id, "tdd", &first).await;
+        w.verdict(Some(Code::Accepted));
+        w.reaches(&id, "failed", "withdrawn").await;
+        assert_eq!(w.reported(&id).await.0, "SRD", "{n}");
+    }
 }
 
 /// Corner 5 refuses the report while a worker prepares its withdrawal.
@@ -1220,8 +1280,9 @@ async fn a_self_billing_buyer_is_told_what_goes_for_the_seller() {
     }
 }
 
-/// Outages, lost and late answers, the operator's and the issuers' commands, all at random and at once. In the end every
-/// document that has reached its receiver has a report that counts at corner 5, and no other has (in Slovakia it stands).
+/// Outages, refusals, lost and late answers, the operator's and the issuers' commands and corrections, all at random and at
+/// once. In the end every document that has reached its receiver has a report that counts at corner 5, and no other has (in
+/// Slovakia it stands).
 /// `STORM_SEED` repeats one storm, as far as three workers let it be repeated.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn whatever_happens_the_reports_match_what_has_arrived() {
@@ -1251,19 +1312,29 @@ async fn whatever_happens_the_reports_match_what_has_arrived() {
                CREATE TRIGGER few BEFORE INSERT ON jobs FOR EACH ROW
                    WHEN (NEW.kind IN ('send', 'report', 'report_withdraw')) EXECUTE FUNCTION few()";
     sqlx::raw_sql(few).execute(&w.env.st.db).await.unwrap();
-    /// A document: what its receiver has said, and how often it had arrived when it was cancelled.
+    /// The latest document of a number: what its receiver has said, and how often it had arrived when it was cancelled.
     struct Sent {
         id: String,
         country: &'static str,
+        n: u32,
         said: Option<Code>,
         cancelled: Option<usize>,
     }
     let mut sent = vec![];
-    for (country, number) in [("AE", 6), ("OM", 5), ("SK", 2)] {
+    for (country, number) in [("AE", 5), ("OM", 5), ("SK", 5)] {
         for n in 1..=number {
-            sent.push(Sent { id: w.accepted(&document(country, n)).await, country, said: None, cancelled: None });
+            sent.push(Sent { id: w.accepted(&document(country, n)).await, country, n, said: None, cancelled: None });
         }
     }
+    // Those that a corrected one has replaced since they were cancelled, and how often they had arrived.
+    let mut replaced = vec![];
+    let arrived = async |id: &str| {
+        let instance = w.instance(id, "sbdh_instance_id").await;
+        let got = w.c3.received.lock().unwrap().clone();
+        got.iter().filter(|sbd| sbdh::parse(sbd).unwrap().0.instance_id == instance).count()
+    };
+    // Their receiver is hardly ever there, or often enough to refuse some.
+    let away = [9, 5][roll(2) as usize];
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let mut workers = tokio::task::JoinSet::new();
     for _ in 0..3 {
@@ -1300,10 +1371,11 @@ async fn whatever_happens_the_reports_match_what_has_arrived() {
         if weather.elapsed() > Duration::from_millis(200) {
             weather = std::time::Instant::now();
             // The receiver is there now and then: with a receipt, with one that comes too late, or with a refusal.
-            w.down(roll(10) > 0);
+            w.down(roll(10) < away);
             w.c3.delay_ms.store(if roll(3) == 0 { 1300 } else { 0 }, Relaxed);
             w.c3.refuse.store(roll(8) == 0, Relaxed);
             w.env.c5.down.store(roll(8) == 0, Relaxed);
+            w.env.c5.refuse.store(roll(8) == 0, Relaxed);
             // Its status message is here before its receipt.
             w.env.c5.delay_ms.store(if roll(4) == 0 { 500 } else { 0 }, Relaxed);
             w.c5_busy(roll(3) == 0).await;
@@ -1320,8 +1392,8 @@ async fn whatever_happens_the_reports_match_what_has_arrived() {
         }
         let id = sent[of].id.clone();
         match roll(12) {
-            0..=2 if sent[of].said.is_none() && w.arrived(&id).await > 0 => {
-                let code = if roll(5) == 0 { Code::Rejected } else { Code::Accepted };
+            0..=2 if sent[of].said.is_none() && arrived(&id).await > 0 => {
+                let code = if roll(10) < away { Code::Accepted } else { Code::Rejected };
                 w.receiver_says(&id, code).await;
                 sent[of].said = Some(code);
             }
@@ -1331,7 +1403,15 @@ async fn whatever_happens_the_reports_match_what_has_arrived() {
             }
             8 if roll(4) == 0 => {
                 if w.cancel(&id).await.0 == 202 {
-                    sent[of].cancelled = Some(w.arrived(&id).await);
+                    sent[of].cancelled = Some(arrived(&id).await);
+                }
+            }
+            11 if sent[of].said == Some(Code::Rejected) || sent[of].cancelled.is_some() => {
+                let (code, v) = w.env.submit(&w.key, &document(sent[of].country, sent[of].n), None).await;
+                assert!([202, 409].contains(&code), "{v}");
+                if code == 202 {
+                    replaced.extend(sent[of].cancelled.map(|before| (id, before)));
+                    sent[of] = Sent { id: v["id"].as_str().unwrap().into(), said: None, cancelled: None, ..sent[of] };
                 }
             }
             9 | 10 => answers(Some(&id), if roll(4) == 0 { Code::Rejected } else { Code::Accepted }).await,
@@ -1344,11 +1424,13 @@ async fn whatever_happens_the_reports_match_what_has_arrived() {
     w.c3.refuse.store(false, Relaxed);
     w.c3.delay_ms.store(0, Relaxed);
     w.env.c5.down.store(false, Relaxed);
+    w.env.c5.refuse.store(false, Relaxed);
     w.env.c5.delay_ms.store(0, Relaxed);
     w.c5_busy(false).await;
     w.verdict(Some(Code::Accepted));
     let open = "SELECT count(*) FROM jobs WHERE done_at IS NULL AND kind NOT IN ('mls', 'webhook')";
-    let refused = "SELECT id FROM documents WHERE fta_state = 'rejected'";
+    let refused = "SELECT id FROM documents WHERE fta_state IN ('rejected', 'failed')
+                    UNION SELECT ref_id FROM jobs WHERE kind = 'report_withdraw' AND done_at IS NOT NULL AND last_error IS NOT NULL";
     let mut quiet = 0;
     for round in 0..200 {
         sqlx::query(hurry).execute(&w.env.st.db).await.unwrap();
@@ -1367,7 +1449,12 @@ async fn whatever_happens_the_reports_match_what_has_arrived() {
     stop.send(true).unwrap();
     while workers.join_next().await.is_some() {}
     let mut wrong = vec![];
-    for Sent { id, country, said, cancelled } in &sent {
+    for (id, before) in &replaced {
+        if arrived(id).await > *before {
+            wrong.push(format!("{id} was replaced and arrives"));
+        }
+    }
+    for Sent { id, country, said, cancelled, .. } in &sent {
         let d = w.env.doc(&w.key, id).await;
         let (state, fta) = (d["state"].as_str().unwrap(), d["fta_state"].as_str().unwrap());
         // Corner 5's own books: a report that it accepted stands under its UUID until it accepts the withdrawal of that one.
@@ -1400,7 +1487,7 @@ async fn whatever_happens_the_reports_match_what_has_arrived() {
             }
             _ => false,
         };
-        let arrived = w.arrived(id).await;
+        let arrived = arrived(id).await;
         if !right || cancelled.is_some_and(|before| arrived > before) {
             wrong.push(format!("{country} said={said:?} cancelled={cancelled:?} corner 5: {story:?}\n{d:#}"));
         }

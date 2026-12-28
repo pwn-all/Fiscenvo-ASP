@@ -470,10 +470,16 @@ pub(crate) async fn is_accepted(st: &AppState, key: (uuid::Uuid, &str)) -> Resul
 }
 
 /// Remembers a receiver's signed refusal of the transmission `key` (see migrations 0021 and 0024), and that this time it was
-/// answered (0048). Skips inserting when `peer_acceptances` already holds a verified signed Receipt for `key`.
-pub(crate) async fn record_refusal(st: &AppState, key: (uuid::Uuid, &str)) -> Result<(), sqlx::Error> {
+/// answered (0048): once for each `refusal`, however often this is called. Skips inserting when `peer_acceptances` already
+/// holds a verified signed Receipt for `key`.
+pub(crate) async fn record_refusal(
+    st: &AppState,
+    key: (uuid::Uuid, &str),
+    refusal: uuid::Uuid,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "WITH answered AS (UPDATE tdd_attempts SET unanswered = unanswered - 1 WHERE document_id = $1 AND transmission_key = $2)
+        "WITH answered AS (UPDATE tdd_attempts SET unanswered = unanswered - 1, refusal = $3
+                            WHERE document_id = $1 AND transmission_key = $2 AND refusal IS DISTINCT FROM $3)
          INSERT INTO peer_refusals (ref_id, transmission)
          SELECT $1, $2
           WHERE NOT EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = $1 AND transmission = $2)
@@ -481,6 +487,7 @@ pub(crate) async fn record_refusal(st: &AppState, key: (uuid::Uuid, &str)) -> Re
     )
     .bind(key.0)
     .bind(key.1)
+    .bind(refusal)
     .execute(&st.db)
     .await
     .map(|_| ())
@@ -492,10 +499,11 @@ pub(crate) async fn record_refusal(st: &AppState, key: (uuid::Uuid, &str)) -> Re
 /// record before each attempt that one is under way if that ever shows.
 async fn keep_refusal(st: &AppState, key: (uuid::Uuid, &str)) {
     use std::time::Duration;
-    let (st, id, transmission) = (st.clone(), key.0, key.1.to_string());
+    let (st, id, transmission, refusal) = (st.clone(), key.0, key.1.to_string(), uuid::Uuid::new_v4());
     let kept = tokio::spawn(async move {
         // (A database host that has vanished never answers.)
-        let record = async || crate::answered(Duration::from_secs(10), record_refusal(&st, (id, &transmission))).await;
+        let record =
+            async || crate::answered(Duration::from_secs(10), record_refusal(&st, (id, &transmission), refusal)).await;
         if let Err(e) = record().await {
             tracing::error!(error = %e, ref_id = %id, transmission, "a receiver's refusal is not recorded yet");
             // Often: another worker may take the job over as soon as the database is back.
