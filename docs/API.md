@@ -294,7 +294,8 @@ change it later.
 `DELETE /v1/participants/{id}` takes a participant off the network: nothing new is sent for it from then on, what was accepted before
 still goes out (in Singapore not to IRAS any more: wait until no sale's `fta_state` is `pending`). Its `status` goes `deleting`, then
 `deleted`; only then can another provider register the company, so do it on the day on which you change. Your partner can do it for
-you, and the operator. To change a participant's country or specifications, remove it and claim it again.
+you, and the operator, whose reason `status_detail` then begins with. To change a participant's country or specifications, remove it
+and claim it again.
 
 ### Who the company is
 

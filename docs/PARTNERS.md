@@ -134,8 +134,8 @@ revocation is in the audit log and goes to your webhook (`key.created`, `key.rev
 | ---- | ----- | - |
 | `POST /v1/partner/clients/{id}/participants` `{"identifier":"0235:<TIN>","name":"…","country":"AE","end_user":{…},"evidence":{…}}` | clients:write | `201`. A production client's participant is `unverified` until the operator verifies it; a sandbox client's is usable at once. `end_user` says who the company is (below). `evidence` is optional: a JSON object of at most 8 KiB, kept sealed, for the operator. A company outside the UAE: its own identifier, `country` and `specifications`, in Malaysia and Singapore also `tax_id` (or `exempt`). `"directory": true` when the client agreed that its name and country are published in the Peppol Directory ([API.md](API.md#participants)). |
 | `PATCH /v1/partner/clients/{id}/participants/{participant_id}/end-user` `{"contact":{…},…}` | clients:write | `200` with the participant. Completes or changes who the company is: each item given takes the place of the stored one. |
-| `DELETE /v1/partner/clients/{id}/participants/{participant_id}` | clients:write | `202`: it is taken off the network (`deleting`, then `deleted`, or `delete_failed`); `204` when it was never published; `404` when it is removed already. Also while the client is suspended. Nothing new is sent for it from then on; what was accepted before still goes out. |
-| `GET /v1/partner/clients/{id}/participants` | clients:read | Every participant with its `status` and `status_detail`, removed and refused ones too, and in `end_user_status` what the company's record lacks. |
+| `DELETE /v1/partner/clients/{id}/participants/{participant_id}` | clients:write | `202`: it is taken off the network (`deleting`, then `deleted`, or `delete_failed`); `204` when it was never published; `404` when it is removed already. Also while the client is suspended. Nothing new is sent for it from then on; what was accepted before still goes out, but in Singapore not to IRAS any more: wait until no sale's `fta_state` is `pending` (the client sees that with its own key, `GET /v1/documents?fta_state=pending`, and the operator for you). |
+| `GET /v1/partner/clients/{id}/participants` | clients:read | Every participant with its `status` and `status_detail`, removed and refused ones too (when the operator did it, with the reason), and in `end_user_status` what the company's record lacks. |
 
 Statuses: `unverified` (waiting for the operator) → `pending` (verified; its registration is under way, `status_detail` says what it waits for) →
 `registered` (in our SMP and the Peppol SML, in Malaysia, Oman, Singapore and Slovakia at the national SMP; it sends and receives) or `failed`; `deleting` and `deleted` when it was removed, or `deleted` at once with the reason when the
@@ -148,7 +148,7 @@ curl -sS $ASP_API/v1/partner/clients/$SANDBOX_CLIENT_ID/participants -H "Authori
 
 **When a company leaves you,** remove its participant on that day, or have it do so with its own key: until it is `deleted` the next
 provider cannot register it, and the authorities give the operator 1 working day (Oman), 2 (Italy) or 3 for it. In Oman the company
-also has to disconnect the operator in the Fawtara portal.
+also has to disconnect the operator in the Fawtara portal; until it has, the participant is `deleting` and receives as before.
 
 **Who the company is.** Peppol has the operator know every company it serves: legal identifier, name and address, a contact, the
 person who signed and why they may, consent, the date of the contract ([API.md](API.md#who-the-company-is); the items and an example

@@ -166,9 +166,9 @@ What is new:
   message that did not. Documents of earlier releases are not measured.
 - **A delay is told.** A client hears within ten minutes that a document has not reached its receiver yet: the event `delayed`, and `delay` in
   `GET /v1/documents/{id}`, have the reason and the next attempt. In the sandbox a buyer `0235:1999999904` shows it.
-- **Removals in time.** The operator takes a participant off the network with `participant-remove`, a partner with
-  `DELETE /v1/partner/clients/{id}/participants/{participant_id}`. One that is open longer than its country allows (1 working day in Oman, 2 in
-  Italy, 3 elsewhere) raises an alert.
+- **Removals in time.** The operator takes a participant off the network with `participant-remove`, and its client reads why in
+  `status_detail`; a partner does it with `DELETE /v1/partner/clients/{id}/participants/{participant_id}`. One that is open longer than
+  its country allows (1 working day in Oman, 2 in Italy, 3 elsewhere) raises an alert.
 - **Business cards and the Peppol Directory.** A participant whose claim says `"directory": true` is found in directory.peppol.eu by name and
   country; `participant-directory <id> on|off` changes it. Off by default, but on for Belgium's `0208:` and Germany's `0204:`
   participants, whose authorities want it. Those registered before stay as they are ([OPERATIONS.md](OPERATIONS.md) says how to find them).

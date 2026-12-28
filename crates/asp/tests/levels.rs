@@ -430,20 +430,27 @@ async fn a_receipt_that_takes_longer_than_two_seconds_is_a_breach() {
         assert!(code == 200 && answer.contains("Receipt"), "{answer}");
         h.instance_id
     };
-    send().await;
+    let first = send().await;
     // (One already, where the machine is busy.)
     let late = || env.st.metrics.as4_receipts_late.load(Relaxed) as i64;
     let before = late();
+    let kept = async |id: &str| -> Option<i32> {
+        let kept = "SELECT receipt_ms FROM documents WHERE sbdh_instance_id = $1";
+        sqlx::query_scalar(kept).bind(id).fetch_one(&f.direct).await.unwrap()
+    };
+    let of_first = kept(&first).await;
+    // Corner 5's word on its report: a message of its own.
+    let reported = "UPDATE documents SET tdd_instance_id = 'its report' WHERE sbdh_instance_id = $1";
+    sqlx::query(reported).bind(&first).execute(&f.direct).await.unwrap();
+    let (h, mls) = mls_message("000773", "its report", peppol::mls::Code::Accepted);
+    f.db.set(Fault::Latency(Duration::from_millis(100)));
+    let (code, answer) = env.as4_send(&env.c5.creds, &h, &mls, &new_message_id()).await;
+    assert!(code == 200 && answer.contains("Receipt"), "{answer}");
     f.db.set(Fault::Latency(Duration::from_millis(250)));
     let slow = send().await;
     f.db.set(Fault::None);
-    let kept = "SELECT receipt_ms FROM documents WHERE sbdh_instance_id = $1";
-    env.until("kept", async || {
-        let ms: Option<i32> = sqlx::query_scalar(kept).bind(&slow).fetch_one(&f.direct).await.unwrap();
-        ms.is_some_and(|ms| ms > 2000)
-    })
-    .await;
-    assert_eq!(late(), before + 1);
+    env.until("kept", async || kept(&slow).await.is_some_and(|ms| ms > 2000)).await;
+    assert_eq!((late(), kept(&first).await), (before + 2, of_first));
     let report = measured_first(&f.direct).await;
     assert_eq!(level(&report, "receipt"), Some((2, 1 - before, Some(false))), "{report:#}");
 }

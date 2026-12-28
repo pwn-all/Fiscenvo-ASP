@@ -259,13 +259,15 @@ async fn status_watches_the_workers_the_certificates_and_the_end_users_too() {
     assert!(needs == ["given_up"] && row["what"] == "webhook" && row["reason"] == "HTTP 410", "{all:#}");
     assert!(row["ids"].is_null() && row["example"].is_null(), "{row}");
     exec(&w.env, "DELETE FROM jobs").await;
-    // What a tax authority has refused, without what a corrected document has replaced.
+    // What a tax authority has refused, without what a corrected document has replaced, and without a sale that IRAS
+    // has refused: its seller corrects that elsewhere.
     let insert = "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, sender, receiver, doctype, process, request_sha256,
                                          payload, sbdh_instance_id, retain_until, tdd_withdraw_mls_rejected)
                   SELECT gen_random_uuid(), (SELECT id FROM clients WHERE NOT sandbox LIMIT 1), direction, state, 'rejected', 'invoice', sender,
                          '0235:1001234567', 'd', 'p', '', '', gen_random_uuid(), now(), back
                     FROM (VALUES ('outbound', 'sent', '0248:OM1100003554', false), ('outbound', 'failed', '0245:2020317068', true),
-                                 ('outbound', 'rejected', '0245:2020317068', false), ('inbound', 'rejected', '0235:1009999999', false))
+                                 ('outbound', 'rejected', '0245:2020317068', false), ('inbound', 'rejected', '0235:1009999999', false),
+                                 ('inbound', 'validated', '0195:SGUEN202012345A', false), ('outbound', 'delivered', '0195:SGUEN202012345A', false))
                          v(direction, state, sender, back)";
     exec(&w.env, insert).await;
     let (all, needs) = status(st).await;
@@ -273,14 +275,14 @@ async fn status_watches_the_workers_the_certificates_and_the_end_users_too() {
     let mut said: Vec<_> = rows.iter().map(|r| format!("{} {} {}", r["refused"], r["what"], r["who"])).collect();
     said.sort();
     let expected = [
-        "1 \"report\" \"FTA\"",
         "1 \"report\" \"OTA\"",
         "1 \"withdrawal of a report\" \"Slovak Financial Administration\"",
+        "2 \"report\" \"FTA\"",
     ];
     assert_eq!((needs.join(" ").as_str(), said), ("refused", expected.map(str::to_string).into()), "{all:#}");
     let queue =
         fiscenvo_asp::metrics::queue(&w.env.st.db, Duration::from_secs(60), Duration::from_secs(60)).await.unwrap();
-    assert_eq!(queue.fta_refused, 3);
+    assert_eq!(queue.fta_refused, 4);
     exec(&w.env, "DELETE FROM documents").await;
     // A job that could run and does not.
     exec(
@@ -393,11 +395,18 @@ async fn a_document_is_found_by_everything_that_somebody_may_quote() {
         assert_eq!(found(id).await, [sent.as_str()], "{id}");
     }
 
+    // What its receiver's access point has said of it, from which no document has come yet.
+    let (h, said) = mls_message("000333", &sbdh, peppol::mls::Code::Accepted);
+    let their_message = new_message_id();
+    assert_eq!(w.env.as4_send(&w.peers[0].creds, &h, &said, &their_message).await.0, 200);
+    assert_eq!(found(&their_message).await, [sent.as_str()]);
+
     let (received, its_sbdh, its_as4) = w.received(7).await;
     w.attempt().await;
     let ours = w.peers[0].message_ids.lock().unwrap().iter().find(|id| **id != unanswered).unwrap().clone();
     let mls = of(&received, "mls_instance_id").await;
-    for id in ["INV-2026-0007", &received, &its_sbdh, &its_as4, &mls, &ours] {
+    let its_uuid = of(&received, "doc_uuid").await;
+    for id in ["INV-2026-0007", &its_uuid, &its_uuid.to_uppercase(), &received, &its_sbdh, &its_as4, &mls, &ours] {
         assert_eq!(found(id).await, [received.as_str()], "{id}");
     }
     // Everything of a company of ours, the newest first.
@@ -787,10 +796,19 @@ async fn a_participant_is_taken_off_the_network_within_the_days_of_its_country()
         removed["identifier"] == OTHER && removed["status"] == "deleting" && removed["last_day"].is_string(),
         "{removed}"
     );
-    assert_eq!(
-        detail(other).await,
-        ("deleting".into(), Some("removed by the operator: struck off the register".into()))
-    );
+    // What the client and its partner read, whatever a worker says after that.
+    let key = env.key(oasis.parse().unwrap(), &["participants:read"]).await;
+    let reads = async |id: Uuid| -> String {
+        op(env, "client-reactivate", &[&oasis]).await;
+        let (_, own) = env.get(&key, &format!("/v1/participants/{id}")).await;
+        let (_, theirs) = env.get(&pkey, &format!("/v1/partner/clients/{oasis}/participants")).await;
+        let theirs = row(&theirs["items"], "id", &id.to_string());
+        assert_eq!((&own["status"], &own["status_detail"]), (&theirs["status"], &theirs["status_detail"]));
+        op(env, "client-suspend", &[&oasis]).await;
+        format!("{}: {}", own["status"].as_str().unwrap(), own["status_detail"].as_str().unwrap_or_default())
+    };
+    let why = "removed by the operator: struck off the register";
+    assert_eq!(reads(other).await, format!("deleting: {why}"));
     assert!(say(env, "participant-remove", &[&id, "again"]).await.unwrap_err().contains("under way"));
     let (_, claim) =
         env.pcall(&w.key, M::POST, "/v1/participants", json!({ "identifier": "0235:1009999999", "name": "x" })).await;
@@ -850,6 +868,10 @@ async fn a_participant_is_taken_off_the_network_within_the_days_of_its_country()
     assert_eq!((detail(buyer).await.0.as_str(), gauge().await.as_str()), ("deleting", "1"));
     env.until("both are gone", async || detail(buyer).await.0 == "deleted" && detail(other).await.0 == "deleted").await;
     assert_eq!((status(&env.st).await.1.len(), gauge().await.as_str()), (0, "0"));
+    for (id, why) in [(other, why), (buyer, "removed by the operator: again")] {
+        let read = reads(id).await;
+        assert!(read.starts_with(&format!("deleted: {why}; ")) && read.ends_with("recorded locally only"), "{read}");
+    }
 }
 
 fn common_field(rows: &Value, field: &str) -> String {

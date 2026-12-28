@@ -498,19 +498,20 @@ async fn overdue(st: &AppState) -> Result<Part, String> {
     })
 }
 
-/// Reports and withdrawals that a tax authority has refused, and nobody has mended (`asp_fta_reports_refused`). Of one that a
-/// corrected document has replaced nobody has to think any more.
+/// Reports and withdrawals that a tax authority has refused, and nobody has mended (`asp_fta_reports_refused`). Of one
+/// that a corrected document has replaced nobody has to think any more; and a sale that IRAS has refused is its
+/// seller's to correct there, not ours (docs/API.md, "Singapore: IRAS afterwards").
 async fn refused(st: &AppState) -> Result<Part, String> {
     let rows: Vec<Value> = sqlx::query_scalar(concat!(
         "SELECT to_jsonb(t) || jsonb_build_object('example', ids[1]) FROM (
            SELECT count(*) AS refused, CASE WHEN tdd_withdraw_mls_rejected THEN 'withdrawal of a report' ELSE 'report' END AS what,
                   CASE split_part(CASE direction WHEN 'outbound' THEN sender ELSE receiver END, ':', 1)
-                       WHEN '0235' THEN 'FTA' WHEN '0248' THEN 'OTA' WHEN '0195' THEN 'IRAS'
-                       WHEN '0245' THEN 'Slovak Financial Administration' END AS who, ",
+                       WHEN '0235' THEN 'FTA' WHEN '0248' THEN 'OTA' WHEN '0245' THEN 'Slovak Financial Administration' END AS who, ",
         utc!("min(updated_at)"),
         " AS since, (array_agg(id ORDER BY created_at))[1:100] AS ids
              FROM documents
-            WHERE fta_state = 'rejected' AND NOT sandbox AND NOT (direction = 'outbound' AND state = 'rejected')
+            WHERE fta_state = 'rejected' AND NOT sandbox
+              AND NOT (direction = 'outbound' AND (state = 'rejected' OR starts_with(sender, '0195:')))
             GROUP BY 2, 3 ORDER BY refused DESC, what, who) t"
     ))
     .fetch_all(&st.db)
@@ -659,22 +660,28 @@ async fn end_users(st: &AppState) -> Result<Part, String> {
 /// Documents that one answer lists, the newest first.
 const LISTED: i64 = 100;
 
-/// The documents that anybody may mean by `$1` (`$2`: as a UUID, `$3`: it is a participant's identifier), by the indexes
-/// that there are: those of a client, of a sender or of an access point are asked for each of them.
+/// The documents that anybody may mean by `$1` (`$2`: as a UUID, `$3`: it is a participant's identifier), by the
+/// indexes that there are: those of a client, of a sender or of an access point are asked for each of them. (An access
+/// point that has sent us a status message need not have sent a document.)
 const FIND: &str = "
     WITH RECURSIVE peers(ap) AS (
         (SELECT peer_ap FROM documents WHERE direction = 'inbound' ORDER BY peer_ap LIMIT 1)
       UNION ALL
         SELECT (SELECT peer_ap FROM documents WHERE direction = 'inbound' AND peer_ap > ap ORDER BY peer_ap LIMIT 1) FROM peers WHERE ap IS NOT NULL
+    ), senders(ap) AS (
+        (SELECT peer_ap FROM as4_received ORDER BY peer_ap LIMIT 1)
+      UNION ALL
+        SELECT (SELECT peer_ap FROM as4_received WHERE peer_ap > ap ORDER BY peer_ap LIMIT 1) FROM senders WHERE ap IS NOT NULL
     )
     SELECT id FROM documents WHERE id = $2
     UNION SELECT id FROM documents WHERE sbdh_instance_id = $1 AND direction = 'outbound'
     UNION SELECT d.id FROM peers JOIN documents d ON d.peer_ap = ap AND d.sbdh_instance_id = $1 AND d.direction = 'inbound'
-    UNION SELECT r.document_id FROM peers JOIN as4_received r ON r.peer_ap = ap AND r.message_id = $1 WHERE r.document_id IS NOT NULL
+    UNION SELECT r.document_id FROM senders JOIN as4_received r ON r.peer_ap = ap AND r.message_id = $1 WHERE r.document_id IS NOT NULL
     UNION SELECT document_id FROM tdd_attempts WHERE instance_id = $1
     UNION SELECT document_id FROM clearances WHERE authority_id = $1
     UNION SELECT d.id FROM clients c JOIN documents d ON d.client_id = c.id AND d.direction = 'outbound' AND d.state <> 'rejected'
                                                    AND d.doc_uuid IN ($1, lower($1), upper($1))
+    UNION SELECT id FROM documents WHERE direction = 'inbound' AND doc_uuid IN ($1, lower($1), upper($1))
     UNION SELECT d.id FROM clients c JOIN documents d ON d.client_id = c.id AND d.direction = 'inbound' AND d.number = $1
     UNION SELECT d.id FROM (SELECT DISTINCT lower(value) AS sender FROM participants) p CROSS JOIN (VALUES ('invoice'), ('credit_note')) k(kind)
                       JOIN documents d ON lower(d.sender) = p.sender AND d.kind = k.kind AND d.number = $1 AND d.direction = 'outbound'
@@ -1177,7 +1184,8 @@ async fn participants(
            SELECT p.id AS participant, p.value AS identifier, p.name, c.name AS client, c.id AS client_id, p.country, p.specifications, p.directory,
                   p.status, CASE WHEN p.unpublished AND p.status = 'registered' THEN 'the SML''s DNS does not name our SMP for it'
                                  ELSE coalesce((SELECT last_error FROM jobs WHERE ref_id = p.id AND done_at IS NULL AND p.status IN ('pending', 'deleting')
-                                                    AND kind = CASE p.status WHEN 'pending' THEN 'smp_register' ELSE 'smp_delete' END), p.status_detail) END AS detail, ",
+                                                    AND kind = CASE p.status WHEN 'pending' THEN 'smp_register' ELSE 'smp_delete' END),
+                                               nullif(concat_ws('; ', p.removed_why, p.status_detail), '')) END AS detail, ",
         utc!("p.created_at"),
         " AS created
              FROM participants p JOIN clients c ON c.id = p.client_id
@@ -1198,7 +1206,8 @@ async fn participant_remove(st: &AppState, id: Uuid, reason: &str, actor: &str) 
     let mut tx = st.db.begin().await.map_err(text)?;
     let removed = crate::api::remove_participant_in(&mut tx, None, id).await.map_err(text)?;
     let (client, value, answer) = removed.ok_or("no participant with this id, or its removal is under way already")?;
-    sqlx::query("UPDATE participants SET status_detail = $2 WHERE id = $1")
+    // (Beside `status_detail`, in which the worker writes how it goes.)
+    sqlx::query("UPDATE participants SET removed_why = $2, status_detail = NULL WHERE id = $1")
         .bind(id)
         .bind(format!("removed by the operator: {reason}"))
         .execute(&mut *tx)

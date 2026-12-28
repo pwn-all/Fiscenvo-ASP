@@ -705,7 +705,8 @@ pub struct NewParticipant {
     pub(crate) directory: Option<bool>,
 }
 
-pub(crate) const PARTICIPANT_COLUMNS: &str = "id, value, name, country, status, status_detail, created_at, specifications, tax_id, end_user_items, checked_at, check_due, directory";
+/// (`status_detail`: why the operator has removed it, if so, then how that goes.)
+pub(crate) const PARTICIPANT_COLUMNS: &str = "id, value, name, country, status, nullif(concat_ws('; ', removed_why, status_detail), ''), created_at, specifications, tax_id, end_user_items, checked_at, check_due, directory";
 pub(crate) type ParticipantRow = (
     Uuid,
     String,
