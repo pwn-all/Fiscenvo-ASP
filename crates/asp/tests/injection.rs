@@ -1139,7 +1139,7 @@ async fn sql_in_partner_inputs_is_plain_data_and_stays_in_its_partner() {
     // The operator's commands take the same strings as plain data.
     let pid = op(&env, "partner-create", &[SQL[2]]).await;
     assert!(op(&env, "partner-list", &[]).await.contains(SQL[2]));
-    assert!(fiscenvo_asp::partner::cli(&env.st, "partner-audit", &[SQL[1].to_string()]).await.is_err());
+    assert!(fiscenvo_asp::partner::cli(&env.st, "partner-audit", &[SQL[1].to_string()], "operator").await.is_err());
     assert!(op(&env, "participant-pending", &[]).await.contains(SQL[5]), "evidence shown verbatim");
     let _ = pid;
     assert_eq!(env.count("SELECT count(*) FROM partners").await, 3);

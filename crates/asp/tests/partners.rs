@@ -260,7 +260,7 @@ async fn participants_wait_for_the_operator_and_the_partner_hears_each_step() {
     let (_, other) = env.pcall(&pkey, M::POST, &path, json!({ "identifier": BUYER, "name": "Oasis" })).await;
     let oid = other["id"].as_str().unwrap().to_string();
     assert!(
-        fiscenvo_asp::partner::cli(&env.st, "participant-reject", std::slice::from_ref(&oid)).await.is_err(),
+        fiscenvo_asp::cli::command(&env.st, "participant-reject", std::slice::from_ref(&oid)).await.is_err(),
         "a reason is required"
     );
     op(&env, "participant-reject", &[&oid, "TRN", "does", "not", "match"]).await;
@@ -270,7 +270,7 @@ async fn participants_wait_for_the_operator_and_the_partner_hears_each_step() {
     assert_eq!(refused["status"], "deleted");
     assert!(refused["status_detail"].as_str().unwrap().contains("TRN does not match"));
     env.until("rejected event", async || hooks(&env, "participant.rejected", &secret).len() == 1).await;
-    assert!(fiscenvo_asp::partner::cli(&env.st, "participant-reject", &[oid, "again".into()]).await.is_err());
+    assert!(fiscenvo_asp::cli::command(&env.st, "participant-reject", &[oid, "again".into()]).await.is_err());
     // A sandbox client's participant is usable at once.
     let sb = create(&env, &pkey, "Falcon (test)", true).await;
     let (code, s) = env
@@ -386,7 +386,7 @@ async fn the_operator_runs_partners_and_accounts_from_the_cli() {
     let env = need_db!(setup("pt_cli").await);
     let cli = |cmd: &'static str, args: Vec<String>| {
         let st = env.st.clone();
-        async move { fiscenvo_asp::partner::cli(&st, cmd, &args).await }
+        async move { fiscenvo_asp::partner::cli(&st, cmd, &args, "operator").await }
     };
     let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
     let partner = op(&env, "partner-create", &["Desert ERP"]).await;

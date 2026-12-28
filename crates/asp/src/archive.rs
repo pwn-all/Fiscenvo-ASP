@@ -39,7 +39,7 @@ const EXPORT_MAX: std::time::Duration = std::time::Duration::from_secs(3600);
 /// document is in memory at a time, however large the archive, and no database connection is held while the
 /// client reads (each document is fetched by a short keyset query). The export keeps its request slot until
 /// it ends; it is cut off when the client reads slower than BODY_MIN_RATE (after HEADER_READ_TIMEOUT_SECS) or
-/// after an hour.
+/// after an hour. Who asked for which days is in the audit log before the first line goes out.
 pub async fn export(State(st): State<AppState>, c: Caller, Params(r): Params<Range>) -> ApiResult<Response> {
     c.require("archive:read")?;
     let (from, to) = (date(&r.from)?, date(&r.to)?);
@@ -55,6 +55,8 @@ pub async fn export(State(st): State<AppState>, c: Caller, Params(r): Params<Ran
             "this account already has the most archive exports in progress; retry when one ends",
         ));
     };
+    let days = json!({ "from": r.from, "to": r.to });
+    crate::audit::record(&st, &c.actor(), Some(c.client_id), "archive.export", "", days).await?;
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<String, std::io::Error>>(1);
     // Set only when every document was written: otherwise the stream ends with an error, so the client sees
     // the export is incomplete (it cannot always be told through a channel a slow client keeps full).
@@ -317,12 +319,13 @@ async fn write_lines(
     }
 }
 
-/// Deletes, when `PURGE_EXPIRED=true`, documents past their retention date (their objects first, then the rows,
-/// in batches: a purge interrupted in between leaves rows whose objects are already gone, and the next run
-/// finishes them), what is known of end users who left as long ago (`end_user::purge`) and then whole months of the
-/// documents' records (document events, transmissions: `partitions::drop_expired`). Always, purge or not: operational
-/// records past theirs (whole months of webhook events and job history after RETENTION_OPERATIONAL_DAYS, AS4 duplicate
-/// markers after 400 days). A periodic task of the leader; returns how many documents went.
+/// Deletes, when `PURGE_EXPIRED=true`, documents past their retention date (their objects first, then the rows, in
+/// batches: a purge interrupted in between leaves rows whose objects are already gone, and the next run finishes them),
+/// what is known of end users who left as long ago (`end_user::purge`), entries of the audit log that are as old
+/// (`audit::purge`) and then whole months of the documents' records (document events, transmissions:
+/// `partitions::drop_expired`). Always, purge or not: operational records past theirs (whole months of webhook events
+/// and job history after RETENTION_OPERATIONAL_DAYS, AS4 duplicate markers after 400 days). A periodic task of the
+/// leader; returns how many documents went.
 pub async fn purge_expired(st: &AppState) -> Result<u64, sqlx::Error> {
     let mut n = 0;
     // On by (retain_until, id): a document whose objects cannot be deleted now waits for the next run without
@@ -402,6 +405,7 @@ pub async fn purge_expired(st: &AppState) -> Result<u64, sqlx::Error> {
     }
     if st.cfg.purge_expired {
         crate::end_user::purge(st).await?;
+        crate::audit::purge(st).await?;
     }
     // After the documents: a month of events goes only once none of its documents is left.
     let dropped = crate::partitions::drop_expired(

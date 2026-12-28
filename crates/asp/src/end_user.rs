@@ -356,32 +356,28 @@ pub(crate) async fn view(st: &AppState, client: Uuid, participant: Uuid) -> ApiR
 
 // ---- the operator's checks ------------------------------------------------------------------------------------------
 
-/// Who ran a command, and what they checked a record against.
-#[derive(Default)]
+/// Who checks a record, as the audit log names them (`cli::actor`), and against what.
 pub struct Check {
-    pub by: Option<String>,
+    pub actor: String,
     pub against: Option<String>,
 }
 
-impl Check {
-    /// `--by <name>` and, of a command that records a check, `--against <register or document>`.
-    pub fn from_args(args: &[String], checks: bool) -> Result<Check, String> {
-        let mut check = Check::default();
-        for option in args.chunks(2) {
-            let value = match option[0].as_str() {
-                "--by" => &mut check.by,
-                "--against" if checks => &mut check.against,
-                other => return Err(format!("{other:?} is no option of this command")),
-            };
-            let given = option.get(1).ok_or_else(|| format!("{} needs a value", option[0]))?;
-            *value = Some(crate::partner::text(given, &option[0], 300).map_err(|e| e.message)?);
-        }
-        Ok(check)
+impl Default for Check {
+    fn default() -> Check {
+        Check { actor: "operator".into(), against: None }
     }
+}
 
-    /// Who did it, as the audit log names it.
-    pub fn actor(&self) -> String {
-        self.by.as_ref().map_or("operator".into(), |name| format!("operator:{name}"))
+impl Check {
+    /// `--against <register or document>`, of a command that records a check.
+    pub fn from_args(args: &[String], actor: &str) -> Result<Check, String> {
+        let against = match args {
+            [] => None,
+            [option, ..] if option != "--against" => return Err(format!("{option:?} is no option of this command")),
+            [option, given] => Some(crate::partner::text(given, option, 300).map_err(|e| e.message)?),
+            _ => return Err("--against needs one value".into()),
+        };
+        Ok(Check { actor: actor.into(), against })
     }
 }
 
@@ -417,7 +413,7 @@ pub(crate) async fn check_in(
             false => Ok(String::new()),
         };
     };
-    add_in(conn, st, participant, &check.actor(), "check", json!({ "against": against })).await.map_err(e)?;
+    add_in(conn, st, participant, &check.actor, "check", json!({ "against": against })).await.map_err(e)?;
     let (client, partner, due, version): (Uuid, Option<Uuid>, OffsetDateTime, Option<OffsetDateTime>) = sqlx::query_as(
         "UPDATE participants p SET checked_at = now(), check_due = now() + interval '1 year'
            FROM clients c WHERE p.id = $1 AND c.id = p.client_id
@@ -430,8 +426,8 @@ pub(crate) async fn check_in(
     .await
     .map_err(e)?;
     let due = crate::rfc3339(due);
-    let (actor, target) = (check.actor(), participant.to_string());
-    crate::partner::audit(conn, &actor, partner, Some(client), "end_user.check", &target, json!({ "due": due }))
+    let (actor, target) = (&check.actor, participant.to_string());
+    crate::partner::audit(conn, actor, partner, Some(client), "end_user.check", &target, json!({ "due": due }))
         .await
         .map_err(e)?;
     // The client may have changed it since the operator looked: the time tells.
@@ -494,13 +490,13 @@ fn id(s: &str) -> Result<Uuid, String> {
     Uuid::parse_str(s).map_err(|_| "participant id is a UUID".into())
 }
 
-/// Runs one of [`CLI_COMMANDS`]; Ok is what to print.
-pub async fn cli(st: &AppState, cmd: &str, args: &[String]) -> Result<String, String> {
+/// Runs one of [`CLI_COMMANDS`] for `actor`; Ok is what to print.
+pub async fn cli(st: &AppState, cmd: &str, args: &[String], actor: &str) -> Result<String, String> {
     let e = |e: sqlx::Error| e.to_string();
     let mut tx = st.db.begin().await.map_err(e)?;
     let out = match (cmd, args) {
         ("participant-checked", [participant, options @ ..]) => {
-            let (participant, check) = (id(participant)?, Check::from_args(options, true)?);
+            let (participant, check) = (id(participant)?, Check::from_args(options, actor)?);
             if check.against.is_none() {
                 return Err("say what it was checked against: --against <register or document>".into());
             }
@@ -513,11 +509,11 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String]) -> Result<String, St
             taken_on.ok_or("no participant with this id was taken on (a claim is checked by participant-verify)")?;
             check_in(&mut tx, st, participant, &check).await?
         }
-        ("end-user-set", [participant, path, options @ ..]) => {
-            let (participant, check) = (id(participant)?, Check::from_args(options, false)?);
+        ("end-user-set", [participant, path]) => {
+            let participant = id(participant)?;
             let file = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
             let given: EndUser = serde_json::from_slice(&file).map_err(|e| format!("{path}: {e}"))?;
-            let changed = change_in(&mut tx, st, participant, None, &given, &check.actor()).await;
+            let changed = change_in(&mut tx, st, participant, None, &given, actor).await;
             changed.map_err(|e| format!("{participant}: {}", e.message))?;
             let items: Vec<String> = sqlx::query_scalar("SELECT end_user_items FROM participants WHERE id = $1")
                 .bind(participant)
@@ -551,8 +547,7 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String]) -> Result<String, St
                 .collect::<Vec<_>>()
                 .join("\n")
         }
-        ("end-users-deadline", [day, options @ ..]) => {
-            let check = Check::from_args(options, false)?;
+        ("end-users-deadline", [day]) => {
             let at = crate::archive::date(day).map_err(|_| "the deadline is a day, YYYY-MM-DD")?;
             if at > OffsetDateTime::now_utc() + time::Duration::days(366) {
                 return Err("everybody has to be checked once a year: name a day within a year".into());
@@ -560,14 +555,12 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String]) -> Result<String, St
             let sql = format!("UPDATE participants p SET check_due = $1 WHERE p.checked_at IS NULL AND {TAKEN_ON}");
             let n = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(at).execute(&mut *tx).await.map_err(e)?.rows_affected();
             let detail = json!({ "participants": n });
-            crate::partner::audit(&mut tx, &check.actor(), None, None, "end_users.deadline", day, detail)
-                .await
-                .map_err(e)?;
+            crate::partner::audit(&mut tx, actor, None, None, "end_users.deadline", day, detail).await.map_err(e)?;
             format!("{n} participants that nobody has checked yet are due on {day}")
         }
         _ => return Err(crate::cli::usage()),
     };
-    tx.commit().await.map_err(e)?;
+    crate::audit::commit(tx, st).await.map_err(e)?;
     Ok(out)
 }
 

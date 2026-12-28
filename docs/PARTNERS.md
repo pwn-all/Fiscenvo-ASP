@@ -223,10 +223,11 @@ the partner key and the client key at once.
 
 ## Audit
 
-Every change through the partner API and every operator command on partners, clients, keys, participant claims and the records of end
-users is recorded with who did it (`partner_key:<key id>`, `operator`, or `operator:<name>` where the command was told `--by`; a
-company's own change of its record with `key:<key id>`), the client, the action and its target; never a secret. The operator reads it
-with `fiscenvo-asp partner-audit <partner-id> [count]`.
+Every change through the partner API, every command by which the operator changes something, and what a company changes
+with its own key (participants, its record, its webhook, an archive export, a cancellation) is recorded with who did it
+(`partner_key:<key id>`, `operator:<name>`, `key:<key id>`), the client, the action and its target; never a secret, of a
+webhook the host only. The operator reads yours, with those of your clients, with `fiscenvo-asp partner-audit
+<partner-id> [count]`. The log shows when somebody has touched it ([OPERATIONS.md](OPERATIONS.md#who-did-what)).
 
 ## Errors
 
@@ -247,6 +248,9 @@ Errors are the client API's JSON: `{"error":"<code>","message":"<text>"}`.
 
 ## The operator's commands
 
+In production those that change something also want `--by "<your name>"`, or `OPERATOR` in the environment
+([OPERATIONS.md](OPERATIONS.md#say-who-you-are)).
+
 ```sh
 fiscenvo-asp partner-create "Desert ERP"                       # prints the partner id
 fiscenvo-asp partner-key-create <partner-id> [scope,...] [label]  # prints the key once
@@ -260,7 +264,7 @@ fiscenvo-asp client-suspend <client-id> | client-reactivate <client-id>  # the o
 fiscenvo-asp key-create <client-id> [scope,...] [label] | key-revoke <key-id>
 fiscenvo-asp participant-pending                               # claims waiting, with the partner's evidence and what the record lacks
 fiscenvo-asp end-user-evidence <participant-id>                # who the company is, and its history
-fiscenvo-asp participant-verify <participant-id> --against <register or document> [--by <name>]
+fiscenvo-asp participant-verify <participant-id> --against <register or document>
 fiscenvo-asp participant-reject <participant-id> <reason>
 fiscenvo-asp participant-directory <participant-id> on|off     # its name and country in the Peppol Directory
 fiscenvo-asp sandbox-cleanup

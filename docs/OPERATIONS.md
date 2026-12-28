@@ -63,6 +63,9 @@ fiscenvo-asp key-create <client-id> documents:write,documents:read,participants:
 fiscenvo-asp serve
 ```
 
+In production a command that changes something wants to know who you are: add `--by "<your name>"`, or set `OPERATOR` in your
+environment ([Who did what](#who-did-what)). The examples in this document leave that out.
+
 ### Verifying participants
 
 A client registers its company with `POST /v1/participants`; the participant is `unverified` and can do nothing
@@ -73,7 +76,7 @@ invoices and tax reports under that identifier and receives its invoices. Then:
 ```sh
 fiscenvo-asp participant-pending                   # id, TIN, name, client, partner, when, the partner's evidence, country, specifications, what the record lacks
 fiscenvo-asp end-user-evidence <participant-id>    # the company's record, to compare with the register
-fiscenvo-asp participant-verify <participant-id> --against "EmaraTax, TRN certificate" --by "Jane Doe"
+fiscenvo-asp participant-verify <participant-id> --against "EmaraTax, TRN certificate"
                                                    # pending -> registered in the SML by the job worker
 fiscenvo-asp participant-reject <participant-id> <reason>   # the claim is removed; the client and partner see why
 ```
@@ -143,14 +146,14 @@ It is personal data in part: write what you have seen, no numbers of identity do
 [the Dutch authority's best practice](https://www.peppolautoriteit.nl/site/binaries/site-content/collections/documents/2025/08/13/end-user-identification-best-practice/eui-best-practise-npa-v2-4.pdf).
 
 ```sh
-fiscenvo-asp end-user-set <participant-id> record.json --by "Jane Doe"   # any of the items, as in the API; /dev/stdin reads from a pipe
-fiscenvo-asp participant-checked <participant-id> --against "brreg.no" --by "Jane Doe"   # compared again: due again in a year
+fiscenvo-asp end-user-set <participant-id> record.json   # any of the items, as in the API; /dev/stdin reads from a pipe
+fiscenvo-asp participant-checked <participant-id> --against "brreg.no"   # compared again: due again in a year
 fiscenvo-asp end-users-due                         # whose record lacks something, or is to be checked within 30 days
 fiscenvo-asp end-user-evidence <participant-id>    # everything with its history, by the items above: for an authority
 ```
 
 A check is yours to make: compare the record with the register, then say so. The client reads what `--against` says, and not who
-`--by` was. The answer names the time of the version that is now recorded as checked; if it is not the one you compared, the client
+of you it was. The answer names the time of the version that is now recorded as checked; if it is not the one you compared, the client
 has changed it in between. A change by anybody makes the participant due for a check at once, a year does too, and it stays on the
 network meanwhile. Work through `end-users-due` every month: it lists who will be due within 30 days, and whose record lacks
 something. In production `asp_end_users_due` counts those who are due by now (`AspEndUsersDue` after a day) and
@@ -596,8 +599,8 @@ put it first (`k2:<new>,k1:<old>`). New data is sealed with `k2`, old data still
 services that were not restarted yet meet data that they cannot open: workers leave it to the others ("sealed with a key
 that ARCHIVE_KEYS does not have here"), and the API shows a document's errors and events empty until then.
 Keep every key as long as data sealed with it is retained (7+ years per UAE PASR Annexure Item 5; the record of an
-[end user](#who-your-end-users-are) for as long as you serve it, and `RETENTION_YEARS` more). Re-sealing old rows with the new key is not
-automated yet. `API_KEY_PEPPER` cannot rotate without reissuing every API key.
+[end user](#who-your-end-users-are) for as long as you serve it, and `RETENTION_YEARS` more; the [audit log](#who-did-what) as long as
+documents). Re-sealing old rows with the new key is not automated yet. `API_KEY_PEPPER` cannot rotate without reissuing every API key.
 
 ## Backups and restore
 
@@ -605,7 +608,7 @@ automated yet. `API_KEY_PEPPER` cannot rotate without reissuing every API key.
   are sealed objects in the bucket. Use continuous archiving (WAL) plus daily base backups, encrypted, kept in a
   region that your country's rules allow (in the UAE a UAE region), retention at least the document retention; for the bucket,
   versioning (deletes recoverable for the backup window) and replication, for the UAE within its regions. Restore both from the same point in time. Test a restore monthly
-  into an `asp_restore_*` database and run `fiscenvo-asp migrate` against it. The UNLOGGED tables (rate buckets,
+  into an `asp_restore_*` database and run `fiscenvo-asp migrate` and `audit-verify` against it. The UNLOGGED tables (rate buckets,
   quota slots, shared cache) are not in backups and need not be.
 * Back up the **keys separately** from the database (secrets manager / KMS): a database backup is useless without
   `ARCHIVE_KEYS`, and leaked backups are useless without them.
@@ -633,7 +636,8 @@ their bounds. Whole months of webhook events and finished jobs (`job_history`, w
 after they finished) are dropped after `RETENTION_OPERATIONAL_DAYS` (90), and AS4 duplicate markers after 400
 days, whether purging is on or not. With purging on, document events and transmissions go too, after
 `RETENTION_YEARS` (a month of events only once none of its documents is left); so does what is known of an
-[end user](#who-your-end-users-are), the partner's evidence included, `RETENTION_YEARS` after its participant was removed.
+[end user](#who-your-end-users-are), the partner's evidence included, `RETENTION_YEARS` after its participant was removed, and so do
+entries of the [audit log](#who-did-what) that are as old.
 After the upgrade to migration 0005 everything older sits in `<table>_legacy` partitions; they go as a whole once
 their newest row is past retention. If the leader was down for months (`asp_partitions_ahead_days` below 0),
 inserts into those tables fail: run `fiscenvo-asp migrate` (it creates the missing months) and investigate the
@@ -646,6 +650,88 @@ MD 168/2026 Art. 8(5) requires compliance with end-user-specific hosting, storag
 State" from the e-invoice storage rule. Recommended: host the service, PostgreSQL, backups, logs and the KMS in a
 UAE cloud region (e.g. a UAE region of a major cloud, or a UAE sovereign cloud for government clients), and record
 the region per client in the contract.
+
+## Who did what
+
+Peppol wants every account to belong to one person, and everything that is done on its systems logged, protected against
+changes and reviewed frequently: §6.6.2.6 and §6.6.2.7 of OpenPeppol's
+[Internal Regulations Part II 5.0.0](https://openpeppol.atlassian.net/wiki/spaces/AF/pages/3963191334), read on
+28 December 2026. The audit log has an entry for every change made with an operator command, with a partner key, or by a
+client with its key: its participants and the records of the companies behind them, its webhook, an export of its
+archive, a cancellation. (What becomes of a document is in the events of that document.) What somebody changes with SQL,
+as some of the recipes under [Incidents](#incidents) do, is not in it: write that down yourselves, and give the
+database's password to nobody who can do without.
+
+### Say who you are
+
+In production every command that changes something is refused without a name: `--by "Jane Doe"`, or `OPERATOR` in the
+environment; the option wins. Set the variable where each person signs in, never in a file that several of you use:
+
+```sh
+echo 'export OPERATOR="Jane Doe"' >> ~/.profile          # on the operator host, each in their own account
+sudo --preserve-env=OPERATOR -u fiscenvo-asp …           # sudo drops it otherwise, and systemd-run and containers do too: there use --by
+kubectl -n fiscenvo-asp exec deploy/asp-api -- /usr/local/bin/fiscenvo-asp client-suspend <client-id> --by "Jane Doe"
+```
+
+The service takes the name as you write it. That it is true has to come from the host: an account and a second factor
+for each person, and nobody else who can run commands there. Commands that only read want no name, and neither do
+`serve` and `migrate`, which your deployment runs (`SELECT * FROM _sqlx_migrations` says which migration was applied
+when).
+
+### Read the log
+
+```sh
+fiscenvo-asp audit-log person "Jane Doe"                  # what she did, the newest first: 50 entries, or as many as you say
+fiscenvo-asp audit-log client <client-id> 200             # what happened to a client; also partner, participant and document
+fiscenvo-asp audit-log person key:3f2a9c0d1e2f            # what was done with a key; partner_key:<id>; system: the service itself
+fiscenvo-asp audit-export 2027-01-01 2027-02-01           # the days from the first to the one before the second, as lines of JSON
+```
+
+An entry has the time, who it was, the client and its partner, the action, its target and some details; never a secret,
+and not what the record of a company says. What is changed outside this database (the SML, a national SMP), or in many
+steps, has two: `"step":"begins"` before it, and `"done"`, or `"failed"` with the reason, after it. One that only begins
+was interrupted: see what has become of it. For your SIEM, run every night
+
+```sh
+fiscenvo-asp audit-export "$(date -u -d yesterday +%F)" "$(date -u +%F)"
+```
+
+### See whether somebody has touched it
+
+The database refuses to change or delete an entry. Whoever owns the database can get past that, but not unseen: every
+entry is sealed over itself and the entry before it, with a key derived from `ARCHIVE_KEYS`, which the database does not
+have.
+
+```sh
+fiscenvo-asp audit-verify "$(cat head)" > said && sed -n 's/^head //p' said > head       # (the first time without a head)
+```
+
+It reads the whole log and ends with `head <number>:<seal>`, the last entry. Keep that outside the database and give it
+the next time: an end that was cut off shows nowhere else. (The leader writes the head into the workers' log too, every
+hour: "the audit log ends here". Wherever you send that log, there is one. So is there in every line of an export: `n`
+and `mac`.) Run it from cron once a day; it exits with 1 and says what it has found:
+
+| | |
+| - | - |
+| `not as it was written: entry …` | Somebody has changed this entry in the database, or its seal. |
+| `removed: …` | These are gone, and not by the retention. |
+| `the end was cut off: …` | So are the last ones, those before the head that you have kept. |
+| `… the log was written anew` | So are the last ones, and the service has written others in their place since then; or somebody who has `ARCHIVE_KEYS` too has written all of it. |
+| `not sealed by who wrote it: …` | No node of this release has written it. A node of 2.0 has, during the upgrade, or somebody put it into the database by hand. Look at each; the head that is printed with them stands for your having done so, and with it they are not named again. |
+| `cannot be checked without the key …` | Put this key back into `ARCHIVE_KEYS`. |
+
+After the database was restored to an earlier time, or failed over to a copy that lagged behind, its log ends earlier
+too: note that, and go on with the new head. Else everything but the last two is a security incident: copy the database
+as it is, and compare the log with what your SIEM has.
+
+**Upgrading from 2.0:** the entries from before the upgrade have no seal; `audit-verify` says how many they are. Nodes
+that still run 2.0 go on writing such entries, and the next node of 2.1 seals them where it finds them, within an hour
+at the latest. When the last old node has been gone for an hour, run `audit-verify`, look at what it names, and keep the
+head.
+
+**Retention:** with `PURGE_EXPIRED` entries go `RETENTION_YEARS` after they were written, the oldest first, and an entry
+`audit.purge` says up to where; `audit-verify` begins there. Nothing is deleted while the part that is due is not as it
+was written.
 
 ## Monitoring
 

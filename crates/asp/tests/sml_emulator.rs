@@ -528,7 +528,8 @@ async fn in_production_a_participant_migrates_in_with_a_complete_and_checked_rec
     let server = Server::start().await;
     let old = need_db!(server.env("sml_from_eu", "old").await);
     let mut new = server.env("sml_to_eu", "new").await.unwrap();
-    std::sync::Arc::make_mut(&mut new.st.cfg).stage = fiscenvo_asp::config::Stage::Production;
+    let live = std::sync::Arc::make_mut(&mut new.st.cfg);
+    (live.stage, live.operator) = (fiscenvo_asp::config::Stage::Production, Some("Omar Said".into()));
     register(&old).await;
     register(&new).await;
     let (_, from) = pending(&old).await;

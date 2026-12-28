@@ -283,7 +283,10 @@ async fn the_operator_commands_manage_clients_keys_participants_and_report_previ
     let mut live = production(&f, &db);
     live.extend(database(&db).into_iter().skip(1));
     sqlx::query("UPDATE participants SET status = 'failed'").execute(&pool).await.unwrap();
-    let (code, _, err) = run(&live, &["participant-verify", &pid, "--against", "EmaraTax"]);
+    let verify = ["participant-verify", &pid, "--against", "EmaraTax"];
+    let (code, _, err) = run(&live, &verify);
+    assert_eq!((code, err.contains("say who you are with --by")), (1, true), "nor by somebody nameless: {err}");
+    let (code, _, err) = run(&with(live.clone(), "OPERATOR", Some("Omar Said")), &verify);
     assert_eq!((code, err.contains("the end user's record lacks legal_id, address,")), (1, true), "{err}");
     let (code, out, err) = run(&env, &["participant-verify", &pid, "--against", "EmaraTax"]);
     assert_eq!((code, out.contains("verified")), (0, true), "{err}");
@@ -293,6 +296,34 @@ async fn the_operator_commands_manage_clients_keys_participants_and_report_previ
     assert!(out.contains("TransactionStatisticsReport") && out.contains("EndUserStatisticsReport"), "{out}");
     let (code, _, err) = run(&env, &["report-preview", "December"]);
     assert_eq!((code, err.lines().last()), (1, Some("period is YYYY-MM")));
+
+    // The audit log has all of it, under the names; its check fails for whoever runs it from cron, and says why.
+    let live = with(live, "OPERATOR", Some("Omar Said"));
+    assert_eq!(run(&live, &["client-create", "Oasis Retail", "--by", "Jane Doe"]).0, 0);
+    assert_eq!(run(&live, &["client-create", "Gulf Ledger"]).0, 0);
+    let (code, said, _) = run(&live, &["audit-log", "person", "Omar Said"]);
+    assert_eq!((code, said.contains("\toperator:Omar Said\t")), (0, true), "{said}");
+    let (code, head, err) = run(&live, &["audit-verify"]);
+    assert_eq!((code, head.starts_with("head ")), (0, true), "{head} {err}");
+    let head = head.strip_prefix("head ").unwrap();
+    assert_eq!(run(&live, &["audit-verify", head]).0, 0);
+    let (from, to) = (time::OffsetDateTime::now_utc().date() - time::Duration::DAY, "2999-01-01");
+    let exported = cmd(&live, &["audit-export", &from.to_string(), to]).output().unwrap();
+    let exported = String::from_utf8(exported.stdout).unwrap();
+    let lines: Vec<serde_json::Value> = exported.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let newest = lines.last().unwrap();
+    assert_eq!((&newest["actor"], &newest["action"]), (&"operator:Omar Said".into(), &"client.create".into()));
+    assert_eq!(format!("{}:{}", newest["n"], newest["mac"].as_str().unwrap()), head, "a head in every line");
+    assert_eq!(run(&live, &["audit-export", "yesterday", to]).0, 1);
+    let removed =
+        "ALTER TABLE audit_log DISABLE TRIGGER USER; DELETE FROM audit_log WHERE id = (SELECT max(id) FROM audit_log)";
+    sqlx::raw_sql(removed).execute(&pool).await.unwrap();
+    let (code, out, err) = run(&live, &["audit-verify", head]);
+    assert_eq!(
+        (code, out.as_str(), err.contains(&format!("removed: entry {} (id ", newest["n"]))),
+        (1, "", true),
+        "{err}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
