@@ -1,4 +1,5 @@
 {
+  "specification": "pint-ae",
   "kind": "invoice",
   "self_billing": false,
   "out_of_scope": false,

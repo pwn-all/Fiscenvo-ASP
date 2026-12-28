@@ -211,8 +211,10 @@ fn totals_at_the_decimal_limit_are_violations_not_panics() {
 
 // ---- JSON documents -------------------------------------------------------------------------------------------
 
-fn json_example() -> String {
-    std::fs::read_to_string(format!("{}/tests/json/foreign-currency.json", env!("CARGO_MANIFEST_DIR"))).unwrap()
+/// One of PINT AE and one of EN 16931.
+fn json_examples() -> [String; 2] {
+    ["foreign-currency", "bis-billing-3"]
+        .map(|name| std::fs::read_to_string(format!("{}/tests/json/{name}.json", env!("CARGO_MANIFEST_DIR"))).unwrap())
 }
 
 /// Whatever a JSON document becomes: refused with problems that have a rule and, but for the document as a whole,
@@ -233,13 +235,14 @@ fn json_outcome(body: &[u8]) {
 
 #[test]
 fn mutated_json_documents_never_panic_and_what_is_written_reads_back() {
-    let base = json_example();
-    runner(3000)
-        .run(&prop::collection::vec((0u8..4, any::<usize>(), any::<usize>()), 1..6), |e| {
-            json_outcome(mutate(&base, &e).as_bytes());
-            Ok(())
-        })
-        .unwrap();
+    for base in json_examples() {
+        runner(1500)
+            .run(&prop::collection::vec((0u8..4, any::<usize>(), any::<usize>()), 1..6), |e| {
+                json_outcome(mutate(&base, &e).as_bytes());
+                Ok(())
+            })
+            .unwrap();
+    }
 }
 
 /// Any value in any field of a valid document.
@@ -254,21 +257,23 @@ fn any_value_in_any_field_of_a_json_document() {
             _ => at.push(path),
         }
     }
-    let doc: Value = serde_json::from_str(&json_example()).unwrap();
-    let mut paths = Vec::new();
-    leaves(&doc, &mut paths, Vec::new());
-    runner(2000)
-        .run(&(0..paths.len(), json()), |(i, value)| {
-            let mut d = doc.clone();
-            let target = paths[i].iter().fold(&mut d, |v, k| match k.parse::<usize>() {
-                Ok(n) if v.is_array() => &mut v[n],
-                _ => &mut v[k.as_str()],
-            });
-            *target = value;
-            json_outcome(d.to_string().as_bytes());
-            Ok(())
-        })
-        .unwrap();
+    for example in json_examples() {
+        let doc: Value = serde_json::from_str(&example).unwrap();
+        let mut paths = Vec::new();
+        leaves(&doc, &mut paths, Vec::new());
+        runner(1000)
+            .run(&(0..paths.len(), json()), |(i, value)| {
+                let mut d = doc.clone();
+                let target = paths[i].iter().fold(&mut d, |v, k| match k.parse::<usize>() {
+                    Ok(n) if v.is_array() => &mut v[n],
+                    _ => &mut v[k.as_str()],
+                });
+                *target = value;
+                json_outcome(d.to_string().as_bytes());
+                Ok(())
+            })
+            .unwrap();
+    }
 }
 
 // ---- Client API JSON inputs -------------------------------------------------------------------------------------

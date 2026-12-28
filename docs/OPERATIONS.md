@@ -687,11 +687,12 @@ the region per client in the contract.
   for a day ([above](#who-your-end-users-are): a company has changed, or nobody has checked it for a year); `asp_slow_clients_cut_total` or
   `asp_connections_refused_total` rising fast (a slow-client or connection flood);
   certificates expiring within 30 days.
-* JSON submissions (docs/JSON-INVOICES.md) need nothing to configure where `pint-ae` is exchanged: they become PINT AE documents. They cost CPU in the API: reading the JSON
+* JSON submissions (docs/JSON-INVOICES.md) need nothing to configure: they become documents of the specification that they
+  name, of those that this service exchanges (PINT AE when they name none). They cost CPU in the API: reading the JSON
   and writing its UBL (bounded by `MAX_DOCUMENT_BYTES` and `REQUEST_TIMEOUT_SECS`, off the async runtime), and for a
   document the rules refuse, up to 120 validations of cut-down copies to name the field (only for bodies up to
-  512 KiB). `asp_validate_seconds` and the API's CPU show it; refused JSON documents count in `asp_documents_rejected_total`
-  only when their UBL was stored, as for XML.
+  512 KiB, and with official rules within a bound of work, a few seconds at most). `asp_validate_seconds` and the API's
+  CPU show it; refused JSON documents count in `asp_documents_rejected_total` only when their UBL was stored, as for XML.
 * Logs are JSON on stderr with the `trace_id` and `span_id` of the request or job; they never contain document
   contents, keys or API keys. Every API answer carries `X-Request-Id` (the trace id) and `traceparent`; quote it
   when a client reports a problem. With `OTEL_EXPORTER_OTLP_ENDPOINT` set, spans go to your OpenTelemetry

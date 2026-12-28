@@ -361,11 +361,23 @@ impl ResultObserver for Findings {
 impl Rules {
     /// The official verdict on a document under the release in force on `day`; Err when there is none. CPU work.
     pub fn check(&self, spec: &Spec, self_billed: bool, day: Date, xml: &str) -> Result<Vec<Violation>, String> {
+        self.check_within(spec, self_billed, day, xml, MAX_WORK)
+    }
+
+    /// [`Rules::check`] with at most `max_work` units of work for each stylesheet.
+    pub fn check_within(
+        &self,
+        spec: &Spec,
+        self_billed: bool,
+        day: Date,
+        xml: &str,
+        max_work: u32,
+    ) -> Result<Vec<Violation>, String> {
         let releases = self.0.get(&(spec.name, self_billed));
         let sheets = releases.and_then(|r| r.iter().rev().find(|(from, _)| *from <= day).or(r.first()));
         let (_, sheets) = sheets.ok_or_else(|| format!("the official rules of {} are not loaded", spec.name))?;
         let mut findings = Findings::default();
-        let options = TransformOptions { max_work: Some(MAX_WORK), ..TransformOptions::default() };
+        let options = TransformOptions { max_work: Some(max_work), ..TransformOptions::default() };
         for sheet in sheets {
             let Err(e) = sheet.transform_compact(xml, None, &options, &mut findings) else {
                 continue;

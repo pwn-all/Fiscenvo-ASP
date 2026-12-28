@@ -6,6 +6,8 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use uuid::Uuid;
 
+use crate::spec::{self, Spec};
+
 /// Longest text value, in characters (attachment content excepted).
 pub const MAX_TEXT: usize = 4000;
 
@@ -187,7 +189,7 @@ pub enum TransactionType {
     Exports,
 }
 
-/// VAT category codes (UNCL5305 as PINT AE uses them).
+/// VAT category codes (UNCL5305 as PINT AE and EN 16931 use them).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub enum Category {
     /// Standard rate.
@@ -200,8 +202,16 @@ pub enum Category {
     O,
     /// Reverse charge.
     AE,
-    /// Standard rate additional VAT (profit margin scheme).
+    /// Standard rate additional VAT (profit margin scheme), PINT AE only.
     N,
+    /// Intra-community supply. This one and the next ones: EN 16931 only.
+    K,
+    /// Export outside the EU.
+    G,
+    /// IGIC, the tax of the Canary Islands.
+    L,
+    /// IPSI, the tax of Ceuta and Melilla.
+    M,
 }
 
 impl Category {
@@ -213,6 +223,19 @@ impl Category {
             Category::O => "O",
             Category::AE => "AE",
             Category::N => "N",
+            Category::K => "K",
+            Category::G => "G",
+            Category::L => "L",
+            Category::M => "M",
+        }
+    }
+
+    /// Whether PINT AE (`uae`) or EN 16931 has it.
+    pub fn is_of(self, uae: bool) -> bool {
+        match self {
+            Category::N => uae,
+            Category::K | Category::G | Category::L | Category::M => !uae,
+            _ => true,
         }
     }
 }
@@ -229,10 +252,28 @@ fn bool_or_null<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     Ok(Option::<bool>::deserialize(d)?.unwrap_or(false))
 }
 
+/// The specifications this model can say, by their names (`spec`): PINT AE, and EN 16931 as BIS Billing 3.0.
+pub const SPECIFICATIONS: [&str; 2] = ["pint-ae", "bis-billing-3"];
+
+fn pint_ae() -> &'static Spec {
+    &spec::PINT_AE
+}
+
+fn specification<'de, D: Deserializer<'de>>(d: D) -> Result<&'static Spec, D::Error> {
+    let Some(name) = Option::<String>::deserialize(d)? else { return Ok(pint_ae()) };
+    spec::all()
+        .find(|s| s.name == name && SPECIFICATIONS.contains(&s.name))
+        .ok_or_else(|| D::Error::custom(format!("must be one of {}", SPECIFICATIONS.join(", "))))
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Document {
+    #[serde(default = "pint_ae", deserialize_with = "specification")]
+    pub specification: &'static Spec,
     pub kind: Kind,
+    /// BT-3, where it is another one than `kind` and `self_billing` say.
+    pub type_code: Option<Text>,
     #[serde(default, deserialize_with = "bool_or_null")]
     pub self_billing: bool,
     #[serde(default, deserialize_with = "bool_or_null")]
@@ -243,8 +284,11 @@ pub struct Document {
     pub issue_time: Option<Time>,
     pub due_date: Option<Date>,
     pub tax_point_date: Option<Date>,
+    /// BT-8.
+    pub tax_point_date_code: Option<Text>,
     pub currency: Text,
     pub exchange_rate: Option<Num>,
+    pub vat_accounting: Option<VatAccounting>,
     #[serde(default)]
     pub transaction_type: Vec<TransactionType>,
     pub note: Option<Text>,
@@ -287,6 +331,15 @@ pub struct Document {
     pub totals: Option<Totals>,
 }
 
+/// The VAT total in the currency of the seller's country (BT-6, BT-111). EN 16931 has no exchange rate, so the amount
+/// is the client's own.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VatAccounting {
+    pub currency: Text,
+    pub vat_total: Money,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Identifier {
@@ -326,6 +379,8 @@ pub struct Party {
     pub identifiers: Vec<Identifier>,
     pub trn: Option<Text>,
     pub tin: Option<Text>,
+    pub vat_id: Option<Text>,
+    pub tax_registration_id: Option<Text>,
     pub legal_registration: Option<LegalRegistration>,
     pub legal_form: Option<Text>,
     pub address: Address,
@@ -336,6 +391,7 @@ pub struct Party {
 #[serde(deny_unknown_fields)]
 pub struct LegalRegistration {
     pub id: Text,
+    pub scheme: Option<Text>,
     #[serde(rename = "type")]
     pub kind: Option<Text>,
     pub authority: Option<Text>,
@@ -367,13 +423,15 @@ pub struct Payee {
     pub name: Text,
     pub identifier: Option<Identifier>,
     pub legal_registration_id: Option<Text>,
+    pub legal_registration_scheme: Option<Text>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaxRepresentative {
     pub name: Text,
-    pub trn: Text,
+    pub trn: Option<Text>,
+    pub vat_id: Option<Text>,
     pub address: Address,
 }
 
@@ -420,6 +478,8 @@ pub struct Card {
 pub struct Mandate {
     pub id: Text,
     pub payer_account: Option<Text>,
+    /// BT-90.
+    pub creditor_id: Option<Text>,
 }
 
 /// A document level allowance or charge.

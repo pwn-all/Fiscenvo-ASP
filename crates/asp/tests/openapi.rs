@@ -181,13 +181,13 @@ fn every_example_validates_against_its_schema() {
         let claim = json!({ "identifier": SELLER, "name": "n", "country": null, "specifications": null });
         assert_eq!(v.check(&format!("/components/schemas/{schema}"), &claim), Ok(()));
     }
-    // The JSON document example is the repository's tested one.
-    let example = &spec["components"]["requestBodies"]["Document"]["content"]["application/json"]["examples"]["standard_invoice"]
-        ["value"];
-    let tested: Value =
-        serde_json::from_str(&std::fs::read_to_string(dir().join("tests/json/standard-invoice.json")).unwrap())
-            .unwrap();
-    assert_eq!(example, &tested, "the example is crates/asp/tests/json/standard-invoice.json");
+    // The JSON document examples are the repository's tested ones.
+    let examples = &spec["components"]["requestBodies"]["Document"]["content"]["application/json"]["examples"];
+    for (example, file) in [("standard_invoice", "standard-invoice.json"), ("bis_billing_3", "bis-billing-3.json")] {
+        let tested = std::fs::read_to_string(dir().join("tests/json").join(file)).unwrap();
+        let tested: Value = serde_json::from_str(&tested).unwrap();
+        assert_eq!(examples[example]["value"], tested, "the example is crates/asp/tests/json/{file}");
+    }
 }
 
 /// Error codes the API code can answer with: the code after `StatusCode::…` in `ApiError::new`/`Self::new` and

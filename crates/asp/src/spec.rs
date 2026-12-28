@@ -152,10 +152,15 @@ impl Spec {
         self.self_billing.is_some_and(|(_, p)| p == process.value)
     }
 
+    /// The CustomizationID and ProfileID of its billing or self-billing document, where it has one.
+    pub fn identifiers(&self, self_billed: bool) -> Option<(&'static str, &'static str)> {
+        if self_billed { self.self_billing } else { Some(self.billing) }
+    }
+
     /// Document type and process of an invoice or credit note, self-billed or not; None when the specification has
     /// no such document.
     pub fn document_type(&self, kind: Kind, self_billed: bool) -> Option<(Id, Id)> {
-        let (customization, process) = if self_billed { self.self_billing? } else { self.billing };
+        let (customization, process) = self.identifiers(self_billed)?;
         let (ns, root) = match kind {
             Kind::Invoice => (ubl::INVOICE_NS, "Invoice"),
             Kind::CreditNote if self.credit_notes => (ubl::CREDIT_NOTE_NS, "CreditNote"),

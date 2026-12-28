@@ -199,6 +199,109 @@
         "content": {
           "application/json": {
             "examples": {
+              "bis_billing_3": {
+                "summary": "A Belgian invoice in BIS Billing 3.0",
+                "value": {
+                  "allowances": [
+                    {
+                      "base_amount": "742.00",
+                      "percent": "5",
+                      "reason": "Volume discount",
+                      "reason_code": "95",
+                      "vat": {
+                        "category": "S",
+                        "rate": "21"
+                      }
+                    }
+                  ],
+                  "buyer": {
+                    "address": {
+                      "city": "Mechelen",
+                      "country": "BE",
+                      "postal_code": "2800",
+                      "street": "Grote Markt 3"
+                    },
+                    "endpoint": "0208:0987654394",
+                    "name": "Het Anker NV",
+                    "vat_id": "BE0987654394"
+                  },
+                  "currency": "EUR",
+                  "delivery": {
+                    "date": "2026-12-11"
+                  },
+                  "due_date": "2027-01-14",
+                  "issue_date": "2026-12-15",
+                  "kind": "invoice",
+                  "lines": [
+                    {
+                      "gross_price": "199.00",
+                      "item": {
+                        "name": "Office chair",
+                        "sellers_id": "CH-204"
+                      },
+                      "price": "185.50",
+                      "quantity": "4",
+                      "unit_code": "H87",
+                      "vat": {
+                        "category": "S",
+                        "rate": "21"
+                      }
+                    },
+                    {
+                      "item": {
+                        "name": "Handbook of safety at work"
+                      },
+                      "price": "12.95",
+                      "quantity": "30",
+                      "unit_code": "H87",
+                      "vat": {
+                        "category": "S",
+                        "rate": "6"
+                      }
+                    },
+                    {
+                      "item": {
+                        "description": "One day, given by a recognised school",
+                        "name": "Safety course"
+                      },
+                      "price": "250",
+                      "quantity": "1",
+                      "unit_code": "C62",
+                      "vat": {
+                        "category": "E",
+                        "exemption_reason_code": "VATEX-EU-132-1I"
+                      }
+                    }
+                  ],
+                  "number": "2026-0417",
+                  "order_reference": "PO-5521",
+                  "payment_means": [
+                    {
+                      "account": {
+                        "id": "BE71096123456769"
+                      },
+                      "code": "30",
+                      "payment_id": "+++090/9337/55493+++"
+                    }
+                  ],
+                  "seller": {
+                    "address": {
+                      "city": "Gent",
+                      "country": "BE",
+                      "postal_code": "9000",
+                      "street": "Kerkstraat 12"
+                    },
+                    "endpoint": "0208:0123456749",
+                    "legal_registration": {
+                      "id": "0123456749",
+                      "scheme": "0208"
+                    },
+                    "name": "Kantoor Plus BV",
+                    "vat_id": "BE0123456749"
+                  },
+                  "specification": "bis-billing-3"
+                }
+              },
               "standard_invoice": {
                 "summary": "A standard tax invoice",
                 "value": {
@@ -293,7 +396,7 @@
             }
           }
         },
-        "description": "The invoice or credit note as UBL 2.1 (`application/xml` or `text/xml`, UTF-8): PINT AE, or another `Specification` this service exchanges; or the JSON document (`application/json`), always PINT AE. At most `MAX_DOCUMENT_BYTES`.",
+        "description": "The invoice or credit note as UBL 2.1 (`application/xml` or `text/xml`, UTF-8): PINT AE, or another `Specification` this service exchanges; or the JSON document (`application/json`), PINT AE too or what its `specification` names. At most `MAX_DOCUMENT_BYTES`.",
         "required": true
       },
       "EndUser": {
@@ -2152,7 +2255,7 @@
       },
       "JsonDocument": {
         "additionalProperties": false,
-        "description": "POST /v1/documents and POST /v1/validate with Content-Type: application/json. Unknown fields, duplicate keys and blank strings are refused. Amounts are decimal strings or JSON numbers in plain notation; they are never read through a float. See docs/JSON-INVOICES.md.",
+        "description": "POST /v1/documents and POST /v1/validate with Content-Type: application/json. The document names its specification: PINT AE when it names none, or EN 16931 as Peppol BIS Billing 3.0. A field that is marked as the other's is refused. Unknown fields, duplicate keys and blank strings are refused too. IBT-005 of PINT AE is BT-5 of EN 16931, and so on. Amounts are decimal strings or JSON numbers in plain notation; they are never read through a float. See docs/JSON-INVOICES.md.",
         "properties": {
           "accounting_cost": {
             "$ref": "#/components/schemas/JsonDocumentText",
@@ -2185,11 +2288,11 @@
                 },
                 "id": {
                   "$ref": "#/components/schemas/JsonDocumentText",
-                  "description": "IBT-122."
+                  "description": "IBT-122. EN 16931: alone it refers to a document that the buyer has."
                 },
                 "mime_code": {
                   "$ref": "#/components/schemas/JsonDocumentText",
-                  "description": "IBT-125-1, with content: application/pdf, image/png, image/jpeg, text/csv, application/xml, .xlsx or .ods types."
+                  "description": "IBT-125-1, with content: application/pdf, image/png, image/jpeg, text/csv, .xlsx or .ods types, in PINT AE application/xml."
                 },
                 "uri": {
                   "$ref": "#/components/schemas/JsonDocumentText",
@@ -2205,7 +2308,7 @@
           },
           "beneficiary_id": {
             "$ref": "#/components/schemas/JsonDocumentText",
-            "description": "BTAE-01 beneficiary ID (free trade zone)."
+            "description": "PINT AE only: BTAE-01 beneficiary ID (free trade zone)."
           },
           "billing_period": {
             "additionalProperties": false,
@@ -2217,7 +2320,7 @@
               },
               "frequency": {
                 "$ref": "#/components/schemas/JsonDocumentText",
-                "description": "IBT-008 frequency of billing: DLY, WKY, Q15, MTH, Q45, Q60, QTR, YRL, HYR or OTH."
+                "description": "PINT AE only: IBT-008 frequency of billing: DLY, WKY, Q15, MTH, Q45, Q60, QTR, YRL, HYR or OTH."
               },
               "start_date": {
                 "$ref": "#/components/schemas/JsonDocumentDate",
@@ -2232,7 +2335,7 @@
           },
           "buyer_reference": {
             "$ref": "#/components/schemas/JsonDocumentText",
-            "description": "IBT-010."
+            "description": "IBT-010. EN 16931 wants it or order_reference."
           },
           "charges": {
             "description": "IBG-21 document level charges.",
@@ -2247,10 +2350,10 @@
           },
           "contract_value": {
             "$ref": "#/components/schemas/JsonDocumentText",
-            "description": "BTAE-05 contract value (text); needs contract_reference."
+            "description": "PINT AE only: BTAE-05 contract value (text); needs contract_reference."
           },
           "credit_note_reasons": {
-            "description": "BTAE-03 credit note reason codes (one in PINT AE 1.0.5), credit notes only.",
+            "description": "PINT AE only: BTAE-03 credit note reason codes (one in PINT AE 1.0.5), credit notes only.",
             "items": {
               "$ref": "#/components/schemas/JsonDocumentText"
             },
@@ -2258,11 +2361,11 @@
           },
           "currency": {
             "$ref": "#/components/schemas/JsonDocumentText",
-            "description": "IBT-005 ISO 4217 code, such as AED or USD."
+            "description": "IBT-005 ISO 4217 code, such as AED or EUR."
           },
           "customs_reference": {
             "$ref": "#/components/schemas/JsonDocumentText",
-            "description": "BTAE-21 customs reference number (exports)."
+            "description": "PINT AE only: BTAE-21 customs reference number (exports)."
           },
           "delivery": {
             "additionalProperties": false,
@@ -2278,7 +2381,7 @@
               },
               "incoterms": {
                 "$ref": "#/components/schemas/JsonDocumentText",
-                "description": "BTAE-22."
+                "description": "PINT AE only: BTAE-22."
               },
               "location": {
                 "$ref": "#/components/schemas/JsonDocumentIdentifier",
@@ -2286,7 +2389,7 @@
               },
               "party_id": {
                 "$ref": "#/components/schemas/JsonDocumentText",
-                "description": "BTAE-23 deliver-to party TRN or TIN."
+                "description": "PINT AE only: BTAE-23 deliver-to party TRN or TIN."
               },
               "party_name": {
                 "$ref": "#/components/schemas/JsonDocumentText",
@@ -2301,11 +2404,11 @@
           },
           "due_date": {
             "$ref": "#/components/schemas/JsonDocumentDate",
-            "description": "IBT-009, invoices only."
+            "description": "IBT-009. PINT AE: invoices only. EN 16931: on a credit note with payment_means."
           },
           "exchange_rate": {
             "$ref": "#/components/schemas/JsonDocumentNumber",
-            "description": "BTAE-04 AED per unit of the currency; required when the currency is not AED (at most 6 decimals)."
+            "description": "PINT AE only: BTAE-04 AED per unit of the currency; required when the currency is not AED (at most 6 decimals)."
           },
           "invoiced_object": {
             "$ref": "#/components/schemas/JsonDocumentIdentifier",
@@ -2317,10 +2420,10 @@
           },
           "issue_time": {
             "$ref": "#/components/schemas/JsonDocumentTime",
-            "description": "IBT-168."
+            "description": "PINT AE only: IBT-168."
           },
           "kind": {
-            "description": "Tax invoice (380) or tax credit note (381); with self_billing 389/261, with out_of_scope 480/81.",
+            "description": "Invoice (380) or credit note (381); with self_billing 389/261, in PINT AE with out_of_scope 480/81.",
             "enum": [
               "invoice",
               "credit_note"
@@ -2348,7 +2451,7 @@
           },
           "out_of_scope": {
             "default": false,
-            "description": "Commercial document out of scope of VAT (480 / 81).",
+            "description": "PINT AE only: commercial document out of scope of VAT (480 / 81).",
             "type": "boolean"
           },
           "paid_amount": {
@@ -2367,9 +2470,13 @@
                 "$ref": "#/components/schemas/JsonDocumentText",
                 "description": "IBT-061."
               },
+              "legal_registration_scheme": {
+                "$ref": "#/components/schemas/JsonDocumentText",
+                "description": "EN 16931 only: BT-61-1 its scheme, an ISO 6523 ICD."
+              },
               "name": {
                 "$ref": "#/components/schemas/JsonDocumentText",
-                "description": "IBT-059."
+                "description": "IBT-059, another one than the seller's."
               }
             },
             "required": [
@@ -2429,12 +2536,16 @@
                 },
                 "code": {
                   "$ref": "#/components/schemas/JsonDocumentText",
-                  "description": "IBT-081 UNCL 4461 code, such as 30 (credit transfer)."
+                  "description": "IBT-081 UNCL 4461 code, such as 30 (credit transfer), 58 (SEPA credit transfer) or 59 (SEPA direct debit). EN 16931: the same for all."
                 },
                 "mandate": {
                   "additionalProperties": false,
                   "description": "IBG-19 direct debit mandate.",
                   "properties": {
+                    "creditor_id": {
+                      "$ref": "#/components/schemas/JsonDocumentText",
+                      "description": "EN 16931 only: BT-90 the bank's identifier of who collects (SEPA creditor identifier)."
+                    },
                     "id": {
                       "$ref": "#/components/schemas/JsonDocumentText",
                       "description": "IBT-089."
@@ -2467,7 +2578,7 @@
           },
           "payment_terms": {
             "$ref": "#/components/schemas/JsonDocumentText",
-            "description": "IBT-020."
+            "description": "IBT-020. In Germany a line for each cash discount: #SKONTO#TAGE=14#PROZENT=2.00#."
           },
           "preceding_invoices": {
             "description": "IBG-03 the invoices a credit note corrects.",
@@ -2492,7 +2603,7 @@
           },
           "principal_id": {
             "$ref": "#/components/schemas/JsonDocumentText",
-            "description": "BTAE-14 principal ID, a TRN (disclosed agent billing)."
+            "description": "PINT AE only: BTAE-14 principal ID, a TRN (disclosed agent billing)."
           },
           "project_reference": {
             "$ref": "#/components/schemas/JsonDocumentText",
@@ -2508,20 +2619,32 @@
           },
           "sales_order_reference": {
             "$ref": "#/components/schemas/JsonDocumentText",
-            "description": "IBT-014; needs order_reference."
+            "description": "IBT-014; needs order_reference (\"NA\" when there is none)."
           },
           "self_billing": {
             "default": false,
-            "description": "Self-billed document (PINT AE Self-Billing): the buyer issues it.",
+            "description": "Self-billed document: the buyer issues it (PINT AE and BIS Billing 3.0).",
             "type": "boolean"
           },
           "seller": {
             "$ref": "#/components/schemas/JsonDocumentParty",
             "description": "IBG-04."
           },
+          "specification": {
+            "default": "pint-ae",
+            "description": "What the document is written in: PINT AE (the UAE), or Peppol BIS Billing 3.0, a use of EN 16931. The service has to exchange it.",
+            "enum": [
+              "pint-ae",
+              "bis-billing-3"
+            ]
+          },
           "tax_point_date": {
             "$ref": "#/components/schemas/JsonDocumentDate",
-            "description": "IBT-007 date of supply, when it differs from the issue date (invoices only)."
+            "description": "IBT-007 date of supply (PINT AE) or VAT point date, when it differs from the issue date (PINT AE: invoices only)."
+          },
+          "tax_point_date_code": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "EN 16931 only: BT-8 instead of tax_point_date: 3 issue date, 35 delivery, 432 payment."
           },
           "tax_representative": {
             "additionalProperties": false,
@@ -2537,12 +2660,15 @@
               },
               "trn": {
                 "$ref": "#/components/schemas/JsonDocumentText",
-                "description": "IBT-063."
+                "description": "PINT AE only: IBT-063. Required there."
+              },
+              "vat_id": {
+                "$ref": "#/components/schemas/JsonDocumentText",
+                "description": "EN 16931 only: BT-63 with its country prefix. Required there."
               }
             },
             "required": [
               "name",
-              "trn",
               "address"
             ],
             "type": "object"
@@ -2556,7 +2682,7 @@
             "description": "Optional: every total given must equal ours (422 with the expected value otherwise)."
           },
           "transaction_type": {
-            "description": "BTAE-02 special transaction types that apply (none: a standard document).",
+            "description": "PINT AE only: BTAE-02 special transaction types that apply (none: a standard document).",
             "items": {
               "enum": [
                 "free_trade_zone",
@@ -2571,10 +2697,33 @@
             },
             "type": "array"
           },
+          "type_code": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "EN 16931 only: BT-3, the UNCL 1001 code of an invoice or credit note that is more than 380 or 381 (self-billed 389 or 261), such as 386 prepayment or 384 corrected."
+          },
           "uuid": {
-            "description": "BTAE-07. Optional: derived from the issuer endpoint, kind and number when left out.",
+            "description": "PINT AE only: BTAE-07. Optional: derived from the issuer endpoint, kind and number when left out.",
             "format": "uuid",
             "type": "string"
+          },
+          "vat_accounting": {
+            "additionalProperties": false,
+            "description": "EN 16931 only: the VAT total in the currency of the seller's country, for a document in another one.",
+            "properties": {
+              "currency": {
+                "$ref": "#/components/schemas/JsonDocumentText",
+                "description": "BT-6 the currency of VAT in the seller's country, another one than the document's."
+              },
+              "vat_total": {
+                "$ref": "#/components/schemas/JsonDocumentMoney",
+                "description": "BT-111 the VAT total in it, as your books have it (EN 16931 has no exchange rate)."
+              }
+            },
+            "required": [
+              "currency",
+              "vat_total"
+            ],
+            "type": "object"
           }
         },
         "required": [
@@ -2586,7 +2735,7 @@
           "buyer",
           "lines"
         ],
-        "title": "Fiscenvo-ASP JSON document (PINT AE invoice or credit note)",
+        "title": "Fiscenvo-ASP JSON document (invoice or credit note)",
         "type": "object"
       },
       "JsonDocumentAddress": {
@@ -2598,11 +2747,11 @@
           },
           "city": {
             "$ref": "#/components/schemas/JsonDocumentText",
-            "description": "IBT-037. Required for the seller and buyer."
+            "description": "IBT-037. PINT AE requires it for the seller and buyer."
           },
           "country": {
             "$ref": "#/components/schemas/JsonDocumentText",
-            "description": "IBT-040, ISO 3166-1 alpha-2 (AE)."
+            "description": "IBT-040, ISO 3166-1 alpha-2, such as AE or DE."
           },
           "line": {
             "$ref": "#/components/schemas/JsonDocumentText",
@@ -2618,7 +2767,7 @@
           },
           "subdivision": {
             "$ref": "#/components/schemas/JsonDocumentText",
-            "description": "IBT-039; for an AE address the emirate: AUH, DXB, SHJ, UAQ, FUJ, AJM or RAK. Required for the seller and buyer."
+            "description": "IBT-039; for an AE address the emirate: AUH, DXB, SHJ, UAQ, FUJ, AJM or RAK (PINT AE requires it for the seller and buyer)."
           }
         },
         "required": [
@@ -2686,7 +2835,7 @@
         "properties": {
           "batch_number": {
             "$ref": "#/components/schemas/JsonDocumentText",
-            "description": "BTAE-24."
+            "description": "PINT AE only: BTAE-24."
           },
           "buyers_id": {
             "$ref": "#/components/schemas/JsonDocumentText",
@@ -2703,7 +2852,7 @@
                 },
                 "list_id": {
                   "$ref": "#/components/schemas/JsonDocumentText",
-                  "description": "UNCL 7143 list: HS (customs tariff) is what PINT AE asks for goods."
+                  "description": "UNCL 7143 list: HS (customs tariff, which PINT AE asks for goods), STI (CPV), TST (UNSPSC)."
                 },
                 "list_version": {
                   "$ref": "#/components/schemas/JsonDocumentText",
@@ -2728,7 +2877,7 @@
           },
           "nature_code": {
             "$ref": "#/components/schemas/JsonDocumentText",
-            "description": "BTAE-09 type of goods or services under reverse charge."
+            "description": "PINT AE only: BTAE-09 type of goods or services under reverse charge."
           },
           "origin_country": {
             "$ref": "#/components/schemas/JsonDocumentText",
@@ -2762,14 +2911,14 @@
           },
           "service_accounting_code": {
             "$ref": "#/components/schemas/JsonDocumentText",
-            "description": "BTAE-17."
+            "description": "PINT AE only: BTAE-17."
           },
           "standard_id": {
             "$ref": "#/components/schemas/JsonDocumentIdentifier",
             "description": "IBT-157 (scheme 0160 for a GTIN)."
           },
           "type": {
-            "description": "BTAE-13 goods, services or both.",
+            "description": "PINT AE only: BTAE-13 goods, services or both.",
             "enum": [
               "G",
               "S",
@@ -2942,10 +3091,10 @@
           },
           "endpoint": {
             "$ref": "#/components/schemas/JsonDocumentText",
-            "description": "IBT-034 / IBT-049 scheme:identifier, such as 0235:1001234567."
+            "description": "IBT-034 / IBT-049 scheme:identifier, such as 0235:1001234567 or 9930:DE123456788."
           },
           "identifiers": {
-            "description": "IBT-029 / IBT-046.",
+            "description": "IBT-029 / IBT-046 (EN 16931: one for the buyer).",
             "items": {
               "$ref": "#/components/schemas/JsonDocumentIdentifier"
             },
@@ -2953,23 +3102,27 @@
           },
           "legal_form": {
             "$ref": "#/components/schemas/JsonDocumentText",
-            "description": "IBT-033."
+            "description": "IBT-033 (the buyer's in PINT AE alone)."
           },
           "legal_registration": {
             "additionalProperties": false,
-            "description": "IBT-030 / IBT-047 commercial registration (BTAE-15/16 type, BTAE-11/12 authority).",
+            "description": "IBT-030 / IBT-047 commercial registration.",
             "properties": {
               "authority": {
                 "$ref": "#/components/schemas/JsonDocumentText",
-                "description": "BTAE-12 / BTAE-11 issuing authority (TL); BTAE-18 / BTAE-19 passport country (PAS)."
+                "description": "PINT AE only: BTAE-12 / BTAE-11 issuing authority (TL); BTAE-18 / BTAE-19 passport country (PAS)."
               },
               "id": {
                 "$ref": "#/components/schemas/JsonDocumentText",
                 "description": "IBT-030 / IBT-047."
               },
+              "scheme": {
+                "$ref": "#/components/schemas/JsonDocumentText",
+                "description": "EN 16931 only: BT-30-1 / BT-47-1 its scheme, an ISO 6523 ICD, such as 0106 (KvK), 0190 (OIN), 0184 (CVR) or 0208 (KBO)."
+              },
               "type": {
                 "$ref": "#/components/schemas/JsonDocumentText",
-                "description": "BTAE-15 / BTAE-16: TL, EID, PAS or CD."
+                "description": "PINT AE only: BTAE-15 / BTAE-16: TL, EID, PAS or CD."
               }
             },
             "required": [
@@ -2981,9 +3134,13 @@
             "$ref": "#/components/schemas/JsonDocumentText",
             "description": "IBT-027 / IBT-044 legal name."
           },
+          "tax_registration_id": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "EN 16931 only: BT-32, the seller's only: a tax number that is no VAT identifier (Steuernummer), or what a country asks for there (Norway: Foretaksregisteret)."
+          },
           "tin": {
             "$ref": "#/components/schemas/JsonDocumentText",
-            "description": "IBT-032 tax identification number (10 digits)."
+            "description": "PINT AE only: IBT-032 tax identification number (10 digits)."
           },
           "trade_name": {
             "$ref": "#/components/schemas/JsonDocumentText",
@@ -2991,7 +3148,11 @@
           },
           "trn": {
             "$ref": "#/components/schemas/JsonDocumentText",
-            "description": "IBT-031 / IBT-048 VAT registration number (15 digits)."
+            "description": "PINT AE only: IBT-031 / IBT-048 VAT registration number (15 digits)."
+          },
+          "vat_id": {
+            "$ref": "#/components/schemas/JsonDocumentText",
+            "description": "EN 16931 only: BT-31 / BT-48 VAT identifier with its country prefix, such as DE123456788."
           }
         },
         "required": [
@@ -3038,7 +3199,7 @@
           },
           "total_with_vat_aed": {
             "$ref": "#/components/schemas/JsonDocumentMoney",
-            "description": "BTAE-20 (another currency only)."
+            "description": "PINT AE only: BTAE-20 (another currency only)."
           },
           "total_without_vat": {
             "$ref": "#/components/schemas/JsonDocumentMoney",
@@ -3057,12 +3218,16 @@
                     "E",
                     "O",
                     "AE",
-                    "N"
+                    "N",
+                    "K",
+                    "G",
+                    "L",
+                    "M"
                   ]
                 },
                 "rate": {
                   "$ref": "#/components/schemas/JsonDocumentNumber",
-                  "description": "The rate (S, Z, AE, N)."
+                  "description": "The rate (S, Z, L, M; AE and N in PINT AE)."
                 },
                 "tax_amount": {
                   "$ref": "#/components/schemas/JsonDocumentMoney",
@@ -3088,7 +3253,7 @@
           },
           "vat_total_aed": {
             "$ref": "#/components/schemas/JsonDocumentMoney",
-            "description": "IBT-111 (another currency only)."
+            "description": "PINT AE only: IBT-111 (another currency only)."
           }
         },
         "type": "object"
@@ -3097,27 +3262,31 @@
         "additionalProperties": false,
         "properties": {
           "category": {
-            "description": "S standard, Z zero rated, E exempt, O outside the scope, AE reverse charge, N standard rate additional VAT (profit margin scheme).",
+            "description": "S standard, Z zero rated, E exempt, O outside the scope, AE reverse charge. PINT AE: N standard rate additional VAT (profit margin scheme). EN 16931: K intra-community supply, G export outside the EU, L IGIC (Canary Islands), M IPSI (Ceuta and Melilla).",
             "enum": [
               "S",
               "Z",
               "E",
               "O",
               "AE",
-              "N"
+              "N",
+              "K",
+              "G",
+              "L",
+              "M"
             ]
           },
           "exemption_reason": {
             "$ref": "#/components/schemas/JsonDocumentText",
-            "description": "Text of the exemption reason."
+            "description": "Text of the exemption reason (EN 16931: BT-120)."
           },
           "exemption_reason_code": {
             "$ref": "#/components/schemas/JsonDocumentText",
-            "description": "Required for E (PINT AE ibr-167-ae, ibr-168-ae, ibr-169-ae)."
+            "description": "Required for E (EN 16931: or the text). PINT AE: its list, such as DL8.46.2. EN 16931: BT-121 VATEX code, such as VATEX-EU-132-1I; one reason for all of a category."
           },
           "rate": {
             "$ref": "#/components/schemas/JsonDocumentNumber",
-            "description": "Percent. S: 5. Z: 0 (filled in when left out). AE and N: the rate. E and O on a line: none."
+            "description": "Percent. S, L and M: the rate. Z: 0 (filled in when left out). PINT AE: S 5, AE and N the rate, E and O on a line none. EN 16931: E, AE, K and G 0 (filled in), O none."
           }
         },
         "required": [
@@ -3921,7 +4090,7 @@
             "type": "string"
           },
           "rule": {
-            "description": "The rule id of the document's specification (`ibr-co-15`, `ibr-167-ae`), our own (`asp-ibt-034`), MyInvois's code (`myinvois-CF321`), or for a JSON document `json-syntax`, `json-schema`, `json-value` or `json-total` (docs/JSON-INVOICES.md, \"Errors\").",
+            "description": "The rule id of the document's specification (`ibr-167-ae`, `BR-CO-15`), our own (`asp-ibt-034`), MyInvois's code (`myinvois-CF321`), or for a JSON document `json-syntax`, `json-schema`, `json-value` or `json-total` (docs/JSON-INVOICES.md, \"Errors\").",
             "type": "string"
           },
           "severity": {
@@ -4445,7 +4614,7 @@
     }
   },
   "info": {
-    "description": "The HTTP API of Fiscenvo-ASP, the software of an e-invoicing service provider. Client software submits invoices and\ncredit notes: UBL 2.1 of any `Specification` that the service exchanges, or a JSON document from which it writes a\nPINT AE one. The service validates them, sends them over Peppol, gives the tax authority what the country asks for\n(in the UAE a report of each document to the FTA), and receives documents for the client's Peppol participants.\nPartners (ERP and accounting vendors) manage their client companies under `/v1/partner`. A sandbox company runs the\nsame calls on a simulated network.\n\nThis document is the reference for every operation, answer and webhook. The guides are in the repository's\n`docs/` directory: `API.md` (overview and a first call), `CONNECTING.md`, `JSON-INVOICES.md`, `PARTNERS.md`\nand `SANDBOX.md`. The service serves this document at `GET /v1/openapi.json`.\n\n## Authentication\n\nEvery call except the three public ones (`/healthz`, `/v1/openapi.json`, `/v1/json-document.schema.json`)\nneeds `Authorization: Bearer <key>`. There are three kinds of key, told apart by their prefix. Each works only\nwhere it belongs; a key of another kind, a wrong or revoked key, or a key of a suspended company all get the\nsame `401`.\n\n| Key | Prefix | Works on |\n| --- | ------ | -------- |\n| Production client key | `fasp_` | the client API, for one production company |\n| Sandbox client key | `fasp_test_` | the client API, for one sandbox company |\n| Partner key | `fasp_partner_` | `/v1/partner/*` only |\n\nA key is `<prefix><key id>_<secret>`: a 12-character hex key id and a 64-character hex secret. Keys are shown\nonce and kept only as a keyed hash.\n\nClient key scopes: `documents:write`, `documents:read`, `participants:write`, `participants:read`,\n`webhooks:write`, `archive:read`. Partner key scopes: `clients:read`, `clients:write`, `keys:write`,\n`webhooks:write`. Each operation lists the scope it needs; a key without it gets `403`.\n\n## Errors\n\nErrors are JSON: `{\"error\": \"<code>\", \"message\": \"<text>\"}`. A JSON document refused before any UBL exists\nadds `errors`, one entry per problem. Malformed bodies and query strings get the same format. In a request\nbody, an optional field set to `null` is the same as leaving it out.\n\n| `error` | Status | Meaning |\n| ------- | ------ | ------- |\n| `bad_request` | 400, 422 | A malformed value, query string or body. `422` when a JSON body is well-formed but not the expected object (a missing or unknown field, a wrong type). |\n| `unauthorized` | 401 | No key, or a key that does not work here. Always the same answer. |\n| `forbidden` | 403 | The key lacks the scope, or the account may not do this. |\n| `not_found` | 404 | No such resource in this account (another account's resources too). |\n| `conflict` | 409 | The request conflicts with what is stored. |\n| `payload_too_large` | 413 | The body is over its limit. Not worth retrying. |\n| `unsupported_media_type` | 415 | Another `Content-Type` than the call takes. |\n| `invalid_document` | 422 | A JSON document that cannot become UBL, or a simulated inbound document that cannot be read. Nothing was stored. |\n| `receiver_not_on_peppol` | 422 | A document of a UAE or Omani seller to somebody who cannot get it over Peppol. Nothing was stored or reported, and no number taken. |\n| `receiver_unreachable` | 422 | The same, but the receiver is registered for it, and that entry cannot be used. The receiver's provider has to mend it; submit the document again then. |\n| `rate_limited` | 429 | Over the key's per-minute limit, or too many requests in progress. |\n| `quota_exceeded` | 429 | A sandbox company stored its daily number of documents. |\n| `internal` | 500 | An unexpected failure. Quote `X-Request-Id`. |\n| `lookup_failed` | 502 | The Peppol SML, a receiver's SMP or a revocation service did not answer. |\n| `unavailable`, `storage_unavailable`, `validation_unavailable` | 503 | A dependency is down (the database, the document store, the validation service), or the official rules gave no verdict. Repeat the request with the same key and body: when the database failed at the last moment it may have been stored. |\n\nThe listener's own refusals are plain text, not JSON: `503` when the service has too many requests or too\nmuch request data at once, and `408` when a request takes longer than `REQUEST_TIMEOUT_SECS` or its body stops\narriving on the way. Every `503` and `408` carries `Retry-After`. An unknown path or method gets `404` or `405` without a body.\n\n## Limits\n\n* Requests per key per minute, across every replica: `RATE_LIMIT_PER_MINUTE` for production client keys\n  (default 600), `SANDBOX_RATE_LIMIT_PER_MINUTE` for sandbox keys (default 120),\n  `PARTNER_RATE_LIMIT_PER_MINUTE` for partner keys (default 300). Over it: `429 rate_limited`, without\n  `Retry-After`; wait and retry.\n* Requests of one company (or one partner) in progress at once: `CLIENT_MAX_CONCURRENT` (default 32); more get\n  `429 rate_limited`.\n* A sandbox company stores at most `SANDBOX_DAILY_DOCUMENTS` documents in any 24 hours (default 1000; `429\n  quota_exceeded`).\n* Bodies: documents up to `MAX_DOCUMENT_BYTES` (default 20 MiB), every other body up to 64 KiB; a larger one\n  gets `413`.\n\n## Request ids and tracing\n\nEvery answer carries `X-Request-Id` (the trace id) and a W3C `traceparent`. Send your own `traceparent` to\njoin our trace. Quote the request id when you report a problem.\n\n## Idempotency\n\n`POST /v1/documents` and `POST /v1/sandbox/inbound` take an `Idempotency-Key` header. A repeat with the same\nkey and body returns the document the first request stored (`200`; `422` with it when it is rejected by then); the\nsame key with another body or other query parameters is `409`. (The simulated inbound call answers `200` to every\nrepeat.)\nRepeat a request after a timeout, a broken connection, a `408`, a `503` or a `502`/`504` from a load balancer with\nthe same key and body. Other `4xx` answers are final, but for `429` and the `409` of a correction that comes too early\n(its message says what it waits for).\n\n## Pages\n\nLists are pages with a cursor. Documents and webhook deliveries are newest first: pass `next_before` and\n`next_before_id` of one page, unchanged, as `before` and `before_id` for the next. A partner's clients are oldest\nfirst: pass `next_after` as `after`. Go on until a page is empty: one page has 200 items at most, whatever `limit` asks for.\n\n## Not part of this API\n\nThe Peppol protocol endpoints are for other access points and the Peppol network, not for client software:\nthe access point's AS4 endpoints (`POST /as4`, and `POST /edelivery/as4` for partners outside Peppol, on a listener of\ntheir own) and the SMP (`GET /{participant}`, `GET /{participant}/services/{document type}` and\n`GET /businesscard/{participant}`, on its own listener). Health, readiness and metrics\n(`/healthz`, `/readyz`, `/metrics`) are on an internal listener. See `docs/ARCHITECTURE.md`,\n`docs/CONFIGURATION.md` and `docs/OPERATIONS.md` in the repository.\n",
+    "description": "The HTTP API of Fiscenvo-ASP, the software of an e-invoicing service provider. Client software submits invoices and\ncredit notes: UBL 2.1 of any `Specification` that the service exchanges, or a JSON document from which it writes one of\nPINT AE or BIS Billing 3.0. The service validates them, sends them over Peppol, gives the tax\nauthority what the country asks for (in the UAE a report of each document to the FTA), and receives documents for the\nclient's Peppol participants.\nPartners (ERP and accounting vendors) manage their client companies under `/v1/partner`. A sandbox company runs the\nsame calls on a simulated network.\n\nThis document is the reference for every operation, answer and webhook. The guides are in the repository's\n`docs/` directory: `API.md` (overview and a first call), `CONNECTING.md`, `JSON-INVOICES.md`, `PARTNERS.md`\nand `SANDBOX.md`. The service serves this document at `GET /v1/openapi.json`.\n\n## Authentication\n\nEvery call except the three public ones (`/healthz`, `/v1/openapi.json`, `/v1/json-document.schema.json`)\nneeds `Authorization: Bearer <key>`. There are three kinds of key, told apart by their prefix. Each works only\nwhere it belongs; a key of another kind, a wrong or revoked key, or a key of a suspended company all get the\nsame `401`.\n\n| Key | Prefix | Works on |\n| --- | ------ | -------- |\n| Production client key | `fasp_` | the client API, for one production company |\n| Sandbox client key | `fasp_test_` | the client API, for one sandbox company |\n| Partner key | `fasp_partner_` | `/v1/partner/*` only |\n\nA key is `<prefix><key id>_<secret>`: a 12-character hex key id and a 64-character hex secret. Keys are shown\nonce and kept only as a keyed hash.\n\nClient key scopes: `documents:write`, `documents:read`, `participants:write`, `participants:read`,\n`webhooks:write`, `archive:read`. Partner key scopes: `clients:read`, `clients:write`, `keys:write`,\n`webhooks:write`. Each operation lists the scope it needs; a key without it gets `403`.\n\n## Errors\n\nErrors are JSON: `{\"error\": \"<code>\", \"message\": \"<text>\"}`. A JSON document refused before any UBL exists\nadds `errors`, one entry per problem. Malformed bodies and query strings get the same format. In a request\nbody, an optional field set to `null` is the same as leaving it out.\n\n| `error` | Status | Meaning |\n| ------- | ------ | ------- |\n| `bad_request` | 400, 422 | A malformed value, query string or body. `422` when a JSON body is well-formed but not the expected object (a missing or unknown field, a wrong type). |\n| `unauthorized` | 401 | No key, or a key that does not work here. Always the same answer. |\n| `forbidden` | 403 | The key lacks the scope, or the account may not do this. |\n| `not_found` | 404 | No such resource in this account (another account's resources too). |\n| `conflict` | 409 | The request conflicts with what is stored. |\n| `payload_too_large` | 413 | The body is over its limit. Not worth retrying. |\n| `unsupported_media_type` | 415 | Another `Content-Type` than the call takes. |\n| `invalid_document` | 422 | A JSON document that cannot become UBL, or a simulated inbound document that cannot be read. Nothing was stored. |\n| `receiver_not_on_peppol` | 422 | A document of a UAE or Omani seller to somebody who cannot get it over Peppol. Nothing was stored or reported, and no number taken. |\n| `receiver_unreachable` | 422 | The same, but the receiver is registered for it, and that entry cannot be used. The receiver's provider has to mend it; submit the document again then. |\n| `rate_limited` | 429 | Over the key's per-minute limit, or too many requests in progress. |\n| `quota_exceeded` | 429 | A sandbox company stored its daily number of documents. |\n| `internal` | 500 | An unexpected failure. Quote `X-Request-Id`. |\n| `lookup_failed` | 502 | The Peppol SML, a receiver's SMP or a revocation service did not answer. |\n| `unavailable`, `storage_unavailable`, `validation_unavailable` | 503 | A dependency is down (the database, the document store, the validation service), or the official rules gave no verdict. Repeat the request with the same key and body: when the database failed at the last moment it may have been stored. |\n\nThe listener's own refusals are plain text, not JSON: `503` when the service has too many requests or too\nmuch request data at once, and `408` when a request takes longer than `REQUEST_TIMEOUT_SECS` or its body stops\narriving on the way. Every `503` and `408` carries `Retry-After`. An unknown path or method gets `404` or `405` without a body.\n\n## Limits\n\n* Requests per key per minute, across every replica: `RATE_LIMIT_PER_MINUTE` for production client keys\n  (default 600), `SANDBOX_RATE_LIMIT_PER_MINUTE` for sandbox keys (default 120),\n  `PARTNER_RATE_LIMIT_PER_MINUTE` for partner keys (default 300). Over it: `429 rate_limited`, without\n  `Retry-After`; wait and retry.\n* Requests of one company (or one partner) in progress at once: `CLIENT_MAX_CONCURRENT` (default 32); more get\n  `429 rate_limited`.\n* A sandbox company stores at most `SANDBOX_DAILY_DOCUMENTS` documents in any 24 hours (default 1000; `429\n  quota_exceeded`).\n* Bodies: documents up to `MAX_DOCUMENT_BYTES` (default 20 MiB), every other body up to 64 KiB; a larger one\n  gets `413`.\n\n## Request ids and tracing\n\nEvery answer carries `X-Request-Id` (the trace id) and a W3C `traceparent`. Send your own `traceparent` to\njoin our trace. Quote the request id when you report a problem.\n\n## Idempotency\n\n`POST /v1/documents` and `POST /v1/sandbox/inbound` take an `Idempotency-Key` header. A repeat with the same\nkey and body returns the document the first request stored (`200`; `422` with it when it is rejected by then); the\nsame key with another body or other query parameters is `409`. (The simulated inbound call answers `200` to every\nrepeat.)\nRepeat a request after a timeout, a broken connection, a `408`, a `503` or a `502`/`504` from a load balancer with\nthe same key and body. Other `4xx` answers are final, but for `429` and the `409` of a correction that comes too early\n(its message says what it waits for).\n\n## Pages\n\nLists are pages with a cursor. Documents and webhook deliveries are newest first: pass `next_before` and\n`next_before_id` of one page, unchanged, as `before` and `before_id` for the next. A partner's clients are oldest\nfirst: pass `next_after` as `after`. Go on until a page is empty: one page has 200 items at most, whatever `limit` asks for.\n\n## Not part of this API\n\nThe Peppol protocol endpoints are for other access points and the Peppol network, not for client software:\nthe access point's AS4 endpoints (`POST /as4`, and `POST /edelivery/as4` for partners outside Peppol, on a listener of\ntheir own) and the SMP (`GET /{participant}`, `GET /{participant}/services/{document type}` and\n`GET /businesscard/{participant}`, on its own listener). Health, readiness and metrics\n(`/healthz`, `/readyz`, `/metrics`) are on an internal listener. See `docs/ARCHITECTURE.md`,\n`docs/CONFIGURATION.md` and `docs/OPERATIONS.md` in the repository.\n",
     "license": {
       "identifier": "AGPL-3.0-or-later",
       "name": "AGPL-3.0-or-later"
@@ -4728,7 +4897,7 @@
         ]
       },
       "post": {
-        "description": "Validates the document against PINT AE (the current release first, then the legacy one), stores it, and\nqueues its sending over Peppol and its report to the FTA. The document, its events and its jobs are stored\ntogether or not at all, so nothing that was accepted is forgotten: its `state` and `fta_state` say what became of it.\n\nA UBL document of another specification this service exchanges (`Specification`) is validated against that\none's official rules and sent the same way; `fta_state` is `not_required` unless its country gets reports (Oman, Singapore, Slovakia). Its\nsender is a participant with that specification, never a `0235:` one.\n\n* The seller's endpoint (the buyer's, for self-billing) must be a registered participant of this company\n  (`403` otherwise); in the sandbox, one of its sandbox participants.\n* The same UUID (BTAE-07) cannot be submitted twice (`409`), nor the same invoice or credit note number of\n  the same seller under another UUID (`409` naming the first document). Outside the UAE a document that the\n  receiver's access point refused with an MLS `RE` (`state` `failed`) is corrected under the same number: the\n  new one takes its place, and the refused one becomes `rejected`.\n* In the UAE and Oman the sale is reported while the document is on its way. So a receiver of whom the network says\n  that he cannot get it over Peppol is `422 receiver_not_on_peppol` before anything is stored; the message names the\n  endpoint that the authority has for such a buyer (or, for a self-billed import in Oman, seller), with which the sale is\n  only reported. A receiver whose entry on Peppol cannot be used is `422 receiver_unreachable`. When the network does\n  not answer within seconds the document is accepted, and sent once it does.\n* A refused document is stored as `rejected` and answered `422` with its `errors`. It is kept 30 days for\n  troubleshooting; it is no tax record.\n* A JSON document (`application/json`) is read strictly, its amounts and totals are calculated as PINT AE\n  defines them, and the UBL written from it goes through the same steps. One that cannot become UBL is\n  `422 invalid_document` and nothing is stored. Its stored errors also name the JSON field (`path`).\n  The body and the UBL written from it are each limited to `MAX_DOCUMENT_BYTES`.\n",
+        "description": "Validates the document against PINT AE (the current release first, then the legacy one), stores it, and\nqueues its sending over Peppol and its report to the FTA. The document, its events and its jobs are stored\ntogether or not at all, so nothing that was accepted is forgotten: its `state` and `fta_state` say what became of it.\n\nA UBL document of another specification this service exchanges (`Specification`) is validated against that\none's official rules and sent the same way; `fta_state` is `not_required` unless its country gets reports (Oman, Singapore, Slovakia). Its\nsender is a participant with that specification, never a `0235:` one.\n\n* The seller's endpoint (the buyer's, for self-billing) must be a registered participant of this company\n  (`403` otherwise); in the sandbox, one of its sandbox participants.\n* The same UUID (BTAE-07) cannot be submitted twice (`409`), nor the same invoice or credit note number of\n  the same seller under another UUID (`409` naming the first document). Outside the UAE a document that the\n  receiver's access point refused with an MLS `RE` (`state` `failed`) is corrected under the same number: the\n  new one takes its place, and the refused one becomes `rejected`.\n* In the UAE and Oman the sale is reported while the document is on its way. So a receiver of whom the network says\n  that he cannot get it over Peppol is `422 receiver_not_on_peppol` before anything is stored; the message names the\n  endpoint that the authority has for such a buyer (or, for a self-billed import in Oman, seller), with which the sale is\n  only reported. A receiver whose entry on Peppol cannot be used is `422 receiver_unreachable`. When the network does\n  not answer within seconds the document is accepted, and sent once it does.\n* A refused document is stored as `rejected` and answered `422` with its `errors`. It is kept 30 days for\n  troubleshooting; it is no tax record.\n* A JSON document (`application/json`) is read strictly, its amounts and totals are calculated as its\n  `specification` defines them (PINT AE when it names none, or `bis-billing-3`), and the UBL\n  written from it goes through the same steps. One that cannot become UBL, or not one that this service exchanges,\n  is `422 invalid_document` and nothing is stored. Its stored errors also name the JSON field (`path`).\n  The body and the UBL written from it are each limited to `MAX_DOCUMENT_BYTES`.\n",
         "operationId": "submitDocument",
         "parameters": [
           {

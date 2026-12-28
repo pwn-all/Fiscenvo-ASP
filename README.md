@@ -98,8 +98,8 @@ authorities themselves. What the operator has to obtain in each country, and wha
   [openapi.yaml](docs/openapi.yaml)
 - **Signed webhooks.** HMAC-SHA256 with a replay window, retried for a day and a half, with a delivery history.
   [Webhooks](docs/API.md#webhooks)
-- **JSON invoices.** Software without a UBL writer sends JSON; the service calculates the totals, writes the PINT AE
-  UBL, and names the JSON field of each error. [JSON-INVOICES.md](docs/JSON-INVOICES.md)
+- **JSON invoices.** Software without a UBL writer sends JSON; the service calculates the totals, writes the UBL (PINT AE or
+  BIS Billing 3.0), and names the JSON field of each error. [JSON-INVOICES.md](docs/JSON-INVOICES.md)
 - **Partners and a sandbox.** ERP vendors onboard their customers through a partner API; sandbox companies use the
   same API on a simulated network. [PARTNERS.md](docs/PARTNERS.md) · [SANDBOX.md](docs/SANDBOX.md)
 - **Scaling and failover.** API, access point, SMP and workers scale on their own over a leased, fenced job queue in

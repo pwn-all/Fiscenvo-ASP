@@ -32,7 +32,7 @@ quick start; the API reference is [openapi.yaml](openapi.yaml).
 | ----- | -------------- |
 | [API.md](API.md) | How the client API `/v1` works: a generated client, keys and scopes, a document's life, what Malaysia, Singapore, Oman and Slovakia add, retrying safely, receiving, participants, archive, errors and limits |
 | [openapi.yaml](openapi.yaml) | The OpenAPI 3.1 reference of the client, partner and sandbox API and every webhook; served at `GET /v1/openapi.json` |
-| [JSON-INVOICES.md](JSON-INVOICES.md) | PINT AE invoices and credit notes as JSON: every field ([schema](json-document.schema.json)), how the totals are calculated, examples, errors |
+| [JSON-INVOICES.md](JSON-INVOICES.md) | Invoices and credit notes as JSON, of PINT AE and BIS Billing 3.0: every field ([schema](json-document.schema.json)), how the totals are calculated, examples, errors |
 | [PARTNERS.md](PARTNERS.md) | The partner API `/v1/partner` for ERP and accounting vendors: onboarding, keys, participants and verification, going live |
 | [Webhooks](API.md#webhooks) | Signed webhook deliveries, retries, the delivery history and signature verification in Python and Node.js |
 

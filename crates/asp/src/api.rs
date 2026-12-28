@@ -153,8 +153,9 @@ pub(crate) fn xml_body<'a>(headers: &HeaderMap, body: &'a Bytes) -> ApiResult<&'
 
 /// A JSON document read, calculated and written as UBL (off the async runtime: large documents are CPU work).
 async fn prepare_json(st: &AppState, body: &Bytes) -> ApiResult<Result<json_doc::Prepared, json_doc::Refusal>> {
-    let (body, limit) = (body.clone(), st.cfg.max_document_bytes);
-    tokio::task::spawn_blocking(move || json_doc::prepare(&body, limit)).await.map_err(ApiError::internal)
+    let (body, cfg) = (body.clone(), st.cfg.clone());
+    let prepare = move || json_doc::prepare_in(&cfg.specifications, &body, cfg.max_document_bytes);
+    tokio::task::spawn_blocking(prepare).await.map_err(ApiError::internal)
 }
 
 /// A refused JSON document: 422 with each problem's field, 413 when its UBL would be too large. Nothing is stored.
@@ -185,8 +186,9 @@ fn refused(st: &AppState, refusal: json_doc::Refusal) -> Response {
 /// validate variants of the document).
 async fn json_errors(st: &AppState, body: Bytes, violations: Vec<ubl::Violation>) -> Value {
     let version = crate::pint::order(&st.cfg.pint_versions).next().unwrap_or(crate::pint::CURRENT);
-    let fallback = json!(violations);
-    tokio::task::spawn_blocking(move || json_doc::errors(&body, &violations, version)).await.unwrap_or(fallback)
+    let (fallback, official) = (json!(violations), st.rules.clone());
+    let find = move || json_doc::errors(&body, &violations, json_doc::Judge::today(version, &official));
+    tokio::task::spawn_blocking(find).await.unwrap_or(fallback)
 }
 
 /// The Idempotency-Key of a request. One that cannot be used is refused: a client whose key was ignored would learn it only

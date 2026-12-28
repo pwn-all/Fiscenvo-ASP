@@ -1,0 +1,36 @@
+{
+  "specification": "bis-billing-3",
+  "kind": "invoice",
+  "self_billing": true,
+  "number": "SB-2026-0031",
+  "issue_date": "2026-12-15",
+  "currency": "USD",
+  "vat_accounting": { "currency": "NOK", "vat_total": "2510.42" },
+  "buyer_reference": "Harvest 48",
+  "billing_period": { "start_date": "2026-11-23", "end_date": "2026-11-29" },
+  "tax_point_date_code": "35",
+  "seller": {
+    "name": "Fjord Fisk AS",
+    "endpoint": "0192:991825827",
+    "vat_id": "NO991825827MVA",
+    "tax_registration_id": "Foretaksregisteret",
+    "legal_registration": { "id": "991825827", "scheme": "0192" },
+    "address": { "city": "Bergen", "postal_code": "5003", "country": "NO" }
+  },
+  "buyer": {
+    "name": "Nordic Seafood Trading AB",
+    "endpoint": "0088:8712345000011",
+    "address": { "city": "Göteborg", "postal_code": "411 03", "country": "SE" }
+  },
+  "payment_terms": "14 days net",
+  "lines": [
+    {
+      "quantity": "812.5",
+      "unit_code": "KGM",
+      "price": "121.90",
+      "base_quantity": "100",
+      "item": { "name": "Salmon, fresh, gutted", "classifications": [{ "code": "03021400", "list_id": "HS" }] },
+      "vat": { "category": "S", "rate": "25" }
+    }
+  ]
+}

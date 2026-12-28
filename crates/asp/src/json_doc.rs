@@ -1,7 +1,9 @@
 //! Invoices and credit notes sent as JSON (docs/JSON-INVOICES.md). We read the client's JSON model, compute the
-//! line amounts, VAT breakdown and totals, and write the PINT AE UBL, which then goes through the pipeline of an
-//! XML submission unchanged; the UBL is the tax record, the JSON is not kept.
+//! line amounts, VAT breakdown and totals, and write the UBL of the specification it names (PINT AE when it names
+//! none), which then goes through the pipeline of an XML submission unchanged; the UBL is the tax record, the JSON
+//! is not kept.
 mod calc;
+mod en16931;
 mod locate;
 pub mod model;
 mod write;
@@ -9,15 +11,19 @@ mod write;
 use serde::Serialize;
 use uuid::Uuid;
 
+pub use locate::Judge;
 use model::{Document, Kind};
 
+use crate::spec::{self, Spec};
 use crate::ubl::Violation;
 
 /// The JSON Schema of the model (also docs/json-document.schema.json, kept identical by a test).
 pub const SCHEMA: &str = include_str!("json_doc/document.schema.json");
-/// A known-good value for every field (some belong to credit notes only, so it is not one valid document): the
-/// values `locate` swaps in, and the field list the schema is tested against.
+/// A known-good value for every field of a PINT AE document (some belong to credit notes only, so it is not one valid
+/// document): the values `locate` swaps in, and the field list the schema is tested against.
 pub const FIELDS: &str = include_str!("json_doc/fields.json");
+/// The same for the documents of EN 16931: what both have is a field of every specification.
+pub const FIELDS_EN16931: &str = include_str!("json_doc/fields.en16931.json");
 
 /// Why a JSON document was refused before any UBL existed: `path` names the field (`lines[2].vat.category`; empty
 /// for the document as a whole), `expected` the value we computed when a stated amount differs.
@@ -61,8 +67,18 @@ pub struct Prepared {
 
 /// Reads, checks and calculates a JSON document and writes its UBL (at most `limit` bytes).
 pub fn prepare(body: &[u8], limit: usize) -> Result<Prepared, Refusal> {
+    prepare_in(&spec::all().collect::<Vec<_>>(), body, limit)
+}
+
+/// The same for a service that exchanges the specifications `enabled`: another one is refused at its name.
+pub fn prepare_in(enabled: &[&'static Spec], body: &[u8], limit: usize) -> Result<Prepared, Refusal> {
     let doc = parse(body).map_err(|p| Refusal::Invalid(vec![p]))?;
     let mut problems = check(&doc);
+    if !enabled.contains(&doc.specification) {
+        let names = enabled.iter().map(|s| s.name).collect::<Vec<_>>().join(", ");
+        let message = format!("{} is not exchanged by this service, only {names}", doc.specification.name);
+        problems.insert(0, Problem::new("specification", "asp-specification", message));
+    }
     // Stated totals that follow exact rounding where PINT AE 1.0.4's artefacts round a half cent down are the
     // client's choice (calc::legacy_round).
     let computed = match calc::compute(&doc, true) {
@@ -79,7 +95,8 @@ pub fn prepare(body: &[u8], limit: usize) -> Result<Prepared, Refusal> {
             return Err(Refusal::Invalid(problems));
         }
     };
-    let xml = write::ubl(&doc, &computed, &uuid_for(&doc), limit).map_err(Refusal::TooLarge)?;
+    let uuid = doc.specification.is_uae().then(|| uuid_for(&doc));
+    let xml = write::ubl(&doc, &computed, uuid.as_deref(), limit).map_err(Refusal::TooLarge)?;
     Ok(Prepared { xml, totals: computed.totals(), half_cents: computed.half_cents })
 }
 
@@ -146,14 +163,16 @@ fn parse(body: &[u8]) -> Result<Document, Problem> {
 
 /// What the schema cannot say: field combinations and forms the UBL needs.
 fn check(doc: &Document) -> Vec<Problem> {
-    let mut p = Vec::new();
+    let uae = doc.specification.is_uae();
+    let mut p = en16931::foreign(doc);
     for (path, party) in [("seller", &doc.seller), ("buyer", &doc.buyer)] {
         let ok = party.endpoint.as_str().split_once(':').is_some_and(|(s, v)| !s.is_empty() && !v.is_empty());
         if !ok {
+            let example = if uae { "0235:1001234567" } else { "0088:4006381333931" };
             p.push(Problem::new(
                 &format!("{path}.endpoint"),
                 "json-value",
-                "must be scheme:identifier, such as 0235:1001234567",
+                format!("must be scheme:identifier, such as {example}"),
             ));
         }
         if party.contact.as_ref().is_some_and(|c| c.name.is_none() && c.telephone.is_none() && c.email.is_none()) {
@@ -161,7 +180,7 @@ fn check(doc: &Document) -> Vec<Problem> {
         }
     }
     let invoice = doc.kind == Kind::Invoice;
-    if !invoice && doc.due_date.is_some() {
+    if uae && !invoice && doc.due_date.is_some() {
         p.push(Problem::new("due_date", "json-schema", "is for invoices only (a credit note has no due date)"));
     }
     if invoice && !doc.credit_note_reasons.is_empty() {
@@ -205,6 +224,8 @@ fn check(doc: &Document) -> Vec<Problem> {
     for (i, a) in doc.attachments.iter().enumerate() {
         let path = format!("attachments[{i}]");
         match (&a.uri, &a.content) {
+            // EN 16931 knows a mere reference to a document that the buyer has (BT-122), such as Greece's MARK number.
+            (None, None) if !uae && a.filename.is_none() && a.mime_code.is_none() => {}
             (Some(_), Some(_)) | (None, None) => {
                 p.push(Problem::new(&path, "json-schema", "needs either uri or content (base64), not both"));
             }
@@ -222,10 +243,15 @@ fn check(doc: &Document) -> Vec<Problem> {
             }
         }
     }
+    if !uae {
+        en16931::check(doc, &mut p);
+    } else if doc.tax_representative.as_ref().is_some_and(|r| r.trn.is_none() && r.vat_id.is_none()) {
+        p.push(Problem::new("tax_representative.trn", "json-schema", "is required"));
+    }
     p
 }
 
-/// Fixed namespace for the UUIDs we derive (BTAE-07) when a document has none.
+/// Fixed namespace for the UUIDs we derive (BTAE-07) when a PINT AE document has none.
 const UUID_NAMESPACE: Uuid = Uuid::from_u128(0x6b1e_5d2a_83c4_4f0e_9a71_2c5d_8e3f_4a10);
 
 /// The document's UUID, or one derived from the issuer, the kind and the number: a retry of the same document
@@ -245,8 +271,8 @@ fn uuid_for(doc: &Document) -> String {
 
 /// The errors of a refused JSON submission as the API shows them: each violation with the field it is about
 /// (`path`), where one is known.
-pub fn errors(body: &[u8], violations: &[Violation], version: &'static str) -> serde_json::Value {
-    let paths = locate::locate(body, violations, version);
+pub fn errors(body: &[u8], violations: &[Violation], judge: Judge<'_>) -> serde_json::Value {
+    let paths = locate::locate(body, violations, judge);
     let items = violations.iter().zip(paths).map(|(v, path)| {
         let mut e = serde_json::json!({ "rule": v.rule, "severity": v.severity, "message": v.message });
         if let Some(p) = path {
@@ -262,6 +288,8 @@ mod tests {
     use super::*;
 
     const EXAMPLES: &[&str] = &["standard-invoice", "credit-note", "foreign-currency"];
+    /// Of the other specifications: their official rules judge them in tests/official_rules.rs.
+    const EN16931: &[&str] = &["bis-billing-3", "bis-credit-note", "bis-self-billing", "bis-intra-community"];
 
     fn dir() -> std::path::PathBuf {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/json")
@@ -277,26 +305,41 @@ mod tests {
         .collect()
     }
 
-    /// Golden files: each example's UBL is fixed (`UPDATE_GOLDEN=1` rewrites them after a deliberate change) and
-    /// valid under both PINT AE versions.
+    /// The UBL of an example, which its golden file fixes (`UPDATE_GOLDEN=1` rewrites them after a deliberate change).
+    fn golden(name: &str) -> String {
+        let json = std::fs::read(dir().join(format!("{name}.json"))).unwrap();
+        let p = prepare(&json, usize::MAX).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let golden = dir().join(format!("{name}.xml"));
+        if std::env::var("UPDATE_GOLDEN").as_deref() == Ok("1") {
+            std::fs::write(&golden, &p.xml).unwrap();
+        }
+        assert_eq!(
+            p.xml,
+            std::fs::read_to_string(&golden).unwrap(),
+            "{name}: run UPDATE_GOLDEN=1 after a deliberate change"
+        );
+        assert_eq!(prepare(&json, usize::MAX).unwrap().xml, p.xml, "deterministic");
+        p.xml
+    }
+
+    /// Valid under both PINT AE versions.
     #[test]
     fn examples_give_their_golden_ubl_valid_in_both_versions() {
         for name in EXAMPLES {
-            let json = std::fs::read(dir().join(format!("{name}.json"))).unwrap();
-            let p = prepare(&json, usize::MAX).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-            let golden = dir().join(format!("{name}.xml"));
-            if std::env::var("UPDATE_GOLDEN").as_deref() == Ok("1") {
-                std::fs::write(&golden, &p.xml).unwrap();
-            }
-            assert_eq!(
-                p.xml,
-                std::fs::read_to_string(&golden).unwrap(),
-                "{name}: run UPDATE_GOLDEN=1 after a deliberate change"
-            );
+            let xml = golden(name);
             for v in crate::pint::VERSIONS {
-                assert_eq!(rules(&p.xml, v), Vec::<String>::new(), "{name} under {v}");
+                assert_eq!(rules(&xml, v), Vec::<String>::new(), "{name} under {v}");
             }
-            assert_eq!(prepare(&json, usize::MAX).unwrap().xml, p.xml, "deterministic");
+        }
+    }
+
+    #[test]
+    fn the_other_specifications_examples_give_their_golden_ubl() {
+        for name in EN16931 {
+            let (u, _) = crate::ubl::parse(&golden(name)).unwrap_or_else(|v| panic!("{name}: {v:?}"));
+            let spec = u.spec().unwrap();
+            assert!(name.starts_with(spec.name) || spec.name == "bis-billing-3", "{name}: {}", spec.name);
+            assert_eq!(crate::spec::check(spec, &u), [], "{name}");
         }
     }
 

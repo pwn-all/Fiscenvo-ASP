@@ -82,12 +82,13 @@ own key with the scopes it uses.
 ## A document's life
 
 `POST /v1/documents` takes an invoice or credit note of a specification the operator exchanges, PINT AE by default, as
-UBL 2.1 (`application/xml`); a PINT AE one also as our JSON document (`application/json`,
-[JSON-INVOICES.md](JSON-INVOICES.md)). The service validates it against the rules of that specification (of PINT AE the
-current release first, then the legacy one; `pint_version` says which one it satisfied), stores it, sends it over
-Peppol and reports it where the country's tax authority wants that (in the UAE the FTA). The document, its events and
-its jobs are stored together or not at all, so nothing that was accepted is forgotten: `state` and `fta_state` say what became of it. A refused one is answered `422` with the rule ids and kept 30 days
-for troubleshooting; it is no tax record.
+UBL 2.1 (`application/xml`); one of PINT AE or BIS Billing 3.0 also as our JSON document
+(`application/json`, [JSON-INVOICES.md](JSON-INVOICES.md)). The service validates it against the rules of that
+specification (of PINT AE the current release first, then the legacy one; `pint_version` says which one it satisfied),
+stores it, sends it over Peppol and reports it where the country's tax authority wants that (in the UAE the FTA). The
+document, its events and its jobs are stored together or not at all, so nothing that was accepted is forgotten: `state`
+and `fta_state` say what became of it. A refused one is answered `422` with the rule ids and kept 30 days for
+troubleshooting; it is no tax record.
 
 Three fields follow it:
 
@@ -249,7 +250,8 @@ point; name another one the operator exchanges with `specification`.
 
 Where the operator exchanges [other specifications](CONFIGURATION.md#country), a
 company outside the UAE claims its own Peppol identifier with its country and specifications (left out: the operator's
-country, and the specifications usual in the company's), and submits its invoices as UBL (the JSON document is PINT AE):
+country, and the specifications usual in the company's), and submits its invoices as UBL, or as JSON that names the
+`specification` ([JSON-INVOICES.md](JSON-INVOICES.md)):
 
 ```sh
 curl -sS $ASP_API/v1/participants -H "Authorization: Bearer $ASP_KEY" -H 'Content-Type: application/json' \

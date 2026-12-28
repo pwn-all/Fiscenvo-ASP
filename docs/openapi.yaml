@@ -5,9 +5,10 @@ info:
   summary: E-invoicing over Peppol with reports to the tax authority, for client software and partners.
   description: |
     The HTTP API of Fiscenvo-ASP, the software of an e-invoicing service provider. Client software submits invoices and
-    credit notes: UBL 2.1 of any `Specification` that the service exchanges, or a JSON document from which it writes a
-    PINT AE one. The service validates them, sends them over Peppol, gives the tax authority what the country asks for
-    (in the UAE a report of each document to the FTA), and receives documents for the client's Peppol participants.
+    credit notes: UBL 2.1 of any `Specification` that the service exchanges, or a JSON document from which it writes one of
+    PINT AE or BIS Billing 3.0. The service validates them, sends them over Peppol, gives the tax
+    authority what the country asks for (in the UAE a report of each document to the FTA), and receives documents for the
+    client's Peppol participants.
     Partners (ERP and accounting vendors) manage their client companies under `/v1/partner`. A sandbox company runs the
     same calls on a simulated network.
 
@@ -302,9 +303,10 @@ paths:
           not answer within seconds the document is accepted, and sent once it does.
         * A refused document is stored as `rejected` and answered `422` with its `errors`. It is kept 30 days for
           troubleshooting; it is no tax record.
-        * A JSON document (`application/json`) is read strictly, its amounts and totals are calculated as PINT AE
-          defines them, and the UBL written from it goes through the same steps. One that cannot become UBL is
-          `422 invalid_document` and nothing is stored. Its stored errors also name the JSON field (`path`).
+        * A JSON document (`application/json`) is read strictly, its amounts and totals are calculated as its
+          `specification` defines them (PINT AE when it names none, or `bis-billing-3`), and the UBL
+          written from it goes through the same steps. One that cannot become UBL, or not one that this service exchanges,
+          is `422 invalid_document` and nothing is stored. Its stored errors also name the JSON field (`path`).
           The body and the UBL written from it are each limited to `MAX_DOCUMENT_BYTES`.
       security:
         - clientKey: [documents:write]
@@ -2924,8 +2926,8 @@ components:
       required: true
       description: >-
         The invoice or credit note as UBL 2.1 (`application/xml` or `text/xml`, UTF-8): PINT AE, or another
-        `Specification` this service exchanges; or the JSON document (`application/json`), always PINT AE. At most
-        `MAX_DOCUMENT_BYTES`.
+        `Specification` this service exchanges; or the JSON document (`application/json`), PINT AE too or what its
+        `specification` names. At most `MAX_DOCUMENT_BYTES`.
       content:
         application/xml:
           schema:
@@ -3001,6 +3003,80 @@ components:
                   total_without_vat: '1000.00'
                   vat_total: '50.00'
                   amount_due: '1050.00'
+            bis_billing_3:
+              summary: A Belgian invoice in BIS Billing 3.0
+              value:
+                specification: bis-billing-3
+                kind: invoice
+                number: '2026-0417'
+                issue_date: '2026-12-15'
+                due_date: '2027-01-14'
+                currency: EUR
+                order_reference: PO-5521
+                seller:
+                  name: Kantoor Plus BV
+                  endpoint: '0208:0123456749'
+                  vat_id: BE0123456749
+                  legal_registration:
+                    id: '0123456749'
+                    scheme: '0208'
+                  address:
+                    street: Kerkstraat 12
+                    city: Gent
+                    postal_code: '9000'
+                    country: BE
+                buyer:
+                  name: Het Anker NV
+                  endpoint: '0208:0987654394'
+                  vat_id: BE0987654394
+                  address:
+                    street: Grote Markt 3
+                    city: Mechelen
+                    postal_code: '2800'
+                    country: BE
+                delivery:
+                  date: '2026-12-11'
+                payment_means:
+                  - code: '30'
+                    payment_id: '+++090/9337/55493+++'
+                    account:
+                      id: BE71096123456769
+                allowances:
+                  - base_amount: '742.00'
+                    percent: '5'
+                    reason: Volume discount
+                    reason_code: '95'
+                    vat:
+                      category: S
+                      rate: '21'
+                lines:
+                  - quantity: '4'
+                    unit_code: H87
+                    price: '185.50'
+                    gross_price: '199.00'
+                    item:
+                      name: Office chair
+                      sellers_id: CH-204
+                    vat:
+                      category: S
+                      rate: '21'
+                  - quantity: '30'
+                    unit_code: H87
+                    price: '12.95'
+                    item:
+                      name: Handbook of safety at work
+                    vat:
+                      category: S
+                      rate: '6'
+                  - quantity: '1'
+                    unit_code: C62
+                    price: '250'
+                    item:
+                      name: Safety course
+                      description: One day, given by a recognised school
+                    vat:
+                      category: E
+                      exemption_reason_code: VATEX-EU-132-1I
     WebhookUrl:
       required: true
       content:
@@ -3455,7 +3531,7 @@ components:
         rule:
           type: string
           description: >-
-            The rule id of the document's specification (`ibr-co-15`, `ibr-167-ae`), our own (`asp-ibt-034`), MyInvois's
+            The rule id of the document's specification (`ibr-167-ae`, `BR-CO-15`), our own (`asp-ibt-034`), MyInvois's
             code (`myinvois-CF321`), or for a JSON document
             `json-syntax`, `json-schema`, `json-value` or `json-total` (docs/JSON-INVOICES.md, "Errors").
         severity:
