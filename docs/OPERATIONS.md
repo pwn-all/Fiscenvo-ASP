@@ -594,7 +594,7 @@ Where a controller keeps the cluster as it is in git, set the two variables of `
 In two rolling restarts: first append the new key (`k1:<old>,k2:<new>`), so that every service can open what it seals, then
 put it first (`k2:<new>,k1:<old>`). New data is sealed with `k2`, old data still opens with `k1`. Prepended at once, the
 services that were not restarted yet meet data that they cannot open: workers leave it to the others ("sealed with a key
-that ARCHIVE_KEYS does not have here"), and the API shows a document's errors and events empty until then.
+that ARCHIVE_KEYS does not have here"), and the API shows a document's names, amount, errors and events empty until then.
 Keep every key as long as data sealed with it is retained (7+ years per UAE PASR Annexure Item 5; the record of an
 [end user](#who-your-end-users-are) for as long as you serve it, and `RETENTION_YEARS` more). Re-sealing old rows with the new key is not
 automated yet. `API_KEY_PEPPER` cannot rotate without reissuing every API key.

@@ -69,6 +69,8 @@ pub struct Ubl {
     pub uuid: String,
     pub issue_date: String,
     pub issue_time: Option<String>,
+    /// IBT-009: an invoice has it itself, a credit note with its payment.
+    pub due_date: Option<String>,
     pub type_code: String,
     pub currency: String,
     pub tax_currency: Option<String>,
@@ -351,6 +353,8 @@ pub fn parse(xml: &str) -> Result<(Ubl, Document), Vec<Violation>> {
         }
     }
     let issue_date = t("IssueDate").unwrap_or_default();
+    let of_payment = |p| text(&doc, p, CBC, "PaymentDueDate");
+    let due_date = t("DueDate").or_else(|| doc.children_named(root, CAC, "PaymentMeans").find_map(of_payment));
     let type_code = match kind {
         Kind::Invoice => t("InvoiceTypeCode"),
         Kind::CreditNote => t("CreditNoteTypeCode"),
@@ -390,6 +394,7 @@ pub fn parse(xml: &str) -> Result<(Ubl, Document), Vec<Violation>> {
         uuid,
         issue_date,
         issue_time: t("IssueTime"),
+        due_date,
         type_code,
         currency,
         tax_currency,
@@ -451,6 +456,17 @@ mod tests {
         let (usd, _) = read(USD).unwrap();
         assert_eq!(usd.aed_total_incl_vat.as_deref(), Some("3856.13"));
         assert_eq!(usd.tax_totals.len(), 2);
+    }
+
+    #[test]
+    fn a_credit_note_has_its_due_date_with_its_payment() {
+        let due = |xml: &str| parse(xml).unwrap().0.due_date;
+        assert_eq!(due(INVOICE).as_deref(), Some("2027-01-14"));
+        let credit = include_str!("../tests/json/bis-credit-note.xml");
+        assert_eq!(due(credit).as_deref(), Some("2027-01-14"));
+        let start = credit.find("<cbc:PaymentDueDate>").unwrap();
+        let end = start + credit[start..].find("</cbc:PaymentDueDate>").unwrap() + "</cbc:PaymentDueDate>".len();
+        assert_eq!(due(&format!("{}{}", &credit[..start], &credit[end..])), None);
     }
 
     #[test]

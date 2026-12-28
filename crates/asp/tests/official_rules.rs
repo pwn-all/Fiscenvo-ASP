@@ -218,6 +218,17 @@ async fn every_country_exchanges_its_documents() {
                 == sent
         })
         .await;
+        // Who and how much, on both sides; nothing of the refused ones.
+        for d in env.get(&key, "/v1/documents").await.1["items"].as_array().unwrap() {
+            let known = d["state"] != "rejected";
+            let names = if known {
+                [json!("AccountingSupplierParty"), json!("AccountingCustomerParty")]
+            } else {
+                [json!(null), json!(null)]
+            };
+            assert_eq!([&d["seller_name"], &d["buyer_name"]], [&names[0], &names[1]], "{d}");
+            assert_eq!((d["currency"].is_string(), d["amount_due"].is_string()), (known, known), "{d}");
+        }
     }
     let refused = "SELECT count(*) FROM documents WHERE direction = 'inbound' AND state <> 'validated'";
     assert_eq!((sent, env.count(refused).await), (27, 0));
@@ -586,6 +597,11 @@ async fn json_documents_are_exchanged_under_the_official_rules() {
             env.count(arrived).await == sent as i64 + 1
         })
         .await;
+        let totals = json_doc::prepare(doc.to_string().as_bytes(), usize::MAX).unwrap().totals;
+        let received = &env.get(&key, "/v1/documents?direction=inbound&limit=1").await.1["items"][0];
+        assert_eq!(received["seller_name"], doc["seller"]["name"], "{received}");
+        assert_eq!(received["amount_due"], json!(totals)["amount_due"], "{received}");
+        assert_eq!(received["due_date"], doc["due_date"], "{received}");
         let mut wrong = doc.clone();
         wrong["number"] = json!("WRONG-1");
         wrong["lines"][0]["unit_code"] = json!("QQQQ");

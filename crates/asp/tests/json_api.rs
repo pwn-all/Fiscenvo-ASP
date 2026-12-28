@@ -88,7 +88,9 @@ async fn a_json_invoice_of_another_specification_reaches_its_receiver() {
     assert_eq!(stored_xml(&env, &seller, id).await, ours);
     env.until("sent", async || env.doc(&seller, id).await["state"] == "sent").await;
     let (_, inbox) = env.get(&buyer, "/v1/documents?direction=inbound").await;
-    assert_eq!(inbox["items"][0]["number"], doc["number"], "{inbox}");
+    let item = &inbox["items"][0];
+    assert_eq!((&item["number"], &item["seller_name"]), (&doc["number"], &doc["seller"]["name"]), "{inbox}");
+    assert_eq!((&item["amount_due"], &item["due_date"]), (&json!("1514.74"), &doc["due_date"]), "{inbox}");
     let received = stored_xml(&env, &buyer, inbox["items"][0]["id"].as_str().unwrap()).await;
     assert_eq!(received.trim(), ours.split_once('\n').unwrap().1.trim());
     // The same number once more, and somebody else's participant.

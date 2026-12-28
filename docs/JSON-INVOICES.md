@@ -751,7 +751,8 @@ The JSON model covers what the specifications need and what their examples use. 
 category on a line (PINT AE 1.0.5 allows it on out-of-scope documents only, 1.0.4 on all others), line-level delivery and
 document references (despatch lines, line objects), several notes, prepaid payment details (only `paid_amount`), per-unit
 tax amounts, Italy's split payment (category `B`), XRechnung's extension, and the UBL extension points. Send UBL for
-those. There is no JSON view of a received (inbound) document: `GET /v1/documents/{id}/xml` gives its UBL.
+those. There is no JSON view of a received (inbound) document: `GET /v1/documents/{id}/xml` gives its UBL, and
+the list of documents who sent it, how much it asks for and by when ([API.md](API.md#receiving)).
 
 ## Fields
 

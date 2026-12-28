@@ -228,9 +228,11 @@ UUID. Other `4xx` answers are final, but for the `409` of a correction that come
 ## Receiving
 
 Documents for your participants arrive with `direction` `inbound`. Poll
-`GET /v1/documents?direction=inbound&acknowledged=false`, or wait for the `document.received` webhook. Fetch the
-UBL, then `POST /v1/documents/{id}/acknowledge`: the sender's access point then gets the MLS `AP` ("delivered, and
-the receiver has it"). Without an acknowledgement it gets `AB` after 5 minutes (`MLS_GRACE_SECONDS`, default `300` s).
+`GET /v1/documents?direction=inbound&acknowledged=false`, or wait for the `document.received` webhook. Both say who asks for
+how much and by when: `seller_name`, `buyer_name`, `currency`, `amount_due` and `due_date`, as every view of a document
+that you sent does (`null` for one stored before the service kept them). Fetch the UBL, then
+`POST /v1/documents/{id}/acknowledge`: the sender's access point then gets the MLS `AP` ("delivered, and the receiver has
+it"). Without an acknowledgement it gets `AB` after 5 minutes (`MLS_GRACE_SECONDS`, default `300` s).
 The sender of a document of another specification than PINT AE gets neither unless it asked for them.
 
 A sender can send the same document twice, each time in a new envelope: that is a valid transmission in Peppol, so you get both.

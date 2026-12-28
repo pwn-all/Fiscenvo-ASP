@@ -365,6 +365,11 @@ paths:
                 issue_date: '2026-12-15'
                 sender: '0235:1001234567'
                 receiver: '0235:1007654321'
+                seller_name: Falcon Trading L.L.C
+                buyer_name: Oasis Retail LLC
+                currency: AED
+                amount_due: '1050.00'
+                due_date: '2027-01-14'
                 document_type: 'peppol-doctype-wildcard::urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:peppol:pint:billing-1@ae-1::2.1'
                 pint_version: 1.0.5
                 errors: []
@@ -430,6 +435,11 @@ paths:
                     issue_date: null
                     sender: ''
                     receiver: ''
+                    seller_name: null
+                    buyer_name: null
+                    currency: null
+                    amount_due: null
+                    due_date: null
                     document_type: ''
                     pint_version: null
                     errors:
@@ -594,6 +604,11 @@ paths:
                 issue_date: '2026-12-15'
                 sender: '0235:1001234567'
                 receiver: '0235:1007654321'
+                seller_name: Falcon Trading L.L.C
+                buyer_name: Oasis Retail LLC
+                currency: AED
+                amount_due: '1050.00'
+                due_date: '2027-01-14'
                 document_type: 'peppol-doctype-wildcard::urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:peppol:pint:billing-1@ae-1::2.1'
                 pint_version: 1.0.5
                 errors: []
@@ -2498,6 +2513,11 @@ webhooks:
                 id: 4e5f6071-8293-4a4b-9c5d-6e7f80919a2b
                 sender: '0235:1001234567'
                 receiver: '0235:1007654321'
+                seller_name: Falcon Trading L.L.C
+                buyer_name: Oasis Retail LLC
+                currency: AED
+                amount_due: '1050.00'
+                due_date: '2027-01-14'
       responses:
         2XX:
           $ref: '#/components/responses/WebhookReceived'
@@ -3578,6 +3598,11 @@ components:
         - issue_date
         - sender
         - receiver
+        - seller_name
+        - buyer_name
+        - currency
+        - amount_due
+        - due_date
         - document_type
         - pint_version
         - errors
@@ -3625,6 +3650,24 @@ components:
         receiver:
           type: string
           description: The receiver's participant id; empty for a refused submission.
+        seller_name:
+          type: [string, 'null']
+          description: >-
+            The seller's legal name (IBT-027), its first 200 characters. This and the next four are what the document says, in
+            every specification; `null` for a refused document, and for one stored before the service kept them.
+        buyer_name:
+          type: [string, 'null']
+          description: The buyer's legal name (IBT-044), its first 200 characters.
+        currency:
+          type: [string, 'null']
+          description: The currency of the document (IBT-005, ISO 4217).
+        amount_due:
+          type: [string, 'null']
+          description: The total to pay (IBT-115), a decimal number; below zero when money goes back.
+        due_date:
+          type: [string, 'null']
+          format: date
+          description: The payment due date (IBT-009); also `null` when the document has none.
         document_type:
           type: string
           description: The Peppol document type identifier; empty for a refused submission.
@@ -4725,7 +4768,8 @@ components:
           format: date-time
         data:
           type: object
-          required: [id, sender, receiver]
+          required: [id, sender, receiver, seller_name, buyer_name, currency, amount_due, due_date]
+          description: The last five as in `Document`.
           properties:
             id:
               type: string
@@ -4735,6 +4779,17 @@ components:
               type: string
             receiver:
               type: string
+            seller_name:
+              type: [string, 'null']
+            buyer_name:
+              type: [string, 'null']
+            currency:
+              type: [string, 'null']
+            amount_due:
+              type: [string, 'null']
+            due_date:
+              type: [string, 'null']
+              format: date
     WebhookTestEvent:
       type: object
       required: [id, type, created_at, data]

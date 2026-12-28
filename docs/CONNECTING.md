@@ -137,7 +137,8 @@ report (`fta_state = rejected`/`failed`); the events say why.
 
 ## 6. Receive invoices
 
-Documents sent to your participant arrive as `direction=inbound` (and a `document.received` webhook):
+Documents sent to your participant arrive as `direction=inbound` (and a `document.received` webhook), with who asks for how
+much (`seller_name`, `currency`, `amount_due`, `due_date`):
 
 ```sh
 curl -sS 'https://api.example.ae/v1/documents?direction=inbound&acknowledged=false' -H "Authorization: Bearer $ASP_KEY"

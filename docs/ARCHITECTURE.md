@@ -801,10 +801,12 @@ The service assumes every dependency fails, and each failure has one tested beha
 
 ## Data at rest
 
-Document payloads, Tax Data Documents, what MyInvois gets, AS4 receipts (ours and corner 5's), validation errors, event
-details, the records of end users, a partner's evidence, webhook payloads and webhook secrets are sealed with
-XChaCha20-Poly1305 under `ARCHIVE_KEYS`; the row id and column are authenticated, so a ciphertext cannot be moved to another
-row. Identifiers, states and dates stay in clear for queries. API keys are stored as HMAC-SHA256 with a pepper. Retention is `RETENTION_YEARS` (default 7; with `pint-ae` at least 7, per UAE PASR Annexure Item 5).
+Document payloads, what lists show of them (names, amount, due date: `documents.overview`), Tax Data Documents, what
+MyInvois gets, AS4 receipts (ours and corner 5's), validation errors, event details, the records of end users, a partner's
+evidence, webhook payloads and webhook secrets are sealed with XChaCha20-Poly1305 under `ARCHIVE_KEYS`; the row id and
+column are authenticated, so a ciphertext cannot be moved to another row. Identifiers, states and dates stay in clear for
+queries. API keys are stored as HMAC-SHA256 with a pepper. Retention is `RETENTION_YEARS` (default 7; with `pint-ae` at
+least 7, per UAE PASR Annexure Item 5).
 
 ## Open questions and resolved specifications
 

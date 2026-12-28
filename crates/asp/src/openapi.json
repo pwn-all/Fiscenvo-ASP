@@ -1435,6 +1435,20 @@
               "null"
             ]
           },
+          "amount_due": {
+            "description": "The total to pay (IBT-115), a decimal number; below zero when money goes back.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "buyer_name": {
+            "description": "The buyer's legal name (IBT-044), its first 200 characters.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "clearance": {
             "description": "`GET /v1/documents/{id}` and the answers to a submission and a cancellation: the validation by the tax authority that comes before the sending; only for a document that needs one here (Malaysia, `NewParticipant.tax_id`).",
             "properties": {
@@ -1490,6 +1504,13 @@
             "format": "date-time",
             "type": "string"
           },
+          "currency": {
+            "description": "The currency of the document (IBT-005, ISO 4217).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "direction": {
             "enum": [
               "outbound",
@@ -1500,6 +1521,14 @@
           "document_type": {
             "description": "The Peppol document type identifier; empty for a refused submission.",
             "type": "string"
+          },
+          "due_date": {
+            "description": "The payment due date (IBT-009); also `null` when the document has none.",
+            "format": "date",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "errors": {
             "description": "Why it was refused; empty otherwise.",
@@ -1566,6 +1595,13 @@
             "description": "The receiver's participant id; empty for a refused submission.",
             "type": "string"
           },
+          "seller_name": {
+            "description": "The seller's legal name (IBT-027), its first 200 characters. This and the next four are what the document says, in every specification; `null` for a refused document, and for one stored before the service kept them.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "sender": {
             "description": "The sender's participant id (`0235:…` in the UAE); empty for a refused submission.",
             "type": "string"
@@ -1609,6 +1645,11 @@
           "issue_date",
           "sender",
           "receiver",
+          "seller_name",
+          "buyer_name",
+          "currency",
+          "amount_due",
+          "due_date",
           "document_type",
           "pint_version",
           "errors",
@@ -1809,7 +1850,33 @@
             "type": "string"
           },
           "data": {
+            "description": "The last five as in `Document`.",
             "properties": {
+              "amount_due": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "buyer_name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "currency": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "due_date": {
+                "format": "date",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "id": {
                 "description": "The document's id.",
                 "format": "uuid",
@@ -1818,6 +1885,12 @@
               "receiver": {
                 "type": "string"
               },
+              "seller_name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "sender": {
                 "type": "string"
               }
@@ -1825,7 +1898,12 @@
             "required": [
               "id",
               "sender",
-              "receiver"
+              "receiver",
+              "seller_name",
+              "buyer_name",
+              "currency",
+              "amount_due",
+              "due_date"
             ],
             "type": "object"
           },
@@ -4978,9 +5056,13 @@
               "application/json": {
                 "example": {
                   "acknowledged_at": null,
+                  "amount_due": "1050.00",
+                  "buyer_name": "Oasis Retail LLC",
                   "created_at": "2026-12-16T10:00:00.123456Z",
+                  "currency": "AED",
                   "direction": "outbound",
                   "document_type": "peppol-doctype-wildcard::urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:peppol:pint:billing-1@ae-1::2.1",
+                  "due_date": "2027-01-14",
                   "errors": [],
                   "fta_state": "pending",
                   "id": "0d8c5e7a-1b2c-4d3e-8f9a-0b1c2d3e4f5a",
@@ -4990,6 +5072,7 @@
                   "number": "INV-2026-0001",
                   "pint_version": "1.0.5",
                   "receiver": "0235:1007654321",
+                  "seller_name": "Falcon Trading L.L.C",
                   "sender": "0235:1001234567",
                   "state": "validated",
                   "status": "submitted",
@@ -5063,9 +5146,13 @@
                     "summary": "Refused by PINT AE (stored as rejected)",
                     "value": {
                       "acknowledged_at": null,
+                      "amount_due": null,
+                      "buyer_name": null,
                       "created_at": "2026-12-16T10:00:00.123456Z",
+                      "currency": null,
                       "direction": "outbound",
                       "document_type": "",
+                      "due_date": null,
                       "errors": [
                         {
                           "message": "Monetary totals failed PINT AE rule ibr-co-15",
@@ -5081,6 +5168,7 @@
                       "number": null,
                       "pint_version": null,
                       "receiver": "",
+                      "seller_name": null,
                       "sender": "",
                       "state": "rejected",
                       "status": "rejected",
@@ -5153,9 +5241,13 @@
               "application/json": {
                 "example": {
                   "acknowledged_at": null,
+                  "amount_due": "1050.00",
+                  "buyer_name": "Oasis Retail LLC",
                   "created_at": "2026-12-16T10:00:00.123456Z",
+                  "currency": "AED",
                   "direction": "outbound",
                   "document_type": "peppol-doctype-wildcard::urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:peppol:pint:billing-1@ae-1::2.1",
+                  "due_date": "2027-01-14",
                   "errors": [],
                   "events": [
                     {
@@ -5197,6 +5289,7 @@
                   "number": "INV-2026-0001",
                   "pint_version": "1.0.5",
                   "receiver": "0235:1007654321",
+                  "seller_name": "Falcon Trading L.L.C",
                   "sender": "0235:1001234567",
                   "state": "delivered",
                   "status": "delivered",
@@ -8469,8 +8562,13 @@
               "example": {
                 "created_at": "2026-12-16T10:00:01.300000Z",
                 "data": {
+                  "amount_due": "1050.00",
+                  "buyer_name": "Oasis Retail LLC",
+                  "currency": "AED",
+                  "due_date": "2027-01-14",
                   "id": "4e5f6071-8293-4a4b-9c5d-6e7f80919a2b",
                   "receiver": "0235:1007654321",
+                  "seller_name": "Falcon Trading L.L.C",
                   "sender": "0235:1001234567"
                 },
                 "id": "2b3c4d5e-6f70-4812-9a3b-4c5d6e7f8091",
