@@ -237,6 +237,7 @@ async fn what_others_get_through_costs_a_waiting_document_none_of_its_days() {
     let (code, d) = env.submit(&a, &invoice_to(1, elsewhere), None).await;
     assert_eq!(code, 202, "{d}");
     let id = Uuid::parse_str(d["id"].as_str().unwrap()).unwrap();
+    let begun = std::time::Instant::now();
     jobs::run_due(&env.st).await.unwrap();
     // Its attempts, and the seconds until the next one.
     let of = async || -> (i32, f64) {
@@ -258,7 +259,6 @@ async fn what_others_get_through_costs_a_waiting_document_none_of_its_days() {
     };
     // (On a machine so slow that its time has come meanwhile there is nothing to see.)
     let not_before = |secs: f64, since: std::time::Instant| secs - 1.0 - since.elapsed().as_secs_f64();
-    let begun = std::time::Instant::now();
     others(100).await;
     let ((attempts, next), least) = (of().await, not_before(30.0, begun));
     assert!(least < 0.0 || attempts < 2 && next > least, "it failed a moment ago: {attempts}, {next} s");

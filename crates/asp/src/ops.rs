@@ -365,7 +365,7 @@ async fn waiting(st: &AppState) -> Result<Part, String> {
                     WHERE done_at IS NULL AND kind NOT IN ('smp_register', 'smp_delete', 'peppol_report')
                       AND (last_error IS NOT NULL OR created_at < now() - CASE kind WHEN 'send' THEN interval '10 minutes' ELSE interval '1 day' END)
                       AND NOT EXISTS (SELECT 1 FROM clients c WHERE c.id = j.client_id AND c.sandbox)) j
-            GROUP BY waits_for, CASE WHEN waits_for IS NULL THEN why END
+            GROUP BY waits_for, CASE WHEN waits_for IS NULL OR waits_for = 'certificate' THEN why END
             ORDER BY for_a_day DESC, delayed DESC, bool_or(of_a_document) DESC, waiting DESC, since) t"
     ))
     .fetch_all(&st.db)
