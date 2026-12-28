@@ -342,7 +342,9 @@ impl HttpBody for Budgeted {
 pub const ANSWER_PIECE: usize = 64 * 1024;
 
 /// Bytes of answers in memory at once: bounded for the whole listener (`total`) and per account (`per_owner`, so
-/// one account's slow readers never starve another's). Unowned answers count only against `total`.
+/// one account's slow readers never starve another's). Unowned answers count only against `total`. One that is
+/// larger than `total` (the evidence of a document with several large reports) would never fit: it goes out beside
+/// the others, one such at a time.
 pub struct AnswerBudget {
     total: usize,
     per_owner: usize,
@@ -352,6 +354,8 @@ pub struct AnswerBudget {
 #[derive(Default)]
 struct AnswerState {
     used: usize,
+    /// One that is larger than all of it is on its way.
+    over: bool,
     by_owner: HashMap<Arc<str>, usize>,
 }
 
@@ -369,12 +373,14 @@ impl AnswerBudget {
 
     pub fn try_take(self: &Arc<Self>, owner: Option<Arc<str>>, bytes: usize) -> Option<AnswerRoom> {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if s.used.checked_add(bytes).is_none_or(|u| u > self.total) {
+        let over = bytes > self.total;
+        let fits = if over { !s.over } else { s.used + bytes <= self.total };
+        if !fits {
             return None;
         }
         if let Some(owner) = &owner {
             let held = s.by_owner.get(owner).copied().unwrap_or(0);
-            // An owner holding nothing may take one answer up to `total` (so a previously stored document or large
+            // An owner holding nothing may take one answer of any size (so a previously stored document or large
             // validation response is never permanently 503'd on an idle listener). Once an owner holds bytes,
             // further answers stay within its per-owner share so one account's slow readers cannot starve others.
             if held > 0 && held.checked_add(bytes).is_none_or(|u| u > self.per_owner) {
@@ -382,7 +388,10 @@ impl AnswerBudget {
             }
             *s.by_owner.entry(owner.clone()).or_default() += bytes;
         }
-        s.used += bytes;
+        match over {
+            true => s.over = true,
+            false => s.used += bytes,
+        }
         Some(AnswerRoom { budget: self.clone(), owner, bytes })
     }
 }
@@ -390,7 +399,10 @@ impl AnswerBudget {
 impl Drop for AnswerRoom {
     fn drop(&mut self) {
         let mut s = self.budget.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.used -= self.bytes;
+        match self.bytes > self.budget.total {
+            true => s.over = false,
+            false => s.used -= self.bytes,
+        }
         if let Some(owner) = &self.owner
             && let Some(held) = s.by_owner.get_mut(owner)
         {
@@ -864,6 +876,21 @@ mod tests {
         drop(big);
         // Once released, it can take another large answer cleanly.
         let _big2 = b.try_take(Some(a), 80).expect("idle owner after release");
+    }
+
+    #[test]
+    fn an_answer_larger_than_the_whole_budget_goes_out_beside_the_others_one_at_a_time() {
+        let b = super::AnswerBudget::new(100, 25);
+        let [a, c, d]: [Arc<str>; 3] = ["client:a", "client:b", "client:c"].map(Arc::from);
+        let _others = b.try_take(Some(a.clone()), 90).unwrap();
+        let huge = b.try_take(Some(c.clone()), 101).expect("it would never fit");
+        assert!(b.try_take(Some(d.clone()), 500).is_none(), "one at a time");
+        assert!(b.try_take(Some(c.clone()), 1).is_none(), "its account has more than its share already");
+        let _small = b.try_take(Some(d.clone()), 10).expect("it takes nothing from the others");
+        assert!(b.try_take(None, 1).is_none(), "full, as before");
+        drop(huge);
+        assert!(b.try_take(Some(d), 500).is_none(), "nor for an account that has something in hand");
+        let _next = b.try_take(Some(c), 500).unwrap();
     }
 
     fn tokio_stream_from(

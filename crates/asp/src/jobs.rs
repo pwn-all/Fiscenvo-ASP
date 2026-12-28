@@ -11,7 +11,7 @@
 //! arrive.
 
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -81,8 +81,33 @@ impl From<SendError> for Outcome {
 
 /// This worker has as many large documents in hand as it has room for ([`AppState::room`]): in some seconds, on any worker.
 /// shortcut: every waiting job is taken up in vain each 5 to 10 s, have the claim look at the size when thousands wait at once.
-pub(crate) fn no_room() -> Outcome {
+fn no_room() -> Outcome {
     Outcome::Defer(Duration::from_millis(5000 + 20 * u64::from(crate::crypto::random_bytes::<1>()[0])))
+}
+
+/// A job that was queued so many seconds ago stands in line for its room.
+const IN_LINE_AFTER: f64 = 60.0;
+
+/// Room for a job's document ([`AppState::room`]), of `bytes` as its row says, or the job is put back. For a large one
+/// that would go on for ever while smaller ones come that fit. So after a while it waits here, and gets all that is
+/// given back from then on: one job of a worker at a time, the others are put back meanwhile.
+pub(crate) async fn room(
+    st: &AppState,
+    job: &Job,
+    bytes: Option<i32>,
+) -> Result<tokio::sync::OwnedSemaphorePermit, Outcome> {
+    let bytes = st.size_of(job.ref_id, bytes).await;
+    if let Some(room) = st.room(bytes) {
+        return Ok(room);
+    }
+    let line = (job.age > IN_LINE_AFTER).then(|| st.line.try_lock().ok()).flatten();
+    if line.is_none() {
+        return Err(no_room());
+    }
+    job.in_line.store(true, Ordering::Relaxed);
+    let room = st.wait_for_room(bytes).await;
+    job.in_line.store(false, Ordering::Relaxed);
+    room.ok_or_else(no_room)
 }
 
 /// The lookup of a tax authority's corner 5 or of OpenPeppol, which exist: what the network does not show, or names wrongly,
@@ -199,6 +224,10 @@ pub struct Job {
     pub waits_for: Option<String>,
     /// When it was first tried; now, when this is the first attempt.
     pub first_attempt: time::OffsetDateTime,
+    /// How many seconds ago it was queued.
+    pub age: f64,
+    /// It waits for its turn ([`room`]), which does not count against the time that it may take.
+    pub in_line: Arc<AtomicBool>,
     /// The job's client is a sandbox account: it runs on the simulated network (`sandbox::run`), out of reach of
     /// the real one (`net::sandboxed`).
     pub sandbox: bool,
@@ -296,6 +325,7 @@ pub async fn claim(st: &AppState, n: i64) -> Result<Vec<Job>, sqlx::Error> {
         Option<String>,
         Option<String>,
         time::OffsetDateTime,
+        f64,
         bool,
         bool,
     )> = sqlx::query_as(
@@ -329,7 +359,7 @@ pub async fn claim(st: &AppState, n: i64) -> Result<Vec<Job>, sqlx::Error> {
                 first_attempt_at = coalesce(first_attempt_at, now())
          FROM picked WHERE jobs.id = picked.id
          RETURNING jobs.id, jobs.kind, jobs.ref_id, jobs.attempts, jobs.max_attempts, jobs.lease, jobs.traceparent, jobs.waits_for,
-                   jobs.first_attempt_at, picked.expired,
+                   jobs.first_attempt_at, extract(epoch FROM now() - jobs.created_at)::float8, picked.expired,
                    coalesce((SELECT c.sandbox FROM clients c WHERE c.id = jobs.client_id), false)",
     )
     .bind(n)
@@ -340,12 +370,13 @@ pub async fn claim(st: &AppState, n: i64) -> Result<Vec<Job>, sqlx::Error> {
     tx.commit().await?;
     Ok(rows
         .into_iter()
-        .map(|(id, kind, ref_id, attempts, max, lease, traceparent, waits_for, first_attempt, expired, sandbox)| {
-            if expired {
+        .map(|(id, kind, ref_id, attempts, max, lease, traceparent, waits_for, first_attempt, age, late, sandbox)| {
+            if late {
                 crate::metrics::inc(&st.metrics.lease_expiries);
                 tracing::warn!(job = id, kind, "lease expired (its worker stopped); taken over");
             }
-            Job { id, kind, ref_id, attempts, max, lease, traceparent, waits_for, first_attempt, sandbox }
+            let in_line = Default::default();
+            Job { id, kind, ref_id, attempts, max, lease, traceparent, waits_for, first_attempt, age, in_line, sandbox }
         })
         .collect())
 }
@@ -463,6 +494,9 @@ pub async fn run_one(st: &AppState, job: Job) {
                 break Outcome::Retry(format!("not finished after {} s", limit.as_secs()));
             }
             _ = tokio::time::sleep(lease / 3) => {
+                if job.in_line.load(Ordering::Relaxed) {
+                    too_long.as_mut().reset(tokio::time::Instant::now() + limit);
+                }
                 let renewal = sqlx::query(concat!(
                     "UPDATE jobs SET locked_until = now() + make_interval(secs => $3) WHERE ",
                     held!()
@@ -1093,7 +1127,7 @@ struct Doc {
     process: String,
     sbdh_instance_id: String,
     /// The document and its reports as they are stored, without the large ones (`blob::unless_large`): opened (`blob`)
-    /// by the job that needs one, which takes `st.room(envelope_bytes)` for as long as it works on it.
+    /// by the job that needs one, which takes [`room`] for as long as it works on it.
     payload: Vec<u8>,
     envelope_bytes: Option<i32>,
     tdd: Option<Vec<u8>>,
@@ -1254,10 +1288,10 @@ async fn load(st: &AppState, id: Uuid) -> Result<Doc, Outcome> {
     })
 }
 
-/// A document's payload, TDD or receipt from wherever it is kept: a store without an answer or without the object and a key
-/// this worker does not have yet are retried, damaged data is final.
-async fn blob(st: &AppState, id: Uuid, field: &str, column: &[u8]) -> Result<String, Outcome> {
-    let column = crate::blob::whole(&st.db, id, field, column).await.map_err(db)?;
+/// A document's payload, or its TDD with this SBDH id, from wherever it is kept: a store without an answer or without
+/// the object and a key this worker does not have yet are retried, damaged data is final.
+async fn blob(st: &AppState, id: Uuid, field: &str, instance: Option<&str>, column: &[u8]) -> Result<String, Outcome> {
+    let column = crate::blob::whole(&st.db, id, field, instance, column).await.map_err(db)?;
     st.blobs.get_string(&st.vault, &format!("doc:{id}:{field}"), &column).await.map_err(|e| match e {
         crate::blob::BlobError::Unavailable(m) => Outcome::Retry(m),
         crate::blob::BlobError::Corrupt(m) => Outcome::Fail(m),
@@ -1399,8 +1433,11 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
                 return Outcome::Fail("the receiver has moved to another access point".into());
             }
             let bare = ep.partner.as_ref().is_some_and(|p| p.bare);
-            let Some(room) = &mut st.room(d.envelope_bytes) else { return no_room() };
-            let sbd = match blob(st, id, "payload", &d.payload).await {
+            let room = &mut match room(st, job, d.envelope_bytes).await {
+                Ok(room) => room,
+                Err(o) => return o,
+            };
+            let sbd = match blob(st, id, "payload", None, &d.payload).await {
                 Ok(text) => if bare { text } else { sbdh::wrap(&h, &text) }.into_bytes(),
                 Err(o) => return o,
             };
@@ -1604,8 +1641,11 @@ async fn report_to_iras(st: &AppState, job: &Job) -> Outcome {
         Err(e) => return db(e),
     }
     let h = document_header(st, &d, &doctype, &process, d.sender_country.as_deref().unwrap_or("SG"));
-    let Some(room) = &mut st.room(d.envelope_bytes) else { return no_room() };
-    let envelope = match blob(st, id, "payload", &d.payload).await {
+    let room = &mut match room(st, job, d.envelope_bytes).await {
+        Ok(room) => room,
+        Err(o) => return o,
+    };
+    let envelope = match blob(st, id, "payload", None, &d.payload).await {
         Ok(text) => sbdh::wrap(&h, &text),
         Err(o) => return o,
     };
@@ -1837,10 +1877,13 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                 Ok(v) => v,
                 Err(o) => return o,
             };
-            let Some(room) = &mut st.room(d.envelope_bytes) else { return no_room() };
+            let room = &mut match room(st, job, d.envelope_bytes).await {
+                Ok(room) => room,
+                Err(o) => return o,
+            };
             // Build once per attempt; retries resend the same report (same SBDH instance id, so C5 can drop duplicates).
             let (xml, instance) = match (&d.tdd, d.tdd_instance_id.clone()) {
-                (Some(stored), Some(i)) => match blob(st, id, "tdd", stored).await {
+                (Some(stored), Some(i)) => match blob(st, id, "tdd", Some(&i), stored).await {
                     Ok(x) => (x, i),
                     Err(o) => return o,
                 },
@@ -1854,7 +1897,7 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                     let uuid = d.tdd_uuid.unwrap_or(id);
                     let reporter = if outbound { d.sender.clone() } else { d.receiver.clone() };
                     let (sbdh_id, spid, c5) = (d.sbdh_instance_id.clone(), st.spid.clone(), c5_spid.clone());
-                    let payload = match blob(st, id, "payload", &d.payload).await {
+                    let payload = match blob(st, id, "payload", None, &d.payload).await {
                         Ok(text) => text,
                         Err(o) => return o,
                     };
@@ -2416,9 +2459,12 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
                 Ok(v) => v,
                 Err(o) => return o,
             };
-            let Some(room) = &mut st.room(d.envelope_bytes) else { return no_room() };
+            let room = &mut match room(st, job, d.envelope_bytes).await {
+                Ok(room) => room,
+                Err(o) => return o,
+            };
             let (xml, instance) = match (&d.tdd_withdraw, d.tdd_withdraw_instance_id.clone()) {
-                (Some(stored), Some(i)) => match blob(st, id, "tdd_withdraw", stored).await {
+                (Some(stored), Some(i)) => match blob(st, id, "tdd_withdraw", Some(&i), stored).await {
                     Ok(x) => (x, i),
                     Err(o) => return o,
                 },
@@ -2430,7 +2476,7 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
                     let uuid = d.tdd_uuid.unwrap_or(id);
                     let (reporter_owned, sbdh_id, spid, c5) =
                         (d.sender.clone(), d.sbdh_instance_id.clone(), st.spid.clone(), c5_spid.clone());
-                    let payload = match blob(st, id, "payload", &d.payload).await {
+                    let payload = match blob(st, id, "payload", None, &d.payload).await {
                         Ok(text) => text,
                         Err(o) => return o,
                     };

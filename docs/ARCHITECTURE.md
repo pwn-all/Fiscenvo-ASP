@@ -123,7 +123,8 @@ It implements no cryptographic primitive and no certificate arithmetic; those co
   authentication), and as many bytes of answers over 64 KiB waiting for their readers (an account's first answer whatever
   its size, more of them within a quarter; held until taken: handed to the connection 64 KiB at a time); as many bytes of
   stored documents that a process has in hand to send, report, export or hand out (`AppState::room`; without room a job comes back
-  some seconds later, a reader gets `503`, an export waits; once a message is built and on its way it takes a quarter, so that a
+  some seconds later, and one that is older than a minute stands in line, so that smaller ones do not pass it over; a reader gets
+  `503`, an export waits; once a message is built and on its way it takes a quarter, so that a
   receiver that hangs does not hold up what goes to others), and of received ones from before they are unpacked until they are
   answered (the next ones wait: a message of one megabyte may unpack to a hundred), documents up to 64 KiB not counted; oversized
   bodies drained outside the request slots

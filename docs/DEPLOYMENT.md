@@ -161,8 +161,10 @@ so that a small installation needs little memory: a production service says at i
 **It takes 2 GiB of memory for each of `asp-ap` and `asp-worker` and 3 GiB for `asp-api`**, only while large documents are there
 (`deploy/k8s` requests far less and has these as the limits: the nodes need the difference to spare). Handling one takes several times
 its size, so a process has no more of them in hand at once than `MAX_BODY_BYTES_IN_FLIGHT` bytes (one on its way to its receiver takes
-a quarter of its size): other jobs of the worker come back some seconds later, received messages wait before they are unpacked, and
+a quarter of its size): other jobs of the worker come back some seconds later, and one that was queued more than a minute ago gets the
+next room that there is, so that smaller ones do not pass it over for ever. Received messages wait before they are unpacked, and
 whoever sends, submits or reads one too many gets `503` with `Retry-After`. Documents up to 64 KiB do not count and go on meanwhile.
+Those that release 2.0 has stored, or still stores while you upgrade, count like the others.
 Measured with the release binaries and invoices that carry a scan, in an object store and in the database (`BLOB_STORE`; the larger
 figure), the most memory that a process had:
 

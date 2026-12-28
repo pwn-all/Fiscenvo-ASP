@@ -517,7 +517,7 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
         return Outcome::Done;
     }
     if !d.has_tdd
-        && let Err(o) = build_tdd(st, id, &d).await
+        && let Err(o) = build_tdd(st, job, &d).await
     {
         return o;
     }
@@ -525,15 +525,16 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
     step(st, job, None, Some("reported"), detail, Some(pipeline::JOB_SIM_FTA)).await
 }
 
-async fn build_tdd(st: &AppState, id: Uuid, d: &Doc) -> Result<(), Outcome> {
+async fn build_tdd(st: &AppState, job: &Job, d: &Doc) -> Result<(), Outcome> {
+    let id = job.ref_id;
     let (column, bytes): (Vec<u8>, Option<i32>) =
         sqlx::query_as(concat!("SELECT ", unless_large!("payload"), ", envelope_bytes FROM documents WHERE id = $1"))
             .bind(id)
             .fetch_one(&st.db)
             .await
             .map_err(db)?;
-    let _room = st.room(bytes).ok_or_else(crate::jobs::no_room)?;
-    let column = whole(&st.db, id, "payload", &column).await.map_err(db)?;
+    let _room = crate::jobs::room(st, job, bytes).await?;
+    let column = whole(&st.db, id, "payload", None, &column).await.map_err(db)?;
     let payload = st.blobs.get_string(&st.vault, &format!("doc:{id}:payload"), &column).await.map_err(|e| match e {
         crate::blob::BlobError::Unavailable(m) => Outcome::Retry(m),
         crate::blob::BlobError::Corrupt(m) => Outcome::Fail(m),
