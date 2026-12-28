@@ -63,9 +63,9 @@ prints them all; the chapters below use those that they need. What the person on
 | `document-retry <document-id>`, or `--failed-since <time>`, or `--reports-unanswered` | Sends again what was given up, one document or all of them ([Incidents](#incidents)) |
 | `mls-list`, `mls-send`, `mls-end` | Our status messages that an access point does not take: list them, send them now, end them ([Incidents](#incidents)) |
 | `client-list`, `client-show <client-id>` | The accounts; one of them with its keys (never the secret), its participants and what became of its documents |
-| `participant-list` | The participants, with `--client <client-id>`, `--status <status>` or `--unpublished` some of them |
+| `participant-list` | The participants, with `--client <client-id>`, `--status <status>` or `--unpublished` some of them; `untold` is what [the Peppol Directory](#verifying-participants) has not heard yet |
 | `participant-remove <participant-id> <reason>` | [Takes one off the network](#removing-a-participant) |
-| `directory-retry` | Tells the Peppol Directory again what was given up ([Incidents](#incidents)) |
+| `directory-retry` | Tells the Peppol Directory what it has not heard yet ([Incidents](#incidents)) |
 | `peppol-reports` | The monthly reports to OpenPeppol, and with `--resend <YYYY-MM>` one of them again ([Incidents](#incidents)) |
 
 Each prints text for people, and with `--json` the same for a program. Neither says what is in a document, but both name companies
@@ -127,7 +127,8 @@ passes `OPERATOR` on.
   ```
 
   Only the archives of `rules-import` are too large for that: run it like `key-create`, with `/dev/stdin` as the file. And
-  `participants-republish` (Oman) needs the access point's key: run it in a pod of `asp-worker`.
+  `participants-republish` (Oman) needs the access point's key: run it in a pod of `asp-worker`. `migrate` is no command for it but the
+  Job `asp-migrate`, which goes to PostgreSQL itself where the services use PgBouncer.
 
 ## First start
 
@@ -185,9 +186,13 @@ agreed), or its country's Peppol authority wants it (Belgium's `0208:`, Germany'
 [COUNTRIES.md](COUNTRIES.md)). `fiscenvo-asp participant-directory <participant-id> on|off` changes it at any time: the
 card is there, or gone, at once, and the Directory is told (`on` again repeats that at once). Participants registered
 before migration 0055 are off, since nobody asked them: `fiscenvo-asp participant-list --status registered` has `false` under
-`directory` for them, also for those that Belgium and Germany want there. `fiscenvo-asp directory-retry --all` tells the Directory
-of every participant that has a card: after an upgrade during which a worker of the release before still registered some, or after a
-time with `DIRECTORY_API_URL=off`.
+`directory` for them, also for those that Belgium and Germany want there.
+
+What the Directory still has to hear stays with the participant until the Directory has taken it: its `entry`, or its
+`deletion`, under `untold` in `fiscenvo-asp participant-list`, which names a removed participant too until then. A worker tells
+it at once and goes on for three days; after that `status` names it, and `fiscenvo-asp directory-retry` tells it, however long
+ago it was. So it does after a time with `DIRECTORY_API_URL=off`, in which nobody is told, or when a node of 2.0 has
+registered or removed participants meanwhile. With `--all` it also repeats every entry that the Directory has.
 
 ### Who your end users are
 
@@ -463,8 +468,13 @@ Oman, Singapore and Slovakia are moved at their national SMP: these commands ref
    Alternatively supply an existing key with `participant-migrate-out "$OLD_ID" migration.key`.
    The SML requires 8–24 characters, no whitespace, at least two each of lowercase letters, uppercase
    letters, digits and symbols from `@#$%()[]{}*^-!~|+=`. Send the key securely to the new operator after
-   success. Keep it out of command arguments and logs. The participant leaves the Peppol Directory with this step, as the
-   new SMP can enter it only then; `participant-directory "$OLD_ID" on` puts it back if the move is called off.
+   success. Keep it out of command arguments and logs.
+
+   A participant in the Peppol Directory leaves it with this command, before the SML hears of the move: the new SMP can make its
+   entry only after that, and a deletion of yours that came later would take that one out (Peppol Directory 1.1.1, §6.4). When the
+   Directory does not answer, the command says so, prints no key, and nothing is prepared: run it again later. When it is off
+   (`DIRECTORY_API_URL=off`), or never had the participant, the command goes on without it. If the move is called off,
+   `participant-directory "$OLD_ID" on` puts the participant back; if the SML has refused it, `directory-retry` does.
 2. On the new SMP, prepare the endpoint and create the claim via `POST /v1/participants`. After the
    check, run `fiscenvo-asp participant-migrate-in "$NEW_ID" migration.key --against "EmaraTax" --record 12` in place of
    `participant-verify`: in production it asks for the same complete record and check, whatever the old provider knew.
@@ -1020,9 +1030,11 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   --unpublished` lists them. Nobody can send to such a participant. `no SMP`: ask OpenPeppol's service desk (from 17 November to 8 December 2026 the SML confirmed
   registrations that it never published). Another SMP: it moved to another provider; finish the migration (above) or
   ask the client. The number is that of the last check, so it goes down the day after the repair.
-* **The Peppol Directory was not told** ("Given up" in `status`, `directory` with the reason): its attempts last three days, and the
-  participant's registration has nothing to do with it. `TLS alert UnknownCA`: the SMP certificate is not one of this stage. Once
-  that is settled, `fiscenvo-asp directory-retry` tells it again of all of them, whatever is the case with each by then.
+* **The Peppol Directory was not told** ("Participants" in `status`: what it has not taken, and why): the attempts last three days, and
+  the participant's registration has nothing to do with it. `TLS alert UnknownCA`: the SMP certificate is not one of this stage. Once
+  that is settled, `fiscenvo-asp directory-retry` tells it everything that it has missed, as it is by then. Do not let a `deletion`
+  wait: the name of a company that has left is public until the Directory has heard of it. With `DIRECTORY_API_URL=off` only
+  deletions are named here: turn it on again for them. What another provider has entered since is not touched.
 * **A monthly Peppol report not sent** (`fiscenvo-asp peppol-reports`): a period of the last twelve months is queued again each day,
   to `PEPPOL_REPORTING_RECEIVER` as it is set by then. Not one that OpenPeppol refused (the list has its reason): once that is
   settled, `fiscenvo-asp peppol-reports --resend 2026-12` sends it.

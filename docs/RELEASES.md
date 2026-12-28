@@ -133,14 +133,19 @@ Upgrading from 2.0.1:
    use 2 GiB of memory each and `asp-api` 3 GiB, your ingress controller needs `client-body-timeout: "120"`, and a smaller
    `MAX_BODY_BYTES_IN_FLIGHT` of your own has to go up ([DEPLOYMENT.md](DEPLOYMENT.md#what-peppol-asks-for)).
 2. Set `AP_CONTACT_URL`, a page or `mailto:` address where other providers reach you: our SMP publishes it.
-3. Workers connect to `directory.peppol.eu` now (test stage: `test-directory.peppol.eu`), port 443. Open that, or set
-   `DIRECTORY_API_URL=off`.
+3. Workers and, for `participant-migrate-out`, the operator's commands connect to `directory.peppol.eu` now (test stage:
+   `test-directory.peppol.eu`), port 443. Open that, or set `DIRECTORY_API_URL=off`.
 4. In production every command that changes something wants to know who runs it: give your scripts `--by "<name>"`, or set `OPERATOR`.
    `participant-verify` and `participant-migrate-in` also need `--against <register or document>`, a complete record of the company, and
    with `--record <n>` which version of it was checked.
-5. Run `migrate` (migrations `0049` to `0057`), and right after it `fiscenvo-asp end-users-deadline <day>`: by then everybody whom you
-   serve already has to be checked ([OPERATIONS.md](OPERATIONS.md#who-your-end-users-are)). Without it they are due at once.
-6. Roll `asp-worker` first if your clients send invoices of more than 500 000 XML nodes (some 7 MB of lines), the others in any order.
+5. Upgrade in this order, with the commands that [DEPLOYMENT.md](DEPLOYMENT.md#from-20-to-21-and-back) has for systemd, Compose and
+   Kubernetes (where `kubectl apply -k` alone rolls everything at once): `migrate` (migrations `0049` to `0057`; not through PgBouncer),
+   `fiscenvo-asp end-users-deadline <day>` (by then everybody whom you serve already has to be checked, and without it they are due at once:
+   [OPERATIONS.md](OPERATIONS.md#who-your-end-users-are)), **every `asp-worker`**, and only then `asp-ap`, `asp-smp` and `asp-api`: a worker
+   of 2.0 fails for good some of what the new nodes take. The operator's commands need a user (`asp-cli`) or secrets (`cli.env`, `cli/`) of
+   their own from now on. The way back is there too.
+6. Clients and partners send `end_user` and `directory` with a participant only when every `asp-api` runs this release: an older one
+   takes the claim and drops them.
 7. When the last node of 2.0 has been gone for an hour, and everything it wrote is sealed: `fiscenvo-asp audit-verify`. It names each
    entry that those wrote into the audit log during the upgrade; look at them, and keep the head that it prints somewhere else.
 
@@ -172,6 +177,8 @@ What is new:
 - **Business cards and the Peppol Directory.** A participant whose claim says `"directory": true` is found in directory.peppol.eu by name and
   country; `participant-directory <id> on|off` changes it. Off by default, but on for Belgium's `0208:` and Germany's `0204:`
   participants, whose authorities want it. Those registered before stay as they are ([OPERATIONS.md](OPERATIONS.md) says how to find them).
+  What the Directory has not taken, `status` names until it has, however long ago that was (`directory-retry`). A participant that moves to
+  another provider leaves it first: `participant-migrate-out` prepares nothing before the Directory has deleted the entry.
 - **An SMP's redirect is followed**, once, as SMP 1.4.0 asks: a receiver that has a document type at another SMP gets its documents; they
   failed for good.
 - **The Peppol Testbed:** `testbed-send` (test stage only) sends the files that the Testbed hands out as they are and keeps the evidence;

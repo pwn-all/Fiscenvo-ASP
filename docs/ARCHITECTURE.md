@@ -463,6 +463,14 @@ when it runs, whatever it was queued for, and ends only if that is still so: wha
 registration does not wait for it and does not fail with it. Participants that a national SMP publishes are for that SMP
 to announce.
 
+The job is only the messenger. What the Directory has confirmed is kept with the participant (`in_directory`; NULL when it
+may have done what it was told without an answer that reached us), and what it still has to hear follows from that,
+`directory` and `status` (`directory::untold`): an entry or a deletion. So nothing is lost with a job that was given up, ended
+for a rollback or run where the Directory is off, nor with a change that a node of the release before has made.
+`directory-retry` queues what is open. The Directory deletes an entry whoever has made it: a deletion goes only while the SML
+names no other SMP for the participant, and `participant-migrate-out` has the entry deleted itself before it prepares the key
+for the next SMP.
+
 ### IRAS
 
 Singapore's IRAS (`asp::iras`) is no Peppol participant. The transaction that records the receiver's receipt (or, once the

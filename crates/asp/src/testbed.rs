@@ -2,6 +2,7 @@
 //! envelopes of its own), and keeps the evidence (docs/TESTBED.md). In the test stage only: a client's document is sent
 //! by its job, once, and recorded.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use peppol::as4::{self, Response, UserMessage};
@@ -12,8 +13,9 @@ use sha2::{Digest, Sha256};
 use crate::config::Stage;
 use crate::{AppState, net, transport};
 
-/// All files of an archive: as much as the largest document that MAX_DOCUMENT_BYTES can allow.
-const MAX_ARCHIVE: u64 = 100 * 1024 * 1024;
+/// A file, all files of an archive together, and a message: as much as the largest document that MAX_DOCUMENT_BYTES can
+/// allow.
+const MAX: u64 = 100 * 1024 * 1024;
 
 /// Sends `file`, or the files of a ZIP one after the other in the order of their names, each with a folder of evidence
 /// in `dir`. `instance`: the instance identifier that the Testbed expects of a report.
@@ -21,9 +23,12 @@ pub async fn send(st: &AppState, file: &str, dir: &str, instance: Option<&str>) 
     if st.cfg.stage != Stage::Test {
         return Err("testbed-send is for the Peppol Testbed: PEPPOL_STAGE=test only".into());
     }
-    let content = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+    let mut content = vec![];
+    let read = std::fs::File::open(file).and_then(|f| f.take(MAX + 1).read_to_end(&mut content));
+    read.map_err(|e| format!("{file}: {e}"))?;
+    within(&content).map_err(|e| format!("{file}: {e}"))?;
     let mut files = match content.starts_with(b"PK") {
-        true => crate::zip::unpack(&content, MAX_ARCHIVE).map_err(|e| format!("{file}: {e}"))?,
+        true => crate::zip::unpack(&content, MAX).map_err(|e| format!("{file}: {e}"))?,
         false => vec![(file.to_string(), content)],
     };
     files.sort();
@@ -42,6 +47,10 @@ pub async fn send(st: &AppState, file: &str, dir: &str, instance: Option<&str>) 
         0 => Ok(()),
         n => Err(format!("{n} of {} files without a receipt", files.len())),
     }
+}
+
+fn within(content: &[u8]) -> Result<(), String> {
+    if content.len() as u64 > MAX { Err(format!("larger than {MAX} bytes")) } else { Ok(()) }
 }
 
 /// What is known of a message: said as it becomes known, and kept in a folder of its own.
@@ -74,6 +83,7 @@ async fn one(
     instance: Option<&str>,
 ) -> Result<bool, String> {
     let (h, sbd) = envelope(st, content, instance)?;
+    within(&sbd).map_err(|e| format!("in its envelope {e}"))?;
     let at = time::OffsetDateTime::now_utc();
     let at =
         at.format(time::macros::format_description!("[year][month][day]T[hour][minute][second].[subsecond digits:3]Z"));
@@ -178,6 +188,10 @@ async fn deliver(st: &AppState, h: &Header, sbd: &[u8], kept: &mut Evidence) -> 
         }
         Err(e) => ("answer.txt", Err(format!("no receipt: HTTP {status}, {e}"))),
     };
-    kept.keep(file, &answer)?;
+    // What came inside a MIME message is kept by itself, and the whole beside it.
+    match as4::soap(&kind, &answer).filter(|soap| file != "answer.txt" && soap.as_bytes() != answer) {
+        Some(soap) => kept.keep(file, soap.as_bytes()).and_then(|()| kept.keep("answer.txt", &answer))?,
+        None => kept.keep(file, &answer)?,
+    }
     result
 }

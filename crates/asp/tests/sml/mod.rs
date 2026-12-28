@@ -20,6 +20,7 @@ use peppol::testpki::TestCa;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, pem::PemObject};
 use rustls::server::WebPkiClientVerifier;
 use time::{Date, OffsetDateTime};
+use tokio::io::AsyncWriteExt;
 use tokio_rustls::TlsAcceptor;
 
 use crate::{common, dns};
@@ -41,6 +42,8 @@ pub struct Registry {
     pub listed: BTreeMap<String, String>,
     /// What it answers instead of doing as it is told.
     pub indexer_says: Option<(u16, &'static str)>,
+    /// It does as it is told and ends the connection without an answer.
+    pub indexer_unheard: bool,
 }
 
 pub enum Failure {
@@ -212,12 +215,11 @@ fn index(method: &str, path: &str, body: &[u8], caller: Option<&str>, state: &mu
         _ => None,
     };
     let Some(id) = id.filter(|id| id.starts_with("iso6523-actorid-upis::")) else { return reply(400, String::new()) };
-    let owner = state.listed.get(&id).cloned();
-    if method == "PUT" {
-        state.listed.insert(id.clone(), smp.into());
-    } else if owner.as_deref() == Some(smp) {
-        state.listed.remove(&id);
-    }
+    // "One SMP can delete the information of a participant created by a different SMP" (§6.4).
+    match method {
+        "PUT" => state.listed.insert(id.clone(), smp.into()),
+        _ => state.listed.remove(&id),
+    };
     state.told.push((smp.into(), method.into(), id));
     Response::builder().status(204).body(Body::empty()).unwrap()
 }
@@ -328,9 +330,14 @@ impl Server {
                     let Ok(tls) = accept.accept(stream).await else { return };
                     let leaf = tls.get_ref().1.peer_certificates().unwrap()[0].to_vec();
                     let service = service_fn(|req| async {
-                        Ok::<_, std::convert::Infallible>(handle(req, &leaf, &issuer, &registry, &zone).await)
+                        let indexer = req.uri().path().starts_with("/indexer/");
+                        let answer = handle(req, &leaf, &issuer, &registry, &zone).await;
+                        if indexer && registry.lock().unwrap().indexer_unheard { Err("unheard") } else { Ok(answer) }
                     });
-                    let _ = http1::Builder::new().serve_connection(TokioIo::new(tls), service).await;
+                    let mut serving = http1::Builder::new().serve_connection(TokioIo::new(tls), service);
+                    if (&mut serving).await.is_err() {
+                        let _ = serving.into_parts().io.into_inner().shutdown().await;
+                    }
                 });
             }
         });

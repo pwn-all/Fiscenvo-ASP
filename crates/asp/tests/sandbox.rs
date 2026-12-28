@@ -368,7 +368,7 @@ async fn nothing_of_the_sandbox_reaches_the_network_even_when_routed_to_the_real
     let sml = net::sandboxed(fiscenvo_asp::sml::manage(&env.st, true, &Id::participant(BUYER))).await;
     assert!(sml.unwrap_err().1.contains(REFUSED));
     let directory = net::sandboxed(fiscenvo_asp::directory::tell(&env.st, &Id::participant(BUYER), true)).await;
-    assert_eq!(directory, Err(REFUSED.into()));
+    assert_eq!(directory, Err((false, REFUSED.into())));
     let guarded = fiscenvo_asp::sandbox::sml_guard(&env.st, &env.st.db, participant, true).await;
     assert!(guarded.unwrap_err().1.contains(REFUSED));
     assert!(

@@ -24,7 +24,8 @@ and on any inconsistent setting.
 
 A rolling upgrade: run `migrate` (migrations only add; the previous release keeps working on the new schema), then
 roll the services in any order (CI does it under load from the last release, and back: `make upgrade-test`), unless the release says
-otherwise in [RELEASES.md](RELEASES.md): 2.0.1 wants the workers of 2.0.0 stopped first, and `migrate` once more in the end. Migrations from 0009 on apply to a live database without long strong locks: one that
+otherwise in [RELEASES.md](RELEASES.md): 2.1 wants its workers first ([the commands](#from-20-to-21-and-back)), 2.0.1 wants those of 2.0.0
+stopped first, and `migrate` once more in the end. Migrations from 0009 on apply to a live database without long strong locks: one that
 runs in a transaction sets `lock_timeout` (a migration that would queue behind a long transaction fails and is run again,
 instead of blocking every query) and adds foreign keys `NOT VALID` first; indexes on existing tables are built `CONCURRENTLY`,
 in files of their own without a transaction;
@@ -32,15 +33,6 @@ from 0019 on, a migration that runs in a transaction takes strong locks on one e
 holds one table while it waits for another (`tests/partitions.rs` checks every new file). 0001-0008 are for an empty database (a fresh installation): they
 take strong locks while they build. A service drains on SIGTERM (readiness fails, requests still served for
 `SHUTDOWN_DELAY_SECS`, then up to `SHUTDOWN_DRAIN_SECS` to finish); workers hand unfinished jobs back.
-
-Upgrading from 2.0 with clients whose invoices have more than 500 000 XML nodes (some 7 MB of lines): roll every
-`asp-worker` first. This release takes such an invoice, but a worker of 2.0 cannot report it to the tax authority: the
-report is then `failed`, and `fiscenvo-asp document-retry <id>` sends it once the workers run this release.
-
-Upgrading from 2.0: in production every operator command that changes something wants a name from 2.1 on, so give your
-scripts `--by` or `OPERATOR` ([OPERATIONS.md](OPERATIONS.md#say-who-you-are)); and what the nodes of 2.0 write into the
-audit log until the last of them is gone is named by `audit-verify` afterwards
-([OPERATIONS.md](OPERATIONS.md#see-whether-somebody-has-touched-it)).
 
 Upgrading to partners and the sandbox (migrations 0009–0017): roll **every** worker to this release before you
 create the first partner or sandbox account. An older worker knows neither: it would run a sandbox account's jobs
@@ -65,10 +57,99 @@ Upgrading from a pre-PASR release (migration `0026` or earlier): raise `RETENTIO
 `fiscenvo-asp document-retry` for any withdrawals requested during cutover), or roll **all** `asp-worker` replicas
 strictly before rolling `asp-ap` ([RELEASES.md](RELEASES.md), [OPERATIONS.md](OPERATIONS.md)).
 
-Going back from a release with the service levels and the Peppol Directory (migrations `0049` and `0055`) to an older one: its
-workers leave `delay` and `directory` jobs alone, and one that stays open counts as work that nobody takes
-(`asp_jobs_oldest_ready_seconds`, the autoscaler). Wait until none is open, or end them: `UPDATE jobs SET done_at = now() WHERE kind
-IN ('delay', 'directory') AND done_at IS NULL`.
+### From 2.0 to 2.1, and back
+
+The workers go first, and back last. A node of 2.1 takes what a worker of 2.0 cannot do: an invoice of more than 500 000
+XML nodes (some 7 MB of lines), from a client or from another access point, and a receiver that is found through its
+SMP's redirect. At a worker of 2.0 the report of the one and the sending of the other fail for good, whichever node has
+taken them (`fiscenvo-asp document-retry <id>` repeats them later). So the order is: `migrate`, `end-users-deadline`,
+every `asp-worker`, and once no worker of 2.0 is left `asp-ap`, `asp-smp` and `asp-api`. `asp` is the function for your
+deployment from [Operator commands](OPERATIONS.md#operator-commands), with your name in `OPERATOR`; the day is explained
+in [Who your end users are](OPERATIONS.md#who-your-end-users-are).
+
+**On hosts**, as root in the unpacked archive of 2.1. With scaled services the operator's commands have an account of
+their own from now on, with the settings and files of `asp-api` and the SMP's certificate. Where these are on one host:
+
+```sh
+E=/etc/fiscenvo-asp
+useradd --system --no-create-home --shell /usr/sbin/nologin asp-cli
+install -d -o root -g asp-cli -m 0750 $E/secrets/cli
+install -o root -g asp-cli -m 0440 -t $E/secrets/cli $E/secrets/api/* $E/secrets/worker/smp.{pem,key}
+{ sed 's#/secrets/api/#/secrets/cli/#' $E/api.env; printf '\nSMP_%s_PATH=%s' CERT $E/secrets/cli/smp.pem KEY $E/secrets/cli/smp.key; echo; } |
+  install -o asp-cli -g asp-cli -m 0600 /dev/stdin $E/cli.env
+```
+
+Then, with the function `asp` for scaled services:
+
+```sh
+install -m 0755 fiscenvo-asp asp-api asp-ap asp-smp asp-worker /usr/local/bin/   # on every host; what runs goes on
+systemd-run --pipe --wait -p User=asp-worker -p Group=asp-worker -p EnvironmentFile=/etc/fiscenvo-asp/asp.env \
+  -p EnvironmentFile=/etc/fiscenvo-asp/migrate.env /usr/local/bin/fiscenvo-asp migrate
+asp end-users-deadline 2027-06-30
+systemctl restart asp-worker                 # on every host that has one, and only then:
+systemctl restart asp-ap asp-smp asp-api     # on one host after the other
+```
+
+`migrate.env` has the database's own address where the services go through PgBouncer
+([INSTALL.md](INSTALL.md#6-run-database-migrations); there also `migrate` for the all-in-one process). An all-in-one
+process is a worker too: `systemctl restart fiscenvo-asp` in place of the last two lines, and where several run, stop
+all of them before the first starts again.
+
+**With Compose**, once `docker-compose.yml` and `deploy/peppol.env` are those of 2.1, as root and with the variables
+exported that you start it with. The operator's commands have secrets of their own from now on:
+
+```sh
+S=$ASP_SECRETS_DIR
+install -d -o root -g 65532 -m 0750 "$S/cli"
+install -o root -g 65532 -m 0440 -t "$S/cli" "$S"/api/* "$S"/worker/smp.{pem,key}
+install -m 0600 "$S/api.env" "$S/cli.env"
+```
+
+Then:
+
+```sh
+export ASP_IMAGE=ghcr.io/pwn-all/fiscenvo-asp:2.1.0
+docker compose --profile prod run --rm prod-migrate
+asp end-users-deadline 2027-06-30
+docker compose --profile prod up -d --no-deps prod-worker   # is over when the old ones have stopped
+docker compose --profile prod up -d
+```
+
+**On Kubernetes** `kubectl apply -k` alone would roll everything at once, so it finds the Deployments paused (`finished`
+is the function [here](OPERATIONS.md#on-kubernetes)):
+
+```sh
+k() { kubectl -n fiscenvo-asp "$@"; }
+k rollout pause deployment/asp-worker deployment/asp-ap deployment/asp-smp deployment/asp-api
+k delete job asp-migrate --ignore-not-found
+kubectl apply -k deploy/k8s                                 # or your overlay
+k wait --for=condition=complete --timeout=30m job/asp-migrate
+asp end-users-deadline 2027-06-30
+k rollout resume deployment/asp-worker && finished asp-worker
+k rollout resume deployment/asp-ap deployment/asp-smp deployment/asp-api && finished asp-ap asp-smp asp-api
+```
+
+**Clients and partners** may send `end_user` and `directory` with a participant once every `asp-api` runs 2.1: one of
+2.0 takes the claim, answers `201` and drops both. What nodes of 2.0 write into the audit log until the last of them is
+gone is named by `audit-verify` an hour later, when it is sealed
+([OPERATIONS.md](OPERATIONS.md#see-whether-somebody-has-touched-it)).
+
+**Back to 2.0** it is the other way round, and clients stop sending the two fields first:
+
+1. `asp-api`, `asp-ap` and `asp-smp`, while the workers and the operator's commands stay at 2.1. On hosts: install these
+   three programs of 2.0.1 only, and restart them. Compose: `ASP_IMAGE=ghcr.io/pwn-all/fiscenvo-asp:2.0.1 docker compose
+   --profile prod up -d --no-deps prod-api prod-ap prod-smp`. Kubernetes: `k rollout pause deployment/asp-worker`,
+   delete the Job as above, apply what you had with 2.0.1, `finished asp-api asp-ap asp-smp`.
+2. Wait until the workers are through with what was there by then: `SELECT kind, count(*) FROM jobs WHERE done_at IS
+   NULL AND created_at < '<the end of step 1>' GROUP BY kind`. What only waits for a receiver that does not answer may
+   stay, but for the two cases above. An open `directory` job may be a deletion: until it is through, the name of a
+   company that has left is public.
+3. `asp-worker` and what else there is: with the programs, or the image and the Compose file, of 2.0.1; on Kubernetes `k
+   rollout resume deployment/asp-worker`. Workers of 2.0 leave `delay` and `directory` jobs alone, and one that is open
+   counts as work that nobody takes (`asp_jobs_oldest_ready_seconds`, the autoscaler), so end them: `UPDATE jobs SET
+   done_at = now() WHERE kind IN ('delay', 'directory') AND done_at IS NULL`. What the Peppol Directory has not heard is
+   not forgotten with them, nor what 2.0 changes without telling it: at the next upgrade `fiscenvo-asp status` names it,
+   and `directory-retry` tells it.
 
 ### Specifications and tax authorities: on, off and back
 
@@ -159,7 +240,8 @@ so that a small installation needs little memory: a production service says at i
 | `HTTP_TIMEOUT_SECS` | 60 | 120 | 120 |
 
 **It takes 2 GiB of memory for each of `asp-ap` and `asp-worker` and 3 GiB for `asp-api`**, only while large documents are there
-(`deploy/k8s` requests far less and has these as the limits: the nodes need the difference to spare). Handling one takes several times
+(`deploy/k8s` requests far less and has these as the limits: the nodes need the difference to spare), and 2 GiB for an operator's command
+that opens one (`document-retry`). Handling one takes several times
 its size, so a process has no more of them in hand at once than `MAX_BODY_BYTES_IN_FLIGHT` bytes (one on its way to its receiver takes
 a quarter of its size): other jobs of the worker come back some seconds later, and one that was queued more than a minute ago gets the
 next room that there is, so that smaller ones do not pass it over for ever. Received messages wait before they are unpacked, and

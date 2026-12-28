@@ -234,11 +234,9 @@ pub fn validate_reported_document(u: &Ubl, source: &Document) -> Result<(), Vec<
 }
 
 /// Validates that a stored document XML payload can build a complete Resubmit TDD (`TDT-006 = "R"`).
-pub(crate) fn validate_resubmit_payload(payload: &str) -> Result<(), String> {
-    let source = Document::parse(payload)
-        .map_err(|_| "cannot build Resubmit TDD (TDT-006=R): stored document is not valid XML".to_string())?;
-    let (u, _) = crate::ubl::parse(payload)
-        .map_err(|_| "cannot build Resubmit TDD (TDT-006=R): document is not valid UBL XML".to_string())?;
+pub fn validate_resubmit_payload(payload: &str) -> Result<(), String> {
+    let (u, source) = crate::ubl::parse(payload)
+        .map_err(|_| "cannot build Resubmit TDD (TDT-006=R): the stored document is not valid UBL XML".to_string())?;
     if let Err(missing) = validate_reported_document(&u, &source) {
         return Err(format!(
             "cannot build Resubmit TDD (TDT-006=R): source invoice is missing required reporting fields: {}",
