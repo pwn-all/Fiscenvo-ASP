@@ -262,6 +262,25 @@ the GST registration number, or `exempt` when IRAS asks for no data of its sales
 
 To change a participant's country or specifications, remove it and claim it again.
 
+### Who the company is
+
+Peppol has the operator know everybody it serves, and an authority may ask for it: the company's legal identifier, name and
+address, a contact, who signed for it and why they may, who stands between it and the operator, what it consented to, and the date
+of its contract. Send that as `end_user` with the claim, or complete it afterwards, in as many calls as you like; each item given
+takes the place of the stored one:
+
+```sh
+curl -sS -X PATCH $ASP_API/v1/participants/$PARTICIPANT_ID/end-user -H "Authorization: Bearer $ASP_KEY" \
+  -H 'Content-Type: application/json' -d '{"contact":{"name":"Mariam Haddad","email":"finance@falcon.example"},"intermediaries":[]}'
+```
+
+A participant's `end_user_status` says what is still `missing`, by name: in production the operator verifies no claim before that is
+empty (in the sandbox nothing waits for it). The items and a complete example are in the reference (`EndUser`).
+
+When something of it changes, say so with the same call. The operator then checks it again, as it does every year (`check_due`); the
+participant sends and receives meanwhile. `GET /v1/participants/{id}/end-user` is the whole record with the last 100 entries of its
+history: each version, and what the operator compared it with. It is kept sealed.
+
 ## Webhooks
 
 `PUT /v1/webhook` sets a public `https` URL and returns a signing secret, shown once. Every event of a

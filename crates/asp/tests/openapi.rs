@@ -466,7 +466,7 @@ async fn real_answers_and_webhooks_match_the_document() {
     let claim = json!({ "identifier": "0235:1005555555", "name": "Falcon Trading Branch" });
     let (code, p) = a.call(&env, M::POST, "/v1/participants", Some(&ka), Body::Json(claim.clone())).await;
     assert_eq!(code, 201);
-    assert_eq!(a.call(&env, M::POST, "/v1/participants", Some(&ka), Body::Json(claim)).await.0, 409);
+    assert_eq!(a.call(&env, M::POST, "/v1/participants", Some(&ka), Body::Json(claim.clone())).await.0, 409);
     assert_eq!(a.call(&env, M::POST, "/v1/participants", Some(&ka), Body::Json(json!({}))).await.0, 422);
     assert_eq!(a.call(&env, M::POST, "/v1/participants", Some(&ka), Body::Raw("text/plain", "x".into())).await.0, 415);
     let big = Body::Json(json!({ "identifier": "0235:1005555555", "name": "x".repeat(70_000) }));
@@ -475,7 +475,21 @@ async fn real_answers_and_webhooks_match_the_document() {
     let one = format!("/v1/participants/{}", p["id"].as_str().unwrap());
     assert_eq!(a.call(&env, M::GET, &one, Some(&ka), Body::None).await.0, 200);
     assert_eq!(a.call(&env, M::GET, "/v1/participants/not-an-id", Some(&ka), Body::None).await.0, 404);
+    // Its end user's record: as in the document's example, sent with the claim, completed, and read back.
+    let example = a.spec["components"]["requestBodies"]["EndUser"]["content"]["application/json"]["example"].clone();
+    let record = format!("{one}/end-user");
+    let (code, p) = a.call(&env, M::PATCH, &record, Some(&ka), Body::Json(example.clone())).await;
+    assert_eq!((code, &p["end_user_status"]["missing"]), (200, &json!([])), "the example is complete: {p}");
+    let wrong = Body::Json(json!({ "address": { "country": "Emirates" } }));
+    assert_eq!(a.call(&env, M::PATCH, &record, Some(&ka), wrong).await.0, 400);
+    let unknown = Body::Json(json!({ "checked_at": "2026-12-27" }));
+    assert_eq!(a.call(&env, M::PATCH, &record, Some(&ka), unknown).await.0, 422);
+    let (code, u) = a.call(&env, M::GET, &record, Some(&ka), Body::None).await;
+    assert_eq!((code, &u["record"], u["history"].as_array().map(Vec::len)), (200, &example, Some(1)), "{u}");
     assert_eq!(a.call(&env, M::DELETE, &one, Some(&ka), Body::None).await.0, 204);
+    let mut claim = claim;
+    claim["end_user"] = example;
+    assert_eq!(a.call(&env, M::POST, "/v1/participants", Some(&ka), Body::Json(claim)).await.0, 201);
 
     // Webhooks for both companies; a test delivery.
     for k in [&ka, &kb] {
@@ -597,8 +611,12 @@ async fn real_answers_and_webhooks_match_the_document() {
     let (code, verified) = a.call(&env, M::POST, &production, Some(&pk), submitted("1004444444")).await;
     assert_eq!((code, verified["status"].as_str()), (201, Some("unverified")));
     let (_, refused) = a.call(&env, M::POST, &production, Some(&pk), submitted("1003333333")).await;
+    let record = format!("{production}/{}/end-user", verified["id"].as_str().unwrap());
+    let completed = Body::Json(json!({ "legal_name": "Oasis Retail LLC", "agreement_date": "2026-12-01" }));
+    let (code, p) = a.call(&env, M::PATCH, &record, Some(&pk), completed).await;
+    assert_eq!((code, p["end_user_status"]["missing"].as_array().map(Vec::len)), (200, Some(7)), "{p}");
     let verify = uuid::Uuid::parse_str(verified["id"].as_str().unwrap()).unwrap();
-    fiscenvo_asp::cli::verify_participant(&env.st, verify).await.unwrap();
+    fiscenvo_asp::cli::verify_participant(&env.st, verify, &Default::default()).await.unwrap();
     op(&env, "participant-reject", &[refused["id"].as_str().unwrap(), "not", "the", "owner"]).await;
     assert_eq!(a.call(&env, M::GET, &production, Some(&pk), Body::None).await.0, 200);
     let usage = format!("/v1/partner/clients/{pc}/usage?{range}&period=week");

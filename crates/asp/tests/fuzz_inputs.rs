@@ -357,7 +357,8 @@ fn json_bodies_and_query_strings_never_get_a_server_error() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let key = rt.block_on(env.client("Fuzz", ALL)).1;
+    let (client, key) = rt.block_on(env.client("Fuzz", ALL));
+    let end_user = format!("/v1/participants/{}/end-user", rt.block_on(env.registered(client, SELLER)));
     let app = fiscenvo_asp::api_app(env.st.clone());
     let send = |method: &str, uri: &str, body: Vec<u8>, ct: &str| -> (StatusCode, Vec<u8>) {
         let Ok(req) = Request::builder()
@@ -381,6 +382,11 @@ fn json_bodies_and_query_strings_never_get_a_server_error() {
     };
     runner(400)
         .run(&(json(), shaped(), query(), prop::collection::vec(any::<u8>(), 0..200)), |(j, s, q, raw)| {
+            let record = serde_json::json!({ "legal_name": s["name"], "agreement_date": s["name"], "intermediaries": [],
+                                             "address": { "country": s["country"], "text": s["identifier"] } });
+            for body in [j.to_string().into_bytes(), record.to_string().into_bytes(), raw.clone()] {
+                check("PATCH end user", send("PATCH", &end_user, body, "application/json"));
+            }
             for body in [j.to_string().into_bytes(), s.to_string().into_bytes(), raw.clone()] {
                 check("POST participants", send("POST", "/v1/participants", body.clone(), "application/json"));
                 check("PUT webhook", send("PUT", "/v1/webhook", body, "application/json"));
@@ -414,6 +420,7 @@ async fn client_errors_are_json_as_documented() {
     for (method, path, body) in [
         (reqwest::Method::POST, "/v1/participants", "not json"),
         (reqwest::Method::POST, "/v1/participants", "{\"identifier\": 1}"),
+        (reqwest::Method::PATCH, "/v1/participants/x/end-user", "{\"contact\": {}}"),
         (reqwest::Method::PUT, "/v1/webhook", "[]"),
         (reqwest::Method::GET, "/v1/documents?limit=many", ""),
         (reqwest::Method::GET, "/v1/archive/export?from=2026-01-01", ""),
@@ -538,6 +545,7 @@ fn partner_bodies_and_query_strings_never_get_a_server_error() {
                         ("POST", format!("{c}/keys")),
                         ("POST", format!("{c}/keys/000000000000/rotate")),
                         ("POST", format!("{c}/participants")),
+                        ("PATCH", format!("{c}/participants/{client}/end-user")),
                         ("PUT", "/v1/partner/webhook".to_string()),
                     ] {
                         check(
@@ -572,6 +580,7 @@ async fn partner_client_errors_are_json_as_documented() {
         (reqwest::Method::POST, format!("{c}/keys"), "{\"scopes\": \"all\"}"),
         (reqwest::Method::POST, format!("{c}/keys/000000000000/rotate"), "{\"grace_seconds\": \"soon\"}"),
         (reqwest::Method::POST, format!("{c}/participants"), "{}"),
+        (reqwest::Method::PATCH, format!("{c}/participants/x/end-user"), "[]"),
         (reqwest::Method::GET, "/v1/partner/clients?limit=many".to_string(), ""),
         (reqwest::Method::GET, "/v1/partner/usage?from=2026-01-01".to_string(), ""),
         (reqwest::Method::PUT, "/v1/partner/webhook".to_string(), "{\"url\": null}"),

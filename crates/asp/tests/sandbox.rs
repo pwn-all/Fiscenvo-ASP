@@ -381,7 +381,13 @@ async fn sandbox_participants_are_never_published_and_block_no_real_company() {
     };
     let path = format!("/iso6523-actorid-upis%3A%3A{}", SELLER.replace(':', "%3A"));
     assert_eq!(get(path.clone()).await, 404);
-    fiscenvo_asp::cli::verify_participant(&env.st, Uuid::parse_str(p["id"].as_str().unwrap()).unwrap()).await.unwrap();
+    fiscenvo_asp::cli::verify_participant(
+        &env.st,
+        Uuid::parse_str(p["id"].as_str().unwrap()).unwrap(),
+        &Default::default(),
+    )
+    .await
+    .unwrap();
     env.run_jobs().await;
     assert_eq!(get(path).await, 200, "the real company is published");
     // A sandbox invoice number never blocks the real company's, and sandbox numbers are unique per account.

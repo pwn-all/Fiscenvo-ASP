@@ -296,6 +296,46 @@
         "description": "The invoice or credit note as UBL 2.1 (`application/xml` or `text/xml`, UTF-8): PINT AE, or another `Specification` this service exchanges; or the JSON document (`application/json`), always PINT AE. At most `MAX_DOCUMENT_BYTES`.",
         "required": true
       },
+      "EndUser": {
+        "content": {
+          "application/json": {
+            "example": {
+              "address": {
+                "country": "AE",
+                "territory": "Dubai",
+                "text": "Office 512, Sheikh Zayed Road, Dubai"
+              },
+              "agreement_date": "2026-12-01",
+              "consent": {
+                "given_by": "Ahmed Al Mansoori",
+                "given_on": "2026-12-01",
+                "text": "Service terms 2026-10, clause 4"
+              },
+              "contact": {
+                "email": "finance@falcon.example",
+                "name": "Ahmed Al Mansoori",
+                "phone": "+971 4 000 0000"
+              },
+              "intermediaries": [],
+              "legal_id": {
+                "type": "trade licence",
+                "value": "CN-1234567"
+              },
+              "legal_name": "Falcon Trading L.L.C",
+              "proof_of_ownership": "Confirmed from the e-mail address in the commercial register, 2026-12-01",
+              "signatory": {
+                "authority": "Manager, by the trade licence",
+                "name": "Ahmed Al Mansoori"
+              }
+            },
+            "schema": {
+              "$ref": "#/components/schemas/EndUser"
+            }
+          }
+        },
+        "description": "Any of the items; each given takes the place of the stored one, whole. The example is a complete record.",
+        "required": true
+      },
       "ParticipantEvent": {
         "content": {
           "application/json": {
@@ -426,6 +466,52 @@
           }
         }
       },
+      "EndUserRecord": {
+        "content": {
+          "application/json": {
+            "example": {
+              "check_due": null,
+              "checked_at": null,
+              "history": [
+                {
+                  "at": "2026-12-16T09:00:00.000000Z",
+                  "by": "client",
+                  "event": "record",
+                  "record": {
+                    "intermediaries": [],
+                    "legal_name": "Falcon Trading L.L.C"
+                  }
+                }
+              ],
+              "missing": [
+                "legal_id",
+                "address",
+                "contact",
+                "proof_of_ownership",
+                "signatory",
+                "consent",
+                "agreement_date"
+              ],
+              "record": {
+                "intermediaries": [],
+                "legal_name": "Falcon Trading L.L.C"
+              }
+            },
+            "schema": {
+              "$ref": "#/components/schemas/EndUserRecord"
+            }
+          }
+        },
+        "description": "The record, what it lacks, and its history.",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/X-Request-Id"
+          },
+          "traceparent": {
+            "$ref": "#/components/headers/traceparent"
+          }
+        }
+      },
       "Forbidden": {
         "content": {
           "application/json": {
@@ -527,6 +613,14 @@
             "example": {
               "country": "AE",
               "created_at": "2026-12-16T09:00:00.000000Z",
+              "end_user_status": {
+                "check_due": null,
+                "checked_at": null,
+                "missing": [
+                  "signatory",
+                  "consent"
+                ]
+              },
               "id": "6c7d8e9f-0a1b-4c2d-9e3f-4a5b6c7d8e9f",
               "identifier": "0235:1001234567",
               "name": "Falcon Trading L.L.C",
@@ -559,6 +653,11 @@
                 {
                   "country": "AE",
                   "created_at": "2026-12-16T09:00:00.000000Z",
+                  "end_user_status": {
+                    "check_due": null,
+                    "checked_at": null,
+                    "missing": []
+                  },
                   "id": "6c7d8e9f-0a1b-4c2d-9e3f-4a5b6c7d8e9f",
                   "identifier": "0235:1001234567",
                   "name": "Falcon Trading L.L.C",
@@ -1709,6 +1808,230 @@
         ],
         "type": "object"
       },
+      "EndUser": {
+        "additionalProperties": false,
+        "description": "What the operator has to know of the company behind a participant, and an authority may ask for. The numbers are the items of OpenPeppol's Internal Regulations Part II 5.0.0, §3.3.1; 4 and 5, what the company receives and its identifiers, are its participants themselves. An item is given whole or left out. A text is 1 to 1000 bytes without control characters, a day not in the future.",
+        "properties": {
+          "address": {
+            "additionalProperties": false,
+            "description": "3. Its legal address, at least the country, and the territory where there are any.",
+            "properties": {
+              "country": {
+                "description": "ISO 3166-1 alpha-2, any case.",
+                "type": "string"
+              },
+              "territory": {
+                "description": "The state, province or emirate.",
+                "type": "string"
+              },
+              "text": {
+                "description": "Street, postal code and city, in one line.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "country"
+            ],
+            "type": "object"
+          },
+          "agreement_date": {
+            "description": "The day of its contract, with the operator or with an intermediary.",
+            "format": "date",
+            "type": "string"
+          },
+          "consent": {
+            "additionalProperties": false,
+            "description": "The company's consent to being registered on the network (the UAE, Singapore and Oman ask for it by name).",
+            "properties": {
+              "given_by": {
+                "type": "string"
+              },
+              "given_on": {
+                "format": "date",
+                "type": "string"
+              },
+              "text": {
+                "description": "What it agreed to: the text's name and version, or where it is kept.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "text",
+              "given_on",
+              "given_by"
+            ],
+            "type": "object"
+          },
+          "contact": {
+            "additionalProperties": false,
+            "description": "6. Whom the operator reaches there, by `email` or `phone`; in Australia and New Zealand both.",
+            "properties": {
+              "email": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "phone": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          },
+          "intermediaries": {
+            "description": "8. Who stands between the company and the operator; nobody: an empty list. A partner's client names at least the partner.",
+            "items": {
+              "$ref": "#/components/schemas/Intermediary"
+            },
+            "maxItems": 10,
+            "type": "array"
+          },
+          "legal_id": {
+            "$ref": "#/components/schemas/LegalId",
+            "description": "1. Its identifier in the country where it is based, active there; of a public body without one, another official code."
+          },
+          "legal_name": {
+            "description": "2. Its name in that register. The participant's `name` may be another one that it trades under.",
+            "type": "string"
+          },
+          "proof_of_ownership": {
+            "description": "7. What shows that the company itself gave all this.",
+            "type": "string"
+          },
+          "signatory": {
+            "additionalProperties": false,
+            "description": "Who signed for the company.",
+            "properties": {
+              "authority": {
+                "description": "What shows that they may: their office in the trade register's extract, a power of attorney.",
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "authority"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "EndUserRecord": {
+        "properties": {
+          "check_due": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "checked_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "history": {
+            "description": "The versions of the record and the checks of it, oldest first; the last 100 when there are more.",
+            "items": {
+              "properties": {
+                "against": {
+                  "description": "Of a `check`, the register or document that the operator compared the record with.",
+                  "type": "string"
+                },
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "by": {
+                  "enum": [
+                    "client",
+                    "partner",
+                    "operator"
+                  ],
+                  "type": "string"
+                },
+                "event": {
+                  "enum": [
+                    "record",
+                    "check"
+                  ],
+                  "type": "string"
+                },
+                "record": {
+                  "$ref": "#/components/schemas/EndUser",
+                  "description": "Of a `record`, the whole of it from then on."
+                }
+              },
+              "required": [
+                "at",
+                "by",
+                "event"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "missing": {
+            "description": "As in `EndUserStatus`, like the next two.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "record": {
+            "$ref": "#/components/schemas/EndUser"
+          }
+        },
+        "required": [
+          "record",
+          "missing",
+          "checked_at",
+          "check_due",
+          "history"
+        ],
+        "type": "object"
+      },
+      "EndUserStatus": {
+        "properties": {
+          "check_due": {
+            "description": "When the next one is due: a year after the last, or when the record has changed. Before the first one: the day that the operator has set for it, if any.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "checked_at": {
+            "description": "The operator's last check of the record; `null`: none yet.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "missing": {
+            "description": "What the company's record lacks, by the names of `EndUser`. In production the operator verifies no claim before this is empty.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "missing",
+          "checked_at",
+          "check_due"
+        ],
+        "type": "object"
+      },
       "ErrorResponse": {
         "properties": {
           "error": {
@@ -1763,6 +2086,30 @@
           "withdrawn"
         ],
         "type": "string"
+      },
+      "Intermediary": {
+        "additionalProperties": false,
+        "properties": {
+          "country": {
+            "description": "ISO 3166-1 alpha-2, any case.",
+            "type": "string"
+          },
+          "legal_id": {
+            "$ref": "#/components/schemas/LegalId"
+          },
+          "legal_name": {
+            "type": "string"
+          },
+          "territory": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "legal_id",
+          "legal_name",
+          "country"
+        ],
+        "type": "object"
       },
       "IssuedKey": {
         "properties": {
@@ -2930,6 +3277,23 @@
         ],
         "type": "object"
       },
+      "LegalId": {
+        "additionalProperties": false,
+        "properties": {
+          "type": {
+            "description": "What it is: company registration number, trade licence, VAT number.",
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "value"
+        ],
+        "type": "object"
+      },
       "Lookup": {
         "properties": {
           "access_point": {
@@ -3100,6 +3464,9 @@
               "null"
             ]
           },
+          "end_user": {
+            "$ref": "#/components/schemas/EndUser"
+          },
           "identifier": {
             "description": "`0235:` and the company's 10-digit TIN (it starts with 1): the UAE TIN scheme, Peppol code list 9.8. For a company outside the UAE, its identifier under another ISO 6523 scheme (`0192:991825827`), with the length and check digits of that scheme.",
             "pattern": "^(0235:1[0-9]{9}|(0([013-9][0-9]|2[0-24-9])[0-9]|023[0-46-9]|[1-9][0-9]{3}):[A-Za-z0-9._~-]{1,130})$",
@@ -3143,6 +3510,9 @@
           "created_at": {
             "format": "date-time",
             "type": "string"
+          },
+          "end_user_status": {
+            "$ref": "#/components/schemas/EndUserStatus"
           },
           "id": {
             "format": "uuid",
@@ -3192,7 +3562,8 @@
           "specifications",
           "status",
           "status_detail",
-          "created_at"
+          "created_at",
+          "end_user_status"
         ],
         "type": "object"
       },
@@ -3373,6 +3744,9 @@
               "string",
               "null"
             ]
+          },
+          "end_user": {
+            "$ref": "#/components/schemas/EndUser"
           },
           "evidence": {
             "description": "For the operator who verifies the participant; at most 8 KiB, kept sealed.",
@@ -5506,7 +5880,7 @@
         ]
       },
       "post": {
-        "description": "Claims the company's TIN as a Peppol participant: `0235:` and the first 10 digits of the TRN. Where the\noperator exchanges other specifications than PINT AE, a company outside the UAE claims its own Peppol\nidentifier, with its `country` and `specifications`.\n\n* Production: `unverified` until the operator has checked that the company owns the TIN; then `pending`\n  (its registration is under way, `status_detail` says what it waits for), then `registered` (in our SMP and\n  the Peppol SML; in Malaysia, Oman, Singapore and Slovakia at the national SMP) or `failed`. Only a\n  `registered` participant sends and receives; one that a national SMP publishes receives as long as the\n  network finds it here.\n* Sandbox: `registered` at once, any TIN, never published (`status_detail` says so).\n\n`409` when another company holds the TIN as a verified participant, when the participant is already this\ncompany's, or when the company has 100 claims waiting for verification (a sandbox company: 100\nparticipants).\n",
+        "description": "Claims the company's TIN as a Peppol participant: `0235:` and the first 10 digits of the TRN. Where the\noperator exchanges other specifications than PINT AE, a company outside the UAE claims its own Peppol\nidentifier, with its `country` and `specifications`.\n\n* Production: `unverified` until the operator has checked that the company owns the TIN; then `pending`\n  (its registration is under way, `status_detail` says what it waits for), then `registered` (in our SMP and\n  the Peppol SML; in Malaysia, Oman, Singapore and Slovakia at the national SMP) or `failed`. Only a\n  `registered` participant sends and receives; one that a national SMP publishes receives as long as the\n  network finds it here.\n* Sandbox: `registered` at once, any TIN, never published (`status_detail` says so).\n\nWith `end_user`, or with `PATCH /v1/participants/{id}/end-user` afterwards, the company says who it is, as Peppol has\nthe operator know of everybody it serves. `end_user_status.missing` names what is still to come: in production no\nclaim is verified before that is empty. In the sandbox nothing waits for it.\n\n`409` when another company holds the TIN as a verified participant, when the participant is already this\ncompany's, or when the company has 100 claims waiting for verification (a sandbox company: 100\nparticipants).\n",
         "operationId": "createParticipant",
         "parameters": [
           {
@@ -5701,6 +6075,137 @@
           }
         }
       ]
+    },
+    "/v1/participants/{id}/end-user": {
+      "get": {
+        "description": "What the operator knows of the company, what its record still lacks, and the last 100 entries of its history: each version with who gave it (the company, its partner, or the operator), and what the operator checked it against and when.",
+        "operationId": "getEndUser",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/traceparent"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/EndUserRecord"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "clientKey": [
+              "participants:read"
+            ]
+          },
+          {
+            "sandboxKey": [
+              "participants:read"
+            ]
+          }
+        ],
+        "summary": "The record of the company behind a participant",
+        "tags": [
+          "Participants"
+        ]
+      },
+      "parameters": [
+        {
+          "description": "The participant's id (not its identifier). Anything that is not an id is `404`.",
+          "in": "path",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        }
+      ],
+      "patch": {
+        "description": "Each item given takes the place of the stored one, whole; the others stay. The operator checks what has changed: the participant is due for a check at once, and stays on the network meanwhile. A body that changes nothing changes nothing. At most 100 changes of a record in 24 hours (`429`). `404` for a participant that is removed.",
+        "operationId": "updateEndUser",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/traceparent"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/EndUser"
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Participant"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnreadableJson"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "clientKey": [
+              "participants:write"
+            ]
+          },
+          {
+            "sandboxKey": [
+              "participants:write"
+            ]
+          }
+        ],
+        "summary": "Complete or change the record of the company behind a participant",
+        "tags": [
+          "Participants"
+        ]
+      }
     },
     "/v1/partner/clients": {
       "get": {
@@ -6374,7 +6879,7 @@
         }
       ],
       "post": {
-        "description": "As `POST /v1/participants` for the client. A production client's participant is `unverified` until the operator verifies it; a sandbox client's is usable at once. `evidence` is for the operator who verifies it: any JSON object of at most 8 KiB, kept sealed (never document scans).",
+        "description": "As `POST /v1/participants` for the client. A production client's participant is `unverified` until the operator verifies it; a sandbox client's is usable at once. `end_user` says who the company is (as there; you are one of its `intermediaries`). `evidence` is for the operator who verifies it: any JSON object of at most 8 KiB, kept sealed (never document scans).",
         "operationId": "submitParticipant",
         "parameters": [
           {
@@ -6450,6 +6955,108 @@
           }
         ],
         "summary": "Submit a participant for a client",
+        "tags": [
+          "Partner clients"
+        ]
+      }
+    },
+    "/v1/partner/clients/{id}/participants/{participant_id}/end-user": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ClientId"
+        },
+        {
+          "description": "The participant's id (not its identifier).",
+          "in": "path",
+          "name": "participant_id",
+          "required": true,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        }
+      ],
+      "patch": {
+        "description": "As `PATCH /v1/participants/{id}/end-user` by the client itself, which alone reads the record back; here the answer shows what is `missing`. `intermediaries` names at least one: you.",
+        "operationId": "updateClientEndUser",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/traceparent"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "contact": {
+                  "email": "accounts@oasis.example",
+                  "name": "Mariam Haddad",
+                  "phone": "+971 2 000 0000"
+                },
+                "intermediaries": [
+                  {
+                    "country": "AE",
+                    "legal_id": {
+                      "type": "trade licence",
+                      "value": "CN-998877"
+                    },
+                    "legal_name": "Desert ERP LLC"
+                  }
+                ]
+              },
+              "schema": {
+                "$ref": "#/components/schemas/EndUser"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Participant"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnreadableJson"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "partnerKey": [
+              "clients:write"
+            ]
+          }
+        ],
+        "summary": "Complete or change the record of a client behind a participant",
         "tags": [
           "Partner clients"
         ]

@@ -15,6 +15,7 @@ use crate::AppState;
 use crate::auth::Caller;
 use crate::config::Stage;
 use crate::corner5;
+use crate::end_user::EndUser;
 use crate::error::{ApiError, ApiResult, JsonBody, Params, RawBody};
 use crate::json_doc;
 use crate::myinvois::document::Hints;
@@ -43,6 +44,7 @@ pub fn router(st: AppState) -> Router {
         .route("/v1/usage", get(usage))
         .route("/v1/participants", post(add_participant).get(participants))
         .route("/v1/participants/{id}", get(participant).delete(remove_participant))
+        .route("/v1/participants/{id}/end-user", get(end_user).patch(change_end_user))
         .route("/v1/lookup", get(lookup))
         .route("/v1/webhook", axum::routing::put(set_webhook).delete(delete_webhook))
         .route("/v1/webhook/test", post(test_webhook))
@@ -664,16 +666,30 @@ pub struct NewParticipant {
     pub(crate) specifications: Option<Vec<String>>,
     /// Malaysia: `TIN[:registration number]`, or `exempt`.
     pub(crate) tax_id: Option<String>,
+    pub(crate) end_user: Option<EndUser>,
 }
 
-/// id, value, name, country, status, status_detail, created_at, specifications, tax_id.
-pub(crate) type ParticipantRow =
-    (Uuid, String, String, String, String, Option<String>, time::OffsetDateTime, Vec<String>, Option<String>);
+pub(crate) const PARTICIPANT_COLUMNS: &str = "id, value, name, country, status, status_detail, created_at, specifications, tax_id, end_user_items, checked_at, check_due";
+pub(crate) type ParticipantRow = (
+    Uuid,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    time::OffsetDateTime,
+    Vec<String>,
+    Option<String>,
+    Vec<String>,
+    Option<time::OffsetDateTime>,
+    Option<time::OffsetDateTime>,
+);
 
 pub(crate) fn participant_json(r: &ParticipantRow) -> Value {
     // A sandbox participant is usable at once, as a registered one is (status_detail says it is never published).
     let status = if r.4 == "sandbox" { "registered" } else { r.4.as_str() };
-    let mut v = json!({ "id": r.0, "identifier": r.1, "name": r.2, "country": r.3, "specifications": r.7, "status": status, "status_detail": r.5, "created_at": crate::rfc3339(r.6) });
+    let mut v = json!({ "id": r.0, "identifier": r.1, "name": r.2, "country": r.3, "specifications": r.7, "status": status, "status_detail": r.5, "created_at": crate::rfc3339(r.6),
+                        "end_user_status": crate::end_user::status(&r.9, r.10, r.11) });
     if let Some(tax_id) = &r.8 {
         v["tax_id"] = json!(tax_id);
     }
@@ -686,7 +702,7 @@ async fn add_participant(
     JsonBody(p): JsonBody<NewParticipant>,
 ) -> ApiResult<Response> {
     c.require("participants:write")?;
-    let v = create_participant(&st, c.client_id, c.sandbox, p, None, None).await?;
+    let v = create_participant(&st, c.client_id, c.sandbox, p, None, &c.actor(), None).await?;
     Ok((StatusCode::CREATED, Json(v)).into_response())
 }
 
@@ -793,14 +809,15 @@ pub(crate) fn tax_id(
 
 /// A participant claim (`POST /v1/participants`, and a partner's for its client): unverified until the operator
 /// verifies it; a sandbox account's participant is usable at once and never published. `evidence` is sealed. A
-/// partner's claim (`audit`: its key's actor name and the partner) is audited in the same transaction.
+/// partner's claim is audited in the same transaction. `actor`: whose key it was, as the audit log names it.
 pub(crate) async fn create_participant(
     st: &AppState,
     client: Uuid,
     sandbox: bool,
     p: NewParticipant,
     evidence: Option<&Value>,
-    audit: Option<(&str, Uuid)>,
+    actor: &str,
+    partner: Option<Uuid>,
 ) -> ApiResult<Value> {
     let value = p.identifier.trim().to_string();
     let foreign = !ubl::is_uae(&value);
@@ -885,40 +902,72 @@ pub(crate) async fn create_participant(
         }
         Err(e) => return Err(e.into()),
     }
-    if let Some((actor, partner)) = audit {
+    if partner.is_some() {
         let detail = json!({ "identifier": value, "evidence": evidence.is_some() });
-        crate::partner::audit(
-            &mut tx,
-            actor,
-            Some(partner),
-            Some(client),
-            "participant.submit",
-            &id.to_string(),
-            detail,
-        )
-        .await?;
+        crate::partner::audit(&mut tx, actor, partner, Some(client), "participant.submit", &id.to_string(), detail)
+            .await?;
+    }
+    if let Some(end_user) = &p.end_user {
+        crate::end_user::change_in(&mut tx, st, id, Some(client), end_user, actor).await?;
     }
     tx.commit().await?;
-    let row = sqlx::query_as(
-        "SELECT id, value, name, country, status, status_detail, created_at, specifications, tax_id FROM participants WHERE id = $1",
-    )
+    one_participant(st, client, id).await
+}
+
+async fn one_participant(st: &AppState, client: Uuid, id: Uuid) -> ApiResult<Value> {
+    let row: Option<ParticipantRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {PARTICIPANT_COLUMNS} FROM participants WHERE id = $1 AND client_id = $2"
+    )))
     .bind(id)
-    .fetch_one(&st.db)
+    .bind(client)
+    .fetch_optional(&st.db)
     .await?;
-    Ok(participant_json(&row))
+    Ok(participant_json(&row.ok_or_else(ApiError::not_found)?))
 }
 
 async fn participants(State(st): State<AppState>, c: Caller) -> ApiResult<Json<Value>> {
     c.require("participants:read")?;
-    let rows: Vec<ParticipantRow> =
-        sqlx::query_as("SELECT id, value, name, country, status, status_detail, created_at, specifications, tax_id FROM participants WHERE client_id = $1 AND status <> 'deleted' ORDER BY created_at").bind(c.client_id).fetch_all(&st.db).await?;
+    let rows: Vec<ParticipantRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {PARTICIPANT_COLUMNS} FROM participants WHERE client_id = $1 AND status <> 'deleted' ORDER BY created_at"
+    )))
+    .bind(c.client_id)
+    .fetch_all(&st.db)
+    .await?;
     Ok(Json(json!({ "items": rows.iter().map(participant_json).collect::<Vec<_>>() })))
 }
 
 async fn participant(State(st): State<AppState>, c: Caller, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     c.require("participants:read")?;
-    let row = sqlx::query_as("SELECT id, value, name, country, status, status_detail, created_at, specifications, tax_id FROM participants WHERE id = $1 AND client_id = $2").bind(parse_id(&id)?).bind(c.client_id).fetch_optional(&st.db).await?;
-    Ok(Json(participant_json(&row.ok_or_else(ApiError::not_found)?)))
+    Ok(Json(one_participant(&st, c.client_id, parse_id(&id)?).await?))
+}
+
+async fn end_user(State(st): State<AppState>, c: Caller, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    c.require("participants:read")?;
+    Ok(Json(crate::end_user::view(&st, c.client_id, parse_id(&id)?).await?))
+}
+
+async fn change_end_user(
+    State(st): State<AppState>,
+    c: Caller,
+    Path(id): Path<String>,
+    JsonBody(u): JsonBody<EndUser>,
+) -> ApiResult<Json<Value>> {
+    c.require("participants:write")?;
+    Ok(Json(change_end_user_of(&st, c.client_id, parse_id(&id)?, &u, &c.actor()).await?))
+}
+
+/// By the client itself or by its partner; answers with the participant.
+pub(crate) async fn change_end_user_of(
+    st: &AppState,
+    client: Uuid,
+    participant: Uuid,
+    given: &EndUser,
+    actor: &str,
+) -> ApiResult<Value> {
+    let mut tx = st.db.begin().await?;
+    crate::end_user::change_in(&mut tx, st, participant, Some(client), given, actor).await?;
+    tx.commit().await?;
+    one_participant(st, client, participant).await
 }
 
 async fn remove_participant(State(st): State<AppState>, c: Caller, Path(id): Path<String>) -> ApiResult<StatusCode> {

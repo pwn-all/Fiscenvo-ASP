@@ -100,7 +100,8 @@ async fn participants_of_other_countries_name_their_country_and_specifications()
     let column = |name: &str| claim[name].as_str().unwrap();
     let client = format!("client {client} (Nordic)");
     let before = [column("id"), NO_SELLER, "n", &client, "partner -", column("created_at"), "evidence "];
-    assert_eq!(row, [&before[..], &["NO", "bis-billing-3"]].concat(), "the old columns, then the new ones");
+    let lacks = "record lacks legal_id, legal_name, address, contact, proof_of_ownership, signatory, intermediaries, consent, agreement_date";
+    assert_eq!(row, [&before[..], &["NO", "bis-billing-3", lacks]].concat(), "the old columns, then the new ones");
 }
 
 /// The operator turned a specification off after a participant asked for it: nobody is published with no document

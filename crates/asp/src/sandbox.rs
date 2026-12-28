@@ -596,8 +596,9 @@ async fn mls(st: &AppState, job: &Job) -> Outcome {
 // ---- retention ----------------------------------------------------------------------------------------------
 
 /// Removes sandbox documents past their retention date (SANDBOX_RETENTION_DAYS; always, unlike tax records,
-/// which only PURGE_EXPIRED removes), with their stored objects and events, and the duplicate markers of
-/// simulated inbound documents. The leader runs it hourly; `fiscenvo-asp sandbox-cleanup` runs it now.
+/// which only PURGE_EXPIRED removes), with their stored objects and events, the duplicate markers of
+/// simulated inbound documents, and what was said of end users as long ago. The leader runs it hourly;
+/// `fiscenvo-asp sandbox-cleanup` runs it now.
 pub async fn cleanup(st: &AppState) -> Result<u64, sqlx::Error> {
     let mut n = 0;
     // On by (retain_until, id): a document whose objects cannot be deleted now waits for the next run without
@@ -652,5 +653,6 @@ pub async fn cleanup(st: &AppState) -> Result<u64, sqlx::Error> {
         .bind(st.cfg.cluster.sandbox_retention_days as i32)
         .execute(&st.db)
         .await?;
+    crate::end_user::purge_sandbox(st).await?;
     Ok(n)
 }

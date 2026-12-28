@@ -4,7 +4,7 @@ What `COUNTRY` presets, what the operator has to obtain, and what this release d
 `asp::country`; `fiscenvo-asp country <code>` prints the same. The plan for the rest is [ROADMAP.md](ROADMAP.md), the
 settings are in [CONFIGURATION.md](CONFIGURATION.md#country).
 
-Everywhere: OpenPeppol membership, a service provider agreement with the country's Peppol authority, the OpenPeppol testbed, production certificates, and ISO/IEC 27001 or a recognised equivalent (from 2027-01-01 before the first production certificate, for everyone by 2027-10-01).
+Everywhere: OpenPeppol membership, a service provider agreement with the country's Peppol authority, the OpenPeppol testbed, production certificates, ISO/IEC 27001 or a recognised equivalent (from 2027-01-01 before the first production certificate, for everyone by 2027-10-01), and a checked record of every company you serve, checked again every year (docs/OPERATIONS.md, "Who your end users are").
 
 ## United Arab Emirates (`AE`)
 
@@ -12,6 +12,7 @@ Everywhere: OpenPeppol membership, a service provider agreement with the country
 * Participants: `0235` only.
 * The operator obtains or does:
   * accreditation by the Ministry of Finance and the FTA (docs/ACCREDITATION.md)
+  * every client's explicit consent before it is registered, and a check of its TIN in EmaraTax
 * Not in this release:
   * the EmaraTax end-user verification API of MD 168/2026 (it is not public yet): you check by hand who owns a TIN
 
@@ -21,6 +22,7 @@ Everywhere: OpenPeppol membership, a service provider agreement with the country
 * Participants: `0151`.
 * The operator obtains or does:
   * the ATO's accreditation: due diligence, insurance, security questionnaire, yearly review
+  * a documented process of identifying clients (A-NZ Guidance Note 10): the ABN active in the Australian Business Register, e-mail and phone, checked yearly
 
 ## Austria (`AT`)
 
@@ -58,7 +60,7 @@ Everywhere: OpenPeppol membership, a service provider agreement with the country
 * Participants: `0216` only.
 * The operator obtains or does:
   * public bodies: the Finnish ACL register
-  * a check of every business ID in the YTJ register
+  * a check of every business ID in the YTJ register, and of the signatory's right to represent the company by the trade register's extract or an equivalent document
 
 ## Germany (`DE`)
 
@@ -128,6 +130,7 @@ Everywhere: OpenPeppol membership, a service provider agreement with the country
 * Participants: `0088`.
 * The operator obtains or does:
   * MBIE's agreement and tests (shorter for a provider accredited in Australia)
+  * a documented process of identifying clients (A-NZ Guidance Note 10): the NZBN registered, e-mail and phone, checked yearly
 
 ## Norway (`NO`)
 
@@ -135,7 +138,8 @@ Everywhere: OpenPeppol membership, a service provider agreement with the country
 * Participants: `0192`.
 * The operator obtains or does:
   * public bodies: the central SMP ELMA
-  * a check of every organisation number in the Brønnøysund register
+  * a check of every organisation number in the Brønnøysund register, again and again: who is deleted there has to be removed
+  * a power of attorney of whoever signs for a company
 
 ## Oman (`OM`)
 
@@ -144,7 +148,7 @@ Everywhere: OpenPeppol membership, a service provider agreement with the country
 * The operator obtains or does:
   * the OTA's accreditation: an Omani commercial registration with an IT activity, two years of operation, paid-up capital of OMR 6,000, ISO/IEC 27001, the Omani test suite
   * the participant identifier of the OTA's corner 5, for OM_C5_PARTICIPANT (reports are mandatory from 2027-04-01 for annual supplies above OMR 5 million, from 2027-10-01 for the others)
-  * every client connects its account to you in the Fawtara portal: only then can the service register it at the OTA's SMP
+  * every client connects its account to you in the Fawtara portal, which is its consent: only then can the service register it at the OTA's SMP
 * Not in this release:
   * the QR code and the seller's UUID of a consumer's receipt: your client's system makes them
 
@@ -154,6 +158,7 @@ Everywhere: OpenPeppol membership, a service provider agreement with the country
 * Participants: `0195`.
 * The operator obtains or does:
   * IMDA's accreditation, renewed yearly
+  * every client's explicit consent, and its Corppass check at the national SMP, before it is registered
   * an account at the national SMP: you register identifiers there, not at your own SMP; the service sees when one is published
   * for IRAS (IRAS_REPORTING): an API key of APEX, IRAS's admission to its API, and every client's activation of the submission at the national SMP
 * Not in this release:

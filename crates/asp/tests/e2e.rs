@@ -55,7 +55,9 @@ async fn invoice_round_trip_over_peppol_with_fta_reporting() {
     // The operator checks both companies own their TINs.
     let (_, ps) = env.get(&kb, "/v1/participants").await;
     for id in [pid.clone(), ps["items"][0]["id"].as_str().unwrap().to_string()] {
-        fiscenvo_asp::cli::verify_participant(&env.st, Uuid::parse_str(&id).unwrap()).await.unwrap();
+        fiscenvo_asp::cli::verify_participant(&env.st, Uuid::parse_str(&id).unwrap(), &Default::default())
+            .await
+            .unwrap();
     }
     env.until("participants registered", async || {
         env.call(&ka, M::GET, &format!("/v1/participants/{pid}"), None).await.1["status"] == "registered"

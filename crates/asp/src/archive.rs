@@ -319,10 +319,10 @@ async fn write_lines(
 
 /// Deletes, when `PURGE_EXPIRED=true`, documents past their retention date (their objects first, then the rows,
 /// in batches: a purge interrupted in between leaves rows whose objects are already gone, and the next run
-/// finishes them) and then whole months of their records (document events, transmissions:
-/// `partitions::drop_expired`). Always, purge or not: operational records past theirs (whole months of webhook
-/// events and job history after RETENTION_OPERATIONAL_DAYS, AS4 duplicate markers after 400 days). A periodic task
-/// of the leader; returns how many documents went.
+/// finishes them), what is known of end users who left as long ago (`end_user::purge`) and then whole months of the
+/// documents' records (document events, transmissions: `partitions::drop_expired`). Always, purge or not: operational
+/// records past theirs (whole months of webhook events and job history after RETENTION_OPERATIONAL_DAYS, AS4 duplicate
+/// markers after 400 days). A periodic task of the leader; returns how many documents went.
 pub async fn purge_expired(st: &AppState) -> Result<u64, sqlx::Error> {
     let mut n = 0;
     // On by (retain_until, id): a document whose objects cannot be deleted now waits for the next run without
@@ -399,6 +399,9 @@ pub async fn purge_expired(st: &AppState) -> Result<u64, sqlx::Error> {
             .await?
             .rows_affected();
         }
+    }
+    if st.cfg.purge_expired {
+        crate::end_user::purge(st).await?;
     }
     // After the documents: a month of events goes only once none of its documents is left.
     let dropped = crate::partitions::drop_expired(

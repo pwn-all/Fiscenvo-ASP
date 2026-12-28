@@ -27,7 +27,7 @@ pub struct Country {
 
 const ALWAYS: &str = "ALWAYS_SEND";
 /// What every operator on the Peppol network needs, whatever the country.
-const EVERYWHERE: &str = "OpenPeppol membership, a service provider agreement with the country's Peppol authority, the OpenPeppol testbed, production certificates, and ISO/IEC 27001 or a recognised equivalent (from 2027-01-01 before the first production certificate, for everyone by 2027-10-01)";
+const EVERYWHERE: &str = "OpenPeppol membership, a service provider agreement with the country's Peppol authority, the OpenPeppol testbed, production certificates, ISO/IEC 27001 or a recognised equivalent (from 2027-01-01 before the first production certificate, for everyone by 2027-10-01), and a checked record of every company you serve, checked again every year (docs/OPERATIONS.md, \"Who your end users are\")";
 
 /// A country whose operators exchange BIS Billing 3.0 and have no tax reporting to do.
 const fn bis(code: &'static str, name: &'static str, schemes: &'static [&'static str]) -> Country {
@@ -51,13 +51,19 @@ pub static COUNTRIES: [Country; 23] = [
         schemes: &["0235"],
         only: true,
         mls_type: ALWAYS,
-        operator: &["accreditation by the Ministry of Finance and the FTA (docs/ACCREDITATION.md)"],
+        operator: &[
+            "accreditation by the Ministry of Finance and the FTA (docs/ACCREDITATION.md)",
+            "every client's explicit consent before it is registered, and a check of its TIN in EmaraTax",
+        ],
         missing: &[
             "the EmaraTax end-user verification API of MD 168/2026 (it is not public yet): you check by hand who owns a TIN",
         ],
     },
     Country {
-        operator: &["the ATO's accreditation: due diligence, insurance, security questionnaire, yearly review"],
+        operator: &[
+            "the ATO's accreditation: due diligence, insurance, security questionnaire, yearly review",
+            "a documented process of identifying clients (A-NZ Guidance Note 10): the ABN active in the Australian Business Register, e-mail and phone, checked yearly",
+        ],
         specifications: &["pint-aunz"],
         ..bis("AU", "Australia", &["0151"])
     },
@@ -83,7 +89,10 @@ pub static COUNTRIES: [Country; 23] = [
     bis("EE", "Estonia", &["0191", "9931"]),
     Country {
         only: true,
-        operator: &["public bodies: the Finnish ACL register", "a check of every business ID in the YTJ register"],
+        operator: &[
+            "public bodies: the Finnish ACL register",
+            "a check of every business ID in the YTJ register, and of the signatory's right to represent the company by the trade register's extract or an equivalent document",
+        ],
         ..bis("FI", "Finland", &["0216"])
     },
     Country {
@@ -129,13 +138,17 @@ pub static COUNTRIES: [Country; 23] = [
     },
     Country {
         specifications: &["pint-aunz"],
-        operator: &["MBIE's agreement and tests (shorter for a provider accredited in Australia)"],
+        operator: &[
+            "MBIE's agreement and tests (shorter for a provider accredited in Australia)",
+            "a documented process of identifying clients (A-NZ Guidance Note 10): the NZBN registered, e-mail and phone, checked yearly",
+        ],
         ..bis("NZ", "New Zealand", &["0088"])
     },
     Country {
         operator: &[
             "public bodies: the central SMP ELMA",
-            "a check of every organisation number in the Brønnøysund register",
+            "a check of every organisation number in the Brønnøysund register, again and again: who is deleted there has to be removed",
+            "a power of attorney of whoever signs for a company",
         ],
         ..bis("NO", "Norway", &["0192"])
     },
@@ -145,7 +158,7 @@ pub static COUNTRIES: [Country; 23] = [
         operator: &[
             "the OTA's accreditation: an Omani commercial registration with an IT activity, two years of operation, paid-up capital of OMR 6,000, ISO/IEC 27001, the Omani test suite",
             "the participant identifier of the OTA's corner 5, for OM_C5_PARTICIPANT (reports are mandatory from 2027-04-01 for annual supplies above OMR 5 million, from 2027-10-01 for the others)",
-            "every client connects its account to you in the Fawtara portal: only then can the service register it at the OTA's SMP",
+            "every client connects its account to you in the Fawtara portal, which is its consent: only then can the service register it at the OTA's SMP",
         ],
         missing: &["the QR code and the seller's UUID of a consumer's receipt: your client's system makes them"],
         ..bis("OM", "Oman", &["0248"])
@@ -154,6 +167,7 @@ pub static COUNTRIES: [Country; 23] = [
         specifications: &["pint-sg"],
         operator: &[
             "IMDA's accreditation, renewed yearly",
+            "every client's explicit consent, and its Corppass check at the national SMP, before it is registered",
             "an account at the national SMP: you register identifiers there, not at your own SMP; the service sees when one is published",
             "for IRAS (IRAS_REPORTING): an API key of APEX, IRAS's admission to its API, and every client's activation of the submission at the national SMP",
         ],

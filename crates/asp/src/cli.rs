@@ -5,12 +5,18 @@
 use uuid::Uuid;
 
 use crate::config::{Config, Service};
+use crate::end_user::{self, Check};
 use crate::{AppState, crypto, sml};
 
 pub const USAGE: &str = "usage: (and the partner and account commands below)
   fiscenvo-asp serve             (every service in one process; scaled deployments run asp-api, asp-ap, asp-smp, asp-worker)
   fiscenvo-asp migrate           (applies the database migrations; run once per release, before the services)
-  fiscenvo-asp participant-verify <participant-id>   (after checking the client owns the TIN; registers it in the SML)
+  fiscenvo-asp participant-verify <participant-id> --against <register or document> [--by <name>]   (after checking that the client is who its record says; registers it in the SML)
+  fiscenvo-asp participant-checked <participant-id> --against <register or document> [--by <name>]   (its record again: every year, and after a change)
+  fiscenvo-asp end-users-due     (whose record is incomplete, or due for a check within 30 days)
+  fiscenvo-asp end-users-deadline <YYYY-MM-DD> [--by <name>]   (by when those are checked whom nobody has checked yet)
+  fiscenvo-asp end-user-set <participant-id> <file.json> [--by <name>]   (completes or changes its record: `end_user` of docs/API.md)
+  fiscenvo-asp end-user-evidence <participant-id>   (the record and its history, for an authority)
   fiscenvo-asp participant-tax-id <participant-id> <TIN[:registration number]|GST number|exempt>   (Malaysia: on whose behalf MyInvois validates its documents; Singapore: whose sales go to IRAS)
   fiscenvo-asp participants-republish   (after a new access point certificate or address: tells Oman's SMP; ours needs no telling, Malaysia, Singapore and Slovakia hear it from you)
   fiscenvo-asp sml-smp-register <physical-ip>   (uses SML_SMP_ID and SMP_PUBLIC_URL)
@@ -21,7 +27,7 @@ pub const USAGE: &str = "usage: (and the partner and account commands below)
   fiscenvo-asp sml-address-register      our own address (0242:<SPID>), for the status messages sent to us
   fiscenvo-asp sml-address-delete
   fiscenvo-asp participant-migrate-out <participant-id> [key-file]   (prints a generated key if omitted)
-  fiscenvo-asp participant-migrate-in <participant-id> <key-file>   (after verifying the TIN)
+  fiscenvo-asp participant-migrate-in <participant-id> <key-file> --against <register or document> [--by <name>]   (in place of participant-verify)
   fiscenvo-asp participant-migrate-finish <participant-id> <new-smp-url>   (old SMP after DNS cutover)
   fiscenvo-asp report-preview <YYYY-MM>   (prints that month's Peppol TSR and EUSR without sending them)
   fiscenvo-asp document-retry <document-id> [--confirm-c5-missing]   (retries a failed send/report/withdraw, resubmits a C5-rejected TDD as TDT-006=R, reconciles a pending receipt, or with --confirm-c5-missing retries an overdue missing-C5-MLS TDD after status reconciliation)
@@ -30,6 +36,10 @@ pub const USAGE: &str = "usage: (and the partner and account commands below)
   fiscenvo-asp keygen            (prints a random 32-byte base64 value for ARCHIVE_KEYS / API_KEY_PEPPER)
   fiscenvo-asp --version         (prints the version)
   fiscenvo-asp fake-peer         (development only: a stand-in corner 5 / access point, see docs/OPERATIONS.md)";
+
+pub fn usage() -> String {
+    format!("{USAGE}{}", crate::partner::CLI_USAGE)
+}
 
 /// Runs one command; the configuration comes from the environment.
 pub async fn run(args: &[String]) -> Result<(), String> {
@@ -57,6 +67,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         return fake_peer().await;
     }
     if !crate::partner::CLI_COMMANDS.contains(&cmd)
+        && !end_user::CLI_COMMANDS.contains(&cmd)
         && !matches!(
             cmd,
             "serve"
@@ -79,7 +90,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
                 | "participant-migrate-finish"
         )
     {
-        return Err(format!("{USAGE}{}", crate::partner::CLI_USAGE));
+        return Err(usage());
     }
     // Operator commands never need the access point's private key; `serve` runs everything; only `migrate` (and
     // `serve`) change the schema.
@@ -97,8 +108,14 @@ pub async fn run(args: &[String]) -> Result<(), String> {
 
 /// The commands that need the database.
 pub async fn command(st: &AppState, cmd: &str, args: &[String]) -> Result<(), String> {
-    if crate::partner::CLI_COMMANDS.contains(&cmd) {
-        let out = crate::partner::cli(st, cmd, args).await?;
+    let answer = if crate::partner::CLI_COMMANDS.contains(&cmd) {
+        Some(crate::partner::cli(st, cmd, args).await?)
+    } else if end_user::CLI_COMMANDS.contains(&cmd) {
+        Some(end_user::cli(st, cmd, args).await?)
+    } else {
+        None
+    };
+    if let Some(out) = answer {
         if !out.is_empty() {
             println!("{out}");
         }
@@ -196,20 +213,28 @@ prints your SMP. Then put the new files in the place of the present ones and res
         }
         ("participant-migrate-out", [id]) => {
             let key = sml::migration_key();
-            migrate_participant(st, id, sml::Migration::Prepare, &key).await?;
+            migrate_participant(st, id, sml::Migration::Prepare, &key, None).await?;
             println!("{key}");
             Ok(())
         }
         ("participant-migrate-out", [id, path]) => {
-            migrate_participant(st, id, sml::Migration::Prepare, &read_key(path)?).await
+            migrate_participant(st, id, sml::Migration::Prepare, &read_key(path)?, None).await.map(drop)
         }
-        ("participant-migrate-in", [id, path]) => {
-            migrate_participant(st, id, sml::Migration::Complete, &read_key(path)?).await
+        ("participant-migrate-in", [id, path, options @ ..]) => {
+            let check = Check::from_args(options, true)?;
+            let checked = migrate_participant(st, id, sml::Migration::Complete, &read_key(path)?, Some(&check)).await?;
+            if !checked.is_empty() {
+                println!("{checked}");
+            }
+            Ok(())
         }
         ("participant-migrate-finish", [id, url]) => finish_migration(st, id, url).await,
-        ("participant-verify", [id, ..]) => {
+        ("participant-verify", [id, options @ ..]) => {
             let id = Uuid::parse_str(id).map_err(|_| "participant id is a UUID".to_string())?;
-            verify_participant(st, id).await?;
+            let checked = verify_participant(st, id, &Check::from_args(options, true)?).await?;
+            if !checked.is_empty() {
+                println!("{checked}");
+            }
             println!("{id} verified; its registration is queued (GET /v1/participants shows what it waits for)");
             Ok(())
         }
@@ -243,7 +268,7 @@ prints your SMP. Then put the new files in the place of the present ones and res
             println!("{value}: {}; documents already submitted keep theirs", tax_id.unwrap_or_default());
             Ok(())
         }
-        _ => Err(format!("{USAGE}{}", crate::partner::CLI_USAGE)),
+        _ => Err(usage()),
     }
 }
 
@@ -254,9 +279,16 @@ fn read_key(path: &str) -> Result<String, String> {
 
 const PREPARED: &str = "SML migration prepared; still serving until cutover";
 
-/// Reserve the unique TIN and lock the participant before contacting the SML. The worker and
-/// other clients see the new state only after the SML acknowledges the operation.
-async fn migrate_participant(st: &AppState, id: &str, step: sml::Migration, key: &str) -> Result<(), String> {
+/// Reserve the unique TIN and lock the participant before contacting the SML. The worker and other clients see the new
+/// state only after the SML acknowledges the operation. `check`: the operator's, of one that comes in, as in
+/// [`verify_participant`].
+async fn migrate_participant(
+    st: &AppState,
+    id: &str,
+    step: sml::Migration,
+    key: &str,
+    check: Option<&Check>,
+) -> Result<String, String> {
     let id = Uuid::parse_str(id).map_err(|_| "participant id is a UUID")?;
     let mut tx = st.db.begin().await.map_err(|e| e.to_string())?;
     let value: Option<String> = match step {
@@ -285,8 +317,13 @@ async fn migrate_participant(st: &AppState, id: &str, step: sml::Migration, key:
     }
     let registered = matches!(step, sml::Migration::Complete);
     crate::sandbox::sml_guard(st, &mut *tx, id, registered).await.map_err(|(_, msg)| msg)?;
+    let checked = match check {
+        Some(check) => end_user::check_in(&mut tx, st, id, check).await?,
+        None => String::new(),
+    };
     sml::migrate(st, &peppol::sbdh::Id::participant(&value), step, key).await.map_err(|(_, msg)| msg)?;
-    tx.commit().await.map_err(|e| format!("SML accepted migration but local commit failed: {e}"))
+    tx.commit().await.map_err(|e| format!("SML accepted migration but local commit failed: {e}"))?;
+    Ok(checked)
 }
 
 /// Retire the old local record after DNS has switched. An SML Delete here would target the new owner.
@@ -318,11 +355,12 @@ async fn finish_migration(st: &AppState, id: &str, destination: &str) -> Result<
     tx.commit().await.map_err(|e| e.to_string())
 }
 
-/// The operator has checked that the client owns the TIN (EmaraTax, trade licence): the claim becomes a
-/// participant and is registered in the SML. A partner's submission is approved the same way (its evidence:
-/// `participant-pending`); the partner hears `participant.verified`, then `participant.registered`. A registration that
-/// failed (the SML was down for longer than its attempts last) is queued again in the same way.
-pub async fn verify_participant(st: &AppState, id: Uuid) -> Result<(), String> {
+/// The operator has checked that the client owns the TIN (EmaraTax, trade licence) and is who its record says
+/// (`check`, in production not without: `end_user::check_in`): the claim becomes a participant and is registered in
+/// the SML. A partner's submission is approved the same way (its evidence: `participant-pending`); the partner hears
+/// `participant.verified`, then `participant.registered`. A registration that failed (the SML was down for longer than
+/// its attempts last) is queued again in the same way. Says what was recorded of the check.
+pub async fn verify_participant(st: &AppState, id: Uuid, check: &Check) -> Result<String, String> {
     let mut tx = st.db.begin().await.map_err(|e| e.to_string())?;
     let row: Option<(Uuid, String)> = sqlx::query_as("UPDATE participants SET status = 'pending', status_detail = 'verified by the operator', updated_at = now() WHERE id = $1 AND status IN ('unverified', 'failed') RETURNING client_id, value")
         .bind(id)
@@ -338,13 +376,15 @@ pub async fn verify_participant(st: &AppState, id: Uuid) -> Result<(), String> {
         return Err("no unverified participant with this id, nor one whose registration failed".into());
     };
     crate::sandbox::sml_guard(st, &mut *tx, id, true).await.map_err(|(_, msg)| msg)?;
-    crate::partner::participant_event_in(&mut tx, st, client, id, &value, "participant.verified", Some("operator"))
+    let checked = end_user::check_in(&mut tx, st, id, check).await?;
+    let (event, actor) = ("participant.verified", check.actor());
+    crate::partner::participant_event_in(&mut tx, st, client, id, &value, event, Some(&actor))
         .await
         .map_err(|e| e.to_string())?;
     crate::pipeline::enqueue_in(&mut tx, crate::pipeline::JOB_SMP_REGISTER, id, 0).await.map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
     st.wake.notify_one();
-    Ok(())
+    Ok(checked)
 }
 
 /// FAKE_PEER_ADDR, FAKE_PEER_CERT_PATH, FAKE_PEER_KEY_PATH; optional FAKE_PEER_CONFIRM_URL and

@@ -75,7 +75,7 @@ async fn participant(env: &Env, key: &str, value: &str, body: Value) -> (String,
     assert_eq!(code, 201, "{v}");
     assert_eq!(v["identifier"], value);
     let id = v["id"].as_str().unwrap().to_string();
-    fiscenvo_asp::cli::verify_participant(&env.st, id.parse().unwrap()).await.unwrap();
+    fiscenvo_asp::cli::verify_participant(&env.st, id.parse().unwrap(), &Default::default()).await.unwrap();
     (id.clone(), id.parse().unwrap())
 }
 

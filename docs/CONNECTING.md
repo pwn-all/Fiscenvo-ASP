@@ -41,9 +41,29 @@ curl -sS https://api.example.ae/v1/participants -H "Authorization: Bearer $ASP_K
 # 201 {"id":"…","identifier":"0235:1001234567","status":"unverified",…}
 ```
 
-The claim stays `unverified` until the operator has checked that the TIN is yours (EmaraTax, trade licence) and
-runs `fiscenvo-asp participant-verify <id>`; it then goes `pending` → `registered` (our SMP and the Peppol SML).
-Only a registered participant can send and receive. Poll `GET /v1/participants/{id}`.
+The operator has to know whom it serves. Say it with the claim (`end_user`) or afterwards; the example has every item:
+
+```sh
+curl -sS -X PATCH https://api.example.ae/v1/participants/$PARTICIPANT_ID/end-user -H "Authorization: Bearer $ASP_KEY" \
+  -H 'Content-Type: application/json' -d '{
+    "legal_id": {"type": "trade licence", "value": "CN-1234567"},
+    "legal_name": "Falcon Trading L.L.C",
+    "address": {"text": "Office 512, Sheikh Zayed Road, Dubai", "territory": "Dubai", "country": "AE"},
+    "contact": {"name": "Ahmed Al Mansoori", "email": "finance@falcon.example", "phone": "+971 4 000 0000"},
+    "proof_of_ownership": "Confirmed from the e-mail address in the commercial register, 2026-12-01",
+    "signatory": {"name": "Ahmed Al Mansoori", "authority": "Manager, by the trade licence"},
+    "intermediaries": [],
+    "consent": {"text": "Service terms 2026-10, clause 4", "given_on": "2026-12-01", "given_by": "Ahmed Al Mansoori"},
+    "agreement_date": "2026-12-01"}'
+# 200 {"id":"…","status":"unverified","end_user_status":{"missing":[],"checked_at":null,"check_due":null},…}
+```
+
+`consent` is yours to being registered on Peppol: `text` names what you agreed to. Later changes go the same way
+([API.md](API.md#who-the-company-is)).
+
+The claim stays `unverified` until `end_user_status.missing` is empty and the operator has checked that you are that company and the
+TIN is yours (EmaraTax, trade licence; `fiscenvo-asp participant-verify`); it then goes `pending` → `registered` (our SMP and the
+Peppol SML). Only a registered participant can send and receive. Poll `GET /v1/participants/{id}`.
 
 ## 3. Receive notifications
 

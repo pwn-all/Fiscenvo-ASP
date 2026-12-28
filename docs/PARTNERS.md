@@ -37,7 +37,8 @@ partner-create, partner-key-create
                                                                               (simulated network, docs/SANDBOX.md)
 partner-set <id> production on    (go-live checklist below)
                                   POST /v1/partner/clients {"sandbox":false}
-                                  POST /v1/partner/clients/{id}/participants  (status "unverified", with evidence)
+                                  POST /v1/partner/clients/{id}/participants  (status "unverified", with who the
+                                                                               company is, and evidence)
 participant-pending
 participant-verify <id>  ───────► webhook participant.verified, then participant.registered (SMP and SML)
                                   POST /v1/partner/clients/{id}/keys  ───────► fasp_… key: live invoices
@@ -65,7 +66,7 @@ Partner scopes:
 | Scope | Allows |
 | ----- | ------ |
 | `clients:read` | list and read clients, their keys' metadata, participants and usage |
-| `clients:write` | create, rename, suspend and reactivate clients; submit participants |
+| `clients:write` | create, rename, suspend and reactivate clients; submit participants, and say who the companies are |
 | `keys:write` | issue, rotate and revoke client keys |
 | `webhooks:write` | set and remove the partner webhook |
 
@@ -131,8 +132,9 @@ revocation is in the audit log and goes to your webhook (`key.created`, `key.rev
 
 | Call | Scope | |
 | ---- | ----- | - |
-| `POST /v1/partner/clients/{id}/participants` `{"identifier":"0235:<TIN>","name":"…","country":"AE","evidence":{…}}` | clients:write | `201`. A production client's participant is `unverified` until the operator verifies it; a sandbox client's is usable at once. `evidence` is optional: a JSON object of at most 8 KiB, kept sealed, for the operator. A company outside the UAE: its own identifier, `country` and `specifications`, in Malaysia and Singapore also `tax_id` (or `exempt`) ([API.md](API.md#participants)). |
-| `GET /v1/partner/clients/{id}/participants` | clients:read | Every participant with its `status` and `status_detail`, removed and refused ones too. |
+| `POST /v1/partner/clients/{id}/participants` `{"identifier":"0235:<TIN>","name":"…","country":"AE","end_user":{…},"evidence":{…}}` | clients:write | `201`. A production client's participant is `unverified` until the operator verifies it; a sandbox client's is usable at once. `end_user` says who the company is (below). `evidence` is optional: a JSON object of at most 8 KiB, kept sealed, for the operator. A company outside the UAE: its own identifier, `country` and `specifications`, in Malaysia and Singapore also `tax_id` (or `exempt`) ([API.md](API.md#participants)). |
+| `PATCH /v1/partner/clients/{id}/participants/{participant_id}/end-user` `{"contact":{…},…}` | clients:write | `200` with the participant. Completes or changes who the company is: each item given takes the place of the stored one. |
+| `GET /v1/partner/clients/{id}/participants` | clients:read | Every participant with its `status` and `status_detail`, removed and refused ones too, and in `end_user_status` what the company's record lacks. |
 
 Statuses: `unverified` (waiting for the operator) → `pending` (verified; its registration is under way, `status_detail` says what it waits for) →
 `registered` (in our SMP and the Peppol SML, in Malaysia, Oman, Singapore and Slovakia at the national SMP; it sends and receives) or `failed`; `deleted` with the reason when the
@@ -143,16 +145,23 @@ once, never published to the SMP or the SML".
 curl -sS $ASP_API/v1/partner/clients/$SANDBOX_CLIENT_ID/participants -H "Authorization: Bearer $PARTNER_KEY"
 ```
 
-Useful evidence: the TRN certificate reference from EmaraTax, the trade licence number and issuing authority, the
-name and contact of the person who signed for the company. Never put document scans in it; send those to the
-operator through your agreed channel.
+**Who the company is.** Peppol has the operator know every company it serves: legal identifier, name and address, a contact, the
+person who signed and why they may, consent, the date of the contract ([API.md](API.md#who-the-company-is); the items and an example
+are in the reference, `EndUser`). Your client's contract may be with you: then you are who stands between the company and the
+operator, so name yourself in `intermediaries`, with your own legal identifier, name and country (an empty list is refused). In
+production the operator cannot verify a participant while `end_user_status.missing` names anything. When a company moves, or gets
+another name or signatory, send the change: the participant stays on the network while the operator checks it. The company reads the
+whole record with its own key; you see what is missing.
+
+Useful evidence beside it: the TRN certificate reference from EmaraTax, the trade licence's issuing authority. Never put document
+scans in it; send those to the operator through your agreed channel.
 
 **Why a person verifies every production participant.** Whoever holds a participant sends tax invoices and Tax Data
 Documents to the FTA under that TIN, and receives that company's invoices. An Accredited Service Provider answers
 for its end users: the accreditation decision (MD 168/2026 Art. 12) tests the "end-user verification" with the
 FTA, and the EmaraTax end-user verification API it names is not public yet. On the Peppol side, publishing an
 identifier in the SML and our SMP makes us the provider of record for that identifier (Peppol Policy for use of
-Identifiers). So a partner submits; the operator checks that the company owns the TIN and runs
+Identifiers). So a partner submits; the operator checks that the company is who its record says and owns the TIN, and runs
 `fiscenvo-asp participant-verify`; only then is the participant registered in the SMP and the SML. A partner,
 or a client key, has no way to verify; a sandbox participant with the same TIN changes nothing.
 
@@ -174,7 +183,7 @@ participant's verification. A production client without a verified participant c
    with the same `Idempotency-Key` ([SANDBOX.md](SANDBOX.md)).
 2. Ask the operator to allow production clients for your partner (`production_allowed` in `GET /v1/partner/me`).
 3. Create the company again as a production client (`"sandbox":false`): a sandbox client is never converted.
-4. Submit its participant with evidence; wait for `participant.verified` and `participant.registered`.
+4. Submit its participant with who the company is and evidence; wait for `participant.verified` and `participant.registered`.
 5. Issue production keys (`fasp_…`) with the scopes the company needs; set the company's webhook with its key.
 6. Send a first real invoice; follow it to `delivered` and `fta_state` `accepted`.
 7. Revoke the sandbox keys you no longer use. Sandbox data goes by itself after `SANDBOX_RETENTION_DAYS`.
@@ -214,8 +223,9 @@ the partner key and the client key at once.
 
 ## Audit
 
-Every change through the partner API and every operator command on partners, clients, keys and participant claims is recorded with who did it
-(`partner_key:<key id>` or `operator`), the client, the action and its target; never a secret. The operator reads it
+Every change through the partner API and every operator command on partners, clients, keys, participant claims and the records of end
+users is recorded with who did it (`partner_key:<key id>`, `operator`, or `operator:<name>` where the command was told `--by`; a
+company's own change of its record with `key:<key id>`), the client, the action and its target; never a secret. The operator reads it
 with `fiscenvo-asp partner-audit <partner-id> [count]`.
 
 ## Errors
@@ -224,7 +234,7 @@ Errors are the client API's JSON: `{"error":"<code>","message":"<text>"}`.
 
 | Status | `error` | Meaning |
 | ------ | ------- | ------- |
-| `400` | `bad_request` | A malformed value: name, label or evidence too long, an unknown scope, a bad identifier, date or cursor, `grace_seconds` over 604 800. |
+| `400` | `bad_request` | A malformed value: name, label or evidence too long, an unknown scope, a bad identifier, date or cursor, `grace_seconds` over 604 800, an item of `end_user` that does not fit (the message names it). |
 | `401` | `unauthorized` | No key, a wrong or revoked key, a key of another kind, a disabled partner. Always the same answer. |
 | `403` | `forbidden` | The key lacks the scope; a production client without the operator's permission; a client-key scope the partner may not grant; reactivating a client the operator suspended. |
 | `404` | `not_found` | No such client or key, or one of another partner. |
@@ -232,7 +242,7 @@ Errors are the client API's JSON: `{"error":"<code>","message":"<text>"}`.
 | `413` | `payload_too_large` | A body over 64 KiB. |
 | `415` | `unsupported_media_type` | Not `application/json`. |
 | `422` | `bad_request` | A body that is not the expected JSON, including any field the call does not name (`sandbox` or `partner_id` on a rename, `status` on a participant): nothing is set that the call does not name. |
-| `429` | `rate_limited` | Over `PARTNER_RATE_LIMIT_PER_MINUTE` for this key, or too many requests in progress. |
+| `429` | `rate_limited` | Over `PARTNER_RATE_LIMIT_PER_MINUTE` for this key, too many requests in progress, or a company's record changed 100 times in 24 hours. |
 | `503` | `unavailable` | Temporarily unavailable; nothing changed; retry after `Retry-After`. |
 
 ## The operator's commands
@@ -248,8 +258,9 @@ fiscenvo-asp partner-list | partner-show <partner-id> | partner-audit <partner-i
 fiscenvo-asp client-create <name> [sandbox|production] [partner-id]
 fiscenvo-asp client-suspend <client-id> | client-reactivate <client-id>  # the operator's own suspension
 fiscenvo-asp key-create <client-id> [scope,...] [label] | key-revoke <key-id>
-fiscenvo-asp participant-pending                               # claims waiting, with the partner's evidence
-fiscenvo-asp participant-verify <participant-id>
+fiscenvo-asp participant-pending                               # claims waiting, with the partner's evidence and what the record lacks
+fiscenvo-asp end-user-evidence <participant-id>                # who the company is, and its history
+fiscenvo-asp participant-verify <participant-id> --against <register or document> [--by <name>]
 fiscenvo-asp participant-reject <participant-id> <reason>
 fiscenvo-asp sandbox-cleanup
 ```
