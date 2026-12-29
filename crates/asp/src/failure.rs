@@ -166,11 +166,13 @@ pub(crate) async fn keep_in(conn: &mut Conn, st: &AppState, id: Uuid, failure: &
         .map(|_| ())
 }
 
-/// The receiver's status message refuses the document. One that had been given up is refused from now on, and one that
-/// was cancelled stays so.
+/// The receiver's status message refuses the document. One that had been given up is refused from now on (with the
+/// time: else `levels::answered_sometime` takes it for one that an older node has seen), and one that was cancelled
+/// stays so.
 pub(crate) async fn keep_refusal_in(conn: &mut Conn, st: &AppState, id: Uuid, m: &Mls) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE documents SET failure = $2, undelivered = undelivered AND state <> 'failed'
+        "UPDATE documents SET failure = $2, undelivered = undelivered AND state <> 'failed',
+                mls_received_at = coalesce(mls_received_at, now())
           WHERE id = $1 AND state NOT IN ('delivered', 'rejected')
             AND (undelivered OR NOT (mls_rejected OR report_stands))",
     )
@@ -197,14 +199,26 @@ pub(crate) async fn keep_of_report_in(
 }
 
 /// The columns of `documents` that [`Row`] has beside those of every view of a document, for `concat!` into a query.
-/// MyInvois lets a document be cancelled for 72 hours: from then on its clearance is `final`.
+/// MyInvois lets a document be cancelled for 72 hours: from then on its clearance is `final`. (No plain `EXISTS`: for a
+/// page of a list PostgreSQL would rather read the reports of all documents once.)
 #[macro_export]
 macro_rules! failure_columns {
     () => {
         "failure, fta_failure, mls_rejected, report_stands, undelivered, send_unanswered,
+         send_no + tdd_attempt + tdd_withdraw_attempt AS sent_anew,
          CASE state WHEN 'failed' THEN
              (SELECT CASE WHEN c.state = 'valid' AND c.validated_at < now() - interval '72 hours' THEN 'final' ELSE c.state END
-                FROM clearances c WHERE c.document_id = documents.id) END AS clearance"
+                FROM clearances c WHERE c.document_id = documents.id) END AS clearance,
+         CASE WHEN state = 'failed' AND (mls_rejected OR report_stands) AND NOT undelivered THEN
+             EXISTS (SELECT 1 FROM audit_log l WHERE l.client_id = documents.client_id AND l.action = 'document.cancel'
+                        AND l.at BETWEEN documents.created_at AND documents.updated_at + interval '1 hour'
+                        AND l.target = documents.id::text AND l.detail = '{}') ELSE false END AS cancelled,
+         CASE state WHEN 'failed' THEN
+             (SELECT coalesce(bool_and(a.mls_code = 'RE'), false) FROM tdd_attempts a
+               WHERE a.document_id = documents.id AND a.report_no = documents.tdd_report_no AND a.kind <> 'W') ELSE false END AS report_refused,
+         CASE fta_state WHEN 'failed' THEN
+             (SELECT coalesce(bool_or(a.refusal IS NOT NULL AND a.unanswered IS DISTINCT FROM 0), false) FROM tdd_attempts a
+               WHERE a.document_id = documents.id AND a.attempt_no = documents.tdd_attempt AND a.kind <> 'W') ELSE false END AS report_may_be_there"
     };
 }
 
@@ -222,8 +236,22 @@ pub struct Row {
     report_stands: bool,
     undelivered: bool,
     send_unanswered: Option<i32>,
+    /// How often the document, its report or a withdrawal of that began anew, as another message.
+    sent_anew: i32,
     clearance: Option<String>,
+    /// The audit log says that its issuer has cancelled it: release 2.1.0 wrote no `failure`. (An entry with a `detail`
+    /// is a request to MyInvois. The time, which is that of the change, spares a list the client's other
+    /// cancellations.)
+    cancelled: bool,
+    /// Corner 5 has refused the report of a document that has failed.
+    report_refused: bool,
+    /// Corner 5's access point has refused a report that has failed, and an earlier attempt had no answer.
+    report_may_be_there: bool,
 }
+
+/// So often a client has something sent anew: all of it stays in the evidence of the document, which is put together in
+/// memory.
+const MOST_SENT_ANEW: i32 = 20;
 
 impl Row {
     /// What has failed, and what can be done about it (None: nothing has).
@@ -262,6 +290,7 @@ impl Row {
     /// What an older release has made fail: it kept no more than the state.
     fn unrecorded(&self) -> Failure {
         let (code, message) = match (self.state.as_str(), self.fta_state.as_str()) {
+            ("failed", _) if self.refused() && self.cancelled => return Failure::cancelled(),
             ("failed", _) if self.refused() => {
                 (Code::RefusedByReceiver, "The receiver's access point has refused the document, or it was cancelled")
             }
@@ -284,6 +313,7 @@ impl Row {
             _ if self.clearance.as_deref() == Some("cancelled") => None,
             // An earlier attempt had no answer: it may be there, and would be refused as a repeat again.
             Code::RefusedByAccessPoint if self.send_unanswered != Some(0) => Some("operator"),
+            Code::ReportNotDelivered if self.report_may_be_there => Some("operator"),
             Code::ServiceError => Some("operator"),
             // IRAS takes a correction from the seller's accounts only.
             Code::ReportRefused => corner5::of(self.reporter()).map(|_| "operator"),
@@ -292,8 +322,18 @@ impl Row {
             | Code::RefusedByAccessPoint
             | Code::NotDelivered
             | Code::NotValidated
-            | Code::ReportNotDelivered => Some("retry"),
+            | Code::ReportNotDelivered => Some(self.needs_a_look().map_or("retry", |_| "operator")),
         }
+    }
+
+    /// Why only the operator has it sent again, if so.
+    fn needs_a_look(&self) -> Option<&'static str> {
+        // Another report goes out with it, but for a Slovak one, which stands.
+        if self.report_refused && corner5::of(&self.sender).is_some_and(|a| a.withdraws_refused) {
+            return Some(REPORT_REFUSED);
+        }
+        (self.sent_anew >= MOST_SENT_ANEW)
+            .then_some("it was sent anew too often: your service provider has to look at it first")
     }
 
     /// As the API and the webhooks show it.
@@ -320,14 +360,15 @@ impl Row {
                 "its receiver has refused it, and its number stays taken: issue a credit note, or another document",
             ),
             (Code::Cancelled, _) => Some("it was cancelled"),
-            (Code::ReportRefused, _) => {
-                Some("the tax authority has refused its report: your service provider has to look at that first")
-            }
+            (Code::ReportRefused, _) => Some(REPORT_REFUSED),
             (_, None) => Some("it was cancelled at the tax authority"),
-            _ => None,
+            _ => self.needs_a_look(),
         }
     }
 }
+
+const REPORT_REFUSED: &str =
+    "the tax authority has refused its report: your service provider has to look at that first";
 
 async fn row_in(conn: &mut Conn, id: Uuid) -> Result<Row, sqlx::Error> {
     let row = concat!(
@@ -359,6 +400,7 @@ mod tests {
     const UAE: &str = "0235:1001234567";
     const OMANI: &str = "0248:OM1100000001";
     const SINGAPOREAN: &str = "0195:SGUEN201234567A";
+    const SLOVAK: &str = "0245:2020317068";
 
     /// Of a document of ours that has failed.
     fn row(sender: &str) -> Row {
@@ -374,7 +416,11 @@ mod tests {
             report_stands: false,
             undelivered: false,
             send_unanswered: None,
+            sent_anew: 0,
             clearance: None,
+            cancelled: false,
+            report_refused: false,
+            report_may_be_there: false,
         }
     }
 
@@ -404,6 +450,16 @@ mod tests {
             assert_eq!(row(OMANI).repair(code), Some("operator"), "{code:?}");
         }
         assert_eq!(row(SINGAPOREAN).repair(ReportRefused), None);
+        assert_eq!(Row { report_may_be_there: true, ..row(UAE) }.repair(ReportNotDelivered), Some("operator"));
+        // Corner 5 has refused the report, and another one would go out with the document: not in Slovakia.
+        for (sender, helps) in [(UAE, "operator"), (OMANI, "operator"), (SLOVAK, "retry")] {
+            let row = Row { report_refused: true, ..row(sender) };
+            assert_eq!((row.repair(NotDelivered), row.repair(ReceiverUnreachable)), (Some(helps), Some(helps)));
+        }
+        for (times, helps) in [(19, "retry"), (20, "operator")] {
+            let row = Row { sent_anew: times, ..row(UAE) };
+            assert_eq!((row.repair(NotDelivered), row.repair(ReportNotDelivered)), (Some(helps), Some(helps)));
+        }
     }
 
     #[test]
@@ -412,7 +468,8 @@ mod tests {
         assert_eq!(says(row(UAE)), Code::NotDelivered);
         assert_eq!(says(Row { mls_rejected: true, undelivered: true, ..row(UAE) }), Code::NotDelivered);
         assert_eq!(says(Row { mls_rejected: true, ..row(UAE) }), Code::RefusedByReceiver);
-        assert_eq!(says(Row { report_stands: true, ..row("0245:2020317068") }), Code::RefusedByReceiver);
+        assert_eq!(says(Row { report_stands: true, ..row(SLOVAK) }), Code::RefusedByReceiver);
+        assert_eq!(says(Row { mls_rejected: true, cancelled: true, ..row(UAE) }), Code::Cancelled);
         let report = |fta: &str| Row { state: "delivered".into(), fta_state: fta.into(), ..row(UAE) };
         assert_eq!(says(report("rejected")), Code::ReportRefused);
         assert_eq!(says(report("failed")), Code::ReportNotDelivered);

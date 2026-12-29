@@ -185,6 +185,15 @@ impl World {
         self.env.call(&self.key, M::POST, &format!("/v1/documents/{id}/retry"), None).await
     }
 
+    /// Its client cannot have it sent again, hears `why`, and nothing is queued.
+    async fn not_again(&self, id: &str, why: &str) {
+        let open = "SELECT count(*) FROM jobs WHERE done_at IS NULL";
+        let before = self.env.count(open).await;
+        let (code, v) = self.send_again(id).await;
+        assert!(code == 409 && v["message"].as_str().unwrap().contains(why), "{why}: {code} {v}");
+        assert_eq!(self.env.count(open).await, before, "{why}");
+    }
+
     /// Reported; then the receiver's access point refuses the document for good the first time that it gets it, and nothing
     /// else runs.
     async fn refused(&self, country: &str, n: u32, fta: &str) -> String {
@@ -391,6 +400,13 @@ impl World {
             .await
     }
 
+    /// `service-report` of the month in which the documents were stored.
+    async fn service_report(&self) -> Value {
+        let month = "SELECT to_char(min(created_at) AT TIME ZONE 'UTC', 'YYYY-MM') FROM documents";
+        let month: String = sqlx::query_scalar(month).fetch_one(&self.env.st.db).await.unwrap();
+        fiscenvo_asp::levels::measure(&self.env.st.db, &month).await.unwrap().json()
+    }
+
     async fn events(&self, id: &str) -> String {
         self.env.doc(&self.key, id).await["events"].to_string()
     }
@@ -587,6 +603,18 @@ async fn a_bulk_retry_repeats_what_its_selection_says_and_nothing_else() {
     assert_eq!(w.bulk(&["--failed-since", &yesterday]).await, [(id.clone(), json!(["report_withdraw"]))]);
     w.reaches(&id, "failed", "withdrawn").await;
     assert_eq!((w.reported(&id).await.0.as_str(), w.arrived(&id).await), ("SW", 0));
+
+    // One whose report corner 5 has refused, and which another one would go out with.
+    w.verdict(Some(Code::Rejected));
+    let id = w.given_up("AE", 4, "rejected").await;
+    w.reaches(&id, "failed", "not_required").await;
+    w.down(false);
+    assert_eq!(w.bulk(&["--failed-since", &yesterday]).await, []);
+    w.rounds().await;
+    assert_eq!((w.reported(&id).await.0.as_str(), w.arrived(&id).await), ("S", 0));
+    let count = ["--failed-since", &yesterday].map(str::to_string);
+    let count = fiscenvo_asp::ops::cli(&w.env.st, "document-retry", &count, "operator").await.unwrap();
+    assert!(count.contains("corner 5 has refused its report: see why first"), "{count}");
 }
 
 /// Corner 5 was asked about the one that the count had named. Meanwhile somebody sends the other document again, so that its
@@ -887,17 +915,29 @@ async fn a_withdrawal_that_corner_5_may_have_is_not_forgotten() {
     assert_eq!(w.reported(&id).await.0, "SW");
 }
 
-/// UAE SA 1.0.5, table 16.3, row 6: what corner 5 has refused it does not have.
+/// UAE SA 1.0.5, table 16.3, row 6: what corner 5 has refused it does not have. Another one goes there with the
+/// document, and somebody has to see first why the last one was refused: that is the operator's word, not the client's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_report_that_corner_5_refused_is_not_taken_back() {
     let w = need_db!(world("und_refused").await);
+    let hook = json!({ "url": w.env.hook_url });
+    assert_eq!(w.env.call(&w.key, M::PUT, "/v1/webhook", Some(hook)).await.0, 200);
+    let refused = "the tax authority has refused its report: your service provider has to look at that first";
     for country in ["AE", "OM"] {
         w.verdict(Some(Code::Rejected));
         let id = w.given_up(country, 1, "rejected").await;
-        let d = w.reaches(&id, "failed", "not_required").await;
+        for fta in ["rejected", "not_required"] {
+            w.reaches(&id, "failed", fta).await;
+            let failure = w.failure(&id).await;
+            assert_eq!((&failure["code"], &failure["repair"]), (&json!("not_delivered"), &json!("operator")), "{fta}");
+            w.not_again(&id, refused).await;
+        }
+        let d = w.env.doc(&w.key, &id).await;
         assert!(d["events"].to_string().contains("corner 5 has not taken its Tax Data Document"), "{d}");
         w.verdict(Some(Code::Accepted));
         w.down(false);
+        w.rounds().await;
+        assert_eq!((w.reported(&id).await.0.as_str(), w.arrived(&id).await), ("S", 0), "{country}");
         w.retry(&id).await.unwrap();
         w.reaches(&id, "sent", "accepted").await;
         assert_eq!((w.reported(&id).await.0.as_str(), w.arrived(&id).await), ("SS", 1), "{country}");
@@ -1281,6 +1321,7 @@ async fn a_withdrawal_stops_when_there_is_nothing_at_corner_5() {
     w.answer(&id, "tdd_instance_id", &w.env.c5, Code::Rejected).await;
     w.env.c5.down.store(false, Relaxed);
     w.reaches(&id, "failed", "not_required").await;
+    w.not_again(&id, "the tax authority has refused its report").await;
     w.rounds().await;
     assert_eq!(w.reported(&id).await.0, "S");
     // The receipt of the first time was lost, and the repeat refused: it may be there.
@@ -1442,6 +1483,10 @@ async fn a_late_refusal_counts_when_the_repeat_never_got_there() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             w.say(&first, &w.env.c5, Code::Rejected).await;
+            // (And once more, in other words, which count as little as any after the first.)
+            let (h, mls) = mls_message("000773", &first, Code::Rejected);
+            let mls = mls.replace("The document failed validation", "Rejected");
+            assert_eq!(w.env.as4_send(&w.env.c5.creds, &h, &mls, &new_message_id()).await.0, 200);
             w.env.c5.delay_ms.store(0, Relaxed);
             worker.await.unwrap();
         } else {
@@ -1449,7 +1494,9 @@ async fn a_late_refusal_counts_when_the_repeat_never_got_there() {
             w.say(&first, &w.env.c5, Code::Rejected).await;
         }
         w.env.c5.refuse.store(false, Relaxed);
-        assert_eq!(w.env.doc(&w.key, &id).await["fta_state"], "rejected");
+        let d = w.env.doc(&w.key, &id).await;
+        assert_eq!(d["fta_state"], "rejected");
+        assert_eq!(d["failure"]["reasons"][0]["text"], "The document failed validation", "{n}");
         w.has_evidence(&id, "tdd", &first).await;
         w.verdict(Some(Code::Accepted));
         w.retry(&id).await.unwrap();
@@ -1651,10 +1698,19 @@ async fn a_refusal_after_a_document_was_given_up_is_told() {
     {
         let id = w.given_up(country, 1, reported).await;
         w.reaches(&id, "failed", fta).await;
+        w.sql("UPDATE documents SET as4_timestamp = as4_timestamp - interval '3 days' WHERE id = $1", &id).await;
         for _ in 0..2 {
             w.receiver_says(&id, Code::Rejected).await;
             assert_eq!(w.events(&id).await.matches("MLS RE").count(), 1, "{country}");
         }
+        // That status message has come, and three days late.
+        let month = w.service_report().await;
+        let levels = month["levels"].as_array().unwrap();
+        let answers = levels.iter().find(|l| l["level"] == "mls-received").unwrap();
+        let late = answers["breaches"].as_array().unwrap().iter().find(|b| b["document_id"] == id.as_str());
+        let late = late.unwrap_or_else(|| panic!("{country}: {month:#}"));
+        assert!(late["seconds"].as_f64().unwrap() > 250_000.0 && late["access_point"] == "POP000333", "{late}");
+        assert_eq!(month["documents_not_measured"], 0, "{month:#}");
         let failure = &w.env.doc(&w.key, &id).await["failure"];
         assert_eq!(
             (&failure["code"], &failure["repair"]),
@@ -2110,6 +2166,118 @@ async fn a_report_refused_each_time_goes_again_as_another_message() {
     assert_eq!(w.reported(&id).await.0, "SW");
 }
 
+/// Corner 5's access point has not answered the first attempt at a report, and refuses the next one: it may be there.
+/// It goes again as it was, and is refused as a repeat until somebody there has looked: its client reads whose that is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_report_that_may_be_there_is_for_the_operator() {
+    let w = need_db!(world_with("und_report_there", |c| c.http_timeout = Duration::from_millis(900)).await);
+    w.env.c5.remembers.store(true, Relaxed);
+    let id = w.accepted(&document("SK", 1)).await;
+    w.env.c5.delay_ms.store(1300, Relaxed);
+    w.verdict(None);
+    fiscenvo_asp::jobs::run_due(&w.env.st).await.unwrap();
+    assert_eq!(w.reported(&id).await.0, "S");
+    w.env.c5.delay_ms.store(0, Relaxed);
+    w.env.c5.refuse.store(true, Relaxed);
+    w.reaches(&id, "sent", "failed").await;
+    w.env.c5.refuse.store(false, Relaxed);
+    for said in ["EBMS:0003", "EBMS:4001"] {
+        let failure = &w.env.doc(&w.key, &id).await["failure"];
+        let (code, repair) = (&failure["code"], &failure["repair"]);
+        assert_eq!((code, repair), (&json!("report_not_delivered"), &json!("operator")), "{failure}");
+        assert_eq!(failure["reasons"][0]["code"], said, "{failure}");
+        assert_eq!(w.send_again(&id).await.0, 202, "{said}");
+        w.reaches(&id, "sent", "failed").await;
+    }
+    // Release 2.1.0 has kept no reason.
+    w.sql("UPDATE documents SET fta_failure = NULL WHERE id = $1", &id).await;
+    assert_eq!(w.env.doc(&w.key, &id).await["failure"]["repair"], "operator");
+    w.env.c5.refused.lock().unwrap().clear();
+    assert_eq!(w.send_again(&id).await.0, 202);
+    w.reaches(&id, "sent", "reported").await;
+    assert_eq!(w.reported(&id).await.0, "S");
+}
+
+/// "It's always the first received valid MLS message that is relevant" (guideline on MLS 1.0.0, 6.3.2): the client
+/// reads what corner 5 has said first of the attempt that counts, whatever it says later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_report_keeps_the_reasons_that_came_first() {
+    let w = need_db!(world("und_first_word").await);
+    w.verdict(None);
+    let id = w.accepted(&document("AE", 1)).await;
+    w.reaches(&id, "sent", "reported").await;
+    let first = w.instance(&id, "tdd_instance_id").await;
+    w.retry_unanswered(&id).await.unwrap();
+    w.reaches(&id, "sent", "reported").await;
+    let second = w.instance(&id, "tdd_instance_id").await;
+    let counts = "the seller is unknown";
+    for (report, why) in [(&second, counts), (&second, "its repeat says something else"), (&first, "so does the first")]
+    {
+        let (h, mls) = mls_message("000773", report, Code::Rejected);
+        let mls = mls.replace("The document failed validation", why);
+        assert_eq!(w.env.as4_send(&w.env.c5.creds, &h, &mls, &new_message_id()).await.0, 200);
+        let failure = &w.env.doc(&w.key, &id).await["failure"];
+        let (code, said) = (&failure["code"], &failure["reasons"][0]["text"]);
+        assert_eq!((code, said), (&json!("report_refused"), &json!(counts)), "{why}");
+    }
+}
+
+/// Whatever goes out anew stays in the evidence, so a client can do that so often and no more, however it is spread
+/// over the document, its reports and their withdrawals.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_has_a_document_go_out_anew_twenty_times_at_most() {
+    let w = need_db!(world("und_often").await);
+    let id = w.refused("NO", 1, "not_required").await;
+    let repair = async || w.env.doc(&w.key, &id).await["failure"]["repair"].clone();
+    w.sql("UPDATE documents SET send_no = 8, tdd_attempt = 7, tdd_withdraw_attempt = 5 WHERE id = $1", &id).await;
+    assert_eq!(repair().await, "operator");
+    w.not_again(&id, "too often: your service provider has to look at it first").await;
+    w.sql("UPDATE documents SET send_no = 7 WHERE id = $1", &id).await;
+    assert_eq!(repair().await, "retry");
+    assert_eq!(w.send_again(&id).await.0, 202);
+    w.c3.refuse.store(true, Relaxed);
+    w.attempt(&w.env.st, &id).await;
+    w.c3.refuse.store(false, Relaxed);
+    assert_eq!(repair().await, "operator");
+    w.not_again(&id, "too often").await;
+    w.retry(&id).await.unwrap();
+    w.reaches(&id, "sent", "not_required").await;
+}
+
+/// Release 2.1.0 writes no reason down when it cancels a document, and leaves the one of a failure before that: the
+/// audit log says what became of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_the_release_before_has_cancelled_was_not_refused() {
+    let w = need_db!(world("und_cancelled_before").await);
+    for (country, n, given_up_by, repair) in
+        [("AE", 1, "2.1.0", Value::Null), ("AE", 2, "this release", Value::Null), ("OM", 1, "2.1.0", json!("correct"))]
+    {
+        let id = w.given_up(country, n, "accepted").await;
+        let kept = "SELECT failure FROM documents WHERE id = $1::uuid";
+        let kept: Vec<u8> = sqlx::query_scalar(kept).bind(&id).fetch_one(&w.env.st.db).await.unwrap();
+        assert_eq!(w.cancel(&id).await.0, 202);
+        let left = "UPDATE documents SET failure = $2 WHERE id = $1::uuid";
+        let left = sqlx::query(left).bind(&id).bind((given_up_by != "2.1.0").then_some(kept));
+        left.execute(&w.env.st.db).await.unwrap();
+        w.reaches(&id, "failed", "withdrawn").await;
+        let failure = &w.env.doc(&w.key, &id).await["failure"];
+        assert_eq!((&failure["code"], &failure["repair"]), (&json!("cancelled"), &repair), "{country} {n}: {failure}");
+        w.not_again(&id, "it was cancelled").await;
+    }
+    // What neither the row nor the audit log knows stays open. (What was asked of MyInvois is another cancellation.)
+    w.down(false);
+    let id = w.accepted(&document("AE", 3)).await;
+    w.reaches(&id, "sent", "accepted").await;
+    w.receiver_says(&id, Code::Rejected).await;
+    w.sql("UPDATE documents SET failure = NULL WHERE id = $1", &id).await;
+    let asked = r#"INSERT INTO audit_log (actor, client_id, action, target, detail)
+                   SELECT 'client_key:x', client_id, 'document.cancel', id, '{"authority": "MyInvois"}' FROM documents WHERE id = $1"#;
+    w.sql(asked, &id).await;
+    let failure = &w.env.doc(&w.key, &id).await["failure"];
+    assert_eq!((&failure["code"], &failure["repair"]), (&json!("refused_by_receiver"), &json!("credit_note")));
+    assert!(failure["message"].as_str().unwrap().contains("or it was cancelled"), "{failure}");
+}
+
 /// An attempt that found no connection is none: what is refused after it is not there, and what nobody has refused goes again
 /// as it was, with its report.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2213,7 +2381,8 @@ async fn the_access_point_that_a_receiver_has_left_may_have_the_document() {
         assert_eq!(earlier.as_array().map(Vec::len), Some(1), "{then}: {earlier}");
         // Without a receipt from the next one, the one that has confirmed it is the one that counts.
         assert_eq!(earlier[0]["peer_ap"], if there { "POP000333" } else { "POP000444" }, "{then}");
-        assert_eq!(earlier[0]["confirmed_at"].is_string(), there && code == Code::Accepted, "{then}: {earlier}");
+        let from_the_first = code == Code::Accepted;
+        assert_eq!(earlier[0]["confirmed_at"].is_string(), there && from_the_first, "{then}: {earlier}");
         if code == Code::Rejected {
             assert_eq!(w.env.doc(&w.key, &id).await["state"], "sent", "{then}");
             w.answer(&id, "sbdh_instance_id", &next, Code::Accepted).await;
@@ -2229,8 +2398,46 @@ async fn the_access_point_that_a_receiver_has_left_may_have_the_document() {
         // Each access point that has the document counts once in Peppol's statistics.
         let has = i64::from(there);
         let after = (received("POP000333").await, received("POP000444").await, got());
-        assert_eq!(after, (before.0 + i64::from(code == Code::Accepted), before.1 + has, before.2 + has), "{then}");
+        assert_eq!(after, (before.0 + i64::from(from_the_first), before.1 + has, before.2 + has), "{then}");
         assert_eq!(w.arrived(&id).await, 1, "{then}");
+        // In the month's report the document is the next one's, once that has signed for it. When the first one has
+        // answered is no time of the next one's.
+        let timed = w.instance(&id, "concat(mls_received_at)").await;
+        assert_eq!(timed.is_empty(), there && from_the_first, "{then}: {timed}");
+    }
+    assert_eq!(w.service_report().await["documents_not_measured"], 2);
+}
+
+/// `document-show`: nobody has kept which access point has refused a message, but it was asked last. The one that the
+/// receiver has left had not answered, or refused it for a reason that passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_is_shown_with_the_access_point_that_was_asked_last() {
+    let schema = "und_who_refused";
+    let w = need_db!(world_with(schema, |c| c.http_timeout = Duration::from_millis(900)).await);
+    let (next, moved) = w.moved(schema).await;
+    for (n, answers) in [(1, false), (2, true)] {
+        let id = w.accepted(&document("SK", n)).await;
+        w.c3.delay_ms.store(if answers { 0 } else { 1300 }, Relaxed);
+        w.c3.cannot_decrypt.store(answers, Relaxed);
+        w.attempt(&w.env.st, &id).await;
+        next.refuse.store(true, Relaxed);
+        w.attempt(&moved, &id).await;
+        next.refuse.store(false, Relaxed);
+        assert_eq!(w.env.doc(&w.key, &id).await["failure"]["code"], "refused_by_access_point");
+        if answers {
+            // Refused each time that it went out: it goes to the next one as another message.
+            assert_eq!(w.send_again(&id).await.0, 202);
+            w.attempt(&moved, &id).await;
+        }
+        let shown = fiscenvo_asp::ops::cli(&w.env.st, "document-show", &[id, "--json".into()], "operator").await;
+        let shown: Value = serde_json::from_str(&shown.unwrap()).unwrap();
+        let of = |name: &str| -> Vec<(String, bool)> {
+            let these = shown["messages"].as_array().unwrap().iter().filter(|m| m["message"] == name);
+            these.map(|m| (m["access_point"].as_str().unwrap().into(), m["refused"].is_string())).collect()
+        };
+        let (left, next) = (("POP000333".to_string(), false), "POP000444".to_string());
+        let earlier = if answers { vec![left, (next.clone(), true)] } else { vec![left] };
+        assert_eq!((of("earlier document"), of("document")), (earlier, vec![(next, !answers)]), "{shown:#}");
     }
 }
 

@@ -1558,9 +1558,10 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
         let mut tx = st.db.begin().await?;
         fence_done(&mut tx, job).await?;
         // (With the transmission that the receipt is about: a status message may have named an earlier one meanwhile, and
-        // then that access point has the document too.)
+        // then that access point has the document too. The time of that answer is not this one's.)
         let cur: Option<(String, bool, Option<Vec<String>>)> = sqlx::query_as(
             "UPDATE documents SET as4_message_id = $2, receipt = $3, peer_ap = $4,
+                    mls_received_at = CASE WHEN peer_ap = $4 THEN mls_received_at END,
                     sent_ref_digests = coalesce(sent_ref_digests, $5), send_no = $6, sbdh_instance_id = $7
               WHERE id = $1 AND receipt IS NULL
               RETURNING state, (mls_rejected OR report_stands) AND NOT undelivered,

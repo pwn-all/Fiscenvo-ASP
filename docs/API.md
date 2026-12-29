@@ -204,34 +204,37 @@ point or from the tax authority; often there are none. `repair` is what helps:
 | `receiver_unreachable` | the receiver is registered, and that entry cannot be used: their provider has to mend it | `retry` |
 | `refused_by_access_point` | the receiver's access point has refused the message itself, whatever is in it: its operator has to see to that | `retry`; `operator` when an earlier attempt had no answer |
 | `not_delivered` | somebody on the way has not answered for three days: `message` says who | `retry` |
-| `not_validated` | MyInvois has not validated it in that time | `retry` |
+| `not_validated` | MyInvois has not validated it, for more than a week | `retry` |
 | `service_error` | this service could not send the document, or its report | `operator` |
 | `report_refused` | the tax authority has refused the report | `operator`; `null` in Singapore |
-| `report_not_delivered` | the report could not be delivered to the tax authority | `retry` |
+| `report_not_delivered` | the report could not be delivered to the tax authority | `retry`; `operator` when its access point has refused it and an earlier attempt had no answer |
 
-A later version may know more codes: go by `repair` then. What an older version made fail has a `message` that names its
-events instead of the reasons. In the sandbox a document for `0235:1999999902`, `…903` or `…905` fails
-([SANDBOX.md](SANDBOX.md#5-force-the-failures-your-software-must-handle)).
+Instead of `retry` it is `operator` where only your service provider has the document [sent again](#sending-it-again): its
+report was refused as well, or it went out anew too often. A later version may know more codes: go by `repair` then. What an
+older version made fail has a `message` that names its events instead of the reasons. In the sandbox a document for
+`0235:1999999902`, `…903` or `…905` fails ([SANDBOX.md](SANDBOX.md#5-force-the-failures-your-software-must-handle)).
 
 ### Sending it again
 
 `POST /v1/documents/{id}/retry` (`documents:write`, no body) sends a document again that could not be delivered, or whose
-report could not: for another three days, under the same number, and with a new report where the first one was taken
-back. It is also for what your service provider has mended (`repair` `operator`), but for a refused report.
+report could not: under the same number, and with a new report where the first one was taken back. The document is tried for
+another three days, its validation by MyInvois for more than a week, and its report for more than a year. It is also for
+what your service provider has mended (`repair` `operator`), but for a refused report.
 
 ```sh
 curl -sS -X POST $ASP_API/v1/documents/$ID/retry -H "Authorization: Bearer $ASP_KEY"   # 202: the document, `validated` again
 ```
 
 * It answers `409`, with the reason, when nothing has failed; when the receiver has refused the document or you have
-  cancelled it; when the tax authority has refused the report, which only your service provider sends again; and while
-  the report of a document that could not be delivered is being taken back. That one can be sent once `fta_state` is
-  `withdrawn` or `not_required`; asking sooner does not hurry it.
+  cancelled it; when the tax authority has refused the report, as only your service provider sends another one (a Slovak
+  document that could not be delivered goes again without); when it has gone out anew 20 times in all, with its reports and
+  their withdrawals; and while the report of a document that could not be delivered is being taken back. That one can be
+  sent once `fta_state` is `withdrawn` or `not_required`; asking sooner does not hurry it.
 * The receiver does not book it twice. It is another message only when their access point has refused every earlier one
   with a signed error; such an access point refuses a repeat of the same one for ever. After an attempt without an answer
   it stays the same message: an access point that has it already says so, and the document is `sent`.
-* When the answer is lost, look at the document before you repeat the call: the repeat of a retry that was taken is
-  `409`.
+* When the answer is lost, look at the document before you repeat the call: the repeat is `409` while the document is on
+  its way or once it has arrived, and another retry when it has failed again meanwhile.
 * Five times an hour for each document; then `429`. When it fails again for the same reason, more attempts do not help:
   tell the receiver, whose provider has to act.
 

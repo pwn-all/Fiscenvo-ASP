@@ -24,7 +24,7 @@ and on any inconsistent setting.
 
 A rolling upgrade: run `migrate` (migrations only add; the previous release keeps working on the new schema), then
 roll the services in any order (CI does it under load from the last release, and back: `make upgrade-test`), unless the release says
-otherwise in [RELEASES.md](RELEASES.md): 2.1 wants its workers first ([the commands](#from-20-to-21-and-back)), 2.0.1 wants those of 2.0.0
+otherwise in [RELEASES.md](RELEASES.md): [2.2](#from-21-to-22-and-back) and [2.1](#from-20-to-21-and-back) want their workers first, 2.0.1 wants those of 2.0.0
 stopped first, and `migrate` once more in the end. Migrations from 0009 on apply to a live database without long strong locks: one that
 runs in a transaction sets `lock_timeout` (a migration that would queue behind a long transaction fails and is run again,
 instead of blocking every query) and adds foreign keys `NOT VALID` first; indexes on existing tables are built `CONCURRENTLY`,
@@ -33,9 +33,6 @@ from 0019 on, a migration that runs in a transaction takes strong locks on one e
 holds one table while it waits for another (`tests/partitions.rs` checks every new file). 0001-0008 are for an empty database (a fresh installation): they
 take strong locks while they build. A service drains on SIGTERM (readiness fails, requests still served for
 `SHUTDOWN_DELAY_SECS`, then up to `SHUTDOWN_DRAIN_SECS` to finish); workers hand unfinished jobs back.
-
-Upgrading from 2.1: a worker of 2.1 sends a document again under the message id that the receiver's access point has refused
-before, and is refused again where that one remembers it. Have it sent once more when the last of them is gone.
 
 Upgrading to partners and the sandbox (migrations 0009–0017): roll **every** worker to this release before you
 create the first partner or sandbox account. An older worker knows neither: it would run a sandbox account's jobs
@@ -192,6 +189,40 @@ As long as everything runs 2.0.1:
   corrected or withdrawn, should its client cancel it: that fails, and `document-retry` sends it once you are at 2.1 again.
 * Move no participant that is in the Peppol Directory to another provider: 2.0.1 does not take its entry out, and nobody may do that
   any more once the next provider has the company.
+
+### From 2.1 to 2.2, and back
+
+There is nothing to configure, and a Compose file of 2.1 does. The commands are those
+[from 2.0 to 2.1](#from-20-to-21-and-back), without the operator's account and secrets, which you have by now, and without
+`end-users-deadline`. Their order is the same too: `migrate`, every `asp-worker`, once no worker of 2.1 is left `asp-ap` and
+`asp-smp`, and `asp-api` last. This time because a document that an access point has refused each time that it went out is
+another message when 2.2 sends it again: a worker of 2.1 would send that one under the id of the first, to be refused once
+more. Where one process does everything, stop every such process of 2.1 before the first one of 2.2 starts.
+
+* **Clients** use what is new once every `asp-api` runs 2.2. One of 2.1 answers `404` to `/retry`, checks by the rules of
+  today whatever `?on=` says, and refuses a JSON document that names its `specification`.
+* **What an access point has refused before the upgrade** stays the same message when the document is sent again, as nobody
+  has counted its attempts. An access point that remembers what it has refused refuses it again, and `repair` says `operator`
+  then: its operator has to forget the message id, which `document-show` has, or the client cancels the document and issues
+  it anew.
+
+**Back to 2.1**, clients stop using `/retry` and `?on=` first, and nobody runs `document-retry` of 2.2 any more:
+
+1. `asp-api`, then `asp-ap` and `asp-smp`: on hosts with these programs of 2.1.0, with Compose by its image, on Kubernetes
+   with what you had, while the other Deployments are paused. The workers stay at 2.2.
+2. Wait until no document is on its way as another message than its first one, whose id a worker of 2.1 would give it:
+
+   ```sql
+   SELECT count(*) FROM documents d JOIN jobs j ON j.ref_id = d.id
+    WHERE d.send_no > 0 AND j.kind = 'send' AND j.done_at IS NULL;
+   ```
+
+3. `asp-worker`. (Where one process does everything, leave out the first step, and stop every such process of 2.2 here before
+   the first one of 2.1 starts.)
+
+As long as 2.1 runs, leave alone what has failed as such a message (`SELECT id FROM documents WHERE send_no > 0 AND state =
+'failed'`). Where an attempt had no answer its receiver may have it, and could take what `document-retry` of 2.1 sends for
+another one.
 
 ### Specifications and tax authorities: on, off and back
 

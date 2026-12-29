@@ -1197,6 +1197,22 @@ async fn the_commands_read_the_documents_by_their_indexes() {
     )
     .await;
     exec(&w.env, "ANALYZE jobs").await;
+    // Nor does a page of the API's list read all reports, for what it says of those that have failed.
+    exec(
+        &w.env,
+        "INSERT INTO tdd_attempts (document_id, attempt_no, kind, transmission_key, instance_id, xml)
+         SELECT id, 0, 'S', 'tdd', id, '\\x00' FROM documents;
+         UPDATE documents SET fta_state = 'failed' WHERE number LIKE '%2';
+         ANALYZE documents, tdd_attempts",
+    )
+    .await;
+    let page = concat!(
+        "EXPLAIN SELECT ",
+        fiscenvo_asp::view_columns!(),
+        " FROM documents WHERE client_id = md5('c1')::uuid ORDER BY created_at DESC, id DESC LIMIT 200"
+    );
+    let plan = sqlx::query_scalar::<_, String>(page).fetch_all(&db).await.unwrap().join("\n");
+    assert!(!plan.contains("Seq Scan"), "{plan}");
     let before = scans("jobs").await;
     let again = ops::cli(&st, "document-retry", &[document, "--json".into()], "operator").await.unwrap();
     assert!(again.contains("\"send\""), "{again}");

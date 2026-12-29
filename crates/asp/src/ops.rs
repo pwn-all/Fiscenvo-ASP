@@ -834,7 +834,8 @@ async fn show(st: &AppState, id: Uuid) -> Result<Value, String> {
         shown.retain(|k, _| !["seller_name", "buyer_name", "currency", "amount_due", "due_date"].contains(&k.as_str()));
     }
     shown["client"] = json!({ "id": client, "name": name });
-    // `answer`: what its receiver, or corner 5, said of it in a status message.
+    // `answer`: what its receiver, or corner 5, said of it in a status message. `refused`: nobody has kept by which
+    // access point, so by the one that was asked last, and not by one that the receiver has left.
     let mut messages: Vec<Value> = sqlx::query_scalar(concat!(
         "SELECT to_jsonb(t) FROM (
            SELECT m.message, m.transmission, coalesce(a.peer_ap, m.peer_ap) AS access_point, m.sbdh_id, coalesce(a.as4_message_id, m.as4_id) AS as4_id, ",
@@ -842,7 +843,7 @@ async fn show(st: &AppState, id: Uuid) -> Result<Value, String> {
         " AS sent, ",
         utc!("coalesce(a.accepted_at, m.received)"),
         " AS receipt, ",
-        utc!("r.refused_at"),
+        utc!("CASE WHEN row_number() OVER (PARTITION BY m.transmission ORDER BY m.n DESC, m.at DESC NULLS LAST) = 1 THEN r.refused_at END"),
         " AS refused, m.answer, ",
         utc!("m.answered"),
         " AS answered
@@ -1074,8 +1075,8 @@ async fn retry(st: &AppState, mut args: Vec<String>, json: bool, actor: &str) ->
 }
 
 /// The documents about which something was given up since then, as far back as finished jobs are kept
-/// (`RETENTION_OPERATIONAL_DAYS`), and not repeated. Of what was given up about one, what is settled, or is its client's
-/// to do, counts only if all of it is.
+/// (`RETENTION_OPERATIONAL_DAYS`), and not repeated. Of what was given up about one, what is settled, is its client's
+/// to do or has to be looked at first (another report would go out with the document) counts only if all of it is.
 async fn given_up_since(st: &AppState, since: OffsetDateTime, of: Option<&str>) -> Result<Vec<Candidate>, String> {
     sqlx::query_as(concat!(
         "SELECT id, string_agg(DISTINCT kind, ',') AS what, min(who) AS who, (array_agg(last_error ORDER BY done_at DESC))[1] AS reason,
@@ -1087,7 +1088,10 @@ async fn given_up_since(st: &AppState, since: OffsetDateTime, of: Option<&str>) 
         for_its_client!(),
         ", ",
         settled!(),
-        ") AS settled
+        ", CASE WHEN j.kind = 'send' AND d.undelivered AND d.mls_rejected AND (
+                               SELECT bool_and(a.mls_code = 'RE') FROM tdd_attempts a
+                                WHERE a.document_id = d.id AND a.report_no = d.tdd_report_no AND a.kind <> 'W')
+                             THEN 'corner 5 has refused its report: see why first, then document-retry <document-id>' END) AS settled
                    FROM ",
         all_jobs!(),
         " j CROSS JOIN LATERAL (SELECT * FROM documents WHERE id = j.ref_id LIMIT 1) d

@@ -516,6 +516,38 @@ async fn a_document_in_the_database_is_read_only_once_there_is_room_for_it() {
     }
 }
 
+/// To have a document sent again is a request without a body, and nobody reserves memory for it: neither the document
+/// nor its report is read, whatever other clients have in hand. (All on one thread, whose allocations are counted.)
+#[tokio::test]
+async fn a_document_is_sent_again_without_being_read() {
+    let env = need_db!(common::setup("rb_retry").await);
+    let ((_, key), _) = env.seller_and_buyer().await;
+    let size = 4 << 20;
+    let (code, d) = env.submit(&key, &common::large_invoice(1, size), None).await;
+    assert_eq!(code, 202, "{d}");
+    let id = d["id"].as_str().unwrap();
+    env.until("sent and reported", async || {
+        let d = env.doc(&key, id).await;
+        d["state"] == "sent" && d["fta_state"] == "accepted"
+    })
+    .await;
+    // As if its receiver had not answered, and corner 5 had taken its report back.
+    let failed = "UPDATE documents SET state = 'failed', receipt = NULL, undelivered = true, mls_rejected = true, fta_state = 'withdrawn',
+                         tdd_withdraw = tdd, tdd_withdraw_instance_id = 'w' WHERE direction = 'outbound';
+                  DELETE FROM peer_acceptances";
+    sqlx::raw_sql(failed).execute(&env.st.db).await.unwrap();
+    let large = "SELECT count(*) FROM documents WHERE direction = 'outbound'
+                    AND least(octet_length(payload), octet_length(tdd), octet_length(tdd_withdraw)) > 4000000";
+    assert_eq!(env.count(large).await, 1);
+    let _others = env.st.room(usize::MAX).unwrap();
+    let before = ALLOCATED.with(Cell::get);
+    let path = format!("/v1/documents/{id}/retry");
+    let (code, d) = env.call(&key, reqwest::Method::POST, &path, None).await;
+    let read = ALLOCATED.with(Cell::get) - before;
+    assert_eq!((code, &d["state"], &d["fta_state"]), (202, &"validated".into(), &"pending".into()), "{d}");
+    assert!(read < size as u64 / 2, "{read} bytes to queue a document again");
+}
+
 /// A large document that does not fit now comes to its turn, and then its report, however many smaller ones keep coming
 /// that do.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
