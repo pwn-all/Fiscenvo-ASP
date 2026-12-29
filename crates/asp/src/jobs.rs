@@ -3048,22 +3048,22 @@ async fn smp(st: &AppState, job: &Job, create: bool) -> Outcome {
     if let Err((retry, m)) = crate::sandbox::sml_guard(st, &st.db, participant, create).await {
         return if retry { Outcome::Retry(m) } else { Outcome::Fail(m) };
     }
-    let published = if national_smp::has(&value) {
-        // A registration that is still running would publish it again after the removal; so may one whose worker has
-        // stopped answering, until another worker has taken it over and seen that it is not wanted.
-        if !create {
-            let running: Result<bool, sqlx::Error> = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM jobs WHERE kind = 'smp_register' AND ref_id = $1 AND done_at IS NULL AND locked_until IS NOT NULL)",
-            )
-            .bind(participant)
-            .fetch_one(&st.db)
-            .await;
-            match running {
-                Ok(true) => return Outcome::Defer(Duration::from_secs(5)),
-                Ok(false) => {}
-                Err(e) => return db(e),
-            }
+    // A registration that is still running would publish it again after the removal; so may one whose worker has
+    // stopped answering, until another worker has taken it over and seen that it is not wanted.
+    if !create {
+        let running: Result<bool, sqlx::Error> = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM jobs WHERE kind = 'smp_register' AND ref_id = $1 AND done_at IS NULL AND locked_until IS NOT NULL)",
+        )
+        .bind(participant)
+        .fetch_one(&st.db)
+        .await;
+        match running {
+            Ok(true) => return Outcome::Defer(Duration::from_secs(5)),
+            Ok(false) => {}
+            Err(e) => return db(e),
         }
+    }
+    let published = if national_smp::has(&value) {
         let types = match create {
             true => national_smp::types(&st.cfg, &specifications),
             false => national_smp::all_types(&specifications),
