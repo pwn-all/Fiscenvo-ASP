@@ -1089,8 +1089,11 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
 
   Of each document it sends again what was given up since then, and nothing else: a report without its document, a document with the
   report that it needs. It names what it leaves out, and why: a document that has arrived since, that its receiver has refused, that its
-  client has cancelled, or whose report is still being taken back. Stopped in the middle, it goes on where it was when you repeat it. A
-  report that corner 5 has rejected is not among them: it needs a look first, and its own `document-retry <document-id>`.
+  client has cancelled, or whose report is still being taken back. Also one whose cancellation MyInvois did not answer before the
+  attempts ran out: nobody but its client can ask for that again, within 72 hours of the validation
+  ([API.md](API.md#malaysia-myinvois-first)). Tell it; `status` goes on naming the document. Stopped in the middle, the command goes on
+  where it was when you repeat it. A report that corner 5 has rejected is not among them: it needs a look first, and its own
+  `document-retry <document-id>`.
 
   For an overdue `fta_state = 'reported'` document awaiting a
   missing C5 MLS past `MLS_DEADLINE_MINUTES` (UAE DCTCE SA §§3.2.2/4.2.2/5.2.2/7.2.2), reconcile status with corner 5
@@ -1103,9 +1106,9 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   fiscenvo-asp document-retry --reports-unanswered --until 2026-12-28T14:05:00Z --confirm-c5-missing --yes
   ```
 
-  Ask corner 5 between the two. The second one takes what was overdue at that time and still has no answer, and leaves alone what has
-  become overdue while you asked. It sends the reports, or their withdrawals, and never a document to its buyer. Not for an Omani
-  report: the architecture forbids
+  Ask corner 5 between the two. The second one takes what was overdue at that time and still has no answer. It leaves alone what has
+  become overdue while you asked, and what has changed in any way since, which it names: both are for the next count. It sends the
+  reports, or their withdrawals, and never a document to its buyer. Not for an Omani report: the architecture forbids
   to send it again without an answer (SA 1.0.5 §5.6, §6.6), the authority has to repeat its answer. When C3 rejects an outbound document
   via MLS `RE`, or it cannot be delivered for good (its receiver has not answered for three days, or refuses the message),
   after its TDD was already submitted or dispatched, a Withdraw TDD (`TDT-006=W`; in Oman `D`) is queued automatically

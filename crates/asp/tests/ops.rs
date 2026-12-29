@@ -601,7 +601,12 @@ async fn reports_without_an_answer_go_again_once_corner_5_says_that_it_has_none(
     let unanswered =
         async |more: &[&str]| ask(&w.env, "document-retry", &[&["--reports-unanswered"], more].concat()).await;
     assert_eq!(unanswered(&[]).await, json!([]), "it has some minutes");
-    exec(&w.env, "UPDATE documents SET tdd_sent_at = now() - interval '1 hour'").await;
+    let ago = |how_long: &str| {
+        format!(
+            "UPDATE documents SET (tdd_sent_at, updated_at) = (now() - interval '{how_long}', now() - interval '{how_long}')"
+        )
+    };
+    exec(&w.env, &ago("1 hour")).await;
     // One of them is an Omani one: only the authority can repeat its answer.
     let omani = format!("UPDATE documents SET sender = '0248:1' WHERE id = '{}'", ids[1]);
     exec(&w.env, &omani).await;
@@ -621,14 +626,13 @@ async fn reports_without_an_answer_go_again_once_corner_5_says_that_it_has_none(
     // One more has become overdue while corner 5 was asked about the others.
     let third = w.submit(&invoice(3)).await;
     w.reaches(&third, "sent", "reported").await;
-    exec(&w.env, &format!("UPDATE documents SET tdd_sent_at = now() - interval '12 minutes' WHERE id = '{third}'"))
-        .await;
+    exec(&w.env, &format!("{} WHERE id = '{third}'", ago("12 minutes"))).await;
     assert_eq!(all(&unanswered(&[]).await, "documents"), ["2", "1"]);
-    let ago = |minutes| {
+    let before = |minutes| {
         let at = time::OffsetDateTime::now_utc() - time::Duration::minutes(minutes);
         at.format(&time::format_description::well_known::Rfc3339).unwrap()
     };
-    let (asked, to_come) = (ago(5), ago(-5));
+    let (asked, to_come) = (before(5), before(-5));
     for without in [&[][..], &["--until", "at noon"], &["--until", &to_come], &["--until"]] {
         let args = [&["--reports-unanswered", "--confirm-c5-missing", "--yes"], without].concat();
         let refused = say(&w.env, "document-retry", &args).await.unwrap_err();

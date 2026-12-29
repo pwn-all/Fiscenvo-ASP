@@ -406,6 +406,17 @@ macro_rules! settled {
     };
 }
 
+/// What the operator can do about a job `j` that no repeat of ours helps: a cancellation at MyInvois whose attempts ran
+/// out (`myinvois::request_cancel`). NULL: it is another job. (With an `a`, so that it comes before each of `settled!`:
+/// of several reasons to leave a document out the first by the alphabet is named.)
+macro_rules! for_its_client {
+    () => {
+        "CASE WHEN j.kind = 'clear' AND EXISTS (SELECT 1 FROM clearances c WHERE c.document_id = d.id AND c.state = 'valid'
+                                                                            AND c.cancel_reason IS NOT NULL)
+              THEN 'ask its client to request the cancellation again, within 72 hours of the validation' END"
+    };
+}
+
 /// A later job of the same kind has taken the place of `j`.
 macro_rules! repeated {
     () => {
@@ -419,7 +430,9 @@ async fn given_up(st: &AppState) -> Result<Part, String> {
         "SELECT to_jsonb(t) || jsonb_build_object('example', ids[1]) FROM (
            SELECT count(*) AS given_up, j.kind AS what, j.waits_for AS who, ",
         utc!("max(j.done_at)"),
-        " AS last, (array_agg(d.id ORDER BY j.done_at DESC) FILTER (WHERE d.id IS NOT NULL))[1:100] AS ids, j.last_error AS reason
+        " AS last, (array_agg(d.id ORDER BY j.done_at DESC) FILTER (WHERE d.id IS NOT NULL))[1:100] AS ids, concat_ws(': ', ",
+        for_its_client!(),
+        ", j.last_error) AS reason
              FROM jobs j LEFT JOIN LATERAL (SELECT * FROM documents WHERE id = j.ref_id LIMIT 1) d ON true
             WHERE j.done_at > now() - interval '7 days' AND j.last_error IS NOT NULL
               AND j.kind NOT IN ('smp_register', 'smp_delete', 'directory', 'peppol_report')
@@ -428,7 +441,7 @@ async fn given_up(st: &AppState) -> Result<Part, String> {
         " AND ",
         settled!(),
         " IS NULL AND NOT EXISTS (SELECT 1 FROM clients c WHERE c.id = j.client_id AND c.sandbox)
-            GROUP BY j.kind, j.waits_for, j.last_error ORDER BY j.kind = 'webhook', given_up DESC, last DESC) t"
+            GROUP BY 2, 3, 6 ORDER BY j.kind = 'webhook', given_up DESC, last DESC) t"
     ))
     .fetch_all(&st.db)
     .await
@@ -900,7 +913,9 @@ async fn retry(st: &AppState, mut args: Vec<String>, json: bool, actor: &str) ->
             let now: OffsetDateTime = sqlx::query_scalar(now).fetch_one(&st.db).await.map_err(text)?;
             let at = match until {
                 Some(until) => moment("--until", &until)?,
-                None if !confirmed => now,
+                // A moment ago, as `updated_at` is when a change began, and this count sees none that is still going on.
+                // shortcut: no change of a document takes 10 s, compare snapshots if one ever does.
+                None if !confirmed => now - time::Duration::seconds(10),
                 None => return Err(
                     "--confirm-c5-missing wants --until <time> here: without either this command counts what is overdue, and prints the time".into(),
                 ),
@@ -1001,16 +1016,18 @@ async fn retry(st: &AppState, mut args: Vec<String>, json: bool, actor: &str) ->
 }
 
 /// The documents about which something was given up since then, as far back as finished jobs are kept
-/// (`RETENTION_OPERATIONAL_DAYS`), and not repeated. Of what was given up about one, what is settled counts only if all
-/// of it is.
+/// (`RETENTION_OPERATIONAL_DAYS`), and not repeated. Of what was given up about one, what is settled, or is its client's
+/// to do, counts only if all of it is.
 async fn given_up_since(st: &AppState, since: OffsetDateTime, of: Option<&str>) -> Result<Vec<Candidate>, String> {
     sqlx::query_as(concat!(
         "SELECT id, string_agg(DISTINCT kind, ',') AS what, min(who) AS who, (array_agg(last_error ORDER BY done_at DESC))[1] AS reason,
                 min(settled) AS left_out
            FROM (SELECT *, bool_and(settled IS NOT NULL) OVER (PARTITION BY id) AS nothing_open
-                   FROM (SELECT d.id, j.kind, j.last_error, j.done_at, coalesce(j.waits_for, d.peer_ap, d.receiver) AS who, ",
+                   FROM (SELECT d.id, j.kind, j.last_error, j.done_at, coalesce(j.waits_for, d.peer_ap, d.receiver) AS who, coalesce(",
+        for_its_client!(),
+        ", ",
         settled!(),
-        " AS settled
+        ") AS settled
                    FROM ",
         all_jobs!(),
         " j CROSS JOIN LATERAL (SELECT * FROM documents WHERE id = j.ref_id LIMIT 1) d
@@ -1029,14 +1046,15 @@ async fn given_up_since(st: &AppState, since: OffsetDateTime, of: Option<&str>) 
 }
 
 /// The reports that corner 5 should have answered `by` then, and has not ([`overdue`]). An Omani one is never sent again
-/// without an answer.
+/// without an answer, and nobody has asked corner 5 about one that has changed since.
 async fn unanswered_reports(st: &AppState, by: OffsetDateTime) -> Result<Vec<Candidate>, String> {
     sqlx::query_as(
         "SELECT id, CASE WHEN mls_rejected THEN 'report_withdraw' ELSE 'report' END AS what,
                 coalesce(CASE WHEN mls_rejected THEN tdd_withdraw_peer_ap ELSE tdd_peer_ap END, '') AS who, NULL AS reason,
                 CASE WHEN starts_with(CASE direction WHEN 'outbound' THEN sender ELSE receiver END, '0248:')
                      THEN 'the OTA has to repeat its answer: its architecture forbids a second report without one'
-                     WHEN mls_rejected AND tdd_withdraw_receipt IS NULL THEN 'its withdrawal is still to go out' END AS left_out
+                     WHEN mls_rejected AND tdd_withdraw_receipt IS NULL THEN 'its withdrawal is still to go out'
+                     WHEN updated_at > $2 THEN 'it has changed since that time: count again, and ask about it' END AS left_out
            FROM documents
           WHERE fta_state = 'reported' AND NOT sandbox AND NOT (direction = 'outbound' AND state = 'rejected')
             AND coalesce(tdd_withdraw_sent_at, tdd_sent_at, created_at) < $2 - make_interval(secs => $1)
