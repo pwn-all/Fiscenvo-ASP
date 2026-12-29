@@ -666,8 +666,12 @@ async fn ready() -> Result<(), String> {
     let http = crate::net::client(true, crate::READY_WITHIN + std::time::Duration::from_secs(1));
     let nobody = |e| format!("no answer at {at} (OPS_ADDR): {}", crate::net::why(e));
     let answer = http.get(format!("http://{at}/readyz")).send().await.map_err(nobody)?;
-    let says = answer.text().await.map_err(nobody)?;
-    if says == "ready" { print(&says) } else { Err(says) }
+    let status = answer.status();
+    match answer.text().await.map_err(nobody)?.as_str() {
+        "ready" => print("ready"),
+        "" => Err(format!("no /readyz at {at} (OPS_ADDR): HTTP {status}")),
+        why => Err(why.into()),
+    }
 }
 
 /// FAKE_PEER_ADDR, FAKE_PEER_CERT_PATH, FAKE_PEER_KEY_PATH; optional FAKE_PEER_CONFIRM_URL and

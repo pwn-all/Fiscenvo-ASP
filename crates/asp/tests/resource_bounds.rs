@@ -728,19 +728,25 @@ async fn the_fields_of_a_refused_json_document_are_found_in_turns() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn oversized_bodies_being_drained_hold_no_request_slot_and_are_cut_off() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let env = need_db!(
         common::setup_with("rb_drain", |c| {
             c.max_concurrent_requests = 2;
+            c.max_document_bytes = 64 << 10;
             c.cluster.header_read_timeout = std::time::Duration::from_secs(1);
         })
         .await
     );
     let (_, key) = env.client("Busy", common::ALL).await;
-    // Two unauthenticated senders declare bodies over the limit and trickle them.
+    // Two unauthenticated senders declare bodies over the limit and trickle them; two clients do not declare theirs.
     let over = env.st.cfg.max_document_bytes + 1;
     let mut slow = vec![];
     for _ in 0..2 {
         slow.push(partial_post(&env.api, "/v1/documents", over, 1024).await);
+        let mut s = tokio::net::TcpStream::connect(env.api.trim_start_matches("http://")).await.unwrap();
+        s.write_all(chunked_post(&key, 2 * over).as_bytes()).await.unwrap();
+        s.write_all(&vec![b'x'; over]).await.unwrap();
+        slow.push(s);
     }
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     // Every request slot is still free for clients.
@@ -748,10 +754,20 @@ async fn oversized_bodies_being_drained_hold_no_request_slot_and_are_cut_off() {
         assert_eq!(env.get(&key, "/v1/me").await.0, 200);
     }
     // The drain lasts HEADER_READ_TIMEOUT_SECS at most: then 413 and the connection closes.
-    for s in &mut slow {
-        let status = status_within(s, std::time::Duration::from_secs(5)).await;
-        assert!(status.as_deref().is_some_and(|l| l.contains("413")), "{status:?}");
+    let declared = format!("the body is {over} bytes");
+    for (s, says) in slow.iter_mut().zip([declared.as_str(), "length limit exceeded"].into_iter().cycle()) {
+        let mut answer = vec![];
+        tokio::time::timeout(std::time::Duration::from_secs(5), s.read_to_end(&mut answer)).await.unwrap().unwrap();
+        let answer = String::from_utf8(answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 413 ") && answer.contains(says), "{answer}");
     }
+}
+
+/// The head of a request whose body does not say how long it is, and that of its only chunk.
+fn chunked_post(key: &str, size: usize) -> String {
+    format!(
+        "POST /v1/documents HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {key}\r\nContent-Type: application/xml\r\nTransfer-Encoding: chunked\r\n\r\n{size:x}\r\n"
+    )
 }
 
 /// Many HTTP/1.1 clients write all of a body before they read anything, and a proxy that cannot get rid of one says
@@ -761,14 +777,21 @@ async fn a_body_of_many_times_the_limit_is_taken_and_its_sender_can_read_the_ans
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let env = need_db!(common::setup_with("rb_drain_all", |c| c.max_document_bytes = 1 << 20).await);
     let length = 12 << 20;
-    let mut s = partial_post(&env.api, "/v1/documents", length, length).await;
-    // The connection is good for the next request too.
-    s.write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await.unwrap();
-    let mut answers = String::new();
-    s.read_to_string(&mut answers).await.unwrap();
+    let declared = partial_post(&env.api, "/v1/documents", length, length).await;
+    let (_, key) = env.client("Streams", common::ALL).await;
+    let mut chunked = tokio::net::TcpStream::connect(env.api.trim_start_matches("http://")).await.unwrap();
+    chunked.write_all(chunked_post(&key, length).as_bytes()).await.unwrap();
+    chunked.write_all(&vec![b'x'; length]).await.unwrap();
+    chunked.write_all(b"\r\n0\r\n\r\n").await.unwrap();
     let says = format!("the body is {length} bytes; at most 1048576 are accepted");
-    assert!(answers.starts_with("HTTP/1.1 413 ") && answers.contains(&says), "{answers}");
-    assert!(answers.contains("HTTP/1.1 200 ") && answers.ends_with("\r\n\r\nok"), "{answers}");
+    for (mut s, says) in [(declared, says.as_str()), (chunked, "\"error\":\"payload_too_large\"")] {
+        // The connection is good for the next request too.
+        s.write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut answers = String::new();
+        s.read_to_string(&mut answers).await.unwrap();
+        assert!(answers.starts_with("HTTP/1.1 413 ") && answers.contains(says), "{answers}");
+        assert!(answers.contains("HTTP/1.1 200 ") && answers.ends_with("\r\n\r\nok"), "{answers}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

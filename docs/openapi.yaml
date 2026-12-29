@@ -3384,9 +3384,9 @@ components:
             message: this Idempotency-Key was already used for a different document
     PayloadTooLarge:
       description: >-
-        `payload_too_large`: the body (or, for a JSON document, the UBL written from it) is over its limit. A
-        declared body up to four times the limit is read first so that the answer arrives; if it cannot be read in
-        time the answer is an empty `413` and the connection is closed. Not worth retrying.
+        `payload_too_large`: the body (or, for a JSON document, the UBL written from it) is over its limit. The body
+        is read to its end first, however long it is, so that the answer arrives; if that takes too long, the
+        connection is closed with the answer. Not worth retrying.
       headers:
         X-Request-Id:
           $ref: '#/components/headers/X-Request-Id'
@@ -3966,7 +3966,8 @@ components:
             * `receiver_unreachable`: the receiver is registered, and that entry cannot be used.
             * `refused_by_access_point`: the receiver's access point has refused the message itself, whatever is in it, for
               these `reasons`.
-            * `not_delivered`: somebody on the way to the receiver has not answered for three days.
+            * `not_delivered`: somebody on the way to the receiver has not answered for three days, or takes no message of
+              this size: `message` says who.
             * `not_validated`: MyInvois has not validated the document, for more than a week, so it was not sent.
             * `service_error`: this service could not send the document, or its report.
             * `report_refused`: the tax authority has refused the report, for these `reasons`.

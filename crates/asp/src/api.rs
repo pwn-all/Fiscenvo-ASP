@@ -1,11 +1,12 @@
 //! The client API, `/v1` (docs/API.md). JSON everywhere, UBL XML in and out for documents.
 
-use axum::body::Bytes;
+use axum::body::{Body, BodyDataStream, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures_util::StreamExt;
 use peppol::sbdh::Id;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -64,6 +65,7 @@ pub fn router(st: AppState) -> Router {
 /// a network error, for ever (and a proxy that hears the answer early hangs up on them itself). So the body is read
 /// and dropped first, however long it says it is, for at most `drain` (then the connection is closed). It runs before
 /// authentication and outside the request slots (`crate::limit`): draining holds a connection, nothing else.
+/// Whoever reads a body without a length refuses it at the limit: its rest is dropped then, before the answer.
 /// Layer: `from_fn_with_state((limit, drain), refuse_oversized)`.
 pub async fn refuse_oversized(
     axum::extract::State((limit, drain)): axum::extract::State<(usize, std::time::Duration)>,
@@ -74,32 +76,50 @@ pub async fn refuse_oversized(
         req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
     match declared {
         Some(n) if n > limit => {
-            use futures_util::StreamExt;
-            let mut body = req.into_body().into_data_stream();
-            // false: the body failed (too slow), so the connection cannot be read on either.
-            let read = async {
-                loop {
-                    match body.next().await {
-                        Some(Ok(_)) => {}
-                        Some(Err(_)) => return false,
-                        None => return true,
-                    }
-                }
-            };
-            if !tokio::time::timeout(drain, read).await.unwrap_or(false) {
-                let mut r = StatusCode::PAYLOAD_TOO_LARGE.into_response();
+            let ended = dropped(&mut req.into_body().into_data_stream(), drain).await;
+            let said = format!("the body is {n} bytes; at most {limit} are accepted");
+            let mut r = ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", said).into_response();
+            if !ended {
                 r.headers_mut().insert(header::CONNECTION, axum::http::HeaderValue::from_static("close"));
-                return r;
             }
-            ApiError::new(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "payload_too_large",
-                format!("the body is {n} bytes; at most {limit} are accepted"),
-            )
-            .into_response()
+            r
+        }
+        None if req.headers().contains_key(header::TRANSFER_ENCODING) => {
+            let (give, mut rest) = tokio::sync::oneshot::channel();
+            let within = |body: Body| {
+                futures_util::stream::unfold(Some((body.into_data_stream(), give, limit)), |state| async move {
+                    let (mut body, give, left) = state?;
+                    let piece = body.next().await?;
+                    let size = piece.as_ref().map_or(0, Bytes::len);
+                    if size <= left {
+                        return Some((piece, Some((body, give, left - size))));
+                    }
+                    let _ = give.send(body);
+                    Some((piece, None))
+                })
+            };
+            let answer = next.run(req.map(|body| Body::from_stream(within(body)))).await;
+            if let Ok(mut rest) = rest.try_recv() {
+                dropped(&mut rest, drain).await;
+            }
+            answer
         }
         _ => next.run(req).await,
     }
+}
+
+/// Reads and drops a body for at most `drain`. False: it has not come to its end (or has failed, too slow), so the
+/// connection cannot be read on either.
+async fn dropped(body: &mut BodyDataStream, drain: std::time::Duration) -> bool {
+    let read = async {
+        while let Some(piece) = body.next().await {
+            if piece.is_err() {
+                return false;
+            }
+        }
+        true
+    };
+    tokio::time::timeout(drain, read).await.unwrap_or(false)
 }
 
 async fn me(State(st): State<AppState>, c: Caller) -> ApiResult<Json<Value>> {

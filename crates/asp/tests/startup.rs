@@ -516,6 +516,9 @@ async fn whoever_asks_a_service_whether_it_is_ready_hears_why_not() {
         panic!("never {wanted:?}: {:?} {}", ask(), std::fs::read_to_string(&log).unwrap());
     };
     until((0, "ready", "")).await;
+    let another = format!("127.0.0.1:{smp}");
+    let (code, _, err) = run(&[("OPS_ADDR", another.clone())], &["ready"]);
+    assert_eq!((code, err), (1, format!("no /readyz at {another} (OPS_ADDR): HTTP 404 Not Found")));
     line.set(common::fault::Fault::Down);
     until((1, "", "database unavailable")).await;
     // Whoever looks a participant up meanwhile sends no AS4 message.
