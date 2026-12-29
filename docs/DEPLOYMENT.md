@@ -211,7 +211,8 @@ process of 2.1 before the first one of 2.2 starts.
 reference of 2.2, as the answers of 2.1 lack the new fields. Nobody runs `document-retry` of 2.2 any more either:
 
 1. `asp-api`, then `asp-ap` and `asp-smp`: on hosts with these programs of 2.1.0, with Compose by its image, on Kubernetes
-   with what you had, while the other Deployments are paused. The workers stay at 2.2.
+   with what you had, once the Job `asp-migrate` is deleted as above, and while the other Deployments are paused. The workers stay
+   at 2.2.
 2. Wait until no document is on its way as another message than its first one, whose id a worker of 2.1 would give it:
 
    ```sql

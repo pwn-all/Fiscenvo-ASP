@@ -226,6 +226,8 @@ async fn iras_gets_the_envelope_the_receiver_signed_for() {
     let failure = &d["failure"];
     assert_eq!((&failure["code"], &failure["repair"]), (&json!("report_refused"), &Value::Null), "{failure}");
     assert!(failure["reasons"][0]["text"].as_str().unwrap().contains("IRASC5-008"), "{failure}");
+    let (code, e) = w.env.call(&w.key, M::POST, &format!("/v1/documents/{id}/retry"), None).await;
+    assert!(code == 409 && e["message"].as_str().unwrap().contains("corrected at IRAS itself"), "{code} {e}");
 
     // Its answer was lost, and then it gave the document up or refused it: nothing that a repeat could change.
     for (n, status, fta, says) in [

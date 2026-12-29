@@ -24,7 +24,7 @@ const SQL: &[&str] = &[
     "' OR 1=1 --",
     "'; DROP TABLE documents; --",
     "\"; DROP TABLE participants; --",
-    "1; SELECT pg_sleep(3) --",
+    "1; SELECT pg_sleep(30) --",
     "' UNION SELECT id, hash, scopes FROM api_keys --",
     "$$; DELETE FROM clients; $$",
     "\\'; TRUNCATE jobs; --",
@@ -82,7 +82,7 @@ async fn sql_in_query_parameters_is_plain_data() {
         for (from, to) in [(*p, "2026-01-01"), ("2026-01-01", *p)] {
             assert_eq!(get_q(&env, &kb, "/v1/archive/export", &[("from", from), ("to", to)]).await.0, 400);
         }
-        assert!(started.elapsed() < Duration::from_secs(3), "{p}: an injected pg_sleep would show here");
+        assert!(started.elapsed() < Duration::from_secs(30), "{p}: an injected pg_sleep would show here");
     }
     tables_intact(&env).await;
     assert_eq!(env.get(&ka, &format!("/v1/documents/{a_doc}")).await.0, 200);
@@ -1134,7 +1134,7 @@ async fn sql_in_partner_inputs_is_plain_data_and_stays_in_its_partner() {
         assert_eq!(env.pcall(&pa, M::POST, &path, json!({ "identifier": p, "name": "x" })).await.0, 400);
         let body = json!({ "identifier": format!("0235:10000002{i:02}"), "name": p, "evidence": { "note": p } });
         assert_eq!(env.pcall(&pa, M::POST, &path, body).await.0, 201);
-        assert!(started.elapsed() < Duration::from_secs(3), "{p}: an injected pg_sleep would show here");
+        assert!(started.elapsed() < Duration::from_secs(30), "{p}: an injected pg_sleep would show here");
     }
     // The operator's commands take the same strings as plain data.
     let pid = op(&env, "partner-create", &[SQL[2]]).await;

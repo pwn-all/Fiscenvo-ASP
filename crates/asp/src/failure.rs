@@ -366,6 +366,9 @@ impl Row {
                 "its receiver has refused it, and its number stays taken: issue a credit note, or another document",
             ),
             (Code::Cancelled, _) => Some("it was cancelled"),
+            (Code::ReportRefused, None) => {
+                Some("IRAS has refused it: that is corrected at IRAS itself, from the seller's accounts")
+            }
             (Code::ReportRefused, _) => Some(REPORT_REFUSED),
             (_, None) => Some("it was cancelled at the tax authority"),
             _ => self.needs_a_look(),

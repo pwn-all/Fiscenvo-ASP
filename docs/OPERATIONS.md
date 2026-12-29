@@ -925,7 +925,7 @@ was written, or not that old by the clock of the service.
 * JSON submissions (docs/JSON-INVOICES.md) need nothing to configure: they become documents of the specification that they
   name, of those that this service exchanges (PINT AE when they name none). They cost CPU in the API: reading the JSON
   and writing its UBL (bounded by `MAX_DOCUMENT_BYTES` and `REQUEST_TIMEOUT_SECS`, off the async runtime), and for a
-  document the rules refuse, up to 120 validations of cut-down copies to name the field (only for bodies up to
+  document that the rules refuse or warn about, up to 120 validations of cut-down copies to name the field (only for bodies up to
   512 KiB, and with official rules within a bound of work, a few seconds at most). `asp_validate_seconds` and the API's
   CPU show it; refused JSON documents count in `asp_documents_rejected_total` only when their UBL was stored, as for XML.
 * Logs are JSON on stderr with the `trace_id` and `span_id` of the request or job; they never contain document
