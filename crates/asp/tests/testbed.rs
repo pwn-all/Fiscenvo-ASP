@@ -334,9 +334,9 @@ async fn what_is_too_large_is_not_read_to_its_end() {
     let send =
         async |file: &str| cli::command(&env.st, "testbed-send", &[path(file), path("evidence")]).await.unwrap_err();
     for (name, begins) in [("envelope.xml", "<"), ("files.zip", "PK")] {
-        // (Sparse: it takes no room.)
+        // (Sparse: it takes no room. Nobody could read a terabyte.)
         std::fs::write(path(name), begins).unwrap();
-        std::fs::File::options().write(true).open(path(name)).unwrap().set_len(MOST + 1).unwrap();
+        std::fs::File::options().write(true).open(path(name)).unwrap().set_len(1 << 40).unwrap();
         let refused = send(name).await;
         assert_eq!(refused, format!("{}: larger than {MOST} bytes", path(name)));
     }

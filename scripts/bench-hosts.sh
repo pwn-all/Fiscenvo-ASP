@@ -62,7 +62,7 @@ netem() {
 echo "== database host ($DB_CPUS CPUs) and corner 5" >&2
 dkdb run -d --name "$P-db" "${NET[@]}" --cpus "$DB_CPUS" -m 2g -e POSTGRES_USER=asp -e POSTGRES_PASSWORD="$PW" \
   -e POSTGRES_DB=asp public.ecr.aws/docker/library/postgres:18-alpine -c max_connections=400 >/dev/null
-until dkdb exec "$P-db" pg_isready -U asp -d asp >/dev/null 2>&1; do sleep 1; done
+until dkdb exec "$P-db" pg_isready -h 127.0.0.1 -U asp -d asp >/dev/null 2>&1; do sleep 1; done
 netem "$P-db"
 # The cluster environment of scripts/dev-setup.sh, with this topology's addresses; documents in the database.
 # Owner-only from the start, under an unpredictable name: it holds the database password and the keys.

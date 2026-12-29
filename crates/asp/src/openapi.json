@@ -1512,7 +1512,7 @@
             ]
           },
           "delay": {
-            "description": "`GET /v1/documents/{id}` only: a document that has no receipt from its receiver's access point ten minutes after its sending began, as long as that lasts; the client was told with the event `delayed`. Nothing is asked of the client: the document is tried for three days, then it is `failed`.",
+            "description": "In `GET /v1/documents/{id}`, and in the answer to a submission that is repeated, not in the list: a document that has no receipt from its receiver's access point ten minutes after its sending began, as long as that lasts; the client was told with the event `delayed`. Nothing is asked of the client: the document is tried for three days, then it is `failed`.",
             "properties": {
               "next_attempt_at": {
                 "description": "At the latest then; `null` while an attempt is under way.",
@@ -1707,7 +1707,7 @@
             ]
           },
           "event": {
-            "description": "The new state (`received`, `validated`, `rejected`, `sent`, `delivered`, `failed`), `fta_` and the new `fta_state` (`fta_reported`, `fta_accepted`, `fta_rejected`, `fta_failed`, `fta_pending`, `fta_not_required`, `fta_withdrawn`), `fta_withdraw_reported` (corner 5 was asked to take the report back), `delayed` (not delivered ten minutes after its sending began: the detail says why, and when it is tried next; once, without a change of state), or `note` (a detail without a change of state).",
+            "description": "The new state (`received`, `validated`, `rejected`, `sent`, `delivered`, `failed`), `fta_` and the new `fta_state` (`fta_reported`, `fta_accepted`, `fta_rejected`, `fta_failed`, `fta_pending`, `fta_not_required`, `fta_withdrawn`), `fta_withdraw_reported` (corner 5 was asked to take the report back), `delayed` (not delivered ten minutes after its sending began: the detail says why, and when it is tried next; once for each sending, without a change of state), or `note` (a detail without a change of state).",
             "type": "string"
           }
         },
@@ -6314,7 +6314,7 @@
     },
     "/v1/participants/{id}": {
       "delete": {
-        "description": "New submissions stop at once (documents accepted before are still sent), and receiving too, unless a national SMP publishes the participant (Malaysia, Oman, Singapore, Slovakia): that one receives until the network no longer finds it here. In Singapore nothing is submitted to IRAS for it any more: wait until the `fta_state` of none of its sales is `pending`. A registered participant is deregistered from the SML or the national SMP (`202`; its `status` goes `deleting`, then `deleted`, or `delete_failed`), and taken out of the Peppol Directory. A claim never verified, or a sandbox participant, is removed at once (`204`).",
+        "description": "New submissions stop at once (documents accepted before are still sent), and receiving too, unless a national SMP publishes the participant (Malaysia, Oman, Singapore, Slovakia): that one receives until the network no longer finds it here. In Singapore its last sales go to IRAS first. A registered participant is deregistered from the SML or the national SMP (`202`; its `status` goes `deleting`, then `deleted`, or `delete_failed`), and taken out of the Peppol Directory. A claim never verified, or a sandbox participant, is removed at once (`204`).",
         "operationId": "deleteParticipant",
         "parameters": [
           {
@@ -7316,7 +7316,7 @@
     },
     "/v1/partner/clients/{id}/participants/{participant_id}": {
       "delete": {
-        "description": "As `DELETE /v1/participants/{id}` by the client itself, also while it is suspended: `202` when it is being deregistered (its `status` goes `deleting`, then `deleted`, or `delete_failed`), `204` when it was never published. In Singapore nothing is submitted to IRAS for it any more: have the client wait until the `fta_state` of none of its sales is `pending`.",
+        "description": "As `DELETE /v1/participants/{id}` by the client itself, also while it is suspended: `202` when it is being deregistered (its `status` goes `deleting`, then `deleted`, or `delete_failed`), `204` when it was never published.",
         "operationId": "deleteClientParticipant",
         "parameters": [
           {

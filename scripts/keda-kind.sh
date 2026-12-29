@@ -70,7 +70,7 @@ spec:
             - { name: POSTGRES_USER, value: asp }
             - { name: POSTGRES_DB, value: asp }
             - { name: POSTGRES_PASSWORD, valueFrom: { secretKeyRef: { name: pg, key: password } } }
-          readinessProbe: { exec: { command: ["pg_isready", "-U", "asp", "-d", "asp"] }, periodSeconds: 2 }
+          readinessProbe: { exec: { command: ["pg_isready", "-h", "127.0.0.1", "-U", "asp", "-d", "asp"] }, periodSeconds: 2 }
 ---
 apiVersion: v1
 kind: Service

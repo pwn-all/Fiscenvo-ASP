@@ -1190,43 +1190,52 @@ async fn archive_exports_hold_no_database_connection_while_the_client_reads_and_
         fiscenvo_asp::server::Limits { header_read_timeout: std::time::Duration::from_secs(60), ..common::limits() };
     common::serve_with(l, fiscenvo_asp::api_app(st.clone()), patient, st.metrics.clone());
     let day = |d: i64| (time::OffsetDateTime::now_utc() + time::Duration::days(d)).date().to_string();
-    let path = format!("/v1/archive/export?from={}&to={}", day(-1), day(1));
-    // Two exports whose client never reads.
-    let mut stalled = vec![];
-    for _ in 0..2 {
-        let sock = tokio::net::TcpSocket::new_v4().unwrap();
-        sock.set_recv_buffer_size(4096).unwrap();
-        let mut s = sock.connect(api.trim_start_matches("http://").parse().unwrap()).await.unwrap();
-        let head = format!("GET {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {ka}\r\n\r\n");
-        s.write_all(head.as_bytes()).await.unwrap();
-        stalled.push(s);
-    }
-    // Once both have filled what the client side can buffer, they wait for it (for a second here) holding no connection, nor
-    // room that others need for their documents.
-    let (mut held, mut waited) = ((usize::MAX, usize::MAX), 0);
-    for _ in 0..120 {
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        let room = st.cfg.documents_in_hand() - st.room.available_permits();
-        held = (pool.size() as usize - pool.num_idle(), room);
-        waited = if held == (0, 0) { waited + 1 } else { 0 };
-        if waited == 4 {
-            break;
+    // One of them, of 8 MB, is the only document of its day: its export has nothing more to read once it is on its way.
+    let large = env.st.vault.seal("doc:00000000-0000-0000-0000-000000000001:payload", &vec![b'x'; 8 << 20]);
+    let alone =
+        "UPDATE documents SET id = '00000000-0000-0000-0000-000000000001', payload = $1, envelope_bytes = 8 << 20,
+                        created_at = now() - interval '10 days'
+                  WHERE id = (SELECT id FROM documents WHERE id <> $2 LIMIT 1)";
+    sqlx::query(alone).bind(large).bind(src).execute(&env.st.db).await.unwrap();
+    for (from, to) in [(-1, 1), (-11, -8)] {
+        let path = format!("/v1/archive/export?from={}&to={}", day(from), day(to));
+        // Two exports whose client never reads.
+        let mut stalled = vec![];
+        for _ in 0..2 {
+            let sock = tokio::net::TcpSocket::new_v4().unwrap();
+            sock.set_recv_buffer_size(4096).unwrap();
+            let mut s = sock.connect(api.trim_start_matches("http://").parse().unwrap()).await.unwrap();
+            let head = format!("GET {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {ka}\r\n\r\n");
+            s.write_all(head.as_bytes()).await.unwrap();
+            stalled.push(s);
         }
+        // Once both have filled what the client side can buffer, they wait for it (for a second here) holding no
+        // connection, nor room that others need for their documents.
+        let (mut held, mut waited) = ((usize::MAX, usize::MAX), 0);
+        for _ in 0..120 {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            let room = st.cfg.documents_in_hand() - st.room.available_permits();
+            held = (pool.size() as usize - pool.num_idle(), room);
+            waited = if held == (0, 0) { waited + 1 } else { 0 };
+            if waited == 4 {
+                break;
+            }
+        }
+        assert_eq!((held, waited), ((0, 0), 4), "connections and bytes held while exports wait for their client");
+        // A third export of this account waits for one to end; the account and the others keep working.
+        let third = env.http.get(format!("{api}{path}")).bearer_auth(&ka).send().await.unwrap();
+        assert_eq!(third.status().as_u16(), 429, "from day {from}");
+        for k in [&ka, &kb, &ka, &kb] {
+            let code = env.http.get(format!("{api}/v1/me")).bearer_auth(k).send().await.unwrap().status();
+            assert_eq!(code.as_u16(), 200);
+        }
+        // When the readers go away the exports end and give their slots back.
+        drop(stalled);
+        env.until("export slots given back", async || {
+            env.count("SELECT count(*) FROM quota_slots WHERE key LIKE 'export:%' AND expires_at > now()").await == 0
+        })
+        .await;
     }
-    assert_eq!((held, waited), ((0, 0), 4), "connections and bytes held while exports wait for their client");
-    // A third export of this account waits for one to end; the account and the others keep working.
-    let third = env.http.get(format!("{api}{path}")).bearer_auth(&ka).send().await.unwrap();
-    assert_eq!(third.status().as_u16(), 429);
-    for k in [&ka, &kb, &ka, &kb] {
-        let code = env.http.get(format!("{api}/v1/me")).bearer_auth(k).send().await.unwrap().status();
-        assert_eq!(code.as_u16(), 200);
-    }
-    // When the readers go away the exports end and give their slots back.
-    drop(stalled);
-    env.until("export slots given back", async || {
-        env.count("SELECT count(*) FROM quota_slots WHERE key LIKE 'export:%' AND expires_at > now()").await == 0
-    })
-    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

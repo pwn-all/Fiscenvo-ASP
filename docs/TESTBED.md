@@ -267,4 +267,4 @@ The log of the case at the Testbed says what it missed. On your side:
 | A reception case fails and the log has no line of it | The way in: DNS, firewall, the terminator's route to `AP_ADDR`. `413` in the terminator's log is its limit for bodies |
 | `AS4 message refused` with `PEPPOL:NOT_SERVICED` | The enrolled participant is not `registered` here, or not with `bis-billing-3`; or the document is neither an invoice nor a credit note, which is all that this service takes |
 | `AS4 message refused` with `EBMS:0303` | The document is larger than `MAX_DOCUMENT_BYTES` |
-| The Testbed gets HTTP 503 | Neither OCSP nor the CRL answers `asp-ap`: nothing is taken from a signer whose certificate it cannot check |
+| The Testbed gets HTTP 503 | The log of `asp-ap` says why (`AS4 message not processed now`, `what`). Mostly neither OCSP nor the CRL answers it, and nothing is taken from a signer whose certificate it cannot check. Without such a line too many large files came at once: one after the other they are taken |

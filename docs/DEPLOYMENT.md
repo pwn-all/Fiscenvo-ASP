@@ -62,10 +62,11 @@ strictly before rolling `asp-ap` ([RELEASES.md](RELEASES.md), [OPERATIONS.md](OP
 The workers go first, and back last. A node of 2.1 takes what a worker of 2.0 cannot do: an invoice of more than 500 000
 XML nodes (some 7 MB of lines), from a client or from another access point, and a receiver that is found through its
 SMP's redirect. At a worker of 2.0 the report of the one and the sending of the other fail for good, whichever node has
-taken them (`fiscenvo-asp document-retry <id>` repeats them later). So the order is: `migrate`, `end-users-deadline`,
-every `asp-worker`, and once no worker of 2.0 is left `asp-ap`, `asp-smp` and `asp-api`. `asp` is the function for your
-deployment from [Operator commands](OPERATIONS.md#operator-commands), with your name in `OPERATOR`; the day is explained
-in [Who your end users are](OPERATIONS.md#who-your-end-users-are).
+taken them (`fiscenvo-asp document-retry <id>` repeats them later). And an access point of 2.0 refuses for good what is
+larger than its `MAX_DOCUMENT_BYTES`, also when the new API has taken it for another client of yours. So the order is:
+`migrate`, `end-users-deadline`, every `asp-worker`, once no worker of 2.0 is left `asp-ap` and `asp-smp`, and `asp-api`
+last. `asp` is the function for your deployment from [Operator commands](OPERATIONS.md#operator-commands), with your name in
+`OPERATOR`; the day is explained in [Who your end users are](OPERATIONS.md#who-your-end-users-are).
 
 **On hosts**, as root in the unpacked archive of 2.1. With scaled services the operator's commands have an account of
 their own from now on, with the settings and files of `asp-api` and the SMP's certificate (for Oman there is
@@ -75,9 +76,11 @@ their own from now on, with the settings and files of `asp-api` and the SMP's ce
 E=/etc/fiscenvo-asp
 useradd --system --no-create-home --shell /usr/sbin/nologin asp-cli
 install -d -o root -g asp-cli -m 0750 $E/secrets/cli
-install -o root -g asp-cli -m 0440 -t $E/secrets/cli $E/secrets/api/* $E/secrets/worker/smp.{pem,key}
-{ sed 's#/secrets/api/#/secrets/cli/#' $E/api.env; printf '\nSMP_%s_PATH=%s' CERT $E/secrets/cli/smp.pem KEY $E/secrets/cli/smp.key; echo; } |
-  install -o asp-cli -g asp-cli -m 0600 /dev/stdin $E/cli.env
+install -o root -g asp-cli -m 0440 -t $E/secrets/cli $E/secrets/api/*
+sed 's#/secrets/api/#/secrets/cli/#' $E/api.env | install -o asp-cli -g asp-cli -m 0600 /dev/stdin $E/cli.env
+# only where you run an SMP of your own:
+install -o root -g asp-cli -m 0440 -t $E/secrets/cli $E/secrets/worker/smp.{pem,key}
+printf '\nSMP_%s_PATH=%s' CERT $E/secrets/cli/smp.pem KEY $E/secrets/cli/smp.key >> $E/cli.env; echo >> $E/cli.env
 ```
 
 Then, with the function `asp` for scaled services:
@@ -87,13 +90,14 @@ install -m 0755 fiscenvo-asp asp-api asp-ap asp-smp asp-worker /usr/local/bin/  
 systemd-run --pipe --wait -p User=asp-worker -p Group=asp-worker -p EnvironmentFile=/etc/fiscenvo-asp/asp.env \
   -p EnvironmentFile=/etc/fiscenvo-asp/migrate.env /usr/local/bin/fiscenvo-asp migrate
 asp end-users-deadline 2027-06-30
-systemctl restart asp-worker                 # on every host that has one, and only then:
-systemctl restart asp-ap asp-smp asp-api     # on one host after the other
+systemctl restart asp-worker                 # on every host that has one, and only then,
+systemctl restart asp-ap asp-smp             # on one host after the other, and at last,
+systemctl restart asp-api                    # on one host after the other
 ```
 
 `migrate.env` has the database's own address where the services go through PgBouncer
 ([INSTALL.md](INSTALL.md#6-run-database-migrations); there also `migrate` for the all-in-one process). An all-in-one
-process is a worker too: `systemctl restart fiscenvo-asp` in place of the last two lines, and where several run, stop
+process is a worker too: `systemctl restart fiscenvo-asp` in place of the last three lines, and where several run, stop
 all of them before the first starts again.
 
 **With Compose**, once `docker-compose.yml` and `deploy/peppol.env` are those of 2.1, as root and with the variables
@@ -103,7 +107,8 @@ the way back needs it. The operator's commands have secrets of their own from no
 ```sh
 S=$ASP_SECRETS_DIR
 install -d -o root -g 65532 -m 0750 "$S/cli"
-install -o root -g 65532 -m 0440 -t "$S/cli" "$S"/api/* "$S"/worker/smp.{pem,key}
+install -o root -g 65532 -m 0440 -t "$S/cli" "$S"/api/*
+install -o root -g 65532 -m 0440 -t "$S/cli" "$S"/worker/smp.{pem,key}   # where you run an SMP of your own
 install -m 0600 "$S/api.env" "$S/cli.env"
 ```
 
@@ -118,7 +123,8 @@ docker compose --profile prod up -d
 ```
 
 **On Kubernetes** `kubectl apply -k` alone would roll everything at once, so it finds the Deployments paused (`finished`
-is the function [here](OPERATIONS.md#on-kubernetes)):
+is the function [here](OPERATIONS.md#on-kubernetes)). A pod of 2.0 that starts between the `apply` and its turn has the new limits
+with its old memory: choose an hour without many large documents.
 
 ```sh
 k() { kubectl -n fiscenvo-asp "$@"; }
@@ -128,12 +134,13 @@ kubectl apply -k deploy/k8s                                 # or your overlay
 k wait --for=condition=complete --timeout=30m job/asp-migrate
 asp end-users-deadline 2027-06-30
 k rollout resume deployment/asp-worker && finished asp-worker
-k rollout resume deployment/asp-ap deployment/asp-smp deployment/asp-api && finished asp-ap asp-smp asp-api
+k rollout resume deployment/asp-ap deployment/asp-smp && finished asp-ap asp-smp
+k rollout resume deployment/asp-api && finished asp-api
 ```
 
 **Clients and partners** may send `end_user` and `directory` with a participant once every `asp-api` runs 2.1: one of
-2.0 takes the claim, answers `201` and drops both. What nodes of 2.0 write into the audit log until the last of them is
-gone is named by `audit-verify` an hour later, when it is sealed
+2.0 takes a client's claim, answers `201` and drops both, and refuses a partner's (`422`). What nodes of 2.0 write into the
+audit log until the last of them is gone is named by `audit-verify` an hour later, when it is sealed
 ([OPERATIONS.md](OPERATIONS.md#see-whether-somebody-has-touched-it)).
 
 **Back to 2.0** it is the other way round, and clients stop sending the two fields first:
@@ -151,20 +158,30 @@ gone is named by `audit-verify` an hour later, when it is sealed
      ```
 
    * Kubernetes: `k rollout pause deployment/asp-worker`, delete the Job as above, apply what you had with 2.0.1 (with its
-     `config.yaml`, which has none of the new limits), `finished asp-api asp-ap asp-smp`.
+     `config.yaml`, which has none of the new limits), then once more `kubectl apply -f deploy/k8s/network-policies.yaml` of
+     2.1, without which the operator's commands reach nothing outside, and `finished asp-api asp-ap asp-smp`.
 
    A worker that runs keeps the settings that it was started with. One that starts now, on a host or on Kubernetes, has
    the old limits: it takes the large documents that are left one at a time.
 2. Wait until the workers are through with what was there by then: `SELECT kind, count(*) FROM jobs WHERE done_at IS
    NULL AND created_at < '<the end of step 1>' GROUP BY kind`. What only waits for a receiver that does not answer may
-   stay, but for the two cases above. An open `directory` job may be a deletion: until it is through, the name of a
-   company that has left is public.
+   stay, but for the two cases above, and where there are many large documents: a worker of 2.0.1 opens up to 32 of them at
+   once (and with `BLOB_STORE=db`, to delete them, up to 500 that expire), so start it with `WORKER_CONCURRENCY=2` until they
+   are through. An open `directory` job may be a deletion: until it is through, the name of a company that has left is public.
 3. `asp-worker` and what else there is: with the programs of 2.0.1; with Compose by the command above, without
    `--no-deps` and the three names; on Kubernetes `k rollout resume deployment/asp-worker`. Workers of 2.0 leave `delay`
    and `directory` jobs alone, and one that is open counts as work that nobody takes (`asp_jobs_oldest_ready_seconds`,
    the autoscaler), so end them: `UPDATE jobs SET done_at = now() WHERE kind IN ('delay', 'directory') AND done_at IS
    NULL`. What the Peppol Directory has not heard is not forgotten with them, nor what 2.0 changes without telling it:
    at the next upgrade `fiscenvo-asp status` names it, and `directory-retry` tells it.
+
+As long as everything runs 2.0.1:
+
+* A document that only 2.1 takes is kept, but one larger than the old `MAX_BODY_BYTES_IN_FLIGHT` (64 MiB, if you had not set it)
+  cannot be read (`GET /v1/documents/{id}/xml` is answered `503`), and of one with more than 500 000 XML nodes no report can be
+  corrected or withdrawn, should its client cancel it: that fails, and `document-retry` sends it once you are at 2.1 again.
+* Move no participant that is in the Peppol Directory to another provider: 2.0.1 does not take its entry out, and nobody may do that
+  any more once the next provider has the company.
 
 ### Specifications and tax authorities: on, off and back
 
@@ -262,7 +279,9 @@ a quarter of its size): other jobs of the worker come back some seconds later, a
 next room that there is, so that smaller ones do not pass it over for ever. Received messages wait before they are unpacked, and
 whoever sends, submits or reads one too many gets `503` with `Retry-After`. Documents up to 64 KiB do not count and go on meanwhile.
 Those that release 2.0 has stored, or still stores while you upgrade, count like the others. What an eDelivery partner sends
-uncompressed is read whole to check its signature: it waits before that, and counts as twenty times its size.
+uncompressed is read whole to check its signature: it waits before that, and counts as twenty times its size. What came compressed
+counts as its bytes only, although an invoice of nothing but lines takes some 160 MB for 10 MB while it is read, and each processor may
+have one of them in hand: on a host with more than eight give `asp-ap` 200 MB more for each, or fewer processors (`CPUQuota`, `--cpus`).
 Measured with the release binaries and invoices that carry a scan, in an object store and in the database (`BLOB_STORE`; the larger
 figure), the most memory that a process had:
 
@@ -279,7 +298,7 @@ figure), the most memory that a process had:
 
 Before there was this bound, eight of 100 MB ended a worker of 2 GiB, and eight that were 1 MB on their way an access point. With
 other settings give `asp-ap` and `asp-worker` about ten times `MAX_BODY_BYTES_IN_FLIGHT` and `asp-api` fifteen times; with the defaults
-1 GiB is enough for each. An archive export has up to two documents more in memory for as long as it runs, and a client may run two:
+1 GiB is enough for each. An archive export has one document more in memory for as long as it runs, and a client may run two:
 where many export documents of that size at once, `asp-api` needs more. More replicas take more documents at once, and one process for
 everything needs the sum. A host with less memory is better off with the defaults: a larger document is
 refused then, with `413` or `EBMS:0303`.

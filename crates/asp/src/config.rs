@@ -1361,6 +1361,8 @@ mod tests {
                 assert!(gib << 30 >= takes, "{name}: memory for its documents (docs/DEPLOYMENT.md)");
             }
             let block = compose.split(&format!("\n  prod-{name}:\n")).nth(1).unwrap().split("\n\n").next().unwrap();
+            assert!(own.contains("configMapRef: { name: asp-config }"), "{name}: its settings in Kubernetes");
+            assert!(block.contains("deploy/peppol.env"), "{name}: its settings in Compose");
             for files in [[own, k8s.clone()], [block.to_string(), read("deploy/peppol.env")]] {
                 let mut m = base();
                 m.insert("SMP_ADDR", "0.0.0.0:8082".into());

@@ -38,7 +38,7 @@ docker run -d --name "$S3" --cpus 1 --memory 512m -v "$VOL:/data" \
 docker run -d --name "$LINE" -v "$DISK:/disk" --cap-add NET_ADMIN --add-host=host.docker.internal:host-gateway alpine:3 sleep infinity >/dev/null
 docker run -d --name "$RELAY" --network host alpine:3 sleep infinity >/dev/null
 docker exec "$LINE" apk add -q --no-cache iproute2-tc socat && docker exec "$RELAY" apk add -q --no-cache socat
-until docker exec "$PG" pg_isready -U asp -d asp_test_chaos_docker >/dev/null 2>&1; do sleep 1; done
+until docker exec "$PG" pg_isready -h 127.0.0.1 -U asp -d asp_test_chaos_docker >/dev/null 2>&1; do sleep 1; done
 until docker exec "$SMALL" pg_isready -h 127.0.0.1 -U asp -d asp_test_chaos_small >/dev/null 2>&1; do sleep 1; done
 until curl -fsS "http://127.0.0.1:$S3PORT/minio/health/live" >/dev/null 2>&1; do sleep 1; done
 export DATABASE_URL_TEST="postgres://asp:$PW@127.0.0.1:$PGPORT/asp_test_chaos_docker"

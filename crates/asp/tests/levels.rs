@@ -258,8 +258,27 @@ async fn only_what_a_level_is_about_counts_and_its_share_is_not_rounded_up() {
     // Corner 5 answered a report whose receipt was lost: it had it then, not when a repeat brought the receipt.
     let reported = "sender = '0235:1001234567', fta_state = 'accepted', tdd_instance_id = 'x', tdd_sent_at = created_at + interval '1 hour'";
     let id = s.add(1, "outbound", now, reported).await[0];
-    s.attempt(id, "sent_at = created_at + interval '1 hour', mls_at = created_at + interval '1 minute'").await;
+    let clock = "as4_timestamp = created_at, envelope_bytes = 1000";
+    let answered =
+        format!("{clock}, sent_at = created_at + interval '1 hour', mls_at = created_at + interval '1 minute'");
+    s.attempt(id, &answered).await;
     assert_eq!(level(&measured(&s.db, &month).await, "ae-report"), Some((1, 1, Some(true))));
+    // One that was late, whose document was sent again and cancelled before the next report went out: it was late.
+    let cancelled = "sender = '0235:1001234567', fta_state = 'not_required', state = 'failed', tdd_attempt = 2";
+    let id = s.add(1, "outbound", now, cancelled).await[0];
+    s.attempt(id, &format!("{clock}, peer_ap = 'POP000773', sent_at = created_at + interval '16 minutes'")).await;
+    let report = measured(&s.db, &month).await;
+    assert_eq!(level(&report, "ae-report"), Some((2, 1, Some(false))), "{report:#}");
+    assert_eq!(of(&report, "ae-report").unwrap()["breaches"][0]["access_point"], "POP000773", "{report:#}");
+    assert_eq!(report["documents_not_measured"], 5, "{report:#}");
+    // A worker of the older release has sent a report that this one had stored: nobody knows when. (The other receipt
+    // was lost.)
+    for (n, answered) in [(6, "sent_at = created_at, "), (7, "")] {
+        let id =
+            s.add(1, "outbound", now, "fta_state = 'accepted', tdd_instance_id = 'x', report_only = true").await[0];
+        s.attempt(id, &format!("{answered}mls_at = created_at + interval '1 hour'")).await;
+        assert_eq!(measured(&s.db, &month).await["documents_not_measured"], n);
+    }
 }
 
 /// "Payload Size is measured per PNP Rule PT-1" (guideline on MLS 1.0.0, 7.1), of the envelope that the status message
@@ -646,6 +665,7 @@ async fn an_answer_counts_from_the_first_transmission_until_the_operator_sends_a
         &f.direct,
         &format!(
             "UPDATE documents SET created_at = created_at {earlier};
+             UPDATE jobs SET created_at = created_at {earlier};
              UPDATE documents SET as4_timestamp = as4_timestamp {earlier} WHERE id = '{id}';
              UPDATE tdd_attempts SET as4_timestamp = as4_timestamp {earlier} WHERE {of_it}"
         ),
@@ -690,10 +710,13 @@ async fn an_answer_counts_from_the_first_transmission_until_the_operator_sends_a
     reaches(&undelivered, "failed", "withdrawn").await;
     f.peer.set(Fault::None);
     // Three days later the operator sends both again.
-    let days = "SET as4_timestamp = as4_timestamp - interval '3 days'";
+    let days = "SET as4_timestamp = now() - interval '3 days'";
     exec(&f.direct, &format!("UPDATE documents {days}; UPDATE tdd_attempts {days}")).await;
     for id in [&refused, &undelivered] {
         fiscenvo_asp::cli::command(&env.st, "document-retry", std::slice::from_ref(id)).await.unwrap();
+        // (Its client may hear of a delay before it goes out: `delay`.)
+        let told = "UPDATE documents SET delayed_at = now(), send_tried_at = now() WHERE id =";
+        exec(&f.direct, &format!("{told} '{id}'")).await;
         reaches(id, "sent", "accepted").await;
     }
     let anew = "SELECT count(*) FROM documents d JOIN tdd_attempts a ON a.instance_id = d.tdd_instance_id
@@ -701,6 +724,30 @@ async fn an_answer_counts_from_the_first_transmission_until_the_operator_sends_a
                    AND (d.id::text = $1 OR d.id::text = $2 AND d.as4_timestamp > now() - interval '1 hour')";
     let anew: i64 = sqlx::query_scalar(anew).bind(&refused).bind(&undelivered).fetch_one(&f.direct).await.unwrap();
     assert_eq!(anew, 2);
+
+    // Another one had arrived all the same, and its receiver says so when it is about to go out again: after three days,
+    // whatever goes out later.
+    f.peer.set(Fault::Down);
+    let confirmed = submitted(&env, &a, 4).await;
+    reaches(&confirmed, "validated", "accepted").await;
+    let last = "UPDATE jobs SET max_attempts = attempts + 1, run_at = now() WHERE kind = 'send' AND done_at IS NULL";
+    exec(&f.direct, last).await;
+    reaches(&confirmed, "failed", "withdrawn").await;
+    f.peer.set(Fault::None);
+    exec(&f.direct, &format!("UPDATE documents {days} WHERE id = '{confirmed}'")).await;
+    fiscenvo_asp::cli::command(&env.st, "document-retry", std::slice::from_ref(&confirmed)).await.unwrap();
+    let instance = format!("SELECT sbdh_instance_id FROM documents WHERE id = '{confirmed}'");
+    let instance: String = sqlx::query_scalar(sqlx::AssertSqlSafe(instance)).fetch_one(&f.direct).await.unwrap();
+    let ours =
+        peppol::cert::Credentials::from_pem(&env.ap_cert_pem, env.st.cfg.ap_key_pem.as_deref().unwrap()).unwrap();
+    let (h, mls) = mls_message("000001", &instance, Code::Accepted);
+    assert_eq!(env.as4_send(&ours, &h, &mls, &new_message_id()).await.0, 200);
+    let sent = format!("SELECT count(*) FROM documents WHERE id = '{confirmed}' AND receipt IS NOT NULL");
+    env.until("sent again", async || env.count(&sent).await == 1).await;
+    let late = format!(
+        "SELECT count(*) FROM documents WHERE id = '{confirmed}' AND mls_received_at > as4_timestamp + interval '2 days'"
+    );
+    assert_eq!(env.count(&late).await, 1);
 }
 
 /// "M1 ... is part of the AS4 message received by C3" (7.2): an attempt that finds nobody there starts no clock.
@@ -758,6 +805,9 @@ async fn a_receipt_that_takes_longer_than_two_seconds_is_a_breach() {
         let kept = "SELECT receipt_ms FROM documents WHERE sbdh_instance_id = $1";
         sqlx::query_scalar(kept).bind(id).fetch_one(&f.direct).await.unwrap()
     };
+    if before > 0 {
+        env.until("kept", async || kept(&first).await.is_some()).await;
+    }
     let of_first = kept(&first).await;
     // Corner 5's word on its report: a message of its own.
     let reported = "UPDATE documents SET tdd_instance_id = 'its report' WHERE sbdh_instance_id = $1";
@@ -789,6 +839,7 @@ async fn a_sender_whose_clock_makes_no_sense_gets_its_receipt_and_is_not_measure
     }
     let report = measured_first(&env.st.db).await;
     assert_eq!((&report["documents"], level(&report, "mls-sent")), (&json!(3), Some((0, 0, None))), "{report:#}");
+    assert_eq!(report["documents_not_measured"], 3, "{report:#}");
 }
 
 // ---------------------------------------------------------------------------------------------------------------

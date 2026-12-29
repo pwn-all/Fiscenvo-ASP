@@ -662,7 +662,16 @@ async fn evidence(conn: &mut sqlx::PgConnection, st: &AppState, participant: Uui
     for (name, title) in ITEMS {
         if name == "contact" {
             let types = crate::national_smp::types(&st.cfg, &specifications);
-            out.push("4. Receives and sends:".into());
+            let does = match status.as_str() {
+                "registered" => "Receives and sends",
+                "deleting" | "delete_failed" => "Sends no more, and receives until it has left",
+                "deleted" => "Received and sent",
+                _ => "Is to receive and send",
+            };
+            // (Whether that one has self-billing is not kept: `national_smp::shown` lets it be missing.)
+            let national = crate::national_smp::has(&value);
+            let except = if national { " (receives self-billing only if the national SMP has it)" } else { "" };
+            out.push(format!("4. {does}{except}:"));
             out.extend(types.iter().map(|(doctype, _)| format!("     {}", doctype.uri())));
             out.push("5. Identifiers here, with the name behind each:".into());
             out.extend(identifiers.iter().map(|(value, name, status)| format!("     {value}  {name} ({status})")));

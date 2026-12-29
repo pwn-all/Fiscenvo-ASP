@@ -163,9 +163,10 @@ fn every_kubernetes_workload_meets_the_restricted_pod_security_standard() {
     assert!(workloads >= 6, "found the workloads ({workloads})");
 }
 
-/// A worker of 2.0 fails for good what the nodes of 2.1 take: none of them starts before the last of those has gone.
+/// A worker of 2.0 fails for good what the nodes of 2.1 take, and an access point of 2.0 refuses what their API takes: none
+/// of them starts before the last of those has gone.
 #[test]
-fn the_commands_for_the_upgrade_from_2_0_roll_the_workers_first() {
+fn the_commands_for_the_upgrade_from_2_0_roll_the_workers_first_and_the_api_last() {
     let text = read("docs/DEPLOYMENT.md");
     let part =
         text.split("\n### From 2.0 to 2.1, and back\n").nth(1).unwrap().split("\n**Back to 2.0**").next().unwrap();
@@ -176,7 +177,8 @@ fn the_commands_for_the_upgrade_from_2_0_roll_the_workers_first() {
         " job/asp-migrate\n",
         "\nasp end-users-deadline ",
         "\nk rollout resume deployment/asp-worker && finished asp-worker\n",
-        "\nk rollout resume deployment/asp-ap deployment/asp-smp deployment/asp-api ",
+        "\nk rollout resume deployment/asp-ap deployment/asp-smp && finished asp-ap asp-smp\n",
+        "\nk rollout resume deployment/asp-api ",
     ];
     let compose = [
         "\ndocker compose --profile prod run --rm prod-migrate\n",
@@ -188,7 +190,8 @@ fn the_commands_for_the_upgrade_from_2_0_roll_the_workers_first() {
         " /usr/local/bin/fiscenvo-asp migrate\n",
         "\nasp end-users-deadline ",
         "\nsystemctl restart asp-worker ",
-        "\nsystemctl restart asp-ap asp-smp asp-api ",
+        "\nsystemctl restart asp-ap asp-smp ",
+        "\nsystemctl restart asp-api ",
     ];
     for steps in [&kubernetes[..], &compose, &systemd] {
         let block = part.split("```sh").find(|block| block.contains(steps[0])).unwrap();

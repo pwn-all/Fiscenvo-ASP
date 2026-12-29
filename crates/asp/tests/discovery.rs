@@ -520,15 +520,20 @@ async fn our_smp_says_retry_later_when_its_database_does_not_answer_and_is_not_r
         .acquire_timeout(std::time::Duration::from_secs(1))
         .connect_lazy("postgres://nobody@127.0.0.1:1/none")
         .unwrap();
-    let cfg = (*net.env.st.cfg).clone();
-    let st =
-        fiscenvo_asp::AppState::build(cfg, fiscenvo_asp::config::Service::Smp, net.env.st.db.clone(), dead).unwrap();
+    let on = |primary: &sqlx::PgPool| {
+        let cfg = (*net.env.st.cfg).clone();
+        fiscenvo_asp::AppState::build(cfg, fiscenvo_asp::config::Service::Smp, primary.clone(), dead.clone()).unwrap()
+    };
+    let st = on(&net.env.st.db);
     let (l, smp) = bind().await;
     serve(l, fiscenvo_asp::ap::smp_router(st.clone()));
     let (l, ops) = bind().await;
     serve(l, fiscenvo_asp::ops_router(st));
+    // (The cards are the primary's.)
+    let (l, without) = bind().await;
+    serve(l, fiscenvo_asp::ap::smp_router(on(&dead)));
     // Senders take a 404 as "not registered here", the Peppol Directory as "no card"; an outage must be a 503 they retry.
-    for url in [smp::service_group_url(&smp, &Id::participant(BUYER)), card_url(&smp, &Id::participant(BUYER))] {
+    for url in [smp::service_group_url(&smp, &Id::participant(BUYER)), card_url(&without, &Id::participant(BUYER))] {
         let res = reqwest::get(&url).await.unwrap();
         assert_eq!(res.status().as_u16(), 503, "{url}");
         assert!(res.headers().contains_key("retry-after"), "{url}");
@@ -584,8 +589,8 @@ async fn a_read_replica_that_is_behind_denies_no_participant_and_brings_no_ackno
     };
     let ids = waiting().await;
     assert_eq!(ids.len(), 1);
-    // The replica has the document by now, and not its acknowledgement.
-    for table in ["clients", "documents"] {
+    // The replica has the document by now, and not its acknowledgement; and not that the company's name is no longer public.
+    for table in ["clients", "documents", "participants"] {
         let rows = format!("SELECT coalesce(jsonb_agg(t), '[]') FROM {table} t");
         let rows: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(rows)).fetch_one(&env.st.db).await.unwrap();
         let copy = format!("INSERT INTO {table} SELECT * FROM jsonb_populate_recordset(NULL::{table}, $1)");
@@ -596,6 +601,9 @@ async fn a_read_replica_that_is_behind_denies_no_participant_and_brings_no_ackno
     let stale = "SELECT count(*) FROM documents WHERE direction = 'inbound' AND acknowledged_at IS NULL";
     assert_eq!(sqlx::query_scalar::<_, i64>(stale).fetch_one(&behind).await.unwrap(), 1);
     assert!(waiting().await.is_empty());
+    sqlx::query("UPDATE participants SET directory = false").execute(&env.st.db).await.unwrap();
+    let card = reqwest::get(card_url(&smp, &Id::participant(BUYER))).await.unwrap();
+    assert_eq!(card.status().as_u16(), 404);
 }
 
 fn card_url(smp: &str, who: &Id) -> String {

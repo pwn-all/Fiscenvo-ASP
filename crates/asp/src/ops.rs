@@ -425,6 +425,14 @@ macro_rules! for_its_client {
     };
 }
 
+/// Whom a job `j` about the document `d` was for: whom its last attempt waited for, else the access point that it went to.
+macro_rules! for_whom {
+    () => {
+        "coalesce(j.waits_for, 'ap:' || CASE j.kind WHEN 'report' THEN d.tdd_peer_ap WHEN 'report_withdraw' THEN d.tdd_withdraw_peer_ap
+                                                    WHEN 'send' THEN d.peer_ap WHEN 'mls' THEN d.peer_ap END, '')"
+    };
+}
+
 /// A later job of the same kind has taken the place of `j`.
 macro_rules! repeated {
     () => {
@@ -759,6 +767,10 @@ async fn find(st: &AppState, what: &str) -> Result<Vec<Value>, String> {
     if ids.is_empty() {
         ids.extend(sent_under(st, what).await.map_err(text)?);
     }
+    // One between two of our own clients is there twice: with the received one the one that was sent.
+    let sent = "SELECT o.id FROM documents i JOIN documents o ON o.sbdh_instance_id = i.sbdh_instance_id AND o.direction = 'outbound'
+                 WHERE i.id = ANY($1) AND i.direction = 'inbound'";
+    ids.extend(sqlx::query_scalar::<_, Uuid>(sent).bind(&ids).fetch_all(&st.db).await.map_err(text)?);
     sqlx::query_scalar(concat!(
         "SELECT to_jsonb(t) FROM (
            SELECT d.id AS document, d.direction, d.state, d.fta_state, d.kind, d.number, d.sender, d.receiver, ",
@@ -1031,7 +1043,9 @@ async fn given_up_since(st: &AppState, since: OffsetDateTime, of: Option<&str>) 
         "SELECT id, string_agg(DISTINCT kind, ',') AS what, min(who) AS who, (array_agg(last_error ORDER BY done_at DESC))[1] AS reason,
                 min(settled) AS left_out
            FROM (SELECT *, bool_and(settled IS NOT NULL) OVER (PARTITION BY id) AS nothing_open
-                   FROM (SELECT d.id, j.kind, j.last_error, j.done_at, coalesce(j.waits_for, d.peer_ap, d.receiver) AS who, coalesce(",
+                   FROM (SELECT d.id, j.kind, j.last_error, j.done_at, ",
+        for_whom!(),
+        " AS who, coalesce(",
         for_its_client!(),
         ", ",
         settled!(),
@@ -1040,8 +1054,9 @@ async fn given_up_since(st: &AppState, since: OffsetDateTime, of: Option<&str>) 
         all_jobs!(),
         " j CROSS JOIN LATERAL (SELECT * FROM documents WHERE id = j.ref_id LIMIT 1) d
                   WHERE j.done_at >= $1 AND j.last_error IS NOT NULL AND NOT d.sandbox
-                    AND ($2::text IS NULL OR lower(d.receiver) = lower($2) OR d.peer_ap = $2 OR j.waits_for = 'ap:' || $2)
-                    AND NOT ",
+                    AND ($2::text IS NULL OR lower(d.receiver) = lower($2) OR 'ap:' || $2 = ",
+        for_whom!(),
+        ") AND NOT ",
         repeated!(),
         ") given_up) of_each
           WHERE settled IS NULL OR nothing_open GROUP BY id ORDER BY id"
