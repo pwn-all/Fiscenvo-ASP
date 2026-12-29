@@ -302,7 +302,9 @@ async fn the_report_reads_no_more_than_its_month() {
         &s.db,
         "INSERT INTO tdd_attempts (document_id, attempt_no, kind, transmission_key, instance_id, xml)
          SELECT id, 0, 'S', 'tdd', tdd_instance_id, '\\x00' FROM documents;
-         ANALYZE documents, tdd_attempts, jobs, clients",
+         INSERT INTO audit_log (actor, client_id, action, target)
+         SELECT 'client_key:x', client_id, 'document.cancel', id FROM documents;
+         ANALYZE documents, tdd_attempts, jobs, clients, audit_log",
     )
     .await;
     let clients: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM clients").fetch_all(&s.db).await.unwrap();
@@ -354,6 +356,110 @@ async fn what_an_older_release_has_stored_is_not_measured_whoever_sends_it() {
     let report = measured_first(&env.st.db).await;
     assert_eq!((&report["documents"], &report["documents_not_measured"]), (&json!(2), &json!(2)), "{report:#}");
     assert!(report["levels"].as_array().unwrap().iter().all(|l| l["messages"] == 0), "{report:#}");
+}
+
+/// Until it is `false` again, answers are taken and status messages are sent by nodes of release 2.0.1, which do not
+/// know the columns with their times.
+async fn done_by_2_0_1(db: &PgPool, on: bool) {
+    let sql = "CREATE FUNCTION done_by_2_0_1() RETURNS trigger LANGUAGE plpgsql AS $$
+               BEGIN
+                   NEW.mls_received_at := OLD.mls_received_at; NEW.mls_tried_at := OLD.mls_tried_at; RETURN NEW;
+               END $$;
+               CREATE TRIGGER done_by_2_0_1 BEFORE UPDATE ON documents FOR EACH ROW EXECUTE FUNCTION done_by_2_0_1()";
+    exec(db, if on { sql } else { "DROP FUNCTION done_by_2_0_1 CASCADE" }).await;
+}
+
+/// The access points are rolled last, and first on the way back: one of 2.0.1 may take the answer to a document that
+/// this release has stored and sent. Nobody knows when that was, so it is no breach. That there was no answer is one,
+/// also when the client has given the document up since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_that_an_older_node_has_taken_is_not_measured() {
+    let env = need_db!(setup("lv_answered").await);
+    let ((_, a), _) = env.seller_and_buyer().await;
+    let mut ids = vec![];
+    for n in 1..=3 {
+        ids.push(submitted(&env, &a, n).await);
+    }
+    let sent = "SELECT count(*) FROM documents WHERE state = 'sent' AND fta_state = 'accepted'";
+    env.until("sent and reported", async || env.count(sent).await == 3).await;
+    let [confirmed, refused, silent] = &ids[..] else { unreachable!() };
+    let ours =
+        peppol::cert::Credentials::from_pem(&env.ap_cert_pem, env.st.cfg.ap_key_pem.as_deref().unwrap()).unwrap();
+    let answer = async |id: &str, code: Code| {
+        let instance = "SELECT sbdh_instance_id FROM documents WHERE id = $1::uuid";
+        let instance: String = sqlx::query_scalar(instance).bind(id).fetch_one(&env.st.db).await.unwrap();
+        let (h, mls) = mls_message("000001", &instance, code);
+        assert_eq!(env.as4_send(&ours, &h, &mls, &new_message_id()).await.0, 200);
+    };
+    done_by_2_0_1(&env.st.db, true).await;
+    answer(confirmed, Code::Accepted).await;
+    answer(refused, Code::Rejected).await;
+    done_by_2_0_1(&env.st.db, false).await;
+    // Its receipt was lost at first. Whether its client would have had to hear of that nobody knows either.
+    exec(
+        &env.st.db,
+        &format!(
+            "UPDATE documents
+                SET created_at = created_at - interval '1 hour', send_tried_at = send_tried_at - interval '1 hour',
+                    as4_timestamp = as4_timestamp - interval '1 hour', sent_at = sent_at - interval '59 minutes'
+              WHERE direction = 'outbound';
+             UPDATE documents SET sent_at = sent_at + interval '30 minutes' WHERE id = '{confirmed}'"
+        ),
+    )
+    .await;
+    let given_up = Some(json!({ "reason": "ordered twice" }));
+    let (code, d) = env.call(&a, reqwest::Method::POST, &format!("/v1/documents/{silent}/cancel"), given_up).await;
+    assert_eq!((code, &d["state"]), (202, &json!("failed")), "{d}");
+    let states = [env.doc(&a, confirmed).await["state"].clone(), env.doc(&a, refused).await["state"].clone()];
+    assert_eq!(states, ["delivered", "failed"]);
+
+    let look = async || {
+        let report = measured_first(&env.st.db).await;
+        assert_eq!(level(&report, "client-told"), Some((0, 0, None)), "{report:#}");
+        assert_eq!(report["documents_not_measured"], 2, "{report:#}");
+        let breaches = of(&report, "ae-mls-received").unwrap()["breaches"].as_array().unwrap().clone();
+        assert!(breaches.len() == 1 && breaches[0]["document_id"] == json!(silent), "{breaches:#?}");
+        breaches[0]["to"].clone()
+    };
+    assert_eq!(look().await, Value::Null);
+    // Another word of the same receivers is not the first one. For the third document it is.
+    answer(confirmed, Code::Accepted).await;
+    answer(refused, Code::Rejected).await;
+    answer(silent, Code::Accepted).await;
+    assert!(look().await.is_string(), "it came after an hour");
+}
+
+/// The same of our own status message: a worker of 2.0.1 keeps only when there was a receipt for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_status_message_that_an_older_worker_tried_first_is_not_measured_by_its_first_attempt() {
+    let (env, f) = need_db!(setup_faulty("lv_first_try", |c| c.fta_reporting = false).await);
+    let (_, (_, key)) = env.seller_and_buyer().await;
+    let h = invoice_header(SELLER, BUYER, &Uuid::new_v4().to_string());
+    assert_eq!(env.as4_send(&env.c5.creds, &h, &invoice(1), &new_message_id()).await.0, 200);
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM documents").fetch_one(&f.direct).await.unwrap();
+    env.call(&key, reqwest::Method::POST, &format!("/v1/documents/{id}/acknowledge"), None).await;
+    f.c5.set(Fault::Down);
+    done_by_2_0_1(&f.direct, true).await;
+    jobs::run_due(&env.st).await.unwrap();
+    done_by_2_0_1(&f.direct, false).await;
+    let half_an_hour = "UPDATE documents SET created_at = created_at - interval '30 minutes',
+                               as4_timestamp = as4_timestamp - interval '30 minutes';
+                        UPDATE jobs SET run_at = now() WHERE done_at IS NULL";
+    exec(&f.direct, half_an_hour).await;
+    let of_the_first = async |what: &str| {
+        let report = measured_first(&f.direct).await;
+        assert_eq!(level(&report, "mls-sent"), Some((0, 0, None)), "{what}: {report:#}");
+        assert_eq!(report["documents_not_measured"], 1, "{what}: {report:#}");
+        // When it arrived is known.
+        assert_eq!(level(&report, "ae-mls-sent"), Some((1, 0, Some(false))), "{what}: {report:#}");
+    };
+    of_the_first("tried by 2.0.1").await;
+    f.c5.set(Fault::None);
+    jobs::run_due(&env.st).await.unwrap();
+    assert_eq!(env.count("SELECT count(*) FROM documents WHERE mls_sent_at IS NOT NULL").await, 1);
+    of_the_first("repeated by this release").await;
+    exec(&f.direct, "UPDATE documents SET receiver = '0245:2020317079'").await;
+    assert_eq!(level(&measured_first(&f.direct).await, "sk-mls-sent"), None);
 }
 
 /// Every time is kept on both sides, and is the same where it is one.
@@ -591,8 +697,8 @@ async fn an_answer_counts_from_the_first_transmission_until_the_operator_sends_a
         reaches(id, "sent", "accepted").await;
     }
     let anew = "SELECT count(*) FROM documents d JOIN tdd_attempts a ON a.instance_id = d.tdd_instance_id
-                 WHERE (d.id::text = $1 AND a.as4_timestamp > now() - interval '1 hour')
-                    OR (d.id::text = $2 AND least(a.as4_timestamp, d.as4_timestamp) > now() - interval '1 hour')";
+                 WHERE a.as4_timestamp > now() - interval '1 hour'
+                   AND (d.id::text = $1 OR d.id::text = $2 AND d.as4_timestamp > now() - interval '1 hour')";
     let anew: i64 = sqlx::query_scalar(anew).bind(&refused).bind(&undelivered).fetch_one(&f.direct).await.unwrap();
     assert_eq!(anew, 2);
 }
@@ -629,7 +735,8 @@ async fn an_attempt_that_reaches_nobody_starts_no_clock() {
     exec(&env.st.db, "UPDATE jobs SET run_at = now() WHERE done_at IS NULL").await;
     let there = format!("{begun} AND d.receipt IS NOT NULL AND r.receipt IS NOT NULL");
     env.until("there", async || env.count(&there).await == 1).await;
-    assert_eq!(env.count(&format!("{there} AND least(d.as4_timestamp, r.as4_timestamp) > d.send_tried_at")).await, 1);
+    let clocks = "d.as4_timestamp > d.send_tried_at AND r.as4_timestamp > d.send_tried_at";
+    assert_eq!(env.count(&format!("{there} AND {clocks}")).await, 1);
 }
 
 /// Peppol allows two seconds from the last byte to our receipt. What takes longer is counted and kept with the document.

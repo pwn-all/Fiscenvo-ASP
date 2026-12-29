@@ -401,6 +401,32 @@ async fn a_partners_documents_are_received_once_without_mls_and_reporting() {
     assert_eq!(peppol_duties(&env).await, 0);
 }
 
+/// What a partner sends uncompressed is read whole to check its signature, and takes many times its size then: not
+/// before there is room for all of that, which it asks for once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partners_uncompressed_documents_are_read_in_turns() {
+    let (env, mut blue) = need_db!(setup_blue("edel_turns", |_| ()).await);
+    env.seller_and_buyer().await;
+    let mut pmode = (*blue.pmode).clone();
+    pmode.partner.as_mut().unwrap().compress = false;
+    blue.pmode = Arc::new(pmode);
+    let h = invoice_header(SELLER, BUYER, "instance-1");
+    let service = (h.process.value.as_str(), h.process.scheme.as_str());
+    let sbd = sbdh::wrap(&h, &large_invoice(1, 100 << 10));
+    let sent = blue.message("m-1@blue", BUYER, service, &h.document_type.uri(), &sbd);
+    // Others have most of the room: enough is left for the bytes of this one, and not for what is made of them.
+    let all = env.st.unpacked.available_permits();
+    let others = env.st.unpacked.acquire_many((all - 10 * sbd.len()) as u32).await.unwrap();
+    let answer = blue.receipted(&env, &sent);
+    tokio::pin!(answer);
+    let soon = tokio::time::timeout(std::time::Duration::from_secs(3), &mut answer);
+    assert!(soon.await.is_err(), "out of turn");
+    drop(others);
+    answer.await;
+    assert_eq!(env.count("SELECT count(*) FROM documents WHERE state = 'validated'").await, 1);
+    assert_eq!(env.st.unpacked.available_permits(), all, "its turn is over");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn each_path_takes_its_own_messages_only() {
     let (env, blue) = need_db!(setup_blue("edel_paths", |_| ()).await);

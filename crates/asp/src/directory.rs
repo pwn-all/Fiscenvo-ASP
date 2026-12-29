@@ -47,6 +47,19 @@ pub(crate) async fn lock_in(conn: &mut Conn, participant: Uuid) -> Result<(), sq
     sqlx::query(claims).bind(participant).execute(conn).await.map(drop)
 }
 
+/// It is about to be asked for its first entry of a participant, and may have one from here on, whoever lives to hear
+/// its answer. False: that was so already.
+pub(crate) async fn asked_in(conn: &mut Conn, participant: Uuid) -> Result<bool, sqlx::Error> {
+    let asked = "UPDATE participants SET in_directory = NULL WHERE id = $1 AND NOT in_directory";
+    Ok(sqlx::query(asked).bind(participant).execute(conn).await?.rows_affected() == 1)
+}
+
+/// It has refused that first entry: it has none.
+pub(crate) async fn refused_in(conn: &mut Conn, participant: Uuid) -> Result<(), sqlx::Error> {
+    let refused = "UPDATE participants SET in_directory = false WHERE id = $1 AND in_directory IS NULL";
+    sqlx::query(refused).bind(participant).execute(conn).await.map(drop)
+}
+
 /// Nobody knows any more what it has of a participant.
 pub(crate) async fn unsure_in(conn: &mut Conn, participant: Uuid) -> Result<(), sqlx::Error> {
     let unsure = "UPDATE participants SET in_directory = NULL WHERE id = $1";

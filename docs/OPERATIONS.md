@@ -473,9 +473,9 @@ Oman, Singapore and Slovakia are moved at their national SMP: these commands ref
 
    A participant in the Peppol Directory leaves it with this command, before the SML hears of the move: the new SMP can make its
    entry only after that, and a deletion of yours that came later would take that one out (Peppol Directory 1.1.1, §6.4). When the
-   Directory does not answer, the command says so, prints no key, and nothing is prepared: run it again later. When it is off
-   (`DIRECTORY_API_URL=off`), or never had the participant, the command goes on without it. If the move is called off,
-   `participant-directory "$OLD_ID" on` puts the participant back; if the SML has refused it, `directory-retry` does.
+   Directory does not answer, or is off here (`DIRECTORY_API_URL=off`) and may have the participant, the command says so, prints no
+   key, and nothing is prepared: run it again later, with the setting on. Whom the Directory never had moves without it. If the move
+   is called off, `participant-directory "$OLD_ID" on` puts the participant back; if the SML has refused it, `directory-retry` does.
 2. On the new SMP, prepare the endpoint and create the claim via `POST /v1/participants`. After the
    check, run `fiscenvo-asp participant-migrate-in "$NEW_ID" migration.key --against "EmaraTax" --record 12` in place of
    `participant-verify`: in production it asks for the same complete record and check, whatever the old provider knew.
@@ -971,6 +971,8 @@ such a message.
   The report names this, and what else it cannot know, at its end.
 * **What you do afterwards changes nothing.** A status message that you have ended (`mls-end`) was due all the same, and stays in the
   list. A document that you have sent again counts in `client-told` once for each sending that took so long.
+* **Beside nodes of 2.0**, during the upgrade or after a rollback: they do not write down when a status message came that they take,
+  nor when one went out that they are the first to send. Such a document counts as not measured, and is no breach for that.
 * **Not in it:** documents of sandbox accounts, and those of eDelivery partners, except in the number of documents. What a release
   before 2.1 has stored lacks some of the times, whoever sends or reports it since: the report says how many documents that are.
 * **What it costs.** It reads the month's documents once, day by day through an index, from the read replica where

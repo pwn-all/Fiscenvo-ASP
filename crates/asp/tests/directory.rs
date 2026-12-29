@@ -104,6 +104,17 @@ async fn sql(env: &Env, sql: &str) {
     sql.execute(&env.st.db).await.unwrap();
 }
 
+/// Until a statement waits for a lock of the database connection `holder`.
+async fn until_blocked_by(env: &Env, holder: i32) {
+    let waits = format!("SELECT count(*) FROM pg_stat_activity WHERE {holder} = ANY (pg_blocking_pids(pid))");
+    let waiting = async {
+        while env.count(&waits).await == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), waiting).await.expect("nothing waits for the lock");
+}
+
 /// Has `st`, another node of `env`, run its jobs until none is open.
 async fn worked_off(env: &Env, st: &AppState) {
     for _ in 0..200 {
@@ -413,6 +424,49 @@ async fn what_the_directory_has_not_heard_is_told_however_long_ago_that_was() {
     }
 }
 
+/// The Directory has made the entry, and the worker does not live to write that down. Before another one takes the job
+/// over the company leaves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_entry_of_which_only_a_dead_worker_knew_goes_with_its_participant() {
+    let server = Server::start().await;
+    let line = Proxy::to(&server.url).await;
+    let env = need_db!(
+        server
+            .env_with("dir_dies", "old", |c| {
+                c.directory_api_url = c.directory_api_url.as_deref().map(|url| line.front(url));
+                c.http_timeout = Duration::from_secs(20);
+            })
+            .await
+    );
+    command(&env, "sml-smp-register", &[IP]).await.unwrap();
+    let key = env.client("Company", ALL).await.1;
+    let id = claim(&env, &key, json!({ "identifier": SELLER, "name": "Falcon", "directory": true })).await;
+    registered(&env, &key, &id).await;
+    line.set(Fault::StallAt(vec![22, 3, 1])); // the start of a TLS handshake
+    let st = env.st.clone();
+    let worker = tokio::spawn(async move { jobs::run_due(&st).await.unwrap() });
+    line.stalled().await;
+    // It dies with the answer in its hand: held up where it would write it down.
+    let mut held = env.st.db.begin().await.unwrap();
+    let hold = "SELECT pg_backend_pid() FROM participants WHERE id = $1::uuid FOR UPDATE";
+    let holder: i32 = sqlx::query_scalar(hold).bind(&id).fetch_one(&mut *held).await.unwrap();
+    line.set(Fault::None);
+    until_blocked_by(&env, holder).await;
+    assert_eq!(since(&server), says("old", "PUT", SELLER));
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+    held.rollback().await.unwrap();
+
+    assert_eq!(env.call(&key, M::DELETE, &format!("/v1/participants/{id}"), None).await.0, 202);
+    env.until("removed", async || status(&env, &key, &id).await == "deleted").await;
+    assert_eq!(listed_as(&env).await, [(SELLER.into(), json!("deletion"))]);
+    let lapsed = "UPDATE jobs SET locked_until = now() - interval '1 s' WHERE kind = 'directory' AND done_at IS NULL";
+    sql(&env, lapsed).await;
+    told(&env).await;
+    assert_eq!((since(&server), unheard(&env.st).await), (says("old", "DELETE", SELLER), vec![]));
+    assert!(server.state.lock().unwrap().listed.is_empty());
+}
+
 /// A Directory that does not know our certificate has nothing of ours, so nobody has to see to it that it is deleted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_the_directory_has_refused_is_not_asked_back() {
@@ -523,13 +577,7 @@ async fn what_changes_while_the_directory_is_told_is_told_as_well() {
     let off = "UPDATE participants SET directory = false WHERE id = $1::uuid RETURNING pg_backend_pid()";
     let changing: i32 = sqlx::query_scalar(off).bind(&id).fetch_one(&mut *change).await.unwrap();
     line.set(Fault::None);
-    let waits = format!("SELECT count(*) FROM pg_stat_activity WHERE {changing} = ANY (pg_blocking_pids(pid))");
-    let waiting = async {
-        while env.count(&waits).await == 0 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(30), waiting).await.expect("the job waits for the change");
+    until_blocked_by(&env, changing).await;
     change.commit().await.unwrap();
     worker.await.unwrap();
     told(&env).await;
@@ -599,6 +647,9 @@ async fn a_move_is_prepared_only_when_the_directory_has_deleted_the_entry() {
     let id = claim(&env, &key, json!({ "identifier": SELLER, "name": "Falcon", "directory": true })).await;
     registered(&env, &key, &id).await;
     let out = async || command(&env, "participant-migrate-out", &[&id]).await;
+    let off = with(&env, |c| c.directory_api_url = None);
+    let out_with_it_off =
+        async |id: &String| cli::command(&off, "participant-migrate-out", std::slice::from_ref(id)).await;
     let prepared = || server.state.lock().unwrap().keys.contains_key(SELLER);
     let shown = async || env.get(&key, &format!("/v1/participants/{id}")).await.1;
     let before = shown().await;
@@ -608,8 +659,10 @@ async fn a_move_is_prepared_only_when_the_directory_has_deleted_the_entry() {
     let st = env.st.clone();
     let worker = tokio::spawn(async move { jobs::run_due(&st).await.unwrap() });
     line.stalled().await;
-    let refused = out().await.unwrap_err();
-    assert!(refused.contains("at this moment"), "{refused}");
+    for refused in [out().await, out_with_it_off(&id).await] {
+        let refused = refused.unwrap_err();
+        assert!(refused.contains("at this moment"), "{refused}");
+    }
     line.set(Fault::None);
     worker.await.unwrap();
     assert_eq!((since(&server), prepared()), (says("old", "PUT", SELLER), false));
@@ -649,21 +702,29 @@ async fn a_move_is_prepared_only_when_the_directory_has_deleted_the_entry() {
     told(&env).await;
     assert_eq!((since(&server), shown().await), (says("old", "PUT", SELLER), before));
 
-    // With the Directory off it goes on without; whatever that has by the end of the move is the next provider's.
-    let off = with(&env, |c| c.directory_api_url = None);
-    cli::command(&off, "participant-migrate-out", std::slice::from_ref(&id)).await.unwrap();
-    assert_eq!((since(&server), prepared()), (vec![], true));
-    assert_eq!(unheard(&off).await, [(SELLER.into(), "deletion".into())]);
+    // With the Directory off nobody can have the entry deleted: it would stay for ever if the next provider makes none.
+    let refused = out_with_it_off(&id).await.unwrap_err();
+    assert!(refused.contains("DIRECTORY_API_URL") && refused.contains("6.4"), "{refused}");
+    assert_eq!((since(&server), prepared(), unheard(&off).await), (vec![], false, vec![]));
+    out().await.unwrap();
+    assert_eq!((since(&server), prepared()), (says("old", "DELETE", SELLER), true));
+    // (As a node of 2.0.1 would have prepared it, which knows nothing of the Directory. That is not forgotten.)
+    sql(&env, "UPDATE participants SET in_directory = true").await;
     server.zone.lock().unwrap().insert(dns::bdxl(SELLER), "https://new.example".into());
     let finish = [id, "https://new.example".into()];
     cli::command(&with(&env, |_| ()), "participant-migrate-finish", &finish).await.unwrap();
-    assert!(unheard(&env.st).await.is_empty());
+    assert_eq!(unheard(&env.st).await, [(SELLER.into(), "deletion".into())]);
 
-    // Who was never in it is not taken out of it.
-    let silent = claim(&env, &key, json!({ "identifier": BUYER, "name": "Oasis" })).await;
-    registered(&env, &key, &silent).await;
-    command(&env, "participant-migrate-out", &[&silent]).await.unwrap();
-    assert_eq!(since(&server), []);
+    // Who was never in it is not taken out of it, and moves whether it is on or not.
+    for (n, silent) in [BUYER, "0235:1008880001"].into_iter().enumerate() {
+        let silent = claim(&env, &key, json!({ "identifier": silent, "name": "Oasis" })).await;
+        registered(&env, &key, &silent).await;
+        match n {
+            0 => command(&env, "participant-migrate-out", &[&silent]).await.unwrap(),
+            _ => out_with_it_off(&silent).await.unwrap(),
+        }
+    }
+    assert_eq!((since(&server), server.state.lock().unwrap().keys.len()), (vec![], 3));
 }
 
 /// The deletion of an earlier claim on the same identifier still waits when the company moves on: that one would take
@@ -691,6 +752,9 @@ async fn a_move_leaves_nothing_to_tell_about_an_earlier_claim_either() {
     since(&server);
     let open = "SELECT count(*) FROM jobs WHERE kind = 'directory' AND done_at IS NULL";
     assert_eq!(env.count(open).await, 2);
+    let off = with(&env, |c| c.directory_api_url = None);
+    let refused = cli::command(&off, "participant-migrate-out", std::slice::from_ref(&second)).await.unwrap_err();
+    assert!(refused.contains("DIRECTORY_API_URL"), "{refused}");
     command(&env, "participant-migrate-out", &[&second]).await.unwrap();
     assert_eq!((since(&server), env.count(open).await), (says("old", "DELETE", SELLER), 0));
     assert!(unheard(&env.st).await.is_empty());

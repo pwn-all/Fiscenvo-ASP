@@ -50,10 +50,30 @@ const NEVER: &str = "NULL::timestamptz";
 /// What a release before 2.1 has stored lacks some of its times, whoever sends or reports it since.
 const MEASURED: &str = "d.envelope_bytes IS NOT NULL";
 
+/// Its receiver has answered, and nobody knows when: an access point of release 2.0.1 took that status message, while
+/// the services were rolled or after a rollback. (What its client has given up for want of an answer looks like a
+/// refused one, but for the audit log.)
+macro_rules! answered_sometime {
+    () => {
+        "(d.mls_received_at IS NULL AND NOT d.report_only
+          AND (d.state = 'delivered' OR (d.mls_rejected OR d.report_stands) AND NOT d.undelivered AND NOT EXISTS (
+                 SELECT 1 FROM audit_log given_up
+                  WHERE given_up.client_id = d.client_id AND given_up.action = 'document.cancel'
+                    AND given_up.target = d.id::text)))"
+    };
+}
+pub(crate) use answered_sometime;
+
+/// Nobody knows when our status message went out for the first time: a worker of that release was the first to send it.
+macro_rules! tried_sometime {
+    () => {
+        "(d.mls_tried_at IS NULL AND d.mls_instance_id IS NOT NULL)"
+    };
+}
+
 /// M2 is the AS4 timestamp of our status message, of "the first sending attempt" (guideline, 7.2 and 5.4). None as long
-/// as nothing has gone out, for want of an address perhaps. (A worker of the release before keeps only the receipt's
-/// time.)
-const MLS_TRIED: &str = "coalesce(d.mls_tried_at, d.mls_sent_at)";
+/// as nothing has gone out, for want of an address perhaps.
+const MLS_TRIED: &str = "d.mls_tried_at";
 
 /// Also once the operator has ended it: it was due.
 macro_rules! mls_was_required {
@@ -110,7 +130,7 @@ pub static LEVELS: [Level; 12] = [
         target: 995,
         national: false,
         legs: &[Leg {
-            applies: concat!(mls_was_required!(), " AND d.envelope_bytes < 10000000"),
+            applies: concat!(mls_was_required!(), " AND d.envelope_bytes < 10000000 AND NOT ", tried_sometime!()),
             to: MLS_TRIED,
             ..OUR_MLS
         }],
@@ -153,10 +173,13 @@ pub static LEVELS: [Level; 12] = [
         // has taken its place since).
         legs: &[
             Leg {
-                applies: "NOT d.report_only AND NOT starts_with(coalesce(d.peer_ap, ''), 'edelivery:')
-                          AND (d.delayed_at IS NOT NULL OR d.state NOT IN ('failed', 'rejected'))
-                          AND coalesce(least(d.sent_at, d.mls_received_at), 'infinity')
-                              > d.send_tried_at + interval '10 minutes'",
+                applies: concat!(
+                    "NOT d.report_only AND NOT starts_with(coalesce(d.peer_ap, ''), 'edelivery:')
+                          AND (d.delayed_at IS NOT NULL OR d.state NOT IN ('failed', 'rejected') AND NOT ",
+                    answered_sometime!(),
+                    ") AND coalesce(least(d.sent_at, d.mls_received_at), 'infinity')
+                              > d.send_tried_at + interval '10 minutes'"
+                ),
                 from: "d.send_tried_at",
                 to: "d.delayed_at",
                 ..THEIR_MLS
@@ -190,7 +213,10 @@ pub static LEVELS: [Level; 12] = [
         legs: &[
             Leg {
                 whose: "d.direction = 'outbound' AND starts_with(d.sender, '0235:')",
-                applies: "d.positive_mls_expected AND coalesce(d.sent_at, d.mls_received_at) IS NOT NULL",
+                applies: concat!(
+                    "d.positive_mls_expected AND coalesce(d.sent_at, d.mls_received_at) IS NOT NULL AND NOT ",
+                    answered_sometime!()
+                ),
                 ..THEIR_MLS
             },
             Leg {
@@ -251,6 +277,7 @@ pub static LEVELS: [Level; 12] = [
         national: true,
         legs: &[Leg {
             whose: "d.direction = 'inbound' AND starts_with(d.receiver, '0245:')",
+            applies: concat!(mls_was_required!(), " AND NOT ", tried_sometime!()),
             from: "d.created_at",
             to: MLS_TRIED,
             ..OUR_MLS
@@ -299,6 +326,7 @@ pub fn statement() -> String {
                         UNION ALL SELECT 'unmeasured', d.created_at, {NEVER}, d.created_at, 0, d.peer_ap
                          WHERE NOT {MEASURED}
                             OR d.as4_timestamp IS NULL AND coalesce(d.sent_at, d.mls_sent_at) IS NOT NULL
+                            OR {} OR {}
                         {}
                         UNION ALL SELECT r.* FROM tdd_attempts a CROSS JOIN LATERAL (
                             SELECT '', {NEVER}, {NEVER}, {NEVER}, 0, '' WHERE false {}) r
@@ -308,6 +336,8 @@ pub fn statement() -> String {
                ) m
           WHERE d.client_id = ANY($1) AND d.created_at >= $2 AND d.created_at < $3
           GROUP BY m.level, CASE WHEN NOT m.kept THEN d.id END, CASE WHEN NOT m.kept THEN m.start END",
+        answered_sometime!(),
+        tried_sometime!(),
         legs(false),
         legs(true),
     )
