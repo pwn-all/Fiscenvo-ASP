@@ -107,6 +107,13 @@ const OWN_REASONS: [(Category, &str, &str); 4] = [
     (Category::O, "VATEX-EU-O", "Not subject to VAT"),
 ];
 
+/// What the VATEX list has of a country's own for K and G, by the titles of the articles: a supply to another member
+/// state, and exports with what the Spanish acts (VAT, IGIC, IPSI) put on a level with them. France has none.
+const OWN_ABROAD: [(Category, &[&str]); 2] = [
+    (Category::K, &["VATEX-ES-IVA25"]),
+    (Category::G, &["VATEX-ES-IVA21", "VATEX-ES-IVA22", "VATEX-ES-IGIC11", "VATEX-ES-IGIC12", "VATEX-ES-IPSI8"]),
+];
+
 /// The reasons that belong into the VAT breakdown, by category.
 pub fn reasons(doc: &Document) -> HashMap<Category, Reason<'_>> {
     let mut found = HashMap::new();
@@ -209,9 +216,11 @@ pub fn check(doc: &Document, p: &mut Vec<Problem>) {
             continue;
         }
         // (A country may have a code of its own for AE and O, as France for the reverse charge. BR-IC-10 and BR-G-10
-        // want the one of their category; what is published of them looks for any.)
-        let abroad = matches!(category, Category::K | Category::G);
-        let code = reason.0.map(str::to_ascii_uppercase).filter(|code| abroad || code.starts_with("VATEX-EU-"));
+        // want one that says K or G; what is published of them looks for any.)
+        let abroad = OWN_ABROAD.iter().find(|(of, _)| *of == category);
+        let code = reason.0.map(str::to_ascii_uppercase).filter(|code| {
+            code.starts_with("VATEX-EU-") || abroad.is_some_and(|(_, codes)| !codes.contains(&code.as_str()))
+        });
         let another = |code| OWN_REASONS.iter().find(|(of, own, _)| (*of == category) != (*own == code));
         if let Some((of, own, _)) = code.as_deref().and_then(another) {
             let (category, of) = (category.code(), of.code());

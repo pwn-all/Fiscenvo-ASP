@@ -1022,6 +1022,9 @@ fn a_category_takes_no_reason_of_another_one() {
         // Nor what a country exempts at home.
         ("K", "VATEX-FR-FRANCHISE", "VATEX-EU-IC is the one of category K"),
         ("G", "vatex-fr-franchise", "VATEX-EU-G is the one of category G"),
+        ("K", "VATEX-ES-IVA20", "VATEX-EU-IC is the one of category K"),
+        ("K", "VATEX-ES-IVA21", "VATEX-EU-IC is the one of category K"),
+        ("G", "VATEX-ES-IVA25", "VATEX-EU-G is the one of category G"),
     ] {
         let path = "lines[0].vat.exemption_reason_code";
         let expected = format!("{path}|{path} does not go with category {category}: {says}");
@@ -1035,9 +1038,15 @@ fn a_category_takes_no_reason_of_another_one() {
         ("E", "VATEX-EU-132-1I"),
         ("E", "VATEX-EU-J"),
         ("E", "VATEX-FR-FRANCHISE"),
-        // A country has its own for these two.
+        // A country has its own.
         ("AE", "VATEX-FR-AE"),
         ("O", "VATEX-ES-N1"),
+        ("K", "vatex-es-iva25"),
+        ("G", "VATEX-ES-IVA21"),
+        ("G", "VATEX-ES-IVA22"),
+        ("G", "VATEX-ES-IGIC11"),
+        ("G", "VATEX-ES-IGIC12"),
+        ("G", "VATEX-ES-IPSI8"),
     ] {
         assert_eq!(refused(category, code), [""; 3], "{category} {code}");
     }

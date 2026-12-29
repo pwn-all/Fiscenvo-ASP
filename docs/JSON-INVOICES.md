@@ -302,9 +302,11 @@ allowances or charges: `exemption_reason_code`, `exemption_reason`, or both. Two
 fit into one invoice and are refused. Two are one when they have the code or the words in common and differ in nothing: the
 breakdown then has all that either of them says. For `AE`, `K`, `G` and `O` you may leave it out: we then write the
 category's own (`VATEX-EU-AE`, `VATEX-EU-IC`, `VATEX-EU-G`, `VATEX-EU-O`; in NLCIUS, which advises against codes, its words).
-No other category takes these four codes. `K` and `G` take no code but their own, a country's neither; `AE` and `O` no other
-`VATEX-EU-` code, but one that a country has for them, such as `VATEX-FR-AE`. If your law wants certain words on the
-invoice, such as "Steuerschuldnerschaft des Leistungsempfängers", give them.
+No other category takes these four codes, and none of the four another `VATEX-EU-` code. `AE` and `O` take one that a country
+has for them, such as `VATEX-FR-AE`. For `K` and `G` only Spain has some: `VATEX-ES-IVA25` for `K`; `VATEX-ES-IVA21`,
+`VATEX-ES-IVA22`, `VATEX-ES-IGIC11`, `VATEX-ES-IGIC12` and `VATEX-ES-IPSI8` for `G` (new in the code list of BIS Billing 3.0
+that is in force from 22 February 2027). If your law wants certain words on the invoice, such as "Steuerschuldnerschaft des
+Leistungsempfängers", give them.
 
 ### Parties
 
