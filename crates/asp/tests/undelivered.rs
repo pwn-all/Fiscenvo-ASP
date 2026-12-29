@@ -274,6 +274,22 @@ impl World {
         turns
     }
 
+    /// All that has become of the document and its report was an hour ago.
+    async fn an_hour_ago(&self, id: &str) {
+        self.sql("UPDATE documents SET tdd_sent_at = tdd_sent_at - interval '1 hour', updated_at = updated_at - interval '1 hour' WHERE id = $1", id)
+            .await;
+    }
+
+    /// `document-retry --reports-unanswered`: until when it has counted; how many documents, and why they are left out, if they are.
+    async fn unanswered(&self) -> (String, Vec<(Value, String)>) {
+        let args = ["--reports-unanswered", "--json"].map(str::to_string);
+        let rows = fiscenvo_asp::ops::cli(&self.env.st, "document-retry", &args, "operator").await.unwrap();
+        let rows: Vec<Value> = serde_json::from_str(&rows).unwrap();
+        let until = rows[0]["until"].as_str().unwrap().to_string();
+        let why = |r: &Value| r["left_out"].as_str().unwrap_or_default().to_string();
+        (until, rows.iter().map(|r| (r["documents"].clone(), why(r))).collect())
+    }
+
     /// The operator says that corner 5 has not got what it does not answer.
     async fn retry_unanswered(&self, id: &str) -> Result<(), String> {
         self.sql("UPDATE documents SET tdd_sent_at = now() - interval '1 hour', tdd_withdraw_sent_at = now() - interval '1 hour' WHERE id = $1", id).await;
@@ -349,6 +365,39 @@ async fn a_document_sent_again_at_once_keeps_its_report() {
     }
 }
 
+/// Corner 5 may have the report since the first attempt, and its answer is due from there (`levels`). That the document is
+/// sent again begins no other report, nor another clock, whatever the job of the report is at.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_report_on_its_way_keeps_its_clock_when_the_document_is_sent_again() {
+    let w = need_db!(world("und_clock").await);
+    // It sleeps after its first attempt. Or corner 5 has answered another one, which woke it. Or its worker was stopped
+    // during that attempt, and the next one found no turn at corner 5: none counts then.
+    let untried = "attempts = 0, first_attempt_at = NULL";
+    for (n, now) in [(1, "attempts = 1"), (2, "attempts = 0, woken = 1"), (3, untried)] {
+        w.down(true);
+        w.env.c5.down.store(true, Relaxed);
+        let id = w.accepted(&document("AE", n)).await;
+        let clock = async || -> Option<time::OffsetDateTime> {
+            let sql = "SELECT max(as4_timestamp) FROM tdd_attempts WHERE document_id = $1::uuid";
+            sqlx::query_scalar(sql).bind(&id).fetch_one(&w.env.st.db).await.unwrap()
+        };
+        w.env.until("its report was tried", async || clock().await.is_some()).await;
+        let asleep = format!(
+            "UPDATE jobs SET {now}, run_at = now() + interval '1 hour' WHERE ref_id = '{id}' AND kind = 'report'"
+        );
+        sqlx::raw_sql(sqlx::AssertSqlSafe(asleep)).execute(&w.env.st.db).await.unwrap();
+        w.last_attempt(&id).await;
+        w.reaches(&id, "failed", "pending").await;
+        let began = clock().await;
+        w.down(false);
+        w.env.c5.down.store(false, Relaxed);
+        w.retry(&id).await.unwrap();
+        assert_eq!(clock().await, began, "{now}");
+        w.reaches(&id, "sent", "accepted").await;
+        assert_eq!((clock().await, w.reported(&id).await.0.as_str()), (began, "S"), "{now}");
+    }
+}
+
 /// The receiver's access point refuses the message itself (a signed ebMS error) before the report has gone out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_report_that_never_went_out_is_not_taken_back() {
@@ -411,7 +460,7 @@ async fn a_bulk_retry_repeats_what_its_selection_says_and_nothing_else() {
     w.down(false);
 
     // Corner 5 says that it does not have the first one's report. Nobody has said anything about its buyer.
-    w.sql("UPDATE documents SET tdd_sent_at = now() - interval '1 hour' WHERE id = $1", &unanswered).await;
+    w.an_hour_ago(&unanswered).await;
     let counted = time::OffsetDateTime::now_utc() - time::Duration::MINUTE;
     let counted = counted.format(&time::format_description::well_known::Rfc3339).unwrap();
     let done = w.bulk(&["--reports-unanswered", "--until", &counted, "--confirm-c5-missing"]).await;
@@ -444,6 +493,40 @@ async fn a_bulk_retry_repeats_what_its_selection_says_and_nothing_else() {
     assert_eq!(w.bulk(&["--failed-since", &yesterday]).await, [(id.clone(), json!(["report_withdraw"]))]);
     w.reaches(&id, "failed", "withdrawn").await;
     assert_eq!((w.reported(&id).await.0.as_str(), w.arrived(&id).await), ("SW", 0));
+}
+
+/// Corner 5 was asked about the one that the count had named. Meanwhile somebody sends the other document again, so that its
+/// report is not taken back: it counts again, as old as it was, and nobody has asked about it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_has_changed_since_the_count_is_not_confirmed_with_it() {
+    let w = need_db!(world("und_confirmed").await);
+    w.verdict(None);
+    let asked = w.accepted(&document("AE", 1)).await;
+    w.reaches(&asked, "sent", "reported").await;
+    let other = w.given_up("AE", 2, "reported").await;
+    for id in [&asked, &other] {
+        w.an_hour_ago(id).await;
+    }
+    let (until, counted) = w.unanswered().await;
+    assert_eq!(counted, [(json!(1), String::new()), (json!(1), "its withdrawal is still to go out".into())]);
+    w.down(false);
+    w.retry(&other).await.unwrap();
+    let confirmed = ["--reports-unanswered", "--until", &until, "--confirm-c5-missing"];
+    assert_eq!(w.bulk(&confirmed).await, [(asked.clone(), json!(["report"]))]);
+    // Nor where it changes between the selection and its turn: it is asked itself, once it is locked.
+    let until = time::OffsetDateTime::parse(&until, &time::format_description::well_known::Rfc3339).unwrap();
+    let only = fiscenvo_asp::pipeline::Only::Unanswered(until);
+    let again = fiscenvo_asp::pipeline::retry_only(&w.env.st, other.parse().unwrap(), true, Some(only), "operator");
+    assert_eq!(again.await.unwrap().queued, Vec::<&str>::new());
+    w.reaches(&other, "sent", "reported").await;
+    // A change has the time at which it began, and a count does not see one that is still going on. So it is one of some
+    // seconds ago, and leaves out what has changed since.
+    w.sql("UPDATE documents SET updated_at = now() - interval '2 seconds' WHERE id = $1", &other).await;
+    let (_, counted) = w.unanswered().await;
+    assert!(counted.len() == 1 && counted[0].1.contains("changed since"), "{counted:?}");
+    w.sql("UPDATE documents SET updated_at = now() - interval '1 minute' WHERE id = $1", &other).await;
+    assert_eq!(w.unanswered().await.1, [(json!(1), String::new())], "the next one names it");
+    assert_eq!((w.reported(&other).await.0.as_str(), w.arrived(&other).await), ("S", 1));
 }
 
 /// Corner 5 has the withdrawal, or may have it, and does not answer. The operator is too early, and all that the
@@ -783,8 +866,12 @@ async fn a_document_retried_before_its_late_receipt_is_recorded_gets_its_new_rep
     w.reaches(&id, "failed", "reported").await;
     w.c3.delay_ms.store(0, Relaxed);
     cut_off.await.unwrap();
+    let went_out = async || w.instance(&id, "concat_ws(' and ', as4_timestamp, send_tried_at)").await;
+    let first = went_out().await;
+    assert!(first.contains(" and "), "{first}");
     w.retry(&id).await.unwrap();
     w.reaches(&id, "sent", "reported").await;
+    assert_eq!(went_out().await, first, "it is not sent again");
     w.verdict(Some(Code::Accepted));
     w.answer(&id, "tdd_withdraw_instance_id", &w.env.c5, Code::Accepted).await;
     w.reaches(&id, "sent", "accepted").await;

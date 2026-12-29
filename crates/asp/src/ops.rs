@@ -97,9 +97,17 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String], actor: &str) -> Resu
             Ok(if json { pretty(&json!({ "queued": queued })) } else { text })
         }
         ("mls-end", [of, reason @ ..]) if !reason.is_empty() => {
-            let ended = mls_end(st, of, &reason.join(" "), actor).await?;
-            let text = format!("Status messages ended: {}", ended.len());
-            Ok(if json { pretty(&json!({ "ended": ended })) } else { text })
+            let (ended, being_sent) = mls_end(st, of, &reason.join(" "), actor).await?;
+            let mut text = format!("Status messages ended: {}", ended.len());
+            if !being_sent.is_empty() {
+                text += &format!("; left: {}, which a worker is sending at this moment: ", being_sent.len());
+                text += "run the command again in a minute";
+            }
+            match json {
+                _ if ended.is_empty() && !being_sent.is_empty() => Err(text),
+                true => Ok(pretty(&json!({ "ended": ended, "being_sent": being_sent }))),
+                false => Ok(text),
+            }
         }
         ("client-list", []) => {
             Ok(listing(json, clients(st, None).await?, "client name account status partner registered created"))
@@ -406,6 +414,17 @@ macro_rules! settled {
     };
 }
 
+/// What the operator can do about a job `j` that no repeat of ours helps: a cancellation at MyInvois whose attempts ran
+/// out (`myinvois::request_cancel`). NULL: it is another job. (With an `a`, so that it comes before each of `settled!`:
+/// of several reasons to leave a document out the first by the alphabet is named.)
+macro_rules! for_its_client {
+    () => {
+        "CASE WHEN j.kind = 'clear' AND EXISTS (SELECT 1 FROM clearances c WHERE c.document_id = d.id AND c.state = 'valid'
+                                                                            AND c.cancel_reason IS NOT NULL)
+              THEN 'ask its client to request the cancellation again, within 72 hours of the validation' END"
+    };
+}
+
 /// A later job of the same kind has taken the place of `j`.
 macro_rules! repeated {
     () => {
@@ -419,7 +438,9 @@ async fn given_up(st: &AppState) -> Result<Part, String> {
         "SELECT to_jsonb(t) || jsonb_build_object('example', ids[1]) FROM (
            SELECT count(*) AS given_up, j.kind AS what, j.waits_for AS who, ",
         utc!("max(j.done_at)"),
-        " AS last, (array_agg(d.id ORDER BY j.done_at DESC) FILTER (WHERE d.id IS NOT NULL))[1:100] AS ids, j.last_error AS reason
+        " AS last, (array_agg(d.id ORDER BY j.done_at DESC) FILTER (WHERE d.id IS NOT NULL))[1:100] AS ids, concat_ws(': ', ",
+        for_its_client!(),
+        ", j.last_error) AS reason
              FROM jobs j LEFT JOIN LATERAL (SELECT * FROM documents WHERE id = j.ref_id LIMIT 1) d ON true
             WHERE j.done_at > now() - interval '7 days' AND j.last_error IS NOT NULL
               AND j.kind NOT IN ('smp_register', 'smp_delete', 'directory', 'peppol_report')
@@ -428,7 +449,7 @@ async fn given_up(st: &AppState) -> Result<Part, String> {
         " AND ",
         settled!(),
         " IS NULL AND NOT EXISTS (SELECT 1 FROM clients c WHERE c.id = j.client_id AND c.sandbox)
-            GROUP BY j.kind, j.waits_for, j.last_error ORDER BY j.kind = 'webhook', given_up DESC, last DESC) t"
+            GROUP BY 2, 3, 6 ORDER BY j.kind = 'webhook', given_up DESC, last DESC) t"
     ))
     .fetch_all(&st.db)
     .await
@@ -710,7 +731,7 @@ const FIND: &str = "
     UNION SELECT document_id FROM clearances WHERE authority_id = $1
     UNION SELECT d.id FROM clients c JOIN documents d ON d.client_id = c.id AND d.direction = 'outbound' AND d.state <> 'rejected'
                                                    AND d.doc_uuid IN ($1, lower($1), upper($1))
-    UNION SELECT id FROM documents WHERE direction = 'inbound' AND doc_uuid IN ($1, lower($1), upper($1))
+    UNION SELECT id FROM documents WHERE (direction = 'inbound' OR state = 'rejected') AND doc_uuid IN ($1, lower($1), upper($1))
     UNION SELECT d.id FROM clients c JOIN documents d ON d.client_id = c.id AND d.direction = 'inbound' AND d.number = $1
     UNION SELECT d.id FROM (SELECT DISTINCT lower(value) AS sender FROM participants) p CROSS JOIN (VALUES ('invoice'), ('credit_note')) k(kind)
                       JOIN documents d ON lower(d.sender) = p.sender AND d.kind = k.kind AND d.number = $1 AND d.direction = 'outbound'
@@ -900,7 +921,9 @@ async fn retry(st: &AppState, mut args: Vec<String>, json: bool, actor: &str) ->
             let now: OffsetDateTime = sqlx::query_scalar(now).fetch_one(&st.db).await.map_err(text)?;
             let at = match until {
                 Some(until) => moment("--until", &until)?,
-                None if !confirmed => now,
+                // A moment ago, as `updated_at` is when a change began, and this count sees none that is still going on.
+                // shortcut: no change of a document takes 10 s, compare snapshots if one ever does.
+                None if !confirmed => now - time::Duration::seconds(10),
                 None => return Err(
                     "--confirm-c5-missing wants --until <time> here: without either this command counts what is overdue, and prints the time".into(),
                 ),
@@ -1001,16 +1024,18 @@ async fn retry(st: &AppState, mut args: Vec<String>, json: bool, actor: &str) ->
 }
 
 /// The documents about which something was given up since then, as far back as finished jobs are kept
-/// (`RETENTION_OPERATIONAL_DAYS`), and not repeated. Of what was given up about one, what is settled counts only if all
-/// of it is.
+/// (`RETENTION_OPERATIONAL_DAYS`), and not repeated. Of what was given up about one, what is settled, or is its client's
+/// to do, counts only if all of it is.
 async fn given_up_since(st: &AppState, since: OffsetDateTime, of: Option<&str>) -> Result<Vec<Candidate>, String> {
     sqlx::query_as(concat!(
         "SELECT id, string_agg(DISTINCT kind, ',') AS what, min(who) AS who, (array_agg(last_error ORDER BY done_at DESC))[1] AS reason,
                 min(settled) AS left_out
            FROM (SELECT *, bool_and(settled IS NOT NULL) OVER (PARTITION BY id) AS nothing_open
-                   FROM (SELECT d.id, j.kind, j.last_error, j.done_at, coalesce(j.waits_for, d.peer_ap, d.receiver) AS who, ",
+                   FROM (SELECT d.id, j.kind, j.last_error, j.done_at, coalesce(j.waits_for, d.peer_ap, d.receiver) AS who, coalesce(",
+        for_its_client!(),
+        ", ",
         settled!(),
-        " AS settled
+        ") AS settled
                    FROM ",
         all_jobs!(),
         " j CROSS JOIN LATERAL (SELECT * FROM documents WHERE id = j.ref_id LIMIT 1) d
@@ -1029,14 +1054,15 @@ async fn given_up_since(st: &AppState, since: OffsetDateTime, of: Option<&str>) 
 }
 
 /// The reports that corner 5 should have answered `by` then, and has not ([`overdue`]). An Omani one is never sent again
-/// without an answer.
+/// without an answer, and nobody has asked corner 5 about one that has changed since.
 async fn unanswered_reports(st: &AppState, by: OffsetDateTime) -> Result<Vec<Candidate>, String> {
     sqlx::query_as(
         "SELECT id, CASE WHEN mls_rejected THEN 'report_withdraw' ELSE 'report' END AS what,
                 coalesce(CASE WHEN mls_rejected THEN tdd_withdraw_peer_ap ELSE tdd_peer_ap END, '') AS who, NULL AS reason,
                 CASE WHEN starts_with(CASE direction WHEN 'outbound' THEN sender ELSE receiver END, '0248:')
                      THEN 'the OTA has to repeat its answer: its architecture forbids a second report without one'
-                     WHEN mls_rejected AND tdd_withdraw_receipt IS NULL THEN 'its withdrawal is still to go out' END AS left_out
+                     WHEN mls_rejected AND tdd_withdraw_receipt IS NULL THEN 'its withdrawal is still to go out'
+                     WHEN updated_at > $2 THEN 'it has changed since that time: count again, and ask about it' END AS left_out
            FROM documents
           WHERE fta_state = 'reported' AND NOT sandbox AND NOT (direction = 'outbound' AND state = 'rejected')
             AND coalesce(tdd_withdraw_sent_at, tdd_sent_at, created_at) < $2 - make_interval(secs => $1)
@@ -1122,14 +1148,26 @@ async fn mls_send(st: &AppState, of: &str, actor: &str) -> Result<Vec<Uuid>, Str
 
 /// Never: the access point is gone for good, or does not want the message (Service Provider Operational Guideline on MLS
 /// 1.0.0, 5.5). That it was due stays with the document (`levels`). Its job is deleted: with an error it would count as
-/// given up. Not one that has arrived, and whose receipt its job is about to record.
-async fn mls_end(st: &AppState, of: &str, reason: &str, actor: &str) -> Result<Vec<Uuid>, String> {
-    let mut ended = vec![];
+/// given up. Not one that has arrived, and whose receipt its job is about to record; nor one that a worker is sending
+/// (the second list): without its job nobody would record that it arrived.
+async fn mls_end(st: &AppState, of: &str, reason: &str, actor: &str) -> Result<(Vec<Uuid>, Vec<Uuid>), String> {
+    let (mut ended, mut being_sent) = (vec![], vec![]);
     for id in chosen_mls(st, of).await? {
         let mut tx = st.db.begin().await.map_err(text)?;
-        // The job before its document, as the workers lock them.
-        let job = concat!("DELETE FROM jobs WHERE kind = 'mls' AND ref_id = $1 AND ", open_job!());
-        sqlx::query(job).bind(id).execute(&mut *tx).await.map_err(text)?;
+        // The job before its document, as the workers lock them; and until it is deleted none of them takes it.
+        let job = concat!(
+            "SELECT id, coalesce(locked_until > now(), false) FROM jobs WHERE kind = 'mls' AND ref_id = $1 AND ",
+            open_job!(),
+            " FOR UPDATE"
+        );
+        let job: Option<(i64, bool)> = sqlx::query_as(job).bind(id).fetch_optional(&mut *tx).await.map_err(text)?;
+        if let Some((job, taken)) = job {
+            if taken {
+                being_sent.push(id);
+                continue;
+            }
+            sqlx::query("DELETE FROM jobs WHERE id = $1").bind(job).execute(&mut *tx).await.map_err(text)?;
+        }
         let open = "UPDATE documents SET mls_required = false, mls_ended_at = now()
                      WHERE id = $1 AND mls_required AND mls_sent_at IS NULL
                        AND NOT EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = $1 AND transmission LIKE 'mls-%')";
@@ -1142,7 +1180,7 @@ async fn mls_end(st: &AppState, of: &str, reason: &str, actor: &str) -> Result<V
         commit(st, tx, actor, client, "mls.end", &id.to_string(), json!({ "given": of, "reason": reason })).await?;
         ended.push(id);
     }
-    Ok(ended)
+    Ok((ended, being_sent))
 }
 
 // ---- clients and participants ---------------------------------------------------------------------------------------

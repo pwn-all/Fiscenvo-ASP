@@ -661,7 +661,7 @@ async fn evidence(conn: &mut sqlx::PgConnection, st: &AppState, participant: Uui
     ];
     for (name, title) in ITEMS {
         if name == "contact" {
-            let types = crate::national_smp::all_types(&specifications);
+            let types = crate::national_smp::types(&st.cfg, &specifications);
             out.push("4. Receives and sends:".into());
             out.extend(types.iter().map(|(doctype, _)| format!("     {}", doctype.uri())));
             out.push("5. Identifiers here, with the name behind each:".into());

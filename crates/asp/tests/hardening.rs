@@ -197,6 +197,61 @@ fn the_commands_for_the_upgrade_from_2_0_roll_the_workers_first() {
     }
 }
 
+/// 2.0.1 does not bound what many of the documents take that the settings of 2.1 let in. Its own Compose file has none of
+/// these.
+#[test]
+fn the_way_back_to_2_0_gives_the_listeners_the_settings_that_they_had() {
+    let text = read("docs/DEPLOYMENT.md");
+    let (upgrade, back) = text.split_once("\n**Back to 2.0**").unwrap();
+    assert!(
+        upgrade.contains("Keep the `docker-compose.yml` of 2.0.1 beside the new one, as `docker-compose.2.0.1.yml`")
+    );
+    let command = back.split("```").nth(1).unwrap();
+    for part in [":2.0.1 docker compose -f docker-compose.2.0.1.yml ", " --no-deps prod-api prod-ap prod-smp\n"] {
+        assert!(command.contains(part), "{part}: {command}");
+    }
+}
+
+/// The commands of "Certificate rotation", with every copy that DEPLOYMENT.md has its reader make.
+#[test]
+fn a_renewed_certificate_takes_the_place_of_every_copy_of_the_old_one() {
+    let dir = std::env::temp_dir().join(format!("asp-rotation-{}", std::process::id()));
+    let deployment = read("docs/DEPLOYMENT.md");
+    let table =
+        deployment.split("\n| Service | `<service>.env` | Files |\n").nth(1).unwrap().split("\n\n").next().unwrap();
+    let mut copies = vec![];
+    for row in table.lines().skip(1) {
+        let (row, files) = row.rsplit_once(" | ").unwrap();
+        let service = dir.join("secrets").join(row.split('`').nth(1).unwrap());
+        std::fs::create_dir_all(&service).unwrap();
+        let files = files.split('`').filter(|f| f.ends_with(".pem") || f.ends_with(".key"));
+        copies.extend(files.map(|f| service.join(f)));
+    }
+    assert!(copies.len() >= 15, "found the table ({copies:?})");
+    copies.iter().for_each(|copy| std::fs::write(copy, "old").unwrap());
+    for (pair, age) in [("ap", "old"), ("ap", "new"), ("smp", "new")] {
+        for x in ["pem", "key"] {
+            std::fs::write(dir.join(format!("{pair}-{age}.{x}")), age).unwrap();
+        }
+    }
+    let operations = read("docs/OPERATIONS.md");
+    let commands = |after: &str| {
+        let block = operations.split(&format!("\n{after}\n\n```sh\n")).nth(1).unwrap_or_else(|| panic!("no {after}"));
+        block.split("```").next().unwrap().to_string()
+    };
+    // (Without the owner of a file, which nobody but root can give away, and with nothing to restart.)
+    let script = [
+        "set -eu; S=$PWD/secrets; put() { cp \"$2\" \"$S/$1/$3\"; }; restart() { :; }".to_string(),
+        commands("The SMP's in step 4:"),
+        commands("Step 2, when every `asp-ap` holds both pairs:"),
+    ];
+    let out = std::process::Command::new("bash").args(["-c", &script.join("\n")]).current_dir(&dir).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let left: Vec<_> = copies.iter().filter(|copy| std::fs::read_to_string(copy).unwrap() != "new").collect();
+    assert!(left.is_empty(), "still the old ones: {left:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// `document-retry` opens a document of any size that `asp-api` takes, as a worker does.
 #[test]
 fn an_operators_command_may_take_as_much_memory_as_a_worker() {

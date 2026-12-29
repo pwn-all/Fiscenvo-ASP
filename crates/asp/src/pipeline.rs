@@ -365,7 +365,8 @@ pub enum Only<'a> {
     /// Its jobs of these kinds, which were given up. (With the sending goes its report, where that was taken back or
     /// never went out.)
     GivenUp(&'a [&'a str]),
-    /// The report, or its withdrawal, that corner 5 should have answered by this time, and does not have, as it says.
+    /// The report, or its withdrawal, that corner 5 should have answered by this time, and does not have, as it says. It
+    /// was asked about the document as it was then: not one that has changed since.
     Unanswered(time::OffsetDateTime),
 }
 
@@ -467,7 +468,8 @@ pub async fn retry_only(
                 payload,
                 tdd, tdd_instance_id, tdd_receipt, tdd_peer_ap,
                 tdd_withdraw, tdd_withdraw_instance_id, tdd_withdraw_receipt, tdd_withdraw_peer_ap
-         FROM documents d, LATERAL (SELECT NOT starts_with(CASE direction WHEN 'outbound' THEN sender ELSE receiver END, '0248:') AS again) may,
+         FROM documents d, LATERAL (SELECT NOT starts_with(CASE direction WHEN 'outbound' THEN sender ELSE receiver END, '0248:')
+                                           AND updated_at <= coalesce($4, 'infinity') AS again) may,
               LATERAL (SELECT fta_state IN ('withdrawn', 'not_required')
                               AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'report_withdraw' AND ref_id = d.id AND done_at IS NULL) AS back) taken
          WHERE id = $1 FOR UPDATE OF d"
@@ -543,12 +545,17 @@ pub async fn retry_only(
             send_failed,
             send_reconcile,
             "validated",
-            // (Another sending, with times of its own: what its client heard of the last one stays, for `levels`.)
-            "UPDATE documents
-                SET state = 'validated', send_tried_at = NULL, delayed_at = NULL, as4_timestamp = NULL, updated_at = now(),
-                    sendings = CASE WHEN delayed_at IS NULL THEN sendings
-                                    ELSE sendings || ARRAY[send_tried_at, delayed_at] END
-              WHERE id = $1 RETURNING state, fta_state",
+            // (Another sending, with times of its own: what its client heard of the last one stays, for `levels`. None where
+            // an access point has signed for it, and only that is still to be recorded.)
+            if send_reconcile {
+                "UPDATE documents SET state = 'validated', updated_at = now() WHERE id = $1 RETURNING state, fta_state"
+            } else {
+                "UPDATE documents
+                    SET state = 'validated', send_tried_at = NULL, delayed_at = NULL, as4_timestamp = NULL, updated_at = now(),
+                        sendings = CASE WHEN delayed_at IS NULL THEN sendings
+                                        ELSE sendings || ARRAY[send_tried_at, delayed_at] END
+                  WHERE id = $1 RETURNING state, fta_state"
+            },
         ),
         (
             if iras { JOB_IRAS } else { JOB_REPORT },
@@ -604,13 +611,16 @@ pub async fn retry_only(
             queued.push(job.0);
         }
     }
-    // A report that goes out again as it was: its answer is not late for what became of it before (`levels`).
+    // A report that goes out again as it was: its answer is not late for what became of it before (`levels`). Not one that
+    // its open job has sent already: that goes on, and corner 5 may have the report since the first time.
     sqlx::query(
         "UPDATE tdd_attempts a SET as4_timestamp = NULL FROM documents d
           WHERE d.id = $1 AND a.document_id = d.id AND a.receipt IS NULL AND a.mls_at IS NULL
             AND a.instance_id IN (CASE WHEN 'report' = ANY($2) THEN d.tdd_instance_id END,
                                   CASE WHEN 'report_withdraw' = ANY($2) THEN d.tdd_withdraw_instance_id END)
-            AND NOT EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = d.id AND transmission = a.transmission_key)",
+            AND NOT EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = d.id AND transmission = a.transmission_key)
+            AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = CASE a.kind WHEN 'W' THEN 'report_withdraw' ELSE 'report' END
+                                                 AND ref_id = d.id AND done_at IS NULL AND created_at <= a.dispatched_at)",
     )
     .bind(id)
     .bind(&queued)
@@ -774,12 +784,15 @@ pub async fn retry_only(
     if withdrawing && only.is_none() {
         hurry_withdrawal_in(&mut tx, id).await?;
     }
-    // By the rows themselves, as a withdrawal may have been brought forward, or ended, and nothing queued.
-    let mut changed: Vec<String> =
-        sqlx::query_scalar("SELECT kind FROM jobs WHERE ref_id = $1 AND xmin = pg_current_xact_id()::xid ORDER BY id")
-            .bind(id)
-            .fetch_all(&mut *tx)
-            .await?;
+    // By the rows themselves, as a withdrawal may have been brought forward, or ended, and nothing queued. (With their
+    // kinds: the index that has finished jobs too begins with them, and without PostgreSQL 16 and 17 read all jobs.)
+    let mut changed: Vec<String> = sqlx::query_scalar(
+        "SELECT kind FROM jobs WHERE ref_id = $1 AND kind = ANY($2) AND xmin = pg_current_xact_id()::xid ORDER BY id",
+    )
+    .bind(id)
+    .bind(crate::jobs::KNOWN_JOB_KINDS)
+    .fetch_all(&mut *tx)
+    .await?;
     changed.retain(|kind| !queued.contains(&kind.as_str()));
     if !(queued.is_empty() && changed.is_empty()) {
         let mut detail = json!({ "queued": queued, "confirm_c5_missing": confirm_c5_missing });

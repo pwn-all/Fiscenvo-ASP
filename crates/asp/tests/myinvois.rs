@@ -1321,6 +1321,24 @@ async fn a_validated_document_can_be_cancelled() {
     }
     let waiting = "SELECT count(*) FROM jobs WHERE kind = 'send' AND done_at IS NULL";
     assert_eq!((env.doc(&key, id).await["state"].as_str(), env.count(waiting).await), (Some("validated"), 1));
+    // The operator cannot do that for it: `document-retry` leaves it out, before and after, and `status` names it all the same.
+    let said = async |cmd: &str, args: &[&str]| -> Value {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        serde_json::from_str(&fiscenvo_asp::ops::cli(&env.st, cmd, &args, "operator").await.unwrap()).unwrap()
+    };
+    let asks = "ask its client to request the cancellation again, within 72 hours of the validation";
+    let given_up = ["--failed-since", "2026-01-01", "--json"];
+    let counted = said("document-retry", &given_up).await;
+    let row = counted.as_array().unwrap().iter().find(|r| r["what"] == "clear").unwrap();
+    assert_eq!((&row["documents"], &row["left_out"]), (&json!(1), &json!(asks)), "{counted:#}");
+    let done = said("document-retry", &[&given_up[..], &["--yes"]].concat()).await;
+    let why = done["left_out"].as_array().unwrap().iter().find(|l| l["document"] == id).unwrap();
+    assert_eq!((&done["queued"], &why["why"]), (&json!([]), &json!(asks)), "{done:#}");
+    let (status, _) = fiscenvo_asp::ops::status(&env.st, true).await.unwrap();
+    let status: Value = serde_json::from_str(&status).unwrap();
+    let row = &status["given_up"]["rows"][0];
+    let reason = row["reason"].as_str().unwrap();
+    assert!(row["example"] == id && reason.starts_with(asks) && reason.len() > asks.len() + 2, "{status:#}");
     {
         let mut a = irbm.lock().unwrap();
         (a.keep, a.no_details) = (false, false);
