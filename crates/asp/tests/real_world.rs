@@ -1968,6 +1968,12 @@ async fn rw36_receiver_mls_rejection_is_preserved_across_document_retry_and_reco
         .execute(&f.direct)
         .await
         .unwrap();
+    // (Not while a worker is at it.)
+    let held = |until: &str| format!("UPDATE jobs SET locked_until = {until} WHERE kind = 'send' AND ref_id = '{id}'");
+    sqlx::query(sqlx::AssertSqlSafe(held("now() + interval '1 minute'"))).execute(&f.direct).await.unwrap();
+    let early = fiscenvo_asp::cli::command(&env.st, "document-retry", std::slice::from_ref(&id)).await.unwrap_err();
+    assert!(early.contains("or it is being tried") && !env.doc(&a, &id).await.to_string().contains("woken"), "{early}");
+    sqlx::query(sqlx::AssertSqlSafe(held("NULL"))).execute(&f.direct).await.unwrap();
     fiscenvo_asp::cli::command(&env.st, "document-retry", std::slice::from_ref(&id))
         .await
         .expect("document-retry wakes evidence reconciliation");

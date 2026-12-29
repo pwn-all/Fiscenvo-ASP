@@ -106,7 +106,7 @@ curl -sS https://api.example.ae/v1/documents -H "Authorization: Bearer $ASP_KEY"
   the place in your document (`xpath`, `line`) and the rule's page (`link`). `receiver_not_on_peppol` and
   `receiver_unreachable` have none: `message` says what to do ([API.md](API.md#a-document-that-does-not-arrive)).
 * `409`: this UUID or number was already submitted (or the key was used for another document).
-* `503`: try again later with the same `Idempotency-Key` (nothing was stored, or the service is busy).
+* `503`: send the same again later, with the same `Idempotency-Key`. (Should it have been stored at the last moment, you get that one.)
 * `502` or `504` (from the web server in front, while the service is restarted for a moment), network error or timeout: retry with the
   same `Idempotency-Key`; you get the first answer, never a second invoice.
 

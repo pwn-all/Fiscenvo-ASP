@@ -42,7 +42,7 @@ such as the OpenAPI document hold no memory of their own and take no room; an an
 with `Retry-After` when its request stored nothing, and otherwise is sent holding its request slot) and the time per request, body included
 (`REQUEST_TIMEOUT_SECS`). A body over the size limit, whether it says so first or not (chunked), is read and dropped for at most
 `HEADER_READ_TIMEOUT_SECS`, holding no request slot, so that the client can read its `413`; one that takes longer meets a closed
-connection. Only HTTP/1.1 is served (AS4 and SMP are HTTP/1.1; terminators speak it upstream).
+connection. HTTP/1.1 is served, and 1.0, but no HTTP/2 (AS4 and SMP are HTTP/1.1; terminators speak it upstream).
 
 Stopping: `SIGTERM` (what container runtimes send) or `SIGINT` makes `/readyz` fail at once. A process that runs jobs begins no
 more of them, and lets the running ones finish within `SHUTDOWN_DRAIN_SECS`; it hands the others back (another worker takes them
@@ -108,15 +108,15 @@ passes `OPERATOR` on.
   ```sh
   asp() (
     k() { kubectl -n fiscenvo-asp "$@"; }
-    job="asp-operator-$(date +%s)-$RANDOM"
-    k create job "$job" --from=cronjob/asp-operator --dry-run=client -o json \
-      | jq '.spec.template.spec.containers[0] |= (.args = $ARGS.positional | .env += [{name: "OPERATOR", value: $by}])' \
-          --arg by "${OPERATOR:-}" --args -- "$@" | k create -f - >&2 || exit
+    job=$(k create job asp-operator --from=cronjob/asp-operator --dry-run=client -o json \
+      | jq '.metadata |= (del(.name) | .generateName = "asp-operator-") | .spec.template.spec.containers[0] |=
+              (.args = $ARGS.positional | .env += [{name: "OPERATOR", value: $by}])' \
+          --arg by "${OPERATOR:-}" --args -- "$@" | k create -f - -o jsonpath='{.metadata.name}') || exit
     said=
     until k get job "$job" -o jsonpath='{.status.conditions[*].type}' | grep -Eq 'Complete|Failed'; do sleep 1
       # Why its pod does not start, as long as it does not:
       why=$(k get events --field-selector type=Warning,reason!=BackoffLimitExceeded \
-        -o custom-columns=:involvedObject.name,:message | grep "^$job")
+        -o custom-columns=:involvedObject.name,:message | grep "^$job" || true)
       [ "$why" = "$said" ] || echo "$why" >&2; said=$why
     done
     k logs "job/$job" || exit
@@ -133,12 +133,13 @@ passes `OPERATOR` on.
   into the Secret `asp-operator-files` first, also the key for `participant-migrate-out`, which prints one when it gets none:
 
   ```sh
-  kubectl -n fiscenvo-asp create secret generic asp-operator-files --from-file=smp-new.pem
+  kubectl -n fiscenvo-asp create secret generic asp-operator-files --from-file=smp-new.pem &&
   asp sml-smp-certificate /run/secrets/asp/files/smp-new.pem 2027-02-10
-  kubectl -n fiscenvo-asp delete secret asp-operator-files
+  kubectl -n fiscenvo-asp delete secret asp-operator-files   # (`already exists` above? One from before: once more)
   ```
 
-  Only the archives of `rules-import` are too large for that: run it like `key-create`, with `-` as the file. And
+  Only the archives of `rules-import` are too large for that: run it like `key-create`, with `-` as the file. (Before the first
+  start `asp-api` does not run without them. Then run it on any host that reaches the database, with the settings of `asp-api`.) And
   `participants-republish` (Oman) needs the access point's key: run it in a pod of `asp-worker`. `migrate` is no command for it but the
   Job `asp-migrate`, which goes to PostgreSQL itself where the services use PgBouncer.
 
@@ -359,7 +360,7 @@ docker compose --env-file secrets/.env.dev --profile dev up --build
 waits logs "waiting for another process's migrations" every 10 s and gives up after 15 minutes (start it again once the other is
 done). It ends with a line such as `The schema is at migration 59: 2 applied now`. When somebody else uses a table that it
 needs, as a rule a backup or a long report, it waits for five seconds, and whoever comes after it waits as well; then it says
-so, and has changed nothing. Run it again once that is over. Migrations of a later release are left alone, so an older release
+so. What it has done before that step stays, the step has changed nothing: run it again once that is over. Migrations of a later release are left alone, so an older release
 still starts on the newer schema: a rolling upgrade, and [the way back](DEPLOYMENT.md#upgrades) (0.1.1-beta takes [everybody for
 a participant of the UAE](DEPLOYMENT.md#specifications-and-tax-authorities-on-off-and-back)). Migrations 0010, 0012, 0015, 0016,
 0018, 0026, 0028, 0029, 0031, 0033, 0040 to 0042, 0044, 0051, 0053 and 0056 build indexes (on `documents`, `clients`,
@@ -702,7 +703,7 @@ ap_secret() {
 }
 finished() {
   for d in "$@"; do kubectl -n fiscenvo-asp rollout status "deployment/$d" || return; done
-  while kubectl -n fiscenvo-asp get pods | grep Terminating; do sleep 5; done   # the old pods still answer
+  until pods=$(kubectl -n fiscenvo-asp get pods) && ! grep Terminating <<< "$pods"; do sleep 5; done   # the old ones still answer
 }
 ```
 
@@ -881,8 +882,9 @@ It reads the whole log and ends with `head <number>:<seal>`, the last entry. Kee
 the next time: an end that was cut off shows nowhere else. (The leader writes the head into the workers' log too, every
 hour: "the audit log ends here". Wherever you send that log, there is one. So is there in every line of an export: `n`
 and `mac`.) The command above puts the new head in the place of the one that you have only when nothing was found, and never an empty
-one. Run it from cron once a day. When it finds something it exits with 1, and `said` has all of it, the new head too. Once you have
-looked at each entry, keep that head yourself (`sed -n 's/^head //p' said > head`), or the same ones are named again every day:
+one. Run it from cron once a day. When it finds something it exits with 1, and `said` has all of it, the new head too. What it finds it
+names again every day, but for entries that were not sealed by who wrote them: those not any more once you have looked at each and
+keep that head yourself (`sed -n 's/^head //p' said > head`).
 
 | | |
 | - | - |
@@ -1060,7 +1062,8 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   soon after its first successful answer, to an old document or a new one. They are retried for three days (22 attempts), longer
   than a weekend, before they fail; so are those to a receiver whose certificate has expired, was revoked or is of a CA no
   longer trusted, or whose SMP's certificate has expired or was revoked: nothing is sent meanwhile. Once it answers again,
-  `fiscenvo-asp document-retry --failed-since 2026-12-27 --receiver POP000333` sends again what was given up meanwhile (below).
+  `fiscenvo-asp document-retry --failed-since 2026-12-27 --receiver POP000333 --yes` sends again what was given up meanwhile;
+  without `--yes` it counts (below).
   The client is told within ten minutes, in words without addresses (the event `delayed`; the event `failed` has the reason once
   the attempts have run out), and `asp_documents_delayed` counts these documents: Peppol asks you to look into it at once
   (Service Level Requirements 1.0.1, 7). What they wait for is `who` under "Waiting" in `status`: `ap:<name>` is an access point
@@ -1069,8 +1072,8 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   certificate of the receiver's provider is not valid. `registration`: the SML does not know the receiver. `smp:<host>` or
   `sml`: the receiver's SMP or the SML's DNS does not answer. Nothing: a problem of this service, or that access point is busy
   with our other messages; the `reason` says which. Has the receiver moved to another access point, or do you know that it works
-  again? `fiscenvo-asp document-retry <document-id>` tries what waits at once, and says until when it would have waited. That
-  costs none of the 22 attempts. (Where a receiver is, is remembered for ten minutes: ask again then if it has just moved.)
+  again? `fiscenvo-asp document-retry <document-id>` tries what waits at once, and says until when it would have waited. However often
+  you ask, it is given up no earlier for that. (Where a receiver is, is remembered for ten minutes: ask again then if it has just moved.)
 * **Our access point certificate expired:** nothing is sent (jobs wait with "our access point certificate …
   expired"); put the new one in at once, as in step 2 [above](#the-access-point-certificate) but without a second pair (an
   expired one is not used); the waiting jobs go out on their next attempt. The `asp_certificate_expiry_seconds`

@@ -794,6 +794,30 @@ async fn a_body_of_many_times_the_limit_is_taken_and_its_sender_can_read_the_ans
     }
 }
 
+/// With the settings that Peppol asks for the largest AS4 message is as large as all that a listener takes at once: one that
+/// is larger and does not say so gets the 413 all the same, and not a 503 each time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_as4_message_that_is_too_long_for_the_whole_budget_hears_that_it_is_too_long() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (document, message) = (64 << 10, 2 * (64 << 10) + (1 << 20));
+    let env = common::setup_with("rb_as4_long", |c| {
+        (c.max_document_bytes, c.cluster.max_body_bytes_in_flight) = (document, message);
+    });
+    let env = need_db!(env.await);
+    for (length, says) in [(message, "HTTP/1.1 200 "), (message + 1, "HTTP/1.1 413 ")] {
+        let mut s = tokio::net::TcpStream::connect(common::fault::addr_of(&env.as4)).await.unwrap();
+        let head = format!(
+            "POST /as4 HTTP/1.1\r\nHost: x\r\nContent-Type: application/soap+xml\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n{length:x}\r\n"
+        );
+        s.write_all(head.as_bytes()).await.unwrap();
+        s.write_all(&vec![b'x'; length]).await.unwrap();
+        s.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with(says), "{length}: {answer}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn partner_bodies_over_their_limit_hold_no_request_slot_before_authentication() {
     let env = need_db!(

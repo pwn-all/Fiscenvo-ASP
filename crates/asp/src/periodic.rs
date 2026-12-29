@@ -301,11 +301,13 @@ pub async fn leader(st: AppState, mut stop: tokio::sync::watch::Receiver<bool>) 
         }
     }
     if let Some(token) = held {
-        let _ =
-            tokio::time::timeout(Duration::from_secs(5), crate::leader::release(&st.db, LEASE, &st.instance, token))
-                .await;
+        let released = crate::leader::release(&st.db, LEASE, &st.instance, token);
+        let released = tokio::time::timeout(Duration::from_secs(5), released).await;
         st.metrics.is_leader.store(0, std::sync::atomic::Ordering::Relaxed);
-        tracing::info!("leader lease handed back");
+        match released {
+            Ok(Ok(true)) => tracing::info!("leader lease handed back"),
+            _ => tracing::warn!("leader lease not handed back: the next leader takes over once it has expired"),
+        }
     }
 }
 

@@ -262,6 +262,45 @@ async fn a_request_in_hand_is_answered_also_when_the_jobs_have_taken_all_the_tim
     tokio::time::timeout(Duration::from_secs(10), task).await.unwrap().unwrap().unwrap();
 }
 
+/// The database is slow at the moment in which a worker has to stop. The time that its jobs have runs from the signal on: what
+/// does not get through is handed back all the same before the process ends, and not left until its lease is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_that_waits_for_the_database_when_it_has_to_stop_still_hands_its_jobs_back() {
+    let env = need_db!(setup("svc_drain_slow_db").await);
+    let ((_, key), _) = env.seller_and_buyer().await;
+    let (mut cfg, line) = held_line(&env, fault::addr_of(&env.as4)).await;
+    cfg.ops_addr = free_addr();
+    cfg.cluster.shutdown_drain = Duration::from_secs(3);
+    let (stop, task) = started(&env, Service::Worker, cfg).await;
+    post_invoice(&env.api, &key, 1).await;
+    line.stalled().await;
+    let mut slow = env.st.db.begin().await.unwrap();
+    sqlx::query("LOCK TABLE jobs IN ACCESS EXCLUSIVE MODE").execute(&mut *slow).await.unwrap();
+    // (It asks for work every 50 ms, and waits for this now.)
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    stop.send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(5500)).await;
+    slow.commit().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), task).await.unwrap().unwrap().unwrap();
+    let handed_back =
+        "SELECT count(*) FROM jobs WHERE kind = 'send' AND attempts = 0 AND locked_until IS NULL AND done_at IS NULL";
+    assert_eq!(env.count(handed_back).await, 1);
+}
+
+/// A load balancer that asks in the very moment of the signal must not go on sending for that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn readiness_that_was_asked_for_before_the_signal_is_not_answered_with_yes_after_it() {
+    let (env, f) = need_db!(setup_faulty("svc_ready_race", |_| ()).await);
+    let ready = format!("{}/readyz", f.ops);
+    assert_eq!(status(&ready).await, Some((200, "ready".into())));
+    f.db.set(fault::Fault::Hang);
+    let asked = tokio::spawn(async move { status(&ready).await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    env.st.draining.store(true, std::sync::atomic::Ordering::Relaxed);
+    f.db.set(fault::Fault::None);
+    assert_eq!(asked.await.unwrap(), Some((503, "draining".into())));
+}
+
 /// An address that somebody else has: whoever starts the service hears of it at once, and nothing of it is left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_listener_that_cannot_listen_ends_the_process_at_once() {
@@ -747,7 +786,7 @@ async fn a_migration_that_finds_its_table_in_use_says_so_and_goes_through_later(
     let e = fiscenvo_asp::migrate(&pool, None).await.unwrap_err();
     for says in [
         "migrations: migration 58 needs a table that somebody else is using, as a rule a backup or a long report (at this moment: pg_dump since 20",
-        "Z). It has changed nothing, and the services that run go on: run `fiscenvo-asp migrate` again once that is over",
+        "Z). What came before it is done, this step has changed nothing, and the services that run go on: run `fiscenvo-asp migrate` again once that is over",
     ] {
         assert!(e.contains(says), "{says:?}: {e}");
     }

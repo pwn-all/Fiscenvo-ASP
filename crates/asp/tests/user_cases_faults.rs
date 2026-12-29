@@ -295,7 +295,9 @@ async fn a_document_that_is_too_large_for_its_receiver_says_so_and_waits_for_lar
         let sql = "SELECT attempts, waits_for, coalesce(last_error, '') FROM jobs WHERE kind = 'send' AND ref_id = $1";
         sqlx::query_as(sql).bind(id).fetch_one(&f.direct).await.unwrap()
     };
-    too_large();
+    // The first time they hang up before their page is through.
+    let page = "HTTP/1.1 413 Request Entity Too Large\r\nContent-Type: text/html\r\nContent-Length: 500\r\n\r\n<html>";
+    f.peer.set(Fault::Respond(page.into()));
     let id = submitted(1).await;
     jobs::run_due(&env.st).await.unwrap();
     let (attempts, waits_for, error) = job(id).await;

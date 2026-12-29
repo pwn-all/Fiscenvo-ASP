@@ -554,6 +554,12 @@ pub async fn run_one(st: &AppState, job: Job) {
 /// finish. On stop: claims nothing more, lets running jobs finish within SHUTDOWN_DRAIN_SECS, then cancels the
 /// rest and hands their leases back (the attempt is not counted) so another worker takes them at once.
 pub async fn worker(st: AppState, mut stop: tokio::sync::watch::Receiver<bool>) {
+    // (That time runs from the signal on, also while this loop still waits for the database.)
+    let mut told = stop.clone();
+    let told = tokio::spawn(async move {
+        let _ = told.wait_for(|stop| *stop).await;
+        Instant::now()
+    });
     let c = st.cfg.cluster.clone();
     let slots = Arc::new(tokio::sync::Semaphore::new(c.worker_concurrency));
     let held: Arc<Mutex<HashMap<i64, Uuid>>> = Default::default();
@@ -567,7 +573,7 @@ pub async fn worker(st: AppState, mut stop: tokio::sync::watch::Receiver<bool>) 
                 tracing::error!(error = %e, "job queue");
             }
         }
-        let want = (slots.available_permits() as i64).min(c.worker_batch);
+        let want = if *stop.borrow() { 0 } else { (slots.available_permits() as i64).min(c.worker_batch) };
         let mut got = 0;
         if want > 0 {
             match answered(c.job_lease, claim(&st, want)).await {
@@ -597,7 +603,8 @@ pub async fn worker(st: AppState, mut stop: tokio::sync::watch::Receiver<bool>) 
             }
         }
     }
-    let drained = tokio::time::timeout(c.shutdown_drain, async { while running.join_next().await.is_some() {} }).await;
+    let left = c.shutdown_drain.saturating_sub(told.await.map_or(Duration::ZERO, |told| told.elapsed()));
+    let drained = tokio::time::timeout(left, async { while running.join_next().await.is_some() {} }).await;
     if drained.is_err() {
         running.abort_all();
         while running.join_next().await.is_some() {}

@@ -742,7 +742,8 @@ async fn retry_in(
             "UPDATE documents SET fta_state = 'pending', tdd_withdraw_requested_at = coalesce(tdd_withdraw_requested_at, now()), updated_at = now() WHERE id = $1 RETURNING state, fta_state",
         ),
     ] {
-        if !failed && !reconcile || !may(job.0) {
+        // (Only the receipt is still to be recorded: a worker that has the job does so.)
+        if !failed && (!reconcile || in_hand_in(&mut tx, id, job.0).await?) || !may(job.0) {
             continue;
         }
         let anew = failed
@@ -966,6 +967,12 @@ async fn retry_in(
     Ok(RetryOutcome { needs_c5_confirmation, withdrawing, uncorrectable, queued, due })
 }
 
+/// Whether a worker has the job of this `kind` about a document in hand.
+async fn in_hand_in(conn: &mut Conn, id: Uuid, kind: &str) -> Result<bool, sqlx::Error> {
+    let held = "SELECT EXISTS (SELECT 1 FROM jobs WHERE ref_id = $1 AND kind = $2 AND done_at IS NULL AND locked_until > now())";
+    sqlx::query_scalar(held).bind(id).bind(kind).fetch_one(conn).await
+}
+
 /// Whether the last job of this `kind` about a document ended with the last of its attempts. If not, somebody has
 /// refused it, or the receiver was not to be found.
 async fn ran_out_in(conn: &mut Conn, id: Uuid, kind: &str) -> Result<bool, sqlx::Error> {
@@ -1180,10 +1187,10 @@ const TRIED_AGAIN: [&str; 6] = [JOB_SEND.0, JOB_CLEAR.0, JOB_REPORT.0, JOB_REPOR
 /// they would have waited.
 ///
 /// It is an extra attempt, which costs a job none of its own, as in `jobs::answers`: whoever asks for it ten times in
-/// an outage does not have the document given up days earlier. (One that was tried stays one that was tried.) The looks
-/// for a buyer who is not on Peppol begin again, as they count only with some time between them
-/// (`jobs::reported_only`). And a status message that has not been tried goes on waiting for the buyer's word
-/// (MLS_GRACE_SECONDS).
+/// an outage does not have the document given up days earlier. (But for the first: one that was tried stays one that was
+/// tried.) The looks for a buyer who is not on Peppol begin again, as they count only with some time between them
+/// (`jobs::reported_only`, whose count is in the error). And a status message that has not been tried goes on waiting for
+/// the buyer's word (MLS_GRACE_SECONDS).
 async fn hurry_in(
     conn: &mut Conn,
     id: Uuid,
@@ -1191,7 +1198,7 @@ async fn hurry_in(
 ) -> Result<Vec<(String, time::OffsetDateTime)>, sqlx::Error> {
     sqlx::query_as(concat!(
         "UPDATE jobs SET run_at = now(), attempts = attempts - (attempts > 1)::int,
-                last_error = CASE WHEN waits_for IS DISTINCT FROM 'registration' THEN last_error END
+                last_error = CASE WHEN last_error NOT LIKE '% (look _ of _)' THEN last_error END
            FROM (SELECT id AS waiting, run_at AS until FROM jobs WHERE ref_id = $1 AND kind = ANY($2) AND ",
         open_job!(),
         "

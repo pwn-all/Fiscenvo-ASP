@@ -801,7 +801,7 @@
             }
           }
         },
-        "description": "`payload_too_large`: the body (or, for a JSON document, the UBL written from it) is over its limit. The body is read to its end first, however long it is, so that the answer arrives; if that takes too long, the connection is closed with the answer. Not worth retrying.",
+        "description": "`payload_too_large`: the body (or, for a JSON document, the UBL written from it) is over its limit. One that is over the limit for documents is read to its end first, however long it is, so that the answer arrives; if that takes too long, the connection is closed with the answer. Not worth retrying.",
         "headers": {
           "X-Request-Id": {
             "$ref": "#/components/headers/X-Request-Id"
@@ -882,7 +882,7 @@
           "application/json": {
             "example": {
               "error": "unavailable",
-              "message": "the service is temporarily unavailable; nothing was changed, retry later"
+              "message": "the service is temporarily unavailable; send the same request again later"
             },
             "schema": {
               "$ref": "#/components/schemas/ErrorResponse"
@@ -895,7 +895,7 @@
             }
           }
         },
-        "description": "Temporarily unavailable; nothing was stored. JSON when a dependency is down (`unavailable`: the database; `storage_unavailable`: the document store; `validation_unavailable`: the validation service). Plain text when the service has too many requests or too much request data at once. Retry after `Retry-After`, with the same `Idempotency-Key` where there is one.",
+        "description": "Temporarily unavailable. JSON when a dependency is down (`unavailable`: the database; `storage_unavailable`: the document store; `validation_unavailable`: the validation service). Plain text when the service has too many requests or too much request data at once. Send the same request again after `Retry-After`, with the same `Idempotency-Key` where there is one: when the database failed at the last moment a submission may have been stored.",
         "headers": {
           "Retry-After": {
             "$ref": "#/components/headers/Retry-After"

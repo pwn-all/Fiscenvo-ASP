@@ -28,15 +28,15 @@ pub async fn acquire(db: &PgPool, name: &str, holder: &str, ttl: Duration) -> Re
     Ok(row.map(|r| r.0))
 }
 
-/// Gives the lease up at once (on shutdown), so another worker need not wait for it to expire.
-pub async fn release(db: &PgPool, name: &str, holder: &str, token: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE leader_leases SET expires_at = now() WHERE name = $1 AND holder = $2 AND token = $3")
+/// Gives the lease up at once (on shutdown), so another worker need not wait for it to expire. False: somebody else has it.
+pub async fn release(db: &PgPool, name: &str, holder: &str, token: i64) -> Result<bool, sqlx::Error> {
+    let r = sqlx::query("UPDATE leader_leases SET expires_at = now() WHERE name = $1 AND holder = $2 AND token = $3")
         .bind(name)
         .bind(holder)
         .bind(token)
         .execute(db)
         .await?;
-    Ok(())
+    Ok(r.rows_affected() == 1)
 }
 
 /// Starts the run of `task` for `period` in `tx` when `holder` still has lease `name` with `token` and the

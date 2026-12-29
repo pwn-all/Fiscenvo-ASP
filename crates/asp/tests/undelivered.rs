@@ -2795,8 +2795,17 @@ async fn the_way_back_waits_for_what_an_older_worker_cannot_do_and_for_nothing_e
     let sending = |id: &String| format!("send {id}");
     assert_eq!(not_yet().await, [&another, &large].map(sending).into());
 
-    let put = sqlx::raw_sql(sqlx::AssertSqlSafe(aside.replace("<document>", &another))).execute(&w.env.st.db).await;
-    assert_eq!(put.unwrap().rows_affected(), 2, "its sending, and the word to its client");
+    let put_aside = async || -> Vec<Uuid> {
+        let sql = sqlx::AssertSqlSafe(aside.trim_end().trim_end_matches(';').replace("<document>", &another));
+        sqlx::query_scalar(sql).fetch_all(&w.env.st.db).await.unwrap()
+    };
+    let told = "SELECT count(*) FROM jobs WHERE kind = 'delay' AND done_at IS NULL";
+    let words = w.env.count(told).await;
+    w.sql("UPDATE jobs SET locked_until = now() + interval '1 minute' WHERE ref_id = $1 AND kind = 'send'", &another)
+        .await;
+    assert_eq!((put_aside().await.len(), w.env.count(told).await), (0, words), "it is being tried");
+    w.sql("UPDATE jobs SET locked_until = NULL WHERE ref_id = $1", &another).await;
+    assert_eq!((put_aside().await.len(), w.env.count(told).await), (1, words - 1), "and the word to its client");
     assert_eq!(not_yet().await, [&large].map(sending).into());
     // Its receiver is there again: the first success has what waits for it go out, and not what was put aside.
     w.down(false);
@@ -2806,7 +2815,8 @@ async fn the_way_back_waits_for_what_an_older_worker_cannot_do_and_for_nothing_e
     let state = async |id: &str| w.env.doc(&w.key, id).await["state"].as_str().unwrap().to_string();
     assert_eq!((state(&small).await, state(&large).await), ("sent".into(), "sent".into()));
     assert_eq!((state(&another).await, not_yet().await.len()), ("validated".into(), 0));
-    w.attempt(&w.env.st, &another).await;
+    w.retry(&another).await.unwrap();
+    fiscenvo_asp::jobs::run_due(&w.env.st).await.unwrap();
     assert_eq!((state(&another).await, w.arrived(&another).await), ("sent".into(), 1));
 }
 

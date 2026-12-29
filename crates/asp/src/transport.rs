@@ -834,6 +834,12 @@ where
         PostError::Send(silent(m))
     };
     let size = sent.body.len();
+    // No refusal of the document: it arrives once they take more.
+    let too_large = || {
+        crate::metrics::inc(&st.metrics.as4_send_failed);
+        let why = format!("the receiving access point takes no message of this size (HTTP 413 for {size} bytes)");
+        PostError::Send(SendError::Silent { who: format!("{who}{TOO_LARGE}"), why })
+    };
     let res = match req.timeout(allowed(st, size)).body(std::mem::take(&mut sent.body)).send().await {
         Ok(res) => res,
         Err(e) => {
@@ -845,9 +851,11 @@ where
     };
     let status = res.status();
     let ct = res.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    let body = net::capped(res, MAX_AS4_ANSWER)
-        .await
-        .map_err(|e| failed(format!("receiving AP answer (HTTP {status}): {e}")))?;
+    let body = net::capped(res, MAX_AS4_ANSWER).await.map_err(|e| match status {
+        // (Whoever hangs up on a large message may do so before its page is through.)
+        reqwest::StatusCode::PAYLOAD_TOO_LARGE => too_large(),
+        _ => failed(format!("receiving AP answer (HTTP {status}): {e}")),
+    })?;
     if status.is_server_error() && !ct.contains("soap") {
         return Err(failed(format!("receiving AP answered HTTP {status}")));
     }
@@ -870,11 +878,8 @@ where
         forget_smp(st, receiver, doctype, process).await;
     } else if matches!(&read, Err(_) | Ok(Response::Error { signed: false, .. })) {
         stale_smp(st, receiver, doctype, process).await;
-        // No refusal of the document: it arrives once they take more.
         if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
-            crate::metrics::inc(&st.metrics.as4_send_failed);
-            let why = format!("the receiving access point takes no message of this size (HTTP 413 for {size} bytes)");
-            return Err(PostError::Send(SendError::Silent { who: format!("{who}{TOO_LARGE}"), why }));
+            return Err(too_large());
         }
     }
     match read {

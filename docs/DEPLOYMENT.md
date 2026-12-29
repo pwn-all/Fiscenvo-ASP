@@ -36,7 +36,7 @@ round. Newer workers know what older nodes write, not the other way round.
 * Be able to restore the database to this moment ([OPERATIONS.md](OPERATIONS.md#backups-and-restore)). You will hardly need it:
   migrations only add, and an older release runs on the newer schema.
 * No backup (`pg_dump`) or long report may be running: `migrate` waits five seconds for a table that is in use, the clients
-  wait with it, and then it gives up with nothing changed. Run it again later.
+  wait with it, and then it gives up. What it has applied by then stays, and does no harm: run it again later.
 
 **What others see:** nothing on Kubernetes, or where a load balancer has a second replica and looks at `/readyz`. On one host
 the web server in front answers `502` while a process is replaced: for 0.5 to 4 s with separate services or Compose, for a
@@ -51,8 +51,8 @@ first. (Ctrl-D ends it there.)
 
 ### On hosts
 
-As root in the unpacked archive. **One process for everything** (with PgBouncer `migrate` needs `migrate.env` as well, as
-below; where several such processes run, stop all of them before the first one starts again):
+As root in the unpacked archive. **One process for everything** (where several such processes run, stop all of them before the
+first one starts again):
 
 ```sh
 ready() { for p; do curl -fs --retry 60 --retry-delay 1 --retry-max-time 60 --retry-connrefused "127.0.0.1:$p/readyz" &&
@@ -110,7 +110,8 @@ in any case: choose its hour.
 
 Back, with the older files in the place of the newer ones, so that every later command stays at the older release too. Those up
 to 2.2.0 know no variables for [the ports](#docker-compose-the-prod-profile). Nor have they a health check, and `--wait` is
-content with a container that runs: see before each step that `docker compose --profile prod ps` does not say `Restarting`.
+content with a container that runs: see before each step, and after the last one, that `docker compose --profile prod ps` does
+not say `Restarting`.
 
 ```sh
 cp -r ../fiscenvo-asp-2.2.0/{docker-compose.yml,deploy} . && export ASP_IMAGE=ghcr.io/pwn-all/fiscenvo-asp:2.2.0 &&
@@ -128,12 +129,13 @@ and names the manifests of the new release now:
 
 ```sh
 k() { kubectl -n fiscenvo-asp "$@"; }
+hold() { for d; do k patch "deployment/$d" -p '{"spec":{"paused":true}}' || return; done; }
 finished() { for d; do k rollout status "deployment/$d" || return; done    # the new pods are ready, and the old ones gone
-  while k get pods | grep Terminating; do sleep 5; done; }
+  until pods=$(k get pods) && ! grep Terminating <<< "$pods"; do sleep 5; done; }
 migrated() { until k get job asp-migrate -o jsonpath='{.status.succeeded}{.status.failed}' | grep -q .; do sleep 5
     k get pods -l job-name=asp-migrate --no-headers; done                  # (`ErrImagePull`? Ctrl-C, mend it, paste again)
   k logs job/asp-migrate; [ "$(k get job asp-migrate -o jsonpath='{.status.succeeded}')" = 1 ]; }
-k rollout pause deployment/asp-{worker,ap,smp,api}                         # (`already paused` when you repeat it: no harm)
+hold asp-worker asp-ap asp-smp asp-api &&
 k delete job asp-migrate --ignore-not-found && kubectl apply -k overlay && migrated &&
 k rollout resume deployment/asp-worker && finished asp-worker &&
 k rollout resume deployment/asp-ap deployment/asp-smp && finished asp-ap asp-smp &&
@@ -144,7 +146,7 @@ Back, with these functions, once the overlay names the older manifests again. It
 specification that you have turned on since would be off otherwise, and its participants refuse everything.
 
 ```sh
-k rollout pause deployment/asp-{worker,ap,smp,api}
+hold asp-worker asp-ap asp-smp asp-api &&
 k delete job asp-migrate --ignore-not-found && kubectl apply -k overlay &&
 k rollout resume deployment/asp-api && finished asp-api &&
 read -rp 'To 2.0.1 only when the query is empty [Enter] ' &&
@@ -160,21 +162,21 @@ they run as `asp-cli`, with the settings and files of `asp-api` and the SMP's ce
 [more](#docker-compose-the-prod-profile), under `cli`). Where these are on one host:
 
 ```sh
-E=/etc/fiscenvo-asp; useradd --system --no-create-home --shell /usr/sbin/nologin asp-cli
-install -d -o root -g asp-cli -m 0750 $E/secrets/cli; install -o root -g asp-cli -m 0440 -t $E/secrets/cli $E/secrets/api/*
-sed 's#/secrets/api/#/secrets/cli/#' $E/api.env | install -o asp-cli -g asp-cli -m 0600 /dev/stdin $E/cli.env
+E=/etc/fiscenvo-asp
+{ id asp-cli || useradd --system --no-create-home --shell /usr/sbin/nologin asp-cli; } &&
+install -d -o root -g asp-cli -m 0750 $E/secrets/cli && install -o root -g asp-cli -m 0440 -t $E/secrets/cli $E/secrets/api/* &&
+install -o asp-cli -g asp-cli -m 0600 $E/api.env $E/cli.env && sed -i 's#/secrets/api/#/secrets/cli/#' $E/cli.env
 # only where you run an SMP of your own:
-install -o root -g asp-cli -m 0440 -t $E/secrets/cli $E/secrets/worker/smp.{pem,key}
-printf '\nSMP_%s_PATH=%s' CERT $E/secrets/cli/smp.pem KEY $E/secrets/cli/smp.key >> $E/cli.env; echo >> $E/cli.env
+install -o root -g asp-cli -m 0440 -t $E/secrets/cli $E/secrets/worker/smp.{pem,key} &&
+printf '\nSMP_CERT_PATH=%s/smp.pem\nSMP_KEY_PATH=%s/smp.key\n' $E/secrets/cli $E/secrets/cli >> $E/cli.env
 ```
 
 With Compose:
 
 ```sh
-S=$ASP_SECRETS_DIR; install -d -o root -g 65532 -m 0750 "$S/cli"
-install -o root -g 65532 -m 0440 -t "$S/cli" "$S"/api/*
+S=$ASP_SECRETS_DIR; install -d -o root -g 65532 -m 0750 "$S/cli" &&
+install -o root -g 65532 -m 0440 -t "$S/cli" "$S"/api/* && install -m 0600 "$S/api.env" "$S/cli.env"
 install -o root -g 65532 -m 0440 -t "$S/cli" "$S"/worker/smp.{pem,key}   # where you run an SMP of your own
-install -m 0600 "$S/api.env" "$S/cli.env"
 ```
 
 The Compose file and the manifests take [documents of 100 MB](#what-peppol-asks-for) now: see to the memory, and to what stands
@@ -213,13 +215,17 @@ SELECT j.kind, j.ref_id AS document, d.envelope_bytes, j.waits_for, j.first_atte
 ```
 
 Most of it is through in a moment, and whatever else is queued may stay. What the query goes on showing waits for somebody who
-does not answer (`waits_for`). A `report` may stay then: it is built already. A `send` goes on for up to three days: have its
-client cancel the document (`POST /v1/documents/{id}/cancel`, which the older releases know too), or put it aside like this.
-(`UPDATE 0`: it is being tried, repeat it. `document-retry <document>` sends it once the newer release is back.)
+does not answer (`waits_for`). A `report` may stay then: it is built already. A `send` goes on for up to three days: put it aside
+like this, or have its client cancel the document, [where that is possible](API.md#a-document-that-does-not-arrive). (No row: it is
+being tried at this moment, repeat it. `document-retry <document>` sends it once the newer release is back.)
 
 ```sql
-UPDATE jobs SET run_at = now() + interval '1 year', waits_for = NULL, done_at = CASE kind WHEN 'delay' THEN now() END
- WHERE ref_id = '<document>' AND kind IN ('send', 'delay') AND done_at IS NULL AND locked_until IS NULL;
+WITH aside AS (
+  UPDATE jobs SET run_at = now() + interval '1 year', waits_for = NULL
+   WHERE ref_id = '<document>' AND kind = 'send' AND done_at IS NULL AND locked_until IS NULL RETURNING ref_id
+), told AS (
+  UPDATE jobs SET done_at = now() WHERE kind = 'delay' AND done_at IS NULL AND ref_id IN (SELECT ref_id FROM aside)
+) SELECT ref_id AS put_aside FROM aside;
 ```
 
 * **Clients go first:** no `/retry`, `?on=` or `specification` any more, for 2.0.1 no `end_user` and `directory` either, and no
@@ -290,8 +296,9 @@ participant outside the sandbox, or while a `report` or `report_withdraw` job of
 `bis-billing-3` with `SK_C5_PARTICIPANT`, once there was an Omani or a Slovak participant):
 
 1. `participant-tax-id <id> exempt` for those whose sales go to MyInvois or IRAS, once their documents are through.
-2. Take it out of `asp-api` and of your operator's commands, and wait until the old `asp-api` processes are gone. (`status` says from
-   now on that nothing is published for its participants. That is so only after step 4.)
+2. Take it out of `asp-api` and of your operator's commands, and wait until the old `asp-api` processes are gone. With `pint-my` or
+   `pint-sg` go, here and in each service below, all settings of MyInvois or IRAS, which do not start without it. (Where you run its
+   SMP, `status` says from now on that nothing is published for its participants. That is so only after step 4.)
 3. Wait until no participant is `pending`, and none of its documents is still to be sent (`SELECT count(*) FROM jobs j JOIN
    documents d ON d.id = j.ref_id WHERE j.done_at IS NULL AND j.kind IN ('clear', 'send', 'iras') AND d.doctype LIKE ANY
    ('{%<its CustomizationID>%,%<its self-billing one>%}')`). One that failed can still be sent later: it was accepted.
@@ -385,6 +392,11 @@ of each address:
   `max_buffer_size 201MiB` in its place.
 * ingress-nginx, for which `deploy/k8s/ingress.yaml` is made, also needs `client-body-timeout: "120"` in the controller's ConfigMap (it
   has 60). It is retired: [another controller](#another-ingress-controller).
+
+**Idle connections** between the web server and `asp-api` end after 10 s (`HEADER_READ_TIMEOUT_SECS`), and what the web server sends on
+one in that very moment gets `502`. Clients repeat it, but have the web server end them first: ingress-nginx with
+`upstream-keepalive-timeout: "8"` in its ConfigMap, nginx with `keepalive_timeout 8s` in its `upstream`, Caddy with `keepalive 8s` in
+`transport http`. Where it has a time of its own that you cannot change, give `asp-api` a longer one than that.
 
 ## docker compose: the `cluster` profile
 
@@ -557,6 +569,7 @@ patches:
       metadata: { name: asp-config }
       data:
         S3_ENDPOINT: "https://minio.minio:9000"
+        S3_PATH_STYLE: "on"                                       # as MinIO has it
         SSL_CERT_DIR: "/etc/ssl/certs:/run/secrets/asp/own-ca"    # the public CAs, and yours
   - target: { kind: Deployment|Job }
     patch: |-
@@ -683,7 +696,9 @@ The base scales them on CPU. Most jobs wait for somebody else's answer, so with 
 
 **With KEDA.** `deploy/k8s-keda` is the base with the workers scaled by [KEDA](https://keda.sh) 2.x instead of the base's HPA: name it
 instead of `deploy/k8s` in your overlay, once KEDA is installed and the Secret `asp-db` has the key `keda-url` (a
-read-only database role is enough; through PgBouncer or direct). The ScaledObject has three triggers, the largest
+read-only database role is enough; through PgBouncer or direct). `apply` deletes nothing: where the base runs already take its
+autoscaler away first, `kubectl -n fiscenvo-asp delete hpa asp-worker`, and on the way back the `scaledobject` of that name. The
+ScaledObject has three triggers, the largest
 answer wins: the jobs that are due (ready or running; target 64 per worker, each worker runs 32 at once), the age
 of the oldest ready job (target 60 s per worker, catches a small but stuck backlog) and CPU (70 %, needs
 metrics-server). Scale-up doubles at most every 15 s; scale-down waits 5 minutes and removes two workers a minute.
@@ -711,21 +726,21 @@ drained (the script fails unless the workers went above one and back to one).
 **With an external metrics adapter,** for example prometheus-adapter with rules for `max(asp_jobs_ready)` and
 `max(asp_jobs_oldest_ready_seconds)` (every worker reports the same value, that of the whole queue), add this to the patches of your
 overlay: 40 jobs that are due for each worker, and one worker for each minute that the oldest one waits. Only where both can be
-read: as long as one is missing Kubernetes adds workers, and takes none away.
+read: as long as one is missing Kubernetes adds workers, and takes none away. (The base has had both until 2.2.0. This patch fits
+older and newer ones; one of yours that takes them out has to go.)
 
 ```yaml
   - target: { kind: HorizontalPodAutoscaler, name: asp-worker }
     patch: |-
-      - op: add
-        path: /spec/metrics/-
+      - op: replace
+        path: /spec/metrics
         value:
-          type: External
-          external: { metric: { name: asp_jobs_ready }, target: { type: AverageValue, averageValue: "40" } }
-      - op: add
-        path: /spec/metrics/-
-        value:
-          type: External
-          external: { metric: { name: asp_jobs_oldest_ready_seconds }, target: { type: AverageValue, averageValue: "60" } }
+          - type: Resource
+            resource: { name: cpu, target: { type: Utilization, averageUtilization: 70 } }
+          - type: External
+            external: { metric: { name: asp_jobs_ready }, target: { type: AverageValue, averageValue: "40" } }
+          - type: External
+            external: { metric: { name: asp_jobs_oldest_ready_seconds }, target: { type: AverageValue, averageValue: "60" } }
 ```
 
 ## PgBouncer

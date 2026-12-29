@@ -139,20 +139,14 @@ sudo systemd-run --pipe --wait --collect \
   /usr/local/bin/fiscenvo-asp migrate
 ```
 
-For `DATABASE_PGBOUNCER=on` in `asp.env` or scaled deployments, pass a root-only `/etc/fiscenvo-asp/migrate.env`
-(mode `0600`) with the direct `DATABASE_URL`, `DATABASE_PGBOUNCER=off`, and S3 credentials if `BLOB_STORE=s3`.
-`migrate` also reads `PEPPOL_AP_CERT_PATH` (the public access point certificate, not its private key) to validate
-configuration; in scaled deployments ensure `PEPPOL_AP_CERT_PATH` points to a copy readable by `asp-worker` (for
-example `/etc/fiscenvo-asp/secrets/worker/ap.pem` in `migrate.env`, or a shared public certificate path):
+Migrations go to PostgreSQL itself. One process for everything with `DATABASE_PGBOUNCER=on` has that address as
+`DATABASE_DIRECT_URL` in its `asp.env`: it asks for it at each start. For scaled services pass a root-only
+`/etc/fiscenvo-asp/migrate.env` (mode `0600`) with the direct `DATABASE_URL`, `DATABASE_PGBOUNCER=off`, and S3 credentials if
+`BLOB_STORE=s3`. `migrate` also reads `PEPPOL_AP_CERT_PATH` (the public access point certificate, not its private key) to
+validate the configuration: let it point to a copy readable by `asp-worker` (for example
+`/etc/fiscenvo-asp/secrets/worker/ap.pem` in `migrate.env`, or a shared public certificate path):
 
 ```sh
-# All-in-one with PgBouncer:
-sudo systemd-run --pipe --wait --collect \
-  -p User=fiscenvo-asp -p Group=fiscenvo-asp \
-  -p EnvironmentFile=/etc/fiscenvo-asp/asp.env \
-  -p EnvironmentFile=/etc/fiscenvo-asp/migrate.env \
-  /usr/local/bin/fiscenvo-asp migrate
-
 # Scaled services:
 sudo systemd-run --pipe --wait --collect \
   -p User=asp-worker -p Group=asp-worker \

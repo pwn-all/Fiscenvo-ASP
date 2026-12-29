@@ -169,8 +169,9 @@ You need do nothing: it is tried for three days, sooner than `next_attempt_at` o
 is `sent` like any other. (A sale to a Slovak buyer who is not on Peppol may be the exception: when an event says that it was only
 [reported](#oman-and-slovakia-reports-and-corrections), you give it to the buyer another way.) Tell the buyer, or his provider,
 when it is urgent, or give it up as below. One reason you can mend yourself: `the receiver's access point POP000123 takes no message
-of this size`. Unless their provider raises its limit in these three days, only a document with smaller attachments helps: give this
-one up, and issue it anew. In the sandbox a document for
+of this size`. Unless their provider raises its limit in these three days, only a document with smaller attachments helps: issue it
+anew once you have cancelled this one or, where [that is not possible](#a-document-that-does-not-arrive), once it is `failed`. In the
+sandbox a document for
 `0235:1999999904` is delayed ([SANDBOX.md](SANDBOX.md#5-force-the-failures-your-software-must-handle)).
 
 ### Why a document has failed
@@ -258,8 +259,10 @@ sale that the buyer never got:
   authority has answered), then it is `failed` and its report is withdrawn (`fta_state` `withdrawn`, or `not_required` when the
   authority has none; in Slovakia it stands until you decide). You can [send it again](#sending-it-again), under the same
   number: with a new report, or its first one when that has not been withdrawn yet.
-* **You do not want to wait, or not have it sent any more:** `POST /v1/documents/{id}/cancel` with a `reason`, also when it is
-  `failed` already. Nobody can send it again then, and its report is withdrawn: do that before you invoice the same sale anew.
+* **You do not want to wait, or not have it sent any more:** in the UAE, Oman and Slovakia `POST /v1/documents/{id}/cancel` with a
+  `reason`, also when it is `failed` already. Nobody can send it again then, and its report is withdrawn: do that before you
+  invoice the same sale anew. (In Malaysia [MyInvois](#malaysia-myinvois-first) decides. Elsewhere it is tried until it is `sent` or
+  `failed`: until then the buyer may still get it.)
   Between two companies in the UAE that also goes for a document whose receiver signed for it and has not said what became of it by
   `MLS_DEADLINE_MINUTES` (10). The receiver may have a cancelled document all the same: tell them. An event says so when their access point confirms it
   later. The number of a document cancelled in the UAE stays taken.

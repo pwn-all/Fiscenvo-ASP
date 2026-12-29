@@ -117,7 +117,8 @@ const NAMELESS: [&str; 22] = [
 pub(crate) fn changes(cmd: &str, args: &[String]) -> bool {
     let given = |option: &str| args.iter().any(|a| a == option);
     match cmd {
-        "document-retry" if given("--failed-since") || given("--reports-unanswered") => given("--yes"),
+        "document-retry" if given("--reports-unanswered") => given("--yes") && given("--confirm-c5-missing"),
+        "document-retry" if given("--failed-since") => given("--yes"),
         "peppol-reports" => given("--resend"),
         cmd => !NAMELESS.contains(&cmd),
     }
@@ -240,22 +241,17 @@ pub async fn command(st: &AppState, cmd: &str, args: &[String]) -> Result<(), St
             let name = crate::rules::import(&mut *tx, &jar).await?;
             audit(&mut tx, actor, None, None, "rules.import", &name, json!({})).await.map_err(e)?;
             crate::audit::commit(tx, st).await.map_err(e)?;
-            println!("{name} stored");
-            Ok(())
+            print(&format!("{name} stored"))
         }
         ("report-preview", [period, ..]) => {
             let (tsr, eusr) = crate::peppol_reporting::build(st, period).await?;
-            println!("{tsr}\n{eusr}");
-            Ok(())
+            print(&format!("{tsr}\n{eusr}"))
         }
         ("testbed-send", [file, rest @ ..]) if rest.len() < 3 => {
             let dir = rest.first().map_or("testbed-evidence", String::as_str);
             crate::testbed::send(st, file, dir, rest.get(1).map(String::as_str)).await
         }
-        ("service-report", args) => {
-            println!("{}", crate::levels::cli(st, args).await?);
-            Ok(())
-        }
+        ("service-report", args) => print(&crate::levels::cli(st, args).await?),
         ("document-retry", [_]) | ("document-retry", [_, _]) => {
             let (id_str, confirm_c5_missing) = match args {
                 [id] => (id.as_str(), false),
@@ -267,7 +263,7 @@ pub async fn command(st: &AppState, cmd: &str, args: &[String]) -> Result<(), St
             let outcome = crate::pipeline::retry_with(st, id, confirm_c5_missing, actor);
             let outcome = outcome.await.map_err(|e| e.to_string())?;
             for (job, until) in &outcome.due {
-                println!("{id}: {job} is tried now, it would have waited until {}", ops::second(*until));
+                print(&format!("{id}: {job} is tried now, it would have waited until {}", ops::second(*until)))?;
             }
             if outcome.queued.is_empty() {
                 if outcome.needs_c5_confirmation {
@@ -289,10 +285,10 @@ pub async fn command(st: &AppState, cmd: &str, args: &[String]) -> Result<(), St
                     );
                 }
             } else {
-                println!("{id}: {} queued again", outcome.queued.join(" and "));
+                print(&format!("{id}: {} queued again", outcome.queued.join(" and ")))?;
             }
             if let Some(why) = outcome.uncorrectable {
-                println!("{id}: its report, which corner 5 has refused, cannot be corrected: {why}");
+                print(&format!("{id}: its report, which corner 5 has refused, cannot be corrected: {why}"))?;
             }
             Ok(())
         }
@@ -303,21 +299,19 @@ pub async fn command(st: &AppState, cmd: &str, args: &[String]) -> Result<(), St
                 "sml-smp-update" => ("sml.smp_update", sml::Smp::Update(ip), "updated in the SML"),
                 _ => {
                     if let Some(record) = smp(sml::Smp::Read(ip)).await? {
-                        println!("{} {}", record.logical, record.physical);
+                        print(&format!("{} {}", record.logical, record.physical))?;
                     }
                     return Ok(());
                 }
             };
             let detail = json!({ "url": st.cfg.smp_public_url, "address": ip });
             crate::audit::outside(st, actor, None, action, our_smp, detail, smp(op)).await?;
-            println!("{our_smp}: {done}");
-            Ok(())
+            print(&format!("{our_smp}: {done}"))
         }
         ("sml-smp-delete", []) => {
             let change = smp(sml::Smp::Delete);
             crate::audit::outside(st, actor, None, "sml.smp_delete", our_smp, json!({}), change).await?;
-            println!("{our_smp}: removed from the SML");
-            Ok(())
+            print(&format!("{our_smp}: removed from the SML"))
         }
         ("sml-smp-certificate", [path, day @ ..]) if day.len() < 2 => {
             let pem = input(path).and_then(std::io::read_to_string).map_err(|e| format!("{path}: {e}"))?;
@@ -329,15 +323,14 @@ pub async fn command(st: &AppState, cmd: &str, args: &[String]) -> Result<(), St
             let (detail, change) =
                 (json!({ "serial": serial }), sml::announce(st, &pem, day.first().map(date).transpose()?));
             let day = crate::audit::outside(st, actor, None, "sml.smp_certificate", our_smp, detail, change).await?;
-            println!(
+            print(&format!(
                 "Announced for {day}. Until then leave SMP_CERT_PATH and SMP_KEY_PATH as they are.
 The SML changes in the first hours of that day (Brussels time) and refuses the present certificate from then on.
 See that it has:
   SMP_CERT_PATH=<new-certificate.pem> SMP_KEY_PATH=<its key> fiscenvo-asp sml-smp-read <physical-ip>
 prints your SMP. Then put the new files in the place of the present ones and restart asp-worker and asp-smp
 (docs/OPERATIONS.md, \"Certificate rotation\")."
-            );
-            Ok(())
+            ))
         }
         // Status messages to us are looked up like anybody's documents: our SMP serves our own address, and the SML has
         // to name our SMP for it.
@@ -347,14 +340,12 @@ prints your SMP. Then put the new files in the place of the present ones and res
             let action = if create { "sml.address_register" } else { "sml.address_delete" };
             let change = async { sml::manage(st, create, &own).await.map_err(|(_, msg)| msg) };
             let done = crate::audit::outside(st, actor, None, action, &own.value, json!({}), change).await?;
-            println!("{}: {done}", own.value);
-            Ok(())
+            print(&format!("{}: {done}", own.value))
         }
         ("participant-migrate-out", [id]) => {
             let key = sml::migration_key();
             migrate_participant(st, id, sml::Migration::Prepare, &key, None, actor).await?;
-            println!("{key}");
-            Ok(())
+            print(&key)
         }
         ("participant-migrate-out", [id, path]) => {
             migrate_participant(st, id, sml::Migration::Prepare, &read_key(path)?, None, actor).await.map(drop)
@@ -363,7 +354,7 @@ prints your SMP. Then put the new files in the place of the present ones and res
             let (check, key) = (Check::from_args(options, actor)?, read_key(path)?);
             let checked = migrate_participant(st, id, sml::Migration::Complete, &key, Some(&check), actor).await?;
             if !checked.is_empty() {
-                println!("{checked}");
+                print(&checked)?;
             }
             Ok(())
         }
@@ -372,15 +363,14 @@ prints your SMP. Then put the new files in the place of the present ones and res
             let id = Uuid::parse_str(id).map_err(|_| "participant id is a UUID".to_string())?;
             let checked = verify_participant(st, id, &Check::from_args(options, actor)?).await?;
             if !checked.is_empty() {
-                println!("{checked}");
+                print(&checked)?;
             }
-            println!("{id} verified; its registration is queued (GET /v1/participants shows what it waits for)");
-            Ok(())
+            print(&format!("{id} verified; its registration is queued (GET /v1/participants shows what it waits for)"))
         }
         ("participants-republish", []) => {
             let change = async {
                 let told = crate::national_smp::republish(st).await?;
-                println!("{}", told.join("\n"));
+                print(&told.join("\n"))?;
                 match told.iter().filter(|t| t.contains(": FAILED, ")).count() {
                     0 => Ok(()),
                     n => Err(format!("{n} of {} not published", told.len())),
@@ -415,13 +405,18 @@ prints your SMP. Then put the new files in the place of the present ones and res
                 .await
                 .map_err(e)?;
             crate::audit::commit(tx, st).await.map_err(e)?;
-            println!("{value}: {}; documents already submitted keep theirs", tax_id.unwrap_or_default());
-            Ok(())
+            let tax_id = tax_id.unwrap_or_default();
+            let others = if country == "SG" && tax_id == crate::myinvois::EXEMPT {
+                // (`jobs::for_iras`)
+                "nothing goes to IRAS for it any more, not even what still waits for that"
+            } else {
+                "documents already submitted keep theirs"
+            };
+            print(&format!("{value}: {tax_id}; {others}"))
         }
         ("participant-directory", [id, listed]) => {
             let id = Uuid::parse_str(id).map_err(|_| "participant id is a UUID".to_string())?;
-            println!("{}", list_participant(st, id, crate::partner::on_off(listed)?, actor).await?);
-            Ok(())
+            print(&list_participant(st, id, crate::partner::on_off(listed)?, actor).await?)
         }
         _ => Err(usage()),
     }

@@ -122,12 +122,12 @@ fn run(env: &[(&'static str, String)], args: &[&str]) -> (i32, String, String) {
 
 /// [`run`], with `content` as its standard input, which can be read and not opened by its name: a socket, as the pipe of
 /// another user is for a command under `systemd-run --pipe -p User=…`.
-fn run_with_input(env: &[(&'static str, String)], args: &[&str], content: &str) -> (bool, String) {
+fn run_with_input(env: &[(&'static str, String)], args: &[&str], content: &[u8]) -> (bool, String) {
     let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
     let mut c = cmd(env, args);
     c.stdin(std::os::fd::OwnedFd::from(theirs)).stdout(Stdio::piped()).stderr(Stdio::piped());
     let child = c.spawn().unwrap();
-    std::io::Write::write_all(&mut ours, content.as_bytes()).unwrap();
+    std::io::Write::write_all(&mut ours, content).unwrap();
     drop(ours);
     let out = child.wait_with_output().unwrap();
     (out.status.success(), String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned())
@@ -300,20 +300,20 @@ async fn the_operator_commands_manage_clients_keys_participants_and_report_previ
     std::io::Write::write_all(&mut keyboard, br#"{"legal_name":"Acme Trading L.L.C"}"#).unwrap();
     drop(keyboard);
     assert!(set.wait_with_output().unwrap().status.success());
-    // Every command that is given a file takes its own standard input: all of it is read, and `junk` is not what they want.
+    // Every command that is given a file takes its own standard input: all of it is read, and this is not what they want.
     for input in ["-", "/dev/stdin"] {
-        let (done, said) = run_with_input(&env, &["end-user-set", &pid, input], r#"{"agreement_date":"2026-12-01"}"#);
+        let (done, said) = run_with_input(&env, &["end-user-set", &pid, input], br#"{"agreement_date":"2026-12-01"}"#);
         assert!(done && said.contains("record lacks legal_id, address, "), "{input}: {said}");
         let evidence = f.path("evidence");
         for (args, answer) in [
-            (&["end-user-set", &pid, input][..], "expected value at line 1 column 1"),
+            (&["end-user-set", &pid, input][..], "did not contain valid UTF-8"),
             (&["rules-import", input], "is not that of an archive this release uses"),
-            (&["sml-smp-certificate", input], "SML management requires SML_API_URL"),
-            (&["participant-migrate-out", &pid, input], "invalid SML migration key"),
-            (&["participant-migrate-in", &pid, input, "--against", "x"], "in the wrong state for migration"),
+            (&["sml-smp-certificate", input], "did not contain valid UTF-8"),
+            (&["participant-migrate-out", &pid, input], "did not contain valid UTF-8"),
+            (&["participant-migrate-in", &pid, input, "--against", "x"], "did not contain valid UTF-8"),
             (&["testbed-send", input, &evidence], "1 of 1 files without a receipt"),
         ] {
-            let (done, said) = run_with_input(&env, args, "junk");
+            let (done, said) = run_with_input(&env, args, b"\xff");
             assert!(!done && said.contains(answer), "{args:?}: {said}");
         }
     }
@@ -354,7 +354,7 @@ async fn the_operator_commands_manage_clients_keys_participants_and_report_previ
     let (code, _, err) = run(&env, &["participant-remove", &pid]);
     assert_eq!((code, err.contains("usage:")), (1, true), "without a reason: {err}");
     // Nobody reads on, as before `| head`.
-    for args in [&["client-list"][..], &["status"]] {
+    for args in [&["client-list"][..], &["status"], &["service-report", "2026-11"]] {
         let mut child = cmd(&env, args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         drop(child.stdout.take());
         let out = child.wait_with_output().unwrap();

@@ -36,7 +36,7 @@ Linux distributions), attached to each GitHub Release:
 
 The Compose file, `.env.example`, all of `deploy/` (systemd units, Kubernetes manifests, limits, alert rules, PgBouncer's settings) and
 these documents are in the Linux archive, and so under the signed `SHA256SUMS`: [verify it](#verifying-a-release) and unpack it, also
-where you run the image. The releases up to 2.2.0 have them in the repository only, at their tag:
+where you run the image. The releases up to 2.2.0 have the Compose file, the manifests and the documents in the repository only, at their tag:
 
 ```sh
 git clone --depth 1 --branch v2.2.0 https://github.com/pwn-all/Fiscenvo-ASP.git fiscenvo-asp-2.2.0

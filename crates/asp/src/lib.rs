@@ -327,8 +327,9 @@ async fn not_applied(conn: &mut sqlx::PgConnection, what: &str, e: sqlx::Error) 
     .unwrap_or_default();
     let users = users.map(|u| format!(" (at this moment: {u})")).unwrap_or_default();
     format!(
-        "{what} needs a table that somebody else is using, as a rule a backup or a long report{users}. It has changed \
-         nothing, and the services that run go on: run `fiscenvo-asp migrate` again once that is over"
+        "{what} needs a table that somebody else is using, as a rule a backup or a long report{users}. What came before \
+         it is done, this step has changed nothing, and the services that run go on: run `fiscenvo-asp migrate` again \
+         once that is over"
     )
 }
 
@@ -969,10 +970,11 @@ pub const READY_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 /// Ready when not draining and, in time, the database takes writes and its read replica (when the service uses one) and the
 /// object store (where used) answer.
 async fn readyz(State(st): State<AppState>) -> impl IntoResponse {
-    if st.draining.load(std::sync::atomic::Ordering::Relaxed) {
-        return (StatusCode::SERVICE_UNAVAILABLE, "draining");
-    }
-    match tokio::time::timeout(READY_WITHIN, ready(&st)).await {
+    let draining = || st.draining.load(std::sync::atomic::Ordering::Relaxed);
+    let answer = if draining() { Ok(Ok(())) } else { tokio::time::timeout(READY_WITHIN, ready(&st)).await };
+    match answer {
+        // (Also when the signal has come while the database was asked.)
+        _ if draining() => (StatusCode::SERVICE_UNAVAILABLE, "draining"),
         Ok(Ok(())) => (StatusCode::OK, "ready"),
         Ok(Err(why)) => (StatusCode::SERVICE_UNAVAILABLE, why),
         Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "no answer in time"),
@@ -1108,7 +1110,9 @@ pub struct Account(pub Arc<str>);
 pub fn limit<S: Clone + Send + Sync + 'static>(router: Router<S>, st: &AppState, max_body: usize) -> Router<S> {
     let permits = Arc::new(tokio::sync::Semaphore::new(st.cfg.max_concurrent_requests));
     let total = st.cfg.cluster.max_body_bytes_in_flight;
-    let budget = Arc::new(tokio::sync::Semaphore::new(total));
+    // (By a byte more than all of it `api::refuse_oversized` shows that a body without a length is too long. The largest AS4
+    // message may take all of it.)
+    let budget = Arc::new(tokio::sync::Semaphore::new(total + 1));
     let answers = server::AnswerBudget::new(total, (total / 4).max(1));
     let timeout = st.cfg.request_timeout;
     let metrics = st.metrics.clone();
@@ -1233,8 +1237,13 @@ pub async fn serve_service(service: Service) -> Result<(), String> {
         st = &mut connected => st?,
         () = &mut signal => {
             // Not in the middle of a migration: an index that is half built would have to be dropped by hand.
-            let _ = tokio::time::timeout(LAST_REQUESTS, connected).await;
-            tracing::info!("stopped before it was ready");
+            match tokio::time::timeout(LAST_REQUESTS, connected).await {
+                Err(_) if service == Service::All => tracing::warn!(
+                    "stopped before it was ready, perhaps in the middle of a migration: run `fiscenvo-asp migrate` \
+                     before the next start (docs/OPERATIONS.md, \"Migrations\")"
+                ),
+                _ => tracing::info!("stopped before it was ready"),
+            }
             return Ok(());
         }
     };

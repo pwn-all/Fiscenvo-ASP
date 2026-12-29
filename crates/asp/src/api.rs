@@ -95,7 +95,8 @@ pub async fn refuse_oversized(
                         return Some((piece, Some((body, give, left - size))));
                     }
                     let _ = give.send(body);
-                    Some((piece, None))
+                    // A byte more than the limit says it all, and takes no memory from others (`crate::limit`).
+                    Some((piece.map(|piece| piece.slice(..=left)), None))
                 })
             };
             let answer = next.run(req.map(|body| Body::from_stream(within(body)))).await;

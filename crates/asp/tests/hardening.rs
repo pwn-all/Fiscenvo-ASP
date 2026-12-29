@@ -190,9 +190,11 @@ fn pasted(block: &str, fails: &str) -> (bool, Vec<String>) {
         call() { local it="$* ${ASP_IMAGE:-}"; echo "$it" >> calls; [ -z "$FAILS" ] || [[ "$it" != *"$FAILS"* ]]; }
         for p in install systemd-run systemctl cp docker curl read; do eval "$p() { call $p \"\$@\"; }"; done
         sleep() { :; }
+        # (The pods cannot be read at first, then there is an old one, then none.)
+        pods() { call listing; echo >> asked; case $(($(wc -l < asked) % 3)) in 1) return 1 ;; 2) echo a Terminating ;; esac; }
         kubectl() {
           case "$*" in
-            *' get pods') ;;
+            *' get pods') pods ;;
             *'{.status.succeeded}{.status.failed}') [ ! -e looked ] || echo 1; : > looked ;;
             *'{.status.succeeded}') [ "$FAILS" = migrated ] || echo 1 ;;
             *) call kubectl "$@" ;;
@@ -220,12 +222,15 @@ fn each_block_of_an_upgrade_goes_in_its_order_and_ends_at_what_fails() {
     };
     // The way back has its functions from the block before it.
     let ready = hosts.split("\ninstall ").next().unwrap();
-    let rollout = kubernetes.split("\nk rollout pause ").next().unwrap();
+    let rollout = kubernetes.split("\nhold ").next().unwrap();
     let up = |services: &str| format!("docker compose --profile prod up -d --no-deps --wait {services} ghcr.io/");
     let up = ["prod-worker", "prod-ap prod-smp", "prod-api"].map(up);
     let up = up.each_ref().map(String::as_str);
     let resumed = ["asp-worker", "asp-ap deployment/asp-smp", "asp-api"].map(|d| format!("resume deployment/{d} "));
     let resumed = resumed.each_ref().map(String::as_str);
+    let held =
+        ["worker", "ap", "smp", "api"].map(|d| format!("patch deployment/asp-{d} -p {{\"spec\":{{\"paused\":true}}}}"));
+    let held = held.each_ref().map(String::as_str);
     let migrate = "/usr/local/bin/fiscenvo-asp migrate";
     // Until what the older access point, and then the older worker, cannot do is through ("Back to 2.1 or 2.0.1").
     let stops =
@@ -270,6 +275,10 @@ fn each_block_of_an_upgrade_goes_in_its_order_and_ends_at_what_fails() {
         (
             kubernetes.to_string(),
             &[
+                held[0],
+                held[1],
+                held[2],
+                held[3],
                 "delete job asp-migrate",
                 "apply -k ",
                 "migrated",
@@ -285,6 +294,10 @@ fn each_block_of_an_upgrade_goes_in_its_order_and_ends_at_what_fails() {
         (
             format!("{rollout}\n{kubernetes_back}"),
             &[
+                held[0],
+                held[1],
+                held[2],
+                held[3],
                 "delete job asp-migrate",
                 "apply -k ",
                 resumed[2],
@@ -311,16 +324,15 @@ fn each_block_of_an_upgrade_goes_in_its_order_and_ends_at_what_fails() {
         // Compose runs `migrate` once more for a plain `up`, and up to 2.29.0 recreates everything that `--no-deps` has started.
         let plain = calls.iter().find(|call| call.contains(" up ") && !call.contains(" --no-deps --wait prod-"));
         assert_eq!(plain, None);
-        // Kubernetes would roll everything at once. (And what is paused already is no reason to stop.)
-        if let Some(apply) = when(&calls, "kubectl apply ") {
-            let paused = calls[..apply].iter().find(|call| call.contains("rollout pause ")).unwrap();
-            for resumed in resumed.iter().filter(|r| when(&calls, r).is_some()) {
-                assert!(
-                    resumed.split(' ').skip(1).all(|deployment| paused.contains(deployment)),
-                    "{resumed}: {paused}"
-                );
+        if when(&calls, "kubectl apply ").is_some() {
+            // Old pods still answer for a while: each service waits until a list of the pods has none any more.
+            let listed = |calls: &[String]| calls.iter().filter(|call| call.starts_with("listing")).count();
+            let after = resumed.each_ref().map(|r| calls.iter().skip(when(&calls, r).unwrap()));
+            for after in after {
+                let next =
+                    after.skip(1).take_while(|call| !call.contains(" resume ") && !call.contains("read ")).cloned();
+                assert_eq!(listed(&next.collect::<Vec<_>>()), 3, "{calls:#?}");
             }
-            assert!(pasted(&block, "rollout pause").0, "a second time");
             // A pod whose image cannot be pulled never ends: the reader has to see it.
             let seen = when(&calls, "get pods -l job-name=asp-migrate ").is_some();
             assert_eq!(seen, steps.contains(&"migrated"));
@@ -601,7 +613,7 @@ fn daily_check(log: &str, succeeded: &str) -> (bool, String) {
         jq() { cat > /dev/null; }
         kubectl() {
           case "$*" in
-            *' create -f -') cat > /dev/null ;;
+            *' create -f - '*) cat > /dev/null; echo asp-operator-x7k2p ;;
             *' logs '*) [ "$LOG" != '!' ] && printf %b "$LOG" ;;
             *.status.conditions*) echo Complete ;;
             *.status.succeeded*) printf %s "$SUCCEEDED" ;;

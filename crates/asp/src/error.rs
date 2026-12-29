@@ -74,7 +74,7 @@ impl From<sqlx::Error> for ApiError {
             return ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",
-                "the service is temporarily unavailable; nothing was changed, retry later",
+                "the service is temporarily unavailable; send the same request again later",
             );
         }
         ApiError::internal(e)

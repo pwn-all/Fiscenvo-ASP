@@ -114,6 +114,8 @@ async fn in_production_every_command_that_changes_something_wants_a_name() {
         &["document-retry", "--failed-since", "2026-01-01"][..],
         &["document-retry", "--reports-unanswered"],
         &["peppol-reports"],
+        // (`--confirm-c5-missing` is missing.)
+        &["document-retry", "--reports-unanswered", "--yes"],
     ];
     for words in selections {
         command(&nobody, words[0], &words[1..]).await.unwrap_or_else(|e| panic!("{words:?}: {e}"));
