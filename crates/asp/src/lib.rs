@@ -1128,10 +1128,17 @@ pub(crate) async fn shutdown() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-/// Runs `service` until a shutdown signal (the all-in-one process runs everything). On the signal: readiness
-/// fails at once, requests are still served for SHUTDOWN_DELAY_SECS (load balancers notice), then listeners
-/// stop accepting and finish their requests, and the worker stops claiming, lets running jobs finish and hands
-/// back the leases of those that do not within SHUTDOWN_DRAIN_SECS (and the leader lease).
+/// What the listeners have at least to finish the requests in hand, however long the jobs took (SHUTDOWN_DRAIN_SECS
+/// where that is less). With the default settings a process is gone 80 s after the signal at the latest: systemd,
+/// Compose and Kubernetes kill it after 90.
+const LAST_REQUESTS: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Runs `service` until a shutdown signal (the all-in-one process runs everything). On the signal readiness fails at
+/// once (load balancers notice), and the worker claims nothing more, lets running jobs finish and hands back the leases
+/// of those that do not within SHUTDOWN_DRAIN_SECS (and the leader lease). Requests are served all that time, and for
+/// SHUTDOWN_DELAY_SECS at least: a job may be sending to this very process, and its clients would meet a closed door
+/// for as long as its slowest receiver takes. Then the listeners stop accepting and finish their requests in what is
+/// left of SHUTDOWN_DRAIN_SECS ([`LAST_REQUESTS`]).
 pub async fn serve_service(st: AppState) -> Result<(), String> {
     run_until(st, shutdown()).await
 }
@@ -1190,22 +1197,32 @@ pub async fn run_until(
         r = set.join_next() => Some(r.map(|r| r.unwrap_or_else(|e| Err(e.to_string()))).unwrap_or(Ok(()))),
     };
     st.draining.store(true, std::sync::atomic::Ordering::Relaxed);
-    if failed.is_none() && !cfg.cluster.shutdown_delay.is_zero() && s != Service::Worker {
-        tracing::info!(secs = cfg.cluster.shutdown_delay.as_secs(), "draining: readiness fails, still serving");
-        tokio::time::sleep(cfg.cluster.shutdown_delay).await;
-    }
-    let _ = stop_http.send(true);
     let _ = stop_work.send(true);
-    let drain = cfg.cluster.shutdown_drain;
-    let _ = tokio::time::timeout(drain, async { while set.join_next().await.is_some() {} }).await;
-    set.abort_all();
-    if let Some(w) = worker {
+    let (drain, mut delay) = (cfg.cluster.shutdown_drain, cfg.cluster.shutdown_delay);
+    if failed.is_some() || s == Service::Worker {
+        // No load balancer sends anything to a worker.
+        delay = std::time::Duration::ZERO;
+    }
+    if failed.is_some() {
+        let _ = stop_http.send(true);
+    } else {
+        tracing::info!(secs = delay.as_secs(), jobs = worker.is_some(), "draining: readiness fails, still serving");
+    }
+    let jobs = async {
+        let Some(w) = worker else { return std::time::Duration::ZERO };
+        let began = std::time::Instant::now();
         // The worker hands its jobs back by itself within the drain time; this is the backstop.
         let abort = w.abort_handle();
         if tokio::time::timeout(drain + std::time::Duration::from_secs(5), w).await.is_err() {
             abort.abort();
         }
-    }
+        began.elapsed()
+    };
+    let (took, ()) = tokio::join!(jobs, tokio::time::sleep(delay));
+    let _ = stop_http.send(true);
+    let left = drain.saturating_sub(took).max(LAST_REQUESTS.min(drain));
+    let _ = tokio::time::timeout(left, async { while set.join_next().await.is_some() {} }).await;
+    set.abort_all();
     tracing::info!("stopped");
     failed.unwrap_or(Ok(()))
 }

@@ -99,6 +99,186 @@ async fn each_service_runs_its_own_listeners_and_drains_on_a_signal() {
     assert!(run_until(st, async {}).await.unwrap_err().contains("SMP_ADDR"));
 }
 
+/// `service` on the database of `env` with the settings `cfg`, until the sender is used; it is ready.
+async fn started(
+    env: &Env,
+    service: Service,
+    cfg: fiscenvo_asp::config::Config,
+) -> (tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<Result<(), String>>) {
+    let ready = format!("http://{}/readyz", cfg.ops_addr);
+    let st = AppState::build(cfg, service, env.st.db.clone(), env.st.db.clone()).unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(run_until(st, async move {
+        let _ = stopped.await;
+    }));
+    while status(&ready).await != Some((200, "ready".into())) {
+        assert!(!task.is_finished(), "{:?}", task.await);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    (stop, task)
+}
+
+/// `cfg` with the buyer's access point behind a line to `there`, on which the next message is held.
+async fn held_line(env: &Env, there: std::net::SocketAddr) -> (fiscenvo_asp::config::Config, fault::Proxy) {
+    let line = fault::Proxy::start(vec![there]).await;
+    line.set(fault::Fault::StallAt(b"POST /as4".to_vec()));
+    let mut cfg = (*env.st.cfg).clone();
+    let fiscenvo_asp::config::Directory::Static { path } = &mut cfg.directory else { unreachable!() };
+    let mut peers: Value = serde_json::from_slice(&std::fs::read(&*path).unwrap()).unwrap();
+    peers[BUYER]["url"] = format!("{}/as4", line.url()).into();
+    path.push_str(".held.json");
+    std::fs::write(path, peers.to_string()).unwrap();
+    cfg.cluster.worker_poll = Duration::from_millis(50);
+    // (The line has its connection to there while the message is held.)
+    cfg.cluster.header_read_timeout = Duration::from_secs(60);
+    (cfg, line)
+}
+
+async fn post_invoice(api: &str, key: &str, n: u32) -> String {
+    let request = reqwest::Client::new().post(format!("{api}/v1/documents")).bearer_auth(key);
+    let answer = request.header("Content-Type", "application/xml").body(invoice(n)).send().await.unwrap();
+    assert_eq!(answer.status(), 202);
+    answer.json::<Value>().await.unwrap()["id"].as_str().unwrap().into()
+}
+
+/// One process for everything is away while it is replaced, and not as long as its slowest receiver takes. What its
+/// jobs send to its own address (here a document for another client of its own) arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_process_that_stops_answers_everybody_until_its_jobs_are_through() {
+    let env = need_db!(setup("svc_drain_all").await);
+    let ((_, key), _) = env.seller_and_buyer().await;
+    let (api, ap, smp, ops) = (free_addr(), free_addr(), free_addr(), free_addr());
+    let (mut cfg, line) = held_line(&env, ap).await;
+    (cfg.api_addr, cfg.ap_addr, cfg.smp_addr, cfg.ops_addr) = (api, ap, Some(smp), ops);
+    cfg.smp_public_url = Some(format!("http://{smp}"));
+    cfg.cluster.shutdown_drain = Duration::from_secs(60);
+    let (stop, task) = started(&env, Service::All, cfg).await;
+    let first = post_invoice(&format!("http://{api}"), &key, 1).await;
+    line.stalled().await;
+
+    let began = std::time::Instant::now();
+    stop.send(()).unwrap();
+    let ready = format!("http://{ops}/readyz");
+    while status(&ready).await == Some((200, "ready".into())) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let second = post_invoice(&format!("http://{api}"), &key, 2).await;
+    for _ in 0..10 {
+        assert_eq!(status(&ready).await, Some((503, "draining".into())));
+        let (code, metrics) = status(&format!("http://{ops}/metrics")).await.unwrap();
+        assert!(code == 200 && metrics.contains("\nasp_jobs_running "), "{metrics}");
+        assert!(!metrics.contains("\nasp_jobs_running 0\n"), "{metrics}");
+        assert_eq!(status(&format!("http://{api}/healthz")).await, Some((200, "ok".into())));
+        let served = status(&format!("http://{smp}/iso6523-actorid-upis%3A%3A{BUYER}")).await.unwrap();
+        assert!(served.0 == 200 && served.1.contains("ServiceGroup"), "{served:?}");
+        let (code, refused) = {
+            let r = env.http.post(format!("http://{ap}/as4")).body("<x/>").send().await.unwrap();
+            (r.status(), r.text().await.unwrap())
+        };
+        assert!(code == 200 && refused.contains("eb:Error"), "{refused}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!task.is_finished(), "a job still runs");
+
+    line.set(fault::Fault::None);
+    tokio::time::timeout(Duration::from_secs(20), task).await.unwrap().unwrap().unwrap();
+    assert!(began.elapsed() < Duration::from_secs(30), "it does not wait for the time that jobs may take");
+    for listener in [api, ap, smp, ops] {
+        assert!(tokio::net::TcpStream::connect(listener).await.is_err(), "{listener} is closed");
+    }
+    let jobs = async |id: &str| -> Vec<(String, i32, bool, Option<String>)> {
+        let of = "SELECT kind, attempts, done_at IS NOT NULL, last_error FROM jobs WHERE ref_id = $1::uuid AND kind = 'send'";
+        sqlx::query_as(of).bind(id).fetch_all(&env.st.db).await.unwrap()
+    };
+    assert_eq!(jobs(&first).await, [("send".into(), 1, true, None)], "it has arrived at the process that sent it");
+    assert_eq!(env.doc(&key, &first).await["state"], "sent");
+    assert_eq!(jobs(&second).await, [("send".into(), 0, false, None)], "for the next process");
+}
+
+/// Its probes and Prometheus see it until then. Nobody sends it anything, so it does not wait for a load balancer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_that_stops_is_draining_until_its_jobs_are_through() {
+    let env = need_db!(setup("svc_drain_worker").await);
+    let ((_, key), _) = env.seller_and_buyer().await;
+    let (mut cfg, line) = held_line(&env, fault::addr_of(&env.as4)).await;
+    let ops = free_addr();
+    cfg.ops_addr = ops;
+    (cfg.cluster.shutdown_delay, cfg.cluster.shutdown_drain) = (Duration::from_secs(60), Duration::from_secs(60));
+    let (stop, task) = started(&env, Service::Worker, cfg).await;
+    let id = post_invoice(&env.api, &key, 1).await;
+    line.stalled().await;
+    stop.send(()).unwrap();
+    let ready = format!("http://{ops}/readyz");
+    while status(&ready).await == Some((200, "ready".into())) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for _ in 0..10 {
+        assert_eq!(status(&ready).await, Some((503, "draining".into())));
+        assert_eq!(status(&format!("http://{ops}/metrics")).await.map(|(code, _)| code), Some(200));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    line.set(fault::Fault::None);
+    tokio::time::timeout(Duration::from_secs(20), task).await.unwrap().unwrap().unwrap();
+    assert_eq!(env.doc(&key, &id).await["state"], "sent");
+}
+
+/// A receiver that never answers: its job is handed back, and a request that is in hand by then still gets its answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_in_hand_is_answered_also_when_the_jobs_have_taken_all_the_time() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let env = need_db!(setup("svc_drain_late").await);
+    let ((_, key), _) = env.seller_and_buyer().await;
+    let (api, ap, ops) = (free_addr(), free_addr(), free_addr());
+    let (mut cfg, line) = held_line(&env, ap).await;
+    (cfg.api_addr, cfg.ap_addr, cfg.ops_addr) = (api, ap, ops);
+    cfg.cluster.shutdown_drain = Duration::from_secs(4);
+    let (stop, task) = started(&env, Service::All, cfg).await;
+    post_invoice(&format!("http://{api}"), &key, 1).await;
+    line.stalled().await;
+    stop.send(()).unwrap();
+    let mut upload = tokio::net::TcpStream::connect(api).await.unwrap();
+    let body = invoice(2);
+    let head = format!(
+        "POST /v1/documents HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer {key}\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        &body[..100]
+    );
+    upload.write_all(head.as_bytes()).await.unwrap();
+    // The jobs have had their time once nobody is let in any more.
+    while tokio::net::TcpStream::connect(api).await.is_ok() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let handed_back =
+        "SELECT count(*) FROM jobs WHERE kind = 'send' AND attempts = 0 AND locked_until IS NULL AND done_at IS NULL";
+    assert_eq!(env.count(handed_back).await, 1);
+    // (Its end is that of the process, and of every connection.)
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!task.is_finished(), "a request is in hand");
+    upload.write_all(&body.as_bytes()[100..]).await.unwrap();
+    let mut answer = String::new();
+    tokio::time::timeout(Duration::from_secs(10), upload.read_to_string(&mut answer)).await.unwrap().unwrap();
+    assert!(answer.starts_with("HTTP/1.1 202 "), "{answer}");
+    tokio::time::timeout(Duration::from_secs(10), task).await.unwrap().unwrap().unwrap();
+}
+
+/// An address that somebody else has: whoever starts the service hears of it at once, and nothing of it is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_listener_that_cannot_listen_ends_the_process_at_once() {
+    let env = need_db!(setup("svc_taken").await);
+    let (taken, _) = bind().await;
+    let mut cfg = (*env.st.cfg).clone();
+    (cfg.api_addr, cfg.ap_addr, cfg.ops_addr) = (taken.local_addr().unwrap(), free_addr(), free_addr());
+    (cfg.cluster.shutdown_delay, cfg.cluster.shutdown_drain) = (Duration::from_secs(60), Duration::from_secs(60));
+    let others = [cfg.ap_addr, cfg.ops_addr];
+    let st = AppState::build(cfg, Service::All, env.st.db.clone(), env.st.db.clone()).unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(20), run_until(st, std::future::pending())).await;
+    let why = ended.expect("at once").unwrap_err();
+    assert!(why.starts_with("client API 127.0.0.1:") && why.contains("in use"), "{why}");
+    for listener in others {
+        assert!(tokio::net::TcpStream::connect(listener).await.is_err(), "{listener} is closed");
+    }
+}
+
 type Spans = Arc<Mutex<Vec<(HeaderMap, Value)>>>;
 
 async fn collect(State(s): State<Spans>, headers: HeaderMap, body: Bytes) -> &'static str {

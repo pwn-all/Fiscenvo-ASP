@@ -45,7 +45,8 @@ x-asp-prod: &asp-prod
   profiles: ["prod"]
   # Your release image; never the development build (an unset ASP_IMAGE is an invalid reference: nothing starts).
   image: ${ASP_IMAGE:-SET-ASP_IMAGE-to-your-release-image}
-  # SHUTDOWN_DELAY_SECS + SHUTDOWN_DRAIN_SECS and a margin (Docker's default of 10 s would kill running jobs).
+  # Longer than the longest stop (Docker's default of 10 s would kill running jobs): SHUTDOWN_DRAIN_SECS + 20 s for a
+  # worker, SHUTDOWN_DELAY_SECS + SHUTDOWN_DRAIN_SECS for the others.
   stop_grace_period: 90s
   # env_file and the secrets volume are each service's own (below): a compromised service reads no other's keys.
   environment:

@@ -236,10 +236,11 @@ pub struct Cluster {
     pub worker_poll: Duration,
     pub job_lease: Duration,
     pub leader_lease: Duration,
-    /// After SIGTERM: readiness fails at once, requests are still served this long (load balancers notice), then
-    /// the listeners drain.
+    /// After SIGTERM: readiness fails at once, requests are still served this long (load balancers notice), and as long
+    /// as jobs of this process run, then the listeners drain.
     pub shutdown_delay: Duration,
-    /// How long requests and running jobs may take to finish after a shutdown signal.
+    /// How long running jobs may take to finish after a shutdown signal, and requests after that
+    /// (`crate::serve_service`).
     pub shutdown_drain: Duration,
     pub blob_store: BlobStore,
     /// Outbound SMP lookups are cached this long (0: never).
