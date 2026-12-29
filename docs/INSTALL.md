@@ -8,7 +8,8 @@ static Linux binary archive with systemd.
 - **Try it locally on a simulated network:** follow the [Quick start](../README.md#quick-start) (`make quickstart`).
 - **Run the published image (`ghcr.io/pwn-all/fiscenvo-asp:<version>`, `linux/amd64` and `linux/arm64`):** verify
   the image signature first ([RELEASES.md](RELEASES.md#verifying-a-release)), then see
-  [DEPLOYMENT.md](DEPLOYMENT.md) for the `cluster` and `prod` Compose profiles and the Kubernetes base.
+  [DEPLOYMENT.md](DEPLOYMENT.md) for the `cluster` and `prod` Compose profiles and the Kubernetes base. The Compose file and the
+  manifests are in the [Linux archive](RELEASES.md#the-files-of-a-release) of the same release.
 
 ```sh
 docker pull ghcr.io/pwn-all/fiscenvo-asp:2.2.0
@@ -98,7 +99,8 @@ from a source checkout).
 **All-in-one:** copy `.env.example` to `/etc/fiscenvo-asp/asp.env` (`root:fiscenvo-asp`, mode `0640`), set
 `DATABASE_URL`, `ARCHIVE_KEYS`, `API_KEY_PEPPER`, `PEPPOL_STAGE`, outside the UAE `COUNTRY`
 ([CONFIGURATION.md](CONFIGURATION.md#country)), certificate paths under `/etc/fiscenvo-asp/secrets/`,
-and storage (`BLOB_STORE=db` or S3 settings). Place private keys in `/etc/fiscenvo-asp/secrets/` owned by
+and storage (`BLOB_STORE=db` or S3 settings). Write nothing behind a value, no comment either: systemd takes it as part of the value.
+Place private keys in `/etc/fiscenvo-asp/secrets/` owned by
 `root:fiscenvo-asp` mode `0440` (production refuses world-readable private keys):
 
 ```sh
@@ -131,7 +133,7 @@ and `$` in secrets are never interpreted by a shell):
 
 ```sh
 # All-in-one:
-sudo systemd-run --pipe --wait \
+sudo systemd-run --pipe --wait --collect \
   -p User=fiscenvo-asp -p Group=fiscenvo-asp \
   -p EnvironmentFile=/etc/fiscenvo-asp/asp.env \
   /usr/local/bin/fiscenvo-asp migrate
@@ -145,14 +147,14 @@ example `/etc/fiscenvo-asp/secrets/worker/ap.pem` in `migrate.env`, or a shared 
 
 ```sh
 # All-in-one with PgBouncer:
-sudo systemd-run --pipe --wait \
+sudo systemd-run --pipe --wait --collect \
   -p User=fiscenvo-asp -p Group=fiscenvo-asp \
   -p EnvironmentFile=/etc/fiscenvo-asp/asp.env \
   -p EnvironmentFile=/etc/fiscenvo-asp/migrate.env \
   /usr/local/bin/fiscenvo-asp migrate
 
 # Scaled services:
-sudo systemd-run --pipe --wait \
+sudo systemd-run --pipe --wait --collect \
   -p User=asp-worker -p Group=asp-worker \
   -p EnvironmentFile=/etc/fiscenvo-asp/asp.env \
   -p EnvironmentFile=/etc/fiscenvo-asp/migrate.env \
@@ -162,7 +164,8 @@ sudo systemd-run --pipe --wait \
 `migrate` validates the configuration, applies the database schema, stores the validation rules of the specifications
 other than PINT AE (from `repo1.maven.org`; without internet access:
 [`rules-import`](CONFIGURATION.md#country)), creates initial monthly partitions, and ensures the object-store bucket
-when `BLOB_STORE=s3`.
+when `BLOB_STORE=s3`. It ends with the number of the schema and how many migrations it has applied. (`--collect` forgets the run
+also when it has failed: it would stay in `systemctl --failed` otherwise.)
 
 ### 7. Install and start systemd units
 
@@ -200,6 +203,13 @@ journalctl -u fiscenvo-asp -n 20 --no-pager
 for p in 9091 9092 9093 9094; do curl -s "http://127.0.0.1:$p/readyz"; echo " (:$p)"; done
 ```
 
-Next: create your first client account and API key ([OPERATIONS.md](OPERATIONS.md#first-start);
-[how to run its commands](OPERATIONS.md#operator-commands)) and put a TLS terminator in front of the public listeners
-([OPERATIONS.md](OPERATIONS.md#components)).
+Next ([how to run the operator's commands](OPERATIONS.md#operator-commands)):
+
+1. Put a TLS terminator in front of the public listeners ([OPERATIONS.md](OPERATIONS.md#components)). The host must not have its own
+   public name on `127.0.1.1` in `/etc/hosts`, where cloud images write it: the service sends to no private address, not even to
+   itself, so messages between your own clients would fail.
+2. Where you run an SMP, make the SML know it, once: `sml-smp-register <its public IP>`, then `sml-address-register` for your own
+   address ([OPERATIONS.md](OPERATIONS.md#sml-management)). A participant that is verified before that ends `failed`.
+3. Create your first client account and its API key ([OPERATIONS.md](OPERATIONS.md#first-start)).
+
+Later: [upgrades](DEPLOYMENT.md#upgrades), and the way back.

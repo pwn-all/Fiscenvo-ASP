@@ -25,12 +25,25 @@ Linux distributions), attached to each GitHub Release:
 
 | File | Content |
 | ---- | ------- |
-| `fiscenvo-asp-<version>-linux-x86_64.tar.gz` | `x86_64` static binaries (`fiscenvo-asp`, `asp-api`, `asp-ap`, `asp-smp`, `asp-worker`), `deploy/systemd/*.service`, `.env.example`, `INSTALL.txt`, `README.md`, `LICENSE`, `THIRD-PARTY-LICENSES` |
+| `fiscenvo-asp-<version>-linux-x86_64.tar.gz` | `x86_64` static binaries (`fiscenvo-asp`, `asp-api`, `asp-ap`, `asp-smp`, `asp-worker`), [the files that go with them](#the-files-of-a-release), `INSTALL.txt`, `README.md`, `LICENSE`, `THIRD-PARTY-LICENSES` |
 | `fiscenvo-asp-<version>-linux-aarch64.tar.gz` | Same contents for 64-bit ARM (`aarch64`) |
 | `fiscenvo-asp-<version>-linux-<arch>.cdx.json` | What is in the archive's binaries: every crate they depend on, with its version and licence (CycloneDX 1.6) |
 | `fiscenvo-asp-<version>-image-<arch>.cdx.json` | The same for the container image (`amd64`, `arm64`), with the Debian packages of its base |
 | `SHA256SUMS` | SHA-256 checksums of the files above |
 | `SHA256SUMS.sigstore.json` | Keyless Sigstore signature bundle for `SHA256SUMS` |
+
+### The files of a release
+
+The Compose file, `.env.example`, all of `deploy/` (systemd units, Kubernetes manifests, limits, alert rules, PgBouncer's settings) and
+these documents are in the Linux archive, and so under the signed `SHA256SUMS`: [verify it](#verifying-a-release) and unpack it, also
+where you run the image. The releases up to 2.2.0 have them in the repository only, at their tag:
+
+```sh
+git clone --depth 1 --branch v2.2.0 https://github.com/pwn-all/Fiscenvo-ASP.git fiscenvo-asp-2.2.0
+```
+
+As a remote base of kustomize the repository needs `GIT_DEFAULT_HASH=sha256` in the environment, as its objects are SHA-256. And the
+files in those older archives belong to another user: unpack them with `tar --no-same-owner` when you are root.
 
 ### What is inside
 
@@ -114,13 +127,56 @@ Each command must exit 0. With `--format json --jq '.[0].verificationResult.sign
   only when the version is at or above the highest existing stable semver tag. Delete the tag of a release that never came
   out: it would hold both back.
 - Schema migrations are additive; run `fiscenvo-asp migrate` before rolling the services to a new release
-  ([DEPLOYMENT.md](DEPLOYMENT.md)). When upgrading from a release older than migration 0021, drain workers older
+  ([DEPLOYMENT.md](DEPLOYMENT.md#upgrades)). When upgrading from a release older than migration 0021, drain workers older
   than migration 0021 before running `migrate` so legacy workers do not record refusals into `jobs.peer_refused`
   after migration 0022 backfills single-transmission refusals into `peer_refusals` (and drain pre-0020 API
   replicas before issuing new operator suspensions or reactivations).
 - Any `/v1` API change is recorded in [`openapi.yaml`](openapi.yaml) and the release notes below.
 
 ## Release notes
+
+### 2.2.1
+
+For whoever runs it: shorter restarts, commands that say more, and one text for every upgrade. Real installations, on systemd, Compose
+and Kubernetes, went from 2.0.1 to 2.2.0 and back by the documents while invoices were flowing. None of 127 049 was lost or doubled; what
+their operators stumbled over is mended here.
+
+Upgrading from 2.2.0: there is no migration and nothing to configure, and the order does not matter. Take the new Compose file and
+`deploy/` too. If an external metrics adapter scales your workers on the queue, add [its patch](DEPLOYMENT.md#autoscaling-the-workers-on-the-queue)
+to your overlay, as the base looks at the CPU only now. From 2.1 or 2.0.1 it is one step as well ([DEPLOYMENT.md](DEPLOYMENT.md#upgrades)).
+
+New for operators:
+
+- **Upgrades to paste.** [One block](DEPLOYMENT.md#upgrades) for each way to run it, and one for the way back: one process for everything,
+  separate services on hosts, Compose, Kubernetes. Each ends at what fails, while the old release goes on.
+- **A restart of one process** is over in a moment. It finishes its jobs first and answers requests meanwhile; it was away for as long as
+  its slowest receiver took, up to a minute. And it no longer looks through all stored documents at each start.
+- **`migrate` says what it has done:** the number of the schema, and how many migrations it has applied. When a backup or a long report
+  is in its way it says so in words. It refuses limits that `asp-api` and `asp-ap` would refuse, before these are replaced.
+- **`fiscenvo-asp ready`** says whether the service is ready, or why not. The Compose profile `prod` has it as its health check, so that
+  `docker compose up -d --wait` waits for the new container, and fails when it does not get there.
+- **Which release runs** is in the first line of each log and in `asp_service_info{version=…}`. When the object store is not ready the
+  log has its answer.
+- **The archives** have the Compose file, all of `deploy/` and the documents, and their files belong to root.
+- **The commands:** `document-retry <document-id>` also sends at once what waits for its next attempt. `end-users-due` names whom nobody
+  has checked yet, however far the day is. `status` names registered participants for whom nothing is published, because their
+  specification is not in `PEPPOL_SPECIFICATIONS`. `document-show` has the receiver's answer and its time. `-` in the place of a file is
+  what you pipe into the command. A name (`--by`) is asked for only when something changes. `audit-verify` prints all that it finds, with
+  the new head, to its output. `sml-smp-register`, `-update` and `-delete` say that it is done.
+- **Compose:** the ports of the profile `prod` can be set (`ASP_PROD_API_PORT`, `ASP_PROD_AP_PORT`, `ASP_PROD_SMP_PORT`).
+
+Mended:
+
+- A client reads `413` for a document over the limit whatever its size; through a web server it mostly got `502` for one of more than four
+  times the limit, and repeated it.
+- When the receiver's access point answers `413`, client and operator read that it takes no message of this size, not that it does not
+  answer.
+- With one process for everything, documents and status messages between two of its own clients no longer fail during a restart, to be
+  repeated minutes later.
+- `deploy/k8s`: the workers' autoscaler took no worker away as long as the queue's metrics could not be read; and a migration Job that
+  fails keeps its log.
+- `fiscenvo-asp` without a command prints the list of commands; it crashed. Slow statements are not logged into the terminal any more.
+  `sml-smp-certificate` writes the serial number into the audit log also from a file with the whole chain.
 
 ### 2.2.0
 
@@ -130,10 +186,9 @@ sender repairs without the operator.
 Upgrading from 2.1.0:
 
 1. There is nothing to configure. Run `migrate` (migrations `0058` and `0059`; not through PgBouncer), then roll **every `asp-worker`**,
-   only then `asp-ap` and `asp-smp`, and `asp-api` last: [DEPLOYMENT.md](DEPLOYMENT.md#from-21-to-22-and-back) says why, and has the
-   way back. What an access point has refused before the upgrade stays the same message when it is sent again, and may be refused
-   once more: `repair` says `operator` then, and that access point's operator has to forget the message id, or the client issues the sale
-   anew under another number, and first cancels this document where a tax authority has it.
+   only then `asp-ap` and `asp-smp`, and `asp-api` last ([DEPLOYMENT.md](DEPLOYMENT.md#upgrades), with the
+   [way back](DEPLOYMENT.md#back-to-21-or-201)). What an access point has refused before the upgrade stays the same message when it is
+   sent again, and may be refused once more ([what to do then](DEPLOYMENT.md#from-21)).
 2. Tell your clients what is under "For clients" below, before the first `asp-worker` runs this release: webhooks have their new fields from
    then on.
 
@@ -202,23 +257,25 @@ What Peppol and the tax authorities ask of an accredited provider, and commands 
 Upgrading from 2.0.1:
 
 1. Take over `deploy/k8s` (memory, limits, `AP_CONTACT_URL`; new: `operator.yaml`), the Compose file with `deploy/peppol.env`, and
-   `deploy/prometheus/alerts.yml`. With Compose keep the `docker-compose.yml` of 2.0.1 beside the new one, as
-   `docker-compose.2.0.1.yml`: the way back needs it. Both deployments now take documents of 100 MB and wait 120 seconds, as Peppol asks:
+   `deploy/prometheus/alerts.yml` ([where they are](#the-files-of-a-release)), and keep those of 2.0.1 for the way back. Both deployments
+   now take documents of 100 MB and wait 120 seconds, as Peppol asks:
    `asp-ap` and `asp-worker` may use 2 GiB of memory each and `asp-api` 3 GiB, your ingress controller needs
    `client-body-timeout: "120"`, and a smaller `MAX_BODY_BYTES_IN_FLIGHT` of your own has to go up
-   ([DEPLOYMENT.md](DEPLOYMENT.md#what-peppol-asks-for)).
+   ([DEPLOYMENT.md](DEPLOYMENT.md#what-peppol-asks-for)). On Kubernetes add `asp-operator` to the network policy that you have written
+   for an object store of your own: `document-retry` reads from it.
 2. Set `AP_CONTACT_URL`, a page or `mailto:` address where other providers reach you: our SMP publishes it.
 3. Workers and, for `participant-migrate-out`, the operator's commands connect to `directory.peppol.eu` now (test stage:
    `test-directory.peppol.eu`), port 443. Open that, or set `DIRECTORY_API_URL=off`.
 4. In production every command that changes something wants to know who runs it: give your scripts `--by "<name>"`, or set `OPERATOR`.
    `participant-verify` and `participant-migrate-in` also need `--against <register or document>`, a complete record of the company, and
    with `--record <n>` which version of it was checked.
-5. Upgrade in this order, with the commands that [DEPLOYMENT.md](DEPLOYMENT.md#from-20-to-21-and-back) has for systemd, Compose and
+5. Upgrade in this order, with the commands that [DEPLOYMENT.md](DEPLOYMENT.md#upgrades) has for systemd, Compose and
    Kubernetes (where `kubectl apply -k` alone rolls everything at once): `migrate` (migrations `0049` to `0057`; not through PgBouncer),
-   `fiscenvo-asp end-users-deadline <day>` (by then everybody whom you serve already has to be checked, and without it they are due at once:
-   [OPERATIONS.md](OPERATIONS.md#who-your-end-users-are)), **every `asp-worker`**, only then `asp-ap` and `asp-smp`, and `asp-api` last: a
-   worker or an access point of 2.0 fails for good some of what the new nodes take. The operator's commands need a user (`asp-cli`) or secrets (`cli.env`, `cli/`) of
-   their own from now on. The way back is there too.
+   **every `asp-worker`**, only then `asp-ap` and `asp-smp`, and `asp-api` last: a
+   worker or an access point of 2.0 fails for good some of what the new nodes take. With separate services the operator's commands need
+   [a user (`asp-cli`) or secrets (`cli.env`, `cli/`) of their own](DEPLOYMENT.md#from-201) from now on. At the end run
+   `fiscenvo-asp end-users-deadline <day>`: by then everybody whom you serve already has to be checked, and without it they are due at once
+   ([OPERATIONS.md](OPERATIONS.md#who-your-end-users-are)). The [way back](DEPLOYMENT.md#back-to-21-or-201) is there too.
 6. Clients and partners send `end_user` and `directory` with a participant only when every `asp-api` runs this release: an older one
    takes a client's claim and drops them, and refuses a partner's (`422`).
 7. When the last node of 2.0 has been gone for an hour, and everything it wrote is sealed: `fiscenvo-asp audit-verify`. It names each

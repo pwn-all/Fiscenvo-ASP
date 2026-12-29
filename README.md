@@ -152,7 +152,8 @@ curl -s $ASP_API/v1/documents/$ID -H "Authorization: Bearer $SANDBOX_KEY"
 A few seconds later the status is `delivered` and `fta_state` is `accepted`, from the simulated network; nothing
 leaves the service. `make down` removes the containers and volumes. For installing published releases on Linux
 (container image or static binaries with systemd), see [INSTALL.md](docs/INSTALL.md) and
-[RELEASES.md](docs/RELEASES.md). Next: [SANDBOX.md](docs/SANDBOX.md) and
+[RELEASES.md](docs/RELEASES.md): each release's archive also has the Compose file, the Kubernetes manifests and these
+documents. [Upgrades](docs/DEPLOYMENT.md#upgrades) are one block to paste. Next: [SANDBOX.md](docs/SANDBOX.md) and
 [CONNECTING.md](docs/CONNECTING.md).
 
 ## Documentation

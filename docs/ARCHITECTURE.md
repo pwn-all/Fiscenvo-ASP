@@ -863,8 +863,9 @@ after accounting for per-invoice operation multiplicity), so an optional Redis b
 
 ### Operations
 
-Each service drains on SIGTERM (readiness fails at once, requests still served for `SHUTDOWN_DELAY_SECS`, then the
-listeners stop accepting and finish; workers hand back unfinished jobs and the leader lease). `/readyz` checks
+Each service drains on SIGTERM: readiness fails at once, and workers let running jobs finish and hand back the others and the leader
+lease. Requests are served meanwhile, for `SHUTDOWN_DELAY_SECS` at least, as a job may be sending to this very process; then the
+listeners stop accepting and finish. `/readyz` checks
 that the database takes writes and, where used, the read replica and the object store. Metrics per service on the ops listener: counters per process,
 queue depth and age from the database (`asp_jobs_ready`, `asp_jobs_oldest_ready_seconds`, `asp_jobs_running`,
 `asp_jobs_dead`; `asp_documents_oldest_open_seconds` and `asp_mls_oldest_open_seconds`, also while a document or an MLS only

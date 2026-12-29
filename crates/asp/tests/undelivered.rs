@@ -2651,6 +2651,46 @@ async fn during_an_upgrade_the_operator_can_mend_what_an_old_node_leaves() {
     w.reaches(&id, "failed", "withdrawn").await;
 }
 
+/// docs/DEPLOYMENT.md, "Back to 2.1 or 2.0.1": its query names what an older worker cannot do as long as that is still to be done,
+/// and nothing that may wait; and what nobody takes can be put aside until the newer release is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_way_back_waits_for_what_an_older_worker_cannot_do_and_for_nothing_else() {
+    let w = need_db!(world("und_way_back").await);
+    let guide = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/DEPLOYMENT.md")).unwrap();
+    let sql: Vec<_> = guide.split("```sql\n").skip(1).map(|block| block.split("```").next().unwrap()).collect();
+    let [query, aside] = sql[..] else { panic!("{sql:?}") };
+    let not_yet = async || -> std::collections::BTreeSet<String> {
+        let ids = format!("SELECT kind || ' ' || document FROM ({}) q", query.trim_end().trim_end_matches(';'));
+        let ids: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(ids)).fetch_all(&w.env.st.db).await.unwrap();
+        ids.into_iter().collect()
+    };
+    let another = w.refused("NO", 1, "not_required").await;
+    assert!(not_yet().await.is_empty(), "nothing of it is to be done");
+    w.down(true);
+    assert_eq!(w.send_again(&another).await.0, 202);
+    let (small, large) = (w.accepted(&document("NO", 2)).await, w.accepted(&document("NO", 3)).await);
+    for id in [&another, &small, &large] {
+        w.attempt(&w.env.st, id).await;
+    }
+    w.sql("UPDATE documents SET envelope_bytes = 5000001 WHERE id = $1", &large).await;
+    let sending = |id: &String| format!("send {id}");
+    assert_eq!(not_yet().await, [&another, &large].map(sending).into());
+
+    let put = sqlx::raw_sql(sqlx::AssertSqlSafe(aside.replace("<document>", &another))).execute(&w.env.st.db).await;
+    assert_eq!(put.unwrap().rows_affected(), 2, "its sending, and the word to its client");
+    assert_eq!(not_yet().await, [&large].map(sending).into());
+    // Its receiver is there again: the first success has what waits for it go out, and not what was put aside.
+    w.down(false);
+    w.sql("UPDATE jobs SET wake_from = now(), run_at = now() + interval '5 hours' WHERE ref_id = $1", &large).await;
+    w.attempt(&w.env.st, &small).await;
+    while fiscenvo_asp::jobs::run_due(&w.env.st).await.unwrap() > 0 {}
+    let state = async |id: &str| w.env.doc(&w.key, id).await["state"].as_str().unwrap().to_string();
+    assert_eq!((state(&small).await, state(&large).await), ("sent".into(), "sent".into()));
+    assert_eq!((state(&another).await, not_yet().await.len()), ("validated".into(), 0));
+    w.attempt(&w.env.st, &another).await;
+    assert_eq!((state(&another).await, w.arrived(&another).await), ("sent".into(), 1));
+}
+
 /// The buyer writes the invoice, and its seller is not on Peppol: other endpoints, or none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_self_billing_buyer_is_told_what_goes_for_the_seller() {

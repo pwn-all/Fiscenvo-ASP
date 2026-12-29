@@ -22,282 +22,278 @@ and on any inconsistent setting.
 
 ## Upgrades
 
-A rolling upgrade: run `migrate` (migrations only add; the previous release keeps working on the new schema), then
-roll the services in any order (CI does it under load from the last release, and back: `make upgrade-test`), unless the release says
-otherwise in [RELEASES.md](RELEASES.md): [2.2](#from-21-to-22-and-back) and [2.1](#from-20-to-21-and-back) want their workers first, 2.0.1 wants those of 2.0.0
-stopped first, and `migrate` once more in the end. Migrations from 0009 on apply to a live database without long strong locks: one that
-runs in a transaction sets `lock_timeout` (a migration that would queue behind a long transaction fails and is run again,
-instead of blocking every query) and adds foreign keys `NOT VALID` first; indexes on existing tables are built `CONCURRENTLY`,
-in files of their own without a transaction;
-from 0019 on, a migration that runs in a transaction takes strong locks on one existing table at most, so it never
-holds one table while it waits for another (`tests/partitions.rs` checks every new file). 0001-0008 are for an empty database (a fresh installation): they
-take strong locks while they build. A service drains on SIGTERM (readiness fails, requests still served for
-`SHUTDOWN_DELAY_SECS`, then up to `SHUTDOWN_DRAIN_SECS` to finish); workers hand unfinished jobs back.
+From 2.0.1, 2.1 or 2.2 to the present release is one step, with one `migrate`: do what is under [From 2.0.1](#from-201) and
+[From 2.1](#from-21), as far as it is about you. An older release goes to 2.0.1 first, as its [notes](RELEASES.md#201) and
+those of [2.0.0](RELEASES.md#200) say.
 
-Upgrading to partners and the sandbox (migrations 0009–0017): roll **every** worker to this release before you
-create the first partner or sandbox account. An older worker knows neither: it would run a sandbox account's jobs
-on the real network and deliver a partner's events to the client's webhook. Migrations 0010, 0012, 0015, 0016, 0018, 0026, 0028,
-0029, 0031, 0033, 0040 to 0042, 0044, 0051, 0053 and 0056 build indexes with `CREATE INDEX CONCURRENTLY` (writes go on meanwhile; each waits for transactions older than
-itself). `migrate` and
-`serve` run them under an advisory lock that they poll, so two processes starting at once take turns (`asp::migrate`); the
-services only check the schema.
+**The order** is `migrate`, every `asp-worker`, then `asp-ap` and `asp-smp`, and `asp-api` last; on the way back the other way
+round. Newer workers know what older nodes write, not the other way round.
 
-Upgrading from a release older than migration 0021: drain workers older than migration 0021 before running
-`fiscenvo-asp migrate` so legacy workers cannot write to the retired `jobs.peer_refused` column after migration 0022
-backfills `peer_refusals` (migration 0022 carries over single-transmission `send` and `report` refusals; multi-transmission
-`mls` and `peppol_report` refusals from before 0021 did not record which part failed and are not guessed). When
-upgrading from before migration 0020, migration 0022 preserves `clients.disabled = true` on carried-over operator
-suspensions so still-running pre-0020 API replicas never reactivate suspended accounts during a rolling upgrade or
-rollback; drain pre-0020 API replicas before issuing new operator suspensions or reactivations.
+**Before you begin:**
 
-Upgrading from a pre-PASR release (migration `0026` or earlier): raise `RETENTION_YEARS >= 7` (and
-`MLS_TYPE=ALWAYS_SEND`, `FTA_C5_CONFIRMATION=mls` in production) and run `fiscenvo-asp migrate` first. Because older
-`asp-worker` replicas do not recognize `report_withdraw` jobs, either set `ENABLE_TDD_WITHDRAW=false` while rolling
-`asp-ap` and `asp-worker` (then flip `ENABLE_TDD_WITHDRAW=true` once every `asp-worker` runs the new binary and run
-`fiscenvo-asp document-retry` for any withdrawals requested during cutover), or roll **all** `asp-worker` replicas
-strictly before rolling `asp-ap` ([RELEASES.md](RELEASES.md), [OPERATIONS.md](OPERATIONS.md)).
+* Read the [notes](RELEASES.md#release-notes) of every release in between, and fetch [the files of the
+  release](RELEASES.md#the-files-of-a-release). Keep those of the present one for the way back.
+* Be able to restore the database to this moment ([OPERATIONS.md](OPERATIONS.md#backups-and-restore)). You will hardly need it:
+  migrations only add, and an older release runs on the newer schema.
+* No backup (`pg_dump`) or long report may be running: `migrate` waits five seconds for a table that is in use, the clients
+  wait with it, and then it gives up with nothing changed. Run it again later.
 
-### From 2.0 to 2.1, and back
+**What others see:** nothing on Kubernetes, or wherever a second replica stands behind a load balancer. On one host the web
+server in front answers `502` while a process is replaced: for 0.5 to 4 s with separate services or Compose, for a second or
+less with one process for everything (one of a release before 2.2.1 first ends its last job, up to a minute). Clients
+[repeat](API.md#retrying-safely), and so do other access points. A worker finishes what it has in hand, a large document in up
+to a minute; nothing else is sent meanwhile.
 
-The workers go first, and back last. A node of 2.1 takes what a worker of 2.0 cannot do: an invoice of more than 500 000
-XML nodes (some 7 MB of lines), from a client or from another access point, and a receiver that is found through its
-SMP's redirect. At a worker of 2.0 the report of the one and the sending of the other fail for good, whichever node has
-taken them (`fiscenvo-asp document-retry <id>` repeats them later). And an access point of 2.0 refuses for good what is
-larger than its `MAX_DOCUMENT_BYTES`, also when the new API has taken it for another client of yours. So the order is:
-`migrate`, `end-users-deadline`, every `asp-worker`, once no worker of 2.0 is left `asp-ap` and `asp-smp`, and `asp-api`
-last. `asp` is the function for your deployment from [Operator commands](OPERATIONS.md#operator-commands), with your name in
-`OPERATOR`; the day is explained in [Who your end users are](OPERATIONS.md#who-your-end-users-are).
+**Each block is one chain,** for `bash`: what fails ends it, and what still runs goes on. Mend what it says, or what the log of
+a program says that does not start, and paste it again. After each step it waits for the new process, as `systemctl restart`
+succeeds also when a program ends at once. The way back stops twice until you press Enter: to 2.1 or 2.0.1 [a
+query](#back-to-21-or-201) has to be empty first. (Ctrl-D ends it there.)
 
-**On hosts**, as root in the unpacked archive of 2.1. With scaled services the operator's commands have an account of
-their own from now on, with the settings and files of `asp-api` and the SMP's certificate (for Oman there is
+### On hosts
+
+As root in the unpacked archive. **One process for everything** (with PgBouncer `migrate` needs `migrate.env` as well, as
+below; where several such processes run, stop all of them before the first one starts again):
+
+```sh
+ready() { for p; do curl -fs --retry 60 --retry-delay 1 --retry-connrefused "127.0.0.1:$p/readyz" && echo " :$p" ||
+  { curl -sS "127.0.0.1:$p/readyz"; echo; return 1; }; done; }          # waits a minute at most, then says why
+install -m 0755 fiscenvo-asp asp-* /usr/local/bin/ &&                   # what runs goes on
+systemd-run --pipe --wait --collect -p User=fiscenvo-asp -p Group=fiscenvo-asp \
+  -p EnvironmentFile=/etc/fiscenvo-asp/asp.env /usr/local/bin/fiscenvo-asp migrate &&
+systemctl restart fiscenvo-asp && ready 9090
+```
+
+Back it is the same block, in the unpacked archive of the older release: to 2.1 or 2.0.1 once the query is empty.
+
+**Separate services.** With several hosts run `migrate` on one of them, and each line after it on all that have the service
+before you go on to the next:
+
+```sh
+ready() { for p; do curl -fs --retry 60 --retry-delay 1 --retry-connrefused "127.0.0.1:$p/readyz" && echo " :$p" ||
+  { curl -sS "127.0.0.1:$p/readyz"; echo; return 1; }; done; }
+install -m 0755 fiscenvo-asp /usr/local/bin/ &&
+systemd-run --pipe --wait --collect -p User=asp-worker -p Group=asp-worker -p EnvironmentFile=/etc/fiscenvo-asp/asp.env \
+  -p EnvironmentFile=/etc/fiscenvo-asp/migrate.env /usr/local/bin/fiscenvo-asp migrate &&
+install -m 0755 asp-* /usr/local/bin/ &&                                # only now: they refuse the older schema
+systemctl restart asp-worker && ready 9094 &&
+systemctl restart asp-ap asp-smp && ready 9092 9093 &&
+systemctl restart asp-api && ready 9091
+```
+
+Back, in the unpacked archive of the older release, with `ready` from above:
+
+```sh
+install -m 0755 asp-api /usr/local/bin/ && systemctl restart asp-api && ready 9091 &&
+read -rp 'To 2.0.1 only when the query is empty [Enter] ' &&
+install -m 0755 asp-ap asp-smp /usr/local/bin/ && systemctl restart asp-ap asp-smp && ready 9092 9093 &&
+read -rp 'To 2.1 or 2.0.1 only when the query is empty [Enter] ' &&
+install -m 0755 asp-worker fiscenvo-asp /usr/local/bin/ && systemctl restart asp-worker && ready 9094
+```
+
+### With Compose
+
+As root in the directory of your `docker-compose.yml`, with the variables exported that you start it with:
+
+```sh
+cp -r ../fiscenvo-asp-2.2.1-linux-x86_64/{docker-compose.yml,deploy} . &&      # from the unpacked archive
+export ASP_IMAGE=ghcr.io/pwn-all/fiscenvo-asp:2.2.1 &&                         # also where you keep it for later
+docker compose --profile prod run --rm prod-migrate &&
+docker compose --profile prod up -d --no-deps --wait prod-worker &&
+docker compose --profile prod up -d --no-deps --wait prod-ap prod-smp &&
+docker compose --profile prod up -d --no-deps --wait prod-api
+```
+
+No plain `up -d` instead: it runs `migrate` once more while the old containers are gone already, and Compose up to 2.29.0
+(Debian 13 has 2.26.1) recreates everything that `--no-deps` has started, all at once. There the next plain `up -d` does that
+in any case: choose its hour.
+
+Back, with the older files in the place of the newer ones, so that every later command stays at the older release too. Those up
+to 2.2.0 have no health check, and `--wait` is content with a container that runs: see before each step that `docker compose
+--profile prod ps` does not say `Restarting`.
+
+```sh
+cp -r ../fiscenvo-asp-2.2.0/{docker-compose.yml,deploy} . && export ASP_IMAGE=ghcr.io/pwn-all/fiscenvo-asp:2.2.0 &&
+docker compose --profile prod up -d --no-deps --wait prod-api &&
+read -rp 'To 2.0.1 only when the query is empty [Enter] ' &&
+docker compose --profile prod up -d --no-deps --wait prod-ap prod-smp &&
+read -rp 'To 2.1 or 2.0.1 only when the query is empty [Enter] ' &&
+docker compose --profile prod up -d --no-deps --wait prod-worker
+```
+
+### On Kubernetes
+
+`kubectl apply -k` alone would roll everything at once, so it finds the Deployments paused. `overlay` is [yours](#an-overlay),
+and names the manifests of the new release now:
+
+```sh
+k() { kubectl -n fiscenvo-asp "$@"; }
+finished() { for d; do k rollout status "deployment/$d" || return; done    # the new pods are ready, and the old ones gone
+  while k get pods | grep Terminating; do sleep 5; done; }
+migrated() { until k get job asp-migrate -o jsonpath='{.status.succeeded}{.status.failed}' | grep -q .; do sleep 2; done
+  k logs job/asp-migrate; [ "$(k get job asp-migrate -o jsonpath='{.status.succeeded}')" = 1 ]; }
+k rollout pause deployment/asp-{worker,ap,smp,api}                         # (`already paused` when you repeat it: no harm)
+k delete job asp-migrate --ignore-not-found && kubectl apply -k overlay && migrated &&
+k rollout resume deployment/asp-worker && finished asp-worker &&
+k rollout resume deployment/asp-ap deployment/asp-smp && finished asp-ap asp-smp &&
+k rollout resume deployment/asp-api && finished asp-api
+```
+
+Back, with these functions, once the overlay names the older manifests again. Its settings stay **as they are now**: a
+specification that you have turned on since would be off otherwise, and its participants refuse everything.
+
+```sh
+k rollout pause deployment/asp-{worker,ap,smp}
+k delete job asp-migrate --ignore-not-found && kubectl apply -k overlay && finished asp-api &&
+read -rp 'To 2.0.1 only when the query is empty [Enter] ' &&
+k rollout resume deployment/asp-ap deployment/asp-smp && finished asp-ap asp-smp &&
+read -rp 'To 2.1 or 2.0.1 only when the query is empty [Enter] ' &&
+k rollout resume deployment/asp-worker && finished asp-worker
+```
+
+### From 2.0.1
+
+**Before it:** since 2.1 the operator's commands have secrets of their own, except with one process for everything. On hosts
+they run as `asp-cli`, with the settings and files of `asp-api` and the SMP's certificate (for Oman there is
 [more](#docker-compose-the-prod-profile), under `cli`). Where these are on one host:
 
 ```sh
-E=/etc/fiscenvo-asp
-useradd --system --no-create-home --shell /usr/sbin/nologin asp-cli
-install -d -o root -g asp-cli -m 0750 $E/secrets/cli
-install -o root -g asp-cli -m 0440 -t $E/secrets/cli $E/secrets/api/*
+E=/etc/fiscenvo-asp; useradd --system --no-create-home --shell /usr/sbin/nologin asp-cli
+install -d -o root -g asp-cli -m 0750 $E/secrets/cli; install -o root -g asp-cli -m 0440 -t $E/secrets/cli $E/secrets/api/*
 sed 's#/secrets/api/#/secrets/cli/#' $E/api.env | install -o asp-cli -g asp-cli -m 0600 /dev/stdin $E/cli.env
 # only where you run an SMP of your own:
 install -o root -g asp-cli -m 0440 -t $E/secrets/cli $E/secrets/worker/smp.{pem,key}
 printf '\nSMP_%s_PATH=%s' CERT $E/secrets/cli/smp.pem KEY $E/secrets/cli/smp.key >> $E/cli.env; echo >> $E/cli.env
 ```
 
-Then, with the function `asp` for scaled services:
+With Compose:
 
 ```sh
-install -m 0755 fiscenvo-asp asp-api asp-ap asp-smp asp-worker /usr/local/bin/   # on every host; what runs goes on
-systemd-run --pipe --wait -p User=asp-worker -p Group=asp-worker -p EnvironmentFile=/etc/fiscenvo-asp/asp.env \
-  -p EnvironmentFile=/etc/fiscenvo-asp/migrate.env /usr/local/bin/fiscenvo-asp migrate
-asp end-users-deadline 2027-06-30
-systemctl restart asp-worker                 # on every host that has one, and only then,
-systemctl restart asp-ap asp-smp             # on one host after the other, and at last,
-systemctl restart asp-api                    # on one host after the other
-```
-
-`migrate.env` has the database's own address where the services go through PgBouncer
-([INSTALL.md](INSTALL.md#6-run-database-migrations); there also `migrate` for the all-in-one process). An all-in-one
-process is a worker too: `systemctl restart fiscenvo-asp` in place of the last three lines, and where several run, stop
-all of them before the first starts again.
-
-**With Compose**, once `docker-compose.yml` and `deploy/peppol.env` are those of 2.1, as root and with the variables
-exported that you start it with. Keep the `docker-compose.yml` of 2.0.1 beside the new one, as `docker-compose.2.0.1.yml`:
-the way back needs it. The operator's commands have secrets of their own from now on:
-
-```sh
-S=$ASP_SECRETS_DIR
-install -d -o root -g 65532 -m 0750 "$S/cli"
+S=$ASP_SECRETS_DIR; install -d -o root -g 65532 -m 0750 "$S/cli"
 install -o root -g 65532 -m 0440 -t "$S/cli" "$S"/api/*
 install -o root -g 65532 -m 0440 -t "$S/cli" "$S"/worker/smp.{pem,key}   # where you run an SMP of your own
 install -m 0600 "$S/api.env" "$S/cli.env"
 ```
 
-Then:
+The Compose file and the manifests take [documents of 100 MB](#what-peppol-asks-for) now: see to the memory, and to what stands
+in front. On Kubernetes add `asp-operator` to your own network policy for the object store, and choose an hour without many
+large documents: a pod of 2.0.1 that starts between `apply` and its turn has the new limits with its old memory.
 
-```sh
-export ASP_IMAGE=ghcr.io/pwn-all/fiscenvo-asp:2.1.0
-docker compose --profile prod run --rm prod-migrate
-asp end-users-deadline 2027-06-30
-docker compose --profile prod up -d --no-deps prod-worker   # is over when the old ones have stopped
-docker compose --profile prod up -d --no-deps prod-ap prod-smp
-docker compose --profile prod up -d
+**After it**, with the function `asp` for your deployment ([OPERATIONS.md](OPERATIONS.md#operator-commands)):
+
+* `asp end-users-deadline 2027-06-30`: until then you check [everybody whom you serve
+  already](OPERATIONS.md#who-your-end-users-are). Without it they are due at once.
+* Clients and partners may send `end_user` and `directory` with a participant: 2.0.1 drops both from a client's claim, and
+  refuses a partner's.
+* An hour later `asp audit-verify` names [what nodes of 2.0.1 have written](OPERATIONS.md#see-whether-somebody-has-touched-it)
+  into the audit log.
+
+### From 2.1
+
+* Clients use what is new once every `asp-api` runs the new release. One of 2.1 answers `404` to `/retry`, takes no notice of
+  `?on=`, and refuses a JSON document that names its `specification`.
+* What an access point has refused before the upgrade goes again as the same message, since nobody has counted its attempts,
+  and may be refused once more (`repair`: `operator`). That access point's operator has to forget the message id, which
+  `document-show` has; or the client issues the sale anew under another number, and first cancels this document where a tax
+  authority has it.
+
+### Back to 2.1 or 2.0.1
+
+An older worker cannot do all that newer nodes have taken. So this has to be empty where the blocks above stop:
+
+```sql
+SELECT j.kind, j.ref_id AS document, d.envelope_bytes, j.waits_for, j.first_attempt_at AS since, left(j.last_error, 60) AS error
+  FROM jobs j JOIN documents d ON d.id = j.ref_id
+ WHERE j.done_at IS NULL AND j.run_at < now() + interval '1 day' AND j.kind NOT IN ('mls', 'delay') AND (false
+    OR j.kind = 'send' AND d.send_no > 0     -- without this line where 2.2 has never run: it brought the column
+    OR d.envelope_bytes > 5000000            -- without this line on the way to 2.1
+ );
 ```
 
-**On Kubernetes** `kubectl apply -k` alone would roll everything at once, so it finds the Deployments paused (`finished`
-is the function [here](OPERATIONS.md#on-kubernetes)). A pod of 2.0 that starts between the `apply` and its turn has the new limits
-with its old memory: choose an hour without many large documents.
+Most of it is through in a moment, and whatever else is queued may stay. What the query goes on showing waits for somebody who
+does not answer (`waits_for`), up to three days. Have its client cancel the document (`POST /v1/documents/{id}/cancel`; the
+older releases know it too), or put its sending aside like this. (`document-retry <document>` sends it once the newer release
+is back.)
 
-```sh
-k() { kubectl -n fiscenvo-asp "$@"; }
-k rollout pause deployment/asp-worker deployment/asp-ap deployment/asp-smp deployment/asp-api
-k delete job asp-migrate --ignore-not-found
-kubectl apply -k deploy/k8s                                 # or your overlay
-k wait --for=condition=complete --timeout=30m job/asp-migrate
-asp end-users-deadline 2027-06-30
-k rollout resume deployment/asp-worker && finished asp-worker
-k rollout resume deployment/asp-ap deployment/asp-smp && finished asp-ap asp-smp
-k rollout resume deployment/asp-api && finished asp-api
+```sql
+UPDATE jobs SET run_at = now() + interval '1 year', waits_for = NULL, done_at = CASE kind WHEN 'delay' THEN now() END
+ WHERE ref_id = '<document>' AND kind IN ('send', 'delay') AND done_at IS NULL AND locked_until IS NULL;
 ```
 
-**Clients and partners** may send `end_user` and `directory` with a participant once every `asp-api` runs 2.1: one of
-2.0 takes a client's claim, answers `201` and drops both, and refuses a partner's (`422`). What nodes of 2.0 write into the
-audit log until the last of them is gone is named by `audit-verify` an hour later, when it is sealed
-([OPERATIONS.md](OPERATIONS.md#see-whether-somebody-has-touched-it)).
+* **Clients go first:** no `/retry`, `?on=` or `specification` any more, for 2.0.1 no `end_user` and `directory` either, and no
+  client that was generated from the reference of 2.2: the older answers lack its fields.
+* **No `document-retry` of the newer release** from the first step on. It makes another message (`send_no`) of what an access
+  point has refused, and an older worker sends that under the id of the first one, to be refused again, or to be booked twice
+  where an attempt had no answer. So leave alone what has failed as such a message (`SELECT id FROM documents WHERE send_no > 0
+  AND state = 'failed'`), also with `document-retry --failed-since … --yes` of the older release: it takes them along.
 
-**Back to 2.0** it is the other way round, and clients stop sending the two fields first:
+**To 2.0.1 also:**
 
-1. `asp-api`, `asp-ap` and `asp-smp`, with the limits that they had, as 2.0.1 does not bound what many documents of 100 MB
-   take at once. The workers and the operator's commands stay at 2.1.
-   * On hosts: if you have raised the limits in `asp.env` since, put the old ones back. Install these three programs of
-     2.0.1 only, and restart them.
-   * Compose: with the file of 2.0.1 (`git show v2.0.1:docker-compose.yml`) in the directory of the present one, as the
-     project has to be the same:
-
-     ```sh
-     ASP_IMAGE=ghcr.io/pwn-all/fiscenvo-asp:2.0.1 docker compose -f docker-compose.2.0.1.yml \
-       --profile prod up -d --no-deps prod-api prod-ap prod-smp
-     ```
-
-   * Kubernetes: `k rollout pause deployment/asp-worker`, delete the Job as above, apply what you had with 2.0.1 (with its
-     `config.yaml`, which has none of the new limits), let the operator's commands reach the Internet again, which the
-     policies of 2.0.1 do not know, and `finished asp-api asp-ap asp-smp`:
-
-     ```sh
-     k patch networkpolicy to-public-internet --type json \
-       -p '[{"op":"add","path":"/spec/podSelector/matchExpressions/0/values/-","value":"asp-operator"}]'
-     ```
-
-   A worker that runs keeps the settings that it was started with. One that starts now, on a host or on Kubernetes, has
-   the old limits: it takes the large documents that are left one at a time.
-2. Wait until the workers are through with what was there by then: `SELECT kind, count(*) FROM jobs WHERE done_at IS
-   NULL AND created_at < '<the end of step 1>' GROUP BY kind`. What only waits for a receiver that does not answer may
-   stay, but for the two cases above, and where there are many large documents: a worker of 2.0.1 opens up to 32 of them at
-   once (and with `BLOB_STORE=db`, to delete them, up to 500 that expire), so start it with `WORKER_CONCURRENCY=2` until they
-   are through. An open `directory` job may be a deletion: until it is through, the name of a company that has left is public.
-3. `asp-worker` and what else there is: with the programs of 2.0.1; with Compose by the command above, without
-   `--no-deps` and the three names; on Kubernetes `k rollout resume deployment/asp-worker && finished asp-worker`.
-   Workers of 2.0 leave `delay` and `directory` jobs alone, and one that is open counts as work that nobody takes
-   (`asp_jobs_oldest_ready_seconds`, the autoscaler), so end them once the last worker of 2.1 has gone: `UPDATE jobs SET
-   done_at = now() WHERE kind IN ('delay', 'directory') AND done_at IS NULL`. What the Peppol Directory has not heard is
-   not forgotten with them, nor what 2.0 changes without telling it: at the next upgrade `fiscenvo-asp status` names it,
-   and `directory-retry` tells it.
-
-As long as everything runs 2.0.1:
-
-* A document that only 2.1 takes is kept, but one larger than the old `MAX_BODY_BYTES_IN_FLIGHT` (64 MiB, if you had not set it)
-  cannot be read (`GET /v1/documents/{id}/xml` is answered `503`), and of one with more than 500 000 XML nodes no report can be
-  corrected or withdrawn, should its client cancel it: that fails, and `document-retry` sends it once you are at 2.1 again.
-* Move no participant that is in the Peppol Directory to another provider: 2.0.1 does not take its entry out, and nobody may do that
-  any more once the next provider has the company.
-
-### From 2.1 to 2.2, and back
-
-There is nothing to configure, and a Compose file of 2.1 does. The commands are those
-[from 2.0 to 2.1](#from-20-to-21-and-back) with the archive, the image (`ASP_IMAGE=ghcr.io/pwn-all/fiscenvo-asp:2.2.0`) or the
-manifests of 2.2, without the operator's account and secrets, which you have by now, and without `end-users-deadline`. Their order
-is the same too: `migrate`, every `asp-worker`, once no worker of 2.1 is left `asp-ap` and `asp-smp`, and `asp-api` last. This time
-because a document that an access point has refused each time that it went out is another message when 2.2 sends it again: a worker
-of 2.1 would send that one under the id of the first, to be refused once more. Where one process does everything, stop every such
-process of 2.1 before the first one of 2.2 starts.
-
-* **Clients** use what is new once every `asp-api` runs 2.2. One of 2.1 answers `404` to `/retry`, checks by the rules of
-  today whatever `?on=` says, and refuses a JSON document that names its `specification`.
-* **What an access point has refused before the upgrade** stays the same message when the document is sent again, as nobody
-  has counted its attempts. An access point that remembers what it has refused refuses it again, and `repair` says `operator`
-  then: its operator has to forget the message id, which `document-show` has, or the client issues the sale anew under another
-  number, and first cancels this document where a tax authority has it.
-
-**Back to 2.1**, clients go first: no `/retry`, `?on=` or `specification` any more, and no client that was generated from the
-reference of 2.2, as the answers of 2.1 lack the new fields. Nobody runs `document-retry` of 2.2 any more either:
-
-1. `asp-api`, then `asp-ap` and `asp-smp`: on hosts with these programs of 2.1.0, with Compose by its image, on Kubernetes
-   with what you had, once the Job `asp-migrate` is deleted as above, and while the other Deployments are paused. The workers stay
-   at 2.2.
-2. Wait until no document is on its way as another message than its first one, whose id a worker of 2.1 would give it:
-
-   ```sql
-   SELECT count(*) FROM documents d JOIN jobs j ON j.ref_id = d.id
-    WHERE d.send_no > 0 AND j.kind = 'send' AND j.done_at IS NULL;
-   ```
-
-3. `asp-worker`. (Where one process does everything, leave out the first step, and stop every such process of 2.2 here before
-   the first one of 2.1 starts.)
-
-As long as 2.1 runs, leave alone what has failed as such a message (`SELECT id FROM documents WHERE send_no > 0 AND state =
-'failed'`). Where an attempt had no answer its receiver may have it, and could take what `document-retry` of 2.1 sends for
-another one.
+* **Large documents may not wait.** Its workers fail for good at the report of an invoice of more than 500 000 XML nodes (some
+  5 MB of lines), and its access point refuses for good what is larger than its `MAX_DOCUMENT_BYTES`, also when your own client
+  has a `202` for it. Nor does it find a receiver behind its SMP's redirect, which is rare and shows in no query. What has
+  failed so, `document-retry` sends once the newer release is back.
+* **It gets the limits that it had**, as it does not bound what many large documents take at once: on hosts take [the
+  five](#what-peppol-asks-for) out of `asp.env`, `ap.env` and `smp.env` first; its Compose file and manifests have none. On
+  Kubernetes those that wait still have to pass the Ingress: at the first stop run `kubectl -n fiscenvo-asp annotate ingress
+  asp --overwrite nginx.ingress.kubernetes.io/proxy-body-size=201m` in another shell.
+* **When the last newer worker has gone:** `UPDATE jobs SET done_at = now() WHERE kind IN ('delay', 'directory') AND done_at IS
+  NULL`. Workers of 2.0.1 leave these alone, and they would count as work that nobody does. The clients of documents that wait
+  then hear nothing of the delay (`service-report` lists them under `client-told`).
+* **The operator's commands** of the newer release work beside it, all but `document-retry`. On Kubernetes the CronJob
+  `asp-operator` stays. The Compose file of 2.0.1 has no `prod-cli`: keep the newer one beside it as `docker-compose.cli.yml`.
+  In the function `asp` name that, then your override file, with `-f` and the whole path, and the newer image in `ASP_IMAGE`.
+* **As long as it runs** a document larger than the old `MAX_BODY_BYTES_IN_FLIGHT` (64 MiB) cannot be read (`503`), and the
+  report of one with more than 500 000 nodes is neither corrected nor withdrawn. Move no participant that is in the Peppol
+  Directory to another provider: its entry would stay there. After the next upgrade `status` names what the Directory has not
+  heard, and `end-users-deadline` has to run again.
 
 ### Specifications and tax authorities: on, off and back
 
-Upgrading to other specifications (migrations `0034` to `0045`): run `migrate` with the new `COUNTRY` or
-`PEPPOL_SPECIFICATIONS`, so that it stores their validation rules (it needs `repo1.maven.org` on port 443, or
-[`rules-import`](CONFIGURATION.md#country)): `asp-api` and `asp-ap` do not start without them. With `DATABASE_READ_URL`, let the replica catch up with
-the migration before you roll `asp-smp` (its lookups answer `503` until then). Roll **every** service to this release before you
-set `PEPPOL_SPECIFICATIONS`. Turn a specification on in every `asp-ap` and `asp-worker` first, then in `asp-smp`, then in
-`asp-api`, and only then verify its first participant: an access point without it refuses its documents for good
-(`PEPPOL:NOT_SERVICED`), a document sent before the SMP publishes it fails for good, and a worker or operator command
-without it does not register a participant that has no other.
+**To turn a specification on**, run `migrate` with the new `COUNTRY` or `PEPPOL_SPECIFICATIONS`: it stores the validation rules
+(from `repo1.maven.org`, port 443, or with [`rules-import`](CONFIGURATION.md#country)), without which `asp-api` and `asp-ap` do
+not start. With `DATABASE_READ_URL` let the replica catch up before you restart `asp-smp`. Set it in every `asp-ap` and
+`asp-worker`, then in `asp-smp`, then in `asp-api`, and only then verify its first participant: an access point without it
+refuses its documents for good (`PEPPOL:NOT_SERVICED`), one sent before the SMP publishes it fails for good, and a worker or
+operator's command without it registers nobody who has no other. On Kubernetes a pod keeps the settings that it was started
+with, so (with the functions [above](#on-kubernetes)):
 
-To turn a specification off (not the last one: an empty setting means those of `COUNTRY`, `pint-ae` by default; not `pint-ae` once there was a UAE participant
-outside the sandbox or while a `report` or `report_withdraw` job of a sandbox account is open; nor `pint-om`, or `bis-billing-3`
-with `SK_C5_PARTICIPANT`, once there was an Omani or a Slovak participant). A participant whose sales go to MyInvois or IRAS is told
-`exempt` first (`fiscenvo-asp participant-tax-id <id> exempt`), once its documents are through:
+```sh
+k delete job asp-migrate --ignore-not-found && kubectl apply -k overlay && migrated &&
+k rollout restart deployment/asp-ap deployment/asp-worker && finished asp-ap asp-worker &&
+k rollout restart deployment/asp-smp && finished asp-smp &&
+k rollout restart deployment/asp-api && finished asp-api
+```
 
-1. let nothing new in: take it out of `PEPPOL_SPECIFICATIONS` of `asp-api` and of your operator commands, and wait until the
-   old `asp-api` processes are gone;
-2. wait until none of its documents is still to be sent (`SELECT count(*) FROM jobs j JOIN documents d ON d.id = j.ref_id
-   WHERE j.done_at IS NULL AND j.kind IN ('clear', 'send', 'iras') AND d.doctype LIKE ANY ('{%<its CustomizationID>%,%<its self-billing one>%}')`)
-   and no participant is `pending`. One that failed can still be sent later (`document-retry`): it was accepted before;
-3. take it out of `asp-smp` and wait until no more of its documents arrive (senders cache their lookups): a participant
-   removed before that refuses them for good;
-4. remove or migrate the participants that have no other
-   (`fiscenvo-asp participant-list --status registered` names the specifications of each): they would stay registered, but
-   senders would find no document type for them;
-5. take it out of `asp-ap` and `asp-worker`.
+**To turn one off** (not the last one, as an empty setting means those of `COUNTRY`; not `pint-ae` once there was a UAE
+participant outside the sandbox, or while a `report` or `report_withdraw` job of a sandbox account is open; nor `pint-om`, or
+`bis-billing-3` with `SK_C5_PARTICIPANT`, once there was an Omani or a Slovak participant):
 
-All-in-one processes do everything at once. Have the clients stop, and stop the old processes before you start the new ones,
-to turn a specification on or off; to turn one off without refusing documents of senders with a cached lookup, run
-`asp-smp` on its own for the change.
+1. `participant-tax-id <id> exempt` for those whose sales go to MyInvois or IRAS, once their documents are through.
+2. Take it out of `asp-api` and of your operator's commands, and wait until the old `asp-api` processes are gone.
+3. Wait until no participant is `pending`, and none of its documents is still to be sent (`SELECT count(*) FROM jobs j JOIN
+   documents d ON d.id = j.ref_id WHERE j.done_at IS NULL AND j.kind IN ('clear', 'send', 'iras') AND d.doctype LIKE ANY
+   ('{%<its CustomizationID>%,%<its self-billing one>%}')`). One that failed can still be sent later: it was accepted.
+4. Take it out of `asp-smp`, and wait until no more of its documents arrive: senders cache their lookups, and a participant
+   that is removed before refuses them for good.
+5. Remove or migrate the participants that have no other (`participant-list --status registered` names the specifications of
+   each): senders would find nothing for them. Then take it out of `asp-ap` and `asp-worker`.
 
-There is no way back to an older release once there was a participant of Oman, or with `SK_C5_PARTICIPANT` one of Slovakia,
-outside the sandbox: their reports may still have to be corrected or withdrawn, only this release can do that, and no service
-starts without their settings. For the others:
+One process for everything does it all at once: have the clients stop, and stop every old process before the first new one
+starts. To turn one off without refusing documents of senders with a cached lookup, run `asp-smp` on its own for the change.
 
-An older release takes every participant for a UAE one: its SMP would publish PINT AE for a participant of another
-country, and its worker would not know the country of a sender that was removed. So before you go back to an older
-release, on this one:
+**On the way back** participants of other countries stay: 2.0.0 and later know them. (For 0.1.1-beta, which takes everybody for
+a participant of the UAE, see the guide of 2.0.0 at its tag.)
 
-1. let no new foreign document in: have the clients whose sales go to MyInvois or IRAS stop, wait until no `clear`, `send`
-   or `iras` job is open (a sale goes to IRAS once it is sent) and tell their participants `exempt` (no service starts without the connection before that); then set
-   `PEPPOL_SPECIFICATIONS=pint-ae` on `asp-api` alone and wait until its old
-   processes are gone (with the all-in-one process, have the clients stop instead), and verify or migrate in no participant
-   of another country. A service that ran without `pint-ae` first adds it (below): the older release needs those settings
-   too;
-2. wait until no `send`, `clear`, `iras` or `smp_register` job is open (`fiscenvo-asp status` counts the open ones by kind);
-3. set `PEPPOL_SPECIFICATIONS=pint-ae` on `asp-smp` too and wait until no more foreign documents arrive: a participant
-   removed before that refuses those of senders with a cached lookup for good (as it does where `asp-smp` cannot be set
-   apart);
-4. remove the participants of other countries (`fiscenvo-asp participant-remove <id> <reason>`) and wait until each is `deleted`
-   (`delete_failed`: the SML has not confirmed it; look into the failure, [OPERATIONS.md](OPERATIONS.md), and remove it again),
-   with `DATABASE_READ_URL` on the replica too;
-5. restart `asp-ap`, so that no document is still being received for them, and wait until no `mls` job is open.
+**The reports of Oman** (`pint-om`) **or Slovakia** (`SK_C5_PARTICIPANT`): set the corner 5 in every service, `asp-worker`
+first and `asp-api` last. Only documents submitted from then on are reported. Once there was such a participant outside the
+sandbox no service starts without the setting, as with `pint-ae`. MyInvois and IRAS, and their specifications, can be turned
+off once every participant's `tax_id` is `exempt`, no `clear` or `iras` job is open and no sale for IRAS is still to be sent.
 
-Do not retry their documents on the older release. It states `AE` as your own country in every MLS and Peppol report: with
-another `COUNTRY` there is no way back to it.
-
-Adding the reports of Oman (`pint-om`) or Slovakia (`SK_C5_PARTICIPANT`): set the corner 5 in **every** service, `asp-worker` first and
-`asp-api` last. Only documents submitted from then on are reported. As with `pint-ae` there is no way back once there was such a
-participant outside the sandbox: no service starts without the setting. MyInvois and IRAS can be turned off again once no
-participant has a `tax_id` other than `exempt`, no `clear` or `iras` job is open and no sale for IRAS is still to be sent; so
-can their specifications.
-
-Adding `pint-ae` to a service that ran without it: turn it on as above, with the UAE settings (`FTA_C5_PARTICIPANT`,
-`FTA_REPORTING`, `MLS_TYPE`, `RETENTION_YEARS` of at least `7`, and in the worker `SML_SMP_ID` with the certificate and key of
-your own SMP), in **every** service and in `asp-api` last: once that has taken the first claim of a UAE
-participant outside the sandbox, no service starts without `pint-ae`. Before that, see that the service at
-`VALIDATOR_URL`, if you have one, runs the rules of PINT AE when asked with `?pint=` ([CONFIGURATION.md](CONFIGURATION.md)): that answer
-does not say which rules ran, so nothing here notices others. A worker without `pint-ae` leaves the FTA reports to the
-others.
+**`pint-ae` in a service that ran without it:** as above, with the UAE settings (`FTA_C5_PARTICIPANT`, `FTA_REPORTING`,
+`MLS_TYPE`, `RETENTION_YEARS` of at least `7`, and in the worker `SML_SMP_ID` with the certificate and key of your own SMP) in
+every service, `asp-api` last: once that has taken the first claim of a UAE participant outside the sandbox, no service starts
+without `pint-ae`. A worker without it leaves the FTA reports to the others. If you have a service at `VALIDATOR_URL`, it has
+to run the rules of PINT AE when asked with `?pint=` ([CONFIGURATION.md](CONFIGURATION.md)).
 
 ## What Peppol asks for
 
@@ -305,15 +301,16 @@ The Peppol Service Level Requirements 1.0.1 (1 and 2; [ACCREDITATION.md](ACCREDI
 take documents of 100 MB and not to end a connection for 120 s because nothing moves on it, an SMP for 20 s. The defaults are lower,
 so that a small installation needs little memory: a production service says at its start which of them are below that, and goes on.
 `deploy/k8s` and the Compose profile `prod` are set to it (`deploy/peppol.env`, where your own settings win, and
-`HEADER_READ_TIMEOUT_SECS` of `asp-ap` and `asp-smp` in `docker-compose.yml` itself):
+`HEADER_READ_TIMEOUT_SECS` of `asp-ap` and `asp-smp` in `docker-compose.yml` itself). On hosts put the first four into `asp.env`, and
+`HEADER_READ_TIMEOUT_SECS` into `ap.env` and `smp.env`; one process for everything has all five in `asp.env`, the last with 120:
 
 | Setting | Default | Peppol asks for | `deploy/k8s`, profile `prod` |
 | ------- | ------: | --------------: | ---------------------------: |
 | `MAX_DOCUMENT_BYTES` | 20 MiB | 100 MB | 100 MiB |
 | `MAX_BODY_BYTES_IN_FLIGHT` | 64 MiB | – | 201 MiB: 2 × `MAX_DOCUMENT_BYTES` + 1 MiB, the least that goes with it |
-| `HEADER_READ_TIMEOUT_SECS` | 10 | 120 (`asp-ap`), 20 (`asp-smp`) | the same; `asp-api` keeps the 10 |
 | `REQUEST_TIMEOUT_SECS` | 120 | 120 | 300 |
 | `HTTP_TIMEOUT_SECS` | 60 | 120 | 120 |
+| `HEADER_READ_TIMEOUT_SECS` | 10 | 120 (`asp-ap`), 20 (`asp-smp`) | the same; `asp-api` keeps the 10 |
 
 **It takes 2 GiB of memory for each of `asp-ap` and `asp-worker` and 3 GiB for `asp-api`**, only while large documents are there
 (`deploy/k8s` requests far less and has these as the limits: the nodes need the difference to spare), and 2 GiB for an operator's command
@@ -344,24 +341,31 @@ Before there was this bound, eight of 100 MB ended a worker of 2 GiB, and eight 
 other settings give `asp-ap` and `asp-worker` about ten times `MAX_BODY_BYTES_IN_FLIGHT` and `asp-api` fifteen times; with the defaults
 1 GiB is enough for each. An archive export has one document more in memory for as long as it runs, and a client may run two:
 where many export documents of that size at once, `asp-api` needs more. More replicas take more documents at once, and one process for
-everything needs the sum. A host with less memory is better off with the defaults: a larger document is
-refused then, with `413` or `EBMS:0303`.
+everything needs the sum (with one document of 95 MB at a time it took 0.6 GB). A host with less memory is better off with the defaults. A
+client gets `413` for a larger document then. Another access point gets it too, or `EBMS:0303`: with a `413` it mostly tries again
+for days, and what waits arrives by itself once you raise the limits.
 
 **Not every document of 100 MB is taken.** Whatever the settings say, a document has at most a million XML nodes. An invoice of
 nothing but lines has that many at about 11 MB; what is larger than that has to be so by its attachments.
 
-**100 MB take their time.** Our receipt for them took 2.3 to 3 s after the last byte, where Peppol allows 2: the
-[service report](OPERATIONS.md#service-levels) will list it. To send them, a worker needs a line of more than 1 Mbit/s (a job has five
-times `HTTP_TIMEOUT_SECS`).
+**100 MB take their time.** Our receipt for them took 2.3 to 3 s after the last byte at best, where Peppol allows 2: the
+[service report](OPERATIONS.md#service-levels) will list it. On busy machines with 8 processors it took 4 to 6 s with an object store,
+and 5 to 9 s with the documents in the database (`BLOB_STORE=db`), once 28. To send them, a worker needs a line of more than 1 Mbit/s
+(a job has five times `HTTP_TIMEOUT_SECS`).
 
 **Patience has a price.** Somebody who sends the head of a request and then nothing holds one of the `MAX_CONCURRENT_REQUESTS` (64) of
-`asp-ap` for two minutes instead of ten seconds. So let what stands in front take the whole request before it passes it on, and limit
-the connections of each address there. The patience with the sender is then its own:
+`asp-ap` for two minutes instead of ten seconds. So whatever stands in front has to take the whole request, of up to 201 MB, before
+it passes it on; to be patient with the sender for 120 s itself; to wait 310 s for the service's answer; and to limit the connections
+of each address:
 
-* ingress-nginx takes the whole request by default. Set `client-body-timeout: "120"` in the controller's ConfigMap (it has 60);
-  `deploy/k8s/ingress.yaml` has the rest.
-* nginx the same: `client_max_body_size 201m; client_body_timeout 120s; proxy_read_timeout 310s;`.
-* Caddy with `request_buffers 201MiB` in `reverse_proxy`.
+* nginx takes the whole request by default: `client_max_body_size 201m; client_body_timeout 120s; proxy_read_timeout 310s;`.
+* Caddy with `request_buffers 201MiB` in `reverse_proxy`; before 2.6.4 (Debian 13 has 2.6.2) with `buffer_requests` and
+  `max_buffer_size 201MiB` in its place.
+* ingress-nginx, for which `deploy/k8s/ingress.yaml` is made, also needs `client-body-timeout: "120"` in the controller's ConfigMap (it
+  has 60). It has been [retired](https://github.com/kubernetes/ingress-nginx) since March 2026: no release will mend a hole in it any
+  more. Where you choose a controller now, take another one; it takes no notice of these annotations, so give it all of the above its
+  own way.
+<!-- Here: the controller that was tried in the place of ingress-nginx, with its overlay. -->
 
 ## docker compose: the `cluster` profile
 
@@ -411,12 +415,27 @@ ASP_PROD_ENV_FILE=/etc/fiscenvo-asp/asp.env ASP_SECRETS_DIR=/etc/fiscenvo-asp/se
 docker compose run --rm prod-cli status   # with the same three variables
 ```
 
+* **A value with a `$`** (a password in `DATABASE_URL`) stands in single quotes in these files: Compose takes what follows the `$`
+  for the name of a variable, and leaves it out. (systemd takes it as it is.)
+* **Ports:** `127.0.0.1:8080` (client API), `8081` (AS4) and `8082` (SMP), or `ASP_PROD_API_PORT`, `ASP_PROD_AP_PORT` and
+  `ASP_PROD_SMP_PORT`.
+* **What else is your own** goes into `docker-compose.override.yml`, as an upgrade replaces `docker-compose.yml`. A database on the
+  same host, for one: its `127.0.0.1` is not that of the containers, so put it on a Docker network, and name that:
+
+  ```yaml
+  networks:
+    default: { name: my-database, external: true }
+  ```
+
+* **Logs:** a container that is replaced takes its log with it. Before an upgrade `docker compose --profile prod logs > before.log`
+  keeps it; or collect the logs, for example with `logging: { driver: journald }` for each service in the override file.
+
 ## Kubernetes
 
-`deploy/k8s/` is a kustomize base: `kubectl apply -k deploy/k8s` after the Secrets exist. It has:
+`deploy/k8s/` ([where it is](RELEASES.md#the-files-of-a-release)) is a kustomize base for [an overlay of yours](#an-overlay). It has:
 
 * namespace `fiscenvo-asp` with the `restricted` Pod Security Standard;
-* `asp-config` (ConfigMap) with the non-secret settings — set the real public URLs, bucket and region in an overlay;
+* `asp-config` (ConfigMap) with the non-secret settings: the public URLs, the bucket and the region are placeholders;
 * the `asp-migrate` Job (direct database URL, creates the bucket, stores the validation rules of other specifications);
 * the suspended CronJob `asp-operator`, from which each of the [operator's commands](OPERATIONS.md#operator-commands) is made as a
   Job; it has the secrets of `asp-api`, the SMP's certificate and key, and the files of the Secret `asp-operator-files` if there is one;
@@ -429,15 +448,12 @@ docker compose run --rm prod-cli status   # with the same three variables
   Secret files are mounted `root:65532` mode `0440` (`fsGroup` and `defaultMode`): production refuses a key
   every user can read, and Kubernetes' default (`0644`) is that. No `replicas` in the Deployments: the
   autoscalers own them;
-* Services, an Ingress for the `nginx` class (TLS ends there: a public CA, TLS 1.2+, short header timeouts; the
-  AS4 host (`/as4`, and `/edelivery/as4` for eDelivery partners) must allow bodies of 2 × `MAX_DOCUMENT_BYTES` + 1 MiB; proxy timeouts 310 s, above
-  `REQUEST_TIMEOUT_SECS`; [what else it has to be told](#what-peppol-asks-for)); behind it every connection comes from the ingress
-  pods, so `MAX_CONNECTIONS_PER_IP` is raised to 4096;
+* Services, an Ingress for the class `nginx`, that of ingress-nginx, which is retired ([what another controller has to
+  do](#what-peppol-asks-for)). TLS ends there: a public CA, TLS 1.2+, short header timeouts. The AS4 host (`/as4`, and
+  `/edelivery/as4` for eDelivery partners) must allow bodies of 2 × `MAX_DOCUMENT_BYTES` + 1 MiB; proxy timeouts 310 s, above
+  `REQUEST_TIMEOUT_SECS`. Behind it every connection comes from the ingress pods, so `MAX_CONNECTIONS_PER_IP` is raised to 4096;
 * PodDisruptionBudgets (`minAvailable: 1`);
-* HorizontalPodAutoscalers: CPU for all; for the workers also the queue (`asp_jobs_ready` per worker, and
-  `asp_jobs_oldest_ready_seconds`, one worker per minute of waiting, both `AverageValue`) as External metrics — this needs an external metrics adapter, e.g.
-  prometheus-adapter with rules exposing `max(asp_jobs_ready)` and `max(asp_jobs_oldest_ready_seconds)` (every worker
-  reports the same cluster-wide value); without it the HPA scales on CPU. Or use KEDA ("Autoscaling" below);
+* HorizontalPodAutoscalers on CPU; the workers can follow [the queue](#autoscaling-the-workers-on-the-queue) too;
 * NetworkPolicies: default deny; ingress only from the ingress controller (to 8080/8081/8082) and monitoring (to
   9090); egress to DNS and the database for all, to public addresses on 80/443 (other access points, SMPs,
   OCSP/CRL, webhooks; private ranges excluded) for `asp-api`, `asp-ap`, `asp-worker` and `asp-operator`, and on 443 only for the
@@ -462,6 +478,50 @@ docker compose run --rm prod-cli status   # with the same three variables
         ports: [{ port: 9000, protocol: TCP }]
   ```
 
+### An overlay
+
+A directory of your own beside the files of the release, here `overlay/kustomization.yaml`. An upgrade changes the path under
+`resources`, and nothing else; so does the way back.
+
+```yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: fiscenvo-asp
+resources:
+  - ../fiscenvo-asp-2.2.1-linux-x86_64/deploy/k8s
+images:
+  - name: registry.example.ae/fiscenvo-asp      # as the base names it: `fiscenvo-asp` alone would match nothing
+    newName: ghcr.io/pwn-all/fiscenvo-asp
+patches:
+  - patch: |-
+      apiVersion: v1
+      kind: ConfigMap
+      metadata: { name: asp-config }
+      data:
+        AP_PUBLIC_URL: "https://ap.example.ae/as4"
+        AP_CONTACT_URL: "mailto:peppol-support@example.ae"
+        SMP_PUBLIC_URL: "https://smp.example.ae"
+        S3_BUCKET: "example-asp-archive"
+  - target: { kind: Ingress, name: asp }
+    patch: |-
+      - { op: replace, path: /spec/tls/0/hosts, value: [api.example.ae, ap.example.ae, smp.example.ae] }
+      - { op: replace, path: /spec/rules/0/host, value: api.example.ae }
+      - { op: replace, path: /spec/rules/1/host, value: ap.example.ae }
+      - { op: replace, path: /spec/rules/2/host, value: smp.example.ae }
+  - target: { kind: NetworkPolicy, name: to-dns-and-database }
+    patch: |-
+      # The addresses of PgBouncer, and of PostgreSQL for `migrate`.
+      - { op: replace, path: /spec/egress/1/to, value: [{ ipBlock: { cidr: 10.20.30.40/32 } }, { ipBlock: { cidr: 10.20.30.41/32 } }] }
+```
+
+`kubectl kustomize overlay` prints what comes of it. The first time make [the Secrets](#secrets-never-in-git), then
+`kubectl apply -k overlay`. **A setting that you change later** reaches only pods that start afterwards: restart the services
+after the `apply`, in the order that the change asks for ([a specification](#specifications-and-tax-authorities-on-off-and-back), for
+example), otherwise `k rollout restart deployment/asp-{worker,ap,smp,api}`.
+
+**An object store in the cluster** has to speak https in production, with a certificate that the image trusts.
+<!-- Here: MinIO with the certificate of a CA of your own (SSL_CERT_FILE), as it was tried. -->
+
 The manifests are validated with kubeconform (Kubernetes 1.31 schemas, strict) and on a kind cluster (Kubernetes
 1.37: a server-side dry run of every object, and `asp-ap` started with `PEPPOL_STAGE=production` and real Secret
 volumes; without `fsGroup` and `defaultMode` Kubernetes mounts them `0644` and the service refuses the key).
@@ -469,11 +529,12 @@ volumes; without `fsGroup` and `defaultMode` Kubernetes mounts them `0644` and t
 ### Secrets (never in git)
 
 Create them from your secrets manager (or with sealed-secrets / external-secrets); names and keys the manifests use. Outside
-the UAE leave `fta-c5-participant` empty and set `COUNTRY` in `config.yaml`, in Oman with `OM_C5_PARTICIPANT`, in Slovakia with
-`SK_C5_PARTICIPANT`. The manifests have no Secret for MyInvois or IRAS: give `asp-worker` theirs ("The services" above) in an
-overlay. The others:
+the UAE leave `fta-c5-participant` empty and set `COUNTRY` in the `asp-config` of your overlay, in Oman with `OM_C5_PARTICIPANT`, in
+Slovakia with `SK_C5_PARTICIPANT`. The manifests have no Secret for MyInvois or IRAS: give `asp-worker` theirs ("The services" above)
+in the overlay. The others, and before them the namespace that they are in, from the directory of the release:
 
 ```sh
+kubectl apply -f deploy/k8s/namespace.yaml
 kubectl -n fiscenvo-asp create secret generic asp-db --from-literal=url='postgres://…@pgbouncer:6432/asp' \
   --from-literal=direct-url='postgres://…@postgres:5432/asp?sslmode=require'
 kubectl -n fiscenvo-asp create secret generic asp-keys --from-literal=archive-keys='k1:…' --from-literal=api-key-pepper='…'
@@ -486,10 +547,12 @@ kubectl -n fiscenvo-asp create secret generic asp-peppol-trust --from-file=peppo
 kubectl -n fiscenvo-asp create secret tls asp-public-tls --cert=public.pem --key=public.key  # the hosts' TLS
 ```
 
-## Autoscaling the workers on the queue (KEDA)
+## Autoscaling the workers on the queue
 
-`deploy/k8s-keda` is the base with the workers scaled by [KEDA](https://keda.sh) 2.x instead of the base's HPA:
-`kubectl apply -k deploy/k8s-keda` once KEDA is installed and the Secret `asp-db` has the key `keda-url` (a
+The base scales them on CPU. Most jobs wait for somebody else's answer, so with many of them the queue says more.
+
+**With KEDA.** `deploy/k8s-keda` is the base with the workers scaled by [KEDA](https://keda.sh) 2.x instead of the base's HPA: name it
+instead of `deploy/k8s` in your overlay, once KEDA is installed and the Secret `asp-db` has the key `keda-url` (a
 read-only database role is enough; through PgBouncer or direct). The ScaledObject has three triggers, the largest
 answer wins: the jobs that are due (ready or running; target 64 per worker, each worker runs 32 at once), the age
 of the oldest ready job (target 60 s per worker, catches a small but stuck backlog) and CPU (70 %, needs
@@ -514,6 +577,26 @@ through the API; every invoice delivered, acknowledged and FTA-accepted (600/600
 
 The workers scaled out from one to four within about 35 s of the backlog and back to one about 100 s after it
 drained (the script fails unless the workers went above one and back to one).
+
+**With an external metrics adapter,** for example prometheus-adapter with rules for `max(asp_jobs_ready)` and
+`max(asp_jobs_oldest_ready_seconds)` (every worker reports the same value, that of the whole queue), add this to the patches of your
+overlay: 40 jobs that are due for each worker, and one worker for each minute that the oldest one waits. Only where both can be
+read: as long as one is missing Kubernetes adds workers, and takes none away.
+
+```yaml
+  - target: { kind: HorizontalPodAutoscaler, name: asp-worker }
+    patch: |-
+      - op: add
+        path: /spec/metrics/-
+        value:
+          type: External
+          external: { metric: { name: asp_jobs_ready }, target: { type: AverageValue, averageValue: "40" } }
+      - op: add
+        path: /spec/metrics/-
+        value:
+          type: External
+          external: { metric: { name: asp_jobs_oldest_ready_seconds }, target: { type: AverageValue, averageValue: "60" } }
+```
 
 ## PgBouncer
 

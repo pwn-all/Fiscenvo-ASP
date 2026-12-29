@@ -40,27 +40,30 @@ before authentication: an AS4 sender is authenticated by the message itself), as
 waiting for slow readers (an account's first answer whatever its size, more of them within a quarter, so one tenant cannot fill the listener's pool; static files
 such as the OpenAPI document hold no memory of their own and take no room; an answer that does not fit gets `503`
 with `Retry-After` when its request stored nothing, and otherwise is sent holding its request slot) and the time per request, body included
-(`REQUEST_TIMEOUT_SECS`). A body declared over the size limit is refused before any of this: read and dropped
-for at most `HEADER_READ_TIMEOUT_SECS` so the client can read its `413`, holding no request slot. Only HTTP/1.1 is served (AS4 and SMP are HTTP/1.1; terminators speak it upstream).
+(`REQUEST_TIMEOUT_SECS`). A body declared over the size limit is refused before any of this: however large it is, it is read and
+dropped for at most `HEADER_READ_TIMEOUT_SECS`, so that the client can read its `413`, holding no request slot. Only HTTP/1.1 is
+served (AS4 and SMP are HTTP/1.1; terminators speak it upstream).
 
-Stopping: `SIGTERM` (what container runtimes send) or `SIGINT` makes `/readyz` fail at once, keeps serving for
-`SHUTDOWN_DELAY_SECS` (load balancers stop sending), then stops accepting connections and lets running requests
-and jobs finish within `SHUTDOWN_DRAIN_SECS`; a worker hands unfinished jobs back (another worker takes them at
-once, the attempt not counted) and gives up the leader lease, then the process exits 0. A job cut off by a hard
-kill is taken over when its lease expires (`JOB_LEASE_SECS`, 60 s; the lease is renewed while the job runs); on its
-last attempt it ends then, and its document or report is `failed`, unless the receiver's signed receipt is stored already.
+Stopping: `SIGTERM` (what container runtimes send) or `SIGINT` makes `/readyz` fail at once. A process that runs jobs begins no
+more of them, and lets the running ones finish within `SHUTDOWN_DRAIN_SECS`; it hands the others back (another worker takes them
+at once, the attempt not counted), and the leader lease. Requests are served all that time, and for `SHUTDOWN_DELAY_SECS` at
+least (load balancers stop sending). Only then it stops accepting connections, finishes the requests that it has in hand, and
+exits with 0: a restart of one process for everything is away for the moment between the two processes, not for as long as its
+slowest receiver takes. A job cut off by a hard kill is taken over when its lease expires (`JOB_LEASE_SECS`, 60 s; the lease is
+renewed while the job runs); on its last attempt it ends then, and its document or report is `failed`, unless the receiver's
+signed receipt is stored already.
 
 ## Operator commands
 
-Everything that only the operator may do is a command, `fiscenvo-asp <command>`: nothing of it goes over HTTP. An unknown one
-prints them all; the chapters below use those that they need. What the person on call asks and does:
+Everything that only the operator may do is a command, `fiscenvo-asp <command>`: nothing of it goes over HTTP. Without a command,
+or with an unknown one, it prints them all; the chapters below use those that they need. What the person on call asks and does:
 
 | Command | |
 | ------- | - |
 | `status` | What needs somebody now, on one screen: the queue and its workers, who does not answer, what was given up, overdue and refused reports, overdue status messages, participants, the monthly Peppol reports, certificates, end users. The exit code is 1 when anything does. (Not a sale that IRAS has refused: its seller corrects that there, [API.md](API.md#singapore-iras-afterwards)) |
 | `document-find <what>` | The documents with this number, UUID, SBDH instance id or AS4 message id (theirs or ours, also that of a report or a status message; of a status message to us the AS4 message id, since release 2.1), or of this participant: those in its own account, and in the other accounts those of the last 30 days; the newest 100. The AS4 message id of what came to us is known for 400 days: look for an older document by its SBDH instance id. By its number you find the document that counts now; one that a correction has replaced, by its UUID |
-| `document-show <document-id>` | What has failed and what helps, as its client reads it ([API.md](API.md#why-a-document-has-failed)); its way in time order, its messages with the ids that the other side sees, its jobs with the attempts, the last error and the next attempt |
-| `document-retry <document-id>`, or `--failed-since <time>`, or `--reports-unanswered` | Sends again what was given up, one document or all of them ([Incidents](#incidents)) |
+| `document-show <document-id>` | What has failed and what helps, as its client reads it ([API.md](API.md#why-a-document-has-failed)); its way in time order, its messages with the ids that the other side sees and with its answer, its jobs with the attempts, the last error and the next attempt |
+| `document-retry <document-id>`, or `--failed-since <time>`, or `--reports-unanswered` | Sends again what was given up, one document or all of them; one document that only waits for its next attempt, at once ([Incidents](#incidents)) |
 | `mls-list`, `mls-send`, `mls-end` | Our status messages that an access point does not take: list them, send them now, end them ([Incidents](#incidents)) |
 | `client-list`, `client-show <client-id>` | The accounts; one of them with its keys (never the secret), its participants and what became of its documents |
 | `participant-list` | The participants, with `--client <client-id>`, `--status <status>` or `--unpublished` some of them; `untold` is what [the Peppol Directory](#verifying-participants) has not heard yet |
@@ -90,24 +93,32 @@ passes `OPERATOR` on.
     -p EnvironmentFile=/etc/fiscenvo-asp/asp.env -p EnvironmentFile=/etc/fiscenvo-asp/cli.env /usr/local/bin/fiscenvo-asp "$@"; }
   ```
 
-  A file that a command reads needs its full path, and has to be readable for that user.
+  A file that a command reads needs its full path, and has to be readable for that user; `-` is what you pipe into it:
+  `asp end-user-set <participant-id> - < record.json`. (Up to 2.2.0 only the path works here.)
 * With Compose, and the variables exported that you start it with (`ASP_PROD_ENV_FILE`, `ASP_SECRETS_DIR`, `ASP_IMAGE`):
 
   ```sh
-  asp() { docker compose run --rm -T -e OPERATOR prod-cli "$@"; }
+  # /srv/fiscenvo-asp: the directory of your docker-compose.yml
+  asp() { docker compose --project-directory /srv/fiscenvo-asp run --rm -T -e OPERATOR prod-cli "$@"; }
   ```
 
-  It reads a file from a pipe (`/dev/stdin`), or from `$ASP_SECRETS_DIR/cli/`, which is `/run/secrets/asp/` for it.
+  It reads a file from a pipe (`-`), or from `$ASP_SECRETS_DIR/cli/`, which is `/run/secrets/asp/` for it.
 * On Kubernetes each command is a Job, made from the suspended CronJob `asp-operator`; it needs `jq`:
 
   ```sh
   asp() (
     k() { kubectl -n fiscenvo-asp "$@"; }
-    job="asp-operator-$(date +%s)"
+    job="asp-operator-$(date +%s)-$RANDOM"
     k create job "$job" --from=cronjob/asp-operator --dry-run=client -o json \
       | jq '.spec.template.spec.containers[0] |= (.args = $ARGS.positional | .env += [{name: "OPERATOR", value: $by}])' \
           --arg by "${OPERATOR:-}" --args -- "$@" | k create -f - >&2 || exit
-    until k get job "$job" -o jsonpath='{.status.conditions[*].type}' | grep -Eq 'Complete|Failed'; do sleep 1; done
+    said=
+    until k get job "$job" -o jsonpath='{.status.conditions[*].type}' | grep -Eq 'Complete|Failed'; do sleep 1
+      # Why its pod does not start, as long as it does not:
+      why=$(k get events --field-selector type=Warning,reason!=BackoffLimitExceeded \
+        -o custom-columns=:involvedObject.name,:message | grep "^$job")
+      [ "$why" = "$said" ] || echo "$why" >&2; said=$why
+    done
     k logs "job/$job" || exit
     [ "$(k get job "$job" -o jsonpath='{.status.succeeded}')" = 1 ]
   )
@@ -127,7 +138,7 @@ passes `OPERATOR` on.
   kubectl -n fiscenvo-asp delete secret asp-operator-files
   ```
 
-  Only the archives of `rules-import` are too large for that: run it like `key-create`, with `/dev/stdin` as the file. And
+  Only the archives of `rules-import` are too large for that: run it like `key-create`, with `-` as the file. And
   `participants-republish` (Oman) needs the access point's key: run it in a pod of `asp-worker`. `migrate` is no command for it but the
   Job `asp-migrate`, which goes to PostgreSQL itself where the services use PgBouncer.
 
@@ -138,6 +149,9 @@ fiscenvo-asp keygen                       # twice: ARCHIVE_KEYS (as k1:<value>) 
 fiscenvo-asp migrate                      # validates the settings that it uses, applies the migrations (only this
                                           # and `serve` migrate; the other commands need a current schema), stores the
                                           # rules of specifications other than PINT AE (CONFIGURATION.md, "Country")
+fiscenvo-asp sml-smp-register <public IP of your SMP>      # once, where you run an SMP: the SML has to know it, and
+fiscenvo-asp sml-address-register                          # once: our own address, for the status messages. Both before the
+                                          # first participant, whose registration fails otherwise ("SML management" below)
 fiscenvo-asp client-create "Falcon Trading L.L.C"          # prints the client id
 fiscenvo-asp key-create <client-id> documents:write,documents:read,participants:write,participants:read,webhooks:write,archive:read "Fiscenvo"
                                           # prints the API key once; give it to the client over a secure channel
@@ -227,19 +241,20 @@ It is personal data in part: write what you have seen, no numbers of identity do
 [the Dutch authority's best practice](https://www.peppolautoriteit.nl/site/binaries/site-content/collections/documents/2025/08/13/end-user-identification-best-practice/eui-best-practise-npa-v2-4.pdf).
 
 ```sh
-fiscenvo-asp end-user-set <participant-id> record.json   # any of the items, as in the API; /dev/stdin reads from a pipe
+fiscenvo-asp end-user-set <participant-id> record.json   # any of the items, as in the API; - reads from a pipe
 fiscenvo-asp participant-checked <participant-id> --against "brreg.no" --record 12   # compared again: due again in a year
-fiscenvo-asp end-users-due                         # whose record lacks something, or is to be checked within 30 days
+fiscenvo-asp end-users-due                         # whose record lacks something, whom nobody has checked yet, and who is due within 30 days
 fiscenvo-asp end-user-evidence <participant-id>    # everything with its history, by the items above: for you to compare, and for an authority
 ```
 
-A check is yours to make: print the record, compare it with the register, then say so, with the number that the record had. The client
-reads what `--against` says, and not who of you it was. When it has changed the record in between, the check is refused: look at the new
-version. A change by anybody makes the participant due for a check at once, a year does too, and it stays on the
-network meanwhile. Work through `end-users-due` every month: it lists who will be due within 30 days, and whose record lacks
-something. In production `asp_end_users_due` counts those who are due by now (`AspEndUsersDue` after a day) and
-`asp_end_users_incomplete` the incomplete records. Whoever is only being removed counts until it is `deleted`: a national SMP may name
-you for it for weeks, and until then you receive its invoices and have to know who it is.
+A check is yours to make: print the record, compare it with the register, then say so, with the number that the record had. The
+client reads what `--against` says, and not who of you it was. When it has changed the record in between, the check is refused:
+look at the new version. A change by anybody makes the participant due for a check at once, a year does too, and it stays on the
+network meanwhile. Work through `end-users-due` every month: it lists who will be due within 30 days, whom nobody has checked
+yet, with the day by which it has to be done, and whose record lacks something. In production `asp_end_users_due` counts those
+who are due by now (`AspEndUsersDue` after a day) and `asp_end_users_incomplete` the incomplete records. Whoever is only being
+removed counts until it is `deleted`: a national SMP may name you for it for weeks, and until then you receive its invoices and
+have to know who it is.
 
 **Participants from before release 2.1** stay on the network. Their records are empty and nobody has checked them, so all of them
 are due as soon as `migrate` has run:
@@ -248,7 +263,8 @@ are due as soon as `migrate` has run:
    until then. Nobody is taken off the network on that day;
 2. have the clients and partners complete the records (`end_user_status` of each participant shows them what is missing), or
    enter what your contracts say with `end-user-set`;
-3. check each with `participant-checked`, until `end-users-due` prints nothing. Whom you cannot identify you may not serve:
+3. check each with `participant-checked`, until `end-users-due` prints nothing. (That of 2.2.0 and older names somebody whom nobody has
+   checked only in the 30 days before that day.) Whom you cannot identify you may not serve:
    [remove its participant](#removing-a-participant) and suspend the client.
 
 Where to look a company up (where an authority points to a free automated service, you have to use it: §3.3.2):
@@ -339,18 +355,24 @@ docker compose --env-file secrets/.env.dev --profile dev up --build
 
 ### Migrations
 
-`fiscenvo-asp migrate` applies the migrations under an advisory lock it polls, so several processes may start at
-once; one that waits logs "waiting for another process's migrations" every 10 s and gives up after 15 minutes
-(start it again once the other is done). Migrations of a later release are left alone, so the previous release
-still starts on the newer schema (a rolling upgrade, a rollback; once there were participants of other countries only as
-[DEPLOYMENT.md](DEPLOYMENT.md#specifications-and-tax-authorities-on-off-and-back) says). Migrations 0010, 0012, 0015, 0016, 0018, 0026, 0028, 0029, 0031, 0033, 0040 to 0042, 0044, 0051, 0053 and 0056 build indexes (on `documents`, `clients`, `participants`, `jobs`) with
-`CREATE INDEX CONCURRENTLY`: writes go on, and the build waits for transactions older than itself (a long report
-query delays it). After applying schema migrations, `fiscenvo-asp migrate` runs idempotent bounded 5 000-row per-transaction online backfills for the PASR columns, and for the attempts of the status messages and reports that release 2.0.0 queued (run it once more when the last of its nodes is gone, for those that it queued in the meantime), without holding any `ALTER TABLE` lock. 0011 and 0017 then swap indexes and check a foreign key with `lock_timeout` set (a lock they wait
-for longer than 5 s fails them; run `migrate` again). 0017 locks several tables in one transaction, so on a live
-database it can also meet a worker locking them the other way round: PostgreSQL then cancels one of the two
-(`deadlock detected`); the migration rolls back whole, run `migrate` again. Migrations from 0019 on lock one
-existing table each (`tests/partitions.rs` checks it). If a concurrent build fails, PostgreSQL leaves an invalid
-index behind and `migrate` reports the error; then:
+`fiscenvo-asp migrate` applies the migrations under an advisory lock it polls, so several processes may start at once; one that
+waits logs "waiting for another process's migrations" every 10 s and gives up after 15 minutes (start it again once the other is
+done). It ends with a line such as `The schema is at migration 59: 2 applied now`. When somebody else uses a table that it
+needs, as a rule a backup or a long report, it waits for five seconds, and whoever comes after it waits as well; then it says
+so, and has changed nothing. Run it again once that is over. Migrations of a later release are left alone, so an older release
+still starts on the newer schema: a rolling upgrade, and [the way back](DEPLOYMENT.md#upgrades) (0.1.1-beta takes [everybody for
+a participant of the UAE](DEPLOYMENT.md#specifications-and-tax-authorities-on-off-and-back)). Migrations 0010, 0012, 0015, 0016,
+0018, 0026, 0028, 0029, 0031, 0033, 0040 to 0042, 0044, 0051, 0053 and 0056 build indexes (on `documents`, `clients`,
+`participants`, `jobs`) with `CREATE INDEX CONCURRENTLY`: writes go on, and the build waits for transactions older than itself
+(a long report query delays it). After applying schema migrations, `fiscenvo-asp migrate` (and `serve`, when it has applied one
+itself) runs idempotent bounded 5 000-row per-transaction online backfills for the PASR columns, and for the attempts of the
+status messages and reports that release 2.0.0 queued (run it once more when the last of its nodes is gone, for those that it
+queued in the meantime), without holding any `ALTER TABLE` lock. 0011 and 0017 then swap indexes and check a foreign key with
+`lock_timeout` set (a lock they wait for longer than 5 s fails them). 0017 locks several tables in one transaction, so on a live
+database it can also meet a worker locking them the other way round: PostgreSQL then cancels one of the two (`deadlock
+detected`); the migration rolls back whole, run `migrate` again. Migrations from 0019 on lock one existing table each
+(`tests/partitions.rs` checks it). If a concurrent build fails, PostgreSQL leaves an invalid index behind and `migrate` reports
+the error; then:
 
 ```sh
 psql "$DATABASE_URL" -c "SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid"   # e.g. documents_outbound_number_live
@@ -389,7 +411,10 @@ page on those historical rows:
 UPDATE documents SET positive_mls_expected = false WHERE direction = 'outbound' AND state = 'sent' AND created_at < '<cutover>';
 ```
 
-Before creating the first partner or sandbox account, roll every worker to this release (docs/DEPLOYMENT.md).
+Before you create the first partner or sandbox account (migrations 0009 to 0017), every worker has to know them: an older one would run
+a sandbox account's jobs on the real network and deliver a partner's events to the client's webhook. A build from before migration
+0021 has its workers stopped before `migrate`, and its API replicas from before 0020 before anybody is suspended or let in again
+([RELEASES.md](RELEASES.md#version-policy)).
 
 ## Connecting Fiscenvo
 
@@ -436,7 +461,7 @@ with the network operator. The SMP certificate authenticates the client. The SML
 trusted HTTPS certificate.
 
 1. Set `SMP_IP` in the shell to the public IP of the SMP. Run `fiscenvo-asp sml-smp-register "$SMP_IP"`
-   once. Run `fiscenvo-asp sml-smp-read "$SMP_IP"` to print the stored logical URL and physical IP.
+   once; it says `registered in the SML`. Run `fiscenvo-asp sml-smp-read "$SMP_IP"` to print the stored logical URL and physical IP.
    Read includes the configured endpoint because the published schema requires it. Confirm this request
    against the SMK during onboarding.
 2. Have the client create its claim with `POST /v1/participants`. Check the TIN as described under
@@ -605,13 +630,17 @@ not watch it.
 
 ### On hosts
 
-The files are named as in [DEPLOYMENT.md](DEPLOYMENT.md#docker-compose-the-prod-profile). Do a step on one host after the other:
-on the next one when `/readyz` of what you have restarted says `ready`. With systemd, as root:
+The files are named as in [DEPLOYMENT.md](DEPLOYMENT.md#docker-compose-the-prod-profile). Do a step on one host after the other.
+`restart` takes one service after the other, and stops at one that does not get ready again. Look into its log then; the others
+still run, with the files that they have read before. With systemd, as root:
 
 ```sh
 S=/etc/fiscenvo-asp/secrets
 put() { install -o root -g "asp-$1" -m 0440 "$2" "$S/$1/$3"; }   # put <service> <file> <its name there>
-restart() { systemctl restart "${@/#/asp-}"; }
+ready() { for p; do curl -fs --retry 60 --retry-delay 1 --retry-connrefused "127.0.0.1:$p/readyz" && echo " :$p" ||
+  { curl -sS "127.0.0.1:$p/readyz"; echo; return 1; }; done; }
+declare -A OPS=([api]=9091 [ap]=9092 [smp]=9093 [worker]=9094)
+restart() { for s; do systemctl restart "asp-$s" && ready "${OPS[$s]}" || return; done; }
 ```
 
 With Compose, as root and with the variables exported that you start it with (`ASP_PROD_ENV_FILE`, `ASP_SECRETS_DIR`, `ASP_IMAGE`):
@@ -619,14 +648,15 @@ With Compose, as root and with the variables exported that you start it with (`A
 ```sh
 S=$ASP_SECRETS_DIR
 put() { install -o root -g 65532 -m 0440 "$2" "$S/$1/$3"; }
-restart() { docker compose --profile prod up -d --no-deps --force-recreate "${@/#/prod-}"; }
+restart() { for s; do docker compose --profile prod up -d --no-deps --force-recreate --wait "prod-$s" || return; done; }
 ```
 
 The SMP's in step 4:
 
 ```sh
-for s in worker smp; do put $s smp-new.pem smp.pem; put $s smp-new.key smp.key; restart $s; done
-put cli smp-new.pem smp.pem; put cli smp-new.key smp.key   # the operator's commands, where they are run here
+put worker smp-new.pem smp.pem && put worker smp-new.key smp.key && restart worker &&
+put smp smp-new.pem smp.pem && put smp smp-new.key smp.key && restart smp &&
+put cli smp-new.pem smp.pem && put cli smp-new.key smp.key   # the operator's commands, where they are run here
 ```
 
 The access point's, step 1. Before it add the two settings to `/etc/fiscenvo-asp/ap.env`, or with Compose to
@@ -635,20 +665,18 @@ The access point's, step 1. Before it add the two settings to `/etc/fiscenvo-asp
 ```sh
 # PEPPOL_AP_SECOND_CERT_PATH=/etc/fiscenvo-asp/secrets/ap/ap-second.pem
 # PEPPOL_AP_SECOND_KEY_PATH=/etc/fiscenvo-asp/secrets/ap/ap-second.key
-put ap ap-new.pem ap-second.pem; put ap ap-new.key ap-second.key
-restart ap
+put ap ap-new.pem ap-second.pem && put ap ap-new.key ap-second.key && restart ap
 ```
 
 Step 2, when every `asp-ap` holds both pairs:
 
 ```sh
-put ap ap-old.pem ap-second.pem; put ap ap-old.key ap-second.key
+put ap ap-old.pem ap-second.pem && put ap ap-old.key ap-second.key &&
 # Every copy there is: each service has the certificate (with Compose `migrate` too), `ap` and `worker` the key as well,
 # and where you serve Oman `cli`.
-for s in $(ls "$S"); do
-  for x in pem key; do [ ! -e "$S/$s/ap.$x" ] || put "$s" "ap-new.$x" "ap.$x"; done
-done
-restart ap smp worker api
+(for s in $(ls "$S"); do
+  for x in pem key; do [ ! -e "$S/$s/ap.$x" ] || put "$s" "ap-new.$x" "ap.$x" || exit; done
+done) && restart ap smp worker api
 ```
 
 Step 3, days later, when nobody uses the old one any more: take the two settings out again, `restart ap`, and remove
@@ -660,8 +688,8 @@ The SMP's Secret in step 4, then the restart:
 
 ```sh
 kubectl -n fiscenvo-asp create secret tls asp-peppol-smp --cert=smp-new.pem --key=smp-new.key --dry-run=client -o yaml \
-  | kubectl -n fiscenvo-asp replace -f -
-kubectl -n fiscenvo-asp rollout restart deployment/asp-worker deployment/asp-smp
+  | kubectl -n fiscenvo-asp replace -f - &&
+kubectl -n fiscenvo-asp rollout restart deployment/asp-worker deployment/asp-smp &&
 finished asp-worker asp-smp   # as defined below: a worker with the old certificate would be refused what you repeat in step 5
 ```
 
@@ -682,10 +710,10 @@ Step 1, which ends with a line from each pod:
 
 ```sh
 ap_secret --from-file=tls.crt=ap-old.pem --from-file=tls.key=ap-old.key \
-  --from-file=second.crt=ap-new.pem --from-file=second.key=ap-new.key
+  --from-file=second.crt=ap-new.pem --from-file=second.key=ap-new.key &&
 kubectl -n fiscenvo-asp set env deployment/asp-ap \
-  PEPPOL_AP_SECOND_CERT_PATH=/run/secrets/asp/ap/second.crt PEPPOL_AP_SECOND_KEY_PATH=/run/secrets/asp/ap/second.key
-finished asp-ap
+  PEPPOL_AP_SECOND_CERT_PATH=/run/secrets/asp/ap/second.crt PEPPOL_AP_SECOND_KEY_PATH=/run/secrets/asp/ap/second.key &&
+finished asp-ap &&
 kubectl -n fiscenvo-asp logs -l app.kubernetes.io/name=asp-ap --prefix --tail=-1 | grep 'PEPPOL_AP_SECOND_CERT_PATH is used'
 ```
 
@@ -693,16 +721,16 @@ Step 2:
 
 ```sh
 ap_secret --from-file=tls.crt=ap-new.pem --from-file=tls.key=ap-new.key \
-  --from-file=second.crt=ap-old.pem --from-file=second.key=ap-old.key
-kubectl -n fiscenvo-asp rollout restart deployment/asp-ap deployment/asp-smp deployment/asp-worker deployment/asp-api
+  --from-file=second.crt=ap-old.pem --from-file=second.key=ap-old.key &&
+kubectl -n fiscenvo-asp rollout restart deployment/asp-ap deployment/asp-smp deployment/asp-worker deployment/asp-api &&
 finished asp-ap asp-smp asp-worker asp-api
 ```
 
 Step 3, days later, when nobody uses the old one any more:
 
 ```sh
-kubectl -n fiscenvo-asp set env deployment/asp-ap PEPPOL_AP_SECOND_CERT_PATH- PEPPOL_AP_SECOND_KEY_PATH-
-finished asp-ap
+kubectl -n fiscenvo-asp set env deployment/asp-ap PEPPOL_AP_SECOND_CERT_PATH- PEPPOL_AP_SECOND_KEY_PATH- &&
+finished asp-ap &&
 ap_secret --from-file=tls.crt=ap-new.pem --from-file=tls.key=ap-new.key
 ```
 
@@ -717,13 +745,15 @@ Where a controller keeps the cluster as it is in git, set the two variables of `
 
 ## Encryption key rotation (`ARCHIVE_KEYS`)
 
-In two rolling restarts: first append the new key (`k1:<old>,k2:<new>`), so that every service can open what it seals, then
-put it first (`k2:<new>,k1:<old>`). New data is sealed with `k2`, old data still opens with `k1`. Prepended at once, the
-services that were not restarted yet meet data that they cannot open: workers leave it to the others ("sealed with a key
-that ARCHIVE_KEYS does not have here"), and the API shows a document's names, amount, errors and events empty until then.
-Keep every key as long as data sealed with it is retained (7+ years per UAE PASR Annexure Item 5; the record of an
-[end user](#who-your-end-users-are) for as long as you serve it, and `RETENTION_YEARS` more; the [audit log](#who-did-what) as long as
-documents). Re-sealing old rows with the new key is not automated yet. `API_KEY_PEPPER` cannot rotate without reissuing every API key.
+In two rolling restarts: first append the new key (`k1:<old>,k2:<new>`), so that every service can open what it seals, then put
+it first (`k2:<new>,k1:<old>`). New data is sealed with `k2`, old data still opens with `k1`. Prepended at once, the services
+that were not restarted yet meet data that they cannot open: workers leave it to the others ("sealed with a key that
+ARCHIVE_KEYS does not have here"), and the API shows a document's names, amount, errors and events empty until then. The
+operator's commands have a copy of the keys (`cli.env`; on Kubernetes the same Secret): change it with the first restart, or
+they cannot read what is sealed from the second one on, and `audit-verify` fails. Keep every key as long as data sealed with it
+is retained (7+ years per UAE PASR Annexure Item 5; the record of an [end user](#who-your-end-users-are) for as long as you
+serve it, and `RETENTION_YEARS` more; the [audit log](#who-did-what) as long as documents). Re-sealing old rows with the new key
+is not automated yet. `API_KEY_PEPPER` cannot rotate without reissuing every API key.
 
 ## Backups and restore
 
@@ -812,9 +842,9 @@ kubectl -n fiscenvo-asp exec deploy/asp-api -- /usr/local/bin/fiscenvo-asp clien
 ```
 
 The service takes the name as you write it. That it is true has to come from the host: a privileged account for each person, as
-above, and nobody else who can run commands there. Commands that only read want no name, and neither do
-`serve` and `migrate`, which your deployment runs (`SELECT * FROM _sqlx_migrations` says which migration was applied
-when).
+above, and nobody else who can run commands there. Commands that only read or count want no name (`document-retry
+--failed-since` without `--yes`, `peppol-reports` without `--resend`), and neither do `serve` and `migrate`, which your
+deployment runs (`SELECT * FROM _sqlx_migrations` says which migration was applied when).
 
 ### Read the log
 
@@ -851,7 +881,8 @@ It reads the whole log and ends with `head <number>:<seal>`, the last entry. Kee
 the next time: an end that was cut off shows nowhere else. (The leader writes the head into the workers' log too, every
 hour: "the audit log ends here". Wherever you send that log, there is one. So is there in every line of an export: `n`
 and `mac`.) The command above puts the new head in the place of the one that you have only when nothing was found, and never an empty
-one. Run it from cron once a day; it exits with 1 and says what it has found:
+one. Run it from cron once a day. When it finds something it exits with 1, and `said` has all of it, the new head too. Once you have
+looked at each entry, keep that head yourself (`sed -n 's/^head //p' said > head`), or the same ones are named again every day:
 
 | | |
 | - | - |
@@ -877,27 +908,28 @@ was written, or not that old by the clock of the service.
 
 ## Monitoring
 
-* `/readyz` (the database takes writes, the read replica where it is used, the object store; `503 draining` during
-  shutdown) for load balancers and Kubernetes. It answers within 5 s, and while the database is busy not much sooner: give
-  probes a longer timeout than that (`deploy/k8s` has 6 s). `/metrics`
-  for Prometheus on every service (`asp_service_info{service=…}`): submitted, rejected, received, AS4 sent and
-  failed, inbound refused, receipts that took more than 2 s (`asp_as4_receipts_late_total`), inbound for the second certificate of a renewal
-  (`asp_as4_inbound_second_certificate_total`), TDDs reported, MLS sent, webhooks delivered and failed; jobs done, failed, retried,
-  deferred; lease expiries (`asp_job_lease_expiries_total`: a worker died), leases lost and handed back; rate-limit
-  and quota refusals, requests shed by a listener at its limits (`asp_requests_shed_total`); leadership (`asp_leader`, `asp_leader_terms_total`, `asp_singleton_runs_total`); revocation by
-  OCSP, by CRL, soft-failed; latency histograms (`asp_validate_seconds`, `asp_as4_build_seconds`,
-  `asp_as4_send_seconds`, `asp_as4_receive_seconds`, `asp_job_seconds{kind}`). Workers add the cluster-wide queue:
-  `asp_jobs_due`, `asp_jobs_ready`, `asp_jobs_running`, `asp_jobs_oldest_ready_seconds`, `asp_jobs_dead`,
-  `asp_documents_oldest_open_seconds` (the oldest document or report still to be sent, cleared or reported, also while it only
-  waits), `asp_mls_oldest_open_seconds` (the same of status messages), `asp_documents_delayed` (documents without a receipt ten
-  minutes after their sending began, but for Slovak ones whose buyer is not on Peppol), `asp_partitions_ahead_days`,
-  `asp_fta_reports_overdue`, `asp_fta_reports_refused`, `asp_mls_overdue`, `asp_participants_unpublished`,
-  `asp_participants_removal_overdue`, `asp_end_users_incomplete`, `asp_end_users_due` (take the max across workers, not the sum).
-  `asp_jobs_dead` counts what was given up in the last seven days, also what has been sent again since: `fiscenvo-asp status` names
-  what is still open. Every listener
-  counts `asp_connections_refused_total` and `asp_slow_clients_cut_total`; `asp_documents_late_total` counts
-  UAE submissions after the 14-Business-Day transmission deadline. Sandbox documents count in none of the document
-  counters (`asp_documents_*_total`): they are no tax records.
+* `/readyz` (the database takes writes, the read replica where it is used, the object store, whose own answer is in the log when
+  it is not; `503 draining` during shutdown) for load balancers and Kubernetes. It answers within 5 s, and while the database is
+  busy not much sooner: give probes a longer timeout than that (`deploy/k8s` has 6 s). `fiscenvo-asp ready` asks it from where
+  the service runs, says why not, and exits with 0 only for `ready`: the health check of the Compose profile `prod`. Which
+  release a process runs is in the first line of its log and in `asp_service_info{service=…,version=…}` (since 2.2.1).
+  `/metrics` for Prometheus on every service: submitted, rejected, received, AS4 sent and failed, inbound refused, receipts that
+  took more than 2 s (`asp_as4_receipts_late_total`), inbound for the second certificate of a renewal
+  (`asp_as4_inbound_second_certificate_total`), TDDs reported, MLS sent, webhooks delivered and failed; jobs done, failed,
+  retried, deferred; lease expiries (`asp_job_lease_expiries_total`: a worker died), leases lost and handed back; rate-limit and
+  quota refusals, requests shed by a listener at its limits (`asp_requests_shed_total`); leadership (`asp_leader`,
+  `asp_leader_terms_total`, `asp_singleton_runs_total`); revocation by OCSP, by CRL, soft-failed; latency histograms
+  (`asp_validate_seconds`, `asp_as4_build_seconds`, `asp_as4_send_seconds`, `asp_as4_receive_seconds`, `asp_job_seconds{kind}`).
+  Workers add the cluster-wide queue: `asp_jobs_due`, `asp_jobs_ready`, `asp_jobs_running`, `asp_jobs_oldest_ready_seconds`,
+  `asp_jobs_dead`, `asp_documents_oldest_open_seconds` (the oldest document or report still to be sent, cleared or reported,
+  also while it only waits), `asp_mls_oldest_open_seconds` (the same of status messages), `asp_documents_delayed` (documents
+  without a receipt ten minutes after their sending began, but for Slovak ones whose buyer is not on Peppol),
+  `asp_partitions_ahead_days`, `asp_fta_reports_overdue`, `asp_fta_reports_refused`, `asp_mls_overdue`,
+  `asp_participants_unpublished`, `asp_participants_removal_overdue`, `asp_end_users_incomplete`, `asp_end_users_due` (take the
+  max across workers, not the sum). `asp_jobs_dead` counts what was given up in the last seven days, also what has been sent
+  again since: `fiscenvo-asp status` names what is still open. Every listener counts `asp_connections_refused_total` and
+  `asp_slow_clients_cut_total`; `asp_documents_late_total` counts UAE submissions after the 14-Business-Day transmission
+  deadline. Sandbox documents count in none of the document counters (`asp_documents_*_total`): they are no tax records.
 * Also: `asp_certificate_expiry_seconds{certificate="ap"|"smp"|"myinvois"|"edelivery:<name>"|"edelivery:<name>:own"}` (seconds
   until our certificates and those of eDelivery partners expire, negative once expired), `asp_log_lines_dropped_total` (log lines lost to a full disk or a closed stderr: the
   service keeps running). Every failed AS4 attempt counts in `asp_as4_send_failed_total`, an unreachable or
@@ -981,7 +1013,7 @@ such a message.
   list. A document that you have sent again counts in `client-told` once for each sending that took so long.
 * **Beside nodes of 2.0**, during the upgrade or after a rollback: they do not write down when a status message came that they take,
   nor when one went out that they are the first to send, nor that a client has cancelled a document for want of one. Such a document
-  counts as not measured, and is no breach for that.
+  counts as not measured, and is no breach for that. But in `client-told` it is one: they tell nobody of a delay.
 * **Not in it:** documents of sandbox accounts, and those of eDelivery partners, except in the number of documents. What a release
   before 2.1 has stored lacks some of the times, whoever sends or reports it since: the report says how many documents that are.
 * **What it costs.** It reads the month's documents once, day by day through an index, from the read replica where
@@ -1025,17 +1057,19 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   [audit log](#who-did-what) at that moment, what is recorded there is refused until then (`503`; a command says "lock
   timeout"): changes of clients, partners and participants, archive exports, cancellations. Documents go on.
 * **A receiving access point down for hours:** its documents stay `submitted`/`accepted`, `status` has the reason; they are sent
-  soon after its first successful answer, to an old document or a
-  new one. They are retried for three days (22 attempts), longer than a weekend, before they fail; so are those to a receiver
-  whose certificate has expired, was revoked or is of a CA no longer trusted, or whose SMP's certificate has expired or was
-  revoked: nothing is sent meanwhile. Once it answers again, `fiscenvo-asp document-retry --failed-since 2026-12-27 --receiver
-  POP000333` sends again what was given up meanwhile (below). The client is told within ten minutes, in words without addresses (the
-  event `delayed`; the event `failed` has the reason once the attempts have run out), and `asp_documents_delayed` counts these
-  documents: Peppol asks you to look into it at once (Service Level Requirements 1.0.1, 7). What they wait for is `who` under
-  "Waiting" in `status`: `ap:<name>` is an access point that does not answer: tell its operator (the receiver's entry in the SMP has a
-  `TechnicalContactUrl`). `certificate`: a certificate of the receiver's provider is not valid. `registration`: the SML does not know
-  the receiver. `smp:<host>` or `sml`: the receiver's SMP or the SML's DNS does not answer. Nothing: a problem of this service, or
-  that access point is busy with our other messages; the `reason` says which.
+  soon after its first successful answer, to an old document or a new one. They are retried for three days (22 attempts), longer
+  than a weekend, before they fail; so are those to a receiver whose certificate has expired, was revoked or is of a CA no
+  longer trusted, or whose SMP's certificate has expired or was revoked: nothing is sent meanwhile. Once it answers again,
+  `fiscenvo-asp document-retry --failed-since 2026-12-27 --receiver POP000333` sends again what was given up meanwhile (below).
+  The client is told within ten minutes, in words without addresses (the event `delayed`; the event `failed` has the reason once
+  the attempts have run out), and `asp_documents_delayed` counts these documents: Peppol asks you to look into it at once
+  (Service Level Requirements 1.0.1, 7). What they wait for is `who` under "Waiting" in `status`: `ap:<name>` is an access point
+  that does not answer: tell its operator (the receiver's entry in the SMP has a `TechnicalContactUrl`). `ap:<name> (HTTP 413)`
+  takes no message of this size: its operator raises the limit, or the client makes the attachments smaller. `certificate`: a
+  certificate of the receiver's provider is not valid. `registration`: the SML does not know the receiver. `smp:<host>` or
+  `sml`: the receiver's SMP or the SML's DNS does not answer. Nothing: a problem of this service, or that access point is busy
+  with our other messages; the `reason` says which. Has the receiver moved to another access point, or do you know that it works
+  again? `fiscenvo-asp document-retry <document-id>` tries what waits at once, and says until when it would have waited.
 * **Our access point certificate expired:** nothing is sent (jobs wait with "our access point certificate …
   expired"); put the new one in at once, as in step 2 [above](#the-access-point-certificate) but without a second pair (an
   expired one is not used); the waiting jobs go out on their next attempt. The `asp_certificate_expiry_seconds`
@@ -1057,6 +1091,9 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   --unpublished` lists them. Nobody can send to such a participant. `no SMP`: ask OpenPeppol's service desk (from 17 November to 8 December 2026 the SML confirmed
   registrations that it never published). Another SMP: it moved to another provider; finish the migration (above) or
   ask the client. The number is that of the last check, so it goes down the day after the repair.
+* **Registered, and nothing published for it** ("Participants" in `status`, with the specification): that one is not in
+  `PEPPOL_SPECIFICATIONS`, taken out too early, or lost with older settings. Nobody can send to these participants, and those who try
+  are told that they are not on Peppol: [turn it on again](DEPLOYMENT.md#specifications-and-tax-authorities-on-off-and-back).
 * **The Peppol Directory was not told** ("Participants" in `status`: what it has not taken, and why): the attempts last three days, and
   the participant's registration has nothing to do with it. `TLS alert UnknownCA`: the SMP certificate is not one of this stage. Once
   that is settled, `fiscenvo-asp directory-retry` tells it everything that it has missed, as it is by then. Do not let a `deletion`
