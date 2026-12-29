@@ -1,7 +1,10 @@
 # TLS ends here (Peppol: a public CA, TLS 1.2+, SSL Labs grade A; docs/OPERATIONS.md). Hosts and the TLS
-# Secret names are placeholders. The ingress controller takes a whole request before it passes it on, so it is the one
-# that has to be patient with a sender for the 120 s that Peppol asks for: set `client-body-timeout: "120"` in the
-# controller's own ConfigMap (it has 60, and no annotation for it). Its `client-header-timeout` may stay short (slowloris).
+# Secret names are placeholders. The class and the annotations are those of ingress-nginx, which gets no security fixes since
+# March 2026 (https://github.com/kubernetes/ingress-nginx): another controller takes no notice of them. What it has to do
+# instead: docs/DEPLOYMENT.md, "What Peppol asks for".
+# ingress-nginx takes a whole request before it passes it on, so it is the one that has to be patient with a sender for the
+# 120 s that Peppol asks for: set `client-body-timeout: "120"` in the controller's own ConfigMap (it has 60, and no annotation
+# for it). Its `client-header-timeout` may stay short (slowloris).
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:

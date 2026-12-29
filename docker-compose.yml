@@ -28,6 +28,8 @@
 # the limits that Peppol asks for: when large documents come, 3 GiB of memory for api, and 2 for ap and each worker.
 #   ASP_PROD_ENV_FILE=/etc/fiscenvo-asp/asp.env ASP_SECRETS_DIR=/etc/fiscenvo-asp/secrets ASP_IMAGE=registry/fiscenvo-asp:2.2.0 \
 #     docker compose --profile prod up -d
+# On 127.0.0.1:8080 (client API), 8081 (AS4) and 8082 (SMP), or ASP_PROD_API_PORT, ASP_PROD_AP_PORT and ASP_PROD_SMP_PORT. What
+# else is your own (a network, a memory limit) goes into docker-compose.override.yml: a new release replaces this file.
 # The operator's commands run beside them with secrets of their own, cli.env and cli/ (docs/OPERATIONS.md, "Operator commands"):
 #   docker compose run --rm prod-cli status   # with the same three variables
 
@@ -277,7 +279,7 @@ services:
       PEPPOL_STAGE: production
       API_ADDR: 0.0.0.0:8080
       OPS_ADDR: 0.0.0.0:9090
-    ports: ["127.0.0.1:8080:8080"]
+    ports: ["127.0.0.1:${ASP_PROD_API_PORT:-8080}:8080"]
     depends_on: { prod-migrate: { condition: service_completed_successfully } }
 
   prod-ap:
@@ -293,7 +295,7 @@ services:
       OPS_ADDR: 0.0.0.0:9090
       # Peppol asks for this patience with a sender, and for 20 s of the SMP.
       HEADER_READ_TIMEOUT_SECS: 120
-    ports: ["127.0.0.1:8081:8081"]
+    ports: ["127.0.0.1:${ASP_PROD_AP_PORT:-8081}:8081"]
     depends_on: { prod-migrate: { condition: service_completed_successfully } }
 
   prod-smp:
@@ -308,7 +310,7 @@ services:
       SMP_ADDR: 0.0.0.0:8082
       OPS_ADDR: 0.0.0.0:9090
       HEADER_READ_TIMEOUT_SECS: 20
-    ports: ["127.0.0.1:8082:8082"]
+    ports: ["127.0.0.1:${ASP_PROD_SMP_PORT:-8082}:8082"]
     depends_on: { prod-migrate: { condition: service_completed_successfully } }
 
   prod-worker:

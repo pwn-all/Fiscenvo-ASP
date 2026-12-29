@@ -256,6 +256,30 @@ fn a_renewed_certificate_takes_the_place_of_every_copy_of_the_old_one() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Without an adapter nobody can read another metric than those of the resources, and as long as one is missing Kubernetes takes
+/// no worker away.
+#[test]
+fn the_autoscalers_of_the_base_look_at_what_every_cluster_measures() {
+    for service in ["api", "ap", "smp", "worker"] {
+        let text = read(&format!("deploy/k8s/{service}.yaml"));
+        let autoscaler = text.split("\nkind: HorizontalPodAutoscaler\n").nth(1).unwrap();
+        let metrics: Vec<_> = autoscaler.lines().filter_map(|l| l.strip_prefix("    - type: ")).collect();
+        assert_eq!(metrics, ["Resource"], "{service}");
+    }
+}
+
+/// systemd takes a comment behind a value for a part of it.
+#[test]
+fn no_example_of_a_setting_has_a_comment_behind_its_value() {
+    let name = |s: &str| s.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    for file in [".env.example", "deploy/peppol.env"] {
+        for line in read(file).lines().map(|l| l.trim_start_matches("# ")) {
+            let value = line.split_once('=').filter(|(setting, _)| name(setting)).map_or("", |(_, value)| value);
+            assert!(!value.contains('#'), "{file}: {line}");
+        }
+    }
+}
+
 /// `document-retry` opens a document of any size that `asp-api` takes, as a worker does.
 #[test]
 fn an_operators_command_may_take_as_much_memory_as_a_worker() {
