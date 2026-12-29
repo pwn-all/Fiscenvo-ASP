@@ -529,12 +529,10 @@ async fn move_participant(
 
 /// Has the Peppol Directory delete the entry of a participant that is about to move: the next SMP makes its own once it
 /// has the key, and a deletion of ours that came after that would take it out (1.1.1, §6.4). So nothing about it is
-/// left in the queue either. Whether there was an entry; an error: the move is not to be prepared.
+/// left in the queue either. Whether there was an entry; an error: the move is not to be prepared. So it is where the
+/// Directory is off here and may have one.
 async fn leave_directory(st: &AppState, id: Uuid) -> Result<bool, String> {
     let e = |e: sqlx::Error| e.to_string();
-    if !directory::is_on(&st.cfg) {
-        return Ok(false);
-    }
     let mut tx = st.db.begin().await.map_err(e)?;
     directory::lock_in(&mut tx, id).await.map_err(e)?;
     let claims = "SELECT o.id, p.value, o.in_directory IS NOT FALSE
@@ -568,7 +566,7 @@ async fn leave_directory(st: &AppState, id: Uuid) -> Result<bool, String> {
                 directory::unsure_in(&mut conn, id).await.map_err(e)?;
             }
             return Err(format!(
-                "the Peppol Directory has not deleted its entry: {why}. The move is not prepared: run this again once it answers (docs/OPERATIONS.md, \"Migrating a participant between SMPs\")"
+                "the Peppol Directory has not deleted its entry: {why}. The move is not prepared, as the entry has to go first (Peppol Directory 1.1.1, §6.4): run this again once it answers, with DIRECTORY_API_URL on (docs/OPERATIONS.md, \"Migrating a participant between SMPs\")"
             ));
         }
         directory::confirmed_in(&mut tx, value, false).await.map_err(e)?;
@@ -591,7 +589,7 @@ async fn finish_migration(st: &AppState, id: &str, destination: &str, actor: &st
     let mut tx = st.db.begin().await.map_err(|e| e.to_string())?;
     let (value, client): (String, Uuid) = sqlx::query_as(
         "UPDATE participants
-            SET status='deleted', status_detail='migrated out through the SML', in_directory=false, updated_at=now()
+            SET status='deleted', status_detail='migrated out through the SML', updated_at=now()
           WHERE id=$1 AND status='registered' AND status_detail=$2 RETURNING value, client_id",
     )
     .bind(id)

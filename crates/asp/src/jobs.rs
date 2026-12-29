@@ -3151,23 +3151,39 @@ async fn directory(st: &AppState, job: &Job) -> Outcome {
         tracing::info!(participant = %job.ref_id, "the Peppol Directory is not told: it or the SML is off");
         return Outcome::Done;
     }
-    let now = async { card(&mut *st.db.acquire().await?, job.ref_id).await };
-    let found = match now.await {
-        Ok(found) => found,
+    let now = async {
+        let mut tx = st.db.begin().await?;
+        // The lock in a statement of its own: the subquery of one that had to wait for a change sees what was before.
+        directory::lock_in(&mut tx, job.ref_id).await?;
+        fence(&mut tx, job).await?;
+        let found = card(&mut tx, job.ref_id).await?;
+        let first = matches!(found, Some((_, true))) && directory::asked_in(&mut tx, job.ref_id).await?;
+        tx.commit().await.map(|()| (found, first))
+    };
+    let (found, first) = match now.await {
+        Ok(now) => now,
         Err(e) => return db(e),
     };
     if let Some((value, listed)) = &found
         && let Err((perhaps, why)) = directory::tell(st, &Id::participant(value), *listed).await
     {
-        let unsure = async { directory::unsure_in(&mut *st.db.acquire().await?, job.ref_id).await };
-        if perhaps && let Err(e) = unsure.await {
+        let known = async {
+            let mut tx = st.db.begin().await?;
+            if perhaps {
+                directory::unsure_in(&mut tx, job.ref_id).await?;
+            } else if first {
+                directory::refused_in(&mut tx, job.ref_id).await?;
+                fence(&mut tx, job).await?;
+            }
+            tx.commit().await
+        };
+        if let Err(e) = known.await {
             return db(e);
         }
         return Outcome::Retry(format!("Peppol Directory: {why}"));
     }
     let recorded = async {
         let mut tx = st.db.begin().await?;
-        // The lock in a statement of its own: the subquery of one that had to wait for a change sees what was before.
         directory::lock_in(&mut tx, job.ref_id).await?;
         let as_told = card(&mut tx, job.ref_id).await? == found;
         match &found {
