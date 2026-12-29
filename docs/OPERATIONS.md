@@ -114,8 +114,9 @@ passes `OPERATOR` on.
   ```
 
   What it prints is in the pod's log, and so wherever you collect logs. `key-create`, `partner-key-create` and `keygen` print a key,
-  which does not belong there; and of an `audit-export` of more than 10 MiB `kubectl logs` has
-  [only the end](https://kubernetes.io/docs/concepts/cluster-administration/logging/#log-rotation). Run these in a pod of `asp-api`,
+  which does not belong there; and of more than 10 MiB `kubectl logs` has
+  [only the end](https://kubernetes.io/docs/concepts/cluster-administration/logging/#log-rotation): an `audit-export` may be that
+  long, and `audit-verify` where it has very many entries to name, as after a rollback of days. Run these in a pod of `asp-api`,
   which has the secrets for it: `kubectl -n fiscenvo-asp exec -i deployment/asp-api -- /usr/local/bin/fiscenvo-asp key-create …`
   (`keygen` needs none: as long as there is no such pod, `docker run --rm <image> keygen`). A file that a command reads goes
   into the Secret `asp-operator-files` first, also the key for `participant-migrate-out`, which prints one when it gets none:
@@ -576,8 +577,10 @@ step 2: put both pairs in place and add the two settings to `asp.env`, then rest
   If one says `… is not used`, the new certificate is not valid yet: wait until it is. If one says neither, it holds no second pair,
   and after step 2 it would refuse every sender that still has the old certificate: a setting is misspelt, or it runs 2.0.0 or
   older, which knows none. A replica that refuses to start names the reason; the ones before it go on meanwhile.
-* **After step 2** the operator host and `migrate` have copies of the certificate, the operator host for Oman's SMP also of the
-  key: replace them too. Then tell the national SMPs, which publish the old one until they hear of the new:
+* **After step 2** no copy of the old one may be left: `migrate` and the operator's commands have the certificate as well, and for
+  Oman's SMP these also the key. The commands below replace every copy that is where
+  [DEPLOYMENT.md](DEPLOYMENT.md#docker-compose-the-prod-profile) wants it; see to any other yourself. Then tell the national SMPs,
+  which publish the old one until they hear of the new:
   `fiscenvo-asp participants-republish` tells Oman's, in Malaysia, Singapore and Slovakia you enter it yourself; without an SMP of your
   own also for your address `0242:<SPID>`, to which the status messages come, and which `GET /v1/lookup` does not show. (The command
   leaves out Omani participants that are `failed`, `deleting` or `delete_failed`. One that is still published there keeps the old
@@ -600,14 +603,16 @@ The files are named as in [DEPLOYMENT.md](DEPLOYMENT.md#docker-compose-the-prod-
 on the next one when `/readyz` of what you have restarted says `ready`. With systemd, as root:
 
 ```sh
-put() { install -o root -g "asp-$1" -m 0440 "$2" "/etc/fiscenvo-asp/secrets/$1/$3"; }   # put <service> <file> <its name there>
+S=/etc/fiscenvo-asp/secrets
+put() { install -o root -g "asp-$1" -m 0440 "$2" "$S/$1/$3"; }   # put <service> <file> <its name there>
 restart() { systemctl restart "${@/#/asp-}"; }
 ```
 
 With Compose, as root and with the variables exported that you start it with (`ASP_PROD_ENV_FILE`, `ASP_SECRETS_DIR`, `ASP_IMAGE`):
 
 ```sh
-put() { install -o root -g 65532 -m 0440 "$2" "$ASP_SECRETS_DIR/$1/$3"; }
+S=$ASP_SECRETS_DIR
+put() { install -o root -g 65532 -m 0440 "$2" "$S/$1/$3"; }
 restart() { docker compose --profile prod up -d --no-deps --force-recreate "${@/#/prod-}"; }
 ```
 
@@ -632,8 +637,11 @@ Step 2, when every `asp-ap` holds both pairs:
 
 ```sh
 put ap ap-old.pem ap-second.pem; put ap ap-old.key ap-second.key
-for s in ap worker; do put $s ap-new.pem ap.pem; put $s ap-new.key ap.key; done   # only these two have the key
-for s in smp api cli; do put $s ap-new.pem ap.pem; done
+# Every copy there is: each service has the certificate (with Compose `migrate` too), `ap` and `worker` the key as well,
+# and where you serve Oman `cli`.
+for s in $(ls "$S"); do
+  for x in pem key; do [ ! -e "$S/$s/ap.$x" ] || put "$s" "ap-new.$x" "ap.$x"; done
+done
 restart ap smp worker api
 ```
 
@@ -768,7 +776,8 @@ changes and reviewed frequently: §6.6.2.6 and §6.6.2.7 of OpenPeppol's
 28 December 2026. The audit log covers what is changed through the service: every operator command that changes something, every
 change with a partner key, and of what a client does with its own key the participants, the records of the companies behind
 them, its webhook, an export of its archive and a cancellation. That a document was submitted or acknowledged is with that
-document (its event `received`, its `acknowledged_at`), without the key that did it.
+document (its event `received`, its `acknowledged_at`), and that a webhook was tested is among its deliveries (`webhook.test`), both
+without the key that did it.
 
 The rest is yours to log, to protect and to review, on the host where the commands run:
 
@@ -950,9 +959,11 @@ is the first one that may have arrived: where only its receipt was lost a repeat
 connection starts none. (Where a proxy in front of an access point that is down took the message, nobody can tell, and `mls-received`
 counts from there.) What had failed for good and you send again with `document-retry` is another transmission, with a clock of its own.
 
-The next two are from the Peppol Service Level Requirements 1.0.1 (6 and 7). Then those of the authorities: the UAE's requirements
-2025.06.10 (annexure, 1 to 4), Oman's (annex A), and the times of Slovakia's testbed (solution architecture 1.2.2, appendix C), as its
-law names none. They give no percentage, so every message counts; they are left out in a month without such a message.
+The next two are from the Peppol Service Level Requirements 1.0.1 (6 and 7). A document that failed, or that its client cancelled,
+before the client was told of the delay is not in `client-told`, however late that would have been. Then those of the authorities:
+the UAE's requirements 2025.06.10 (annexure, 1 to 4), Oman's (annex A), and the times of Slovakia's testbed (solution architecture
+1.2.2, appendix C), as its law names none. They give no percentage, so every message counts; they are left out in a month without
+such a message.
 
 * **Two clocks.** An AS4 timestamp is taken from the clock of the access point that sent the message. Keep yours right with NTP.
 * **Not measured:** your own availability (99.5 % of a month, where 10 s without an answer are an outage; Service Level Requirements
