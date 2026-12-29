@@ -132,7 +132,8 @@ Upgrading from 2.1.0:
 1. There is nothing to configure. Run `migrate` (migrations `0058` and `0059`; not through PgBouncer), then roll **every `asp-worker`**, and
    only then `asp-ap`, `asp-smp` and `asp-api`: a worker of 2.1 sends a document again under the message id that the receiver's access
    point has refused before, and it may be refused once more.
-2. Tell your clients what is under "For clients" below, before `asp-api` runs this release.
+2. Tell your clients what is under "For clients" below, before the first `asp-worker` runs this release: webhooks have their new fields from
+   then on.
 
 What is new:
 
@@ -164,8 +165,12 @@ For clients:
 
 - New fields in answers and webhooks: `warnings`, a list that is mostly empty, and `failure`, `seller_name`, `buyer_name`, `currency`,
   `amount_due` and `due_date`, which are `null` where there is nothing to say (the names and amounts also for documents that were stored
-  before, or refused). A client that refuses fields that it does not know has to be generated again. One that is generated again
-  expects them: use it when every `asp-api` runs this release.
+  before, or refused); `earlier_transmissions`, mostly an empty list, in the evidence (`part=all`) and in each line of the archive export
+  (one that you made before does not have it); `xpath`, `line` and `link` in an error, where they can be told. A client that refuses fields
+  that it does not know has to be generated again. One that is generated again expects them in answers: use it for calls when every
+  `asp-api` runs this release.
+- Use `POST /v1/validate?on=` once every `asp-api` runs this release: an answer without `warnings` is of an older one, which takes no notice
+  of `on` and has checked by today's rules.
 - The texts of errors are new, the rule ids are not. An error of an official rule in a JSON document can come without `path`.
 - A JSON document of a specification that the service does not exchange is refused at `specification` (`422 invalid_document`), and nothing
   is stored; it was stored as `rejected`.

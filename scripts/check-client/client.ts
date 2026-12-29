@@ -21,7 +21,8 @@ async function main() {
   const line: JsonDocumentLine = { quantity: 4, unitCode: 'HUR', price: '250', item, vat: { category: 'S', rate: 5 } };
   const jsonDocument: JsonDocument = { ...JsonDocumentFromJSON(invoice), lines: [line] };
   const sent = await documents.submitDocument({ contentType: 'application/json', jsonDocument, idempotencyKey: '1' });
-  equal([sent.status, sent.ftaState, sent.failure], ['submitted', 'pending', null]);
+  // (`null` itself: to JSON, which `equal` compares, a field that is missing here is null too.)
+  equal([sent.status, sent.ftaState, sent.failure === null], ['submitted', 'pending', true]);
   await documents.submitDocument({ contentType: 'application/xml', body: '<Invoice/>' });
   equal(await documents.getDocumentXml({ id: sent.id }), '<Invoice/>');
   const receipt: string = await documents.getDocumentEvidence({ id: sent.id, accept: 'application/soap+xml' });

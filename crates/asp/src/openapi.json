@@ -1987,6 +1987,7 @@
             "type": "string"
           },
           "data": {
+            "description": "An event that release 2.1 of the service had queued comes without `failure`.",
             "properties": {
               "detail": {
                 "type": [
@@ -2037,8 +2038,7 @@
               "state",
               "fta_state",
               "status",
-              "detail",
-              "failure"
+              "detail"
             ],
             "type": "object"
           },
