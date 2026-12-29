@@ -610,6 +610,10 @@ async fn a_bulk_retry_repeats_what_its_selection_says_and_nothing_else() {
     w.reaches(&id, "failed", "not_required").await;
     w.down(false);
     assert_eq!(w.bulk(&["--failed-since", &yesterday]).await, []);
+    // Nor when corner 5 refuses it between the selection and its turn.
+    let only = Some(fiscenvo_asp::pipeline::Only::GivenUp(&["send"]));
+    let again = fiscenvo_asp::pipeline::retry_only(&w.env.st, id.parse().unwrap(), false, only, "operator");
+    assert_eq!(again.await.unwrap().queued, Vec::<&str>::new());
     w.rounds().await;
     assert_eq!((w.reported(&id).await.0.as_str(), w.arrived(&id).await), ("S", 0));
     let count = ["--failed-since", &yesterday].map(str::to_string);
@@ -2249,15 +2253,27 @@ async fn a_client_has_a_document_go_out_anew_twenty_times_at_most() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_the_release_before_has_cancelled_was_not_refused() {
     let w = need_db!(world("und_cancelled_before").await);
-    for (country, n, given_up_by, repair) in
-        [("AE", 1, "2.1.0", Value::Null), ("AE", 2, "this release", Value::Null), ("OM", 1, "2.1.0", json!("correct"))]
-    {
-        let id = w.given_up(country, n, "accepted").await;
+    for (country, n, failed_by, repair) in [
+        ("AE", 1, "2.1.0", Value::Null),
+        ("AE", 2, "this release", Value::Null),
+        ("OM", 1, "2.1.0", json!("correct")),
+        ("SK", 1, "this release", json!("correct")),
+    ] {
+        // (Of these only a Slovak one can still be cancelled when its receiver has refused it.)
+        let id = if country == "SK" {
+            w.down(false);
+            let id = w.accepted(&document(country, n)).await;
+            w.reaches(&id, "sent", "accepted").await;
+            w.receiver_says(&id, Code::Rejected).await;
+            id
+        } else {
+            w.given_up(country, n, "accepted").await
+        };
         let kept = "SELECT failure FROM documents WHERE id = $1::uuid";
         let kept: Vec<u8> = sqlx::query_scalar(kept).bind(&id).fetch_one(&w.env.st.db).await.unwrap();
         assert_eq!(w.cancel(&id).await.0, 202);
         let left = "UPDATE documents SET failure = $2 WHERE id = $1::uuid";
-        let left = sqlx::query(left).bind(&id).bind((given_up_by != "2.1.0").then_some(kept));
+        let left = sqlx::query(left).bind(&id).bind((failed_by != "2.1.0").then_some(kept));
         left.execute(&w.env.st.db).await.unwrap();
         w.reaches(&id, "failed", "withdrawn").await;
         let failure = &w.env.doc(&w.key, &id).await["failure"];

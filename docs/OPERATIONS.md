@@ -1048,8 +1048,8 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   is another message, which that access point looks at anew. It stays the same one, and is refused again (`repair`
   `operator`), where one attempt had no answer and another was refused, as it may be there, and where it was refused before
   release 2.2, which counts the attempts. `document-show` has the ids to ask with. If they have the document, their status
-  message makes it `delivered`; if not, they have to forget the message id, or the client cancels the document and issues it
-  anew.
+  message makes it `delivered`; if not, they have to forget the message id, or the client issues the sale anew under another
+  number, and first cancels this document where a tax authority has it.
 
 * **Registered, and not in the SML's DNS** (`asp_participants_unpublished`): once a day the leader looks up every participant
   registered in the SML and compares the SMP that DNS names with `SMP_PUBLIC_URL`. The workers' log names each one
@@ -1127,8 +1127,9 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   where it was when you repeat it. A report that corner 5 has rejected is not among them, nor a document that another one
   would go out with: it needs a look first, and its own `document-retry <document-id>`.
 
-  A client can do the same for its own document with `POST /v1/documents/{id}/retry`, five times an hour, and until it has gone
-  out anew 20 times, but not when corner 5 has rejected its report: `failure` tells it when to ask you (`repair` `operator`).
+  A client can do the same for its own document with `POST /v1/documents/{id}/retry`, five times an hour, and as another message
+  20 times at most, but not where another report would follow one that corner 5 has rejected: `failure` tells it when to ask you
+  (`repair` `operator`).
 
   For an overdue `fta_state = 'reported'` document awaiting a
   missing C5 MLS past `MLS_DEADLINE_MINUTES` (UAE DCTCE SA §§3.2.2/4.2.2/5.2.2/7.2.2), reconcile status with corner 5

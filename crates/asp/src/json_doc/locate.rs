@@ -455,9 +455,10 @@ fn field(
     let possible = |(_, t): &(bool, &str)| doc.is_none_or(|v| has_place(v, &segments(t)));
     let any = cands.iter().any(possible);
     cands.retain(|c| !any || possible(c));
-    let (_, first) = cands.first()?;
-    // When the search does not decide between several: the likeliest of PINT AE's, but none of the official rules'.
-    let decided = cands.len() == 1 || !any || CANDIDATES.iter().any(|(r, _)| *r == rule);
+    let (unwanted, first) = cands.first()?;
+    // When the search does not decide between several: the likeliest of PINT AE's, but none of the official rules', and
+    // none to leave out.
+    let decided = cands.len() == 1 || !any || !unwanted && CANDIDATES.iter().any(|(r, _)| *r == rule);
     let fallback = decided.then(|| first.replace("[]", "[*]"));
     let Some(v) = doc else { return fallback };
     if cands.len() == 1 && !first.contains("[]") {

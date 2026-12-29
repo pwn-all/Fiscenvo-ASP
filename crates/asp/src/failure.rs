@@ -264,10 +264,11 @@ impl Row {
         let failure = match (self.state.as_str(), self.fta_state.as_str()) {
             // (Nobody waits for the report of one that was replaced; that of a received one which was refused here is owed.)
             ("rejected", _) if self.direction == pipeline::OUTBOUND => return None,
-            ("failed", _) => kept("failure", &self.failure).filter(|f| {
-                // Else a node of the release before has made it fail anew since.
-                let settled = matches!(f.code, Code::RefusedByReceiver | Code::Cancelled);
-                if settled { !self.undelivered } else { !self.refused() }
+            // Else a node of the release before has made it fail anew since, or cancelled it.
+            ("failed", _) => kept("failure", &self.failure).filter(|f| match f.code {
+                Code::RefusedByReceiver => !self.undelivered && !self.cancelled,
+                Code::Cancelled => !self.undelivered,
+                _ => !self.refused(),
             }),
             (_, fta @ ("rejected" | "failed")) => kept("fta_failure", &self.fta_failure)
                 .filter(|f| (f.code == Code::ReportRefused) == (fta == "rejected")),
@@ -326,10 +327,15 @@ impl Row {
         }
     }
 
+    /// Corner 5 has refused the report of a document that has failed, and another one goes out with it when it is sent
+    /// again: not with a Slovak one, whose report stands.
+    fn owes_another_report(&self) -> bool {
+        self.report_refused && corner5::of(&self.sender).is_some_and(|a| a.withdraws_refused)
+    }
+
     /// Why only the operator has it sent again, if so.
     fn needs_a_look(&self) -> Option<&'static str> {
-        // Another report goes out with it, but for a Slovak one, which stands.
-        if self.report_refused && corner5::of(&self.sender).is_some_and(|a| a.withdraws_refused) {
+        if self.owes_another_report() {
             return Some(REPORT_REFUSED);
         }
         (self.sent_anew >= MOST_SENT_ANEW)
@@ -377,6 +383,11 @@ async fn row_in(conn: &mut Conn, id: Uuid) -> Result<Row, sqlx::Error> {
         " FROM documents WHERE id = $1"
     );
     sqlx::query_as(row).bind(id).fetch_one(conn).await
+}
+
+/// [`Row::owes_another_report`].
+pub(crate) async fn owes_another_report_in(conn: &mut Conn, id: Uuid) -> Result<bool, sqlx::Error> {
+    Ok(row_in(conn, id).await?.owes_another_report())
 }
 
 /// The failure of a document as a transaction has just left it.

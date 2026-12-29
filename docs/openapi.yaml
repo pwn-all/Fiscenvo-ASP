@@ -938,9 +938,9 @@ paths:
         refuses as a repeat (`delivered` or `sent` then, not `failed`).
 
         `409` when nothing has failed, when the receiver has refused the document or you have cancelled it (`failure.repair`
-        says what helps), when it has gone out anew 20 times in all, with its reports and their withdrawals, and while a
-        report is being taken back, because its document could not be delivered: ask again once `fta_state` is `withdrawn` or
-        `not_required`. No body. When the answer is lost look at the document first: the repeat is `409` while the document
+        says what helps), when it has gone out as another message too often (20 times at most, with its reports and their
+        withdrawals), and while a report is being taken back, because its document could not be delivered: ask again once
+        `fta_state` is `withdrawn` or `not_required`. No body. When the answer is lost look at the document first: the repeat is `409` while the document
         is on its way or once it has arrived, and another retry when it has failed again meanwhile. At most 5 times an hour
         for each document (`429`).
       security:

@@ -115,10 +115,11 @@ To check a document without submitting it (while building your export, or in a t
 types it registered.
 
 Log `warnings` of both calls and look at them: they refuse nothing today, but one with a `mandatory_from` names the day
-from which the next release of the rules refuses such a document. `/v1/validate?on=2027-02-22` checks as on that day, so
-that your test suite can be green before it ([API.md](API.md#what-is-wrong-and-what-will-be)). Leave `on` out once the day
-has come: one that is past gets `400`. Use it once every `asp-api` of your operator runs release 2.2.0: an answer without
-`warnings` is of an older one, which has checked by today's rules.
+from which the next release of the rules refuses such a document (a day that is past: a PINT AE document that satisfies
+only the release before the current one, as long as your operator takes that). `/v1/validate?on=2027-02-22` checks as
+on that day, so that your test suite can be green before it ([API.md](API.md#what-is-wrong-and-what-will-be)). Leave
+`on` out once the day has come: one that is past gets `400`. Use it once every `asp-api` of your operator runs release
+2.2.0: an answer without `warnings` is of an older one, which has checked by today's rules.
 
 Buyers that are not on Peppol (the MoF's predefined endpoints `0235:9900000097/98/99`: deemed supply, buyer outside
 the system, export) are reported to the FTA only, and the document becomes `delivered` once reported.

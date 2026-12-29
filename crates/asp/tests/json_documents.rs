@@ -488,6 +488,12 @@ fn a_buyers_tin_beside_its_trn_is_the_one_too_many() {
     check(json!("1001234567"), json!(null), &[]);
     check(json!("123"), json!(null), &[(seller, vat), (seller, "ibr-148-ae")]);
     check(json!("123"), json!("1007654321"), &[(buyer, one), (seller, vat), (seller, "ibr-148-ae"), (buyer, only)]);
+    // A large document is not searched: what could be the seller's fault as well has no field then.
+    let scan = "AAAA".repeat(150_000);
+    doc["attachments"] = json!([{ "id": "A", "filename": "a.pdf", "mime_code": "application/pdf", "content": scan }]);
+    (doc["seller"]["tin"], doc["buyer"]["tin"]) = (json!(null), json!("1007654321"));
+    let expected = [(buyer, one), ("<none>", vat), (buyer, only)].map(|(path, rule)| (path.into(), rule.into()));
+    assert_eq!(refusal(&serde_json::to_vec(&doc).unwrap()), expected);
 }
 
 // ==== Totals and rounding =========================================================================================

@@ -533,9 +533,12 @@ async fn retry_in(
     by: &str,
     actor: &str,
 ) -> Result<RetryOutcome, RetryError> {
+    let looked_at_first =
+        matches!(only, Some(Only::GivenUp(_))) && failure::owes_another_report_in(&mut tx, id).await?;
     let may = |kind: &str| match only {
         None => true,
-        Some(Only::GivenUp(kinds)) => kinds.contains(&kind),
+        // (Corner 5 may have refused its report since it was selected.)
+        Some(Only::GivenUp(kinds)) => kinds.contains(&kind) && !(looked_at_first && kind == JOB_SEND.0),
         Some(Only::Unanswered(_)) => false,
     };
     let mls_deadline_secs = st.cfg.cluster.mls_deadline.as_secs_f64();

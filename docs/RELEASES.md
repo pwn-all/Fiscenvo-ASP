@@ -132,8 +132,8 @@ Upgrading from 2.1.0:
 1. There is nothing to configure. Run `migrate` (migrations `0058` and `0059`; not through PgBouncer), then roll **every `asp-worker`**,
    only then `asp-ap` and `asp-smp`, and `asp-api` last: [DEPLOYMENT.md](DEPLOYMENT.md#from-21-to-22-and-back) says why, and has the
    way back. What an access point has refused before the upgrade stays the same message when it is sent again, and may be refused
-   once more: `repair` says `operator` then, and that access point's operator has to forget the message id, or the client cancels the
-   document and issues it anew.
+   once more: `repair` says `operator` then, and that access point's operator has to forget the message id, or the client issues the sale
+   anew under another number, and first cancels this document where a tax authority has it.
 2. Tell your clients what is under "For clients" below, before the first `asp-worker` runs this release: webhooks have their new fields from
    then on.
 
@@ -155,14 +155,14 @@ What is new:
   receiver's or the tax authority's own reasons, and what helps: send it again, correct it under the same number, a credit note, or your
   service provider ([API.md](API.md#why-a-document-has-failed)). `document-show` prints it too.
 - **Sent again by its client.** `POST /v1/documents/{id}/retry` sends a document again that could not be delivered, or whose report could not, up
-  to five times an hour and until it has gone out anew 20 times, with an entry in the audit log. Not where the tax authority has refused its
-  report: `409`, and `repair` says `operator`. In the sandbox a buyer `0235:1999999905` shows it.
+  to five times an hour, and as another message 20 times at most, with an entry in the audit log. Not where another report would follow one
+  that the tax authority has refused: `409`, and `repair` says `operator`. In the sandbox a buyer `0235:1999999905` shows it.
 - **What was refused each time goes as a new message** when it is sent again, by the client or with `document-retry`: an access point that
   has refused a message with a signed error refuses its repeat for ever. After an attempt without an answer it stays the same message, so
   that nobody books it twice.
 - An access point that the receiver has left can still confirm a document that went there. A report that never reached the tax authority is
-  not sent any more once its document was cancelled or refused. A cancellation no longer gets `503` because a worker was just ending the
-  withdrawal.
+  not sent any more once its document was cancelled or refused, but for that of a Slovak correction, which replaces the one before it. A
+  cancellation no longer gets `503` because a worker was just ending the withdrawal.
 
 For clients:
 
@@ -179,15 +179,17 @@ For clients:
   is stored; it was stored as `rejected`.
 - JSON, PINT AE too: a rate that you state in `totals.vat_breakdown` has to be ours, and each group may be there once. A wrong rate for
   `AE`, `E` and the like was taken without a word.
-- A receiver whose entry on Peppol names no SMP that can be used is `422 receiver_unreachable`, and no longer `receiver_not_on_peppol`.
+- In the UAE and Oman, where the receiver is looked up at once, one whose entry on Peppol names no SMP that can be used is
+  `422 receiver_unreachable`, and no longer `receiver_not_on_peppol`.
 
 For operators:
 
 - Until the next releases of the rules are in force (22 February and 8 March 2027), checking a submitted document by its official rules
   takes about twice the processor time, 1 to 3 ms more for an ordinary invoice. `?on=` and the warnings about the next release are not there
   where you have set `VALIDATOR_URL`.
-- `document-retry --failed-since` leaves out a document whose report a tax authority has refused, and names it: another report would go out
-  with it. Look at the reason first, then run `document-retry <document-id>`.
+- `document-retry --failed-since` leaves out a document that would go out with another report after the tax authority has refused the last one,
+  and names it. Look at the reason first, then run `document-retry <document-id>`. (A Slovak document goes again without a report, and is not
+  left out.)
 
 Known: the releases of the official rules that are in force from 22 February 2027 (BIS Billing 3.1.0, NLCIUS 2.0.3.14) refuse Greek VAT
 numbers with their prefix `EL`. CEN has mended that on 20 December 2026 (issue 532); the archives that this service carries follow when a

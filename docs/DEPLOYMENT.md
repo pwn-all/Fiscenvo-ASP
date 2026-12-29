@@ -193,20 +193,22 @@ As long as everything runs 2.0.1:
 ### From 2.1 to 2.2, and back
 
 There is nothing to configure, and a Compose file of 2.1 does. The commands are those
-[from 2.0 to 2.1](#from-20-to-21-and-back), without the operator's account and secrets, which you have by now, and without
-`end-users-deadline`. Their order is the same too: `migrate`, every `asp-worker`, once no worker of 2.1 is left `asp-ap` and
-`asp-smp`, and `asp-api` last. This time because a document that an access point has refused each time that it went out is
-another message when 2.2 sends it again: a worker of 2.1 would send that one under the id of the first, to be refused once
-more. Where one process does everything, stop every such process of 2.1 before the first one of 2.2 starts.
+[from 2.0 to 2.1](#from-20-to-21-and-back) with the archive, the image (`ASP_IMAGE=ghcr.io/pwn-all/fiscenvo-asp:2.2.0`) or the
+manifests of 2.2, without the operator's account and secrets, which you have by now, and without `end-users-deadline`. Their order
+is the same too: `migrate`, every `asp-worker`, once no worker of 2.1 is left `asp-ap` and `asp-smp`, and `asp-api` last. This time
+because a document that an access point has refused each time that it went out is another message when 2.2 sends it again: a worker
+of 2.1 would send that one under the id of the first, to be refused once more. Where one process does everything, stop every such
+process of 2.1 before the first one of 2.2 starts.
 
 * **Clients** use what is new once every `asp-api` runs 2.2. One of 2.1 answers `404` to `/retry`, checks by the rules of
   today whatever `?on=` says, and refuses a JSON document that names its `specification`.
 * **What an access point has refused before the upgrade** stays the same message when the document is sent again, as nobody
   has counted its attempts. An access point that remembers what it has refused refuses it again, and `repair` says `operator`
-  then: its operator has to forget the message id, which `document-show` has, or the client cancels the document and issues
-  it anew.
+  then: its operator has to forget the message id, which `document-show` has, or the client issues the sale anew under another
+  number, and first cancels this document where a tax authority has it.
 
-**Back to 2.1**, clients stop using `/retry` and `?on=` first, and nobody runs `document-retry` of 2.2 any more:
+**Back to 2.1**, clients go first: no `/retry`, `?on=` or `specification` any more, and no client that was generated from the
+reference of 2.2, as the answers of 2.1 lack the new fields. Nobody runs `document-retry` of 2.2 any more either:
 
 1. `asp-api`, then `asp-ap` and `asp-smp`: on hosts with these programs of 2.1.0, with Compose by its image, on Kubernetes
    with what you had, while the other Deployments are paused. The workers stay at 2.2.
