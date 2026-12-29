@@ -311,7 +311,7 @@ async fn write_lines(
             "events": events,
         });
         let mut line = axum::body::Bytes::from(format!("{record}\n"));
-        drop((record, room));
+        drop((record, tdd_attempts, events, room));
         // In pieces: the export ends, and leaves its place among those of the account, when its client has the last of them.
         loop {
             let piece = line.split_to(line.len().min(crate::server::ANSWER_PIECE));

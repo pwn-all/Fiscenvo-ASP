@@ -1609,6 +1609,18 @@ pub(crate) async fn settle_in(
 /// As [`answers`] knows it.
 pub(crate) const IRAS: &str = "iras";
 
+/// Singapore: whether IRAS takes a sale `d` from here. Technical playbook, access point services 5.8 and 5.9: at every
+/// submission. (`exempt`: `myinvois::EXEMPT`. One that is to leave does so when its last sales have gone: [`owes_iras`].)
+macro_rules! for_iras {
+    () => {
+        "EXISTS (SELECT 1 FROM participants p
+                  WHERE p.client_id = d.client_id AND lower(p.value) = lower(d.sender)
+                    AND p.status IN ('registered', 'deleting', 'delete_failed') AND p.tax_id <> 'exempt'
+                    AND p.country = 'SG' AND 'pint-sg' = ANY(p.specifications))"
+    };
+}
+pub(crate) use for_iras;
+
 /// Singapore: IRAS gets the envelope that the receiver's access point has signed for or confirmed by its MLS (`iras`).
 async fn report_to_iras(st: &AppState, job: &Job) -> Outcome {
     let id = job.ref_id;
@@ -1625,17 +1637,8 @@ async fn report_to_iras(st: &AppState, job: &Job) -> Outcome {
     let (Some(to), Some(doctype), Some(process)) = (&st.cfg.iras, Id::parse(&d.doctype), Id::parse(&d.process)) else {
         return Outcome::Fail("IRAS_REPORTING is off, or the stored identifiers are unreadable".into());
     };
-    // Technical playbook, access point services 5.8 and 5.9: at every submission. (One that is to leave does so when its
-    // last sales have gone there: `owes_iras`.)
-    let activated: Result<bool, sqlx::Error> = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM documents d JOIN participants p ON p.client_id = d.client_id AND lower(p.value) = lower(d.sender)
-                         WHERE d.id = $1 AND p.status IN ('registered', 'deleting', 'delete_failed') AND p.tax_id <> $2
-                           AND p.country = 'SG' AND 'pint-sg' = ANY(p.specifications))",
-    )
-    .bind(id)
-    .bind(crate::myinvois::EXEMPT)
-    .fetch_one(&st.db)
-    .await;
+    let activated = concat!("SELECT EXISTS (SELECT 1 FROM documents d WHERE d.id = $1 AND ", for_iras!(), ")");
+    let activated: Result<bool, sqlx::Error> = sqlx::query_scalar(activated).bind(id).fetch_one(&st.db).await;
     match activated {
         Ok(true) => {}
         Ok(false) => {
