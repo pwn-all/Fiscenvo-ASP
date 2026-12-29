@@ -1061,7 +1061,8 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   digits of the access point are its SPID. Whom to call: `GET /v1/lookup?participant=0242:<SPID>` names its `smp`, and the entry of
   that participant there has a `TechnicalContactUrl`; without one, the list of service providers on peppol.org. What you end is not
   sent any more, and ends these two alerts (one that was refused stays in `asp_jobs_dead` for a week); the reason stays with the
-  document, where its client can read it. It stays in the [service report](#service-levels): it was due.
+  document, where its client can read it. It stays in the [service report](#service-levels): it was due. One that a worker is sending
+  at that moment is left, as it may arrive: the command says so, run it again in a minute.
 * **Malaysian documents wait although MyInvois answers:** it allows 12 logins, 12 searches and 100 submissions a minute for your
   client id, whichever taxpayer they are for. A document whose submission had no answer is searched for before it is submitted
   again, and so is one that MyInvois calls a repeat (DV302): after an outage in the middle of the submissions, or when a taxpayer

@@ -97,9 +97,17 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String], actor: &str) -> Resu
             Ok(if json { pretty(&json!({ "queued": queued })) } else { text })
         }
         ("mls-end", [of, reason @ ..]) if !reason.is_empty() => {
-            let ended = mls_end(st, of, &reason.join(" "), actor).await?;
-            let text = format!("Status messages ended: {}", ended.len());
-            Ok(if json { pretty(&json!({ "ended": ended })) } else { text })
+            let (ended, being_sent) = mls_end(st, of, &reason.join(" "), actor).await?;
+            let mut text = format!("Status messages ended: {}", ended.len());
+            if !being_sent.is_empty() {
+                text += &format!("; left: {}, which a worker is sending at this moment: ", being_sent.len());
+                text += "run the command again in a minute";
+            }
+            match json {
+                _ if ended.is_empty() && !being_sent.is_empty() => Err(text),
+                true => Ok(pretty(&json!({ "ended": ended, "being_sent": being_sent }))),
+                false => Ok(text),
+            }
         }
         ("client-list", []) => {
             Ok(listing(json, clients(st, None).await?, "client name account status partner registered created"))
@@ -1140,14 +1148,26 @@ async fn mls_send(st: &AppState, of: &str, actor: &str) -> Result<Vec<Uuid>, Str
 
 /// Never: the access point is gone for good, or does not want the message (Service Provider Operational Guideline on MLS
 /// 1.0.0, 5.5). That it was due stays with the document (`levels`). Its job is deleted: with an error it would count as
-/// given up. Not one that has arrived, and whose receipt its job is about to record.
-async fn mls_end(st: &AppState, of: &str, reason: &str, actor: &str) -> Result<Vec<Uuid>, String> {
-    let mut ended = vec![];
+/// given up. Not one that has arrived, and whose receipt its job is about to record; nor one that a worker is sending
+/// (the second list): without its job nobody would record that it arrived.
+async fn mls_end(st: &AppState, of: &str, reason: &str, actor: &str) -> Result<(Vec<Uuid>, Vec<Uuid>), String> {
+    let (mut ended, mut being_sent) = (vec![], vec![]);
     for id in chosen_mls(st, of).await? {
         let mut tx = st.db.begin().await.map_err(text)?;
-        // The job before its document, as the workers lock them.
-        let job = concat!("DELETE FROM jobs WHERE kind = 'mls' AND ref_id = $1 AND ", open_job!());
-        sqlx::query(job).bind(id).execute(&mut *tx).await.map_err(text)?;
+        // The job before its document, as the workers lock them; and until it is deleted none of them takes it.
+        let job = concat!(
+            "SELECT id, coalesce(locked_until > now(), false) FROM jobs WHERE kind = 'mls' AND ref_id = $1 AND ",
+            open_job!(),
+            " FOR UPDATE"
+        );
+        let job: Option<(i64, bool)> = sqlx::query_as(job).bind(id).fetch_optional(&mut *tx).await.map_err(text)?;
+        if let Some((job, taken)) = job {
+            if taken {
+                being_sent.push(id);
+                continue;
+            }
+            sqlx::query("DELETE FROM jobs WHERE id = $1").bind(job).execute(&mut *tx).await.map_err(text)?;
+        }
         let open = "UPDATE documents SET mls_required = false, mls_ended_at = now()
                      WHERE id = $1 AND mls_required AND mls_sent_at IS NULL
                        AND NOT EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = $1 AND transmission LIKE 'mls-%')";
@@ -1160,7 +1180,7 @@ async fn mls_end(st: &AppState, of: &str, reason: &str, actor: &str) -> Result<V
         commit(st, tx, actor, client, "mls.end", &id.to_string(), json!({ "given": of, "reason": reason })).await?;
         ended.push(id);
     }
-    Ok(ended)
+    Ok((ended, being_sent))
 }
 
 // ---- clients and participants ---------------------------------------------------------------------------------------
