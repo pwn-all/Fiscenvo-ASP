@@ -70,7 +70,8 @@ const CANDIDATES: &[(&str, &[&str])] = &[
     ("ibr-co-26", &["seller.trn"]),
     ("ibr-177-ae", &["seller.trn"]),
     ("ibr-148-ae", &["seller.tin"]),
-    ("ibr-133-ae", &["seller.tin"]),
+    // (Left out, as in `official`: a good TIN of the seller would excuse the buyer's.)
+    ("ibr-133-ae", &["-seller.tin", "-buyer.tin"]),
     ("ibr-132-ae", &["seller.trn", "buyer.trn", "tax_representative.trn", "principal_id"]),
     ("ibr-103-ae", &["buyer.trn"]),
     ("ibr-104", &["buyer.tin"]),

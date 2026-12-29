@@ -244,6 +244,10 @@ mod tests {
         };
         let scrap = "<cac:CommodityClassification><cbc:ItemClassificationCode listID=\"STI\">1\
                      </cbc:ItemClassificationCode></cac:CommodityClassification>";
+        // Beside the VAT number: two more tax numbers of the seller, or the buyer's TIN before or after it.
+        let taxes = |schemes: [&str; 2]| put("<cac:PartyTaxScheme>", &schemes.map(taxed).concat());
+        let tin_first = put("<cac:PartyTaxScheme>\n        <cbc:CompanyID>100765432100003", &taxed("TIN"));
+        let tin_last = put("<cac:PartyLegalEntity>\n        <cbc:RegistrationName>Oasis", &taxed("TIN"));
         const DOLLARS: &str = "  <cac:TaxTotal>\n    <cbc:TaxAmount currencyID=\"USD\">50.00</cbc:TaxAmount>\n";
         const IN_AED: &str = "    <cbc:DocumentDescription>3856.13</cbc:DocumentDescription>\n";
         for (xml, rule, xpath, line) in [
@@ -287,6 +291,7 @@ mod tests {
             (USD.replacen(">183.63<", ">-183.63<", 1), "ibr-084", "/Invoice/cac:TaxTotal[2]".into(), 79),
             (USD.replace(DIRHAMS, ""), "ibr-084", "/Invoice".into(), 2),
             (USD.replace("currencyID=\"USD\">50.00", "currencyID=\"EUR\">50.00"), "ibr-084", "/Invoice".into(), 2),
+            (USD.replace("currencyID=\"AED\">183.63", "currencyID=\"EUR\">183.63"), "ibr-053", "/Invoice".into(), 2),
             // One too many of a kind is the second of that kind, not what has the same name and is right.
             (USD.replace(DIRHAMS, &DIRHAMS.repeat(2)), "ibr-sr-66", "/Invoice/cac:TaxTotal[3]".into(), 82),
             (
@@ -308,12 +313,17 @@ mod tests {
                 "/Invoice/cac:PayeeParty/cac:PartyIdentification[3]/cbc:ID".into(),
                 56,
             ),
-            (
-                put("<cac:PartyTaxScheme>", &[taxed("TIN"), taxed("VAT")].concat()),
-                "aligned-ibrp-sr-12",
-                format!("{PARTY}/cac:PartyTaxScheme[3]"),
-                25,
-            ),
+            (taxes(["TIN", "VAT"]), "aligned-ibrp-sr-12", format!("{PARTY}/cac:PartyTaxScheme[3]"), 25),
+            (taxes(["TIN", "VAT"]), "ibr-sr-70", format!("{PARTY}/cac:PartyTaxScheme[3]"), 25),
+            (taxes(["TIN", "VAT"]), "ibr-178-ae", format!("{PARTY}/cac:PartyTaxScheme[3]"), 25),
+            (taxes(["TIN", "VAT"]), "ibr-sr-42", format!("{PARTY}/cac:PartyTaxScheme[3]"), 25),
+            (taxes(["TIN", "TAX"]), "ibr-sr-70", format!("{PARTY}/cac:PartyTaxScheme[2]"), 25),
+            (taxes(["TIN", "TAX"]), "ibr-178-ae", format!("{PARTY}/cac:PartyTaxScheme[2]"), 25),
+            // Of the buyer's two the VAT number stays, wherever it is.
+            (tin_first.clone(), "ibr-179-ae", format!("{BUYER}/cac:PartyTaxScheme[1]"), 46),
+            (tin_first, "ibr-104", format!("{BUYER}/cac:PartyTaxScheme[1]"), 46),
+            (tin_last.clone(), "ibr-179-ae", format!("{BUYER}/cac:PartyTaxScheme[2]"), 50),
+            (tin_last, "ibr-104", format!("{BUYER}/cac:PartyTaxScheme[2]"), 50),
             (
                 put("<cac:AccountingSupplierParty>", &referred("AdditionalDocumentReference", ["380", "130", "130"])),
                 "ibr-078",
@@ -372,6 +382,15 @@ mod tests {
                     assert!(message.contains("put it into the price of the line"), "{version} {category}: {message}");
                 }
             }
+            // The buyer's TIN beside its VAT number has to go: called VAT, it would be a second one, and no TRN.
+            const VAT: &str = "<cbc:CompanyID>100765432100003</cbc:CompanyID>";
+            let tin = "<cbc:CompanyID>1007654321</cbc:CompanyID><cac:TaxScheme><cbc:ID>TIN</cbc:ID></cac:TaxScheme>\
+                       </cac:PartyTaxScheme><cac:PartyTaxScheme>";
+            assert_eq!(said(version, INVOICE_104), BTreeMap::new(), "without it");
+            let found = said(version, &INVOICE_104.replacen(VAT, &format!("{tin}{VAT}"), 1));
+            assert_eq!(found.keys().collect::<Vec<_>>(), ["ibr-104", "ibr-133-ae", "ibr-179-ae"], "{version}");
+            assert!(found["ibr-133-ae"].contains("leave out the cac:PartyTaxScheme"), "{}", found["ibr-133-ae"]);
+            assert!(found["ibr-179-ae"].contains("more than one tax number"), "{}", found["ibr-179-ae"]);
             let any = INVOICE_104.replace("billing-1@ae-1<", "billing-1@ae-1*<");
             let message = &said(version, &any)["ibr-sr-63"];
             assert!(message.contains(crate::ubl::BILLING) && message.contains(crate::ubl::SELF_BILLING), "{message}");

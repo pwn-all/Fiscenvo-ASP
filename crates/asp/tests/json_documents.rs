@@ -470,6 +470,25 @@ fn the_first_offending_line_of_many_is_named() {
     }
 }
 
+/// A buyer has one tax number, its TRN: a TIN beside it is the one to leave out, whichever rule sees it. A seller may
+/// have both.
+#[test]
+fn a_buyers_tin_beside_its_trn_is_the_one_too_many() {
+    let mut doc = example("standard-invoice");
+    let mut check = |seller: Value, buyer: Value, expected: &[(&str, &str)]| {
+        (doc["seller"]["tin"], doc["buyer"]["tin"]) = (seller, buyer);
+        let expected: Vec<_> = expected.iter().map(|(path, rule)| (path.to_string(), rule.to_string())).collect();
+        assert_eq!(refusal(&serde_json::to_vec(&doc).unwrap()), expected);
+    };
+    let (seller, buyer) = ("seller.tin", "buyer.tin");
+    let (one, vat, only) = ("ibr-104", "ibr-133-ae", "ibr-179-ae");
+    check(json!(null), json!("1007654321"), &[(buyer, one), (buyer, vat), (buyer, only)]);
+    check(json!("1001234567"), json!("1007654321"), &[(buyer, one), (buyer, only)]);
+    check(json!("1001234567"), json!(null), &[]);
+    check(json!("123"), json!(null), &[(seller, vat), (seller, "ibr-148-ae")]);
+    check(json!("123"), json!("1007654321"), &[(buyer, one), (seller, vat), (seller, "ibr-148-ae"), (buyer, only)]);
+}
+
 // ==== Totals and rounding =========================================================================================
 
 fn totals(doc: &Value) -> Value {
