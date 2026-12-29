@@ -112,6 +112,24 @@ fn each_production_compose_service_gets_only_its_own_secrets() {
     );
 }
 
+/// `up -d --wait` says whether the new container has got there, and `migrate` whether prod-api and prod-ap will start.
+#[test]
+fn compose_knows_when_a_production_service_is_ready_and_its_migration_has_the_limits_too() {
+    let compose = read("docker-compose.yml");
+    let check = blocks(&compose, 0).into_iter().find(|(k, _)| k.contains("&asp-ready")).unwrap().1;
+    assert!(check.contains("\n") && check.contains("  test: [\"CMD\", \"/usr/local/bin/fiscenvo-asp\", \"ready\"]\n"));
+    let timeout = check.split("timeout: ").nth(1).unwrap().split("s\n").next().unwrap().parse::<u64>().unwrap();
+    assert!(timeout > fiscenvo_asp::READY_WITHIN.as_secs() + 1, "the command has its say first: {timeout}");
+    assert!(!check.contains("start_interval"), "Docker Engine 24 does not know it");
+    let services = compose.split("\nservices:\n").nth(1).unwrap();
+    for (name, body) in blocks(services, 2).into_iter().filter(|(k, _)| k.starts_with("prod-")) {
+        let runs = !["prod-migrate", "prod-cli"].contains(&name.as_str());
+        assert_eq!(runs, body.contains("\n    healthcheck: *asp-ready\n"), "{name}");
+        let limits = body.contains("\n    env_file: [deploy/peppol.env, \"${ASP_PROD_ENV_FILE:-");
+        assert_eq!(name != "prod-cli", limits, "{name}: what Peppol asks for, and then the operator's own settings");
+    }
+}
+
 #[test]
 fn no_network_policy_of_the_base_opens_a_whole_private_range() {
     let text = read("deploy/k8s/network-policies.yaml");

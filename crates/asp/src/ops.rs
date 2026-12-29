@@ -952,7 +952,7 @@ fn moment(option: &str, value: &str) -> Result<OffsetDateTime, String> {
 async fn retry(st: &AppState, mut args: Vec<String>, json: bool, actor: &str) -> Result<Option<String>, String> {
     let (since, receiver) = (option(&mut args, "--failed-since")?, option(&mut args, "--receiver")?);
     // (As `status` names an access point, too.)
-    let receiver = receiver.map(|r| r.trim_start_matches("ap:").to_string());
+    let receiver = receiver.map(|r| r.trim_start_matches("ap:").trim_end_matches(transport::TOO_LARGE).to_string());
     let (unanswered, confirmed) = (flag(&mut args, "--reports-unanswered"), flag(&mut args, "--confirm-c5-missing"));
     let (until, yes) = (option(&mut args, "--until")?, flag(&mut args, "--yes"));
     let mut by = None;

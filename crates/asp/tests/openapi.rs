@@ -767,7 +767,8 @@ async fn chunked(env: &Env, path: &str, key: &str, ct: &str, size: usize) -> (u1
             wr.write_all(&chunk).await?;
             wr.write_all(b"\r\n").await?;
         }
-        wr.write_all(b"0\r\n\r\n").await
+        // (Its end stays open: who hangs up before the answer gets none.)
+        wr.write_all(b"0\r\n\r\n").await.map(|()| wr)
     });
     let mut out = Vec::new();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(30), rd.read_to_end(&mut out)).await;

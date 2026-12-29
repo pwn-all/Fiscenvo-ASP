@@ -171,6 +171,10 @@ fn smp_at(url: &str) -> String {
 pub(crate) const CERTIFICATE: &str = "certificate";
 /// The receiver in the SML:
 pub(crate) const REGISTRATION: &str = "registration";
+/// Behind the name of an access point: larger limits there, or in what stands in front of it. Nobody answers by this
+/// name either: that smaller messages get through says nothing about this one. (To a node of an older release the whole
+/// of it is the name of an access point that does not answer.)
+pub(crate) const TOO_LARGE: &str = " (HTTP 413)";
 
 /// Whether `who` is the SML or an SMP, which are asked before the access point.
 pub(crate) fn is_lookup(who: &str) -> bool {
@@ -829,7 +833,8 @@ where
         crate::metrics::inc(&st.metrics.as4_send_failed);
         PostError::Send(silent(m))
     };
-    let res = match req.timeout(allowed(st, sent.body.len())).body(std::mem::take(&mut sent.body)).send().await {
+    let size = sent.body.len();
+    let res = match req.timeout(allowed(st, size)).body(std::mem::take(&mut sent.body)).send().await {
         Ok(res) => res,
         Err(e) => {
             if e.is_connect() {
@@ -865,6 +870,12 @@ where
         forget_smp(st, receiver, doctype, process).await;
     } else if matches!(&read, Err(_) | Ok(Response::Error { signed: false, .. })) {
         stale_smp(st, receiver, doctype, process).await;
+        // No refusal of the document: it arrives once they take more.
+        if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
+            crate::metrics::inc(&st.metrics.as4_send_failed);
+            let why = format!("the receiving access point takes no message of this size (HTTP 413 for {size} bytes)");
+            return Err(PostError::Send(SendError::Silent { who: format!("{who}{TOO_LARGE}"), why }));
+        }
     }
     match read {
         Ok(Response::Receipt { message_id, soap, .. }) => {

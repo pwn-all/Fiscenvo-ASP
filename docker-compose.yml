@@ -45,7 +45,8 @@ x-asp-prod: &asp-prod
   profiles: ["prod"]
   # Your release image; never the development build (an unset ASP_IMAGE is an invalid reference: nothing starts).
   image: ${ASP_IMAGE:-SET-ASP_IMAGE-to-your-release-image}
-  # SHUTDOWN_DELAY_SECS + SHUTDOWN_DRAIN_SECS and a margin (Docker's default of 10 s would kill running jobs).
+  # Longer than the longest stop (Docker's default of 10 s would kill running jobs): SHUTDOWN_DRAIN_SECS + 20 s for a
+  # worker, SHUTDOWN_DELAY_SECS + SHUTDOWN_DRAIN_SECS for the others.
   stop_grace_period: 90s
   # env_file and the secrets volume are each service's own (below): a compromised service reads no other's keys.
   environment:
@@ -55,6 +56,16 @@ x-asp-prod: &asp-prod
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
   restart: unless-stopped
+
+# `up -d --wait` returns once the service is ready, and fails when it has ended or is not ready after three quarters of
+# a minute. (From release 2.2.1 on: a container of an older one runs, and stays `unhealthy`.)
+x-asp-ready: &asp-ready
+  test: ["CMD", "/usr/local/bin/fiscenvo-asp", "ready"]
+  interval: 5s
+  # The command itself waits 6 s for the answer.
+  timeout: 8s
+  start_period: 30s
+  retries: 3
 
 x-asp-env: &asp-env
   # With the "pgbouncer" profile: ASP_DB_HOST=pgbouncer ASP_DB_PORT=6432 DATABASE_PGBOUNCER=on (see the header).
@@ -257,7 +268,8 @@ services:
     <<: *asp-prod
     command: ["migrate"]
     restart: on-failure
-    env_file: ["${ASP_PROD_ENV_FILE:-/nonexistent/set-ASP_PROD_ENV_FILE}", "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/migrate.env"]
+    # The limits too: it refuses what prod-api and prod-ap would refuse, before they are replaced.
+    env_file: [deploy/peppol.env, "${ASP_PROD_ENV_FILE:-/nonexistent/set-ASP_PROD_ENV_FILE}", "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/migrate.env"]
     volumes:
       - { type: bind, source: "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/migrate", target: /run/secrets/asp, read_only: true, bind: { create_host_path: false } }
     # Its DATABASE_URL (migrate.env) is PostgreSQL itself, whatever the shared settings say about PgBouncer.
@@ -270,6 +282,7 @@ services:
     <<: *asp-prod
     entrypoint: ["/usr/local/bin/asp-api"]
     command: []
+    healthcheck: *asp-ready
     env_file: [deploy/peppol.env, "${ASP_PROD_ENV_FILE:-/nonexistent/set-ASP_PROD_ENV_FILE}", "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/api.env"]
     volumes:
       - { type: bind, source: "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/api", target: /run/secrets/asp, read_only: true, bind: { create_host_path: false } }
@@ -284,6 +297,7 @@ services:
     <<: *asp-prod
     entrypoint: ["/usr/local/bin/asp-ap"]
     command: []
+    healthcheck: *asp-ready
     env_file: [deploy/peppol.env, "${ASP_PROD_ENV_FILE:-/nonexistent/set-ASP_PROD_ENV_FILE}", "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/ap.env"]
     volumes:
       - { type: bind, source: "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/ap", target: /run/secrets/asp, read_only: true, bind: { create_host_path: false } }
@@ -300,6 +314,7 @@ services:
     <<: *asp-prod
     entrypoint: ["/usr/local/bin/asp-smp"]
     command: []
+    healthcheck: *asp-ready
     env_file: [deploy/peppol.env, "${ASP_PROD_ENV_FILE:-/nonexistent/set-ASP_PROD_ENV_FILE}", "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/smp.env"]
     volumes:
       - { type: bind, source: "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/smp", target: /run/secrets/asp, read_only: true, bind: { create_host_path: false } }
@@ -315,6 +330,7 @@ services:
     <<: *asp-prod
     entrypoint: ["/usr/local/bin/asp-worker"]
     command: []
+    healthcheck: *asp-ready
     env_file: [deploy/peppol.env, "${ASP_PROD_ENV_FILE:-/nonexistent/set-ASP_PROD_ENV_FILE}", "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/worker.env"]
     volumes:
       - { type: bind, source: "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/worker", target: /run/secrets/asp, read_only: true, bind: { create_host_path: false } }

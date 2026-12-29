@@ -106,7 +106,7 @@ async fn in_production_every_command_that_changes_something_wants_a_name() {
     let words = usage.split("fiscenvo-asp ").skip(1).map(|w| w.split_whitespace().next().unwrap());
     let shown: BTreeSet<&str> =
         words.chain(usage.split("  |  ").skip(1).map(|w| w.split(' ').next().unwrap())).collect();
-    let all: BTreeSet<&str> = cli::commands().chain(["keygen", "country", "--version", "fake-peer"]).collect();
+    let all: BTreeSet<&str> = cli::commands().chain(["keygen", "country", "--version", "fake-peer", "ready"]).collect();
     assert_eq!(shown, all);
 
     // The option wins over the environment, wherever it stands, and is no argument of the command.

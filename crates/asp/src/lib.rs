@@ -118,6 +118,8 @@ pub struct AppState {
     pub line: Arc<tokio::sync::Mutex<()>>,
     /// Set on a shutdown signal: readiness fails so load balancers stop sending requests.
     pub draining: Arc<std::sync::atomic::AtomicBool>,
+    /// How many migrations this process has applied ([`AppState::connect`]).
+    pub migrated: usize,
     /// Our SPID (scheme 0242 value): MLS sender/receiver and TDD reporter's representative.
     pub spid: String,
 }
@@ -230,16 +232,23 @@ pub static MIGRATOR: sqlx::migrate::Migrator =
 /// starts it again).
 pub const MIGRATION_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
-/// Applies the migrations (all, or up to `target`); see [`migrate_with`].
-pub async fn migrate(pool: &PgPool, target: Option<i64>) -> Result<(), String> {
-    migrate_with(pool, target, MIGRATION_LOCK_WAIT).await
+/// Applies the migrations (all, or up to `target`) and fills in what they need; see [`migrate_with`].
+pub async fn migrate(pool: &PgPool, target: Option<i64>) -> Result<usize, String> {
+    migrate_with(pool, target, MIGRATION_LOCK_WAIT, true).await
 }
 
-/// [`migrate`], waiting at most `wait` for another process's migrations. Processes that start at once take turns
-/// under an advisory lock that is polled, not awaited: sqlx's own lock waits inside a statement, and CREATE INDEX
-/// CONCURRENTLY (0010, 0012), run while holding the lock, waits for every older statement to finish, so the two
-/// deadlocked. The wait is logged every 10 s.
-pub async fn migrate_with(pool: &PgPool, target: Option<i64>, wait: std::time::Duration) -> Result<(), String> {
+/// [`migrate`], waiting at most `wait` for another process's migrations; how many it has applied. Processes that start
+/// at once take turns under an advisory lock that is polled, not awaited: sqlx's own lock waits inside a statement, and
+/// CREATE INDEX CONCURRENTLY (0010, 0012), run while holding the lock, waits for every older statement to finish, so
+/// the two deadlocked. The wait is logged every 10 s. `look_again`: the stored documents are looked through
+/// ([`backfill`]) also when there was nothing to apply, which takes the longer the more there are.
+pub async fn migrate_with(
+    pool: &PgPool,
+    target: Option<i64>,
+    wait: std::time::Duration,
+    look_again: bool,
+) -> Result<usize, String> {
+    use sqlx::migrate::{Migrate, MigrateError};
     const LOCK: i64 = 0x6173_705f_6d69_6772; // "asp_migr"
     let e = |e: &dyn std::fmt::Display| format!("migrations: {e}");
     let mut conn = pool.acquire().await.map_err(|x| e(&x))?;
@@ -263,13 +272,33 @@ pub async fn migrate_with(pool: &PgPool, target: Option<i64>, wait: std::time::D
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
-    let ran = match target {
-        Some(v) => MIGRATOR.run_to(v, &mut *conn).await,
-        None => MIGRATOR.run(&mut *conn).await,
+    let table = &*MIGRATOR.table_name;
+    let apply = async {
+        conn.ensure_migrations_table(table).await?;
+        let before = conn.list_applied_migrations(table).await?.len();
+        match target {
+            Some(v) => MIGRATOR.run_to(v, &mut *conn).await?,
+            None => MIGRATOR.run(&mut *conn).await?,
+        }
+        Ok::<_, MigrateError>(conn.list_applied_migrations(table).await?.len() - before)
     };
-    let ran = match ran {
-        Ok(()) if target.is_none_or(|v| v >= 49) => backfill_pasr_batched(&mut conn).await,
-        Ok(()) => Ok(()),
+    // One that runs without a transaction may leave an index half built (docs/OPERATIONS.md, "Migrations").
+    let all_or_nothing = |version| MIGRATOR.iter().any(|m| m.version == version && !m.no_tx);
+    let ran = match apply.await {
+        Ok(applied) if (applied > 0 || look_again) && target.is_none_or(|v| v >= 49) => {
+            match backfill(&mut conn).await {
+                // The next start has nothing to apply, and would not do it again.
+                Err(why) if !look_again => {
+                    tracing::error!(error = why, "stored documents not looked through: run `fiscenvo-asp migrate`");
+                    Ok(applied)
+                }
+                filled => filled.map(|()| applied),
+            }
+        }
+        Ok(applied) => Ok(applied),
+        Err(MigrateError::ExecuteMigration(x, version)) if all_or_nothing(version) => {
+            Err(e(&not_applied(&mut conn, &format!("migration {version}"), x).await))
+        }
         Err(x) => Err(e(&x)),
     };
     // Close the session now so the advisory lock is released before returning (close_on_drop still covers early
@@ -278,10 +307,35 @@ pub async fn migrate_with(pool: &PgPool, target: Option<i64>, wait: std::time::D
     ran
 }
 
+/// Why `what` has failed. A table that somebody else uses is waited for no longer than 5 s (`lock_timeout`), as every
+/// request that comes after us waits behind us: then in words for an operator, with who has our tables at this moment
+/// and had them before (a session of another role does not show since when).
+async fn not_applied(conn: &mut sqlx::PgConnection, what: &str, e: sqlx::Error) -> String {
+    if !matches!(&e, sqlx::Error::Database(d) if d.code().as_deref() == Some("55P03")) {
+        return format!("{what}: {e}");
+    }
+    let users: Option<String> = sqlx::query_scalar(
+        "SELECT string_agg(DISTINCT concat_ws(' since ', coalesce(nullif(a.application_name, ''), a.usename, a.backend_type),
+                                              to_char(a.xact_start AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')), ', ')
+           FROM pg_locks l
+           JOIN pg_class c ON c.oid = l.relation AND c.relnamespace = current_schema()::regnamespace
+           JOIN pg_stat_activity a ON a.pid = l.pid AND a.datname = current_database()
+          WHERE l.granted AND a.pid <> pg_backend_pid() AND coalesce(a.xact_start, '-infinity') < now() - interval '6 seconds'",
+    )
+    .fetch_one(conn)
+    .await
+    .unwrap_or_default();
+    let users = users.map(|u| format!(" (at this moment: {u})")).unwrap_or_default();
+    format!(
+        "{what} needs a table that somebody else is using, as a rule a backup or a long report{users}. It has changed \
+         nothing, and the services that run go on: run `fiscenvo-asp migrate` again once that is over"
+    )
+}
+
 /// Online, idempotent, bounded batched backfills (at most 5 000 rows per transaction, `lock_timeout = '5s'`)
 /// for the UAE PASR / DCTCE columns introduced in migrations 0030–0032, and for the attempts of jobs that release 2.0.0
 /// queued. Runs outside any `ALTER TABLE` lock so live traffic is never blocked while upgrading from pre-PASR schemas.
-async fn backfill_pasr_batched(conn: &mut sqlx::PgConnection) -> Result<(), String> {
+async fn backfill(conn: &mut sqlx::PgConnection) -> Result<(), String> {
     use sqlx::Connection;
     const BATCHES: &[(&str, &str)] = &[
         (
@@ -528,19 +582,18 @@ async fn backfill_pasr_batched(conn: &mut sqlx::PgConnection) -> Result<(), Stri
         ),
     ];
     for &(name, sql) in BATCHES {
+        let batch = async |conn: &mut sqlx::PgConnection| {
+            let mut tx = conn.begin().await?;
+            sqlx::query("SET LOCAL lock_timeout = '5s'").execute(&mut *tx).await?;
+            let n = sqlx::query(sql).execute(&mut *tx).await?.rows_affected();
+            tx.commit().await.map(|()| n)
+        };
         let mut total = 0u64;
         loop {
-            let mut tx = conn.begin().await.map_err(|e| format!("backfill {name}: {e}"))?;
-            sqlx::query("SET LOCAL lock_timeout = '5s'")
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| format!("backfill {name}: {e}"))?;
-            let n =
-                sqlx::query(sql).execute(&mut *tx).await.map_err(|e| format!("backfill {name}: {e}"))?.rows_affected();
-            tx.commit().await.map_err(|e| format!("backfill {name}: {e}"))?;
-            total += n;
-            if n == 0 {
-                break;
+            match batch(conn).await {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(e) => return Err(not_applied(conn, &format!("backfill {name}"), e).await),
             }
         }
         if total > 0 {
@@ -701,12 +754,17 @@ impl AppState {
         drop(room.split(room.num_permits() / 4 * 3));
     }
 
-    /// Connects for `service`. The all-in-one process and `fiscenvo-asp migrate` apply the migrations (sqlx
-    /// takes a lock, so concurrent starts are safe; through PgBouncer run `migrate` against the database
-    /// directly); the scaled services and the other operator commands only check the schema is current.
+    /// Connects for `service`. The all-in-one process and `fiscenvo-asp migrate` apply the migrations (under a lock, so
+    /// concurrent starts are safe; through PgBouncer run `migrate` against the database directly); the scaled services
+    /// and the other operator commands only check the schema is current. What an older release has stored is looked
+    /// through by whoever has applied one, and by `migrate` each time: every start would take the longer the more
+    /// documents there are.
     pub async fn connect(cfg: Config, service: Service) -> Result<AppState, String> {
         let db = pool(&cfg.database_url, &cfg.cluster).await?;
+        let mut migrated = 0;
         if matches!(service, Service::All | Service::Migrate) {
+            let apply =
+                async |db: &PgPool| migrate_with(db, None, MIGRATION_LOCK_WAIT, service == Service::Migrate).await;
             if cfg.cluster.pgbouncer {
                 // The migration lock is a session lock: through transaction pooling it can land on one server
                 // connection and its release on another, and stay held there (the next release's migrate waits).
@@ -715,10 +773,10 @@ impl AppState {
                 )?;
                 let one = config::Cluster { pgbouncer: false, db_max_connections: 1, ..cfg.cluster.clone() };
                 let d = pool(direct, &one).await?;
-                migrate(&d, None).await?;
+                migrated = apply(&d).await?;
                 d.close().await;
             } else {
-                migrate(&db, None).await?;
+                migrated = apply(&db).await?;
             }
         } else {
             check_schema(&db).await?;
@@ -731,6 +789,7 @@ impl AppState {
             _ => db.clone(),
         };
         let mut st = AppState::build(cfg, service, db, read_db)?;
+        st.migrated = migrated;
         if st.cfg.validator_url.is_none() {
             let enabled = &st.cfg.specifications;
             if matches!(service, Service::All | Service::Migrate) {
@@ -887,6 +946,7 @@ impl AppState {
             metrics: Default::default(),
             wake: Default::default(),
             draining: Default::default(),
+            migrated: 0,
             spid,
             cfg: Arc::new(cfg),
         })
@@ -928,7 +988,17 @@ async fn ready(st: &AppState) -> Result<(), &'static str> {
     }
     sqlx::query("SELECT 1").execute(&st.read_db).await.map_err(|_| "read replica unavailable")?;
     if st.service != Service::Smp {
-        st.blobs.ready().await.map_err(|_| "object store unavailable")?;
+        // (One that never answers is named, too.)
+        let store = tokio::time::timeout(READY_WITHIN * 4 / 5, st.blobs.ready()).await;
+        if let Err(why) = store.unwrap_or_else(|_| Err("no answer".into())) {
+            // Once a minute: probes ask every few seconds.
+            static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let minute = now_secs() / 60;
+            if TOLD.swap(minute, std::sync::atomic::Ordering::Relaxed) != minute {
+                tracing::warn!(error = why, "not ready: object store unavailable");
+            }
+            return Err("object store unavailable");
+        }
     }
     Ok(())
 }
@@ -1114,29 +1184,64 @@ async fn listen(
     server::serve(l, app, conn_limits(&st.cfg), st.metrics.clone(), stop).await
 }
 
-/// SIGINT or SIGTERM (what container runtimes send).
-pub(crate) async fn shutdown() {
+/// SIGINT or SIGTERM (what container runtimes send), from this call on.
+pub(crate) fn shutdown() -> impl Future<Output = ()> + Send + 'static {
     #[cfg(unix)]
-    {
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM");
+    let (mut int, mut term) = {
+        use tokio::signal::unix::{SignalKind, signal};
+        (signal(SignalKind::interrupt()).expect("SIGINT"), signal(SignalKind::terminate()).expect("SIGTERM"))
+    };
+    async move {
+        #[cfg(unix)]
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
+            _ = int.recv() => {}
             _ = term.recv() => {}
         }
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
     }
-    #[cfg(not(unix))]
-    let _ = tokio::signal::ctrl_c().await;
 }
 
-/// Runs `service` until a shutdown signal (the all-in-one process runs everything). On the signal: readiness
-/// fails at once, requests are still served for SHUTDOWN_DELAY_SECS (load balancers notice), then listeners
-/// stop accepting and finish their requests, and the worker stops claiming, lets running jobs finish and hands
-/// back the leases of those that do not within SHUTDOWN_DRAIN_SECS (and the leader lease).
-pub async fn serve_service(st: AppState) -> Result<(), String> {
-    run_until(st, shutdown()).await
+/// What the listeners have at least to finish the requests in hand, however long the jobs took (SHUTDOWN_DRAIN_SECS
+/// where that is less). With the default settings a process is gone 80 s after the signal at the latest: systemd,
+/// Compose and Kubernetes kill it after 90.
+const LAST_REQUESTS: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Runs `service` until a shutdown signal (the all-in-one process runs everything). On the signal readiness fails at
+/// once (load balancers notice), and the worker claims nothing more, lets running jobs finish and hands back the leases
+/// of those that do not within SHUTDOWN_DRAIN_SECS (and the leader lease). Requests are served all that time, and for
+/// SHUTDOWN_DELAY_SECS at least: a job may be sending to this very process, and its clients would meet a closed door
+/// for as long as its slowest receiver takes. Then the listeners stop accepting and finish their requests in what is
+/// left of SHUTDOWN_DRAIN_SECS ([`LAST_REQUESTS`]).
+///
+/// A signal that comes before it is ready ends it, too: the first process of a container does not die of one that it does
+/// not handle, and would be killed only after all the time that a stop may take.
+pub async fn serve_service(service: Service) -> Result<(), String> {
+    let mut signal = Box::pin(shutdown());
+    // The first line of its log: which release runs here.
+    tracing::info!(service = service.name(), version = env!("CARGO_PKG_VERSION"), "starting");
+    let mut connected = std::pin::pin!(async {
+        let cfg = Config::from_env_for(service).map_err(|e| e.to_string())?;
+        let st = AppState::connect(cfg, service).await?;
+        if service == Service::All {
+            // Everything in one process: the bucket too, like `migrate`.
+            st.blobs.ensure().await?;
+        }
+        Ok::<_, String>(st)
+    });
+    let st = tokio::select! {
+        st = &mut connected => st?,
+        () = &mut signal => {
+            // Not in the middle of a migration: an index that is half built would have to be dropped by hand.
+            let _ = tokio::time::timeout(LAST_REQUESTS, connected).await;
+            tracing::info!("stopped before it was ready");
+            return Ok(());
+        }
+    };
+    run_until(st, signal).await
 }
 
-/// [`serve_service`] with any shutdown trigger (tests).
+/// [`serve_service`], connected, with any shutdown trigger (tests).
 pub async fn run_until(
     st: AppState,
     signal: impl std::future::Future<Output = ()> + Send + 'static,
@@ -1190,29 +1295,34 @@ pub async fn run_until(
         r = set.join_next() => Some(r.map(|r| r.unwrap_or_else(|e| Err(e.to_string()))).unwrap_or(Ok(()))),
     };
     st.draining.store(true, std::sync::atomic::Ordering::Relaxed);
-    if failed.is_none() && !cfg.cluster.shutdown_delay.is_zero() && s != Service::Worker {
-        tracing::info!(secs = cfg.cluster.shutdown_delay.as_secs(), "draining: readiness fails, still serving");
-        tokio::time::sleep(cfg.cluster.shutdown_delay).await;
-    }
-    let _ = stop_http.send(true);
     let _ = stop_work.send(true);
-    let drain = cfg.cluster.shutdown_drain;
-    let _ = tokio::time::timeout(drain, async { while set.join_next().await.is_some() {} }).await;
-    set.abort_all();
-    if let Some(w) = worker {
+    let (drain, mut delay) = (cfg.cluster.shutdown_drain, cfg.cluster.shutdown_delay);
+    if failed.is_some() || s == Service::Worker {
+        // No load balancer sends anything to a worker.
+        delay = std::time::Duration::ZERO;
+    }
+    if failed.is_some() {
+        let _ = stop_http.send(true);
+    } else {
+        tracing::info!(secs = delay.as_secs(), jobs = worker.is_some(), "draining: readiness fails, still serving");
+    }
+    let jobs = async {
+        let Some(w) = worker else { return std::time::Duration::ZERO };
+        let began = std::time::Instant::now();
         // The worker hands its jobs back by itself within the drain time; this is the backstop.
         let abort = w.abort_handle();
         if tokio::time::timeout(drain + std::time::Duration::from_secs(5), w).await.is_err() {
             abort.abort();
         }
-    }
+        began.elapsed()
+    };
+    let (took, ()) = tokio::join!(jobs, tokio::time::sleep(delay));
+    let _ = stop_http.send(true);
+    let left = drain.saturating_sub(took).max(LAST_REQUESTS.min(drain));
+    let _ = tokio::time::timeout(left, async { while set.join_next().await.is_some() {} }).await;
+    set.abort_all();
     tracing::info!("stopped");
     failed.unwrap_or(Ok(()))
-}
-
-/// Runs every listener and the worker in one process (development, small installations).
-pub async fn serve(st: AppState) -> Result<(), String> {
-    serve_service(st).await
 }
 
 /// The entry point of the per-service binaries (`asp-api`, `asp-ap`, `asp-smp`, `asp-worker`).
@@ -1221,13 +1331,8 @@ pub async fn main_for(service: Service) {
         println!("asp-{} {}", service.name(), env!("CARGO_PKG_VERSION"));
         return;
     }
-    init_logging();
-    let run = async {
-        let cfg = Config::from_env_for(service).map_err(|e| e.to_string())?;
-        let st = AppState::connect(cfg, service).await?;
-        serve_service(st).await
-    };
-    if let Err(e) = run.await {
+    init_logging(true);
+    if let Err(e) = serve_service(service).await {
         eprintln!("{e}");
         std::process::exit(1);
     }
@@ -1260,17 +1365,20 @@ fn lossy_write(w: &mut impl std::io::Write, buf: &[u8]) -> usize {
     buf.len()
 }
 
-/// JSON logs on stderr (stdout carries command output: keys, ids, report previews), with the trace and span
-/// ids of the request or job each line belongs to.
-pub fn init_logging() {
+/// JSON logs on stderr (stdout carries command output: keys, ids, report previews), with the trace and span ids of the
+/// request or job each line belongs to. Slow statements (sqlx tells of each that takes a second, with all of its SQL)
+/// are for the log of a `service`: into the terminal of whoever runs a command comes the answer.
+pub fn init_logging(service: bool) {
+    let mut filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,sqlx=warn".into());
+    if !service {
+        filter = filter.add_directive("sqlx::query=off".parse().expect("a directive"));
+    }
     let _ = tracing_subscriber::fmt()
         .json()
         .with_current_span(true)
         .with_span_list(false)
         .with_writer(|| LossyStderr)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,sqlx=warn".into()),
-        )
+        .with_env_filter(filter)
         .try_init();
 }
 

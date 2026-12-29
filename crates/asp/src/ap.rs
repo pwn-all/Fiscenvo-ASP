@@ -47,6 +47,10 @@ fn soap(body: String) -> Response {
 /// an HTTP 503 the sender retries, and no internal detail.
 fn unavailable(what: &str) -> Response {
     tracing::warn!(what, "AS4 message not processed now; the sender will retry");
+    later()
+}
+
+fn later() -> Response {
     (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "60")], "temporarily unavailable, retry later")
         .into_response()
 }
@@ -868,7 +872,7 @@ pub fn smp_router(st: AppState) -> Router {
         .route("/{participant}", get(service_group))
         .route("/{participant}/services/{doctype}", get(service_metadata))
         .route("/businesscard/{participant}", get(business_card));
-    // No request has a body: anything declared beyond a few KiB is refused at once.
+    // No request has a body: anything declared beyond a few KiB is refused.
     crate::limit(r, &st, 16 * 1024).layer(axum::middleware::from_fn(crate::trace::middleware)).with_state(st)
 }
 
@@ -895,8 +899,8 @@ where
     let replica = !std::sync::Arc::ptr_eq(&st.read_db.connect_options(), &st.db.connect_options());
     for db in replica.then_some(&st.read_db).into_iter().chain([&st.db]) {
         let row = sqlx::query_as(sql).bind(&participant.value).fetch_optional(db).await.map_err(|e| {
-            tracing::warn!(error = %e, "SMP lookup");
-            unavailable("database")
+            tracing::warn!(error = %e, "SMP lookup not answered now; whoever asked will ask again");
+            later()
         })?;
         if row.is_some() {
             return Ok(row);
@@ -932,8 +936,8 @@ async fn business_card(State(st): State<AppState>, Path(raw): Path<String>) -> R
         }
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => {
-            tracing::warn!(error = %e, "business card");
-            unavailable("database")
+            tracing::warn!(error = %e, "business card not answered now; whoever asked will ask again");
+            later()
         }
     }
 }

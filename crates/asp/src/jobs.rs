@@ -465,7 +465,8 @@ async fn abandoned(st: &AppState) -> Result<(), sqlx::Error> {
 /// Somebody whom a job waits for and who may answer, if there is one: among the jobs that [`answers`] would wake, and
 /// in the order of their index (`jobs_to_wake`), or PostgreSQL would read every open job to find that there is none.
 pub const SOMEBODY_WAITS: &str = "SELECT waits_for FROM jobs WHERE done_at IS NULL AND run_at > wake_from
-    AND waits_for NOT IN ('certificate', 'registration') ORDER BY waits_for, run_at LIMIT 1";
+    AND waits_for NOT IN ('certificate', 'registration') AND waits_for NOT LIKE '% (HTTP 413)'
+    ORDER BY waits_for, run_at LIMIT 1";
 
 /// Between the claims: ends what [`abandoned`] finds, and asks whether any job waits for somebody who may answer, so that
 /// [`answers`] looks for them only then.

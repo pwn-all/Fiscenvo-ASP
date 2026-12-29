@@ -77,6 +77,11 @@ pub(crate) fn secret_at(name: &str, path: &str, stage: Stage) -> Result<String, 
     std::fs::read_to_string(path).map_err(unreadable)
 }
 
+/// OPS_ADDR alone, which is enough to ask a service whether it is ready.
+pub(crate) fn ops_addr(source: Source<'_>) -> Result<SocketAddr, ConfigError> {
+    Env(source).parsed("OPS_ADDR", "127.0.0.1:9090".parse().unwrap())
+}
+
 fn b64_key(name: &str, v: &str) -> Result<Vec<u8>, ConfigError> {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD
@@ -236,10 +241,11 @@ pub struct Cluster {
     pub worker_poll: Duration,
     pub job_lease: Duration,
     pub leader_lease: Duration,
-    /// After SIGTERM: readiness fails at once, requests are still served this long (load balancers notice), then
-    /// the listeners drain.
+    /// After SIGTERM: readiness fails at once, requests are still served this long (load balancers notice), and as long
+    /// as jobs of this process run, then the listeners drain.
     pub shutdown_delay: Duration,
-    /// How long requests and running jobs may take to finish after a shutdown signal.
+    /// How long running jobs may take to finish after a shutdown signal, and requests after that
+    /// (`crate::serve_service`).
     pub shutdown_drain: Duration,
     pub blob_store: BlobStore,
     /// Outbound SMP lookups are cached this long (0: never).
@@ -622,7 +628,7 @@ impl Config {
             smp_addr: var("SMP_ADDR")
                 .map(|v| v.parse().map_err(|_| ConfigError("SMP_ADDR is ip:port".into())))
                 .transpose()?,
-            ops_addr: env.parsed("OPS_ADDR", "127.0.0.1:9090".parse().unwrap())?,
+            ops_addr: ops_addr(source)?,
             archive_keys,
             api_key_pepper: pepper,
             retention_years: env.parsed("RETENTION_YEARS", 7)?,
@@ -749,9 +755,13 @@ impl Config {
         if cfg.max_document_bytes < 64 * 1024 || cfg.max_document_bytes > 100 * 1024 * 1024 {
             return Err(ConfigError("MAX_DOCUMENT_BYTES must be between 64 KiB and 100 MiB".into()));
         }
-        if service.takes_bodies() && cfg.cluster.max_body_bytes_in_flight < cfg.documents_in_hand() {
+        // `migrate` says it for asp-api and asp-ap: it runs while those of the old release still serve.
+        if (service.takes_bodies() || service == Service::Migrate)
+            && cfg.cluster.max_body_bytes_in_flight < cfg.documents_in_hand()
+        {
             return Err(ConfigError(
-                "MAX_BODY_BYTES_IN_FLIGHT must hold the largest AS4 message: at least 2 x MAX_DOCUMENT_BYTES + 1 MiB"
+                "MAX_BODY_BYTES_IN_FLIGHT must hold the largest AS4 message: at least 2 x MAX_DOCUMENT_BYTES + 1 MiB \
+                 (asp-api and asp-ap do not start with less; `migrate` wants the values that they have)"
                     .into(),
             ));
         }
@@ -1441,8 +1451,13 @@ mod tests {
         let mut m = base();
         m.insert("MAX_DOCUMENT_BYTES", (40 << 20).to_string());
         refused(&m, "MAX_BODY_BYTES_IN_FLIGHT");
-        // Only the services that take request bodies are refused; a worker makes room for two of the largest by itself.
-        for s in [Service::Worker, Service::Smp, Service::Cli, Service::Migrate] {
+        // Only the services that take request bodies are refused, and `migrate`, before they are replaced; a worker
+        // makes room for two of the largest by itself.
+        for s in [Service::Api, Service::Ap, Service::Migrate] {
+            let e = Config::from_lookup_for(&|n| m.get(n).cloned(), s).unwrap_err();
+            assert!(e.0.contains("MAX_BODY_BYTES_IN_FLIGHT"), "{s:?}: {e}");
+        }
+        for s in [Service::Worker, Service::Smp, Service::Cli] {
             let mut ms = m.clone();
             ms.insert("SMP_ADDR", "0.0.0.0:8082".into());
             let c = Config::from_lookup_for(&|n| ms.get(n).cloned(), s).unwrap();
@@ -1450,6 +1465,7 @@ mod tests {
         }
         m.insert("MAX_BODY_BYTES_IN_FLIGHT", (81 << 20).to_string());
         assert!(load(&m).is_ok());
+        assert!(Config::from_lookup_for(&|n| m.get(n).cloned(), Service::Migrate).is_ok());
     }
 
     #[test]

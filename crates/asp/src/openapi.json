@@ -801,7 +801,7 @@
             }
           }
         },
-        "description": "`payload_too_large`: the body (or, for a JSON document, the UBL written from it) is over its limit. A declared body up to four times the limit is read first so that the answer arrives; if it cannot be read in time the answer is an empty `413` and the connection is closed. Not worth retrying.",
+        "description": "`payload_too_large`: the body (or, for a JSON document, the UBL written from it) is over its limit. The body is read to its end first, however long it is, so that the answer arrives; if that takes too long, the connection is closed with the answer. Not worth retrying.",
         "headers": {
           "X-Request-Id": {
             "$ref": "#/components/headers/X-Request-Id"
@@ -2368,7 +2368,7 @@
         "description": "Why a document has failed, or its report, for software and for people. Its events say more.",
         "properties": {
           "code": {
-            "description": "What has happened. Later versions may add codes: go by `repair` when you do not know one.\n\n* `refused_by_receiver`: the receiver's access point has refused the document with a status message (MLS `RE`),\n  for these `reasons`.\n* `cancelled`: by you, or at the tax authority before it was sent.\n* `receiver_not_on_peppol`: the receiver is not registered there, or not for this document.\n* `receiver_unreachable`: the receiver is registered, and that entry cannot be used.\n* `refused_by_access_point`: the receiver's access point has refused the message itself, whatever is in it, for\n  these `reasons`.\n* `not_delivered`: somebody on the way to the receiver has not answered for three days.\n* `not_validated`: MyInvois has not validated the document, for more than a week, so it was not sent.\n* `service_error`: this service could not send the document, or its report.\n* `report_refused`: the tax authority has refused the report, for these `reasons`.\n* `report_not_delivered`: the report could not be delivered to the tax authority.\n",
+            "description": "What has happened. Later versions may add codes: go by `repair` when you do not know one.\n\n* `refused_by_receiver`: the receiver's access point has refused the document with a status message (MLS `RE`),\n  for these `reasons`.\n* `cancelled`: by you, or at the tax authority before it was sent.\n* `receiver_not_on_peppol`: the receiver is not registered there, or not for this document.\n* `receiver_unreachable`: the receiver is registered, and that entry cannot be used.\n* `refused_by_access_point`: the receiver's access point has refused the message itself, whatever is in it, for\n  these `reasons`.\n* `not_delivered`: somebody on the way to the receiver has not answered for three days, or takes no message of\n  this size: `message` says who.\n* `not_validated`: MyInvois has not validated the document, for more than a week, so it was not sent.\n* `service_error`: this service could not send the document, or its report.\n* `report_refused`: the tax authority has refused the report, for these `reasons`.\n* `report_not_delivered`: the report could not be delivered to the tax authority.\n",
             "type": "string"
           },
           "message": {

@@ -15,6 +15,7 @@ use crate::{AppState, crypto, directory, ops, sml};
 pub const USAGE: &str = "usage: (and the partner and account commands below; one that changes something takes --by <name>, or OPERATOR from the environment: who runs it, in production not without)
   fiscenvo-asp serve             (every service in one process; scaled deployments run asp-api, asp-ap, asp-smp, asp-worker)
   fiscenvo-asp migrate           (applies the database migrations; run once per release, before the services)
+  fiscenvo-asp ready             (asks the service at OPS_ADDR whether it is ready, and says why not; the exit code is 0 only when it is)
   fiscenvo-asp participant-verify <participant-id> --against <register or document> --record <n>   (after checking that the client is who its record says, as end-user-evidence prints it with its number; registers it in the SML)
   fiscenvo-asp participant-checked <participant-id> --against <register or document> --record <n>   (its record again: every year, and after a change)
   fiscenvo-asp end-users-due     (whose record is incomplete, or due for a check within 30 days)
@@ -157,13 +158,17 @@ pub async fn run(args: &[String]) -> Result<(), String> {
     if cmd == "fake-peer" {
         return fake_peer().await;
     }
+    if cmd == "ready" {
+        return ready().await;
+    }
+    if cmd == "serve" {
+        return crate::serve_service(Service::All).await;
+    }
     if !commands().any(|c| c == cmd) {
         return Err(usage());
     }
-    // Two operator commands need the access point's private key; `serve` runs everything; only `migrate` (and `serve`)
-    // change the schema.
+    // Two operator commands need the access point's private key; only `migrate` (and `serve`) change the schema.
     let service = match cmd {
-        "serve" => Service::All,
         "migrate" => Service::Migrate,
         // Oman's SMP knows us by the access point's certificate, and its key signs what is sent.
         "participants-republish" | "testbed-send" => Service::Worker,
@@ -202,15 +207,13 @@ pub async fn command(st: &AppState, cmd: &str, args: &[String]) -> Result<(), St
     let smp = async |op| sml::smp(st, op).await.map_err(|(_, msg)| msg);
     let our_smp = st.cfg.sml_smp_id.as_deref().unwrap_or_default();
     match (cmd, args) {
-        // Everything in one process: the bucket too, like `migrate`.
-        ("serve", _) => {
-            st.blobs.ensure().await?;
-            crate::serve(st.clone()).await
-        }
         // The migrations ran when connecting; then the partitions ahead and the object store's bucket.
         ("migrate", _) => {
             crate::partitions::ensure(&st.db).await.map_err(|e| format!("partitions: {e}"))?;
-            st.blobs.ensure().await
+            st.blobs.ensure().await?;
+            let latest = sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations WHERE success");
+            let latest: i64 = latest.fetch_one(&st.db).await.map_err(e)?;
+            print(&format!("The schema is at migration {latest}: {} applied now", st.migrated))
         }
         ("rules-import", [path]) => {
             let jar = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
@@ -643,6 +646,25 @@ pub async fn verify_participant(st: &AppState, id: Uuid, check: &Check) -> Resul
     crate::audit::commit(tx, st).await.map_err(|e| e.to_string())?;
     st.wake.notify_one();
     Ok(checked)
+}
+
+/// What `/readyz` says at OPS_ADDR, which is all that this command reads: the health check of a container, whose
+/// environment is that of the service in it.
+async fn ready() -> Result<(), String> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let mut at = crate::config::ops_addr(&|name| std::env::var(name).ok()).map_err(|e| e.to_string())?;
+    if at.ip().is_unspecified() {
+        at.set_ip(if at.is_ipv4() { [127, 0, 0, 1].into() } else { std::net::Ipv6Addr::LOCALHOST.into() });
+    }
+    let http = crate::net::client(true, crate::READY_WITHIN + std::time::Duration::from_secs(1));
+    let nobody = |e| format!("no answer at {at} (OPS_ADDR): {}", crate::net::why(e));
+    let answer = http.get(format!("http://{at}/readyz")).send().await.map_err(nobody)?;
+    let status = answer.status();
+    match answer.text().await.map_err(nobody)?.as_str() {
+        "ready" => print("ready"),
+        "" => Err(format!("no /readyz at {at} (OPS_ADDR): HTTP {status}")),
+        why => Err(why.into()),
+    }
 }
 
 /// FAKE_PEER_ADDR, FAKE_PEER_CERT_PATH, FAKE_PEER_KEY_PATH; optional FAKE_PEER_CONFIRM_URL and

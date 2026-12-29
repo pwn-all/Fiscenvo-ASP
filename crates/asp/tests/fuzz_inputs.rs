@@ -454,7 +454,7 @@ async fn client_errors_are_json_as_documented() {
     for path in ["/v1/documents", "/v1/validate"] {
         let mut s = tokio::net::TcpStream::connect(env.api.trim_start_matches("http://")).await.unwrap();
         let head = format!(
-            "POST {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {key}\r\nContent-Type: application/xml\r\nTransfer-Encoding: chunked\r\n\r\n"
+            "POST {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {key}\r\nContent-Type: application/xml\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
         );
         s.write_all(head.as_bytes()).await.unwrap();
         for _ in 0..=env.st.cfg.max_document_bytes >> 20 {
@@ -467,6 +467,7 @@ async fn client_errors_are_json_as_documented() {
                 break;
             }
         }
+        let _ = s.write_all(b"0\r\n\r\n").await;
         let mut answer = Vec::new();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), s.read_to_end(&mut answer)).await;
         let answer = String::from_utf8_lossy(&answer);
