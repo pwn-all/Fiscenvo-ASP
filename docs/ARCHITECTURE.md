@@ -126,7 +126,8 @@ It implements no cryptographic primitive and no certificate arithmetic; those co
   some seconds later, and one that is older than a minute stands in line, so that smaller ones do not pass it over; a reader gets
   `503`, an export waits; once a message is built and on its way it takes a quarter, so that a
   receiver that hangs does not hold up what goes to others), and of received ones from before they are unpacked until they are
-  answered (the next ones wait: a message of one megabyte may unpack to a hundred), documents up to 64 KiB not counted; oversized
+  answered (the next ones wait: a message of one megabyte may unpack to a hundred, and an uncompressed one of a
+  partner is parsed whole to check its signature, and counts as what that takes), documents up to 64 KiB not counted; oversized
   bodies drained outside the request slots
   and for a bounded time, at most `MAX_CONNECTIONS` connections and
   `MAX_CONNECTIONS_PER_IP` from one address, heads of 64 KiB (`crates/asp/tests/slow_clients.rs`: slowloris, slow

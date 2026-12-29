@@ -789,13 +789,16 @@ where
     let domain = st.cfg.message_domain.clone();
     let built = std::time::Instant::now();
     let partner = ep.partner.clone();
-    let mut sent = tokio::task::spawn_blocking(move || {
+    // In turns: what a partner gets uncompressed is parsed whole to sign it.
+    let build = move || {
         let pmode = partner.as_ref().map_or(&as4::PEPPOL, |p| &p.pmode);
         as4::build_user_message_in(pmode, &creds, &cert, &meta, &sbd, &domain)
-    })
-    .await
-    .map_err(|e| PostError::Send(SendError::Transient(e.to_string())))?
-    .map_err(|e| PostError::Send(SendError::Permanent(e)))?;
+    };
+    let mut sent = st
+        .compute(build)
+        .await
+        .map_err(|e| PostError::Send(SendError::Transient(e)))?
+        .map_err(|e| PostError::Send(SendError::Permanent(e)))?;
     st.metrics.as4_build_latency.observe(built.elapsed().as_secs_f64());
     let ref_digests = encode_digests(&sent.digests);
     let http = st.http.client().map_err(|e| PostError::Send(SendError::Permanent(e)))?;
