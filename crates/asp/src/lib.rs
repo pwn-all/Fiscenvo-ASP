@@ -1184,18 +1184,22 @@ async fn listen(
     server::serve(l, app, conn_limits(&st.cfg), st.metrics.clone(), stop).await
 }
 
-/// SIGINT or SIGTERM (what container runtimes send).
-pub(crate) async fn shutdown() {
+/// SIGINT or SIGTERM (what container runtimes send), from this call on.
+pub(crate) fn shutdown() -> impl Future<Output = ()> + Send + 'static {
     #[cfg(unix)]
-    {
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM");
+    let (mut int, mut term) = {
+        use tokio::signal::unix::{SignalKind, signal};
+        (signal(SignalKind::interrupt()).expect("SIGINT"), signal(SignalKind::terminate()).expect("SIGTERM"))
+    };
+    async move {
+        #[cfg(unix)]
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
+            _ = int.recv() => {}
             _ = term.recv() => {}
         }
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
     }
-    #[cfg(not(unix))]
-    let _ = tokio::signal::ctrl_c().await;
 }
 
 /// What the listeners have at least to finish the requests in hand, however long the jobs took (SHUTDOWN_DRAIN_SECS
@@ -1209,11 +1213,35 @@ const LAST_REQUESTS: std::time::Duration = std::time::Duration::from_secs(15);
 /// SHUTDOWN_DELAY_SECS at least: a job may be sending to this very process, and its clients would meet a closed door
 /// for as long as its slowest receiver takes. Then the listeners stop accepting and finish their requests in what is
 /// left of SHUTDOWN_DRAIN_SECS ([`LAST_REQUESTS`]).
-pub async fn serve_service(st: AppState) -> Result<(), String> {
-    run_until(st, shutdown()).await
+///
+/// A signal that comes before it is ready ends it, too: the first process of a container does not die of one that it does
+/// not handle, and would be killed only after all the time that a stop may take.
+pub async fn serve_service(service: Service) -> Result<(), String> {
+    let mut signal = Box::pin(shutdown());
+    // The first line of its log: which release runs here.
+    tracing::info!(service = service.name(), version = env!("CARGO_PKG_VERSION"), "starting");
+    let mut connected = std::pin::pin!(async {
+        let cfg = Config::from_env_for(service).map_err(|e| e.to_string())?;
+        let st = AppState::connect(cfg, service).await?;
+        if service == Service::All {
+            // Everything in one process: the bucket too, like `migrate`.
+            st.blobs.ensure().await?;
+        }
+        Ok::<_, String>(st)
+    });
+    let st = tokio::select! {
+        st = &mut connected => st?,
+        () = &mut signal => {
+            // Not in the middle of a migration: an index that is half built would have to be dropped by hand.
+            let _ = tokio::time::timeout(LAST_REQUESTS, connected).await;
+            tracing::info!("stopped before it was ready");
+            return Ok(());
+        }
+    };
+    run_until(st, signal).await
 }
 
-/// [`serve_service`] with any shutdown trigger (tests).
+/// [`serve_service`], connected, with any shutdown trigger (tests).
 pub async fn run_until(
     st: AppState,
     signal: impl std::future::Future<Output = ()> + Send + 'static,
@@ -1297,11 +1325,6 @@ pub async fn run_until(
     failed.unwrap_or(Ok(()))
 }
 
-/// Runs every listener and the worker in one process (development, small installations).
-pub async fn serve(st: AppState) -> Result<(), String> {
-    serve_service(st).await
-}
-
 /// The entry point of the per-service binaries (`asp-api`, `asp-ap`, `asp-smp`, `asp-worker`).
 pub async fn main_for(service: Service) {
     if std::env::args().nth(1).as_deref().is_some_and(|a| matches!(a, "--version" | "-V")) {
@@ -1309,13 +1332,7 @@ pub async fn main_for(service: Service) {
         return;
     }
     init_logging(true);
-    starts(service);
-    let run = async {
-        let cfg = Config::from_env_for(service).map_err(|e| e.to_string())?;
-        let st = AppState::connect(cfg, service).await?;
-        serve_service(st).await
-    };
-    if let Err(e) = run.await {
+    if let Err(e) = serve_service(service).await {
         eprintln!("{e}");
         std::process::exit(1);
     }
@@ -1363,11 +1380,6 @@ pub fn init_logging(service: bool) {
         .with_writer(|| LossyStderr)
         .with_env_filter(filter)
         .try_init();
-}
-
-/// The first line in the log of a service: which release runs here.
-pub(crate) fn starts(service: Service) {
-    tracing::info!(service = service.name(), version = env!("CARGO_PKG_VERSION"), "starting");
 }
 
 #[cfg(test)]

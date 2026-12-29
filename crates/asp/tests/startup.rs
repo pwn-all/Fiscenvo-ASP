@@ -470,6 +470,44 @@ fn serving(env: &[(&'static str, String)], log: &std::path::Path) -> std::proces
     cmd(env, &["serve"]).stdout(Stdio::null()).stderr(log).spawn().unwrap()
 }
 
+/// The database `db` behind a line that can be cut, and its address there.
+async fn on_a_line(db: &str) -> (common::fault::Proxy, String) {
+    let line = common::fault::Proxy::start(vec![common::db_addr()]).await;
+    let mut through = url::Url::parse(db).unwrap();
+    through.set_host(Some("127.0.0.1")).unwrap();
+    through.set_port(Some(line.addr.port())).unwrap();
+    (line, through.into())
+}
+
+/// The first process of a container does not die of a signal that it does not handle: one that is lost while the service
+/// starts would leave it running until it is killed, a minute and a half later. (This one is no such process, and would
+/// die of it in the middle of the migrations.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_signal_in_the_middle_of_a_start_ends_the_service_and_no_migration() {
+    let Some(db) = schema_url("st_early").await else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let f = Files::new();
+    let (line, through) = on_a_line(&db).await;
+    line.set(common::fault::Fault::Hang);
+    let log = f.dir.join("log");
+    let mut child = serving(&with(test_stage(&f, &db), "DATABASE_URL", Some(&through)), &log);
+    while line.accepted.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        assert!(child.try_wait().unwrap().is_none(), "{}", std::fs::read_to_string(&log).unwrap());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap().success());
+    line.set(common::fault::Fault::None);
+    let status = child.wait().unwrap();
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(status.success() && log.lines().last().unwrap().contains("stopped before it was ready"), "{status}: {log}");
+    assert!(!log.contains(" listening"), "{log}");
+    let db = sqlx::PgPool::connect(&db).await.unwrap();
+    let applied: i64 = sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations").fetch_one(&db).await.unwrap();
+    assert_eq!(applied as usize, fiscenvo_asp::MIGRATOR.iter().count());
+}
+
 /// What the health check of a container asks: with the service's own address and no other setting.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn whoever_asks_a_service_whether_it_is_ready_hears_why_not() {
@@ -487,13 +525,9 @@ async fn whoever_asks_a_service_whether_it_is_ready_hears_why_not() {
         return;
     };
     let f = Files::new();
-    // Its database is behind a line that can be cut.
-    let line = common::fault::Proxy::start(vec![common::db_addr()]).await;
-    let mut through = url::Url::parse(&db).unwrap();
-    through.set_host(Some("127.0.0.1")).unwrap();
-    through.set_port(Some(line.addr.port())).unwrap();
+    let (line, through) = on_a_line(&db).await;
     let (ops, smp) = (common::free_port(), common::free_port());
-    let mut env = with(test_stage(&f, &db), "DATABASE_URL", Some(through.as_str()));
+    let mut env = with(test_stage(&f, &db), "DATABASE_URL", Some(&through));
     env = with(env, "OPS_ADDR", Some(&format!("0.0.0.0:{ops}")));
     env.extend([
         ("SMP_ADDR", format!("127.0.0.1:{smp}")),

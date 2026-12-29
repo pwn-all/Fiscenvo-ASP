@@ -161,21 +161,19 @@ pub async fn run(args: &[String]) -> Result<(), String> {
     if cmd == "ready" {
         return ready().await;
     }
+    if cmd == "serve" {
+        return crate::serve_service(Service::All).await;
+    }
     if !commands().any(|c| c == cmd) {
         return Err(usage());
     }
-    // Two operator commands need the access point's private key; `serve` runs everything; only `migrate` (and `serve`)
-    // change the schema.
+    // Two operator commands need the access point's private key; only `migrate` (and `serve`) change the schema.
     let service = match cmd {
-        "serve" => Service::All,
         "migrate" => Service::Migrate,
         // Oman's SMP knows us by the access point's certificate, and its key signs what is sent.
         "participants-republish" | "testbed-send" => Service::Worker,
         _ => Service::Cli,
     };
-    if service == Service::All {
-        crate::starts(service);
-    }
     let cfg = Config::from_env_for(service).map_err(|e| e.to_string())?;
     let st = AppState::connect(cfg, service).await?;
     command(&st, cmd, &args[1..]).await
@@ -209,11 +207,6 @@ pub async fn command(st: &AppState, cmd: &str, args: &[String]) -> Result<(), St
     let smp = async |op| sml::smp(st, op).await.map_err(|(_, msg)| msg);
     let our_smp = st.cfg.sml_smp_id.as_deref().unwrap_or_default();
     match (cmd, args) {
-        // Everything in one process: the bucket too, like `migrate`.
-        ("serve", _) => {
-            st.blobs.ensure().await?;
-            crate::serve(st.clone()).await
-        }
         // The migrations ran when connecting; then the partitions ahead and the object store's bucket.
         ("migrate", _) => {
             crate::partitions::ensure(&st.db).await.map_err(|e| format!("partitions: {e}"))?;
