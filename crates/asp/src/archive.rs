@@ -38,9 +38,10 @@ const EXPORT_MAX: std::time::Duration = std::time::Duration::from_secs(3600);
 /// GET /v1/archive/export?from=YYYY-MM-DD&to=YYYY-MM-DD (to exclusive, at most 366 days): one JSON object
 /// per line with the document, its Tax Data Document, its AS4 receipt (base64) and its events. Streamed: one
 /// document is in memory at a time, however large the archive, and no database connection is held while the
-/// client reads (each document is fetched by a short keyset query). The export keeps its request slot until
-/// it ends; it is cut off when the client reads slower than BODY_MIN_RATE (after HEADER_READ_TIMEOUT_SECS) or
-/// after an hour. Who asked for which days is in the audit log before the first line goes out.
+/// client reads (each document is fetched by a short keyset query). The export keeps its request slot, and its place
+/// among those of the account, until the client has all of it; it is cut off when the client reads slower than
+/// BODY_MIN_RATE (after HEADER_READ_TIMEOUT_SECS) or after an hour. Who asked for which days is in the audit log before
+/// the first line goes out.
 pub async fn export(State(st): State<AppState>, c: Caller, Params(r): Params<Range>) -> ApiResult<Response> {
     c.require("archive:read")?;
     let (from, to) = (date(&r.from)?, date(&r.to)?);
@@ -64,7 +65,6 @@ pub async fn export(State(st): State<AppState>, c: Caller, Params(r): Params<Ran
     let complete = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let done = complete.clone();
     tokio::spawn(async move {
-        let _slot = slot;
         let pace = Pace::new(st.cfg.cluster.body_min_rate, st.cfg.cluster.header_read_timeout);
         let outcome = tokio::time::timeout(EXPORT_MAX, write_lines(&st, c.client_id, from, to, &tx, pace)).await;
         match outcome {
@@ -84,7 +84,7 @@ pub async fn export(State(st): State<AppState>, c: Caller, Params(r): Params<Ran
             }
         }
     });
-    let body = axum::body::Body::from_stream(lines);
+    let body = crate::server::holding(axum::body::Body::from_stream(lines), slot);
     Ok(([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response())
 }
 

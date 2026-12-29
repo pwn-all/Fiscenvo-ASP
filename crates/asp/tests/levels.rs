@@ -701,6 +701,30 @@ async fn an_answer_counts_from_the_first_transmission_until_the_operator_sends_a
                    AND (d.id::text = $1 OR d.id::text = $2 AND d.as4_timestamp > now() - interval '1 hour')";
     let anew: i64 = sqlx::query_scalar(anew).bind(&refused).bind(&undelivered).fetch_one(&f.direct).await.unwrap();
     assert_eq!(anew, 2);
+
+    // Another one had arrived all the same, and its receiver says so when it is about to go out again: after three days,
+    // whatever goes out later.
+    f.peer.set(Fault::Down);
+    let confirmed = submitted(&env, &a, 4).await;
+    reaches(&confirmed, "validated", "accepted").await;
+    let last = "UPDATE jobs SET max_attempts = attempts + 1, run_at = now() WHERE kind = 'send' AND done_at IS NULL";
+    exec(&f.direct, last).await;
+    reaches(&confirmed, "failed", "withdrawn").await;
+    f.peer.set(Fault::None);
+    exec(&f.direct, &format!("UPDATE documents {days} WHERE id = '{confirmed}'")).await;
+    fiscenvo_asp::cli::command(&env.st, "document-retry", std::slice::from_ref(&confirmed)).await.unwrap();
+    let instance = format!("SELECT sbdh_instance_id FROM documents WHERE id = '{confirmed}'");
+    let instance: String = sqlx::query_scalar(sqlx::AssertSqlSafe(instance)).fetch_one(&f.direct).await.unwrap();
+    let ours =
+        peppol::cert::Credentials::from_pem(&env.ap_cert_pem, env.st.cfg.ap_key_pem.as_deref().unwrap()).unwrap();
+    let (h, mls) = mls_message("000001", &instance, Code::Accepted);
+    assert_eq!(env.as4_send(&ours, &h, &mls, &new_message_id()).await.0, 200);
+    let sent = format!("SELECT count(*) FROM documents WHERE id = '{confirmed}' AND receipt IS NOT NULL");
+    env.until("sent again", async || env.count(&sent).await == 1).await;
+    let late = format!(
+        "SELECT count(*) FROM documents WHERE id = '{confirmed}' AND mls_received_at > as4_timestamp + interval '2 days'"
+    );
+    assert_eq!(env.count(&late).await, 1);
 }
 
 /// "M1 ... is part of the AS4 message received by C3" (7.2): an attempt that finds nobody there starts no clock.

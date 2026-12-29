@@ -1723,7 +1723,8 @@ const BETWEEN_LOOKS: Duration = Duration::from_secs(20 * 60);
 /// (stalled, partitioned) must not overwrite what the current holder recorded, or the MLS from the access point that has
 /// the document would be ignored. False, and nothing is recorded, when its cancellation at the tax authority was asked
 /// for (`myinvois::request_cancel` holds the same row). With what the service levels are measured from (`levels`): the
-/// time of the first transmission stays, as the receiver may have that one, and only its receipt was lost.
+/// time of the first transmission stays, as the receiver may have that one, and only its receipt was lost. That of what
+/// the operator sends again takes its place, unless the receiver has answered meanwhile.
 async fn record_dispatch(
     st: &AppState,
     job: &Job,
@@ -1734,7 +1735,9 @@ async fn record_dispatch(
     fence(&mut tx, job).await?;
     // Confirmed or refused by another one since this job looked for the receiver: `send` looks again.
     let recorded = sqlx::query(
-        "UPDATE documents SET peer_ap = $2, send_tried_at = $3, as4_timestamp = coalesce(as4_timestamp, $4),
+        "UPDATE documents SET peer_ap = $2, send_tried_at = $3,
+                as4_timestamp = CASE WHEN mls_received_at IS NOT NULL THEN as4_timestamp WHEN send_tried_at IS NULL THEN $4
+                                     ELSE coalesce(as4_timestamp, $4) END,
                 envelope_bytes = CASE WHEN envelope_bytes IS NOT NULL THEN $5 END
           WHERE id = $1 AND (state NOT IN ('delivered', 'failed') OR peer_ap = $2)",
     )

@@ -1192,24 +1192,12 @@ fn api10_malicious_smp_answers_are_refused() {
         &smp_creds.cert,
     );
     assert!(read(&theirs, &ok).is_err());
-    // Huge (node flood), DOCTYPE, redirect.
+    // Huge (node flood), DOCTYPE. (Its redirects: tests/discovery.rs.)
     let huge =
         good.replacen("<smp:ServiceInformation>", &format!("<smp:ServiceInformation>{}", "<x/>".repeat(60_000)), 1);
     assert!(read(&huge, &ok).unwrap_err().0.contains("too many nodes"));
     let dtd = good.replacen("?>", "?><!DOCTYPE x [<!ENTITY e SYSTEM \"file:///etc/passwd\">]>", 1);
     assert!(read(&dtd, &ok).is_err());
-    let redirect = smp::signed_metadata_xml(
-        &smp_creds,
-        &p,
-        &d,
-        std::slice::from_ref(&proc_),
-        "https://ap.example.ae/as4",
-        "https://ap.example.ae/as4",
-        &smp_creds.cert,
-    );
-    let redirect = redirect
-        .replace("<smp:ServiceInformation>", "<smp:Redirect href=\"http://169.254.169.254/\"><smp:ServiceInformation>");
-    assert!(read(&redirect, &ok).is_err());
     // A valid answer that publishes an internal endpoint: read, then refused before any call.
     let internal = smp::signed_metadata_xml(
         &smp_creds,

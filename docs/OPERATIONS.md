@@ -58,7 +58,7 @@ prints them all; the chapters below use those that they need. What the person on
 | Command | |
 | ------- | - |
 | `status` | What needs somebody now, on one screen: the queue and its workers, who does not answer, what was given up, overdue and refused reports, overdue status messages, participants, the monthly Peppol reports, certificates, end users. The exit code is 1 when anything does. (Not a sale that IRAS has refused: its seller corrects that there, [API.md](API.md#singapore-iras-afterwards)) |
-| `document-find <what>` | The documents with this number, UUID, SBDH instance id or AS4 message id (theirs or ours, also that of a report or a status message; of a status message to us the AS4 message id, since release 2.1), or of this participant: those in its own account, and in the other accounts those of the last 30 days; the newest 100. The AS4 message id of what came to us is known for 400 days: look for an older document by its SBDH instance id |
+| `document-find <what>` | The documents with this number, UUID, SBDH instance id or AS4 message id (theirs or ours, also that of a report or a status message; of a status message to us the AS4 message id, since release 2.1), or of this participant: those in its own account, and in the other accounts those of the last 30 days; the newest 100. The AS4 message id of what came to us is known for 400 days: look for an older document by its SBDH instance id. By its number you find the document that counts now; one that a correction has replaced, by its UUID |
 | `document-show <document-id>` | Its way in time order, its messages with the ids that the other side sees, its jobs with the attempts, the last error and the next attempt |
 | `document-retry <document-id>`, or `--failed-since <time>`, or `--reports-unanswered` | Sends again what was given up, one document or all of them ([Incidents](#incidents)) |
 | `mls-list`, `mls-send`, `mls-end` | Our status messages that an access point does not take: list them, send them now, end them ([Incidents](#incidents)) |
@@ -291,13 +291,16 @@ fiscenvo-asp participant-remove <participant-id> "contract ended on 31 January" 
 fiscenvo-asp participant-list --status deleting    # its detail: what it waits for
 ```
 
-Nothing new is sent for it from that moment; what was accepted before still goes out, but not to IRAS: in Singapore wait until the
-`fta_state` of none of its sales is `pending`. Until it is `deleted` no other provider can register the company, so the authorities
-give you a time from the day on which it was asked for: in Oman 1 working day, in Italy 2, in the UAE, Singapore, Slovakia, the
-Netherlands, Finland and Malaysia 3 (the authority requirements of each, §5, of Italy and Malaysia §4), which the service also takes
-for every other country. One that is later is in `status` and in `asp_participants_removal_overdue` (`AspRemovalsOverdue`). It counts
-Sunday to Thursday in Oman and Monday to Friday elsewhere, and knows no holidays but the UAE's (`BUSINESS_HOLIDAYS`). `delete_failed`
-is one that the SML has refused: its `detail` says why; remove it again once that is mended.
+Nothing new is sent for it from that moment; what was accepted before still goes out, but not to IRAS. So in Singapore have the
+company stop first, and wait until none of its sales that have reached their buyer (`sent`, `delivered`) has the `fta_state`
+`pending`, nor `failed`: `document-retry` sends those to IRAS as long as the company is here.
+
+Until it is `deleted` no other provider can register the company, so the authorities give you a time from the day on which it was
+asked for: in Oman 1 working day, in Italy 2, in the UAE, Singapore, Slovakia, the Netherlands, Finland and Malaysia 3 (the
+authority requirements of each, §5, of Italy and Malaysia §4), which the service also takes for every other country. One that is
+later is in `status` and in `asp_participants_removal_overdue` (`AspRemovalsOverdue`). It counts Sunday to Thursday in Oman and
+Monday to Friday elsewhere, and knows no holidays but the UAE's (`BUSINESS_HOLIDAYS`). `delete_failed` is one that the SML has
+refused: its `detail` says why; remove it again once that is mended.
 
 To move a participant to another provider with its registration, without a gap, see
 [Migrating a participant between SMPs](#migrating-a-participant-between-smps).
@@ -972,7 +975,8 @@ such a message.
 * **What you do afterwards changes nothing.** A status message that you have ended (`mls-end`) was due all the same, and stays in the
   list. A document that you have sent again counts in `client-told` once for each sending that took so long.
 * **Beside nodes of 2.0**, during the upgrade or after a rollback: they do not write down when a status message came that they take,
-  nor when one went out that they are the first to send. Such a document counts as not measured, and is no breach for that.
+  nor when one went out that they are the first to send, nor that a client has cancelled a document for want of one. Such a document
+  counts as not measured, and is no breach for that.
 * **Not in it:** documents of sandbox accounts, and those of eDelivery partners, except in the number of documents. What a release
   before 2.1 has stored lacks some of the times, whoever sends or reports it since: the report says how many documents that are.
 * **What it costs.** It reads the month's documents once, day by day through an index, from the read replica where

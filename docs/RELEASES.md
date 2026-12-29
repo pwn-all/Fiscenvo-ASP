@@ -147,7 +147,7 @@ Upgrading from 2.0.1:
    of 2.0 fails for good some of what the new nodes take. The operator's commands need a user (`asp-cli`) or secrets (`cli.env`, `cli/`) of
    their own from now on. The way back is there too.
 6. Clients and partners send `end_user` and `directory` with a participant only when every `asp-api` runs this release: an older one
-   takes the claim and drops them.
+   takes a client's claim and drops them, and refuses a partner's (`422`).
 7. When the last node of 2.0 has been gone for an hour, and everything it wrote is sealed: `fiscenvo-asp audit-verify`. It names each
    entry that those wrote into the audit log during the upgrade; look at them, and keep the head that it prints somewhere else.
 

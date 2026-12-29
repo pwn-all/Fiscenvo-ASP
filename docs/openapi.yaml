@@ -1168,7 +1168,8 @@ paths:
       description: >-
         New submissions stop at once (documents accepted before are still sent), and receiving too, unless a national SMP publishes the participant (Malaysia, Oman,
         Singapore, Slovakia): that one receives until the network no longer finds it here. In Singapore nothing is submitted to IRAS
-        for it any more: wait until the `fta_state` of none of its sales is `pending`. A registered participant is
+        for it any more: submit nothing more for it, and wait until no sale that has reached its buyer (`sent`, `delivered`) has the
+        `fta_state` `pending`, nor `failed`, which the operator has to send again. A registered participant is
         deregistered from the SML or the national SMP (`202`; its `status` goes `deleting`, then `deleted`, or
         `delete_failed`), and taken out of the Peppol Directory. A claim never verified, or a sandbox participant, is
         removed at once (`204`).
@@ -2237,8 +2238,8 @@ paths:
       description: >-
         As `DELETE /v1/participants/{id}` by the client itself, also while it is suspended: `202` when it is being
         deregistered (its `status` goes `deleting`, then `deleted`, or `delete_failed`), `204` when it was never published.
-        In Singapore nothing is submitted to IRAS for it any more: have the client wait until the `fta_state` of none of its sales
-        is `pending`.
+        In Singapore nothing is submitted to IRAS for it any more: have the client submit nothing more, and wait until no sale that
+        has reached its buyer (`sent`, `delivered`) has the `fta_state` `pending`, nor `failed`, which the operator has to send again.
       security:
         - partnerKey: [clients:write]
       parameters:

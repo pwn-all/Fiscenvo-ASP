@@ -549,13 +549,14 @@ pub async fn retry_only(
             send_failed,
             send_reconcile,
             "validated",
-            // (Another sending, with times of its own: what its client heard of the last one stays, for `levels`. None where
-            // an access point has signed for it, and only that is still to be recorded.)
+            // (Another sending, with times of its own: what its client heard of the last one stays, for `levels`, and so
+            // does the clock of its receiver's answer, until it has gone out. None where an access point has signed for it,
+            // and only that is still to be recorded.)
             if send_reconcile {
                 "UPDATE documents SET state = 'validated', updated_at = now() WHERE id = $1 RETURNING state, fta_state"
             } else {
                 "UPDATE documents
-                    SET state = 'validated', send_tried_at = NULL, delayed_at = NULL, as4_timestamp = NULL, updated_at = now(),
+                    SET state = 'validated', send_tried_at = NULL, delayed_at = NULL, updated_at = now(),
                         sendings = CASE WHEN delayed_at IS NULL THEN sendings
                                         ELSE sendings || ARRAY[send_tried_at, delayed_at] END
                   WHERE id = $1 RETURNING state, fta_state"

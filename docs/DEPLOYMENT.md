@@ -132,14 +132,16 @@ k rollout resume deployment/asp-ap deployment/asp-smp deployment/asp-api && fini
 ```
 
 **Clients and partners** may send `end_user` and `directory` with a participant once every `asp-api` runs 2.1: one of
-2.0 takes the claim, answers `201` and drops both. What nodes of 2.0 write into the audit log until the last of them is
-gone is named by `audit-verify` an hour later, when it is sealed
+2.0 takes a client's claim, answers `201` and drops both, and refuses a partner's (`422`). What nodes of 2.0 write into the
+audit log until the last of them is gone is named by `audit-verify` an hour later, when it is sealed
 ([OPERATIONS.md](OPERATIONS.md#see-whether-somebody-has-touched-it)).
 
 **Back to 2.0** it is the other way round, and clients stop sending the two fields first:
 
 1. `asp-api`, `asp-ap` and `asp-smp`, with the limits that they had, as 2.0.1 does not bound what many documents of 100 MB
-   take at once. The workers and the operator's commands stay at 2.1.
+   take at once. The workers and the operator's commands stay at 2.1. A document that came meanwhile and is larger than the old
+   `MAX_BODY_BYTES_IN_FLIGHT` (64 MiB, if you had not set it) is kept, and can be read again with 2.1: until then its
+   `GET /v1/documents/{id}/xml` is answered `503`.
    * On hosts: if you have raised the limits in `asp.env` since, put the old ones back. Install these three programs of
      2.0.1 only, and restart them.
    * Compose: with the file of 2.0.1 (`git show v2.0.1:docker-compose.yml`) in the directory of the present one, as the

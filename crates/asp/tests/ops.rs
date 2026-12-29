@@ -590,6 +590,24 @@ async fn what_was_given_up_goes_out_again_together() {
     }
 }
 
+/// By the access point that it was for: a report goes to corner 5's, not to the buyer's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_given_up_is_selected_by_the_access_point_that_it_was_for() {
+    let w = need_db!(world("ops_retry_ap").await);
+    let id = w.submit(&invoice(1)).await;
+    w.reaches(&id, "sent", "accepted").await;
+    // The report was refused for good. (Its job says no more whom it waited for: `job_history` never does.)
+    let refused = "UPDATE documents SET fta_state = 'failed', tdd_receipt = NULL;
+                   UPDATE jobs SET last_error = 'refused' WHERE kind = 'report'";
+    exec(&w.env, refused).await;
+    let since = (time::OffsetDateTime::now_utc() - time::Duration::days(1)).date().to_string();
+    for (receiver, documents) in [("POP000773", 1), (BUYER, 1), ("POP000333", 0)] {
+        let rows = ask(&w.env, "document-retry", &["--failed-since", &since, "--receiver", receiver]).await;
+        let found: Vec<_> = rows.as_array().unwrap().iter().map(|r| (&r["what"], &r["who"])).collect();
+        assert_eq!(found, vec![(&json!("report"), &json!("POP000773")); documents], "{receiver}: {rows:#}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reports_without_an_answer_go_again_once_corner_5_says_that_it_has_none() {
     let w = need_db!(world("ops_unanswered").await);

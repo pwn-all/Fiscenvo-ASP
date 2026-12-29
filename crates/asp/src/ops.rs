@@ -1031,7 +1031,8 @@ async fn given_up_since(st: &AppState, since: OffsetDateTime, of: Option<&str>) 
         "SELECT id, string_agg(DISTINCT kind, ',') AS what, min(who) AS who, (array_agg(last_error ORDER BY done_at DESC))[1] AS reason,
                 min(settled) AS left_out
            FROM (SELECT *, bool_and(settled IS NOT NULL) OVER (PARTITION BY id) AS nothing_open
-                   FROM (SELECT d.id, j.kind, j.last_error, j.done_at, coalesce(j.waits_for, d.peer_ap, d.receiver) AS who, coalesce(",
+                   FROM (SELECT d.id, j.kind, j.last_error, j.done_at,
+                                coalesce(j.waits_for, peer.ap, CASE WHEN NOT starts_with(j.kind, 'report') THEN d.receiver END, '') AS who, coalesce(",
         for_its_client!(),
         ", ",
         settled!(),
@@ -1039,8 +1040,10 @@ async fn given_up_since(st: &AppState, since: OffsetDateTime, of: Option<&str>) 
                    FROM ",
         all_jobs!(),
         " j CROSS JOIN LATERAL (SELECT * FROM documents WHERE id = j.ref_id LIMIT 1) d
+                    CROSS JOIN LATERAL (SELECT CASE j.kind WHEN 'report' THEN d.tdd_peer_ap WHEN 'report_withdraw' THEN d.tdd_withdraw_peer_ap
+                                                           ELSE d.peer_ap END AS ap) peer
                   WHERE j.done_at >= $1 AND j.last_error IS NOT NULL AND NOT d.sandbox
-                    AND ($2::text IS NULL OR lower(d.receiver) = lower($2) OR d.peer_ap = $2 OR j.waits_for = 'ap:' || $2)
+                    AND ($2::text IS NULL OR lower(d.receiver) = lower($2) OR peer.ap = $2 OR j.waits_for = 'ap:' || $2)
                     AND NOT ",
         repeated!(),
         ") given_up) of_each
