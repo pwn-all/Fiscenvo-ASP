@@ -86,9 +86,10 @@ impl Sending {
 /// service in it. `failed`: an attempt has.
 pub(crate) fn reason(waits_for: Option<&str>, failed: bool) -> String {
     match waits_for.map(|who| who.split_once(':').unwrap_or((who, ""))) {
-        Some(("ap", name)) => {
-            format!("the receiver's access point {name} does not answer, or answers with an error")
-        }
+        Some(("ap", name)) => match name.strip_suffix(transport::TOO_LARGE) {
+            Some(name) => format!("the receiver's access point {name} takes no message of this size"),
+            None => format!("the receiver's access point {name} does not answer, or answers with an error"),
+        },
         Some((transport::CERTIFICATE, _)) => {
             "a certificate of the receiver's provider is not valid, and its operator has to replace it".into()
         }
@@ -160,6 +161,7 @@ mod tests {
     fn a_reason_says_whose_turn_it_is_and_names_no_address() {
         for (waits_for, failed, says) in [
             (Some("ap:POP000123"), true, "access point POP000123 does not answer"),
+            (Some("ap:POP000123 (HTTP 413)"), true, "access point POP000123 takes no message of this size"),
             (Some("smp:smp.example.com:8443"), true, "directory does not answer"),
             (Some("sml"), true, "directory does not answer"),
             (Some(transport::CERTIFICATE), true, "a certificate of the receiver's provider"),

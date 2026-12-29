@@ -17,7 +17,7 @@ use axum::Router;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
-use common::fault::Fault;
+use common::fault::{Fault, http};
 use common::*;
 use fiscenvo_asp::{crypto, jobs};
 use serde_json::{Value, json};
@@ -273,6 +273,75 @@ async fn what_others_get_through_costs_a_waiting_document_none_of_its_days() {
     others(200).await;
     let (tried, (attempts, next), least) = (failed() - before, of().await, not_before(60.0, begun));
     assert!(least < 0.0 || tried == 1 && matches!(attempts, 8 | 9) && next > least, "{tried}, {attempts}, {next} s");
+}
+
+/// The buyer's access point, or what stands in front of it, answers HTTP 413. That is no refusal of the document: it
+/// arrives once they take more. Meanwhile its client reads what would help, and what is small enough for them does not
+/// have it sent each time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_document_that_is_too_large_for_its_receiver_says_so_and_waits_for_larger_limits() {
+    let (env, f) = need_db!(setup_faulty("ucf_too_large", |_| ()).await);
+    let ((_, a), _) = env.seller_and_buyer().await;
+    let too_large = || {
+        let page = "<html><head><title>413 Request Entity Too Large</title></head></html>";
+        f.peer.set(http("413 Request Entity Too Large", "text/html", page));
+    };
+    let submitted = async |n: u32| -> Uuid {
+        let (code, d) = env.submit(&a, &invoice(n), None).await;
+        assert_eq!(code, 202, "{d}");
+        d["id"].as_str().unwrap().parse().unwrap()
+    };
+    let job = async |id: Uuid| -> (i32, Option<String>, String) {
+        let sql = "SELECT attempts, waits_for, coalesce(last_error, '') FROM jobs WHERE kind = 'send' AND ref_id = $1";
+        sqlx::query_as(sql).bind(id).fetch_one(&f.direct).await.unwrap()
+    };
+    too_large();
+    let id = submitted(1).await;
+    jobs::run_due(&env.st).await.unwrap();
+    let (attempts, waits_for, error) = job(id).await;
+    assert_eq!((attempts, waits_for.as_deref()), (1, Some("ap:POP000001 (HTTP 413)")), "{error}");
+    let says = "the receiving access point takes no message of this size (HTTP 413 for ";
+    let bytes = error.strip_prefix(says).and_then(|e| e.strip_suffix(" bytes)")).map(|n| n.parse::<usize>().unwrap());
+    assert!(bytes > Some(1000), "{error}");
+    // Its client is told in the tenth minute, and reads it as long as it lasts.
+    let ten_minutes_ago = "UPDATE jobs SET created_at = created_at - interval '10 minutes', run_at = CASE kind WHEN 'delay' THEN now() ELSE run_at END
+                            WHERE kind IN ('send', 'delay')";
+    sqlx::query(ten_minutes_ago).execute(&f.direct).await.unwrap();
+    jobs::run_due(&env.st).await.unwrap();
+    let reason = "the receiver's access point POP000001 takes no message of this size";
+    let d = env.doc(&a, &id.to_string()).await;
+    assert_eq!((&d["state"], &d["delay"]["reason"]), (&json!("validated"), &json!(reason)), "{d}");
+    let told = d["events"].as_array().unwrap().iter().find(|e| e["event"] == "delayed").unwrap()["detail"].to_string();
+    assert!(told.contains(&format!("not delivered yet: {reason}; the next attempt is at ")), "{told}");
+
+    // Hours later smaller ones get through.
+    f.peer.set(Fault::None);
+    env.waited_for_hours().await;
+    for n in 2..5 {
+        let small = submitted(n).await;
+        jobs::run_due(&env.st).await.unwrap();
+        assert_eq!(env.doc(&a, &small.to_string()).await["state"], "sent");
+    }
+    jobs::run_due(&env.st).await.unwrap();
+    assert_eq!(job(id).await.0, 1, "it has its own time");
+
+    // After three days it is given up, and goes out again by the name that `status` shows.
+    too_large();
+    let last = "UPDATE jobs SET attempts = max_attempts - 1, run_at = now() WHERE kind = 'send' AND done_at IS NULL";
+    sqlx::query(last).execute(&f.direct).await.unwrap();
+    jobs::run_due(&env.st).await.unwrap();
+    let failure = &env.doc(&a, &id.to_string()).await["failure"];
+    assert_eq!(failure["message"], format!("It could not be delivered in three days: {reason}"), "{failure}");
+    assert_eq!((&failure["code"], &failure["repair"]), (&json!("not_delivered"), &json!("retry")));
+    let (status, _) = fiscenvo_asp::ops::status(&env.st, true).await.unwrap();
+    let status: Value = serde_json::from_str(&status).unwrap();
+    let who = status["given_up"]["rows"][0]["who"].as_str().unwrap();
+    assert_eq!(who, "ap:POP000001 (HTTP 413)");
+    f.peer.set(Fault::None);
+    let since = (time::OffsetDateTime::now_utc() - time::Duration::days(1)).date().to_string();
+    let args = ["--failed-since", &since, "--receiver", who, "--yes", "--by", "Jane Doe"].map(String::from);
+    fiscenvo_asp::cli::command(&env.st, "document-retry", &args).await.unwrap();
+    env.until("sent", async || env.doc(&a, &id.to_string()).await["state"] == "sent").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

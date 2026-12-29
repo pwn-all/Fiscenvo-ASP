@@ -872,7 +872,7 @@ pub fn smp_router(st: AppState) -> Router {
         .route("/{participant}", get(service_group))
         .route("/{participant}/services/{doctype}", get(service_metadata))
         .route("/businesscard/{participant}", get(business_card));
-    // No request has a body: anything declared beyond a few KiB is refused at once.
+    // No request has a body: anything declared beyond a few KiB is refused.
     crate::limit(r, &st, 16 * 1024).layer(axum::middleware::from_fn(crate::trace::middleware)).with_state(st)
 }
 

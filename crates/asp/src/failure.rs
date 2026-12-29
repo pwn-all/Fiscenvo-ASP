@@ -490,6 +490,13 @@ mod tests {
     }
 
     #[test]
+    fn what_is_too_large_for_its_receiver_says_so() {
+        let failure = Failure::unsent(Some("ap:PAE000001 (HTTP 413)"));
+        let says = "It could not be delivered in three days: the receiver's access point PAE000001 takes no message of this size";
+        assert_eq!((failure.code, failure.message.as_str()), (Code::NotDelivered, says));
+    }
+
+    #[test]
     fn other_peoples_words_are_shortened() {
         let long = Reason { location: Some("/".repeat(2000)), ..Reason::new(Some("BV"), &"x".repeat(2000)) };
         let failure = Failure::refused_by_receiver(std::iter::repeat_n(long, 500));

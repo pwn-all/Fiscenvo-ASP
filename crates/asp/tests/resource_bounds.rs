@@ -736,7 +736,7 @@ async fn oversized_bodies_being_drained_hold_no_request_slot_and_are_cut_off() {
         .await
     );
     let (_, key) = env.client("Busy", common::ALL).await;
-    // Two unauthenticated senders declare bodies over the limit (but within four times it) and trickle them.
+    // Two unauthenticated senders declare bodies over the limit and trickle them.
     let over = env.st.cfg.max_document_bytes + 1;
     let mut slow = vec![];
     for _ in 0..2 {
@@ -752,6 +752,23 @@ async fn oversized_bodies_being_drained_hold_no_request_slot_and_are_cut_off() {
         let status = status_within(s, std::time::Duration::from_secs(5)).await;
         assert!(status.as_deref().is_some_and(|l| l.contains("413")), "{status:?}");
     }
+}
+
+/// Many HTTP/1.1 clients write all of a body before they read anything, and a proxy that cannot get rid of one says
+/// 502.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_body_of_many_times_the_limit_is_taken_and_its_sender_can_read_the_answer() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let env = need_db!(common::setup_with("rb_drain_all", |c| c.max_document_bytes = 1 << 20).await);
+    let length = 12 << 20;
+    let mut s = partial_post(&env.api, "/v1/documents", length, length).await;
+    // The connection is good for the next request too.
+    s.write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await.unwrap();
+    let mut answers = String::new();
+    s.read_to_string(&mut answers).await.unwrap();
+    let says = format!("the body is {length} bytes; at most 1048576 are accepted");
+    assert!(answers.starts_with("HTTP/1.1 413 ") && answers.contains(&says), "{answers}");
+    assert!(answers.contains("HTTP/1.1 200 ") && answers.ends_with("\r\n\r\nok"), "{answers}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

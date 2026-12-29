@@ -61,8 +61,8 @@ pub fn router(st: AppState) -> Router {
 
 /// A body over the limit gets its 413 as an answer the client can read: HTTP/1.1 clients write the whole body
 /// before reading, so an early answer and a closed connection reach them as a broken pipe, which they retry as
-/// a network error, for ever. A declared length up to four times the limit is read and dropped first, for at
-/// most `drain` (then the connection is closed); anything larger is refused at once. It runs before
+/// a network error, for ever (and a proxy that hears the answer early hangs up on them itself). So the body is read
+/// and dropped first, however long it says it is, for at most `drain` (then the connection is closed). It runs before
 /// authentication and outside the request slots (`crate::limit`): draining holds a connection, nothing else.
 /// Layer: `from_fn_with_state((limit, drain), refuse_oversized)`.
 pub async fn refuse_oversized(
@@ -74,24 +74,22 @@ pub async fn refuse_oversized(
         req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
     match declared {
         Some(n) if n > limit => {
-            if n <= limit.saturating_mul(4) {
-                use futures_util::StreamExt;
-                let mut body = req.into_body().into_data_stream();
-                // false: the body failed (too slow), so the connection cannot be read on either.
-                let read = async {
-                    loop {
-                        match body.next().await {
-                            Some(Ok(_)) => {}
-                            Some(Err(_)) => return false,
-                            None => return true,
-                        }
+            use futures_util::StreamExt;
+            let mut body = req.into_body().into_data_stream();
+            // false: the body failed (too slow), so the connection cannot be read on either.
+            let read = async {
+                loop {
+                    match body.next().await {
+                        Some(Ok(_)) => {}
+                        Some(Err(_)) => return false,
+                        None => return true,
                     }
-                };
-                if !tokio::time::timeout(drain, read).await.unwrap_or(false) {
-                    let mut r = StatusCode::PAYLOAD_TOO_LARGE.into_response();
-                    r.headers_mut().insert(header::CONNECTION, axum::http::HeaderValue::from_static("close"));
-                    return r;
                 }
+            };
+            if !tokio::time::timeout(drain, read).await.unwrap_or(false) {
+                let mut r = StatusCode::PAYLOAD_TOO_LARGE.into_response();
+                r.headers_mut().insert(header::CONNECTION, axum::http::HeaderValue::from_static("close"));
+                return r;
             }
             ApiError::new(
                 StatusCode::PAYLOAD_TOO_LARGE,
