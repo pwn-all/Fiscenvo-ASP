@@ -1191,8 +1191,9 @@ async fn rw32_final_attempt_receipt_storage_failure_preserves_evidence_and_repor
     let id = d["id"].as_str().unwrap().to_string();
     let period = time::OffsetDateTime::now_utc().format(time::macros::format_description!("[year]-[month]")).unwrap();
 
-    // Part A: outbound document on its final send attempt when S3 fails to store the receipt.
-    sqlx::query("UPDATE jobs SET run_at = now() + interval '1 hour' WHERE kind = 'report' AND done_at IS NULL")
+    // Part A: outbound document on its final send attempt when S3 fails to store the receipt. (Its report is for part B:
+    // a worker has it in hand. One that only waits would go at the operator's word, too.)
+    sqlx::query("UPDATE jobs SET locked_until = now() + interval '1 hour' WHERE kind = 'report' AND done_at IS NULL")
         .execute(&f.direct)
         .await
         .unwrap();
@@ -1269,7 +1270,7 @@ async fn rw32_final_attempt_receipt_storage_failure_preserves_evidence_and_repor
         .execute(&f.direct)
         .await
         .unwrap();
-    sqlx::query("UPDATE jobs SET max_attempts = 1, run_at = now() WHERE kind = 'report' AND ref_id = $1::uuid AND done_at IS NULL")
+    sqlx::query("UPDATE jobs SET max_attempts = 1, run_at = now(), locked_until = NULL WHERE kind = 'report' AND ref_id = $1::uuid AND done_at IS NULL")
         .bind(&id)
         .execute(&f.direct)
         .await

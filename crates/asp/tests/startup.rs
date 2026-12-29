@@ -323,6 +323,20 @@ async fn the_operator_commands_manage_clients_keys_participants_and_report_previ
     assert!(all["needs_somebody"] == true && all["queue"]["needs_somebody"] == true, "{all:#}");
     let (code, out, err) = run(&env, &["document-retry", "--failed-since", "2026-12-01"]);
     assert_eq!((code, out.as_str()), (0, "none"), "{err}");
+    // One that waits for its receiver goes now, and the operator reads what he was spared.
+    let document = Uuid::new_v4();
+    let waits = "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, sender, receiver, doctype, process,
+                                        request_sha256, payload, sbdh_instance_id, retain_until)
+                 VALUES ($1, $2, 'outbound', 'validated', 'not_required', 'invoice', '0235:1001234567', '0235:1007654321', 'd',
+                         'p', '', '', 'i', now())";
+    sqlx::query(waits).bind(document).bind(Uuid::parse_str(&client).unwrap()).execute(&pool).await.unwrap();
+    let job = "INSERT INTO jobs (kind, ref_id, attempts, max_attempts, run_at) VALUES ('send', $1, 9, 22, '2100-06-01 12:00+00')";
+    sqlx::query(job).bind(document).execute(&pool).await.unwrap();
+    let (code, out, err) = run(&env, &["document-retry", &document.to_string()]);
+    let now = format!("{document}: send is tried now, it would have waited until 2100-06-01T12:00:00Z");
+    assert_eq!((code, out), (0, now), "{err}");
+    let (code, _, err) = run(&env, &["document-retry", &document.to_string()]);
+    assert_eq!((code, err.contains("nothing to retry")), (1, true), "{err}");
     let (code, out, _) = run(&env, &["participant-list", "--status", "pending", "--json"]);
     assert_eq!((code, out.as_str()), (0, "]"), "it is pending: {out}");
     let (code, _, err) = run(&env, &["participant-remove", &pid]);

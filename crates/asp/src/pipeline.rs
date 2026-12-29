@@ -16,7 +16,7 @@ use crate::corner5;
 use crate::directory::untold;
 use crate::error::{ApiError, ApiResult};
 use crate::failure::{self, Failure};
-use crate::jobs::{keep_transmission, present_transmission};
+use crate::jobs::{keep_transmission, open_job, present_transmission};
 use crate::myinvois::document::Hints;
 use crate::ubl::{self, Found, Ubl, Violation, fatal};
 
@@ -278,6 +278,9 @@ pub async fn record_event_in(
 /// Outcome of [`retry_with`].
 pub struct RetryOutcome {
     pub queued: Vec<&'static str>,
+    /// The kinds of the jobs whose next attempt is due now, at the operator's word, and until when they would have
+    /// waited.
+    pub due: Vec<(String, time::OffsetDateTime)>,
     /// True when the document has an overdue `reported` TDD awaiting C5 MLS past `MLS_DEADLINE_MINUTES` and
     /// requires explicit operator confirmation (`--confirm-c5-missing`) before it is sent again.
     pub needs_c5_confirmation: bool,
@@ -358,13 +361,13 @@ pub async fn retry(st: &AppState, id: Uuid) -> Result<Vec<&'static str>, RetryEr
 /// (§3.2.2, §7.2.2: `S`, or a status document's `F`); an accepted transmission whose receipt evidence is still pending
 /// reconciliation has its open job woken (or queued if none is open) immediately without resetting a business
 /// rejection; a received document whose status message (MLS) was given up gets a new job for it, also when its report
-/// cannot be corrected.
+/// cannot be corrected. What of it waits for its next attempt is tried now ([`hurry_in`]).
 ///
 /// What an access point has refused with a signed error it remembers by its MessageId, and refuses again as a repeat.
 /// So a document, a report or a withdrawal that was refused each time that it went out goes as another message. After
 /// an attempt without an answer it may be there: then it stays the same message, so that nobody books it twice, and the
 /// refusals stay recorded (`peer_refusals`: a duplicate notice then still means "refused", not "delivered"). Returns
-/// the job kinds queued or woken (none: nothing to retry).
+/// the job kinds queued or woken, and those that waited (none of either: nothing to retry).
 ///
 /// `confirm_c5_missing`: corner 5 never answered and has no such report. Not in Oman, where a report without an answer
 /// must not be sent again (SA 1.0.5 §5.6, §6.6): there the authority repeats its answer. `actor`: who asks for it, as
@@ -454,7 +457,7 @@ pub async fn retry_for(st: &AppState, client: Uuid, id: Uuid, actor: &str) -> Ap
 }
 
 /// Jobs before their document, as the workers lock them; not IRAS's, which `replace_refused_in` closes with the
-/// document locked, and [`retry_in`] does not touch while they are open.
+/// document locked, and for which [`retry_in`] does not wait.
 async fn lock_with_jobs_in(conn: &mut Conn, id: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT 1 FROM jobs WHERE ref_id = $1 AND kind <> 'iras' AND done_at IS NULL ORDER BY id FOR UPDATE")
         .bind(id)
@@ -681,7 +684,13 @@ async fn retry_in(
         reporter,
     }) = row
     else {
-        return Ok(RetryOutcome { queued, needs_c5_confirmation: false, withdrawing: false, uncorrectable: None });
+        return Ok(RetryOutcome {
+            queued,
+            due: vec![],
+            needs_c5_confirmation: false,
+            withdrawing: false,
+            uncorrectable: None,
+        });
     };
     // Without its authority nobody would take a report job here: only the sending is retried.
     let reports = st.cfg.authority(&reporter).is_some() || iras && st.cfg.iras.is_some();
@@ -783,8 +792,10 @@ async fn retry_in(
             format!("Withdraw Tax Data Document queued by the {by}")
         } else if anew {
             format!("sent again by the {by}, as another message: the access point had refused the last one")
-        } else {
+        } else if ran_out_in(&mut tx, id, job.0).await? {
             format!("retried by the {by} after the attempts ran out")
+        } else {
+            format!("sent again by the {by}, as the same message")
         };
         let event_label = if need_reset { label } else { "note" };
         event_in(&mut tx, st, id, event_label, &now, Some(&detail)).await?;
@@ -805,6 +816,11 @@ async fn retry_in(
         event_in(&mut tx, st, id, "note", &now, Some(&note)).await?;
         queued.push(JOB_MLS.0);
     }
+    // (Not at a client's word, who may ask again and again: the other side would hear each time.)
+    let due = match only {
+        None if by == "operator" => hurry_in(&mut tx, id, &TRIED_AGAIN).await?,
+        _ => vec![],
+    };
     let mut report_resubmit = report_resubmit && !report_failed && !report_reconcile;
     let mut uncorrectable = None;
     if report_resubmit && pint_ae && fta_mls_rejected {
@@ -828,7 +844,9 @@ async fn retry_in(
         match correctable.await {
             Ok(()) => {}
             // That is no reason to keep the rest back.
-            Err(e) if !queued.is_empty() => (report_resubmit, uncorrectable) = (false, Some(e.to_string())),
+            Err(e) if !(queued.is_empty() && due.is_empty()) => {
+                (report_resubmit, uncorrectable) = (false, Some(e.to_string()))
+            }
             Err(e) => return Err(e),
         }
     }
@@ -924,12 +942,9 @@ async fn retry_in(
         queued.push(JOB_REPORT_WITHDRAW.0);
     }
     let withdrawing = queued.is_empty() && withdrawing;
-    // (Not at a client's word, who may ask again and again: corner 5 would hear each time.)
-    if withdrawing && only.is_none() && by == "operator" {
-        hurry_withdrawal_in(&mut tx, id).await?;
-    }
-    // By the rows themselves, as a withdrawal may have been brought forward, or ended, and nothing queued. (With their
-    // kinds: the index that has finished jobs too begins with them, and without PostgreSQL 16 and 17 read all jobs.)
+    // By the rows themselves, as an attempt may have been brought forward, or a withdrawal ended, and nothing queued.
+    // (With their kinds: the index that has finished jobs too begins with them, and without PostgreSQL 16 and 17 read
+    // all jobs.)
     let mut changed: Vec<String> = sqlx::query_scalar(
         "SELECT kind FROM jobs WHERE ref_id = $1 AND kind = ANY($2) AND xmin = pg_current_xact_id()::xid ORDER BY id",
     )
@@ -948,7 +963,23 @@ async fn retry_in(
     crate::audit::commit(tx, st).await?;
     st.wake.notify_one();
     let needs_c5_confirmation = queued.is_empty() && overdue_needs_confirm;
-    Ok(RetryOutcome { needs_c5_confirmation, withdrawing, uncorrectable, queued })
+    Ok(RetryOutcome { needs_c5_confirmation, withdrawing, uncorrectable, queued, due })
+}
+
+/// Whether the last job of this `kind` about a document ended with the last of its attempts. If not, somebody has
+/// refused it, or the receiver was not to be found.
+async fn ran_out_in(conn: &mut Conn, id: Uuid, kind: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT coalesce((SELECT attempts >= max_attempts FROM (
+             SELECT id, attempts, max_attempts FROM jobs WHERE kind = $1 AND ref_id = $2 AND done_at IS NOT NULL
+             UNION ALL
+             SELECT id, attempts, max_attempts FROM job_history WHERE kind = $1 AND ref_id = $2
+           ) ended ORDER BY id DESC LIMIT 1), false)",
+    )
+    .bind(kind)
+    .bind(id)
+    .fetch_one(conn)
+    .await
 }
 
 /// The type code of a document's report in progress (TDT-006 in the UAE's): the one stored with it (`tdd_kind`), else what
@@ -1139,15 +1170,37 @@ pub(crate) async fn withdrawal_in_hand(conn: &mut Conn, id: Uuid) -> Result<bool
 
 /// Something waits for the end of that job, which waits for the report's: both are due now, unless a worker has them.
 async fn hurry_withdrawal_in(conn: &mut Conn, id: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE jobs SET run_at = now()
-          WHERE id IN (SELECT id FROM jobs WHERE ref_id = $1 AND kind IN ('report', 'report_withdraw') AND done_at IS NULL
-                          AND locked_until IS NULL AND run_at > now() FOR UPDATE SKIP LOCKED)",
-    )
+    hurry_in(conn, id, &[JOB_REPORT.0, JOB_REPORT_WITHDRAW.0]).await.map(|_| ())
+}
+
+/// The jobs whose next attempt the operator can have at once.
+const TRIED_AGAIN: [&str; 6] = [JOB_SEND.0, JOB_CLEAR.0, JOB_REPORT.0, JOB_REPORT_WITHDRAW.0, JOB_IRAS.0, JOB_MLS.0];
+
+/// The jobs of these `kinds` that wait for their next attempt are due now, unless a worker has them. Returns until when
+/// they would have waited.
+///
+/// The attempt is never the last one: nothing is given up because somebody has asked for it. The looks for a buyer who
+/// is not on Peppol begin again, as they count only with some time between them (`jobs::reported_only`). And a status
+/// message that has not been tried goes on waiting for the buyer's word (MLS_GRACE_SECONDS).
+async fn hurry_in(
+    conn: &mut Conn,
+    id: Uuid,
+    kinds: &[&str],
+) -> Result<Vec<(String, time::OffsetDateTime)>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "UPDATE jobs SET run_at = now(), attempts = least(attempts, max_attempts - 2),
+                last_error = CASE WHEN waits_for IS DISTINCT FROM 'registration' THEN last_error END
+           FROM (SELECT id AS waiting, run_at AS until FROM jobs WHERE ref_id = $1 AND kind = ANY($2) AND ",
+        open_job!(),
+        "
+                    AND locked_until IS NULL AND run_at > now() AND (kind <> 'mls' OR attempts + woken > 0)
+                  ORDER BY id FOR UPDATE SKIP LOCKED) w
+          WHERE id = waiting RETURNING kind, until"
+    ))
     .bind(id)
-    .execute(conn)
+    .bind(kinds)
+    .fetch_all(conn)
     .await
-    .map(|_| ())
 }
 
 /// Corner 5's answer to the present report of a document (its row locked), and the SBDH id of the attempt that it is about: one that

@@ -305,7 +305,7 @@ pub async fn status(st: &AppState, json: bool) -> Result<(String, usize), String
 }
 
 /// As `utc!`.
-fn second(at: OffsetDateTime) -> String {
+pub(crate) fn second(at: OffsetDateTime) -> String {
     crate::rfc3339(at.replace_nanosecond(0).unwrap_or(at))
 }
 
@@ -834,8 +834,8 @@ async fn show(st: &AppState, id: Uuid) -> Result<Value, String> {
         shown.retain(|k, _| !["seller_name", "buyer_name", "currency", "amount_due", "due_date"].contains(&k.as_str()));
     }
     shown["client"] = json!({ "id": client, "name": name });
-    // `answer`: what its receiver, or corner 5, said of it in a status message. `refused`: nobody has kept by which
-    // access point, so by the one that was asked last, and not by one that the receiver has left.
+    // `answer`: what its receiver ([`answers`]), or corner 5, said of it in a status message. `refused`: nobody has
+    // kept by which access point, so by the one that was asked last, and not by one that the receiver has left.
     let mut messages: Vec<Value> = sqlx::query_scalar(concat!(
         "SELECT to_jsonb(t) FROM (
            SELECT m.message, m.transmission, coalesce(a.peer_ap, m.peer_ap) AS access_point, m.sbdh_id, coalesce(a.as4_message_id, m.as4_id) AS as4_id, ",
@@ -851,7 +851,7 @@ async fn show(st: &AppState, id: Uuid) -> Result<Value, String> {
         present_transmission!(),
         " AS transmission, peer_ap, sbdh_instance_id AS sbdh_id, as4_message_id AS as4_id,
                           NULL::timestamptz AS dispatched, CASE direction WHEN 'inbound' THEN created_at ELSE sent_at END AS received,
-                          NULL AS answer, NULL::timestamptz AS answered, created_at AS at
+                          NULL AS answer, mls_received_at AS answered, created_at AS at
                      FROM documents d WHERE id = $1
                    UNION ALL
                    SELECT 0, 'earlier document', CASE e.send_no WHEN 0 THEN 'document' ELSE 'document-' || e.send_no END, e.peer_ap, e.instance_id,
@@ -872,6 +872,17 @@ async fn show(st: &AppState, id: Uuid) -> Result<Value, String> {
     .fetch_all(&st.db)
     .await
     .map_err(text)?;
+    // The earlier ones come first: what the access point that the receiver has left has answered is not the next one's.
+    let mut answers = answers(&shown);
+    for m in &mut messages {
+        let its = match m["message"].as_str() {
+            Some("earlier document") => answers.iter().position(|(at, _)| m["answered"] == *at),
+            Some("document") => (!answers.is_empty()).then_some(0),
+            _ => None,
+        };
+        let Some((at, code)) = its.map(|i| answers.remove(i)) else { continue };
+        (m["answered"], m["answer"]) = (json!(at), json!(code));
+    }
     for m in messages.iter_mut().filter(|m| m["as4_id"].is_null()) {
         // What the other side's operator finds in its log, also when it has answered nothing.
         m["as4_id"] = json!(transport::message_id(st, (id, m["transmission"].as_str().unwrap_or_default())));
@@ -895,6 +906,22 @@ async fn show(st: &AppState, id: Uuid) -> Result<Value, String> {
     .map_err(text)?;
     (shown["messages"], shown["jobs"]) = (messages.into(), jobs.into());
     Ok(shown)
+}
+
+/// What the receiver of a document of ours has answered in its status messages, and when, to the second. Only their
+/// events have the code ("MLS AP: …"; those about a report are `fta_…`, or begin otherwise), and of what an access
+/// point of 2.0.1 took the time as well.
+fn answers(document: &Value) -> Vec<(String, String)> {
+    if document["direction"] != pipeline::OUTBOUND {
+        return vec![];
+    }
+    let answer = |e: &Value| {
+        let of_document = matches!(e["event"].as_str()?, "delivered" | "failed" | "note");
+        let code = e["detail"].as_str()?.strip_prefix("MLS ")?.get(..2)?;
+        let at = e["at"].as_str()?.get(..19)?;
+        (of_document && ["AP", "AB", "RE"].contains(&code)).then(|| (format!("{at}Z"), code.to_string()))
+    };
+    document["events"].as_array().into_iter().flatten().filter_map(answer).collect()
 }
 
 fn document_text(d: &Value) -> String {
@@ -1036,20 +1063,31 @@ async fn retry(st: &AppState, mut args: Vec<String>, json: bool, actor: &str) ->
             let why = match &c.left_out {
                 Some(why) => why.clone(),
                 None => match pipeline::retry_only(st, c.id, confirmed, only, actor).await {
-                    Ok(done) if !done.queued.is_empty() => {
-                        queued.push(json!({ "document": c.id, "jobs": done.queued }));
+                    Ok(done) => {
+                        let waited: BTreeMap<_, _> = done.due.iter().map(|(job, at)| (job, second(*at))).collect();
+                        let jobs: Vec<&str> =
+                            done.queued.into_iter().chain(waited.keys().map(|j| j.as_str())).collect();
+                        let nothing = jobs.is_empty();
+                        if !nothing {
+                            let mut goes = json!({ "document": c.id, "jobs": jobs });
+                            if !waited.is_empty() {
+                                goes["waited_until"] = json!(waited);
+                            }
+                            queued.push(goes);
+                        }
+                        // Why the rest of it stays behind.
                         match done.uncorrectable {
+                            _ if done.withdrawing => {
+                                "its report is being taken back: send it again once that is over".into()
+                            }
+                            _ if done.needs_c5_confirmation => {
+                                "its report has no answer from corner 5: --reports-unanswered".into()
+                            }
                             Some(why) => format!("its refused report cannot be corrected: {why}"),
+                            None if nothing => NOT_AGAIN.into(),
                             None => continue,
                         }
                     }
-                    Ok(done) if done.withdrawing => {
-                        "its report is being taken back: send it again once that is over".into()
-                    }
-                    Ok(done) if done.needs_c5_confirmation => {
-                        "its report has no answer from corner 5: --reports-unanswered".into()
-                    }
-                    Ok(_) => NOT_AGAIN.into(),
                     Err(pipeline::RetryError::Db(e)) => {
                         return Err(format!("{e}; {} documents were queued before: repeat the command", queued.len()));
                     }

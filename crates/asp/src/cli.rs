@@ -40,7 +40,7 @@ pub const USAGE: &str = "usage: (and the partner and account commands below; one
   fiscenvo-asp report-preview <YYYY-MM>   (prints that month's Peppol TSR and EUSR without sending them)
   fiscenvo-asp testbed-send <file> [evidence directory] [instance identifier]   (test stage only: sends an envelope of the Peppol Testbed, or a ZIP of them, byte for byte, or a TSR or EUSR in the monthly job's envelope, and keeps the evidence, docs/TESTBED.md)
   fiscenvo-asp service-report <YYYY-MM> [--json]   (that month's service levels: how many messages kept each, and which did not)
-  fiscenvo-asp document-retry <document-id> [--confirm-c5-missing]   (retries a failed send/report/withdraw, resubmits a C5-rejected TDD as TDT-006=R, reconciles a pending receipt, or with --confirm-c5-missing retries an overdue missing-C5-MLS TDD after status reconciliation)
+  fiscenvo-asp document-retry <document-id> [--confirm-c5-missing]   (retries a failed send/report/withdraw, resubmits a C5-rejected TDD as TDT-006=R, reconciles a pending receipt, has what waits for its next attempt tried now, or with --confirm-c5-missing retries an overdue missing-C5-MLS TDD after status reconciliation)
   fiscenvo-asp audit-log client|partner|participant|document|person <id or name> [count]   (who did what, the newest first)
   fiscenvo-asp audit-verify [head]   (whether anybody has touched the audit log; with the head that it printed before, also whether its end is there)
   fiscenvo-asp audit-export <from> <to>   (its entries as lines of JSON; days YYYY-MM-DD, <to> not included)
@@ -263,6 +263,9 @@ pub async fn command(st: &AppState, cmd: &str, args: &[String]) -> Result<(), St
             let id = Uuid::parse_str(id_str).map_err(|_| "document id is a UUID".to_string())?;
             let outcome = crate::pipeline::retry_with(st, id, confirm_c5_missing, actor);
             let outcome = outcome.await.map_err(|e| e.to_string())?;
+            for (job, until) in &outcome.due {
+                println!("{id}: {job} is tried now, it would have waited until {}", ops::second(*until));
+            }
             if outcome.queued.is_empty() {
                 if outcome.needs_c5_confirmation {
                     return Err(
@@ -276,12 +279,15 @@ pub async fn command(st: &AppState, cmd: &str, args: &[String]) -> Result<(), St
                             .into(),
                     );
                 }
-                return Err(
-                    "nothing to retry: the document has no failed sending (before delivery), failed or C5-rejected Tax Data Document (TDT-006=R), failed/rejected Withdraw TDD (TDT-006=W) or unsent status message (MLS), or its job is still running (or its company in Singapore has left, or is exempt now, and IRAS would not get it)"
-                        .into(),
-                );
+                if outcome.due.is_empty() {
+                    return Err(
+                        "nothing to retry: the document has no failed sending (before delivery), failed or C5-rejected Tax Data Document (TDT-006=R), failed/rejected Withdraw TDD (TDT-006=W) or unsent status message (MLS), and nothing of it waits for a later attempt; or it is being tried, or about to be (or its company in Singapore has left, or is exempt now, and IRAS would not get it)"
+                            .into(),
+                    );
+                }
+            } else {
+                println!("{id}: {} queued again", outcome.queued.join(" and "));
             }
-            println!("{id}: {} queued again", outcome.queued.join(" and "));
             if let Some(why) = outcome.uncorrectable {
                 println!("{id}: its report, which corner 5 has refused, cannot be corrected: {why}");
             }
