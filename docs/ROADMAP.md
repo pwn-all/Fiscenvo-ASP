@@ -51,14 +51,9 @@ Response, Advanced Ordering, Order Balance).
 
 ## Next releases
 
-2.1 has what Peppol and the tax authorities ask of an accredited provider ([RELEASES.md](RELEASES.md)). No country is added before the
-next one is out.
-
-| Release | Content |
-| ------- | ------- |
-| 2.2: connecting software | The JSON document for BIS Billing 3.0, then XRechnung and NLCIUS; names and amounts in the list of documents. Errors in plain words with their place, warnings, and a check against rules that are not mandatory yet. Why a document failed, as a code, and its repair by the client |
-
-These wait for somebody who needs them, or for a text that is not published:
+2.1 has what Peppol and the tax authorities ask of an accredited provider, 2.2 what somebody needs who connects software
+([RELEASES.md](RELEASES.md)). No further release is scheduled: these wait for somebody who needs them, or for a text that is not
+published.
 
 | What | Begins with |
 | ---- | ----------- |

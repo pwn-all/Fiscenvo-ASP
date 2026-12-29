@@ -22,4 +22,4 @@ resources:
 images:
   - name: fiscenvo-asp
     newName: registry.example.ae/fiscenvo-asp   # your registry
-    newTag: "2.1.0"
+    newTag: "2.2.0"

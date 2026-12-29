@@ -15,7 +15,7 @@ service binaries in `/usr/local/bin/`, `LICENSE` and `THIRD-PARTY-LICENSES` in `
 
 | Tag | Updated for |
 | --- | ----------- |
-| `ghcr.io/pwn-all/fiscenvo-asp:<version>` (e.g. `2.1.0`) | Every release and pre-release |
+| `ghcr.io/pwn-all/fiscenvo-asp:<version>` (e.g. `2.2.0`) | Every release and pre-release |
 | `ghcr.io/pwn-all/fiscenvo-asp:latest` | Highest stable release only (never pre-releases or older patch lines) |
 
 ### Linux archives
@@ -54,7 +54,7 @@ before publishing.
 Download the archive, `SHA256SUMS` and `SHA256SUMS.sigstore.json` into an empty directory, then:
 
 ```sh
-V=v2.1.0
+V=v2.2.0
 
 # 1. Verify that SHA256SUMS was signed by the release workflow for this tag.
 cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
@@ -70,7 +70,7 @@ Both commands must succeed (`Verified OK` and `OK` for the archive).
 ### Container image
 
 ```sh
-V=v2.1.0
+V=v2.2.0
 
 cosign verify "ghcr.io/pwn-all/fiscenvo-asp:${V#v}" \
   --certificate-identity "https://github.com/pwn-all/Fiscenvo-ASP/.github/workflows/release.yml@refs/tags/$V" \
@@ -89,7 +89,7 @@ SLSA provenance) says from which commit and in which run of the workflow each fi
 GitHub's [`gh`](https://cli.github.com), signed in to any account:
 
 ```sh
-V=v2.1.0
+V=v2.2.0
 ID="https://github.com/pwn-all/Fiscenvo-ASP/.github/workflows/release.yml@refs/tags/$V"
 
 gh attestation verify "fiscenvo-asp-${V#v}-linux-x86_64.tar.gz" --repo pwn-all/Fiscenvo-ASP --cert-identity "$ID"
@@ -105,7 +105,7 @@ Each command must exit 0. With `--format json --jq '.[0].verificationResult.sign
   `0.1.0-rc.1`).
 - `[workspace.package].version` in [`Cargo.toml`](../Cargo.toml) is the single source of truth; every crate
   inherits it via `version.workspace = true`, and every binary prints it on `--version`.
-- Release tags are `v<version>` (for example `v2.1.0`). The release workflow refuses to publish if the tag
+- Release tags are `v<version>` (for example `v2.2.0`). The release workflow refuses to publish if the tag
   does not match `Cargo.toml`, if this file has no matching section under **Release notes**, if `ci.yml` has not passed
   for the tag's commit within an hour, or if the tag was moved or deleted meanwhile.
 - Pre-releases (versions containing `-`) are marked as GitHub Pre-releases and publish only the versioned image
@@ -121,6 +121,65 @@ Each command must exit 0. With `--format json --jq '.[0].verificationResult.sign
 - Any `/v1` API change is recorded in [`openapi.yaml`](openapi.yaml) and the release notes below.
 
 ## Release notes
+
+### 2.2.0
+
+For whoever connects software: invoices to Europe as JSON, errors that say what to write instead, and failed documents that their
+sender repairs without the operator.
+
+Upgrading from 2.1.0:
+
+1. There is nothing to configure. Run `migrate` (migrations `0058` and `0059`; not through PgBouncer), then roll **every `asp-worker`**, and
+   only then `asp-ap`, `asp-smp` and `asp-api`: a worker of 2.1 sends a document again under the message id that the receiver's access
+   point has refused before, and it may be refused once more.
+2. Tell your clients what is under "For clients" below, before `asp-api` runs this release.
+
+What is new:
+
+- **Invoices to Europe as JSON.** Invoices and credit notes in Peppol BIS Billing 3.0 (also self-billed), XRechnung and NLCIUS can be sent as
+  JSON: name one of them in `specification`. We calculate the amounts, write the UBL and check it by the official rules. Without
+  `specification` a JSON document is PINT AE, as before. An error names the JSON field where the rule is about one, and what XRechnung
+  requires is said in English at the field, all of it at once ([JSON-INVOICES.md](JSON-INVOICES.md)).
+- **Errors say what to write instead, and where.** `xpath` and `line` lead to the element in your UBL. For PINT AE each of the 294 rules says
+  in plain words what it wants, with the element, its IBT or BTAE number and a `link` to the rule's official page.
+- **Warnings, weeks ahead.** The answers of `POST /v1/documents` and `POST /v1/validate` have `warnings`, which refuse nothing: what the official
+  rules only advise and, with the day in `mandatory_from`, what their next release will refuse in a document that passes today (Peppol
+  BIS Billing 3.1.0 from 22 February 2027, the PINT releases from 8 March 2027). `POST /v1/validate?on=YYYY-MM-DD` checks by the rules of
+  that day, so that a test suite can be green before it.
+- **Who, and how much.** The list of documents, each document and the webhook `document.received` say who the seller and the buyer are, the
+  currency, the amount due and the due date, for every specification, sent and received.
+- **Why a document has failed.** `failure`, in `GET /v1/documents/{id}`, in the list and in the webhooks, has a code, a sentence, the
+  receiver's or the tax authority's own reasons, and what helps: send it again, correct it under the same number, a credit note, or your
+  service provider ([API.md](API.md#why-a-document-has-failed)). `document-show` prints it too.
+- **Sent again by its client.** `POST /v1/documents/{id}/retry` sends a document again that could not be delivered, or whose report could not, up
+  to five times an hour, with an entry in the audit log. In the sandbox a buyer `0235:1999999905` shows it.
+- **What was refused each time goes as a new message** when it is sent again, by the client or with `document-retry`: an access point that
+  has refused a message with a signed error refuses its repeat for ever. After an attempt without an answer it stays the same message, so
+  that nobody books it twice.
+- An access point that the receiver has left can still confirm a document that went there. A report that never reached the tax authority is
+  not sent any more once its document was cancelled or refused. A cancellation no longer gets `503` because a worker was just ending the
+  withdrawal.
+
+For clients:
+
+- New fields in answers and webhooks: `warnings`, a list that is mostly empty, and `failure`, `seller_name`, `buyer_name`, `currency`,
+  `amount_due` and `due_date`, which are `null` where there is nothing to say (the names and amounts also for documents that were stored
+  before, or refused). A client that refuses fields that it does not know has to be generated again. One that is generated again
+  expects them: use it when every `asp-api` runs this release.
+- The texts of errors are new, the rule ids are not. An error of an official rule in a JSON document can come without `path`.
+- A JSON document of a specification that the service does not exchange is refused at `specification` (`422 invalid_document`), and nothing
+  is stored; it was stored as `rejected`.
+- JSON, PINT AE too: a rate that you state in `totals.vat_breakdown` has to be ours, and each group may be there once. A wrong rate for
+  `AE`, `E` and the like was taken without a word.
+- A receiver whose entry on Peppol names no SMP that can be used is `422 receiver_unreachable`, and no longer `receiver_not_on_peppol`.
+
+For operators: until the next releases of the rules are in force (22 February and 8 March 2027), checking a submitted document by its
+official rules takes about twice the processor time, 1 to 3 ms more for an ordinary invoice. `?on=` and the warnings about the next release
+are not there where you have set `VALIDATOR_URL`.
+
+Known: the releases of the official rules that are in force from 22 February 2027 (BIS Billing 3.1.0, NLCIUS 2.0.3.14) refuse Greek VAT
+numbers with their prefix `EL`. CEN has mended that on 20 December 2026 (issue 532); the archives that this service carries follow when a
+release has it.
 
 ### 2.1.0
 

@@ -97,8 +97,8 @@ authorities themselves. What the operator has to obtain in each country, and wha
   (Malaysia) validates before the delivery, IRAS (Singapore) gets each sale after it, for companies that are not exempt.
   [Life cycle](docs/ARCHITECTURE.md#document-life-cycle)
 - **Client API with an OpenAPI 3.1 reference.** Scoped keys, idempotent submissions, statuses and events, inbound
-  documents, an NDJSON archive export; tests keep the reference equal to the code. [API.md](docs/API.md) ·
-  [openapi.yaml](docs/openapi.yaml)
+  documents, an NDJSON archive export; tests keep the reference equal to the code. A document that failed says why and
+  what helps, and its sender sends it again. [API.md](docs/API.md) · [openapi.yaml](docs/openapi.yaml)
 - **Signed webhooks.** HMAC-SHA256 with a replay window, retried for a day and a half, with a delivery history.
   [Webhooks](docs/API.md#webhooks)
 - **JSON invoices.** Software without a UBL writer sends JSON; the service calculates the totals, writes the UBL (PINT AE,
