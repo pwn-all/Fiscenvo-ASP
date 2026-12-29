@@ -395,6 +395,8 @@ enum Reply {
     Receipt,
     /// A signed ebMS error about our message.
     Signed(EbmsError),
+    /// The same as the only part of a MIME message, as the profile allows.
+    InMime(EbmsError),
     /// An unsigned ebMS error (from something in front of the receiver, or a receiver that does not sign).
     Unsigned(EbmsError),
 }
@@ -404,6 +406,7 @@ enum Reply {
 async fn refuse(State(r): State<Refuser>, headers: HeaderMap, body: Bytes) -> axum::response::Response {
     let ct = headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let next = r.script.lock().unwrap().pop_front();
+    let in_mime = matches!(next, Some(Reply::InMime(_)));
     let (e, signed) = match next {
         Some(Reply::Gateway) => {
             return (axum::http::StatusCode::BAD_GATEWAY, "upstream timed out").into_response();
@@ -418,7 +421,7 @@ async fn refuse(State(r): State<Refuser>, headers: HeaderMap, body: Bytes) -> ax
             .unwrap();
             return ([("content-type", as4::SOAP_CT)], xml).into_response();
         }
-        Some(Reply::Signed(e)) => (e, true),
+        Some(Reply::Signed(e) | Reply::InMime(e)) => (e, true),
         Some(Reply::Unsigned(e)) => (e, false),
         None => (r.answer.lock().unwrap().clone(), true),
     };
@@ -433,6 +436,11 @@ async fn refuse(State(r): State<Refuser>, headers: HeaderMap, body: Bytes) -> ax
     })
     .await
     .unwrap();
+    if in_mime {
+        let part = peppol::mime::Part { content_type: as4::SOAP_CT.into(), content_id: None, body: xml.into_bytes() };
+        let (ct, body) = peppol::mime::build(&[part]);
+        return ([("content-type", ct)], body).into_response();
+    }
     ([("content-type", as4::SOAP_CT)], xml).into_response()
 }
 
@@ -551,6 +559,7 @@ async fn rw30_signed_ebms_errors_from_a_receiver_are_final_only_when_resending_c
     let refused = || Reply::Signed(EbmsError::other("backend failure"));
     for (n, (script, expected)) in [
         (vec![Reply::Gateway, dup()], "sent"),
+        (vec![Reply::Gateway, Reply::InMime(duplicate_notice())], "sent"),
         (vec![refused(), dup()], "failed"),
         (vec![refused(), Reply::Gateway, dup()], "failed"),
         (vec![Reply::Gateway, Reply::Unsigned(EbmsError::other("proxy error")), dup()], "sent"),
@@ -567,6 +576,12 @@ async fn rw30_signed_ebms_errors_from_a_receiver_are_final_only_when_resending_c
         assert_eq!(v["state"], expected, "RW-31 case {n}: {v}");
         let last = v["events"].as_array().unwrap().last().unwrap()["detail"].as_str().unwrap_or("").to_string();
         assert!(last.contains("EBMS:4001"), "RW-31: the reason names the duplicate notice: {last}");
+        if expected == "sent" {
+            // The SOAP message itself, whatever it came in: a client reads it as XML.
+            let evidence = env.get(&a, &format!("/v1/documents/{id}/evidence")).await.1;
+            let evidence = evidence.as_str().unwrap();
+            assert!(peppol::xml::Document::parse(evidence).is_ok() && evidence.contains("EBMS:4001"), "{evidence}");
+        }
     }
     let _ = Duration::ZERO;
 }

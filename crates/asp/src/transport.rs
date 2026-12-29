@@ -835,8 +835,8 @@ where
     }
     let receiver_cert = ep.cert.clone();
     let meta_id = sent.message_id.clone();
-    let (read, body) =
-        tokio::task::spawn_blocking(move || (as4::read_response(&ct, &body, &sent, &receiver_cert), body))
+    let (read, ct, body) =
+        tokio::task::spawn_blocking(move || (as4::read_response(&ct, &body, &sent, &receiver_cert), ct, body))
             .await
             .map_err(|e| PostError::Send(SendError::Transient(e.to_string())))?;
     // A signed refusal: the receiver registered this MessageId without keeping the message, so a later EBMS:4001 about it
@@ -873,7 +873,8 @@ where
             crate::jobs::answers(st, &who).await;
             Err(PostError::Send(SendError::Duplicate(Box::new(Delivered {
                 message_id: meta_id,
-                receipt: String::from_utf8_lossy(&body).into_owned(),
+                // (Without the MIME message that it may have come in.)
+                receipt: as4::soap(&ct, &body).unwrap_or_default(),
                 peer,
                 duplicate: true,
                 accepted_at: None,
