@@ -659,13 +659,13 @@ async fn an_answer_counts_from_the_first_transmission_until_the_operator_sends_a
     env.until("answered without a receipt", async || env.count(&answered).await == 1).await;
     let inbound = "SELECT count(*) FROM documents WHERE direction = 'inbound'";
     env.until("received without a receipt", async || env.count(inbound).await == 1).await;
-    // Ten and a quarter minutes ago, the answer of corner 5 aside.
+    // Ten and a quarter minutes ago, the answer of corner 5 aside. (The jobs first, as whoever works on them locks them.)
     let earlier = "- interval '10 minutes 15 seconds'";
     exec(
         &f.direct,
         &format!(
-            "UPDATE documents SET created_at = created_at {earlier};
-             UPDATE jobs SET created_at = created_at {earlier};
+            "UPDATE jobs SET created_at = created_at {earlier};
+             UPDATE documents SET created_at = created_at {earlier};
              UPDATE documents SET as4_timestamp = as4_timestamp {earlier} WHERE id = '{id}';
              UPDATE tdd_attempts SET as4_timestamp = as4_timestamp {earlier} WHERE {of_it}"
         ),
