@@ -633,7 +633,28 @@ async fn untold(st: &AppState) -> Result<Vec<Value>, String> {
     .map_err(text)
 }
 
-/// Participants on their way in or out, those that nobody finds, and those that the Peppol Directory has wrong.
+/// Registered participants for whom our SMP names no document type (`ap::served`), as this service exchanges none of
+/// their specifications. A row for each of these, with one participant as an example. (Not those of a national SMP.)
+async fn unserved(st: &AppState) -> Result<Vec<Value>, String> {
+    sqlx::query_scalar(
+        "SELECT to_jsonb(t) FROM (
+           SELECT (array_agg(id ORDER BY value))[1] AS participant, min(value) AS identifier, 'registered' AS status,
+                  specifications, count(*) AS participants,
+                  count(*) || ' registered for ' || array_to_string(specifications, ', ')
+                      || ', not in PEPPOL_SPECIFICATIONS: our SMP publishes nothing for them' AS detail
+             FROM participants
+            WHERE status = 'registered' AND NOT specifications && $1 AND NOT split_part(value, ':', 1) = ANY($2)
+            GROUP BY specifications ORDER BY participants DESC, specifications) t",
+    )
+    .bind(st.cfg.specifications.iter().map(|s| s.name).collect::<Vec<_>>())
+    .bind(&national_smp::SCHEMES[..])
+    .fetch_all(&st.db)
+    .await
+    .map_err(text)
+}
+
+/// Participants on their way in or out, those that nobody finds or for whom nothing is published, and those that the
+/// Peppol Directory has wrong.
 async fn on_the_move(st: &AppState) -> Result<Part, String> {
     let mut counts = BTreeMap::<&str, usize>::new();
     let mut rows = vec![];
@@ -663,6 +684,12 @@ async fn on_the_move(st: &AppState) -> Result<Part, String> {
         counts.insert("not in the SML's DNS", unpublished.len());
     }
     rows.extend(unpublished);
+    let unserved = unserved(st).await?;
+    if !unserved.is_empty() {
+        let n = count(&unserved, "participants") as usize;
+        counts.insert("for whom nothing is published (PEPPOL_SPECIFICATIONS)", n);
+    }
+    rows.extend(unserved);
     let untold = untold(st).await?;
     if !untold.is_empty() {
         counts.insert("of whom the Peppol Directory has to hear (directory-retry)", untold.len());

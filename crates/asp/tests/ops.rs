@@ -1112,6 +1112,41 @@ async fn status_names_participants_whose_registration_does_not_get_on() {
     assert_eq!(status(&w.env.st).await.1, ["participants"]);
 }
 
+/// A specification is not in the settings any more, perhaps by mistake: its participants stay registered, and nobody can
+/// send them anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_names_participants_for_whom_nothing_is_published() {
+    let w = need_db!(world("ops_unserved").await);
+    let norwegian = w.env.registered(w.client, "0192:900000111").await;
+    // Not these: one that can still be found, those of a national SMP, those that are not registered, a sandbox account.
+    for value in ["0192:900000222", "0192:900000333", "0192:900000444", "0192:900000555", "0245:2020317068"] {
+        w.env.registered(w.client, value).await;
+    }
+    exec(
+        &w.env,
+        "UPDATE participants SET specifications = '{bis-billing-3}' WHERE value NOT LIKE '0235:%';
+         UPDATE participants SET specifications = '{bis-billing-3,pint-ae}' WHERE value = '0192:900000333';
+         UPDATE participants SET status = 'unverified' WHERE value = '0192:900000444';
+         UPDATE participants SET status = 'sandbox' WHERE value = '0192:900000555'",
+    )
+    .await;
+    let (all, needs) = status(&w.env.st).await;
+    let part = &all["participants"];
+    assert_eq!(needs, ["participants"], "{all:#}");
+    assert_eq!(part["says"], "Participants: 2 for whom nothing is published (PEPPOL_SPECIFICATIONS)");
+    let row = &part["rows"][0];
+    assert_eq!((part["rows"].as_array().unwrap().len(), &row["participants"]), (1, &json!(2)), "{part:#}");
+    assert_eq!((&row["participant"], &row["identifier"]), (&json!(norwegian), &json!("0192:900000111")), "{row}");
+    assert_eq!(row["specifications"], json!(["bis-billing-3"]));
+    let (text, _) = ops::status(&w.env.st, false).await.unwrap();
+    assert!(text.contains("  2 registered for bis-billing-3, not in PEPPOL_SPECIFICATIONS: our SMP pub"), "{text}");
+    // It is exchanged again.
+    let mut cfg = (*w.env.st.cfg).clone();
+    cfg.specifications = fiscenvo_asp::spec::parse_list(["pint-ae", "bis-billing-3"].into_iter()).unwrap();
+    let (all, needs) = status(&AppState { cfg: cfg.into(), ..w.env.st.clone() }).await;
+    assert!(needs.is_empty(), "{all:#}");
+}
+
 /// docs/OPERATIONS.md, "A monthly Peppol report not sent".
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_monthly_report_that_openpeppol_has_refused_goes_again_when_it_is_settled() {

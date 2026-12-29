@@ -261,11 +261,20 @@ async fn those_from_before_stay_on_the_network_and_are_on_the_operators_list_unt
     let refused = said(&env, "participant-checked", &[id, "--against", "EmaraTax"]).await.unwrap_err();
     assert!(refused.contains(&format!("lacks {EVERY_ITEM}:")), "{refused}");
     let (code, p) = change(&env, &key, id, complete()).await;
-    assert_eq!((code, time(&p["end_user_status"]["check_due"]).date().to_string()), (200, deadline), "{p}");
+    let day_of_the_check = time(&p["end_user_status"]["check_due"]).date().to_string();
+    assert_eq!((code, &day_of_the_check), (200, &deadline), "{p}");
     assert_eq!(gauges(&env).await, (1, 0));
+    // An authority may ask before that day: nobody has checked it yet, and only the operator's list says so.
+    let listed = async || {
+        let due = said(&env, "end-users-due", &[]).await.unwrap();
+        due.lines().find(|l| l.starts_with(id)).map(str::to_string)
+    };
+    let unchecked = format!("\tcheck due {deadline}T00:00:00Z, never checked\trecord complete");
+    assert!(listed().await.is_some_and(|line| line.ends_with(&unchecked)), "{:?}", listed().await);
     let e = said(&env, "participant-checked", &[id]).await.unwrap_err();
     assert!(e.contains("--against"), "{e}");
     said(&env, "participant-checked", &[id, "--against", "EmaraTax", "--record", "1"]).await.unwrap();
+    assert_eq!(listed().await, None);
     // Another deadline moves only those whom nobody has checked; the day has come.
     assert!(said(&env, "end-users-deadline", &[&day(0)]).await.unwrap().starts_with("1 participants"));
     assert_eq!(gauges(&env).await, (1, 1));

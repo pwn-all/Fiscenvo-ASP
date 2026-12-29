@@ -20,7 +20,7 @@ pub const USAGE: &str = "usage: (and the partner and account commands below; one
   fiscenvo-asp migrate           (applies the database migrations; run once per release, before the services)
   fiscenvo-asp participant-verify <participant-id> --against <register or document> --record <n>   (after checking that the client is who its record says, as end-user-evidence prints it with its number; registers it in the SML)
   fiscenvo-asp participant-checked <participant-id> --against <register or document> --record <n>   (its record again: every year, and after a change)
-  fiscenvo-asp end-users-due     (whose record is incomplete, or due for a check within 30 days)
+  fiscenvo-asp end-users-due     (whose record is incomplete, whom nobody has checked yet, and who is due for a check within 30 days)
   fiscenvo-asp end-users-deadline <YYYY-MM-DD>   (by when those are checked whom nobody has checked yet)
   fiscenvo-asp end-user-set <participant-id> <file.json>   (completes or changes its record: `end_user` of docs/API.md)
   fiscenvo-asp end-user-evidence <participant-id>   (the record and its history, for you to check and for an authority)

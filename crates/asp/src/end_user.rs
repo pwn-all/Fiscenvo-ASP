@@ -552,11 +552,12 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String], actor: &str) -> Resu
         }
         ("end-user-evidence", [participant]) => evidence(&mut tx, st, id(participant)?).await?,
         ("end-users-due", []) => {
-            let rows: Vec<(Uuid, String, String, Uuid, String, String, Option<OffsetDateTime>, Vec<String>)> =
+            let rows: Vec<(Uuid, String, String, Uuid, String, String, Option<OffsetDateTime>, bool, Vec<String>)> =
                 sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                    "SELECT p.id, p.value, p.name, c.id, c.name, p.status, p.check_due, p.end_user_items
+                    "SELECT p.id, p.value, p.name, c.id, c.name, p.status, p.check_due, p.checked_at IS NULL,
+                            p.end_user_items
                        FROM participants p JOIN clients c ON c.id = p.client_id
-                      WHERE {TAKEN_ON} AND (NOT p.end_user_items @> $1
+                      WHERE {TAKEN_ON} AND (NOT p.end_user_items @> $1 OR p.checked_at IS NULL
                                             OR coalesce(p.check_due < now() + interval '30 days', true))
                       ORDER BY p.check_due NULLS FIRST, p.value"
                 )))
@@ -565,8 +566,9 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String], actor: &str) -> Resu
                 .await
                 .map_err(e)?;
             rows.iter()
-                .map(|(id, value, name, client, client_name, status, due, items)| {
-                    let due = due.map_or("now, never checked".into(), crate::rfc3339);
+                .map(|(id, value, name, client, client_name, status, due, unchecked, items)| {
+                    let due =
+                        due.map_or("now".into(), crate::rfc3339) + if *unchecked { ", never checked" } else { "" };
                     let lacks = lacks(None, items);
                     format!(
                         "{id}\t{value}\t{name}\tclient {client} ({client_name})\t{status}\tcheck due {due}\t{lacks}"
