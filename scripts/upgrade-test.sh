@@ -5,8 +5,8 @@
 #   scripts/upgrade-test.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
-VERSION=2.1.0
-SHA256=9c5cdf4039cc42f0d7aa07072cb8fe6f00543504d190b7646da0640f0a40e4b5
+VERSION=2.2.0
+SHA256=02d3c8d9710c79188d4cf5c0ae82257ddac50faf7c58549e6fed129e05189765
 NAME="fiscenvo-asp-$VERSION-linux-x86_64"
 DIR=.cache/releases
 if [ ! -x "$DIR/$NAME/fiscenvo-asp" ]; then
