@@ -40,8 +40,8 @@ round. Newer workers know what older nodes write, not the other way round.
 
 **What others see:** nothing on Kubernetes, or where a load balancer has a second replica and looks at `/readyz`. On one host
 the web server in front answers `502` while a process is replaced: for 0.5 to 4 s with separate services or Compose, for a
-second or less with one process for everything (one of a release before 2.2.1 first ends its last job, up to a minute). Clients
-[repeat](API.md#retrying-safely), and so do other access points. A worker finishes what it has in hand, a large document in up
+second or less with one process for everything (longer while it still takes a large upload; and one of a release before 2.2.1 first
+ends its last job, up to a minute). Clients [repeat](API.md#retrying-safely), and so do other access points. A worker finishes what it has in hand, a large document in up
 to a minute; nothing else is sent meanwhile.
 
 **Each block is one chain,** for `bash`: it waits after each step until the new process is ready, what fails ends it, and what
@@ -238,8 +238,9 @@ UPDATE jobs SET run_at = now() + interval '1 year', waits_for = NULL, done_at = 
 * **It gets the limits that it had**, as it does not bound what many large documents take at once: take [the
   five](#what-peppol-asks-for) out of your own settings first (on hosts `asp.env`, `ap.env` and `smp.env`). Its Compose file and
   its manifests have none.
-* **On Kubernetes, at the first stop** and in another shell: what waits still has to pass the Ingress, and the operator's
-  commands need the Internet, which the manifests of 2.0.1 do not give them. (Every later `apply` takes both back.)
+* **On Kubernetes, at the first stop** and in another shell: what waits still has to pass the Ingress (where your overlay is for
+  [another controller](#another-ingress-controller) it has that limit already), and the operator's commands need the Internet,
+  which the manifests of 2.0.1 do not give them. (Every later `apply` takes both back.)
 
   ```sh
   kubectl -n fiscenvo-asp annotate ingress asp --overwrite nginx.ingress.kubernetes.io/proxy-body-size=201m
@@ -289,7 +290,8 @@ participant outside the sandbox, or while a `report` or `report_withdraw` job of
 `bis-billing-3` with `SK_C5_PARTICIPANT`, once there was an Omani or a Slovak participant):
 
 1. `participant-tax-id <id> exempt` for those whose sales go to MyInvois or IRAS, once their documents are through.
-2. Take it out of `asp-api` and of your operator's commands, and wait until the old `asp-api` processes are gone.
+2. Take it out of `asp-api` and of your operator's commands, and wait until the old `asp-api` processes are gone. (`status` says from
+   now on that nothing is published for its participants. That is so only after step 4.)
 3. Wait until no participant is `pending`, and none of its documents is still to be sent (`SELECT count(*) FROM jobs j JOIN
    documents d ON d.id = j.ref_id WHERE j.done_at IS NULL AND j.kind IN ('clear', 'send', 'iras') AND d.doctype LIKE ANY
    ('{%<its CustomizationID>%,%<its self-billing one>%}')`). One that failed can still be sent later: it was accepted.
@@ -382,10 +384,7 @@ of each address:
 * Caddy with `request_buffers 201MiB` in `reverse_proxy`; before 2.6.4 (Debian 13 has 2.6.2) with `buffer_requests` and
   `max_buffer_size 201MiB` in its place.
 * ingress-nginx, for which `deploy/k8s/ingress.yaml` is made, also needs `client-body-timeout: "120"` in the controller's ConfigMap (it
-  has 60). It has been [retired](https://github.com/kubernetes/ingress-nginx) since March 2026: no release will mend a hole in it any
-  more. Where you choose a controller now, take another one; it takes no notice of these annotations, so give it all of the above its
-  own way.
-<!-- Here: the controller that was tried in the place of ingress-nginx, with its overlay. -->
+  has 60). It is retired: [another controller](#another-ingress-controller).
 
 ## docker compose: the `cluster` profile
 
@@ -437,8 +436,8 @@ docker compose run --rm prod-cli status   # with the same three variables
 
 * **A value with a `$`** (a password in `DATABASE_URL`) stands in single quotes in these files: Compose takes what follows the `$`
   for the name of a variable, and leaves it out. (systemd takes it as it is.)
-* **`up` does not come to an end?** It waits for `prod-migrate`, also while that fails again and again: `docker compose --profile
-  prod logs prod-migrate` says why.
+* **`service "prod-migrate" didn't complete successfully`,** after two minutes, in which it was tried again: `docker compose
+  --profile prod logs prod-migrate` says why.
 * **Ports:** `127.0.0.1:8080` (client API), `8081` (AS4) and `8082` (SMP), or `ASP_PROD_API_PORT`, `ASP_PROD_AP_PORT` and
   `ASP_PROD_SMP_PORT`. (Compose files up to 2.2.0 do not know these: `ports: !override ["127.0.0.1:18080:8080"]` for each
   service in the override file does it there, and here too.)
@@ -471,8 +470,8 @@ docker compose run --rm prod-cli status   # with the same three variables
   Secret files are mounted `root:65532` mode `0440` (`fsGroup` and `defaultMode`): production refuses a key
   every user can read, and Kubernetes' default (`0644`) is that. No `replicas` in the Deployments: the
   autoscalers own them;
-* Services, an Ingress for the class `nginx`, that of ingress-nginx, which is retired ([what another controller has to
-  do](#what-peppol-asks-for)). TLS ends there: a public CA, TLS 1.2+, short header timeouts. The AS4 host (`/as4`, and
+* Services, an Ingress for the class `nginx`, that of ingress-nginx, which is retired ([another
+  controller](#another-ingress-controller)). TLS ends there: a public CA, TLS 1.2+, short header timeouts. The AS4 host (`/as4`, and
   `/edelivery/as4` for eDelivery partners) must allow bodies of 2 × `MAX_DOCUMENT_BYTES` + 1 MiB; proxy timeouts 310 s, above
   `REQUEST_TIMEOUT_SECS`. Behind it every connection comes from the ingress pods, so `MAX_CONNECTIONS_PER_IP` is raised to 4096;
 * PodDisruptionBudgets (`minAvailable: 1`);
@@ -542,12 +541,120 @@ patches:
 after the `apply`, in the order that the change asks for ([a specification](#specifications-and-tax-authorities-on-off-and-back), for
 example), otherwise `k rollout restart deployment/asp-{worker,ap,smp,api}`.
 
-**An object store in the cluster** has to speak https in production, with a certificate that the image trusts.
-<!-- Here: MinIO with the certificate of a CA of your own (SSL_CERT_FILE), as it was tried. -->
+**An object store with a certificate of your own CA** (production wants https): the image has the public CAs, so put your CA's
+certificate (not its key) beside the overlay as `own-ca.pem`, and add
+
+```yaml
+resources:
+  - to-minio.yaml                                # the policy above, where the store is in the cluster
+configMapGenerator:
+  - name: own-ca
+    files: [own-ca.pem]
+patches:
+  - patch: |-
+      apiVersion: v1
+      kind: ConfigMap
+      metadata: { name: asp-config }
+      data:
+        S3_ENDPOINT: "https://minio.minio:9000"
+        SSL_CERT_DIR: "/etc/ssl/certs:/run/secrets/asp/own-ca"    # the public CAs, and yours
+  - target: { kind: Deployment|Job }
+    patch: |-
+      - { op: add, path: /spec/template/spec/volumes/-, value: { name: own-ca, configMap: { name: own-ca } } }
+      - op: add
+        path: /spec/template/spec/containers/0/volumeMounts/-
+        value: { name: own-ca, mountPath: /run/secrets/asp/own-ca, readOnly: true }
+  - target: { kind: CronJob }
+    patch: |-
+      - { op: add, path: /spec/jobTemplate/spec/template/spec/volumes/-, value: { name: own-ca, configMap: { name: own-ca } } }
+      - op: add
+        path: /spec/jobTemplate/spec/template/spec/containers/0/volumeMounts/-
+        value: { name: own-ca, mountPath: /run/secrets/asp/own-ca, readOnly: true }
+```
+
+A changed file replaces the pods by itself (delete the Job `asp-migrate` before each `apply`, as for an upgrade). To change the CA, have
+the old and the new certificate in the file first, then give the store its new one. While the CA is missing new pods do not become
+ready, and the old ones go on. **Nothing warns you before the store's own certificate expires:** that shows when a pod starts or needs a
+new connection. All outgoing connections trust this CA then, not only those to the store.
 
 The manifests are validated with kubeconform (Kubernetes 1.31 schemas, strict) and on a kind cluster (Kubernetes
 1.37: a server-side dry run of every object, and `asp-ap` started with `PEPPOL_STAGE=production` and real Secret
 volumes; without `fsGroup` and `defaultMode` Kubernetes mounts them `0644` and the service refuses the key).
+
+### Another ingress controller
+
+[ingress-nginx](https://github.com/kubernetes/ingress-nginx) was retired in March 2026: no release will mend a hole in it any more. Do
+not begin with it, and leave it when you can. What stands there instead takes no notice of its annotations, and has to do [what Peppol
+asks for](#what-peppol-asks-for) its own way: take a whole request, of up to 201 MiB, before it passes it on; wait 120 s for a sender who
+pauses, and 310 s for the service's answer; limit the requests that one address has open at a time (the services see only the
+controller's address, and believe no header about the client's); offer TLS 1.2 or later, and speak HTTP/1.1 to the services.
+
+[F5's NGINX Ingress Controller](https://github.com/nginx/kubernetes-ingress), the open source edition, does all of it from release 5.8 on (its
+LTS releases lack the limit). It was tried with 5.8.2 on Kubernetes 1.37 like this, `nginx-ingress.values.yaml`:
+
+```yaml
+controller:
+  replicaCount: 2
+  ingressClass:
+    name: nginx-f5                                  # its default, `nginx`, is the class of ingress-nginx, too
+  config:
+    entries:
+      http-snippets: client_body_timeout 120s;      # its patience with a sender who pauses; nginx has 60
+      ssl-ciphers: ECDHE+AESGCM:ECDHE+CHACHA20      # for TLS 1.2 only those with forward secrecy
+  lifecycle:
+    preStop: { sleep: { seconds: 15 } }             # a pod that has to go answers until nobody asks it any more,
+  terminationGracePeriodSeconds: 345                # and finishes what it has begun
+  telemetryReporting:
+    enable: false                                   # it reports to F5 once a day otherwise
+```
+
+```sh
+helm install nginx-ingress oci://ghcr.io/nginx/charts/nginx-ingress --version 2.9.2 \
+  --namespace nginx-ingress --create-namespace --values nginx-ingress.values.yaml
+```
+
+In your overlay a file `connections.yaml`,
+
+```yaml
+# At most 256 requests at a time from one address, for each pod of the controller
+apiVersion: k8s.nginx.org/v1
+kind: Policy
+metadata: { name: asp-connections }
+spec:
+  connectionLimit: { connections: 256 }
+```
+
+and in its `kustomization.yaml`
+
+```yaml
+resources:
+  - connections.yaml
+patches:
+  - target: { kind: Ingress, name: asp }
+    patch: |-
+      - { op: replace, path: /spec/ingressClassName, value: nginx-f5 }
+      - op: replace
+        path: /metadata/annotations
+        value:
+          nginx.org/client-max-body-size: "201m"    # 2 x MAX_DOCUMENT_BYTES + 1 MiB
+          nginx.org/proxy-read-timeout: "310s"      # above REQUEST_TIMEOUT_SECS
+          nginx.org/proxy-send-timeout: "310s"
+          nginx.org/policies: asp-connections
+          nginx.org/use-cluster-ip: "true"          # who is still sending while the services restart gets through, too
+  - target: { kind: NetworkPolicy, name: from-ingress-controller }
+    patch: |-
+      - op: replace
+        path: /spec/ingress/0/from/0/namespaceSelector/matchLabels
+        value: { kubernetes.io/metadata.name: nginx-ingress }
+```
+
+* The controller comes first: it brings the kind `Policy`. Without the object `asp-connections` it answers everything with `500`.
+* The limit counts by the address that the controller sees. If another proxy ends the connection in front of it, add
+  `set-real-ip-from: "<its address>"` and `real-ip-header: X-Forwarded-For` to `entries`, or all clients count as one.
+* When a pod of a service crashes, some requests get `502` for about two seconds; senders repeat them.
+* **To change over,** run both side by side: a second Ingress with the new class, these annotations and your hosts, and
+  `from-ingress-controller` for both namespaces. Move the DNS names, apply the overlay, and delete the second Ingress and then
+  ingress-nginx. While a host goes from one Ingress to the other nobody answers for up to half a second.
 
 ### Secrets (never in git)
 

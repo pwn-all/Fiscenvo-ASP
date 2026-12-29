@@ -141,9 +141,15 @@ For whoever runs it: shorter restarts, commands that say more, and one text for 
 and Kubernetes, went from 2.0.1 to 2.2.0 and back by the documents while invoices were flowing. None of 127 049 was lost or doubled; what
 their operators stumbled over is mended here.
 
-Upgrading from 2.2.0: there is no migration and nothing to configure, and the order does not matter. Take the new Compose file and
-`deploy/` too. If an external metrics adapter scales your workers on the queue, add [its patch](DEPLOYMENT.md#autoscaling-the-workers-on-the-queue)
-to your overlay, as the base looks at the CPU only now. From 2.1 or 2.0.1 it is one step as well ([DEPLOYMENT.md](DEPLOYMENT.md#upgrades)).
+Upgrading from 2.2.0: there is no migration, and the order does not matter. Take the new Compose file and `deploy/` too. From 2.1 or 2.0.1
+it is one step as well ([DEPLOYMENT.md](DEPLOYMENT.md#upgrades)). Before it:
+
+- `migrate` wants the `MAX_BODY_BYTES_IN_FLIGHT` that `asp-api` and `asp-ap` have: on hosts it belongs into `asp.env`, not into `api.env` and
+  `ap.env` only.
+- If an external metrics adapter scales your workers on the queue, add [its patch](DEPLOYMENT.md#autoscaling-the-workers-on-the-queue) to
+  your overlay, as the base looks at the CPU only now.
+- Look at your scripts: `audit-verify` prints what it finds to its output (it was the error output; the exit code is 1 as before), and
+  `end-users-due` is empty only when everybody has been checked.
 
 New for operators:
 
@@ -161,18 +167,21 @@ New for operators:
 - **The commands:** `document-retry <document-id>` also sends at once what waits for its next attempt. `end-users-due` names whom nobody
   has checked yet, however far the day is. `status` names registered participants for whom nothing is published, because their
   specification is not in `PEPPOL_SPECIFICATIONS`. `document-show` has the receiver's answer and its time. `-` in the place of a file is
-  what you pipe into the command. A name (`--by`) is asked for only when something changes. `audit-verify` prints all that it finds, with
-  the new head, to its output. `sml-smp-register`, `-update` and `-delete` say that it is done.
+  what you pipe into the command. A name (`--by`) is asked for only when something changes. `sml-smp-register`, `-update` and `-delete` say
+  that it is done.
 - **Compose:** the ports of the profile `prod` can be set (`ASP_PROD_API_PORT`, `ASP_PROD_AP_PORT`, `ASP_PROD_SMP_PORT`).
+- **Kubernetes:** [a controller in the place of ingress-nginx](DEPLOYMENT.md#another-ingress-controller), which is retired, and [an object store
+  with a certificate of your own CA](DEPLOYMENT.md#an-overlay), both as they were tried.
 
 Mended:
 
-- A client reads `413` for a document over the limit whatever its size; through a web server it mostly got `502` for one of more than four
-  times the limit, and repeated it.
+- A client reads `413` for a document over the limit whatever its size, and also when it did not say the size first; through a web server
+  it mostly got `502` for one of more than four times the limit, and repeated it.
 - When the receiver's access point answers `413`, client and operator read that it takes no message of this size, not that it does not
   answer.
 - With one process for everything, documents and status messages between two of its own clients no longer fail during a restart, to be
   repeated minutes later.
+- A container that is stopped, or replaced, while its service is still starting ends in seconds; it was killed after a minute and a half.
 - `deploy/k8s`: the workers' autoscaler took no worker away as long as the queue's metrics could not be read; and a migration Job that
   fails keeps its log.
 - `fiscenvo-asp` without a command prints the list of commands; it crashed. Slow statements are not logged into the terminal any more.

@@ -125,6 +125,7 @@ fn compose_knows_when_a_production_service_is_ready_and_its_migration_has_the_li
     for (name, body) in blocks(services, 2).into_iter().filter(|(k, _)| k.starts_with("prod-")) {
         let runs = !["prod-migrate", "prod-cli"].contains(&name.as_str());
         assert_eq!(runs, body.contains("\n    healthcheck: *asp-ready\n"), "{name}");
+        assert_eq!(!runs, body.contains("\n    init: true\n"), "{name}: Ctrl-C ends a command; a service stops by itself");
         let limits = body.contains("\n    env_file: [deploy/peppol.env, \"${ASP_PROD_ENV_FILE:-");
         assert_eq!(name != "prod-cli", limits, "{name}: what Peppol asks for, and then the operator's own settings");
     }

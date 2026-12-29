@@ -40,9 +40,9 @@ before authentication: an AS4 sender is authenticated by the message itself), as
 waiting for slow readers (an account's first answer whatever its size, more of them within a quarter, so one tenant cannot fill the listener's pool; static files
 such as the OpenAPI document hold no memory of their own and take no room; an answer that does not fit gets `503`
 with `Retry-After` when its request stored nothing, and otherwise is sent holding its request slot) and the time per request, body included
-(`REQUEST_TIMEOUT_SECS`). A body declared over the size limit is refused before any of this: however large it is, it is read and
-dropped for at most `HEADER_READ_TIMEOUT_SECS`, so that the client can read its `413`, holding no request slot. Only HTTP/1.1 is
-served (AS4 and SMP are HTTP/1.1; terminators speak it upstream).
+(`REQUEST_TIMEOUT_SECS`). A body over the size limit, whether it says so first or not (chunked), is read and dropped for at most
+`HEADER_READ_TIMEOUT_SECS`, holding no request slot, so that the client can read its `413`; one that takes longer meets a closed
+connection. Only HTTP/1.1 is served (AS4 and SMP are HTTP/1.1; terminators speak it upstream).
 
 Stopping: `SIGTERM` (what container runtimes send) or `SIGINT` makes `/readyz` fail at once. A process that runs jobs begins no
 more of them, and lets the running ones finish within `SHUTDOWN_DRAIN_SECS`; it hands the others back (another worker takes them
@@ -365,7 +365,7 @@ a participant of the UAE](DEPLOYMENT.md#specifications-and-tax-authorities-on-of
 0018, 0026, 0028, 0029, 0031, 0033, 0040 to 0042, 0044, 0051, 0053 and 0056 build indexes (on `documents`, `clients`,
 `participants`, `jobs`) with `CREATE INDEX CONCURRENTLY`: writes go on, and the build waits for transactions older than itself
 (a long report query delays it). After applying schema migrations, `fiscenvo-asp migrate` (and `serve`, when it has applied one
-itself) runs idempotent bounded 5 000-row per-transaction online backfills for the PASR columns, and for the attempts of the
+itself; should they fail there, its log says to run `migrate`) runs idempotent bounded 5 000-row per-transaction online backfills for the PASR columns, and for the attempts of the
 status messages and reports that release 2.0.0 queued (run it once more when the last of its nodes is gone, for those that it
 queued in the meantime), without holding any `ALTER TABLE` lock. 0011 and 0017 then swap indexes and check a foreign key with
 `lock_timeout` set (a lock they wait for longer than 5 s fails them). 0017 locks several tables in one transaction, so on a live
@@ -910,8 +910,8 @@ was written, or not that old by the clock of the service.
 
 * `/readyz` (the database takes writes, the read replica where it is used, the object store, whose own answer is in the log when
   it is not; `503 draining` during shutdown) for load balancers and Kubernetes. It answers within 5 s, and while the database is
-  busy not much sooner: give probes a longer timeout than that (`deploy/k8s` has 6 s). `fiscenvo-asp ready` asks it from where
-  the service runs, says why not, and exits with 0 only for `ready`: the health check of the Compose profile `prod`. Which
+  busy not much sooner: give probes a longer timeout than that (`deploy/k8s` has 6 s). `fiscenvo-asp ready` asks it at
+  `OPS_ADDR`, says why not, and exits with 0 only for `ready`: the health check of the Compose profile `prod`. Which
   release a process runs is in the first line of its log and in `asp_service_info{service=…,version=…}` (since 2.2.1).
   `/metrics` for Prometheus on every service: submitted, rejected, received, AS4 sent and failed, inbound refused, receipts that
   took more than 2 s (`asp_as4_receipts_late_total`), inbound for the second certificate of a renewal
@@ -1069,7 +1069,8 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   certificate of the receiver's provider is not valid. `registration`: the SML does not know the receiver. `smp:<host>` or
   `sml`: the receiver's SMP or the SML's DNS does not answer. Nothing: a problem of this service, or that access point is busy
   with our other messages; the `reason` says which. Has the receiver moved to another access point, or do you know that it works
-  again? `fiscenvo-asp document-retry <document-id>` tries what waits at once, and says until when it would have waited.
+  again? `fiscenvo-asp document-retry <document-id>` tries what waits at once, and says until when it would have waited. That
+  costs none of the 22 attempts. (Where a receiver is, is remembered for ten minutes: ask again then if it has just moved.)
 * **Our access point certificate expired:** nothing is sent (jobs wait with "our access point certificate …
   expired"); put the new one in at once, as in step 2 [above](#the-access-point-certificate) but without a second pair (an
   expired one is not used); the waiting jobs go out on their next attempt. The `asp_certificate_expiry_seconds`
