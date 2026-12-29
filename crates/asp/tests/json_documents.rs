@@ -135,9 +135,10 @@ fn generated_documents_pass_the_official_artefacts_of_both_versions() {
     }
     for seed in 0..40u64 {
         let g = document(&mut Rng::new(seed), SELLER, BUYER);
-        for (k, (_, mutate)) in mutations().into_iter().enumerate() {
+        for (k, (name, mutate)) in mutations().into_iter().enumerate() {
             let mut doc = g.doc.clone();
-            if !mutate(&mut doc).is_empty() && prepare(&doc).is_ok() {
+            // (How long a number may be is a limit of ours alone.)
+            if name != "number too long to be stored" && !mutate(&mut doc).is_empty() && prepare(&doc).is_ok() {
                 generated.push((format!("mutated-{seed}-{k}"), doc, None));
             }
         }
