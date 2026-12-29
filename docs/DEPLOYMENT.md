@@ -175,11 +175,12 @@ audit log until the last of them is gone is named by `audit-verify` an hour late
    once (and with `BLOB_STORE=db`, to delete them, up to 500 that expire), so start it with `WORKER_CONCURRENCY=2` until they
    are through. An open `directory` job may be a deletion: until it is through, the name of a company that has left is public.
 3. `asp-worker` and what else there is: with the programs of 2.0.1; with Compose by the command above, without
-   `--no-deps` and the three names; on Kubernetes `k rollout resume deployment/asp-worker`. Workers of 2.0 leave `delay`
-   and `directory` jobs alone, and one that is open counts as work that nobody takes (`asp_jobs_oldest_ready_seconds`,
-   the autoscaler), so end them: `UPDATE jobs SET done_at = now() WHERE kind IN ('delay', 'directory') AND done_at IS
-   NULL`. What the Peppol Directory has not heard is not forgotten with them, nor what 2.0 changes without telling it:
-   at the next upgrade `fiscenvo-asp status` names it, and `directory-retry` tells it.
+   `--no-deps` and the three names; on Kubernetes `k rollout resume deployment/asp-worker && finished asp-worker`.
+   Workers of 2.0 leave `delay` and `directory` jobs alone, and one that is open counts as work that nobody takes
+   (`asp_jobs_oldest_ready_seconds`, the autoscaler), so end them once the last worker of 2.1 has gone: `UPDATE jobs SET
+   done_at = now() WHERE kind IN ('delay', 'directory') AND done_at IS NULL`. What the Peppol Directory has not heard is
+   not forgotten with them, nor what 2.0 changes without telling it: at the next upgrade `fiscenvo-asp status` names it,
+   and `directory-retry` tells it.
 
 As long as everything runs 2.0.1:
 

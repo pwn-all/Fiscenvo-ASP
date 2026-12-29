@@ -910,7 +910,7 @@ struct Candidate {
     left_out: Option<String>,
 }
 
-const NOT_AGAIN: &str = "nothing to send again: it is on its way already, has arrived, or was cancelled (or its company in Singapore has left, and IRAS would not get it any more)";
+const NOT_AGAIN: &str = "nothing to send again: it is on its way already, has arrived, or was cancelled (or its company in Singapore has left, or is exempt now, and IRAS would not get it)";
 
 /// The value of an option that is a time.
 fn moment(option: &str, value: &str) -> Result<OffsetDateTime, String> {

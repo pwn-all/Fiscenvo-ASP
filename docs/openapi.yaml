@@ -3852,8 +3852,8 @@ components:
             In `GET /v1/documents/{id}`, and in the answer to a submission that is repeated, not in the list: a document that
             has no receipt from its receiver's access point ten minutes after its sending began, as long as that lasts; the
             client was told with the event `delayed`. Nothing is asked of the client: the document is tried for three days,
-            then it is `failed`. (In Slovakia a buyer who is not on Peppol ends it earlier: the document is only reported, and
-            an event says that it has to reach the buyer another way.)
+            then it is `failed`. (In Slovakia it may end earlier when the buyer is not on Peppol: an event then says that the
+            document was only reported and has to reach the buyer another way.)
           required: [since, reason, next_attempt_at]
           properties:
             since:

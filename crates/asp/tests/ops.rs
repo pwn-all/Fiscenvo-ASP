@@ -477,6 +477,8 @@ async fn the_way_of_a_document_is_shown_without_what_it_says() {
     w.down(true);
     let id = w.submit(&invoice(1)).await;
     w.reaches(&id, "validated", "accepted").await;
+    let tried = "SELECT count(*) FROM jobs WHERE kind = 'send' AND waits_for IS NOT NULL AND locked_until IS NULL";
+    w.env.until("tried", async || w.env.count(tried).await == 1).await;
     let shown = ask(&w.env, "document-show", &[&id]).await;
     assert_eq!((&shown["client"]["name"], &shown["number"]), (&json!("Falcon Trading"), &json!("INV-2026-0001")));
     let at = all(&shown["events"], "at");

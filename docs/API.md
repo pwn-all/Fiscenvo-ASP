@@ -151,9 +151,9 @@ for the rules that ask for it: Oman's refuse an invoice whose issue date is stil
 
 ### A document that is delayed
 
-Nearly every document has its receipt within a second. When one has none ten minutes after the first attempt, you hear of it: the
-event `delayed` (`document.updated`) says why, and when the document is tried next. Once, and once more should the document fail and
-be sent again. It keeps `state` `validated`, and as long as it waits `GET /v1/documents/{id}` says the same, brought up to date:
+Nearly every document has its receipt within a second. When one has none after ten minutes, you hear of it as soon as we
+have tried it: the event `delayed` (`document.updated`) says why, and when the document is tried next. Once, and once more should the
+document fail and be sent again. It keeps `state` `validated`, and as long as it waits `GET /v1/documents/{id}` says the same, brought up to date:
 
 ```json
 "delay": {
@@ -164,8 +164,8 @@ be sent again. It keeps `state` `validated`, and as long as it waits `GET /v1/do
 ```
 
 You need do nothing: it is tried for three days, sooner than `next_attempt_at` once the receiver answers something else, and then it
-is `sent` like any other. (A Slovak buyer who is not on Peppol is the exception: after an hour an event says that the document was only
-[reported](#oman-and-slovakia-reports-and-corrections), and you give it to the buyer another way.) Tell the buyer, or his provider,
+is `sent` like any other. (A sale to a Slovak buyer who is not on Peppol may be the exception: when an event says that it was only
+[reported](#oman-and-slovakia-reports-and-corrections), you give it to the buyer another way.) Tell the buyer, or his provider,
 when it is urgent, or give it up as below. In the sandbox a document for
 `0235:1999999904` is delayed ([SANDBOX.md](SANDBOX.md#5-force-the-failures-your-software-must-handle)).
 

@@ -258,7 +258,7 @@ pub async fn command(st: &AppState, cmd: &str, args: &[String]) -> Result<(), St
                     );
                 }
                 return Err(
-                    "nothing to retry: the document has no failed sending (before delivery), failed or C5-rejected Tax Data Document (TDT-006=R), failed/rejected Withdraw TDD (TDT-006=W) or unsent status message (MLS), or its job is still running"
+                    "nothing to retry: the document has no failed sending (before delivery), failed or C5-rejected Tax Data Document (TDT-006=R), failed/rejected Withdraw TDD (TDT-006=W) or unsent status message (MLS), or its job is still running (or its company in Singapore has left, or is exempt now, and IRAS would not get it)"
                         .into(),
                 );
             }

@@ -607,8 +607,13 @@ async fn a_company_leaves_when_its_last_sales_have_gone_to_iras() {
     let said = retry().await;
     assert!(said.contains("its company in Singapore has left"), "{said}");
     assert_eq!(w.env.count(open).await, 0);
-    // It would as long as the company is here.
-    sqlx::query("UPDATE participants SET status = 'delete_failed'").execute(&w.env.st.db).await.unwrap();
+    // Nor when the company is exempt now. It would as long as IRAS takes its sales from here.
+    let exempt = "UPDATE participants SET status = 'delete_failed', tax_id = 'exempt'";
+    sqlx::query(exempt).execute(&w.env.st.db).await.unwrap();
+    let id = std::slice::from_ref(&id);
+    let refused = fiscenvo_asp::cli::command(&w.env.st, "document-retry", id).await.unwrap_err();
+    assert!(refused.contains("or is exempt now"), "{refused}");
+    sqlx::query("UPDATE participants SET tax_id = 'M90367395P'").execute(&w.env.st.db).await.unwrap();
     retry().await;
     assert_eq!(w.env.count(open).await, 1);
 }
