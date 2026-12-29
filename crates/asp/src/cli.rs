@@ -3,6 +3,9 @@
 //! no HTTP admin API for the operator; partners have their own, narrower one (docs/PARTNERS.md). Whoever changes something
 //! does it under a name ([`actor`]) that goes into the audit log with it.
 
+use std::io::Read;
+
+use peppol::cert::Cert;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -12,7 +15,7 @@ use crate::jobs::open_job;
 use crate::partner::audit;
 use crate::{AppState, crypto, directory, ops, sml};
 
-pub const USAGE: &str = "usage: (and the partner and account commands below; one that changes something takes --by <name>, or OPERATOR from the environment: who runs it, in production not without)
+pub const USAGE: &str = "usage: (and the partner and account commands below; one that changes something takes --by <name>, or OPERATOR from the environment: who runs it, in production not without; `-` in the place of a file is its standard input)
   fiscenvo-asp serve             (every service in one process; scaled deployments run asp-api, asp-ap, asp-smp, asp-worker)
   fiscenvo-asp migrate           (applies the database migrations; run once per release, before the services)
   fiscenvo-asp participant-verify <participant-id> --against <register or document> --record <n>   (after checking that the client is who its record says, as end-user-evidence prints it with its number; registers it in the SML)
@@ -83,7 +86,7 @@ pub fn commands() -> impl Iterator<Item = &'static str> {
 }
 
 /// The commands that change nothing, and the two that a deployment runs and no person: `serve`, and `migrate`, whose
-/// changes are in `_sqlx_migrations`. Any other needs a name.
+/// changes are in `_sqlx_migrations`. Any other needs a name, but for those of [`changes`] that only look.
 const NAMELESS: [&str; 22] = [
     "serve",
     "migrate",
@@ -109,8 +112,14 @@ const NAMELESS: [&str; 22] = [
     "audit-export",
 ];
 
-pub(crate) fn changes(cmd: &str) -> bool {
-    !NAMELESS.contains(&cmd)
+/// Whether a command changes something, with these arguments.
+pub(crate) fn changes(cmd: &str, args: &[String]) -> bool {
+    let given = |option: &str| args.iter().any(|a| a == option);
+    match cmd {
+        "document-retry" if given("--failed-since") || given("--reports-unanswered") => given("--yes"),
+        "peppol-reports" => given("--resend"),
+        cmd => !NAMELESS.contains(&cmd),
+    }
 }
 
 /// Who runs a command, as the audit log names them (`--by <name>`, else OPERATOR), and its other arguments. In
@@ -123,7 +132,7 @@ pub fn actor(st: &AppState, cmd: &str, args: &[String]) -> Result<(String, Vec<S
         name = Some(crate::partner::text(given, "--by", 300).map_err(|e| e.message)?);
         args.drain(at..at + 2);
     }
-    if name.is_none() && st.cfg.stage == Stage::Production && changes(cmd) {
+    if name.is_none() && st.cfg.stage == Stage::Production && changes(cmd, &args) {
         return Err(format!(
             "{cmd} goes into the audit log: say who you are with --by \"<your name>\", or set OPERATOR in your \
              environment"
@@ -134,7 +143,7 @@ pub fn actor(st: &AppState, cmd: &str, args: &[String]) -> Result<(String, Vec<S
 
 /// Runs one command; the configuration comes from the environment.
 pub async fn run(args: &[String]) -> Result<(), String> {
-    let cmd = args.first().map(String::as_str).unwrap_or("serve");
+    let Some(cmd) = args.first().map(String::as_str) else { return Err(usage()) };
     if matches!(cmd, "--version" | "-V" | "version") {
         println!("fiscenvo-asp {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -180,6 +189,15 @@ pub(crate) fn print(answer: &str) -> Result<(), String> {
     writeln!(std::io::stdout(), "{answer}").map_err(|e| format!("the answer could not be printed: {e}"))
 }
 
+/// The file that a command is given, or its own standard input (`-`, `/dev/stdin`). That one is not opened by its name:
+/// where the pipe is another user's (`systemd-run --pipe -p User=…`) this is refused.
+pub(crate) fn input(path: &str) -> std::io::Result<Box<dyn Read>> {
+    match path {
+        "-" | "/dev/stdin" => Ok(Box::new(std::io::stdin())),
+        _ => Ok(Box::new(std::fs::File::open(path)?)),
+    }
+}
+
 /// The commands that need the database.
 pub async fn command(st: &AppState, cmd: &str, args: &[String]) -> Result<(), String> {
     let (actor, args) = &actor(st, cmd, args)?;
@@ -213,7 +231,8 @@ pub async fn command(st: &AppState, cmd: &str, args: &[String]) -> Result<(), St
             st.blobs.ensure().await
         }
         ("rules-import", [path]) => {
-            let jar = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+            let mut jar = vec![];
+            input(path).and_then(|mut file| file.read_to_end(&mut jar)).map_err(|e| format!("{path}: {e}"))?;
             let mut tx = st.db.begin().await.map_err(e)?;
             let name = crate::rules::import(&mut *tx, &jar).await?;
             audit(&mut tx, actor, None, None, "rules.import", &name, json!({})).await.map_err(e)?;
@@ -270,9 +289,9 @@ pub async fn command(st: &AppState, cmd: &str, args: &[String]) -> Result<(), St
         }
         ("sml-smp-register" | "sml-smp-read" | "sml-smp-update", [ip]) => {
             let ip = ip.parse().map_err(|_| "expected the SMP's physical IP address")?;
-            let (action, op) = match cmd {
-                "sml-smp-register" => ("sml.smp_register", sml::Smp::Create(ip)),
-                "sml-smp-update" => ("sml.smp_update", sml::Smp::Update(ip)),
+            let (action, op, done) = match cmd {
+                "sml-smp-register" => ("sml.smp_register", sml::Smp::Create(ip), "registered in the SML"),
+                "sml-smp-update" => ("sml.smp_update", sml::Smp::Update(ip), "updated in the SML"),
                 _ => {
                     if let Some(record) = smp(sml::Smp::Read(ip)).await? {
                         println!("{} {}", record.logical, record.physical);
@@ -281,17 +300,23 @@ pub async fn command(st: &AppState, cmd: &str, args: &[String]) -> Result<(), St
                 }
             };
             let detail = json!({ "url": st.cfg.smp_public_url, "address": ip });
-            crate::audit::outside(st, actor, None, action, our_smp, detail, smp(op)).await.map(drop)
+            crate::audit::outside(st, actor, None, action, our_smp, detail, smp(op)).await?;
+            println!("{our_smp}: {done}");
+            Ok(())
         }
         ("sml-smp-delete", []) => {
             let change = smp(sml::Smp::Delete);
-            crate::audit::outside(st, actor, None, "sml.smp_delete", our_smp, json!({}), change).await.map(drop)
+            crate::audit::outside(st, actor, None, "sml.smp_delete", our_smp, json!({}), change).await?;
+            println!("{our_smp}: removed from the SML");
+            Ok(())
         }
         ("sml-smp-certificate", [path, day @ ..]) if day.len() < 2 => {
-            let pem = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+            let pem = input(path).and_then(std::io::read_to_string).map_err(|e| format!("{path}: {e}"))?;
             let format = time::macros::format_description!("[year]-[month]-[day]");
             let date = |d: &String| time::Date::parse(d, format).map_err(|_| format!("{d} is not a date (YYYY-MM-DD)"));
-            let serial = peppol::cert::Cert::from_pem(&pem).map(|c| c.serial_decimal()).unwrap_or_default();
+            // (Its issuers may follow it in the file, as `sml::announce` has it.)
+            let chain = Cert::chain_from_pem(&pem).unwrap_or_default();
+            let serial = chain.first().map(Cert::serial_decimal).unwrap_or_default();
             let (detail, change) =
                 (json!({ "serial": serial }), sml::announce(st, &pem, day.first().map(date).transpose()?));
             let day = crate::audit::outside(st, actor, None, "sml.smp_certificate", our_smp, detail, change).await?;
@@ -441,7 +466,7 @@ async fn list_participant(st: &AppState, id: Uuid, listed: bool, actor: &str) ->
 }
 
 fn read_key(path: &str) -> Result<String, String> {
-    let key = std::fs::read_to_string(path).map_err(|e| format!("migration key file: {e}"))?;
+    let key = input(path).and_then(std::io::read_to_string).map_err(|e| format!("migration key file: {e}"))?;
     Ok(key.trim_end_matches(['\r', '\n']).to_string())
 }
 
@@ -657,7 +682,8 @@ async fn fake_peer() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let confirm = match std::env::var("FAKE_PEER_CONFIRM_URL") {
         Ok(url) => {
-            Some((url, peppol::cert::Cert::from_pem(&read("FAKE_PEER_CONFIRM_CERT_PATH")?).map_err(|e| e.to_string())?))
+            let chain = Cert::chain_from_pem(&read("FAKE_PEER_CONFIRM_CERT_PATH")?).map_err(|e| e.to_string())?;
+            Some((url, chain.into_iter().next().ok_or("no certificate in FAKE_PEER_CONFIRM_CERT_PATH")?))
         }
         Err(_) => None,
     };

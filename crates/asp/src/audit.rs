@@ -293,9 +293,9 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// Whether every entry is there and as it was written. `known`: a head that this has printed before. Err: what is
-/// wrong.
-async fn verify(st: &AppState, known: Option<&str>) -> Result<String, String> {
+/// Whether every entry is there and as it was written: what to print, and how much of it somebody has to look at (0:
+/// every one is). `known`: a head that this has printed before.
+pub async fn verify(st: &AppState, known: Option<&str>) -> Result<(String, usize), String> {
     let e = |e: sqlx::Error| e.to_string();
     let known = known
         .map(|k| k.split_once(':').and_then(|(n, mac)| Some((n.parse().ok()?, mac))).ok_or("a head is <number>:<MAC>"))
@@ -354,10 +354,9 @@ async fn verify(st: &AppState, known: Option<&str>) -> Result<String, String> {
         said.push(format!("entries 1 to {} are gone after their time (RETENTION_YEARS)", first - 1));
     }
     let end = format!("head {last}:{}", hex(&mac));
-    if found.is_empty() && late.is_empty() {
+    let amiss = found.len() + late.len();
+    if amiss == 0 {
         said.push(format!("{entries} entries, every one there and as it was written"));
-        said.push(end);
-        return Ok(said.join("\n"));
     }
     let more = found.len().saturating_sub(NAMED);
     said.extend(found.into_iter().take(NAMED));
@@ -367,7 +366,7 @@ async fn verify(st: &AppState, known: Option<&str>) -> Result<String, String> {
     // Every one: whoever goes on with the head below says that somebody has looked at each of them.
     said.extend(late.iter().map(|entry| format!("not sealed by who wrote it: {entry}")));
     said.push(end);
-    Err(said.join("\n"))
+    Ok((said.join("\n"), amiss))
 }
 
 // ---- retention ------------------------------------------------------------------------------------------------------
@@ -420,12 +419,21 @@ pub(crate) async fn purge(st: &AppState) -> Result<(), sqlx::Error> {
 
 pub const CLI_COMMANDS: [&str; 3] = ["audit-log", "audit-verify", "audit-export"];
 
-/// Runs one of [`CLI_COMMANDS`]; Ok is what to print (`audit-export` prints as it goes).
+/// Runs one of [`CLI_COMMANDS`]; Ok is what to print. (`audit-export` prints as it goes, `audit-verify` also what is
+/// wrong.)
 pub async fn cli(st: &AppState, cmd: &str, args: &[String]) -> Result<String, String> {
     match (cmd, args) {
         ("audit-log", [whose, id, count @ ..]) if count.len() < 2 => list(st, whose, id, count.first()).await,
-        ("audit-verify", []) => verify(st, None).await,
-        ("audit-verify", [head]) => verify(st, Some(head)).await,
+        ("audit-verify", head @ ([] | [_])) => {
+            let (said, amiss) = verify(st, head.first().map(String::as_str)).await?;
+            crate::cli::print(&said)?;
+            match amiss {
+                0 => Ok(String::new()),
+                n => Err(format!(
+                    "{n} of these need somebody: docs/OPERATIONS.md, \"See whether somebody has touched it\""
+                )),
+            }
+        }
         ("audit-export", [from, to]) => {
             let day = |d: &String| crate::archive::date(d).map_err(|e| e.message);
             let (from, to, mut after) = (day(from)?, day(to)?, 0);

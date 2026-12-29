@@ -520,7 +520,7 @@ fn id(s: &str) -> Result<Uuid, String> {
 /// Runs one of [`CLI_COMMANDS`] for `actor`; Ok is what to print.
 pub async fn cli(st: &AppState, cmd: &str, args: &[String], actor: &str) -> Result<String, String> {
     let e = |e: sqlx::Error| e.to_string();
-    let begin = if crate::cli::changes(cmd) { "BEGIN" } else { ONE_MOMENT };
+    let begin = if crate::cli::changes(cmd, args) { "BEGIN" } else { ONE_MOMENT };
     let mut tx = st.db.begin_with(begin).await.map_err(e)?;
     let out = match (cmd, args) {
         ("participant-checked", [participant, options @ ..]) => {
@@ -539,8 +539,8 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String], actor: &str) -> Resu
         }
         ("end-user-set", [participant, path]) => {
             let participant = id(participant)?;
-            let file = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-            let given: EndUser = serde_json::from_slice(&file).map_err(|e| format!("{path}: {e}"))?;
+            let file = crate::cli::input(path).and_then(std::io::read_to_string).map_err(|e| format!("{path}: {e}"))?;
+            let given: EndUser = serde_json::from_str(&file).map_err(|e| format!("{path}: {e}"))?;
             let changed = change_in(&mut tx, st, participant, None, &given, actor).await;
             changed.map_err(|e| format!("{participant}: {}", e.message))?;
             let items: Vec<String> = sqlx::query_scalar("SELECT end_user_items FROM participants WHERE id = $1")
@@ -588,7 +588,7 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String], actor: &str) -> Resu
         }
         _ => return Err(crate::cli::usage()),
     };
-    if crate::cli::changes(cmd) {
+    if crate::cli::changes(cmd, args) {
         crate::audit::commit(tx, st).await.map_err(e)?;
     }
     Ok(out)
