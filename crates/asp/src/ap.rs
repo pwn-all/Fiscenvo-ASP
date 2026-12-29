@@ -143,7 +143,7 @@ fn receipt_was_late(st: &AppState, message: &as4::Inbound, took: std::time::Dura
         )
         .bind(peer)
         .bind(message_id)
-        .bind(took.as_millis() as i32)
+        .bind(took.as_micros().div_ceil(1000) as i32)
         .execute(&db);
         if let Err(e) = crate::answered(std::time::Duration::from_secs(60), kept).await {
             tracing::warn!(error = %e, "keeping the time of a late receipt");
@@ -894,18 +894,22 @@ async fn served(st: &AppState, raw: &str) -> Result<Option<(Id, Vec<(Id, Id)>)>,
     Ok(row.map(|(value, names)| (Id::participant(&value), crate::national_smp::types(&st.cfg, &names))))
 }
 
-/// Of a participant whose name and country are published.
+/// Of a participant whose name and country are published. As the primary has it: a company that does not want that any more
+/// is not on a replica either that is behind.
 async fn business_card(State(st): State<AppState>, Path(raw): Path<String>) -> Response {
     let Some(id) = participant(&raw) else { return StatusCode::NOT_FOUND.into_response() };
     let listed = "SELECT value, name, country FROM participants
                    WHERE lower(value) = lower($1) AND status = 'registered' AND directory";
-    match find::<(String, String, String)>(&st, listed, &id).await {
+    match sqlx::query_as::<_, (String, String, String)>(listed).bind(&id.value).fetch_optional(&st.db).await {
         Ok(Some((value, name, country))) => {
             let card = smp::business_card_xml(&Id::participant(&value), &name, &country);
             ([(header::CONTENT_TYPE, "application/xml; charset=UTF-8")], card).into_response()
         }
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
-        Err(r) => r,
+        Err(e) => {
+            tracing::warn!(error = %e, "business card");
+            unavailable("database")
+        }
     }
 }
 

@@ -3652,9 +3652,10 @@ components:
         delay:
           type: object
           description: >-
-            `GET /v1/documents/{id}` only: a document that has no receipt from its receiver's access point ten minutes after
-            its sending began, as long as that lasts; the client was told with the event `delayed`. Nothing is asked of the
-            client: the document is tried for three days, then it is `failed`.
+            In `GET /v1/documents/{id}`, and in the answer to a submission that is repeated, not in the list: a document that
+            has no receipt from its receiver's access point ten minutes after its sending began, as long as that lasts; the
+            client was told with the event `delayed`. Nothing is asked of the client: the document is tried for three days,
+            then it is `failed`.
           required: [since, reason, next_attempt_at]
           properties:
             since:

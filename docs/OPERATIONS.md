@@ -971,7 +971,8 @@ such a message.
 * **Two clocks.** An AS4 timestamp is taken from the clock of the access point that sent the message. Keep yours right with NTP.
 * **Not measured:** your own availability (99.5 % of a month, where 10 s without an answer are an outage; Service Level Requirements
   1.0.1, 3 and 4). A service does not notice its own absence: have the access point and the SMP asked from outside, every few seconds.
-  The report names this, and what else it cannot know, at its end.
+  An answer counts from when it is stored here, a moment after it came. The report names this, and what else it cannot know, at its
+  end.
 * **What you do afterwards changes nothing.** A status message that you have ended (`mls-end`) was due all the same, and stays in the
   list. A document that you have sent again counts in `client-told` once for each sending that took so long.
 * **Beside nodes of 2.0**, during the upgrade or after a rollback: they do not write down when a status message came that they take,

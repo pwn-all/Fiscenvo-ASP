@@ -670,7 +670,7 @@ async fn our_certificate_expiring_during_a_run_delays_sending_instead_of_failing
 
 /// A test environment whose documents go to MinIO through a fault proxy (bucket created as `migrate` would);
 /// None without S3_TEST_ENDPOINT.
-async fn env_s3(schema: &str) -> Option<(Env, Faults, common::fault::Proxy)> {
+async fn env_s3(schema: &str, patience: u64) -> Option<(Env, Faults, common::fault::Proxy)> {
     let endpoint = std::env::var("S3_TEST_ENDPOINT").ok()?;
     let store = common::fault::Proxy::to(&endpoint).await;
     let cfg = fiscenvo_asp::config::S3Config {
@@ -684,7 +684,7 @@ async fn env_s3(schema: &str) -> Option<(Env, Faults, common::fault::Proxy)> {
         prefix: "chaos/".into(),
     };
     let (env, f) = setup_faulty(schema, move |c| {
-        quick(c);
+        c.http_timeout = Duration::from_secs(patience);
         c.cluster.blob_store = fiscenvo_asp::config::BlobStore::S3(cfg);
     })
     .await?;
@@ -705,7 +705,7 @@ fn s3_error(status: &str, code: &str, message: &str) -> Fault {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_object_store_that_is_down_failing_or_full_stores_nothing_and_submissions_are_retried() {
-    let Some((env, f, store)) = env_s3("ch_s3_down").await else {
+    let Some((env, f, store)) = env_s3("ch_s3_down", 2).await else {
         eprintln!("S3_TEST_ENDPOINT not set, skipping");
         return;
     };
@@ -775,7 +775,7 @@ async fn an_object_store_that_is_down_failing_or_full_stores_nothing_and_submiss
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_object_store_failing_while_documents_are_sent_delays_them_and_never_fails_them() {
-    let Some((env, f, store)) = env_s3("ch_s3_jobs").await else {
+    let Some((env, f, store)) = env_s3("ch_s3_jobs", 2).await else {
         eprintln!("S3_TEST_ENDPOINT not set, skipping");
         return;
     };
@@ -810,7 +810,8 @@ async fn an_object_store_failing_while_documents_are_sent_delays_them_and_never_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slow_object_store_only_slows_things_down() {
-    let Some((env, f, store)) = env_s3("ch_s3_slow").await else {
+    // (Longer than it takes on a busy machine.)
+    let Some((env, f, store)) = env_s3("ch_s3_slow", 30).await else {
         eprintln!("S3_TEST_ENDPOINT not set, skipping");
         return;
     };

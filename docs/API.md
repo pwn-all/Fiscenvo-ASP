@@ -116,9 +116,9 @@ is corrected under the same number, and the new one takes its place (what some c
 
 ### A document that is delayed
 
-Nearly every document has its receipt within a second. When one has none ten minutes after its sending began, you hear of it, once:
-the event `delayed` (`document.updated`) says why, and when the document is tried next. It keeps `state` `validated`, and as long as
-it waits `GET /v1/documents/{id}` says the same, brought up to date:
+Nearly every document has its receipt within a second. When one has none ten minutes after its sending began, you hear of it: the
+event `delayed` (`document.updated`) says why, and when the document is tried next. Once, and once more should the document fail and
+be sent again. It keeps `state` `validated`, and as long as it waits `GET /v1/documents/{id}` says the same, brought up to date:
 
 ```json
 "delay": {

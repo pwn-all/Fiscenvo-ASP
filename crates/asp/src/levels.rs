@@ -106,9 +106,13 @@ const C5_MLS: Leg = Leg {
     ..OUR_MLS
 };
 /// The first report about a document, from its validation (or arrival) to corner 5's receipt, or its answer where that came
-/// before it: the receipt may have been lost, and only a repeat has brought one, or none.
+/// before it: the receipt may have been lost, and only a repeat has brought one, or none. Also when its document has been
+/// sent again and cancelled since.
 const REPORT: Leg = Leg {
-    applies: "(d.fta_state <> 'not_required' OR d.tdd_sent_at IS NOT NULL)",
+    applies:
+        "(d.fta_state <> 'not_required' OR d.tdd_sent_at IS NOT NULL
+               OR EXISTS (SELECT 1 FROM tdd_attempts r
+                           WHERE r.document_id = d.id AND r.kind <> 'W' AND coalesce(r.sent_at, r.mls_at) IS NOT NULL))",
     from: "d.created_at",
     tried: "CASE WHEN d.tdd_attempt = 0 THEN d.tdd_dispatched_at END",
     to: "CASE WHEN d.tdd_attempt = 0 AND d.tdd_sent_at < d.created_at + interval '15 minutes' THEN d.tdd_sent_at
@@ -326,6 +330,9 @@ pub fn statement() -> String {
                         UNION ALL SELECT 'unmeasured', d.created_at, {NEVER}, d.created_at, 0, d.peer_ap
                          WHERE NOT {MEASURED}
                             OR d.as4_timestamp IS NULL AND coalesce(d.sent_at, d.mls_sent_at) IS NOT NULL
+                            OR (d.tdd_instance_id IS NOT NULL OR d.tdd_attempt > 0) AND EXISTS (
+                                 SELECT 1 FROM tdd_attempts r
+                                  WHERE r.document_id = d.id AND r.sent_at IS NOT NULL AND r.as4_timestamp IS NULL)
                             OR {} OR {}
                         {}
                         UNION ALL SELECT r.* FROM tdd_attempts a CROSS JOIN LATERAL (

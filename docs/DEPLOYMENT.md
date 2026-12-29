@@ -118,7 +118,8 @@ docker compose --profile prod up -d
 ```
 
 **On Kubernetes** `kubectl apply -k` alone would roll everything at once, so it finds the Deployments paused (`finished`
-is the function [here](OPERATIONS.md#on-kubernetes)):
+is the function [here](OPERATIONS.md#on-kubernetes)). A pod of 2.0 that starts between the `apply` and its turn has the new limits
+with its old memory: choose an hour without many large documents.
 
 ```sh
 k() { kubectl -n fiscenvo-asp "$@"; }
@@ -139,9 +140,7 @@ audit log until the last of them is gone is named by `audit-verify` an hour late
 **Back to 2.0** it is the other way round, and clients stop sending the two fields first:
 
 1. `asp-api`, `asp-ap` and `asp-smp`, with the limits that they had, as 2.0.1 does not bound what many documents of 100 MB
-   take at once. The workers and the operator's commands stay at 2.1. A document that came meanwhile and is larger than the old
-   `MAX_BODY_BYTES_IN_FLIGHT` (64 MiB, if you had not set it) is kept, and can be read again with 2.1: until then its
-   `GET /v1/documents/{id}/xml` is answered `503`.
+   take at once. The workers and the operator's commands stay at 2.1.
    * On hosts: if you have raised the limits in `asp.env` since, put the old ones back. Install these three programs of
      2.0.1 only, and restart them.
    * Compose: with the file of 2.0.1 (`git show v2.0.1:docker-compose.yml`) in the directory of the present one, as the
@@ -167,6 +166,14 @@ audit log until the last of them is gone is named by `audit-verify` an hour late
    the autoscaler), so end them: `UPDATE jobs SET done_at = now() WHERE kind IN ('delay', 'directory') AND done_at IS
    NULL`. What the Peppol Directory has not heard is not forgotten with them, nor what 2.0 changes without telling it:
    at the next upgrade `fiscenvo-asp status` names it, and `directory-retry` tells it.
+
+As long as everything runs 2.0.1:
+
+* A document that only 2.1 takes is kept, but one larger than the old `MAX_BODY_BYTES_IN_FLIGHT` (64 MiB, if you had not set it)
+  cannot be read (`GET /v1/documents/{id}/xml` is answered `503`), and of one with more than 500 000 XML nodes no report can be
+  corrected or withdrawn, should its client cancel it: that fails, and `document-retry` sends it once you are at 2.1 again.
+* Move no participant that is in the Peppol Directory to another provider: 2.0.1 does not take its entry out, and nobody may do that
+  any more once the next provider has the company.
 
 ### Specifications and tax authorities: on, off and back
 
@@ -264,7 +271,9 @@ a quarter of its size): other jobs of the worker come back some seconds later, a
 next room that there is, so that smaller ones do not pass it over for ever. Received messages wait before they are unpacked, and
 whoever sends, submits or reads one too many gets `503` with `Retry-After`. Documents up to 64 KiB do not count and go on meanwhile.
 Those that release 2.0 has stored, or still stores while you upgrade, count like the others. What an eDelivery partner sends
-uncompressed is read whole to check its signature: it waits before that, and counts as twenty times its size.
+uncompressed is read whole to check its signature: it waits before that, and counts as twenty times its size. What came compressed
+counts as its bytes only, although an invoice of nothing but lines takes some 160 MB for 10 MB while it is read, and each processor may
+have one of them in hand: on a host with more than eight give `asp-ap` 200 MB more for each, or fewer processors (`CPUQuota`, `--cpus`).
 Measured with the release binaries and invoices that carry a scan, in an object store and in the database (`BLOB_STORE`; the larger
 figure), the most memory that a process had:
 
