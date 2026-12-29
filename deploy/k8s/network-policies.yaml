@@ -27,6 +27,7 @@ spec:
       - { key: app.kubernetes.io/name, operator: In, values: [asp-api, asp-ap, asp-smp] }
   policyTypes: [Ingress]
   ingress:
+    # The namespace of your ingress controller.
     - from:
         - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: ingress-nginx } }
       ports:

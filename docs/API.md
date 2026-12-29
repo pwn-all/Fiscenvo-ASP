@@ -168,7 +168,9 @@ document fail and be sent again. It keeps `state` `validated`, and as long as it
 You need do nothing: it is tried for three days, sooner than `next_attempt_at` once the receiver answers something else, and then it
 is `sent` like any other. (A sale to a Slovak buyer who is not on Peppol may be the exception: when an event says that it was only
 [reported](#oman-and-slovakia-reports-and-corrections), you give it to the buyer another way.) Tell the buyer, or his provider,
-when it is urgent, or give it up as below. In the sandbox a document for
+when it is urgent, or give it up as below. One reason you can mend yourself: `the receiver's access point POP000123 takes no message
+of this size`. Unless their provider raises its limit in these three days, only a document with smaller attachments helps: give this
+one up, and issue it anew. In the sandbox a document for
 `0235:1999999904` is delayed ([SANDBOX.md](SANDBOX.md#5-force-the-failures-your-software-must-handle)).
 
 ### Why a document has failed
@@ -205,7 +207,7 @@ point or from the tax authority; often there are none. `repair` is what helps:
 | `receiver_not_on_peppol` | the receiver is not registered there, or not for this document | `retry` |
 | `receiver_unreachable` | the receiver is registered, and that entry cannot be used: their provider has to mend it | `retry` |
 | `refused_by_access_point` | the receiver's access point has refused the message itself, whatever is in it: its operator has to see to that | `retry`; `operator` when an earlier attempt had no answer |
-| `not_delivered` | somebody on the way has not answered for three days: `message` says who | `retry` |
+| `not_delivered` | somebody on the way has not answered for three days, or takes no message of this size: `message` says who | `retry` |
 | `not_validated` | MyInvois has not validated it, for more than a week | `retry` |
 | `service_error` | this service could not send the document, or its report | `operator` |
 | `report_refused` | the tax authority has refused the report | `operator`; `null` in Singapore |

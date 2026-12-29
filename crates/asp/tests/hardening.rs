@@ -181,56 +181,149 @@ fn every_kubernetes_workload_meets_the_restricted_pod_security_standard() {
     assert!(workloads >= 6, "found the workloads ({workloads})");
 }
 
-/// A worker of 2.0 fails for good what the nodes of 2.1 take, and an access point of 2.0 refuses what their API takes: none
-/// of them starts before the last of those has gone.
-#[test]
-fn the_commands_for_the_upgrade_from_2_0_roll_the_workers_first_and_the_api_last() {
-    let text = read("docs/DEPLOYMENT.md");
-    let part =
-        text.split("\n### From 2.0 to 2.1, and back\n").nth(1).unwrap().split("\n**Back to 2.0**").next().unwrap();
-    let all = "deployment/asp-worker deployment/asp-ap deployment/asp-smp deployment/asp-api\n";
-    let kubernetes = [
-        &format!("k rollout pause {all}")[..],
-        "\nkubectl apply -k ",
-        " job/asp-migrate\n",
-        "\nasp end-users-deadline ",
-        "\nk rollout resume deployment/asp-worker && finished asp-worker\n",
-        "\nk rollout resume deployment/asp-ap deployment/asp-smp && finished asp-ap asp-smp\n",
-        "\nk rollout resume deployment/asp-api ",
-    ];
-    let compose = [
-        "\ndocker compose --profile prod run --rm prod-migrate\n",
-        "\nasp end-users-deadline ",
-        "\ndocker compose --profile prod up -d --no-deps prod-worker ",
-        "\ndocker compose --profile prod up -d --no-deps prod-ap prod-smp\n",
-        "\ndocker compose --profile prod up -d\n",
-    ];
-    let systemd = [
-        " /usr/local/bin/fiscenvo-asp migrate\n",
-        "\nasp end-users-deadline ",
-        "\nsystemctl restart asp-worker ",
-        "\nsystemctl restart asp-ap asp-smp ",
-        "\nsystemctl restart asp-api ",
-    ];
-    for steps in [&kubernetes[..], &compose, &systemd] {
-        let block = part.split("```sh").find(|block| block.contains(steps[0])).unwrap();
-        let at: Vec<_> = steps.iter().map(|s| block.find(s).unwrap_or_else(|| panic!("no {s} in {block}"))).collect();
-        assert!(at.is_sorted(), "{steps:?} in this order, not {at:?}");
-    }
+/// What becomes of a block of commands from the documents when its reader pastes it: whether it went well, and what was called,
+/// with programs in the place of the real ones that only write that down. The first call with `fails` in it fails, and all like
+/// it; `migrated` is the migration's Job on Kubernetes.
+fn pasted(block: &str, fails: &str) -> (bool, Vec<String>) {
+    let programs = r#"
+        call() { local it="$* ${ASP_IMAGE:-}"; echo "$it" >> calls; [ -z "$FAILS" ] || [[ "$it" != *"$FAILS"* ]]; }
+        for p in install systemd-run systemctl cp docker curl read; do eval "$p() { call $p \"\$@\"; }"; done
+        sleep() { :; }
+        kubectl() {
+          case "$*" in
+            *' get pods') ;;
+            *'{.status.succeeded}{.status.failed}') [ ! -e looked ] || echo 1; : > looked ;;
+            *'{.status.succeeded}') [ "$FAILS" = migrated ] || echo 1 ;;
+            *) call kubectl "$@" ;;
+          esac
+        }"#;
+    let dir = std::env::temp_dir().join(format!("asp-pasted-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut bash = std::process::Command::new("bash");
+    let run = bash.args(["-c", &format!("{programs}\n{block}")]).env("FAILS", fails).env_remove("ASP_IMAGE");
+    let run = run.current_dir(&dir).output().unwrap();
+    let calls = std::fs::read_to_string(dir.join("calls")).unwrap().lines().map(String::from).collect();
+    std::fs::remove_dir_all(dir).unwrap();
+    (run.status.success(), calls)
 }
 
-/// 2.0.1 does not bound what many of the documents take that the settings of 2.1 let in. Its own Compose file has none of
-/// these.
+/// An older worker cannot do all that newer nodes take, so none of these starts before the last of those has gone; and what fails
+/// ends the block, as the programs of the new release refuse the older schema, and `systemctl restart` does not say so.
 #[test]
-fn the_way_back_to_2_0_gives_the_listeners_the_settings_that_they_had() {
+fn each_block_of_an_upgrade_goes_in_its_order_and_ends_at_what_fails() {
     let text = read("docs/DEPLOYMENT.md");
-    let (upgrade, back) = text.split_once("\n**Back to 2.0**").unwrap();
-    assert!(
-        upgrade.contains("Keep the `docker-compose.yml` of 2.0.1 beside the new one, as `docker-compose.2.0.1.yml`")
-    );
-    let command = back.split("```").nth(1).unwrap();
-    for part in [":2.0.1 docker compose -f docker-compose.2.0.1.yml ", " --no-deps prod-api prod-ap prod-smp\n"] {
-        assert!(command.contains(part), "{part}: {command}");
+    let part = text.split("\n## Upgrades\n").nth(1).unwrap().split("\n### From 2.0.1\n").next().unwrap();
+    let blocks: Vec<_> = part.split("```sh\n").skip(1).map(|b| b.split("```").next().unwrap()).collect();
+    let [one, hosts, hosts_back, compose, compose_back, kubernetes, kubernetes_back] = blocks[..] else {
+        panic!("{} blocks", blocks.len())
+    };
+    // The way back has its functions from the block before it.
+    let ready = hosts.split("\ninstall ").next().unwrap();
+    let rollout = kubernetes.split("\nk rollout pause ").next().unwrap();
+    let up = |services: &str| format!("docker compose --profile prod up -d --no-deps --wait {services} ghcr.io/");
+    let up = ["prod-worker", "prod-ap prod-smp", "prod-api"].map(up);
+    let up = up.each_ref().map(String::as_str);
+    let resumed = ["asp-worker", "asp-ap deployment/asp-smp", "asp-api"].map(|d| format!("resume deployment/{d} "));
+    let resumed = resumed.each_ref().map(String::as_str);
+    let migrate = "/usr/local/bin/fiscenvo-asp migrate";
+    // Until what the older access point, and then the older worker, cannot do is through ("Back to 2.1 or 2.0.1").
+    let stops =
+        ["read -rp To 2.0.1 only when the query is empty", "read -rp To 2.1 or 2.0.1 only when the query is empty"];
+    for (block, steps) in [
+        (one.to_string(), &["install -m 0755 fiscenvo-asp ", migrate, "restart fiscenvo-asp", ":9090/readyz"][..]),
+        (
+            hosts.to_string(),
+            &[
+                "install -m 0755 fiscenvo-asp /usr/local/bin/",
+                migrate,
+                "install -m 0755 asp-",
+                "restart asp-worker",
+                ":9094/readyz",
+                "restart asp-ap asp-smp",
+                ":9092/readyz",
+                ":9093/readyz",
+                "restart asp-api",
+                ":9091/readyz",
+            ],
+        ),
+        (
+            format!("{ready}\n{hosts_back}"),
+            &[
+                "install -m 0755 asp-api /",
+                "restart asp-api",
+                ":9091/readyz",
+                stops[0],
+                "install -m 0755 asp-ap asp-smp /",
+                "restart asp-ap asp-smp",
+                ":9092/readyz",
+                ":9093/readyz",
+                stops[1],
+                "install -m 0755 asp-worker fiscenvo-asp /",
+                "restart asp-worker",
+                ":9094/readyz",
+            ],
+        ),
+        (compose.to_string(), &["cp -r ", "run --rm prod-migrate ghcr.io/", up[0], up[1], up[2]]),
+        // With the older files in their place, and the older image, no later command goes forward unasked.
+        (compose_back.to_string(), &["/docker-compose.yml ../fiscenvo-asp-", up[2], stops[0], up[1], stops[1], up[0]]),
+        (
+            kubernetes.to_string(),
+            &[
+                "delete job asp-migrate",
+                "apply -k ",
+                "migrated",
+                resumed[0],
+                "status deployment/asp-worker ",
+                resumed[1],
+                "status deployment/asp-ap ",
+                "status deployment/asp-smp ",
+                resumed[2],
+                "status deployment/asp-api ",
+            ],
+        ),
+        (
+            format!("{rollout}\n{kubernetes_back}"),
+            &[
+                "delete job asp-migrate",
+                "apply -k ",
+                resumed[2],
+                "status deployment/asp-api ",
+                stops[0],
+                resumed[1],
+                "status deployment/asp-ap ",
+                "status deployment/asp-smp ",
+                stops[1],
+                resumed[0],
+                "status deployment/asp-worker ",
+            ],
+        ),
+    ] {
+        let when = |calls: &[String], step: &str| calls.iter().position(|call| call.contains(step));
+        let (went, calls) = pasted(&block, "");
+        let at: Vec<_> = steps.iter().filter(|s| **s != "migrated").map(|s| when(&calls, s)).collect();
+        assert!(went && !at.contains(&None) && at.is_sorted(), "{steps:?} in this order: {calls:#?}");
+        for (i, step) in steps.iter().enumerate() {
+            let (went, calls) = pasted(&block, step);
+            let after = steps[i + 1..].iter().find(|later| when(&calls, later).is_some());
+            assert!(!went && after.is_none(), "{after:?} although {step} has failed: {calls:#?}");
+        }
+        // Compose runs `migrate` once more for a plain `up`, and up to 2.29.0 recreates everything that `--no-deps` has started.
+        let plain = calls.iter().find(|call| call.contains(" up ") && !call.contains(" --no-deps --wait prod-"));
+        assert_eq!(plain, None);
+        // Kubernetes would roll everything at once. (And what is paused already is no reason to stop.)
+        if let Some(apply) = when(&calls, "kubectl apply ") {
+            let paused = calls[..apply].iter().find(|call| call.contains("rollout pause ")).unwrap();
+            for resumed in resumed.iter().filter(|r| when(&calls, r).is_some()) {
+                assert!(
+                    resumed.split(' ').skip(1).all(|deployment| paused.contains(deployment)),
+                    "{resumed}: {paused}"
+                );
+            }
+            assert!(pasted(&block, "rollout pause").0, "a second time");
+            // A pod whose image cannot be pulled never ends: the reader has to see it.
+            let seen = when(&calls, "get pods -l job-name=asp-migrate ").is_some();
+            assert_eq!(seen, steps.contains(&"migrated"));
+        }
     }
 }
 
@@ -272,6 +365,30 @@ fn a_renewed_certificate_takes_the_place_of_every_copy_of_the_old_one() {
     let left: Vec<_> = copies.iter().filter(|copy| std::fs::read_to_string(copy).unwrap() != "new").collect();
     assert!(left.is_empty(), "still the old ones: {left:?}");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Without an adapter nobody can read another metric than those of the resources, and as long as one is missing Kubernetes takes
+/// no worker away.
+#[test]
+fn the_autoscalers_of_the_base_look_at_what_every_cluster_measures() {
+    for service in ["api", "ap", "smp", "worker"] {
+        let text = read(&format!("deploy/k8s/{service}.yaml"));
+        let autoscaler = text.split("\nkind: HorizontalPodAutoscaler\n").nth(1).unwrap();
+        let metrics: Vec<_> = autoscaler.lines().filter_map(|l| l.strip_prefix("    - type: ")).collect();
+        assert_eq!(metrics, ["Resource"], "{service}");
+    }
+}
+
+/// systemd takes a comment behind a value for a part of it.
+#[test]
+fn no_example_of_a_setting_has_a_comment_behind_its_value() {
+    let name = |s: &str| s.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    for file in [".env.example", "deploy/peppol.env"] {
+        for line in read(file).lines().map(|l| l.trim_start_matches("# ")) {
+            let value = line.split_once('=').filter(|(setting, _)| name(setting)).map_or("", |(_, value)| value);
+            assert!(!value.contains('#'), "{file}: {line}");
+        }
+    }
 }
 
 /// `document-retry` opens a document of any size that `asp-api` takes, as a worker does.
@@ -548,6 +665,10 @@ fn a_release_is_signed_attested_and_verified_before_it_is_public() {
 fn every_archive_and_image_has_the_licences_and_its_programs_name_their_crates() {
     let (release, dockerfile) = (read(".github/workflows/release.yml"), read("Dockerfile"));
     assert!(release.contains("cp LICENSE THIRD-PARTY-LICENSES "), "the archives");
+    // The guides have their reader take these from there, as root.
+    for part in [" docker-compose.yml \"dist/", "cp -r deploy docs \"dist/", "tar -C dist --owner=0 --group=0 "] {
+        assert!(release.contains(part), "{part}");
+    }
     assert!(dockerfile.contains("COPY LICENSE THIRD-PARTY-LICENSES /usr/share/doc/fiscenvo-asp/"), "the image");
     for text in [&release, &dockerfile] {
         assert!(text.contains("cargo auditable build --release --locked"), "the programs name their crates");

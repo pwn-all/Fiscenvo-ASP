@@ -107,7 +107,8 @@ curl -sS https://api.example.ae/v1/documents -H "Authorization: Bearer $ASP_KEY"
   `receiver_unreachable` have none: `message` says what to do ([API.md](API.md#a-document-that-does-not-arrive)).
 * `409`: this UUID or number was already submitted (or the key was used for another document).
 * `503`: try again later with the same `Idempotency-Key` (nothing was stored, or the service is busy).
-* Network error or timeout: retry with the same `Idempotency-Key`; you get the first answer, never a second invoice.
+* `502` or `504` (from the web server in front, while the service is restarted for a moment), network error or timeout: retry with the
+  same `Idempotency-Key`; you get the first answer, never a second invoice.
 
 To check a document without submitting it (while building your export, or in a test suite), `POST` it to
 `/v1/validate`: the same verdict, nothing stored. To check a buyer first,

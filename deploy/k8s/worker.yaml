@@ -121,24 +121,13 @@ spec:
   scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: asp-worker }
   minReplicas: 2
   maxReplicas: 20
+  # CPU only: while a metric cannot be read Kubernetes takes no worker away. How to scale on the queue: docs/DEPLOYMENT.md,
+  # "Autoscaling".
   metrics:
     - type: Resource
       resource:
         name: cpu
         target: { type: Utilization, averageUtilization: 70 }
-    # The queue as every worker reports it (asp_jobs_ready: jobs that could run now; the same cluster-wide value
-    # on every worker, so the adapter takes the max). Needs an external metrics adapter, e.g. prometheus-adapter
-    # with a rule exposing max(asp_jobs_ready) as "asp_jobs_ready" (docs/DEPLOYMENT.md); without it the HPA
-    # scales on CPU alone.
-    - type: External
-      external:
-        metric: { name: asp_jobs_ready }
-        target: { type: AverageValue, averageValue: "40" }
-    # AverageValue: one worker per minute of waiting (Value would multiply the current replicas by the age / 60).
-    - type: External
-      external:
-        metric: { name: asp_jobs_oldest_ready_seconds }
-        target: { type: AverageValue, averageValue: "60" }
   behavior:
     scaleDown:
       stabilizationWindowSeconds: 300
