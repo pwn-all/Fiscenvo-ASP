@@ -119,6 +119,7 @@ export ASP_IMAGE=ghcr.io/pwn-all/fiscenvo-asp:2.1.0
 docker compose --profile prod run --rm prod-migrate
 asp end-users-deadline 2027-06-30
 docker compose --profile prod up -d --no-deps prod-worker   # is over when the old ones have stopped
+docker compose --profile prod up -d --no-deps prod-ap prod-smp
 docker compose --profile prod up -d
 ```
 

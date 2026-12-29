@@ -613,7 +613,9 @@ async fn what_was_given_up_is_selected_by_the_access_point_that_it_was_for() {
         rows.as_array().unwrap().iter().map(of).collect::<Vec<_>>()
     };
     let report = [("report".to_string(), "ap:POP000773".to_string())];
-    for (receiver, found) in [("POP000773", &report[..]), (BUYER, &report), ("POP000333", &[])] {
+    for (receiver, found) in
+        [("POP000773", &report[..]), ("ap:POP000773", &report), (BUYER, &report), ("POP000333", &[])]
+    {
         assert_eq!(selected(receiver).await, found, "{receiver}");
     }
     // What is owed to a tax authority without an access point is nobody else's either.

@@ -184,6 +184,7 @@ fn the_commands_for_the_upgrade_from_2_0_roll_the_workers_first_and_the_api_last
         "\ndocker compose --profile prod run --rm prod-migrate\n",
         "\nasp end-users-deadline ",
         "\ndocker compose --profile prod up -d --no-deps prod-worker ",
+        "\ndocker compose --profile prod up -d --no-deps prod-ap prod-smp\n",
         "\ndocker compose --profile prod up -d\n",
     ];
     let systemd = [

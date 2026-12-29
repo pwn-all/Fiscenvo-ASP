@@ -910,7 +910,7 @@ struct Candidate {
     left_out: Option<String>,
 }
 
-const NOT_AGAIN: &str = "nothing to send again: it is on its way already, has arrived, or was cancelled";
+const NOT_AGAIN: &str = "nothing to send again: it is on its way already, has arrived, or was cancelled (or its company in Singapore has left, and IRAS would not get it any more)";
 
 /// The value of an option that is a time.
 fn moment(option: &str, value: &str) -> Result<OffsetDateTime, String> {
@@ -924,6 +924,8 @@ fn moment(option: &str, value: &str) -> Result<OffsetDateTime, String> {
 /// selection. For one document that is named: at once.
 async fn retry(st: &AppState, mut args: Vec<String>, json: bool, actor: &str) -> Result<Option<String>, String> {
     let (since, receiver) = (option(&mut args, "--failed-since")?, option(&mut args, "--receiver")?);
+    // (As `status` names an access point, too.)
+    let receiver = receiver.map(|r| r.trim_start_matches("ap:").to_string());
     let (unanswered, confirmed) = (flag(&mut args, "--reports-unanswered"), flag(&mut args, "--confirm-c5-missing"));
     let (until, yes) = (option(&mut args, "--until")?, flag(&mut args, "--yes"));
     let mut by = None;

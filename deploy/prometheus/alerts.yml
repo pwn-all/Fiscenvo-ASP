@@ -29,7 +29,7 @@ groups:
       - alert: AspDocumentsDelayed
         expr: max(asp_documents_delayed) > 0
         labels: { severity: warn }
-        annotations: { summary: "documents without a receipt 10 minutes after their sending began, as their clients have been told: Peppol asks for an investigation at once (docs/OPERATIONS.md, Incidents)" }
+        annotations: { summary: "documents without a receipt 10 minutes after they were accepted (their clients have been told, unless no worker has tried them yet): Peppol asks for an investigation at once (docs/OPERATIONS.md, Incidents)" }
       - alert: AspReceiptsLate
         expr: sum(increase(asp_as4_receipts_late_total[1h])) > 0
         labels: { severity: warn }

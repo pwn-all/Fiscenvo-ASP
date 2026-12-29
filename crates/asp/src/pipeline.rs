@@ -410,6 +410,9 @@ pub async fn retry_only(
                 (direction = 'outbound' AND state = 'failed' AND receipt IS NULL
                   AND (NOT (mls_rejected OR report_stands) OR undelivered AND taken.back)
                   AND NOT EXISTS (SELECT 1 FROM clearances c WHERE c.document_id = d.id AND c.state = 'cancelled')
+                  AND (NOT starts_with(sender, '0195:') OR fta_state <> 'pending' OR EXISTS (
+                           SELECT 1 FROM participants p WHERE p.client_id = d.client_id AND lower(p.value) = lower(d.sender)
+                                                          AND p.status IN ('registered', 'deleting', 'delete_failed')))
                   AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'send' AND ref_id = d.id AND done_at IS NULL)) AS send_failed,
                 (fta_state = 'failed' AND NOT fta_mls_rejected AND tdd_receipt IS NULL
                   AND (NOT mls_rejected OR ",
