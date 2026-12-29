@@ -120,6 +120,19 @@ fn run(env: &[(&'static str, String)], args: &[&str]) -> (i32, String, String) {
     )
 }
 
+/// [`run`], with `content` as its standard input, which can be read and not opened by its name: a socket, as the pipe of
+/// another user is for a command under `systemd-run --pipe -p User=…`.
+fn run_with_input(env: &[(&'static str, String)], args: &[&str], content: &str) -> (bool, String) {
+    let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut c = cmd(env, args);
+    c.stdin(std::os::fd::OwnedFd::from(theirs)).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = c.spawn().unwrap();
+    std::io::Write::write_all(&mut ours, content.as_bytes()).unwrap();
+    drop(ours);
+    let out = child.wait_with_output().unwrap();
+    (out.status.success(), String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned())
+}
+
 /// A fresh test database for the binary (a schema chosen by the URL's search_path, or through PgBouncer a
 /// database of its own; then also the direct address migrations use).
 async fn schema_url(schema: &str) -> Option<String> {
@@ -146,11 +159,15 @@ fn keygen_needs_no_configuration_and_prints_32_random_bytes() {
     assert_ne!(a, b);
 }
 
+/// Nor does a forgotten one start the service, with all of its settings there.
 #[test]
-fn an_unknown_command_prints_the_usage() {
-    let (code, _, err) = run(&[], &["frobnicate"]);
-    assert_eq!(code, 1);
-    assert!(err.contains("usage:") && err.contains("participant-verify"), "{err}");
+fn an_unknown_command_or_none_prints_the_usage() {
+    let all = test_stage(&Files::new(), "postgres-nowhere://asp_test_none");
+    for (env, args) in [(&[][..], &["frobnicate"][..]), (&[], &[]), (&all, &[])] {
+        let (code, out, err) = run(env, args);
+        assert_eq!((code, out.as_str()), (1, ""), "{args:?}: {err}");
+        assert!(err.starts_with("usage:") && err.contains("participant-verify"), "{args:?}: {err}");
+    }
 }
 
 #[test]
@@ -271,6 +288,35 @@ async fn the_operator_commands_manage_clients_keys_participants_and_report_previ
     let out = set.wait_with_output().unwrap();
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success() && said.contains("record lacks legal_id, address, contact, "), "{said}");
+    // Somebody types one for as long as it takes: until then there is no transaction, which the database would end.
+    let typed = f.path("typed");
+    assert!(Command::new("mkfifo").arg(&typed).status().unwrap().success());
+    let named = with(env.clone(), "PGAPPNAME", Some("st_typed"));
+    let set = cmd(&named, &["end-user-set", &pid, &typed]).stdout(Stdio::piped()).spawn().unwrap();
+    // (This end opens once the command has the other one.)
+    let mut keyboard = std::fs::File::options().write(true).open(&typed).unwrap();
+    let begun = "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'st_typed' AND state LIKE 'idle in transaction%'";
+    assert_eq!(sqlx::query_scalar::<_, i64>(begun).fetch_one(&pool).await.unwrap(), 0);
+    std::io::Write::write_all(&mut keyboard, br#"{"legal_name":"Acme Trading L.L.C"}"#).unwrap();
+    drop(keyboard);
+    assert!(set.wait_with_output().unwrap().status.success());
+    // Every command that is given a file takes its own standard input: all of it is read, and `junk` is not what they want.
+    for input in ["-", "/dev/stdin"] {
+        let (done, said) = run_with_input(&env, &["end-user-set", &pid, input], r#"{"agreement_date":"2026-12-01"}"#);
+        assert!(done && said.contains("record lacks legal_id, address, "), "{input}: {said}");
+        let evidence = f.path("evidence");
+        for (args, answer) in [
+            (&["end-user-set", &pid, input][..], "expected value at line 1 column 1"),
+            (&["rules-import", input], "is not that of an archive this release uses"),
+            (&["sml-smp-certificate", input], "SML management requires SML_API_URL"),
+            (&["participant-migrate-out", &pid, input], "invalid SML migration key"),
+            (&["participant-migrate-in", &pid, input, "--against", "x"], "in the wrong state for migration"),
+            (&["testbed-send", input, &evidence], "1 of 1 files without a receipt"),
+        ] {
+            let (done, said) = run_with_input(&env, args, "junk");
+            assert!(!done && said.contains(answer), "{args:?}: {said}");
+        }
+    }
     let (code, out, _) = run(&env, &["participant-checked", &pid, "--against", "EmaraTax", "--by", "Jane Doe"]);
     assert_eq!((code, out.starts_with("the record of 2")), (0, true), "{out}");
     let (code, out, _) = run(&env, &["end-user-evidence", &pid]);
@@ -289,6 +335,20 @@ async fn the_operator_commands_manage_clients_keys_participants_and_report_previ
     assert!(all["needs_somebody"] == true && all["queue"]["needs_somebody"] == true, "{all:#}");
     let (code, out, err) = run(&env, &["document-retry", "--failed-since", "2026-12-01"]);
     assert_eq!((code, out.as_str()), (0, "none"), "{err}");
+    // One that waits for its receiver goes now, and the operator reads what he was spared.
+    let document = Uuid::new_v4();
+    let waits = "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, sender, receiver, doctype, process,
+                                        request_sha256, payload, sbdh_instance_id, retain_until)
+                 VALUES ($1, $2, 'outbound', 'validated', 'not_required', 'invoice', '0235:1001234567', '0235:1007654321', 'd',
+                         'p', '', '', 'i', now())";
+    sqlx::query(waits).bind(document).bind(Uuid::parse_str(&client).unwrap()).execute(&pool).await.unwrap();
+    let job = "INSERT INTO jobs (kind, ref_id, attempts, max_attempts, run_at) VALUES ('send', $1, 9, 22, '2100-06-01 12:00+00')";
+    sqlx::query(job).bind(document).execute(&pool).await.unwrap();
+    let (code, out, err) = run(&env, &["document-retry", &document.to_string()]);
+    let now = format!("{document}: send is tried now, it would have waited until 2100-06-01T12:00:00Z");
+    assert_eq!((code, out), (0, now), "{err}");
+    let (code, _, err) = run(&env, &["document-retry", &document.to_string()]);
+    assert_eq!((code, err.contains("nothing to retry")), (1, true), "{err}");
     let (code, out, _) = run(&env, &["participant-list", "--status", "pending", "--json"]);
     assert_eq!((code, out.as_str()), (0, "]"), "it is pending: {out}");
     let (code, _, err) = run(&env, &["participant-remove", &pid]);
@@ -348,12 +408,15 @@ async fn the_operator_commands_manage_clients_keys_participants_and_report_previ
     let removed =
         "ALTER TABLE audit_log DISABLE TRIGGER USER; DELETE FROM audit_log WHERE id = (SELECT max(id) FROM audit_log)";
     sqlx::raw_sql(removed).execute(&pool).await.unwrap();
-    let (code, out, err) = run(&live, &["audit-verify", head]);
-    assert_eq!(
-        (code, out.as_str(), err.contains(&format!("removed: entry {} (id ", newest["n"]))),
-        (1, "", true),
-        "{err}"
-    );
+    // All of that is where a script keeps it, with the head to go on with once somebody has looked.
+    let found = cmd(&live, &["audit-verify", head]).output().unwrap();
+    let [said, err] = [found.stdout, found.stderr].map(|s| String::from_utf8(s).unwrap());
+    let removed = format!("removed: entry {} (id ", newest["n"]);
+    assert!(found.status.code() == Some(1) && said.starts_with(&removed) && !err.contains(&removed), "{said}{err}");
+    assert!(said.lines().last().unwrap().starts_with("head ") && said.lines().count() == 2, "{said}");
+    assert!(err.contains("1 of these need somebody: docs/OPERATIONS.md, \"See whether"), "{err}");
+    let (code, out, err) = run(&live, &["audit-verify", "yesterday's"]);
+    assert_eq!((code, out.as_str(), err.contains("a head is <number>:<MAC>")), (1, "", true), "{err}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -681,12 +744,15 @@ async fn the_development_fake_peer_starts_answers_and_stops_on_sigterm() {
     let (code, _, err) = run(&[], &["fake-peer"]);
     assert_eq!((code, err.lines().last()), (1, Some("FAKE_PEER_CERT_PATH is required")));
     let port = common::free_port();
+    // The access point's certificate as its CA delivers it, with the chain.
+    let chain = std::fs::read_to_string(f.path("ap.pem")).unwrap() + &peppol::testpki::TestCa::new("Test AP CA").pem;
+    std::fs::write(f.path("chain.pem"), chain).unwrap();
     let env = vec![
         ("FAKE_PEER_ADDR", format!("127.0.0.1:{port}")),
         ("FAKE_PEER_CERT_PATH", f.path("ap.pem")),
         ("FAKE_PEER_KEY_PATH", f.path("ap.key")),
         ("FAKE_PEER_CONFIRM_URL", "http://127.0.0.1:9/as4".into()),
-        ("FAKE_PEER_CONFIRM_CERT_PATH", f.path("ap.pem")),
+        ("FAKE_PEER_CONFIRM_CERT_PATH", f.path("chain.pem")),
     ];
     let mut child = cmd(&env, &["fake-peer"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     let http = reqwest::Client::new();

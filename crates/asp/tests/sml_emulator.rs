@@ -669,13 +669,19 @@ async fn operator_binary_uses_the_smp_identity_and_only_trusts_the_test_server_w
         .env("SMP_KEY_PATH", write("smp.key", cfg.smp_key_pem.as_ref().unwrap()))
         .args(["sml-smp-register", IP]);
     let ca = write("server.pem", &server.ca);
-    let next = write("next.pem", &server.smp_ca.issue("old", 11).0);
-    let (denied, ok, announced) = tokio::task::spawn_blocking(move || {
+    // The new certificate as its CA delivers it, with the chain.
+    let next = write("next.pem", &(server.smp_ca.issue("old", 11).0 + &server.smp_ca.pem));
+    let (denied, ok, updated, announced, deleted) = tokio::task::spawn_blocking(move || {
         let denied = cli.output().unwrap();
         let ok = cli.env("SML_TEST_CA_PATH", ca).output().unwrap();
-        let mut announce = std::process::Command::new(cli.get_program());
-        announce.env_clear().envs(cli.get_envs().filter_map(|(name, value)| Some((name, value?))));
-        (denied, ok, announce.arg("sml-smp-certificate").arg(next).output().unwrap())
+        let another = |args: &[&str]| {
+            let mut another = std::process::Command::new(cli.get_program());
+            another.env_clear().envs(cli.get_envs().filter_map(|(name, value)| Some((name, value?))));
+            another.args(args).output().unwrap()
+        };
+        let updated = another(&["sml-smp-update", "192.0.2.2"]);
+        let announced = another(&["sml-smp-certificate", next.to_str().unwrap()]);
+        (denied, ok, updated, announced, another(&["sml-smp-delete"]))
     })
     .await
     .unwrap();
@@ -683,14 +689,24 @@ async fn operator_binary_uses_the_smp_identity_and_only_trusts_the_test_server_w
     let said = String::from_utf8_lossy(&denied.stderr);
     let why = said.lines().find(|l| l.contains("SML unreachable")).unwrap_or_default();
     assert!(!denied.status.success() && why.contains("invalid peer certificate"), "{denied:?}");
-    assert!(ok.status.success(), "{ok:?}");
-    assert_eq!(server.state.lock().unwrap().smps["old"].logical, "https://old.example");
+    // Each says that it is done, and of what.
+    for (out, done) in [
+        (&ok, "old: registered in the SML\n"),
+        (&updated, "old: updated in the SML\n"),
+        (&deleted, "old: removed from the SML\n"),
+    ] {
+        assert!(out.status.success() && String::from_utf8_lossy(&out.stdout) == done, "{done}: {out:?}");
+    }
+    assert!(server.state.lock().unwrap().smps.is_empty());
     let said = String::from_utf8_lossy(&announced.stdout);
     assert!(
         announced.status.success() && said.contains("Announced for ") && said.contains("sml-smp-read"),
         "{announced:?}"
     );
     assert_eq!(server.state.lock().unwrap().announced.len(), 1);
+    let serials = "SELECT array_agg(DISTINCT detail->>'serial') FROM audit_log WHERE action = 'sml.smp_certificate'";
+    let serials: Vec<Option<String>> = sqlx::query_scalar(serials).fetch_one(&env.st.db).await.unwrap();
+    assert_eq!(serials, [Some("11".to_string())]);
     status(&env, &api_key, &local_id, "unverified", "").await;
 }
 

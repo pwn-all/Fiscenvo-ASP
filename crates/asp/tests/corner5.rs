@@ -325,6 +325,14 @@ async fn a_moment_without_the_buyer_in_the_dns_makes_no_slovak_invoice_only_repo
     let second = reported(2).await;
     attempts(&[true, true]).await;
     assert!(!told(&second).await);
+    // Whoever has it tried now, because the buyer says that he is there, does not bring that about: the looks begin again.
+    for _ in 0..3 {
+        fiscenvo_asp::cli::command(&w.env.st, "document-retry", std::slice::from_ref(&second)).await.unwrap();
+        fiscenvo_asp::jobs::run_due(&asks).await.unwrap();
+        assert!(!told(&second).await);
+    }
+    attempts(&[true]).await;
+    assert!(!told(&second).await, "the second look");
     // The next look is not before the name servers on the way have forgotten the last answer, whatever else gets through, and
     // the looks are no failures. Until then its client hears that the buyer is not to be found.
     let waits =

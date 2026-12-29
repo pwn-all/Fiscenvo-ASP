@@ -1246,7 +1246,7 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String], actor: &str) -> Resu
         _ => return Err(format!("usage:{CLI_USAGE}")),
     };
     // (One that only reads waits for nobody.)
-    if crate::cli::changes(cmd) {
+    if crate::cli::changes(cmd, args) {
         crate::audit::commit(tx, st).await.map_err(e)?;
         st.wake.notify_one();
     }

@@ -11,7 +11,7 @@ use crate::transport::{self, Lookup, SendError};
 use crate::{AppState, config, net};
 
 /// The identifier schemes of these countries.
-const SCHEMES: [&str; 4] = ["0195", "0230", "0245", "0248"];
+pub(crate) const SCHEMES: [&str; 4] = ["0195", "0230", "0245", "0248"];
 
 pub fn publishes(scheme: &str) -> bool {
     SCHEMES.contains(&scheme)

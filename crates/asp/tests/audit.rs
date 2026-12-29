@@ -30,9 +30,14 @@ async fn of_2_0(env: &Env, action: &str) {
     q.bind(json!({ "b": 1, "a": "\u{e9}" })).execute(&env.st.db).await.unwrap();
 }
 
+/// What `audit-verify` prints; Err: it has found something (or could not look).
 async fn verify(env: &Env, head: Option<&str>) -> Result<String, String> {
-    let head: Vec<String> = head.map(str::to_string).into_iter().collect();
-    audit::cli(&env.st, "audit-verify", &head).await
+    verify_with(&env.st, head).await
+}
+
+async fn verify_with(st: &AppState, head: Option<&str>) -> Result<String, String> {
+    let (said, amiss) = audit::verify(st, head).await?;
+    if amiss == 0 { Ok(said) } else { Err(said) }
 }
 
 /// The head in what `audit-verify` has printed.
@@ -90,6 +95,8 @@ async fn in_production_every_command_that_changes_something_wants_a_name() {
         "audit-log",
         "audit-verify",
         "audit-export",
+        // (Until it is told to send one again.)
+        "peppol-reports",
     ]);
     let (nobody, somebody) = (in_production(&env, None), in_production(&env, Some("Omar Said")));
     for cmd in cli::commands() {
@@ -100,6 +107,26 @@ async fn in_production_every_command_that_changes_something_wants_a_name() {
             // Before anything else, whatever its other arguments are.
             assert_eq!(command(&nobody, cmd, &["x", "y"]).await, Err(e));
         }
+    }
+    // Whoever only counts is asked for none either, and changes nothing.
+    let id = Uuid::new_v4().to_string();
+    let selections = [
+        &["document-retry", "--failed-since", "2026-01-01"][..],
+        &["document-retry", "--reports-unanswered"],
+        &["peppol-reports"],
+    ];
+    for words in selections {
+        command(&nobody, words[0], &words[1..]).await.unwrap_or_else(|e| panic!("{words:?}: {e}"));
+    }
+    for words in [
+        &[selections[0], &["--yes"]].concat()[..],
+        &[selections[1], &["--until", "2026-12-29T14:05:00Z", "--confirm-c5-missing", "--yes"]].concat(),
+        &[selections[2], &["--resend", "2026-11"]].concat(),
+        &["document-retry", &id],
+        &["document-retry", &id, "--json"],
+    ] {
+        let refused = command(&nobody, words[0], &words[1..]).await.unwrap_err();
+        assert!(refused.contains("say who you are with --by"), "{words:?}: {refused}");
     }
     // The usage names each of them, and nothing else does more than print (or serve a development).
     let usage = cli::usage();
@@ -260,7 +287,8 @@ async fn every_command_that_changes_something_leaves_its_entry() {
     std::fs::remove_dir_all(&dir).unwrap();
 
     let live = in_production(&env, None);
-    let wanted: BTreeSet<&str> = cli::commands().filter(|cmd| cli::actor(&live, cmd, &[]).is_err()).collect();
+    let resend = ["--resend".to_string()];
+    let wanted: BTreeSet<&str> = cli::commands().filter(|cmd| cli::actor(&live, cmd, &resend).is_err()).collect();
     assert_eq!(*walked.borrow(), wanted, "every one of them");
     for env in [&env, &new] {
         // No entry was left to others to seal, and none has a secret in it, or what a record was checked against.
@@ -569,7 +597,7 @@ async fn what_somebody_with_the_database_does_to_the_log_is_found() {
     let mut cfg = (*env.st.cfg).clone();
     cfg.archive_keys = vec![("t2".into(), [8; 32])];
     let other = AppState::with_pool(cfg.clone(), env.st.db.clone()).unwrap();
-    let said = audit::cli(&other, "audit-verify", &[]).await.unwrap_err();
+    let said = verify_with(&other, None).await.unwrap_err();
     assert!(said.contains("cannot be checked without the key \"t1\" in ARCHIVE_KEYS: entry 1"), "{said}");
     // While ARCHIVE_KEYS are rotated both are there, and the chain goes on with the new one.
     cfg.archive_keys.push(("t1".into(), [9; 32]));
@@ -791,12 +819,12 @@ async fn the_chain_begins_with_the_upgrade_and_says_so() {
     std::fs::write(&dir, "{}").unwrap();
     let cfg = config(&cert, &key, "http://127.0.0.1:9/as4", dir.to_str().unwrap());
     let st = AppState::with_pool(cfg, old.clone()).unwrap();
-    let said = async |args: &[String]| audit::cli(&st, "audit-verify", args).await;
-    let empty = said(&[]).await.unwrap();
+    let said = async |known: Option<String>| verify_with(&st, known.as_deref()).await;
+    let empty = said(None).await.unwrap();
     assert!(empty.contains("0 entries, every one there"), "{empty}");
-    assert_eq!(said(&[head(&empty)]).await, Ok(empty), "the head of an empty chain");
+    assert_eq!(said(Some(head(&empty))).await, Ok(empty), "the head of an empty chain");
     command(&st, "client-create", &["Falcon Trading"]).await.unwrap();
-    let begun = said(&[]).await.unwrap();
+    let begun = said(None).await.unwrap();
     assert!(
         begun.starts_with("the chain begins at 2")
             && begun.contains(" the 3 entries from before ")
@@ -809,14 +837,14 @@ async fn the_chain_begins_with_the_upgrade_and_says_so() {
     let hooks = "SELECT string_agg(target, ' ' ORDER BY id) FROM audit_log WHERE target LIKE 'https:%'";
     let hooks: String = sqlx::query_scalar(hooks).fetch_one(&old).await.unwrap();
     assert_eq!(hooks, "https://erp.example/a https://erp.example:8443 https://erp.example");
-    let during = said(&[]).await.unwrap_err();
-    assert!(during.contains(", webhook.set by operator)") && said(&[head(&during)]).await.is_ok(), "{during}");
+    let during = said(None).await.unwrap_err();
+    assert!(during.contains(", webhook.set by operator)") && said(Some(head(&during))).await.is_ok(), "{during}");
     // One put in among them since then has a row in the chain, or is counted.
     sqlx::raw_sql("INSERT INTO audit_log (id, actor, action) VALUES (0, 'operator', 'client.create')")
         .execute(&st.db)
         .await
         .unwrap();
-    assert!(said(&[]).await.unwrap_err().contains("not sealed by who wrote it: no place in the chain (id 0, "));
+    assert!(said(None).await.unwrap_err().contains("not sealed by who wrote it: no place in the chain (id 0, "));
     std::fs::remove_file(&dir).unwrap();
 }
 

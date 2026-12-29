@@ -528,6 +528,54 @@ async fn the_way_of_a_document_is_shown_without_what_it_says() {
     assert!(say(&w.env, "document-show", &[&Uuid::new_v4().to_string()]).await.unwrap_err().contains("no document"));
 }
 
+/// What its receiver has said of a document, and when: beside it, as with the reports.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_answer_of_its_receiver_is_shown_with_the_document() {
+    use peppol::mls::Code;
+    let w = need_db!(world("ops_answers").await);
+    let own =
+        async |id: &str| row(&ask(&w.env, "document-show", &[id]).await["messages"], "message", "document").clone();
+    let mut ids = vec![];
+    for (n, code) in [(1, Code::Accepted), (2, Code::AcknowledgedOnly), (3, Code::Rejected)] {
+        let id = w.submit(&invoice(n)).await;
+        w.reaches(&id, "sent", "accepted").await;
+        let before = own(&id).await;
+        assert!(before["answer"].is_null() && before["answered"].is_null(), "{before}");
+        let sbdh = before["sbdh_id"].as_str().unwrap();
+        let (h, said) = mls_message("000333", sbdh, code);
+        assert_eq!(w.env.as4_send(&w.peers[0].creds, &h, &said, &new_message_id()).await.0, 200);
+        // Another one is not the answer any more.
+        let (h, said) = mls_message("000333", sbdh, Code::Accepted);
+        assert_eq!(w.env.as4_send(&w.peers[0].creds, &h, &said, &new_message_id()).await.0, 200);
+        let at = "SELECT to_char(mls_received_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM documents WHERE id = $1::uuid";
+        let at: String = sqlx::query_scalar(at).bind(&id).fetch_one(&w.env.st.db).await.unwrap();
+        let shown = own(&id).await;
+        assert_eq!((&shown["answer"], &shown["answered"]), (&json!(code.as_str()), &json!(at)), "{shown}");
+        let text = say(&w.env, "document-show", &[&id]).await.unwrap();
+        let line = text.lines().find(|l| l.starts_with("document  ")).unwrap();
+        assert!(line.ends_with(&format!("  {}      {at}", code.as_str())), "{text}");
+        ids.push((id, shown));
+    }
+    // An access point of 2.0.1 has not kept the time with the document.
+    exec(&w.env, "UPDATE documents SET mls_received_at = NULL").await;
+    for (id, shown) in &ids {
+        assert_eq!(own(id).await, *shown);
+    }
+    // What nobody has written down is not made up.
+    exec(&w.env, "UPDATE documents SET mls_received_at = '2026-12-29 10:00+00'; DELETE FROM document_events").await;
+    let shown = own(&ids[0].0).await;
+    assert_eq!((&shown["answer"], &shown["answered"]), (&Value::Null, &json!("2026-12-29T10:00:00Z")), "{shown}");
+
+    // Of a received document the answer is ours: a message of its own.
+    let (received, ..) = w.received(7).await;
+    w.attempt().await;
+    let shown = ask(&w.env, "document-show", &[&received]).await;
+    assert!(shown["events"].to_string().contains("MLS AP sent"), "{shown:#}");
+    let document = row(&shown["messages"], "message", "document");
+    assert!(document["answer"].is_null() && document["answered"].is_null(), "{document}");
+    row(&shown["messages"], "message", "status message AP");
+}
+
 /// Counted first, then sent, and told why something stays behind.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_was_given_up_goes_out_again_together() {
@@ -1062,6 +1110,41 @@ async fn status_names_participants_whose_registration_does_not_get_on() {
     exec(&w.env, "UPDATE participants SET status = 'pending' WHERE value = '0245:1'").await;
     exec(&w.env, "UPDATE jobs SET created_at = now() - interval '2 hours'").await;
     assert_eq!(status(&w.env.st).await.1, ["participants"]);
+}
+
+/// A specification is not in the settings any more, perhaps by mistake: its participants stay registered, and nobody can
+/// send them anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_names_participants_for_whom_nothing_is_published() {
+    let w = need_db!(world("ops_unserved").await);
+    let norwegian = w.env.registered(w.client, "0192:900000111").await;
+    // Not these: one that can still be found, those of a national SMP, those that are not registered, a sandbox account.
+    for value in ["0192:900000222", "0192:900000333", "0192:900000444", "0192:900000555", "0245:2020317068"] {
+        w.env.registered(w.client, value).await;
+    }
+    exec(
+        &w.env,
+        "UPDATE participants SET specifications = '{bis-billing-3}' WHERE value NOT LIKE '0235:%';
+         UPDATE participants SET specifications = '{bis-billing-3,pint-ae}' WHERE value = '0192:900000333';
+         UPDATE participants SET status = 'unverified' WHERE value = '0192:900000444';
+         UPDATE participants SET status = 'sandbox' WHERE value = '0192:900000555'",
+    )
+    .await;
+    let (all, needs) = status(&w.env.st).await;
+    let part = &all["participants"];
+    assert_eq!(needs, ["participants"], "{all:#}");
+    assert_eq!(part["says"], "Participants: 2 for whom nothing is published (PEPPOL_SPECIFICATIONS)");
+    let row = &part["rows"][0];
+    assert_eq!((part["rows"].as_array().unwrap().len(), &row["participants"]), (1, &json!(2)), "{part:#}");
+    assert_eq!((&row["participant"], &row["identifier"]), (&json!(norwegian), &json!("0192:900000111")), "{row}");
+    assert_eq!(row["specifications"], json!(["bis-billing-3"]));
+    let (text, _) = ops::status(&w.env.st, false).await.unwrap();
+    assert!(text.contains("  2 registered for bis-billing-3, not in PEPPOL_SPECIFICATIONS: with this"), "{text}");
+    // It is exchanged again.
+    let mut cfg = (*w.env.st.cfg).clone();
+    cfg.specifications = fiscenvo_asp::spec::parse_list(["pint-ae", "bis-billing-3"].into_iter()).unwrap();
+    let (all, needs) = status(&AppState { cfg: cfg.into(), ..w.env.st.clone() }).await;
+    assert!(needs.is_empty(), "{all:#}");
 }
 
 /// docs/OPERATIONS.md, "A monthly Peppol report not sent".

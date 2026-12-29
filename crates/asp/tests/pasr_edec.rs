@@ -1451,11 +1451,19 @@ async fn lost_receipt_c5_re_first_verdict_wins_historical_evidence_retention_and
         sqlx::query(given_up).bind(in_rej_uuid).execute(&env.st.db).await.unwrap();
     }
     let args = [in_rej_id.clone(), "--json".into()];
-    let said = fiscenvo_asp::ops::cli(&env.st, "document-retry", &args, "operator").await.unwrap();
-    let said: serde_json::Value = serde_json::from_str(&said).unwrap();
-    assert_eq!(said["queued"], json!([{ "document": in_rej_id, "jobs": ["mls"] }]), "{said}");
-    let why = said["left_out"][0]["why"].as_str().unwrap();
-    assert!(why.contains("cannot be corrected") && why.contains("missing required reporting fields"), "{why}");
+    let retried = async || {
+        let said = fiscenvo_asp::ops::cli(&env.st, "document-retry", &args, "operator").await.unwrap();
+        let said: serde_json::Value = serde_json::from_str(&said).unwrap();
+        let why = said["left_out"][0]["why"].as_str().unwrap();
+        assert!(why.contains("cannot be corrected") && why.contains("missing required reporting fields"), "{why}");
+        said["queued"].clone()
+    };
+    assert_eq!(retried().await, json!([{ "document": in_rej_id, "jobs": ["mls"] }]));
+    // The same when it waits for its next attempt.
+    let waits = "UPDATE jobs SET attempts = 1, run_at = '2100-06-01 12:00+00' WHERE kind = 'mls' AND ref_id = $1 AND done_at IS NULL";
+    sqlx::query(waits).bind(in_rej_uuid).execute(&env.st.db).await.unwrap();
+    let now = json!([{ "document": in_rej_id, "jobs": ["mls"], "waited_until": { "mls": "2100-06-01T12:00:00Z" } }]);
+    assert_eq!(retried().await, now);
     let mls = "SELECT count(*) FROM jobs j JOIN documents d ON d.id = j.ref_id
                 WHERE j.kind = 'mls' AND j.done_at IS NULL AND d.fta_state = 'rejected' AND d.tdd_attempt = 0";
     assert_eq!(env.count(mls).await, 1, "and its report stays as it is");

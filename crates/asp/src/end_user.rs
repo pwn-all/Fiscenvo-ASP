@@ -520,7 +520,15 @@ fn id(s: &str) -> Result<Uuid, String> {
 /// Runs one of [`CLI_COMMANDS`] for `actor`; Ok is what to print.
 pub async fn cli(st: &AppState, cmd: &str, args: &[String], actor: &str) -> Result<String, String> {
     let e = |e: sqlx::Error| e.to_string();
-    let begin = if crate::cli::changes(cmd) { "BEGIN" } else { ONE_MOMENT };
+    // Before the transaction: somebody may be typing it, and the database ends one that says nothing for two leases.
+    let given: EndUser = match (cmd, args) {
+        ("end-user-set", [_, path]) => {
+            let file = crate::cli::input(path).and_then(std::io::read_to_string).map_err(|e| format!("{path}: {e}"))?;
+            serde_json::from_str(&file).map_err(|e| format!("{path}: {e}"))?
+        }
+        _ => EndUser::default(),
+    };
+    let begin = if crate::cli::changes(cmd, args) { "BEGIN" } else { ONE_MOMENT };
     let mut tx = st.db.begin_with(begin).await.map_err(e)?;
     let out = match (cmd, args) {
         ("participant-checked", [participant, options @ ..]) => {
@@ -537,10 +545,8 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String], actor: &str) -> Resu
             taken_on.ok_or("no participant with this id was taken on (a claim is checked by participant-verify)")?;
             check_in(&mut tx, st, participant, &check).await?
         }
-        ("end-user-set", [participant, path]) => {
+        ("end-user-set", [participant, _]) => {
             let participant = id(participant)?;
-            let file = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-            let given: EndUser = serde_json::from_slice(&file).map_err(|e| format!("{path}: {e}"))?;
             let changed = change_in(&mut tx, st, participant, None, &given, actor).await;
             changed.map_err(|e| format!("{participant}: {}", e.message))?;
             let items: Vec<String> = sqlx::query_scalar("SELECT end_user_items FROM participants WHERE id = $1")
@@ -552,11 +558,12 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String], actor: &str) -> Resu
         }
         ("end-user-evidence", [participant]) => evidence(&mut tx, st, id(participant)?).await?,
         ("end-users-due", []) => {
-            let rows: Vec<(Uuid, String, String, Uuid, String, String, Option<OffsetDateTime>, Vec<String>)> =
+            let rows: Vec<(Uuid, String, String, Uuid, String, String, Option<OffsetDateTime>, bool, Vec<String>)> =
                 sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                    "SELECT p.id, p.value, p.name, c.id, c.name, p.status, p.check_due, p.end_user_items
+                    "SELECT p.id, p.value, p.name, c.id, c.name, p.status, p.check_due, p.checked_at IS NULL,
+                            p.end_user_items
                        FROM participants p JOIN clients c ON c.id = p.client_id
-                      WHERE {TAKEN_ON} AND (NOT p.end_user_items @> $1
+                      WHERE {TAKEN_ON} AND (NOT p.end_user_items @> $1 OR p.checked_at IS NULL
                                             OR coalesce(p.check_due < now() + interval '30 days', true))
                       ORDER BY p.check_due NULLS FIRST, p.value"
                 )))
@@ -565,8 +572,9 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String], actor: &str) -> Resu
                 .await
                 .map_err(e)?;
             rows.iter()
-                .map(|(id, value, name, client, client_name, status, due, items)| {
-                    let due = due.map_or("now, never checked".into(), crate::rfc3339);
+                .map(|(id, value, name, client, client_name, status, due, unchecked, items)| {
+                    let due =
+                        due.map_or("now".into(), crate::rfc3339) + if *unchecked { ", never checked" } else { "" };
                     let lacks = lacks(None, items);
                     format!(
                         "{id}\t{value}\t{name}\tclient {client} ({client_name})\t{status}\tcheck due {due}\t{lacks}"
@@ -588,7 +596,7 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String], actor: &str) -> Resu
         }
         _ => return Err(crate::cli::usage()),
     };
-    if crate::cli::changes(cmd) {
+    if crate::cli::changes(cmd, args) {
         crate::audit::commit(tx, st).await.map_err(e)?;
     }
     Ok(out)

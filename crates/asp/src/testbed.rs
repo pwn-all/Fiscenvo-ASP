@@ -24,7 +24,7 @@ pub async fn send(st: &AppState, file: &str, dir: &str, instance: Option<&str>) 
         return Err("testbed-send is for the Peppol Testbed: PEPPOL_STAGE=test only".into());
     }
     let mut content = vec![];
-    let read = std::fs::File::open(file).and_then(|f| f.take(MAX + 1).read_to_end(&mut content));
+    let read = crate::cli::input(file).and_then(|f| f.take(MAX + 1).read_to_end(&mut content));
     read.map_err(|e| format!("{file}: {e}"))?;
     within(&content).map_err(|e| format!("{file}: {e}"))?;
     let mut files = match content.starts_with(b"PK") {
