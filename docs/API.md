@@ -222,7 +222,7 @@ curl -sS -X POST $ASP_API/v1/documents/$ID/retry -H "Authorization: Bearer $ASP_
 * It answers `409`, with the reason, when nothing has failed; when the receiver has refused the document or you have
   cancelled it; when the tax authority has refused the report, which only your service provider sends again; and while
   the report of a document that could not be delivered is being taken back. That one can be sent once `fta_state` is
-  `withdrawn` or `not_required`.
+  `withdrawn` or `not_required`; asking sooner does not hurry it.
 * The receiver does not book it twice. It is another message only when their access point has refused every earlier one
   with a signed error; such an access point refuses a repeat of the same one for ever. After an attempt without an answer
   it stays the same message: an access point that has it already says so, and the document is `sent`.

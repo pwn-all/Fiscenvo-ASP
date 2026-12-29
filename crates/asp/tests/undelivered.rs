@@ -1707,21 +1707,23 @@ async fn a_client_has_its_document_sent_again() {
     assert!(w.events(&id).await.contains("retried by the client after the attempts ran out"));
     refused(&id, "nothing of it has failed").await;
 
-    // Its report is being taken back: too early. That goes on at once then, also what it waits for itself.
+    // Its report is being taken back: too early. However often its client asks, corner 5 gets nothing sooner for that. The
+    // operator's word has it go on at once, also what it waits for itself.
     w.env.c5.down.store(true, Relaxed);
     let id = w.refused("AE", 4, "pending").await;
     w.env.run_jobs().await;
     let later = "UPDATE jobs SET run_at = now() + interval '5 hours' WHERE ref_id = $1 AND done_at IS NULL";
-    // (However often it is asked for: nothing was sent.)
+    w.sql(later, &id).await;
+    let due =
+        "SELECT count(*) FROM jobs WHERE kind IN ('report', 'report_withdraw') AND done_at IS NULL AND run_at <= now()";
+    let entries = "SELECT count(*) FROM audit_log WHERE action = 'document.retry'";
+    let before = w.env.count(entries).await;
     for _ in 0..6 {
-        w.sql(later, &id).await;
         refused(&id, "is being taken back").await;
     }
-    let waits = "SELECT count(*) FROM jobs WHERE kind IN ('report', 'report_withdraw') AND done_at IS NULL AND run_at";
-    assert_eq!(
-        (w.env.count(&format!("{waits} > now()")).await, w.env.count(&format!("{waits} <= now()")).await),
-        (0, 2)
-    );
+    assert_eq!((w.env.count(due).await, w.env.count(entries).await), (0, before));
+    assert!(w.retry(&id).await.unwrap_err().contains("is being taken back"));
+    assert_eq!((w.env.count(due).await, w.env.count(entries).await), (2, before + 1));
     w.env.c5.down.store(false, Relaxed);
     w.reaches(&id, "failed", "withdrawn").await;
     let id = w.given_up("AE", 2, "accepted").await;
@@ -2179,10 +2181,17 @@ async fn a_report_that_is_nowhere_does_not_go_out_after_its_document() {
             assert_eq!(w.cancel(&id).await.0, 202);
             turns.rollback().await.unwrap();
             worker.await.unwrap();
-        } else if cancelled {
-            assert_eq!(w.cancel(&id).await.0, 202);
         } else {
-            w.receiver_says(&id, Code::Rejected).await;
+            // Its next attempt was hours away: the withdrawal does not wait for that.
+            w.sql("UPDATE jobs SET run_at = now() + interval '5 hours' WHERE ref_id = $1 AND done_at IS NULL", &id)
+                .await;
+            if cancelled {
+                assert_eq!(w.cancel(&id).await.0, 202);
+            } else {
+                w.receiver_says(&id, Code::Rejected).await;
+            }
+            let due = "SELECT count(*) FROM jobs WHERE kind = 'report' AND done_at IS NULL AND run_at <= now()";
+            assert_eq!(w.env.count(due).await, 1, "{n}");
         }
         w.reaches(&id, "failed", "not_required").await;
         w.c5_busy(false).await;

@@ -954,7 +954,8 @@ async fn retry_in(
         queued.push(JOB_REPORT_WITHDRAW.0);
     }
     let withdrawing = queued.is_empty() && withdrawing;
-    if withdrawing && only.is_none() {
+    // (Not at a client's word, who may ask again and again: corner 5 would hear each time.)
+    if withdrawing && only.is_none() && by == "operator" {
         hurry_withdrawal_in(&mut tx, id).await?;
     }
     // By the rows themselves, as a withdrawal may have been brought forward, or ended, and nothing queued.
@@ -1061,7 +1062,17 @@ pub(crate) async fn request_withdrawal_in(conn: &mut Conn, st: &AppState, id: Uu
     .fetch_one(&mut *conn)
     .await?;
     if st.cfg.enable_tdd_withdraw {
-        return enqueue_in(conn, JOB_REPORT_WITHDRAW, id, 0).await;
+        enqueue_in(conn, JOB_REPORT_WITHDRAW, id, 0).await?;
+        // It waits for the job of the report, which has nothing to do any more where corner 5 has none, and may be asleep
+        // for hours.
+        let over = concat!(
+            "UPDATE jobs SET run_at = now()
+              WHERE id IN (SELECT j.id FROM jobs j JOIN documents d ON d.id = j.ref_id
+                            WHERE d.id = $1 AND j.kind = 'report' AND j.done_at IS NULL AND j.locked_until IS NULL AND j.run_at > now() AND ",
+            report_absent!(),
+            " FOR UPDATE OF j SKIP LOCKED)"
+        );
+        return sqlx::query(over).bind(id).execute(conn).await.map(|_| ());
     }
     let note = if undelivered {
         "Withdraw Tax Data Document deferred (ENABLE_TDD_WITHDRAW=false); once enabled, cancel the document to have its report withdrawn, or run document-retry to have it sent again"
