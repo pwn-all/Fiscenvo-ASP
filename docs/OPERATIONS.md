@@ -193,7 +193,9 @@ What the Directory still has to hear stays with the participant until the Direct
 `deletion`, under `untold` in `fiscenvo-asp participant-list`, which names a removed participant too until then. A worker tells
 it at once and goes on for three days; after that `status` names it, and `fiscenvo-asp directory-retry` tells it, however long
 ago it was. So it does after a time with `DIRECTORY_API_URL=off`, in which nobody is told, or when a node of 2.0 has
-registered or removed participants meanwhile. With `--all` it also repeats every entry that the Directory has.
+registered or removed participants meanwhile. With `--all` it also repeats every entry that the Directory has. A deletion is not
+sent any more once the SML names another provider for the company, as it would take that one's entry out: should your old entry
+still be there then, only that provider can have it changed.
 
 ### Who your end users are
 
@@ -291,9 +293,9 @@ fiscenvo-asp participant-remove <participant-id> "contract ended on 31 January" 
 fiscenvo-asp participant-list --status deleting    # its detail: what it waits for
 ```
 
-Nothing new is sent for it from that moment; what was accepted before still goes out, but not to IRAS. So in Singapore have the
-company stop first, and wait until none of its sales that have reached their buyer (`sent`, `delivered`) has the `fta_state`
-`pending`, nor `failed`: `document-retry` sends those to IRAS as long as the company is here.
+Nothing new is sent for it from that moment; what was accepted before still goes out. In Singapore it stays `deleting` until its last
+sales have gone to IRAS too, and only then says that you may take it out of the national SMP. What was given up on the way there
+(`status` names it) `document-retry` sends as long as the company is here.
 
 Until it is `deleted` no other provider can register the company, so the authorities give you a time from the day on which it was
 asked for: in Oman 1 working day, in Italy 2, in the UAE, Singapore, Slovakia, the Netherlands, Finland and Malaysia 3 (the

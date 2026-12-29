@@ -744,7 +744,8 @@ where
         Some(p) => p.collaboration(doctype, process),
         None => (process.clone(), doctype.uri()),
     };
-    let timestamp = time::OffsetDateTime::now_utc();
+    // (To the millisecond, as the message has it.)
+    let timestamp = time::OffsetDateTime::now_utc().truncate_to_millisecond();
     let meta = UserMessage {
         message_id: message_id(st, key),
         timestamp: as4::timestamp(timestamp),

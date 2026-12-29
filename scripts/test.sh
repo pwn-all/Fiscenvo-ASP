@@ -23,7 +23,8 @@ docker run -d --name "$PG" --network "$NET" --network-alias db --cpus 2 -m 2g --
 docker run -d --name "$S3" --cpus 1 -m 512m -e MINIO_ROOT_USER=asptest -e MINIO_ROOT_PASSWORD="$S3PW" -p 127.0.0.1::9000 \
   "$S3_IMAGE" server /tmp/data >/dev/null
 PGPORT=$(docker port "$PG" 5432/tcp | head -1 | cut -d: -f2); S3PORT=$(docker port "$S3" 9000/tcp | head -1 | cut -d: -f2)
-until docker exec "$PG" pg_isready -U asp -d asp_test_make >/dev/null 2>&1; do sleep 1; done
+# (Over TCP: while it is being set up it answers on its socket only, and goes down once more.)
+until docker exec "$PG" pg_isready -h 127.0.0.1 -U asp -d asp_test_make >/dev/null 2>&1; do sleep 1; done
 until curl -fsS "http://127.0.0.1:$S3PORT/minio/health/live" >/dev/null 2>&1; do sleep 1; done
 export DATABASE_URL_TEST="postgres://asp:$PW@127.0.0.1:$PGPORT/asp_test_make"
 if [ "${TEST_PGBOUNCER:-}" = 1 ]; then

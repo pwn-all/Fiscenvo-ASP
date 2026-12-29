@@ -748,12 +748,13 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
                 } else {
                     tracing::warn!(job = id, kind, attempts = job.attempts, error = %msg, "job failed for good");
                     sqlx::query(concat!(
-                        "UPDATE jobs SET done_at = now(), locked_until = NULL, last_error = $3 WHERE ",
+                        "UPDATE jobs SET done_at = now(), locked_until = NULL, last_error = $3, waits_for = $4 WHERE ",
                         held!()
                     ))
                     .bind(id)
                     .bind(job.lease)
                     .bind(&msg)
+                    .bind(who)
                     .execute(&mut *tx)
                     .await?;
                     let reopened = give_up(&mut tx, st, id, kind, job.ref_id, &msg).await?;
@@ -1624,10 +1625,11 @@ async fn report_to_iras(st: &AppState, job: &Job) -> Outcome {
     let (Some(to), Some(doctype), Some(process)) = (&st.cfg.iras, Id::parse(&d.doctype), Id::parse(&d.process)) else {
         return Outcome::Fail("IRAS_REPORTING is off, or the stored identifiers are unreadable".into());
     };
-    // Technical playbook, access point services 5.8 and 5.9: at every submission.
+    // Technical playbook, access point services 5.8 and 5.9: at every submission. (One that is to leave does so when its
+    // last sales have gone there: `owes_iras`.)
     let activated: Result<bool, sqlx::Error> = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM documents d JOIN participants p ON p.client_id = d.client_id AND lower(p.value) = lower(d.sender)
-                         WHERE d.id = $1 AND p.status = 'registered' AND p.tax_id <> $2
+                         WHERE d.id = $1 AND p.status IN ('registered', 'deleting', 'delete_failed') AND p.tax_id <> $2
                            AND p.country = 'SG' AND 'pint-sg' = ANY(p.specifications))",
     )
     .bind(id)
@@ -1719,12 +1721,29 @@ const LOOKS: u32 = 3;
 /// Every name server on the way keeps "no such name" for 15 minutes (the SML zone's SOA record): each look is past them.
 const BETWEEN_LOOKS: Duration = Duration::from_secs(20 * 60);
 
+/// When the clock of the answer to a message started that goes out at `$at`, by the job `$job` (`levels`). The time of its
+/// first transmission stays, as the other side may have that one, and only its receipt was lost. What the operator has
+/// sent again has a job, and a clock, of its own (a minute: the clocks of worker and database differ), unless the other
+/// side has answered (`$answered`) before it goes out.
+macro_rules! clock {
+    ($answered:literal, $at:literal, $job:literal) => {
+        concat!(
+            "CASE WHEN ",
+            $answered,
+            " IS NOT NULL OR as4_timestamp > (SELECT created_at - interval '1 minute' FROM jobs WHERE id = ",
+            $job,
+            ") THEN as4_timestamp ELSE ",
+            $at,
+            " END"
+        )
+    };
+}
+
 /// Records the access point a document goes to, only while this claim holds the job: a worker that lost its lease
 /// (stalled, partitioned) must not overwrite what the current holder recorded, or the MLS from the access point that has
 /// the document would be ignored. False, and nothing is recorded, when its cancellation at the tax authority was asked
-/// for (`myinvois::request_cancel` holds the same row). With what the service levels are measured from (`levels`): the
-/// time of the first transmission stays, as the receiver may have that one, and only its receipt was lost. That of what
-/// the operator sends again takes its place, unless the receiver has answered meanwhile.
+/// for (`myinvois::request_cancel` holds the same row). With what the service levels are measured from (`levels`,
+/// [`clock!`]).
 async fn record_dispatch(
     st: &AppState,
     job: &Job,
@@ -1734,18 +1753,18 @@ async fn record_dispatch(
     let mut tx = st.db.begin().await?;
     fence(&mut tx, job).await?;
     // Confirmed or refused by another one since this job looked for the receiver: `send` looks again.
-    let recorded = sqlx::query(
-        "UPDATE documents SET peer_ap = $2, send_tried_at = $3,
-                as4_timestamp = CASE WHEN mls_received_at IS NOT NULL THEN as4_timestamp WHEN send_tried_at IS NULL THEN $4
-                                     ELSE coalesce(as4_timestamp, $4) END,
-                envelope_bytes = CASE WHEN envelope_bytes IS NOT NULL THEN $5 END
-          WHERE id = $1 AND (state NOT IN ('delivered', 'failed') OR peer_ap = $2)",
-    )
+    let recorded = sqlx::query(concat!(
+        "UPDATE documents SET peer_ap = $2, send_tried_at = $3, as4_timestamp = ",
+        clock!("mls_received_at", "$4", "$6"),
+        ", envelope_bytes = CASE WHEN envelope_bytes IS NOT NULL THEN $5 END
+          WHERE id = $1 AND (state NOT IN ('delivered', 'failed') OR peer_ap = $2)"
+    ))
     .bind(job.ref_id)
     .bind(&going.peer)
     .bind(job.first_attempt)
     .bind(going.timestamp)
     .bind(bytes as i32)
+    .bind(job.id)
     .execute(&mut *tx)
     .await?;
     if recorded.rows_affected() == 0 {
@@ -2104,17 +2123,19 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                         .execute(&mut *tx)
                         .await?;
                         // The last time it may have reached corner 5: `report_unanswered` counts from there.
-                        sqlx::query(
+                        sqlx::query(concat!(
                             "UPDATE tdd_attempts SET peer_ap = $2, dispatched_at = now(),
-                                    unanswered = coalesce(unanswered, (dispatched_at IS NOT NULL)::int) + 1,
-                                    as4_timestamp = coalesce(as4_timestamp, $4), envelope_bytes = $5
+                                    unanswered = coalesce(unanswered, (dispatched_at IS NOT NULL)::int) + 1, as4_timestamp = ",
+                            clock!("mls_at", "$4", "$6"),
+                            ", envelope_bytes = $5
                               WHERE document_id = $1 AND transmission_key = $3",
-                        )
+                        ))
                         .bind(id)
                         .bind(&peer)
                         .bind(tx_key_ref)
                         .bind(timestamp)
                         .bind(bytes as i32)
+                        .bind(job.id)
                         .execute(&mut *tx)
                         .await?;
                         tx.commit().await
@@ -2623,17 +2644,19 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
                         .bind(&peer)
                         .execute(&mut *tx)
                         .await?;
-                        sqlx::query(
+                        sqlx::query(concat!(
                             "UPDATE tdd_attempts SET peer_ap = $2, dispatched_at = coalesce(dispatched_at, now()),
-                                    unanswered = coalesce(unanswered, (dispatched_at IS NOT NULL)::int) + 1,
-                                    as4_timestamp = coalesce(as4_timestamp, $4), envelope_bytes = $5
+                                    unanswered = coalesce(unanswered, (dispatched_at IS NOT NULL)::int) + 1, as4_timestamp = ",
+                            clock!("mls_at", "$4", "$6"),
+                            ", envelope_bytes = $5
                               WHERE document_id = $1 AND transmission_key = $3",
-                        )
+                        ))
                         .bind(id)
                         .bind(&peer)
                         .bind(w_tx_ref)
                         .bind(timestamp)
                         .bind(bytes as i32)
+                        .bind(job.id)
                         .execute(&mut *tx)
                         .await?;
                         tx.commit().await?;
@@ -3024,6 +3047,18 @@ fn mls_issues(errors: &Value) -> Vec<Issue> {
         .unwrap_or_default()
 }
 
+/// Singapore: whether a participant that is to leave has sales that still go to their buyers and to IRAS ([`report_to_iras`]).
+async fn owes_iras(st: &AppState, participant: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM participants p, jobs j JOIN documents d ON d.id = j.ref_id
+                         WHERE p.id = $1 AND starts_with(p.value, '0195:') AND j.done_at IS NULL AND j.kind IN ('send', 'iras')
+                           AND d.client_id = p.client_id AND lower(d.sender) = lower(p.value) AND d.fta_state = 'pending')",
+    )
+    .bind(participant)
+    .fetch_one(&st.db)
+    .await
+}
+
 /// Registers or removes a participant in the SML (or at its country's SMP), only from the state that asked for it: a registration that
 /// runs after the participant was deleted does nothing (and a deletion of a participant registered again
 /// neither). The new state, the partner's `participant.registered` and the job's end commit together, by the
@@ -3072,7 +3107,13 @@ async fn smp(st: &AppState, job: &Job, create: bool) -> Outcome {
             false => national_smp::all_types(&specifications),
         };
         let p = national_smp::Participant { value: &value, name: &name, types };
-        match national_smp::manage(st, create, &p).await {
+        let owes = if create { Ok(false) } else { owes_iras(st, participant).await };
+        let managed = match owes {
+            Ok(true) => Err(Trouble::Wait("its last sales still go to IRAS".into())),
+            Ok(false) => national_smp::manage(st, create, &p).await,
+            Err(e) => return db(e),
+        };
+        match managed {
             Ok(detail) => Ok(detail),
             Err(Trouble::Wait(why)) => {
                 let told = sqlx::query(

@@ -454,6 +454,9 @@ async fn a_document_is_found_by_everything_that_somebody_may_quote() {
     for id in [&uuid, &uuid.to_uppercase()] {
         assert_eq!(found(id).await, [sent.as_str()], "{id}");
     }
+    // One between two clients of ours is there twice, and its AS4 message id names both.
+    exec(&w.env, &format!("UPDATE documents SET sbdh_instance_id = '{its_sbdh}' WHERE id = '{sent}'")).await;
+    assert_eq!(found(&its_as4).await, [received.as_str(), sent.as_str()]);
     // More than one answer lists.
     exec(&w.env, "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, sender, receiver, doctype, process,
                                          request_sha256, payload, sbdh_instance_id, retain_until)
@@ -601,11 +604,32 @@ async fn what_was_given_up_is_selected_by_the_access_point_that_it_was_for() {
                    UPDATE jobs SET last_error = 'refused' WHERE kind = 'report'";
     exec(&w.env, refused).await;
     let since = (time::OffsetDateTime::now_utc() - time::Duration::days(1)).date().to_string();
-    for (receiver, documents) in [("POP000773", 1), (BUYER, 1), ("POP000333", 0)] {
+    let selected = async |receiver: &str| {
         let rows = ask(&w.env, "document-retry", &["--failed-since", &since, "--receiver", receiver]).await;
-        let found: Vec<_> = rows.as_array().unwrap().iter().map(|r| (&r["what"], &r["who"])).collect();
-        assert_eq!(found, vec![(&json!("report"), &json!("POP000773")); documents], "{receiver}: {rows:#}");
+        let of = |r: &Value| (r["what"].as_str().unwrap().to_string(), r["who"].as_str().unwrap().to_string());
+        rows.as_array().unwrap().iter().map(of).collect::<Vec<_>>()
+    };
+    let report = [("report".to_string(), "ap:POP000773".to_string())];
+    for (receiver, found) in [("POP000773", &report[..]), (BUYER, &report), ("POP000333", &[])] {
+        assert_eq!(selected(receiver).await, found, "{receiver}");
     }
+    // What is owed to a tax authority without an access point is nobody else's either.
+    let iras = format!(
+        "INSERT INTO jobs (kind, ref_id, max_attempts, done_at, last_error) VALUES ('iras', '{id}', 1, now(), 'no')"
+    );
+    exec(&w.env, &iras).await;
+    assert_eq!(selected("POP000333").await, []);
+
+    // It waited for its buyer's access point, which then refused the message: it waits for nobody any more.
+    w.down(true);
+    let refused = w.submit(&invoice(2)).await;
+    let waits = "SELECT count(*) FROM jobs WHERE kind = 'send' AND waits_for = 'ap:POP000333'";
+    w.env.until("waits", async || w.env.count(waits).await == 1).await;
+    w.peers[0].refuse.store(true, Relaxed);
+    w.down(false);
+    w.reaches(&refused, "failed", "withdrawn").await;
+    assert_eq!(w.env.count(waits).await, 0);
+    assert_eq!(selected("POP000333").await, [("send".to_string(), "ap:POP000333".to_string())]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

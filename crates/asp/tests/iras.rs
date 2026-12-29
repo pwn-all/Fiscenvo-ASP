@@ -568,6 +568,35 @@ async fn participant(w: &World) -> String {
     sqlx::query_scalar("SELECT id::text FROM participants").fetch_one(&w.env.st.db).await.unwrap()
 }
 
+/// What a company sold before it leaves still goes to its buyer and to IRAS, and only then does it leave.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_company_leaves_when_its_last_sales_have_gone_to_iras() {
+    let w = need_db!(world("iras_leaves").await);
+    w.c3.down.store(true, std::sync::atomic::Ordering::Relaxed);
+    let id = w.accepted(&sale(1)).await;
+    let of = format!("/v1/participants/{}", participant(&w).await);
+    assert_eq!(w.env.call(&w.key, M::DELETE, &of, None).await.0, 202);
+    let shown = async || {
+        let v = w.env.get(&w.key, &of).await.1;
+        (v["status"].as_str().unwrap().to_string(), v["status_detail"].as_str().unwrap_or("").to_string())
+    };
+    for _ in 0..3 {
+        w.env.run_jobs().await;
+    }
+    assert_eq!(shown().await, ("deleting".into(), "its last sales still go to IRAS".into()));
+    let (code, v) = w.env.submit(&w.key, &sale(2), None).await;
+    assert!((400..500).contains(&code), "nothing new: {code} {v}");
+    // The buyer has it, and IRAS is away.
+    w.next(&["503"]);
+    w.c3.down.store(false, std::sync::atomic::Ordering::Relaxed);
+    w.reaches(&id, "sent", "pending").await;
+    w.env.run_jobs().await;
+    assert_eq!(shown().await.0, "deleting");
+    w.reaches(&id, "sent", "accepted").await;
+    w.env.until("it has left", async || shown().await.0 == "deleted").await;
+    assert_eq!(w.kept(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_singaporean_participant_says_whether_iras_wants_its_sales() {
     let mut env = need_db!(

@@ -118,7 +118,7 @@ is corrected under the same number, and the new one takes its place (what some c
 
 Nearly every document has its receipt within a second. When one has none ten minutes after its sending began, you hear of it: the
 event `delayed` (`document.updated`) says why, and when the document is tried next. Once, and once more should the document fail and
-be sent again. It keeps `state` `validated`, and as long as it waits `GET /v1/documents/{id}` says the same, brought up to date:
+be sent again. (Of a Slovak buyer who is not on Peppol [another event](#oman-and-slovakia-reports-and-corrections) follows.) It keeps `state` `validated`, and as long as it waits `GET /v1/documents/{id}` says the same, brought up to date:
 
 ```json
 "delay": {
@@ -292,9 +292,7 @@ Directory (Belgium's `0208:`, Germany's public bodies `0204:`): there it is on, 
 change it later.
 
 `DELETE /v1/participants/{id}` takes a participant off the network: nothing new is sent for it from then on, what was accepted before
-still goes out, but in Singapore not to IRAS any more: submit no more, and wait until no sale that has reached its buyer (`sent`,
-`delivered`) has the `fta_state` `pending`, nor `failed`, which your service provider has to send again. Its `status` goes `deleting`, then
-`deleted`; only then can another provider register the company, so do it on the day on which you change. Your partner can do it for
+still goes out, and in Singapore to IRAS. Its `status` goes `deleting`, then `deleted`; only then can another provider register the company, so do it on the day on which you change. Your partner can do it for
 you, and the operator, whose reason `status_detail` then begins with. To change a participant's country or specifications, remove it
 and claim it again.
 

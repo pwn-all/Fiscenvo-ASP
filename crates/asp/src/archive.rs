@@ -59,12 +59,13 @@ pub async fn export(State(st): State<AppState>, c: Caller, Params(r): Params<Ran
     };
     let days = json!({ "from": r.from, "to": r.to });
     crate::audit::record(&st, &c.actor(), Some(c.client_id), "archive.export", "", days).await?;
-    let (tx, rx) = tokio::sync::mpsc::channel::<Line>(1);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Piece>(1);
     // Set only when every document was written: otherwise the stream ends with an error, so the client sees
     // the export is incomplete (it cannot always be told through a channel a slow client keeps full).
     let complete = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let done = complete.clone();
     tokio::spawn(async move {
+        let _slot = slot;
         let pace = Pace::new(st.cfg.cluster.body_min_rate, st.cfg.cluster.header_read_timeout);
         let outcome = tokio::time::timeout(EXPORT_MAX, write_lines(&st, c.client_id, from, to, &tx, pace)).await;
         match outcome {
@@ -84,12 +85,12 @@ pub async fn export(State(st): State<AppState>, c: Caller, Params(r): Params<Ran
             }
         }
     });
-    let body = crate::server::holding(axum::body::Body::from_stream(lines), slot);
+    let body = axum::body::Body::from_stream(lines);
     Ok(([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response())
 }
 
-type Line = Result<String, std::io::Error>;
-type Lines = tokio::sync::mpsc::Sender<Line>;
+type Piece = Result<axum::body::Bytes, std::io::Error>;
+type Pieces = tokio::sync::mpsc::Sender<Piece>;
 
 /// The client's side of an export: it must take what is sent at `rate` bytes a second on average, counting
 /// only the time spent waiting for it, after `grace` (as `server::WriteStall` asks of every answer).
@@ -105,9 +106,9 @@ impl Pace {
         Pace { rate, grace, sent: 0, waited: std::time::Duration::ZERO }
     }
 
-    /// A place for the next line, once the client has taken the one before the last; None when it went away. Asked for
-    /// before that line is made: nobody else waits for the room it takes while a client reads slowly.
-    async fn place<'a>(&mut self, out: &'a Lines) -> Result<Option<tokio::sync::mpsc::Permit<'a, Line>>, String> {
+    /// A place for the next piece, once the client has taken the one before the last; None when it went away. Asked for
+    /// before a line is made: nobody else waits for the room it takes while a client reads slowly.
+    async fn place<'a>(&mut self, out: &'a Pieces) -> Result<Option<tokio::sync::mpsc::Permit<'a, Piece>>, String> {
         let allowed = match self.rate {
             0 => EXPORT_MAX,
             r => (self.grace + std::time::Duration::from_secs_f64(self.sent as f64 / r as f64))
@@ -236,12 +237,12 @@ async fn write_lines(
     client: Uuid,
     from: time::OffsetDateTime,
     to: time::OffsetDateTime,
-    out: &Lines,
+    out: &Pieces,
     mut pace: Pace,
 ) -> Result<(), String> {
     let b64 = |v: Vec<u8>| base64::engine::general_purpose::STANDARD.encode(v);
     let mut after: Option<(time::OffsetDateTime, Uuid)> = None;
-    while let Some(place) = pace.place(out).await? {
+    while let Some(mut place) = pace.place(out).await? {
         // One document per query, after the last one sent: the connection goes back to the pool at once.
         let row: Option<ExportRow> = sqlx::query_as(concat!(
             "SELECT id, direction, state, fta_state, number, sender, receiver, ",
@@ -270,7 +271,7 @@ async fn write_lines(
         let Some(d) = row else { return Ok(()) };
         let (id, created) = (d.id, d.created_at);
         after = Some((created, id));
-        let _room = st.wait_for_room(st.size_of(id, d.envelope_bytes).await).await;
+        let room = st.wait_for_room(st.size_of(id, d.envelope_bytes).await).await;
         // (While it waited the document may have got another report than the one whose receipt it has here.)
         let open = async |field: &str, instance: Option<&str>, s: Option<Vec<u8>>| match s {
             Some(s) => {
@@ -309,9 +310,19 @@ async fn write_lines(
             "pint_version": d.pint_version,
             "events": events,
         });
-        let line = format!("{line}\n");
-        pace.sent += line.len() as u64;
-        place.send(Ok(line));
+        let mut line = axum::body::Bytes::from(format!("{line}\n"));
+        drop(room);
+        // In pieces: the export ends, and leaves its place among those of the account, when its client has the last of them.
+        loop {
+            let piece = line.split_to(line.len().min(crate::server::ANSWER_PIECE));
+            pace.sent += piece.len() as u64;
+            place.send(Ok(piece));
+            if line.is_empty() {
+                break;
+            }
+            let Some(next) = pace.place(out).await? else { return Ok(()) };
+            place = next;
+        }
     }
     Ok(())
 }

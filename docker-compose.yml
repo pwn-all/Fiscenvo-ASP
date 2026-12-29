@@ -81,7 +81,7 @@ services:
       # PostgreSQL 18 keeps the cluster in a versioned directory below this path (PGDATA=/var/lib/postgresql/18/docker).
       - pgdata:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U asp -d asp"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U asp -d asp"]
       interval: 5s
       retries: 20
 

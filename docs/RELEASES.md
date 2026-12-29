@@ -143,8 +143,8 @@ Upgrading from 2.0.1:
 5. Upgrade in this order, with the commands that [DEPLOYMENT.md](DEPLOYMENT.md#from-20-to-21-and-back) has for systemd, Compose and
    Kubernetes (where `kubectl apply -k` alone rolls everything at once): `migrate` (migrations `0049` to `0057`; not through PgBouncer),
    `fiscenvo-asp end-users-deadline <day>` (by then everybody whom you serve already has to be checked, and without it they are due at once:
-   [OPERATIONS.md](OPERATIONS.md#who-your-end-users-are)), **every `asp-worker`**, and only then `asp-ap`, `asp-smp` and `asp-api`: a worker
-   of 2.0 fails for good some of what the new nodes take. The operator's commands need a user (`asp-cli`) or secrets (`cli.env`, `cli/`) of
+   [OPERATIONS.md](OPERATIONS.md#who-your-end-users-are)), **every `asp-worker`**, only then `asp-ap` and `asp-smp`, and `asp-api` last: a
+   worker or an access point of 2.0 fails for good some of what the new nodes take. The operator's commands need a user (`asp-cli`) or secrets (`cli.env`, `cli/`) of
    their own from now on. The way back is there too.
 6. Clients and partners send `end_user` and `directory` with a participant only when every `asp-api` runs this release: an older one
    takes a client's claim and drops them, and refuses a partner's (`422`).

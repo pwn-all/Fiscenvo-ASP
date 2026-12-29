@@ -119,7 +119,10 @@ const REPORT: Leg = Leg {
               ELSE least(CASE WHEN d.tdd_attempt = 0 THEN d.tdd_sent_at END,
                          (SELECT min(least(r.sent_at, r.mls_at)) FROM tdd_attempts r
                            WHERE r.document_id = d.id AND r.kind <> 'W')) END",
-    access_point: "d.tdd_peer_ap",
+    access_point: "CASE WHEN d.tdd_attempt = 0 THEN d.tdd_peer_ap
+                       ELSE (SELECT r.peer_ap FROM tdd_attempts r
+                              WHERE r.document_id = d.id AND r.kind <> 'W' AND coalesce(r.sent_at, r.mls_at) IS NOT NULL
+                              ORDER BY least(r.sent_at, r.mls_at) LIMIT 1) END",
     ..OUR_MLS
 };
 
@@ -331,8 +334,9 @@ pub fn statement() -> String {
                          WHERE NOT {MEASURED}
                             OR d.as4_timestamp IS NULL AND coalesce(d.sent_at, d.mls_sent_at) IS NOT NULL
                             OR (d.tdd_instance_id IS NOT NULL OR d.tdd_attempt > 0) AND EXISTS (
-                                 SELECT 1 FROM tdd_attempts r
-                                  WHERE r.document_id = d.id AND r.sent_at IS NOT NULL AND r.as4_timestamp IS NULL)
+                                 SELECT 1 FROM tdd_attempts r WHERE r.document_id = d.id AND r.as4_timestamp IS NULL
+                                                                AND coalesce(r.sent_at, r.mls_at) IS NOT NULL)
+                            OR d.direction = 'inbound' AND d.as4_timestamp IS NULL AND {}
                             OR {} OR {}
                         {}
                         UNION ALL SELECT r.* FROM tdd_attempts a CROSS JOIN LATERAL (
@@ -343,6 +347,7 @@ pub fn statement() -> String {
                ) m
           WHERE d.client_id = ANY($1) AND d.created_at >= $2 AND d.created_at < $3
           GROUP BY m.level, CASE WHEN NOT m.kept THEN d.id END, CASE WHEN NOT m.kept THEN m.start END",
+        mls_was_required!(),
         answered_sometime!(),
         tried_sometime!(),
         legs(false),
