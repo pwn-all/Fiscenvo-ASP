@@ -2907,7 +2907,8 @@ async fn send_mls(st: &AppState, job: &Job) -> Outcome {
             let (outcome, target, instance) = (code.as_str(), target_c2.as_str(), m.id.as_str());
             // Lock outcome, destination, and MLS instance id before AS4 POST so retries never switch
             // outcome (e.g. AB -> AP) or change destination under the same transmission MessageId. With the time
-            // from which the service levels count (`levels`), and only if the operator has not ended the message.
+            // from which the service levels count (`levels`), unless a worker of 2.0.1 has sent it before and kept
+            // none, and only if the operator has not ended the message.
             let sent = match transport::post_with_preflight(
                 st,
                 (id, &transmission),
@@ -2926,7 +2927,7 @@ async fn send_mls(st: &AppState, job: &Job) -> Outcome {
                                 SET mls_outcome = coalesce(mls_outcome, $2),
                                     mls_target = coalesce(mls_target, $3),
                                     mls_instance_id = coalesce(mls_instance_id, $4),
-                                    mls_tried_at = coalesce(mls_tried_at, $5)
+                                    mls_tried_at = CASE WHEN mls_instance_id IS NULL THEN $5 ELSE mls_tried_at END
                               WHERE id = $1 AND mls_ended_at IS NULL
                               RETURNING mls_outcome = $2 AND lower(mls_target) = lower($3) AND mls_instance_id = $4",
                         )
@@ -3047,22 +3048,22 @@ async fn smp(st: &AppState, job: &Job, create: bool) -> Outcome {
     if let Err((retry, m)) = crate::sandbox::sml_guard(st, &st.db, participant, create).await {
         return if retry { Outcome::Retry(m) } else { Outcome::Fail(m) };
     }
-    let published = if national_smp::has(&value) {
-        // A registration that is still running would publish it again after the removal; so may one whose worker has
-        // stopped answering, until another worker has taken it over and seen that it is not wanted.
-        if !create {
-            let running: Result<bool, sqlx::Error> = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM jobs WHERE kind = 'smp_register' AND ref_id = $1 AND done_at IS NULL AND locked_until IS NOT NULL)",
-            )
-            .bind(participant)
-            .fetch_one(&st.db)
-            .await;
-            match running {
-                Ok(true) => return Outcome::Defer(Duration::from_secs(5)),
-                Ok(false) => {}
-                Err(e) => return db(e),
-            }
+    // A registration that is still running would publish it again after the removal; so may one whose worker has
+    // stopped answering, until another worker has taken it over and seen that it is not wanted.
+    if !create {
+        let running: Result<bool, sqlx::Error> = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM jobs WHERE kind = 'smp_register' AND ref_id = $1 AND done_at IS NULL AND locked_until IS NOT NULL)",
+        )
+        .bind(participant)
+        .fetch_one(&st.db)
+        .await;
+        match running {
+            Ok(true) => return Outcome::Defer(Duration::from_secs(5)),
+            Ok(false) => {}
+            Err(e) => return db(e),
         }
+    }
+    let published = if national_smp::has(&value) {
         let types = match create {
             true => national_smp::types(&st.cfg, &specifications),
             false => national_smp::all_types(&specifications),
@@ -3150,23 +3151,39 @@ async fn directory(st: &AppState, job: &Job) -> Outcome {
         tracing::info!(participant = %job.ref_id, "the Peppol Directory is not told: it or the SML is off");
         return Outcome::Done;
     }
-    let now = async { card(&mut *st.db.acquire().await?, job.ref_id).await };
-    let found = match now.await {
-        Ok(found) => found,
+    let now = async {
+        let mut tx = st.db.begin().await?;
+        // The lock in a statement of its own: the subquery of one that had to wait for a change sees what was before.
+        directory::lock_in(&mut tx, job.ref_id).await?;
+        fence(&mut tx, job).await?;
+        let found = card(&mut tx, job.ref_id).await?;
+        let first = matches!(found, Some((_, true))) && directory::asked_in(&mut tx, job.ref_id).await?;
+        tx.commit().await.map(|()| (found, first))
+    };
+    let (found, first) = match now.await {
+        Ok(now) => now,
         Err(e) => return db(e),
     };
     if let Some((value, listed)) = &found
         && let Err((perhaps, why)) = directory::tell(st, &Id::participant(value), *listed).await
     {
-        let unsure = async { directory::unsure_in(&mut *st.db.acquire().await?, job.ref_id).await };
-        if perhaps && let Err(e) = unsure.await {
+        let known = async {
+            let mut tx = st.db.begin().await?;
+            if perhaps {
+                directory::unsure_in(&mut tx, job.ref_id).await?;
+            } else if first {
+                directory::refused_in(&mut tx, job.ref_id).await?;
+                fence(&mut tx, job).await?;
+            }
+            tx.commit().await
+        };
+        if let Err(e) = known.await {
             return db(e);
         }
         return Outcome::Retry(format!("Peppol Directory: {why}"));
     }
     let recorded = async {
         let mut tx = st.db.begin().await?;
-        // The lock in a statement of its own: the subquery of one that had to wait for a change sees what was before.
         directory::lock_in(&mut tx, job.ref_id).await?;
         let as_told = card(&mut tx, job.ref_id).await? == found;
         match &found {

@@ -4,8 +4,9 @@ mod common;
 mod dns;
 mod sml;
 
+use common::fault::{Fault, Proxy};
 use common::*;
-use fiscenvo_asp::{cli, transport};
+use fiscenvo_asp::{cli, jobs, transport};
 use peppol::sbdh::Id;
 use reqwest::Method;
 use serde_json::json;
@@ -125,6 +126,38 @@ async fn retries_after_lost_create_and_delete_answers_are_idempotent() {
     fiscenvo_asp::sml::manage(&env.st, false, &p).await.unwrap();
     remove(&env, &key, &id).await;
     status(&env, &key, &id, "deleted", "already removed").await;
+    assert!(server.state.lock().unwrap().owners.is_empty());
+}
+
+/// A company is removed while a worker is registering it. If the SML heard of the removal first, the company would stay
+/// in it for ever, and nobody here would know.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_waits_for_the_registration_that_is_on_its_way() {
+    let server = Server::start().await;
+    let line = Proxy::to(&server.url).await;
+    let slow = |c: &mut fiscenvo_asp::config::Config| {
+        c.sml_api_url = Some(line.front(&server.url));
+        c.http_timeout = Duration::from_secs(20);
+    };
+    let env = need_db!(server.env_with("sml_overtaken", "old", slow).await);
+    register(&env).await;
+    let (key, id) = pending(&env).await;
+    line.set(Fault::StallAt(vec![23, 3, 3])); // the start of a TLS record with data
+    let st = env.st.clone();
+    let registering = tokio::spawn(async move { jobs::run_due(&st).await.unwrap() });
+    line.stalled().await;
+    // The removal is another worker's, whose line is fine.
+    let mut cfg = env.st.cfg.as_ref().clone();
+    cfg.sml_api_url = Some(server.url.clone());
+    let other = fiscenvo_asp::AppState::with_pool(cfg, env.st.db.clone()).unwrap();
+    assert_eq!(env.call(&key, Method::DELETE, &format!("/v1/participants/{id}"), None).await.0, 202);
+    assert_eq!(jobs::run_due(&other).await.unwrap(), 1);
+    let shown = async || env.get(&key, &format!("/v1/participants/{id}")).await.1["status"].clone();
+    assert_eq!(shown().await, "deleting", "it waits");
+    line.set(Fault::None);
+    registering.await.unwrap();
+    assert_eq!((shown().await, server.state.lock().unwrap().owners.len()), (json!("deleting"), 1));
+    env.until("removed", async || shown().await == "deleted").await;
     assert!(server.state.lock().unwrap().owners.is_empty());
 }
 

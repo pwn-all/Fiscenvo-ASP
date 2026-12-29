@@ -422,6 +422,8 @@ async fn the_access_point_and_the_worker_read_documents_in_turns() {
     let either = futures_util::future::select(&mut jobs, &mut message);
     assert!(tokio::time::timeout(std::time::Duration::from_secs(1), either).await.is_err(), "answered out of turn");
     assert_eq!(env.count(reported).await, 0, "reported out of turn");
+    let gone_out = "SELECT count(*) FROM documents WHERE send_tried_at IS NOT NULL";
+    assert_eq!(env.count(gone_out).await, 0, "signed out of turn");
     drop(turns);
     let ((), (code, answer)) = tokio::join!(jobs, message);
     assert_eq!((code, common::ebms_code(&answer).as_deref()), (200, Some("EBMS:0003")), "{answer}");

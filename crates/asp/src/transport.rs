@@ -789,13 +789,16 @@ where
     let domain = st.cfg.message_domain.clone();
     let built = std::time::Instant::now();
     let partner = ep.partner.clone();
-    let mut sent = tokio::task::spawn_blocking(move || {
+    // In turns: what a partner gets uncompressed is parsed whole to sign it.
+    let build = move || {
         let pmode = partner.as_ref().map_or(&as4::PEPPOL, |p| &p.pmode);
         as4::build_user_message_in(pmode, &creds, &cert, &meta, &sbd, &domain)
-    })
-    .await
-    .map_err(|e| PostError::Send(SendError::Transient(e.to_string())))?
-    .map_err(|e| PostError::Send(SendError::Permanent(e)))?;
+    };
+    let mut sent = st
+        .compute(build)
+        .await
+        .map_err(|e| PostError::Send(SendError::Transient(e)))?
+        .map_err(|e| PostError::Send(SendError::Permanent(e)))?;
     st.metrics.as4_build_latency.observe(built.elapsed().as_secs_f64());
     let ref_digests = encode_digests(&sent.digests);
     let http = st.http.client().map_err(|e| PostError::Send(SendError::Permanent(e)))?;
@@ -832,8 +835,8 @@ where
     }
     let receiver_cert = ep.cert.clone();
     let meta_id = sent.message_id.clone();
-    let (read, body) =
-        tokio::task::spawn_blocking(move || (as4::read_response(&ct, &body, &sent, &receiver_cert), body))
+    let (read, ct, body) =
+        tokio::task::spawn_blocking(move || (as4::read_response(&ct, &body, &sent, &receiver_cert), ct, body))
             .await
             .map_err(|e| PostError::Send(SendError::Transient(e.to_string())))?;
     // A signed refusal: the receiver registered this MessageId without keeping the message, so a later EBMS:4001 about it
@@ -870,7 +873,8 @@ where
             crate::jobs::answers(st, &who).await;
             Err(PostError::Send(SendError::Duplicate(Box::new(Delivered {
                 message_id: meta_id,
-                receipt: String::from_utf8_lossy(&body).into_owned(),
+                // (Without the MIME message that it may have come in.)
+                receipt: as4::soap(&ct, &body).unwrap_or_default(),
                 peer,
                 duplicate: true,
                 accepted_at: None,

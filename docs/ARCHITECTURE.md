@@ -126,7 +126,8 @@ It implements no cryptographic primitive and no certificate arithmetic; those co
   some seconds later, and one that is older than a minute stands in line, so that smaller ones do not pass it over; a reader gets
   `503`, an export waits; once a message is built and on its way it takes a quarter, so that a
   receiver that hangs does not hold up what goes to others), and of received ones from before they are unpacked until they are
-  answered (the next ones wait: a message of one megabyte may unpack to a hundred), documents up to 64 KiB not counted; oversized
+  answered (the next ones wait: a message of one megabyte may unpack to a hundred, and an uncompressed one of a
+  partner is parsed whole to check its signature, and counts as what that takes), documents up to 64 KiB not counted; oversized
   bodies drained outside the request slots
   and for a bounded time, at most `MAX_CONNECTIONS` connections and
   `MAX_CONNECTIONS_PER_IP` from one address, heads of 64 KiB (`crates/asp/tests/slow_clients.rs`: slowloris, slow
@@ -501,12 +502,13 @@ registration does not wait for it and does not fail with it. Participants that a
 to announce.
 
 The job is only the messenger. What the Directory has confirmed is kept with the participant (`in_directory`; NULL when it
-may have done what it was told without an answer that reached us), and what it still has to hear follows from that,
+may have done what it was told without an answer that reached us, and so from before it is asked for the first entry: the
+worker may not live to hear the answer), and what it still has to hear follows from that,
 `directory` and `status` (`directory::untold`): an entry or a deletion. So nothing is lost with a job that was given up, ended
 for a rollback or run where the Directory is off, nor with a change that a node of the release before has made.
 `directory-retry` queues what is open. The Directory deletes an entry whoever has made it: a deletion goes only while the SML
 names no other SMP for the participant, and `participant-migrate-out` has the entry deleted itself before it prepares the key
-for the next SMP.
+for the next SMP, or prepares none.
 
 ### IRAS
 

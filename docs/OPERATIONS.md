@@ -58,7 +58,7 @@ prints them all; the chapters below use those that they need. What the person on
 | Command | |
 | ------- | - |
 | `status` | What needs somebody now, on one screen: the queue and its workers, who does not answer, what was given up, overdue and refused reports, overdue status messages, participants, the monthly Peppol reports, certificates, end users. The exit code is 1 when anything does. (Not a sale that IRAS has refused: its seller corrects that there, [API.md](API.md#singapore-iras-afterwards)) |
-| `document-find <what>` | The documents with this number, UUID, SBDH instance id or AS4 message id (theirs or ours, also that of a report or a status message; of a status message to us the AS4 message id, since release 2.1), or of this participant: those in its own account, and in the other accounts those of the last 30 days; the newest 100 |
+| `document-find <what>` | The documents with this number, UUID, SBDH instance id or AS4 message id (theirs or ours, also that of a report or a status message; of a status message to us the AS4 message id, since release 2.1), or of this participant: those in its own account, and in the other accounts those of the last 30 days; the newest 100. The AS4 message id of what came to us is known for 400 days: look for an older document by its SBDH instance id |
 | `document-show <document-id>` | Its way in time order, its messages with the ids that the other side sees, its jobs with the attempts, the last error and the next attempt |
 | `document-retry <document-id>`, or `--failed-since <time>`, or `--reports-unanswered` | Sends again what was given up, one document or all of them ([Incidents](#incidents)) |
 | `mls-list`, `mls-send`, `mls-end` | Our status messages that an access point does not take: list them, send them now, end them ([Incidents](#incidents)) |
@@ -114,8 +114,9 @@ passes `OPERATOR` on.
   ```
 
   What it prints is in the pod's log, and so wherever you collect logs. `key-create`, `partner-key-create` and `keygen` print a key,
-  which does not belong there; and of an `audit-export` of more than 10 MiB `kubectl logs` has
-  [only the end](https://kubernetes.io/docs/concepts/cluster-administration/logging/#log-rotation). Run these in a pod of `asp-api`,
+  which does not belong there; and of more than 10 MiB `kubectl logs` has
+  [only the end](https://kubernetes.io/docs/concepts/cluster-administration/logging/#log-rotation): an `audit-export` may be that
+  long, and `audit-verify` where it has very many entries to name, as after a rollback of days. Run these in a pod of `asp-api`,
   which has the secrets for it: `kubectl -n fiscenvo-asp exec -i deployment/asp-api -- /usr/local/bin/fiscenvo-asp key-create …`
   (`keygen` needs none: as long as there is no such pod, `docker run --rm <image> keygen`). A file that a command reads goes
   into the Secret `asp-operator-files` first, also the key for `participant-migrate-out`, which prints one when it gets none:
@@ -207,7 +208,7 @@ required in production:
 | 1. Legal identifier and its type | `legal_id` | It has to be active in its register. Of a public body without one, another official code. |
 | 2. Legal name | `legal_name` | As the register has it. The participant's `name` may be one it trades under. |
 | 3. Legal address | `address` | At least the country, and the territory where there are any. |
-| 4. What it receives and sends | – | The participant's `specifications`. |
+| 4. What it receives and sends | – | The participant's `specifications`, those of them that the service exchanges now. |
 | 5. Its identifiers, with the name behind each | – | All participants of the client. |
 | 6. How to reach it | `contact` | A name with an e-mail address or a phone number; in Australia and New Zealand both (A-NZ Guidance Note 10). |
 | 7. Proof that the company itself gave all this | `proof_of_ownership` | In words. The Dutch authority (NPA best practice 2.4, §6) takes a small payment from the company's account, the representative's name in the trade register, or an electronic identification. |
@@ -472,9 +473,9 @@ Oman, Singapore and Slovakia are moved at their national SMP: these commands ref
 
    A participant in the Peppol Directory leaves it with this command, before the SML hears of the move: the new SMP can make its
    entry only after that, and a deletion of yours that came later would take that one out (Peppol Directory 1.1.1, §6.4). When the
-   Directory does not answer, the command says so, prints no key, and nothing is prepared: run it again later. When it is off
-   (`DIRECTORY_API_URL=off`), or never had the participant, the command goes on without it. If the move is called off,
-   `participant-directory "$OLD_ID" on` puts the participant back; if the SML has refused it, `directory-retry` does.
+   Directory does not answer, or is off here (`DIRECTORY_API_URL=off`) and may have the participant, the command says so, prints no
+   key, and nothing is prepared: run it again later, with the setting on. Whom the Directory never had moves without it. If the move
+   is called off, `participant-directory "$OLD_ID" on` puts the participant back; if the SML has refused it, `directory-retry` does.
 2. On the new SMP, prepare the endpoint and create the claim via `POST /v1/participants`. After the
    check, run `fiscenvo-asp participant-migrate-in "$NEW_ID" migration.key --against "EmaraTax" --record 12` in place of
    `participant-verify`: in production it asks for the same complete record and check, whatever the old provider knew.
@@ -576,8 +577,10 @@ step 2: put both pairs in place and add the two settings to `asp.env`, then rest
   If one says `… is not used`, the new certificate is not valid yet: wait until it is. If one says neither, it holds no second pair,
   and after step 2 it would refuse every sender that still has the old certificate: a setting is misspelt, or it runs 2.0.0 or
   older, which knows none. A replica that refuses to start names the reason; the ones before it go on meanwhile.
-* **After step 2** the operator host and `migrate` have copies of the certificate, the operator host for Oman's SMP also of the
-  key: replace them too. Then tell the national SMPs, which publish the old one until they hear of the new:
+* **After step 2** no copy of the old one may be left: `migrate` and the operator's commands have the certificate as well, and for
+  Oman's SMP these also the key. The commands below replace every copy that is where
+  [DEPLOYMENT.md](DEPLOYMENT.md#docker-compose-the-prod-profile) wants it; see to any other yourself. Then tell the national SMPs,
+  which publish the old one until they hear of the new:
   `fiscenvo-asp participants-republish` tells Oman's, in Malaysia, Singapore and Slovakia you enter it yourself; without an SMP of your
   own also for your address `0242:<SPID>`, to which the status messages come, and which `GET /v1/lookup` does not show. (The command
   leaves out Omani participants that are `failed`, `deleting` or `delete_failed`. One that is still published there keeps the old
@@ -600,14 +603,16 @@ The files are named as in [DEPLOYMENT.md](DEPLOYMENT.md#docker-compose-the-prod-
 on the next one when `/readyz` of what you have restarted says `ready`. With systemd, as root:
 
 ```sh
-put() { install -o root -g "asp-$1" -m 0440 "$2" "/etc/fiscenvo-asp/secrets/$1/$3"; }   # put <service> <file> <its name there>
+S=/etc/fiscenvo-asp/secrets
+put() { install -o root -g "asp-$1" -m 0440 "$2" "$S/$1/$3"; }   # put <service> <file> <its name there>
 restart() { systemctl restart "${@/#/asp-}"; }
 ```
 
 With Compose, as root and with the variables exported that you start it with (`ASP_PROD_ENV_FILE`, `ASP_SECRETS_DIR`, `ASP_IMAGE`):
 
 ```sh
-put() { install -o root -g 65532 -m 0440 "$2" "$ASP_SECRETS_DIR/$1/$3"; }
+S=$ASP_SECRETS_DIR
+put() { install -o root -g 65532 -m 0440 "$2" "$S/$1/$3"; }
 restart() { docker compose --profile prod up -d --no-deps --force-recreate "${@/#/prod-}"; }
 ```
 
@@ -632,8 +637,11 @@ Step 2, when every `asp-ap` holds both pairs:
 
 ```sh
 put ap ap-old.pem ap-second.pem; put ap ap-old.key ap-second.key
-for s in ap worker; do put $s ap-new.pem ap.pem; put $s ap-new.key ap.key; done   # only these two have the key
-for s in smp api cli; do put $s ap-new.pem ap.pem; done
+# Every copy there is: each service has the certificate (with Compose `migrate` too), `ap` and `worker` the key as well,
+# and where you serve Oman `cli`.
+for s in $(ls "$S"); do
+  for x in pem key; do [ ! -e "$S/$s/ap.$x" ] || put "$s" "ap-new.$x" "ap.$x"; done
+done
 restart ap smp worker api
 ```
 
@@ -768,7 +776,8 @@ changes and reviewed frequently: §6.6.2.6 and §6.6.2.7 of OpenPeppol's
 28 December 2026. The audit log covers what is changed through the service: every operator command that changes something, every
 change with a partner key, and of what a client does with its own key the participants, the records of the companies behind
 them, its webhook, an export of its archive and a cancellation. That a document was submitted or acknowledged is with that
-document (its event `received`, its `acknowledged_at`), without the key that did it.
+document (its event `received`, its `acknowledged_at`), and that a webhook was tested is among its deliveries (`webhook.test`), both
+without the key that did it.
 
 The rest is yours to log, to protect and to review, on the host where the commands run:
 
@@ -951,9 +960,11 @@ is the first one that may have arrived: where only its receipt was lost a repeat
 connection starts none. (Where a proxy in front of an access point that is down took the message, nobody can tell, and `mls-received`
 counts from there.) What had failed for good and you send again with `document-retry` is another transmission, with a clock of its own.
 
-The next two are from the Peppol Service Level Requirements 1.0.1 (6 and 7). Then those of the authorities: the UAE's requirements
-2025.06.10 (annexure, 1 to 4), Oman's (annex A), and the times of Slovakia's testbed (solution architecture 1.2.2, appendix C), as its
-law names none. They give no percentage, so every message counts; they are left out in a month without such a message.
+The next two are from the Peppol Service Level Requirements 1.0.1 (6 and 7). A document that failed, or that its client cancelled,
+before the client was told of the delay is not in `client-told`, however late that would have been. Then those of the authorities:
+the UAE's requirements 2025.06.10 (annexure, 1 to 4), Oman's (annex A), and the times of Slovakia's testbed (solution architecture
+1.2.2, appendix C), as its law names none. They give no percentage, so every message counts; they are left out in a month without
+such a message.
 
 * **Two clocks.** An AS4 timestamp is taken from the clock of the access point that sent the message. Keep yours right with NTP.
 * **Not measured:** your own availability (99.5 % of a month, where 10 s without an answer are an outage; Service Level Requirements
@@ -961,6 +972,8 @@ law names none. They give no percentage, so every message counts; they are left 
   The report names this, and what else it cannot know, at its end.
 * **What you do afterwards changes nothing.** A status message that you have ended (`mls-end`) was due all the same, and stays in the
   list. A document that you have sent again counts in `client-told` once for each sending that took so long.
+* **Beside nodes of 2.0**, during the upgrade or after a rollback: they do not write down when a status message came that they take,
+  nor when one went out that they are the first to send. Such a document counts as not measured, and is no breach for that.
 * **Not in it:** documents of sandbox accounts, and those of eDelivery partners, except in the number of documents. What a release
   before 2.1 has stored lacks some of the times, whoever sends or reports it since: the report says how many documents that are.
 * **What it costs.** It reads the month's documents once, day by day through an index, from the read replica where
@@ -1062,7 +1075,8 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   digits of the access point are its SPID. Whom to call: `GET /v1/lookup?participant=0242:<SPID>` names its `smp`, and the entry of
   that participant there has a `TechnicalContactUrl`; without one, the list of service providers on peppol.org. What you end is not
   sent any more, and ends these two alerts (one that was refused stays in `asp_jobs_dead` for a week); the reason stays with the
-  document, where its client can read it. It stays in the [service report](#service-levels): it was due.
+  document, where its client can read it. It stays in the [service report](#service-levels): it was due. One that a worker is sending
+  at that moment is left, as it may arrive: the command says so, run it again in a minute.
 * **Malaysian documents wait although MyInvois answers:** it allows 12 logins, 12 searches and 100 submissions a minute for your
   client id, whichever taxpayer they are for. A document whose submission had no answer is searched for before it is submitted
   again, and so is one that MyInvois calls a repeat (DV302): after an outage in the middle of the submissions, or when a taxpayer
@@ -1090,8 +1104,11 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
 
   Of each document it sends again what was given up since then, and nothing else: a report without its document, a document with the
   report that it needs. It names what it leaves out, and why: a document that has arrived since, that its receiver has refused, that its
-  client has cancelled, or whose report is still being taken back. Stopped in the middle, it goes on where it was when you repeat it. A
-  report that corner 5 has rejected is not among them: it needs a look first, and its own `document-retry <document-id>`.
+  client has cancelled, or whose report is still being taken back. Also one whose cancellation MyInvois did not answer before the
+  attempts ran out: nobody but its client can ask for that again, within 72 hours of the validation
+  ([API.md](API.md#malaysia-myinvois-first)). Tell it; `status` goes on naming the document. Stopped in the middle, the command goes on
+  where it was when you repeat it. A report that corner 5 has rejected is not among them: it needs a look first, and its own
+  `document-retry <document-id>`.
 
   For an overdue `fta_state = 'reported'` document awaiting a
   missing C5 MLS past `MLS_DEADLINE_MINUTES` (UAE DCTCE SA §§3.2.2/4.2.2/5.2.2/7.2.2), reconcile status with corner 5
@@ -1104,9 +1121,9 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   fiscenvo-asp document-retry --reports-unanswered --until 2026-12-28T14:05:00Z --confirm-c5-missing --yes
   ```
 
-  Ask corner 5 between the two. The second one takes what was overdue at that time and still has no answer, and leaves alone what has
-  become overdue while you asked. It sends the reports, or their withdrawals, and never a document to its buyer. Not for an Omani
-  report: the architecture forbids
+  Ask corner 5 between the two. The second one takes what was overdue at that time and still has no answer. It leaves alone what has
+  become overdue while you asked, and what has changed in any way since, which it names: both are for the next count. It sends the
+  reports, or their withdrawals, and never a document to its buyer. Not for an Omani report: the architecture forbids
   to send it again without an answer (SA 1.0.5 §5.6, §6.6), the authority has to repeat its answer. When C3 rejects an outbound document
   via MLS `RE`, or it cannot be delivered for good (its receiver has not answered for three days, or refuses the message),
   after its TDD was already submitted or dispatched, a Withdraw TDD (`TDT-006=W`; in Oman `D`) is queued automatically

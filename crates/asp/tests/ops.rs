@@ -449,6 +449,11 @@ async fn a_document_is_found_by_everything_that_somebody_may_quote() {
             "{nothing}"
         );
     }
+    // Its correction has the number and a UUID of its own. Its receiver goes on quoting the first one.
+    exec(&w.env, &format!("UPDATE documents SET state = 'rejected' WHERE id = '{sent}'")).await;
+    for id in [&uuid, &uuid.to_uppercase()] {
+        assert_eq!(found(id).await, [sent.as_str()], "{id}");
+    }
     // More than one answer lists.
     exec(&w.env, "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, sender, receiver, doctype, process,
                                          request_sha256, payload, sbdh_instance_id, retain_until)
@@ -596,7 +601,12 @@ async fn reports_without_an_answer_go_again_once_corner_5_says_that_it_has_none(
     let unanswered =
         async |more: &[&str]| ask(&w.env, "document-retry", &[&["--reports-unanswered"], more].concat()).await;
     assert_eq!(unanswered(&[]).await, json!([]), "it has some minutes");
-    exec(&w.env, "UPDATE documents SET tdd_sent_at = now() - interval '1 hour'").await;
+    let ago = |how_long: &str| {
+        format!(
+            "UPDATE documents SET (tdd_sent_at, updated_at) = (now() - interval '{how_long}', now() - interval '{how_long}')"
+        )
+    };
+    exec(&w.env, &ago("1 hour")).await;
     // One of them is an Omani one: only the authority can repeat its answer.
     let omani = format!("UPDATE documents SET sender = '0248:1' WHERE id = '{}'", ids[1]);
     exec(&w.env, &omani).await;
@@ -616,14 +626,13 @@ async fn reports_without_an_answer_go_again_once_corner_5_says_that_it_has_none(
     // One more has become overdue while corner 5 was asked about the others.
     let third = w.submit(&invoice(3)).await;
     w.reaches(&third, "sent", "reported").await;
-    exec(&w.env, &format!("UPDATE documents SET tdd_sent_at = now() - interval '12 minutes' WHERE id = '{third}'"))
-        .await;
+    exec(&w.env, &format!("{} WHERE id = '{third}'", ago("12 minutes"))).await;
     assert_eq!(all(&unanswered(&[]).await, "documents"), ["2", "1"]);
-    let ago = |minutes| {
+    let before = |minutes| {
         let at = time::OffsetDateTime::now_utc() - time::Duration::minutes(minutes);
         at.format(&time::format_description::well_known::Rfc3339).unwrap()
     };
-    let (asked, to_come) = (ago(5), ago(-5));
+    let (asked, to_come) = (before(5), before(-5));
     for without in [&[][..], &["--until", "at noon"], &["--until", &to_come], &["--until"]] {
         let args = [&["--reports-unanswered", "--confirm-c5-missing", "--yes"], without].concat();
         let refused = say(&w.env, "document-retry", &args).await.unwrap_err();
@@ -702,7 +711,8 @@ async fn a_status_message_is_listed_sent_at_once_or_ended() {
     w.attempt().await;
     exec(&w.env, late).await;
     say(&w.env, "mls-end", &[&last]).await.unwrap_err();
-    assert_eq!(ask(&w.env, "mls-end", &[&last, "gone", "for", "good"]).await, json!({ "ended": [last] }));
+    let ended = ask(&w.env, "mls-end", &[&last, "gone", "for", "good"]).await;
+    assert_eq!(ended, json!({ "ended": [last], "being_sent": [] }));
     assert_eq!(list(&[]).await, json!([]));
     assert_eq!(w.env.count("SELECT count(*) FROM jobs WHERE kind = 'mls' AND done_at IS NULL").await, 0, "never");
     assert!(w.env.doc(&w.key, &last).await["events"].to_string().contains("ended by the operator: gone for good"));
@@ -753,6 +763,36 @@ async fn a_status_message_that_was_ended_does_not_go_out_any_more() {
     migrate("ops_mls_ended", None).await;
     let sent = "SELECT count(*) FROM documents WHERE mls_sent_at IS NOT NULL";
     assert_eq!(w.env.count(sent).await, 1);
+}
+
+/// It would arrive, and count nowhere: not in the service report, nor in the statistics of the month.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_status_message_that_a_worker_is_sending_is_not_ended() {
+    let w = need_db!(world("ops_mls_sending").await);
+    w.down(true);
+    let (first, second, third) = (w.received(1).await.0, w.received(2).await.0, w.received(3).await.0);
+    w.attempt().await;
+    w.down(false);
+    exec(&w.env, "UPDATE documents SET created_at = created_at - interval '1 hour'").await;
+    exec(&w.env, "UPDATE jobs SET run_at = now() + CASE kind WHEN 'mls' THEN '0' ELSE '1 hour' END::interval").await;
+    // A worker has the first one in hand. Another has taken the third, and died.
+    let hold = format!("UPDATE jobs SET run_at = now() + interval '1 hour' WHERE ref_id = '{second}'");
+    exec(&w.env, &hold).await;
+    let taken = jobs::claim(&w.env.st, 9).await.unwrap();
+    assert_eq!(taken.len(), 2);
+    exec(&w.env, &format!("UPDATE jobs SET locked_until = now() WHERE ref_id = '{third}'")).await;
+    let left = "Status messages ended: 0; left: 1, which a worker is sending at this moment: run the command again in a minute";
+    assert_eq!(say(&w.env, "mls-end", &[&first, "gone", "for", "good"]).await.unwrap_err(), left);
+    let mut ended = ask(&w.env, "mls-end", &["POP000333", "gone", "for", "good"]).await;
+    ended["ended"].as_array_mut().unwrap().sort_by_key(|id| *id != second.as_str());
+    assert_eq!(ended, json!({ "ended": [second, third], "being_sent": [first] }));
+
+    let sending = taken.into_iter().find(|job| job.ref_id.to_string() == first).unwrap();
+    jobs::run_one(&w.env.st, sending).await;
+    let answers = w.peers[0].received.lock().unwrap().iter().filter(|sbd| sbd.contains("ApplicationResponse")).count();
+    let counted = "SELECT count(*) FROM transmissions WHERE direction = 'tx' AND doctype LIKE '%ApplicationResponse%'";
+    let recorded = "SELECT count(*) FROM documents WHERE mls_sent_at IS NOT NULL";
+    assert_eq!((answers, w.env.count(counted).await, w.env.count(recorded).await), (1, 1, 1));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1032,8 +1072,9 @@ async fn the_commands_read_the_documents_by_their_indexes() {
                   SELECT gen_random_uuid(), md5('c' || g)::uuid, '0235', '0235:10000' || g, 'n', 'registered' FROM generate_series(1, 40) g").await;
     exec(&w.env, "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, number, doc_uuid, sender, receiver, doctype, process,
                                          request_sha256, payload, sbdh_instance_id, created_at, retain_until, peer_ap)
-                  SELECT md5('d' || g)::uuid, md5('c' || (1 + g % 40))::uuid, CASE g % 3 WHEN 0 THEN 'inbound' ELSE 'outbound' END, 'delivered',
-                         'accepted', 'invoice', 'N-' || g, md5('u' || g)::uuid::text, '0235:10000' || (1 + g % 40), '0192:' || g % 500, 'd', 'p',
+                  SELECT md5('d' || g)::uuid, md5('c' || (1 + g % 40))::uuid, CASE g % 3 WHEN 0 THEN 'inbound' ELSE 'outbound' END,
+                         CASE g % 100 WHEN 1 THEN 'rejected' ELSE 'delivered' END, 'accepted', 'invoice', 'N-' || g, md5('u' || g)::uuid::text,
+                         '0235:10000' || (1 + g % 40), '0192:' || g % 500, 'd', 'p',
                          '\\x00', '\\x00', md5('s' || g)::uuid::text, now() - g * interval '1 minute', now() + interval '7 years', 'POP000' || 100 + g % 9
                     FROM generate_series(1, 40000) g").await;
     exec(&w.env, "ANALYZE clients, participants, documents, jobs").await;
@@ -1042,14 +1083,14 @@ async fn the_commands_read_the_documents_by_their_indexes() {
     let one = sqlx::postgres::PgPoolOptions::new().max_connections(1);
     let db = one.connect(&direct.unwrap_or(service)).await.unwrap();
     let st = AppState::with_pool((*w.env.st.cfg).clone(), db.clone()).unwrap();
-    let scans = async || -> i64 {
+    let scans = async |table: &str| -> i64 {
         sqlx::query("SELECT pg_stat_force_next_flush()").execute(&db).await.unwrap();
-        let scans = "SELECT seq_scan FROM pg_stat_user_tables WHERE relid = 'documents'::regclass";
-        sqlx::query_scalar(scans).fetch_one(&db).await.unwrap()
+        let scans = "SELECT seq_scan FROM pg_stat_user_tables WHERE relid = $1::regclass";
+        sqlx::query_scalar(scans).bind(table).fetch_one(&db).await.unwrap()
     };
-    let (document, client): (String, String) =
-        sqlx::query_as("SELECT md5('d1')::uuid::text, md5('c1')::uuid::text").fetch_one(&db).await.unwrap();
-    let mut before = scans().await;
+    let ids = "SELECT md5('d1')::uuid::text, md5('u1')::uuid::text, md5('c1')::uuid::text";
+    let (document, uuid, client): (String, String, String) = sqlx::query_as(ids).fetch_one(&db).await.unwrap();
+    let mut before = scans("documents").await;
     for command in [
         "status",
         "document-find N-1",
@@ -1059,6 +1100,7 @@ async fn the_commands_read_the_documents_by_their_indexes() {
         "document-find 0235:100001",
         "document-find 0192:1",
         &format!("document-find {document}"),
+        &format!("document-find {uuid}"),
         &format!("document-show {document}"),
         "document-retry --failed-since 2026-01-01",
         "document-retry --reports-unanswered",
@@ -1077,8 +1119,27 @@ async fn the_commands_read_the_documents_by_their_indexes() {
             .await
             .unwrap()
             .unwrap_or_else(|e| panic!("{command}: {e}"));
-        let now = scans().await;
+        let now = scans("documents").await;
         assert_eq!(now, before, "{command} has read all documents");
         before = now;
     }
+    // Nor all finished jobs: once for each document that goes again, and for a report that OpenPeppol has refused.
+    // (Before PostgreSQL 18 no index of them serves a statement that does not name the kind.)
+    exec(
+        &w.env,
+        "INSERT INTO jobs (kind, ref_id, max_attempts, done_at)
+         SELECT (ARRAY['send', 'report', 'webhook'])[1 + g % 3], gen_random_uuid(), 9, now() FROM generate_series(1, 40000) g;
+         UPDATE documents SET state = 'failed' WHERE id = md5('d1')::uuid;
+         INSERT INTO peppol_reports (id, period, receiver)
+         VALUES (md5('r')::uuid, to_char(now() - interval '1 month', 'YYYY-MM'), '9925:be');
+         INSERT INTO peer_refusals (ref_id, transmission) VALUES (md5('r')::uuid, 'TransactionStatisticsReport')",
+    )
+    .await;
+    exec(&w.env, "ANALYZE jobs").await;
+    let before = scans("jobs").await;
+    let again = ops::cli(&st, "document-retry", &[document, "--json".into()], "operator").await.unwrap();
+    assert!(again.contains("\"send\""), "{again}");
+    assert_eq!(scans("jobs").await, before, "document-retry has read all jobs");
+    peppol_reporting::schedule_in(&mut db.acquire().await.unwrap(), "9925:be").await.unwrap();
+    assert_eq!(scans("jobs").await, before, "the reports of the month have read all jobs");
 }

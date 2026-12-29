@@ -249,9 +249,13 @@ async fn every_command_that_changes_something_leaves_its_entry() {
     assert_eq!(left, [("document.retry".into(), json!({ "queued": ["send"], "confirm_c5_missing": false }))]);
     let said = command(&env.st, "document-retry", &[&document.to_string()]).await.unwrap_err();
     assert!(said.contains("nothing to retry"), "{said}");
-    // (Only the official archives are stored, which are not in this repository; `rules.import` is written with one.)
+    // (Only the official archives are stored, which are not in this repository: that one leaves its entry is read in the
+    // source.)
     let said = command(&env.st, "rules-import", &[&key_file]).await.unwrap_err();
     assert!(said.contains("is not that of an archive this release uses"), "{said}");
+    let source: String = include_str!("../src/cli.rs").split_whitespace().collect();
+    let entry = r#"rules::import(&mut*tx,&jar).await?;audit(&muttx,actor,None,None,"rules.import",&name,"#;
+    assert!(source.contains(entry), "rules-import leaves no entry");
     walked.borrow_mut().insert("rules-import");
     std::fs::remove_dir_all(&dir).unwrap();
 

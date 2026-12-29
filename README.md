@@ -118,8 +118,12 @@ authorities themselves. What the operator has to obtain in each country, and wha
   identical 2 vCPU / 2 GiB AP cap, single-instance inbound AS4 reaches 20 155 msg/min at 29.7 MiB peak RAM and 0.26 s
   cold start (2.0×–5.1× faster and 19×–69× lower 5 KB memory than Oxalis-NG, phoss-ap/phase4 and Domibus).
   [BENCHMARK.md](docs/BENCHMARK.md) · [COMPARISON.md](docs/COMPARISON.md)
+- **Made to be run by a provider.** Commands instead of SQL: what needs somebody and why, a document by any id that the
+  other side quotes, what an outage has left behind sent again. A record and a yearly check of every company served, an
+  audit log that shows when somebody has changed it, and a monthly report of the service levels that Peppol and the
+  authorities ask for. [OPERATIONS.md](docs/OPERATIONS.md) · [ACCREDITATION.md](docs/ACCREDITATION.md)
 - **Operator-ready.** Every setting from the environment, with who issues it; Prometheus metrics, JSON logs, W3C
-  tracing; a Kubernetes base. [CONFIGURATION.md](docs/CONFIGURATION.md) · [OPERATIONS.md](docs/OPERATIONS.md)
+  tracing; a Kubernetes base. [CONFIGURATION.md](docs/CONFIGURATION.md) · [DEPLOYMENT.md](docs/DEPLOYMENT.md)
 
 ## Quick start
 

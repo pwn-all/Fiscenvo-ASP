@@ -68,7 +68,8 @@ deployment from [Operator commands](OPERATIONS.md#operator-commands), with your 
 in [Who your end users are](OPERATIONS.md#who-your-end-users-are).
 
 **On hosts**, as root in the unpacked archive of 2.1. With scaled services the operator's commands have an account of
-their own from now on, with the settings and files of `asp-api` and the SMP's certificate. Where these are on one host:
+their own from now on, with the settings and files of `asp-api` and the SMP's certificate (for Oman there is
+[more](#docker-compose-the-prod-profile), under `cli`). Where these are on one host:
 
 ```sh
 E=/etc/fiscenvo-asp
@@ -96,7 +97,8 @@ process is a worker too: `systemctl restart fiscenvo-asp` in place of the last t
 all of them before the first starts again.
 
 **With Compose**, once `docker-compose.yml` and `deploy/peppol.env` are those of 2.1, as root and with the variables
-exported that you start it with. The operator's commands have secrets of their own from now on:
+exported that you start it with. Keep the `docker-compose.yml` of 2.0.1 beside the new one, as `docker-compose.2.0.1.yml`:
+the way back needs it. The operator's commands have secrets of their own from now on:
 
 ```sh
 S=$ASP_SECRETS_DIR
@@ -136,20 +138,33 @@ gone is named by `audit-verify` an hour later, when it is sealed
 
 **Back to 2.0** it is the other way round, and clients stop sending the two fields first:
 
-1. `asp-api`, `asp-ap` and `asp-smp`, while the workers and the operator's commands stay at 2.1. On hosts: install these
-   three programs of 2.0.1 only, and restart them. Compose: `ASP_IMAGE=ghcr.io/pwn-all/fiscenvo-asp:2.0.1 docker compose
-   --profile prod up -d --no-deps prod-api prod-ap prod-smp`. Kubernetes: `k rollout pause deployment/asp-worker`,
-   delete the Job as above, apply what you had with 2.0.1, `finished asp-api asp-ap asp-smp`.
+1. `asp-api`, `asp-ap` and `asp-smp`, with the limits that they had, as 2.0.1 does not bound what many documents of 100 MB
+   take at once. The workers and the operator's commands stay at 2.1.
+   * On hosts: if you have raised the limits in `asp.env` since, put the old ones back. Install these three programs of
+     2.0.1 only, and restart them.
+   * Compose: with the file of 2.0.1 (`git show v2.0.1:docker-compose.yml`) in the directory of the present one, as the
+     project has to be the same:
+
+     ```sh
+     ASP_IMAGE=ghcr.io/pwn-all/fiscenvo-asp:2.0.1 docker compose -f docker-compose.2.0.1.yml \
+       --profile prod up -d --no-deps prod-api prod-ap prod-smp
+     ```
+
+   * Kubernetes: `k rollout pause deployment/asp-worker`, delete the Job as above, apply what you had with 2.0.1 (with its
+     `config.yaml`, which has none of the new limits), `finished asp-api asp-ap asp-smp`.
+
+   A worker that runs keeps the settings that it was started with. One that starts now, on a host or on Kubernetes, has
+   the old limits: it takes the large documents that are left one at a time.
 2. Wait until the workers are through with what was there by then: `SELECT kind, count(*) FROM jobs WHERE done_at IS
    NULL AND created_at < '<the end of step 1>' GROUP BY kind`. What only waits for a receiver that does not answer may
    stay, but for the two cases above. An open `directory` job may be a deletion: until it is through, the name of a
    company that has left is public.
-3. `asp-worker` and what else there is: with the programs, or the image and the Compose file, of 2.0.1; on Kubernetes `k
-   rollout resume deployment/asp-worker`. Workers of 2.0 leave `delay` and `directory` jobs alone, and one that is open
-   counts as work that nobody takes (`asp_jobs_oldest_ready_seconds`, the autoscaler), so end them: `UPDATE jobs SET
-   done_at = now() WHERE kind IN ('delay', 'directory') AND done_at IS NULL`. What the Peppol Directory has not heard is
-   not forgotten with them, nor what 2.0 changes without telling it: at the next upgrade `fiscenvo-asp status` names it,
-   and `directory-retry` tells it.
+3. `asp-worker` and what else there is: with the programs of 2.0.1; with Compose by the command above, without
+   `--no-deps` and the three names; on Kubernetes `k rollout resume deployment/asp-worker`. Workers of 2.0 leave `delay`
+   and `directory` jobs alone, and one that is open counts as work that nobody takes (`asp_jobs_oldest_ready_seconds`,
+   the autoscaler), so end them: `UPDATE jobs SET done_at = now() WHERE kind IN ('delay', 'directory') AND done_at IS
+   NULL`. What the Peppol Directory has not heard is not forgotten with them, nor what 2.0 changes without telling it:
+   at the next upgrade `fiscenvo-asp status` names it, and `directory-retry` tells it.
 
 ### Specifications and tax authorities: on, off and back
 
@@ -246,7 +261,8 @@ its size, so a process has no more of them in hand at once than `MAX_BODY_BYTES_
 a quarter of its size): other jobs of the worker come back some seconds later, and one that was queued more than a minute ago gets the
 next room that there is, so that smaller ones do not pass it over for ever. Received messages wait before they are unpacked, and
 whoever sends, submits or reads one too many gets `503` with `Retry-After`. Documents up to 64 KiB do not count and go on meanwhile.
-Those that release 2.0 has stored, or still stores while you upgrade, count like the others.
+Those that release 2.0 has stored, or still stores while you upgrade, count like the others. What an eDelivery partner sends
+uncompressed is read whole to check its signature: it waits before that, and counts as twenty times its size.
 Measured with the release binaries and invoices that carry a scan, in an object store and in the database (`BLOB_STORE`; the larger
 figure), the most memory that a process had:
 

@@ -47,6 +47,9 @@ pub const MAX_ENVELOPE: usize = 1024 * 1024;
 /// A Peppol envelope has about a hundred nodes.
 pub const MAX_ENVELOPE_NODES: usize = 10_000;
 
+/// What a parsed document takes for each of its bytes: measured 12 to 21 with invoices of many lines, less with a scan.
+const PARSED: usize = 20;
+
 /// The processing mode (ebMS 3.0 §4): what two access points agreed on beforehand. The caller binds one to an
 /// endpoint and, outside Peppol, to one partner; nothing a message says selects or loosens it.
 #[derive(Debug, Clone)]
@@ -190,7 +193,8 @@ pub struct UserMessage {
 pub struct Limits<'a> {
     pub max_payload: usize,
     pub max_ratio: usize,
-    /// Called before a payload is unpacked, with the size that it will have: returns once there is room for it.
+    /// Called once, before a payload is unpacked or read, with the size that it will have: returns once there is room
+    /// for it.
     pub room: &'a dyn Fn(usize),
 }
 
@@ -1047,8 +1051,12 @@ pub fn receive_in(
             && !props.contains_key("CompressionType")
             && media_type(cid, props).is_some_and(|t| is_xml(&t))
     });
-    if xml.and_then(|(cid, _)| attachments.get(cid)).is_some_and(|data| data.len() > limits.max_payload) {
-        return Err(fail(EbmsError::policy("payload too large")));
+    if let Some(data) = xml.and_then(|(cid, _)| attachments.get(cid)) {
+        if data.len() > limits.max_payload {
+            return Err(fail(EbmsError::policy("payload too large")));
+        }
+        // It is parsed whole to check its signature.
+        (limits.room)(PARSED * data.len());
     }
     let signed_references =
         check_signed_attachments(&env, &sig, &attachments, xml.map(|(cid, _)| cid.as_str())).map_err(&fail)?;
@@ -1066,7 +1074,9 @@ pub fn receive_in(
             if data.len() > limits.max_payload {
                 return Err(fail(EbmsError::policy("payload too large")));
             }
-            (limits.room)(data.len());
+            if xml.is_none() {
+                (limits.room)(data.len());
+            }
             data
         }
         _ => return Err(fail(EbmsError::decompress("unsupported CompressionType"))),
@@ -1496,9 +1506,10 @@ mod tests {
         }
     }
 
-    /// A partner may send several payloads (the profile allows it); we have a place for the business document only.
+    /// A partner may send several payloads (the profile allows it); we have a place for the business document only. The
+    /// signature of one that is not compressed covers its canonical form, for which it is read whole.
     #[test]
-    fn a_partners_second_payload_is_refused_with_a_reason() {
+    fn a_partner_sends_one_payload_which_is_read_once_there_is_room_for_it() {
         let (a, b) = (self_signed_credentials("a"), self_signed_credentials("b"));
         let pmode = |own: &str, party: &str, cert: &Cert| Pmode {
             agreement: None,
@@ -1542,6 +1553,20 @@ mod tests {
         let (ct, body) = mime::build(&parts);
         let r = receive_in(&pmode("b", "a", &a.cert), &ct, &body, &b, &|_| Ok(()), Limits::default()).unwrap_err();
         assert!(r.authenticated && r.error.detail.contains("the message has 2"), "{}", r.error);
+
+        let asked = std::cell::RefCell::new(Vec::new());
+        let room = |bytes: usize| asked.borrow_mut().push(bytes);
+        let receive = |max_payload: usize, body: &[u8]| {
+            let limits = Limits { max_payload, room: &room, ..Limits::default() };
+            receive_in(&pmode("b", "a", &a.cert), &sent.content_type, body, &b, &|_| Ok(()), limits)
+        };
+        assert_eq!(receive(4, &sent.body).unwrap().sbd, b"<x/>");
+        assert_eq!(asked.take(), [4 * PARSED], "once, and for more than its bytes");
+        assert!(receive(3, &sent.body).unwrap_err().error.detail.contains("payload too large"));
+        assert!(asked.take().is_empty(), "what is refused takes no room");
+        let broken = String::from_utf8(sent.body.clone()).unwrap().replace("<x/>", "<x>/");
+        assert!(receive(4, broken.as_bytes()).unwrap_err().error.detail.contains("unclosed element"));
+        assert_eq!(asked.take(), [4 * PARSED], "before it is read");
     }
 
     #[test]
