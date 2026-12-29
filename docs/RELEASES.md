@@ -129,9 +129,11 @@ sender repairs without the operator.
 
 Upgrading from 2.1.0:
 
-1. There is nothing to configure. Run `migrate` (migrations `0058` and `0059`; not through PgBouncer), then roll **every `asp-worker`**, and
-   only then `asp-ap`, `asp-smp` and `asp-api`: a worker of 2.1 sends a document again under the message id that the receiver's access
-   point has refused before, and it may be refused once more.
+1. There is nothing to configure. Run `migrate` (migrations `0058` and `0059`; not through PgBouncer), then roll **every `asp-worker`**,
+   only then `asp-ap` and `asp-smp`, and `asp-api` last: [DEPLOYMENT.md](DEPLOYMENT.md#from-21-to-22-and-back) says why, and has the
+   way back. What an access point has refused before the upgrade stays the same message when it is sent again, and may be refused
+   once more: `repair` says `operator` then, and that access point's operator has to forget the message id, or the client cancels the
+   document and issues it anew.
 2. Tell your clients what is under "For clients" below, before `asp-api` runs this release.
 
 What is new:
