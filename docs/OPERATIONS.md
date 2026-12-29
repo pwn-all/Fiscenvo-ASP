@@ -1123,11 +1123,11 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   client has cancelled, or whose report is still being taken back. Also one whose cancellation MyInvois did not answer before the
   attempts ran out: nobody but its client can ask for that again, within 72 hours of the validation
   ([API.md](API.md#malaysia-myinvois-first)). Tell it; `status` goes on naming the document. Stopped in the middle, the command goes on
-  where it was when you repeat it. A report that corner 5 has rejected is not among them: it needs a look first, and its own
-  `document-retry <document-id>`.
+  where it was when you repeat it. A report that corner 5 has rejected is not among them, nor a document that another one
+  would go out with: it needs a look first, and its own `document-retry <document-id>`.
 
-  A client can do the same for its own document with `POST /v1/documents/{id}/retry`, five times an hour, but not for a
-  report that corner 5 has rejected: `failure` tells it when to ask you (`repair` `operator`).
+  A client can do the same for its own document with `POST /v1/documents/{id}/retry`, five times an hour, and until it has gone
+  out anew 20 times, but not when corner 5 has rejected its report: `failure` tells it when to ask you (`repair` `operator`).
 
   For an overdue `fta_state = 'reported'` document awaiting a
   missing C5 MLS past `MLS_DEADLINE_MINUTES` (UAE DCTCE SA §§3.2.2/4.2.2/5.2.2/7.2.2), reconcile status with corner 5

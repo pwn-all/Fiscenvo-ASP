@@ -927,18 +927,22 @@ paths:
       operationId: retryDocument
       summary: Send a document again that has failed
       description: |
-        For a document that could not be delivered, or whose report could not (`failure.repair` `retry`): it is tried for
-        another three days, under the same number, and its report too. Also once your service provider has mended what
-        `failure.repair` `operator` is about; but a report that the tax authority has refused only they send again.
+        For a document that could not be delivered, or whose report could not (`failure.repair` `retry`). Under the same
+        number the document is tried for another three days, its validation by MyInvois for more than a week, and its report
+        for more than a year. Also once your service provider has mended what `failure.repair` `operator` is about; but only
+        they send another report when the tax authority has refused the last one. (A Slovak document that could not be
+        delivered goes again without.)
 
         The receiver does not book it twice. The document goes out as another message only when their access point has refused
         every earlier one; when an attempt had no answer, it is the same message, which an access point that has it already
         refuses as a repeat (`delivered` or `sent` then, not `failed`).
 
         `409` when nothing has failed, when the receiver has refused the document or you have cancelled it (`failure.repair`
-        says what helps), and while a report is being taken back, because its document could not be delivered: ask again once
-        `fta_state` is `withdrawn` or `not_required`. No body. When the answer is lost look at the document first: the repeat
-        of a retry that was taken is `409`. At most 5 times an hour for each document (`429`).
+        says what helps), when it has gone out anew 20 times in all, with its reports and their withdrawals, and while a
+        report is being taken back, because its document could not be delivered: ask again once `fta_state` is `withdrawn` or
+        `not_required`. No body. When the answer is lost look at the document first: the repeat is `409` while the document
+        is on its way or once it has arrived, and another retry when it has failed again meanwhile. At most 5 times an hour
+        for each document (`429`).
       security:
         - clientKey: [documents:write]
         - sandboxKey: [documents:write]
@@ -3963,7 +3967,7 @@ components:
             * `refused_by_access_point`: the receiver's access point has refused the message itself, whatever is in it, for
               these `reasons`.
             * `not_delivered`: somebody on the way to the receiver has not answered for three days.
-            * `not_validated`: MyInvois has not validated the document in that time, so it was not sent.
+            * `not_validated`: MyInvois has not validated the document, for more than a week, so it was not sent.
             * `service_error`: this service could not send the document, or its report.
             * `report_refused`: the tax authority has refused the report, for these `reasons`.
             * `report_not_delivered`: the report could not be delivered to the tax authority.
