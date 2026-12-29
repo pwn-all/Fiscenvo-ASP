@@ -176,15 +176,19 @@ impl Rules<'_> {
                     && fx.value("TargetCurrencyCode") == tc
                     && fx.has("CalculationRate"),
         );
+        let in_aed =
+            || r.groups("AdditionalDocumentReference").filter(|g| g.value("DocumentTypeCode") == "aedtotal-incl-vat");
+        let described = in_aed().any(|g| g.has("DocumentDescription"));
+        // At the reference that lacks its amount, else at the document, as `ubl::place_fields` has asp-btae-20.
+        self.at(in_aed().next().filter(|_| !described).unwrap_or(r));
         self.require(
             "ibr-175-ae",
-            currency == "AED"
-                || foreign
-                    && tc == "AED"
-                    && u.tax_totals.iter().any(|(c, _)| c == "AED")
-                    && r.groups("AdditionalDocumentReference")
-                        .any(|g| g.value("DocumentTypeCode") == "aedtotal-incl-vat" && g.has("DocumentDescription")),
+            currency == "AED" || foreign && tc == "AED" && u.tax_totals.iter().any(|(c, _)| c == "AED") && described,
         );
+        // The document's n-th VAT total in a currency, or the document, which lacks it.
+        let total = |code: &str, n: usize| {
+            r.groups("TaxTotal").filter(|t| t.field("TaxAmount").attr("currencyID") == Some(code)).nth(n).unwrap_or(r)
+        };
         if stated {
             self.require(
                 "ibr-053",
@@ -201,10 +205,15 @@ impl Rules<'_> {
                     }
                 })
             };
-            self.require("ibr-084", signs(tc.trim_matches(WS)) & signs(&u.currency) != 0);
+            let own = signs(&u.currency);
+            // At the second one, whose sign is another, or at the document when it lacks either.
+            self.at(if own == 0 { r } else { total(tc.trim_matches(WS), 0) });
+            self.require("ibr-084", signs(tc.trim_matches(WS)) & own != 0);
         }
         if !self.legacy {
+            self.at(total(&u.currency, 1));
             self.require("ibr-sr-65", u.tax_totals.iter().filter(|(c, _)| c == &u.currency).count() == 1);
+            self.at(total(tc.trim_matches(WS), 1));
             self.require("ibr-sr-66", u.tax_totals.iter().filter(|(c, _)| c == tc.trim_matches(WS)).count() <= 1);
         }
     }

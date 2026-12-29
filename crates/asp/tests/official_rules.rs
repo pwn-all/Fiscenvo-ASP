@@ -673,6 +673,18 @@ async fn json_documents_are_exchanged_under_the_official_rules() {
 
 type Defect = (&'static str, fn(&mut Value) -> String);
 
+/// The rules that several fields break together, and no one alone: what a Danish credit note asks for in the end, and
+/// that nothing of a document has VAT when a part of it is outside its scope (BR-O-12 to BR-O-14 say what has).
+const OF_NO_FIELD: [&str; 2] = ["DK-R-016", "BR-O-11"];
+/// In place of the path of such a rule.
+const NO_FIELD: &str = "-";
+
+/// The field that an error of a JSON document names; `?` where it should name one.
+fn path_of(e: &Value) -> String {
+    let none = if OF_NO_FIELD.contains(&e["rule"].as_str().unwrap()) { NO_FIELD } else { "?" };
+    e["path"].as_str().unwrap_or(none).to_string()
+}
+
 /// Defects of a valid document of EN 16931 and the field each must be refused at; no path where one does not apply.
 /// Then those that only the rules of one country see.
 fn defects() -> (Vec<Defect>, Vec<Defect>) {
@@ -783,6 +795,20 @@ fn defects() -> (Vec<Defect>, Vec<Defect>) {
         ("registration scheme", |v| {
             v["buyer"]["legal_registration"] = json!({ "id": "1", "scheme": "QQQQ" });
             "buyer.legal_registration.scheme".into()
+        }),
+        ("creditor of the payee beside that of the mandate", |v| {
+            let sepa = "DE98ZZZ09999999999";
+            v["payee"] = json!({ "name": "P", "identifier": { "id": sepa, "scheme": "SEPA" } });
+            let mandate = json!({ "id": "M", "creditor_id": sepa, "payer_account": "AT611904300234573201" });
+            v["payment_means"] = json!([{ "code": "59", "mandate": mandate }]);
+            "payee.identifier".into()
+        }),
+        ("the number of a line's place for another line", |v| {
+            let mut line = v["lines"][0].clone();
+            line["id"] = json!(null);
+            v["lines"] = json!([line, line]);
+            v["lines"][0]["id"] = json!("2");
+            "lines[0].id".into()
         }),
         ("VAT identifier without its country", |v| {
             if v["buyer"].get("vat_id").is_none() {
@@ -895,9 +921,21 @@ fn defects() -> (Vec<Defect>, Vec<Defect>) {
             if last(v) == 0 || line_in(v, &["O"]).is_some() {
                 return String::new();
             }
+            // (Whose sign could be another one then.)
+            without(v, "", &["vat_accounting"]);
             v["lines"][0]["vat"] = json!({ "category": "O" });
             // (Neither is wrong alone.)
             "lines[*].vat.category".into()
+        }),
+        ("an allowance with VAT where nothing else has any", |v| {
+            // (XRechnung asks for the seller's number first.)
+            let free = v["lines"].as_array().unwrap().iter().all(|l| l["vat"]["category"] == "O");
+            if !free || v["specification"] == "xrechnung" {
+                return String::new();
+            }
+            let vat = json!({ "category": "Z" });
+            v["allowances"] = json!([{ "amount": "1", "reason": "A", "vat": vat }]);
+            "allowances[0].vat.category".into()
         }),
         ("standard rate of nothing", |v| {
             let Some(i) = line_in(v, &["S"]) else { return String::new() };
@@ -963,6 +1001,7 @@ fn defects() -> (Vec<Defect>, Vec<Defect>) {
             without(v, "", &["allowances", "charges"]);
             let mut line = v["lines"][0].clone();
             line["vat"] = json!({ "category": "E" });
+            line["id"] = json!(null);
             v["lines"] = json!([line, line, line]);
             v["lines"][0]["vat"]["exemption_reason"] = json!("Education");
             v["lines"][2]["unit_code"] = json!("QQQQ");
@@ -1057,6 +1096,10 @@ fn defects() -> (Vec<Defect>, Vec<Defect>) {
             let danish = at_home(v, "DK") && v["kind"] == "invoice";
             if danish { "payment_means[1]".into() } else { String::new() }
         }),
+        ("Danish credit note that is paid already", |v| {
+            v["paid_amount"] = json!("99999999");
+            if at_home(v, "DK") && v["kind"] == "credit_note" { NO_FIELD.into() } else { String::new() }
+        }),
         ("Danish tax as a charge", |v| {
             let i = last(v);
             v["charges"] =
@@ -1107,8 +1150,7 @@ fn a_defect_of_a_json_document_is_refused_at_its_field() {
                                             day: release.from,
                                         };
                                         let errors = json_doc::errors(doc.to_string().as_bytes(), &found, judge);
-                                        let path = |e: &Value| e["path"].as_str().unwrap_or("?").to_string();
-                                        let paths = errors.as_array().unwrap().iter().map(path).collect::<Vec<_>>();
+                                        let paths = errors.as_array().unwrap().iter().map(path_of).collect::<Vec<_>>();
                                         (paths, format!("{errors}"))
                                     }
                                 };
@@ -1134,6 +1176,180 @@ fn a_defect_of_a_json_document_is_refused_at_its_field() {
     let all = of_all.iter().chain(&of_one_country).map(|(name, _)| *name);
     let idle: Vec<_> = all.filter(|name| !checked.contains_key(name)).collect();
     assert!(idle.is_empty(), "no document had {idle:?}");
+}
+
+/// `change` in `doc`: an object field by field, anything else in place of what is there.
+fn changed(mut doc: Value, change: Value) -> Value {
+    match change {
+        Value::Object(fields) if doc.is_object() => {
+            for (name, value) in fields {
+                doc[&name] = changed(doc[&name].take(), value);
+            }
+            doc
+        }
+        _ => change,
+    }
+}
+
+/// What the rules only advise is said at its field too: all that they advise on a document, in one release or another.
+#[test]
+#[ignore = "downloads the official rules; run explicitly"]
+fn a_warning_is_said_at_its_field() {
+    let specs = of_json();
+    let loaded = rules_of(&specs);
+    let said = |doc: &Value| {
+        let spec = spec::parse_list(doc["specification"].as_str().into_iter()).unwrap()[0];
+        let xml = prepared(doc).unwrap_or_else(|p| panic!("{p:?}"));
+        let mut said = BTreeSet::new();
+        for release in rules::releases(spec, false) {
+            let found = loaded.check(spec, false, release.from, &xml).unwrap().warnings;
+            let judge = json_doc::Judge { version: fiscenvo_asp::pint::CURRENT, official: &loaded, day: release.from };
+            let warnings = json_doc::errors(doc.to_string().as_bytes(), &found, judge);
+            let rule = |w: &Value| w["rule"].as_str().unwrap().to_string();
+            said.extend(warnings.as_array().unwrap().iter().map(|w| format!("{} {}", rule(w), path_of(w))));
+        }
+        said.into_iter().collect::<Vec<_>>()
+    };
+    let address = |country: &str| json!({ "line": "x", "subdivision": "x", "country": country });
+    let of_country = |seller: Value, buyer: Value, more: Value| {
+        changed(changed(json_example("bis-billing-3"), json!({ "seller": seller, "buyer": buyer })), more)
+    };
+
+    let german = json!({
+        "type_code": "71",
+        "seller": { "contact": { "telephone": "ab", "email": "abc" } },
+        "payment_means": [
+            { "code": "58", "account": { "id": "DE75512108001245126199" } },
+            { "code": "58", "account": { "id": "DE1" } },
+            { "code": "59", "mandate": { "id": "M", "creditor_id": "DE98ZZZ09999999999", "payer_account": "x" } },
+            { "code": "48", "card": { "number": "123456789012", "network": "VISA" } },
+        ],
+    });
+    let xrechnung = changed(json_example("xrechnung"), german);
+    let expected = [
+        "BR-51 payment_means[3].card.number",
+        "BR-DE-17 type_code",
+        "BR-DE-19 payment_means[1].account.id",
+        "BR-DE-20 payment_means[2].mandate.payer_account",
+        "BR-DE-27 seller.contact.telephone",
+        "BR-DE-28 seller.contact.email",
+    ];
+    assert_eq!(said(&xrechnung), expected);
+    let uri = json!([{ "id": "A", "uri": "https://seller.example/a" }, { "id": "B", "uri": "seller.example/b" }]);
+    let bis = json!({ "specification": "bis-billing-3", "attachments": uri });
+    let expected = expected.map(|w| w.replace("BR-DE-", "DE-R-0"));
+    assert_eq!(said(&changed(xrechnung, bis)), [&expected[..], &["DE-R-T02 attachments[1].uri".into()]].concat());
+    let corrected = changed(json_example("xrechnung"), json!({ "type_code": "384" }));
+    assert_eq!(said(&corrected), ["BR-DE-26 preceding_invoices"]);
+    assert_eq!(said(&changed(corrected, json!({ "specification": "bis-billing-3" }))), ["DE-R-026 preceding_invoices"]);
+
+    let dutch = json!({
+        "tax_point_date": "2026-12-14",
+        "tax_point_date_code": "35",
+        "vat_accounting": { "currency": "SEK", "vat_total": "1.00" },
+        "preceding_invoices": [{ "number": "1" }, { "number": "2", "issue_date": "2026-12-01" }],
+        "seller": {
+            "tax_registration_id": "1",
+            "legal_form": "x",
+            "identifiers": [{ "id": "1" }, { "id": "1", "scheme": "0217" }],
+            "address": address("NL"),
+        },
+        "buyer": { "vat_id": "NL1", "address": address("NL"), "endpoint": "9944:1" },
+        "payee": { "name": "P", "legal_registration_id": "1", "legal_registration_scheme": "0190" },
+        "tax_representative": { "name": "R", "vat_id": "NL123456789B01", "address": address("BE") },
+        "delivery": { "address": address("BE"), "location": { "id": "1" } },
+        "payment_means": [{ "code": "58", "name": "x", "account": { "id": "1", "name": "x", "branch": "x" } }],
+        "charges": [{ "amount": "1", "reason": "x", "reason_code": "FC", "vat": { "category": "S", "rate": "21" } }],
+    });
+    let mut dutch = changed(json_example("nlcius"), dutch);
+    dutch["buyer"]["identifiers"] = json!([{ "id": "1", "scheme": "0106" }]);
+    dutch["lines"][1]["vat"] = json!({ "category": "E", "exemption_reason_code": "VATEX-EU-132" });
+    let expected = [
+        "BR-NL-19 vat_accounting.currency",
+        "BR-NL-20 tax_point_date",
+        "BR-NL-21 tax_point_date_code",
+        "BR-NL-24 preceding_invoices[1].issue_date",
+        "BR-NL-25 seller.tax_registration_id",
+        "BR-NL-26 seller.legal_form",
+        "BR-NL-27-1 seller.address.line",
+        "BR-NL-27-2 buyer.address.line",
+        "BR-NL-27-3 tax_representative.address.line",
+        "BR-NL-27-4 delivery.address.line",
+        "BR-NL-28-1 seller.address.subdivision",
+        "BR-NL-28-2 buyer.address.subdivision",
+        "BR-NL-28-3 tax_representative.address.subdivision",
+        "BR-NL-28-4 delivery.address.subdivision",
+        "BR-NL-29 payment_means[0].name",
+        "BR-NL-30 payment_means[0].account.name",
+        "BR-NL-31 payment_means[0].account.branch",
+        "BR-NL-32-1 charges[0].reason_code",
+        "BR-NL-33 vat_accounting.vat_total",
+        "BR-NL-35 lines[1].vat.exemption_reason_code",
+        "BR-NL-36 buyer.identifiers[0]",
+        "BR-NL-37 payee.legal_registration_id",
+        "BR-NL-38-1 buyer.endpoint",
+        "BR-NL-38-2 buyer.vat_id",
+        "BR-NL-39 seller.identifiers[1]",
+    ];
+    assert_eq!(said(&dutch), expected);
+
+    // (The rules take a country from the VAT identifier first.)
+    let bare = |country: &str| {
+        let address = json!({ "street": null, "city": null, "postal_code": null, "country": country });
+        json!({ "vat_id": null, "address": address })
+    };
+    let slovak = of_country(bare("SK"), bare("SK"), json!({ "type_code": "384" }));
+    let expected = [
+        "SK-R-001 preceding_invoices",
+        "SK-R-002 seller.address.street",
+        "SK-R-003 seller.address.city",
+        "SK-R-004 seller.address.postal_code",
+        "SK-R-005 buyer.address.street",
+        "SK-R-006 buyer.address.city",
+        "SK-R-007 buyer.address.postal_code",
+    ];
+    assert_eq!(said(&slovak), expected);
+    let account = |id: &str, branch: &str| json!({ "code": "30", "account": { "id": id, "branch": branch } });
+    let means = [
+        account("abcdefghi", "SE:PLUSGIRO"),
+        account("x", "SE:BANKGIRO"),
+        json!({ "code": "50" }),
+        json!({ "code": "31" }),
+    ];
+    let expected = [
+        "SE-R-007 payment_means[0].account.id",
+        "SE-R-008 payment_means[1].account.id",
+        "SE-R-009 payment_means[1].account.id",
+        "SE-R-010 payment_means[0].account.id",
+        "SE-R-011 payment_means[2].code",
+        "SE-R-012 payment_means[3].code",
+    ];
+    assert_eq!(said(&of_country(bare("SE"), bare("SE"), json!({ "payment_means": means }))), expected);
+    assert_eq!(said(&of_country(bare("NO"), json!({}), json!({}))), ["NO-R-002 seller.tax_registration_id"]);
+    assert_eq!(said(&of_country(bare("IS"), json!({}), json!({ "type_code": "71" }))), ["IS-R-001 type_code"]);
+    let greek = json!({ "vat_id": "EL1", "address": { "country": "GR" } });
+    assert_eq!(said(&of_country(greek, json!({}), json!({}))), ["GR-S-008-1 attachments", "GR-S-011 seller.vat_id"]);
+
+    // The forms of identifiers, wherever they are.
+    let id = |scheme: &str| json!({ "id": "1", "scheme": scheme });
+    let seller = json!({ "vat_id": "LU1", "identifiers": [id("0201")] });
+    let buyer = json!({ "vat_id": "BE1", "endpoint": "9907:1", "legal_registration": id("0210") });
+    let payee = json!({
+        "name": "P",
+        "identifier": { "id": "IT00743110158", "scheme": "0211" },
+        "legal_registration_id": "1",
+        "legal_registration_scheme": "0240",
+    });
+    let expected = [
+        "PEPPOL-COMMON-R044 seller.identifiers[0]",
+        "PEPPOL-COMMON-R045 buyer.legal_registration",
+        "PEPPOL-COMMON-R046 buyer.endpoint",
+        "PEPPOL-COMMON-R047 payee.identifier",
+        "PEPPOL-COMMON-R058 seller.vat_id",
+        "PEPPOL-COMMON-R059 payee.legal_registration_id",
+        "PEPPOL-COMMON-R062 buyer.vat_id",
+    ];
+    assert_eq!(said(&of_country(seller, buyer, json!({ "payee": payee }))), expected);
 }
 
 /// What the next release will refuse is said at its field too: of several that a rule can be about at the wrong one.
@@ -1193,21 +1409,23 @@ fn the_fields_of_a_large_json_document_are_found_within_the_budget() {
     assert!(!paths.iter().any(|p| p.starts_with("allowances") || p.starts_with("charges")), "{errors}");
 }
 
-/// The fatal rules that no document we write can break: what the model requires or has once or we check before, codes
-/// and identifiers of our own, totals and breakdowns that we calculate, and the rules of profiles that we do not write.
+/// The rules that no document we write can break: what the model requires or has once or we check before, codes and
+/// identifiers of our own, elements that we do not write, totals and breakdowns that we calculate, and the rules of
+/// profiles that we do not write.
 const KEPT: &str = "? BR-01..16 BR-18..28 BR-31..32 BR-36..37 BR-41 BR-43 BR-45..50 BR-52..57 BR-62..63 BR-65 \
     BR-AE-01 BR-AE-08..10 BR-AF-01 BR-AF-08..10 BR-AG-01 BR-AG-08..10 BR-B-01..02 BR-CL-17..18 BR-CO-04..08 \
-    BR-CO-10..14 BR-CO-16 BR-CO-18..20 BR-DE-14 BR-DE-CVD-01..05 BR-DE-CVD-06-a BR-DE-CVD-06-b BR-DEC-01..28 \
-    BR-DEX-01..14 BR-E-01 BR-E-08..10 BR-G-01 BR-G-08..10 BR-IC-01 BR-IC-08..11 BR-IG-01 BR-IG-08..10 BR-IP-01 \
-    BR-IP-08..10 BR-O-01 BR-O-08..10 BR-S-01 BR-S-08..10 BR-TMP-CVD-01 BR-Z-01 BR-Z-08..10 DE-R-014 \
+    BR-CO-10..14 BR-CO-16 BR-CO-18..20 BR-DE-14 BR-DE-21 BR-DE-CVD-01..05 BR-DE-CVD-06-a BR-DE-CVD-06-b \
+    BR-DEC-01..28 BR-DEX-01..14 BR-E-01 BR-E-08..10 BR-G-01 BR-G-08..10 BR-IC-01 BR-IC-08..11 BR-IG-01 \
+    BR-IG-08..10 BR-IP-01 BR-IP-08..10 BR-O-01 BR-O-08..10 BR-S-01 BR-S-08..10 BR-TMP-6 BR-TMP-CVD-01 BR-Z-01 \
+    BR-Z-08..10 DE-R-014 \
     PEPPOL-EN16931-F001 PEPPOL-EN16931-P0104..0111 PEPPOL-EN16931-R001..002 PEPPOL-EN16931-R004 \
     PEPPOL-EN16931-R007..010 PEPPOL-EN16931-R020 PEPPOL-EN16931-R040..046 PEPPOL-EN16931-R051..055 \
     PEPPOL-EN16931-R080 PEPPOL-EN16931-R100..101 \
-    PEPPOL-EN16931-R120..121 PEPPOL-EN16931-R130 PEPPOL-EN16931-R141..276 UBL-CR-666 UBL-CR-673 UBL-DT-01..07 \
+    PEPPOL-EN16931-R120..121 PEPPOL-EN16931-R130 PEPPOL-EN16931-R141..276 SI-UBL-2 UBL-CR-001..682 UBL-DT-01..28 \
     UBL-SR-01..15 UBL-SR-17..18 UBL-SR-22..28 UBL-SR-30..43 UBL-SR-45 UBL-SR-48..53 UBL-SR-56..59";
 
-/// Each fatal rule of every release names the JSON field it is about, or is one that a JSON document cannot break: a
-/// new release with a new rule says so here.
+/// Each rule of every release names the JSON field it is about, whether it refuses or advises, or is about no one field
+/// (`OF_NO_FIELD`), or is one that a JSON document cannot break: a new release with a new rule says so here.
 #[test]
 #[ignore = "downloads the official rules; run explicitly"]
 fn every_official_rule_has_its_json_field() {
@@ -1237,20 +1455,20 @@ fn every_official_rule_has_its_json_field() {
                         let given = xslt.children(i).filter(|c| named(*c, "attribute"));
                         given.into_iter().find(|c| xslt.attr(*c, None, "name") == Some(what)).map(|c| xslt.text(c))
                     };
-                    if !matches!(says("flag").or(says("role")).as_deref(), Some("warning" | "information")) {
+                    if says("flag").or(says("role")).as_deref() != Some("information") {
                         rules.insert(says("id").unwrap_or("?".into()));
                     }
                 }
             }
         }
     }
-    assert!(rules.len() > 500, "{}", rules.len());
+    assert!(rules.len() > 1200, "{}", rules.len());
     let official = Default::default();
     let judge = json_doc::Judge::today(fiscenvo_asp::pint::CURRENT, &official);
     let mut wrong = Vec::new();
     for rule in rules {
         let found = json_doc::errors(br#"{ "specification": "bis-billing-3" }"#, &[ubl::fatal(&rule, "")], judge);
-        if found[0].get("path").is_some() == kept(&rule) {
+        if found[0].get("path").is_some() == (kept(&rule) || OF_NO_FIELD.contains(&rule.as_str())) {
             wrong.push(rule);
         }
     }

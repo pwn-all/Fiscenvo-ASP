@@ -84,6 +84,10 @@ mod tests {
 
     const INVOICE: &str = include_str!("../tests/fixtures/invoice.xml");
     const INVOICE_104: &str = include_str!("../tests/fixtures/invoice-1.0.4.xml");
+    const USD: &str = include_str!("../tests/fixtures/invoice-usd.xml");
+    /// Its VAT total in the second currency.
+    const DIRHAMS: &str =
+        "  <cac:TaxTotal>\n    <cbc:TaxAmount currencyID=\"AED\">183.63</cbc:TaxAmount>\n  </cac:TaxTotal>\n";
     const CREDIT_NOTE: &str = include_str!("../tests/fixtures/credit-note.xml");
     const CREDIT_NOTE_LEGACY_ONLY: &str = include_str!("../tests/fixtures/credit-note-legacy-only-1.0.4.xml");
     const BOTH: &[&str] = VERSIONS;
@@ -217,6 +221,31 @@ mod tests {
         const PARTY: &str = "/Invoice/cac:AccountingSupplierParty/cac:Party";
         const BUYER: &str = "/Invoice/cac:AccountingCustomerParty/cac:Party";
         const LINE: &str = "/Invoice/cac:InvoiceLine";
+        let put = |before: &str, what: &str| INVOICE.replacen(before, &format!("{what}{before}"), 1);
+        let identified = |ids: [&str; 3]| {
+            ids.map(|id| format!("<cac:PartyIdentification><cbc:ID{id}</cbc:ID></cac:PartyIdentification>")).concat()
+        };
+        let payee = identified([" schemeID=\"SEPA\">1", ">2", ">3"]);
+        let payee =
+            format!("<cac:PayeeParty>{payee}<cac:PartyName><cbc:Name>P</cbc:Name></cac:PartyName></cac:PayeeParty>");
+        let taxed = |scheme: &str| {
+            format!(
+                "<cac:PartyTaxScheme><cbc:CompanyID>1001234567</cbc:CompanyID><cac:TaxScheme><cbc:ID>{scheme}</cbc:ID>\
+                 </cac:TaxScheme></cac:PartyTaxScheme>"
+            )
+        };
+        let referred = |name: &str, codes: [&str; 3]| {
+            codes
+                .map(|code| {
+                    let code = format!("<cbc:DocumentTypeCode>{code}</cbc:DocumentTypeCode>");
+                    format!("<cac:{name}><cbc:ID>1</cbc:ID>{code}</cac:{name}>")
+                })
+                .concat()
+        };
+        let scrap = "<cac:CommodityClassification><cbc:ItemClassificationCode listID=\"STI\">1\
+                     </cbc:ItemClassificationCode></cac:CommodityClassification>";
+        const DOLLARS: &str = "  <cac:TaxTotal>\n    <cbc:TaxAmount currencyID=\"USD\">50.00</cbc:TaxAmount>\n";
+        const IN_AED: &str = "    <cbc:DocumentDescription>3856.13</cbc:DocumentDescription>\n";
         for (xml, rule, xpath, line) in [
             (total, "ibr-co-15", "/Invoice/cac:LegalMonetaryTotal/cbc:TaxInclusiveAmount".to_string(), 71),
             (two.clone(), "ibr-125-ae", format!("{LINE}[2]/cac:Item"), 102),
@@ -244,6 +273,65 @@ mod tests {
             ),
             // Two numbers are wrong: the seller's comes before that of the tax representative.
             (numbers, "ibr-132-ae", format!("{PARTY}/cac:PartyTaxScheme/cbc:CompanyID"), 48),
+            // Nor the first group of its name when only a later one has what is wrong.
+            (
+                put("<cac:ClassifiedTaxCategory>", scrap),
+                "ibr-188-ae",
+                format!("{LINE}/cac:Item/cac:CommodityClassification[2]/cbc:ItemClassificationCode"),
+                82,
+            ),
+            // The total with VAT in AED: the reference that lacks it, or the invoice, which has none.
+            (USD.replace(IN_AED, ""), "ibr-175-ae", "/Invoice/cac:AdditionalDocumentReference".into(), 15),
+            (USD.replace("aedtotal-incl-vat", "other"), "ibr-175-ae", "/Invoice".into(), 2),
+            // The VAT total in the second currency: with another sign, or either of the two is missing.
+            (USD.replacen(">183.63<", ">-183.63<", 1), "ibr-084", "/Invoice/cac:TaxTotal[2]".into(), 79),
+            (USD.replace(DIRHAMS, ""), "ibr-084", "/Invoice".into(), 2),
+            (USD.replace("currencyID=\"USD\">50.00", "currencyID=\"EUR\">50.00"), "ibr-084", "/Invoice".into(), 2),
+            // One too many of a kind is the second of that kind, not what has the same name and is right.
+            (USD.replace(DIRHAMS, &DIRHAMS.repeat(2)), "ibr-sr-66", "/Invoice/cac:TaxTotal[3]".into(), 82),
+            (
+                USD.replace(DIRHAMS, &format!("{DIRHAMS}{DOLLARS}  </cac:TaxTotal>\n")),
+                "ibr-sr-65",
+                "/Invoice/cac:TaxTotal[3]".into(),
+                82,
+            ),
+            (USD.replace("currencyID=\"USD\">50.00", "currencyID=\"EUR\">50.00"), "ibr-sr-65", "/Invoice".into(), 2),
+            (
+                put("<cac:PartyName>", &identified([">1", " schemeID=\"SEPA\">2", " schemeID=\"SEPA\">3"])),
+                "ibr-sr-69",
+                format!("{PARTY}/cac:PartyIdentification[3]/cbc:ID"),
+                17,
+            ),
+            (
+                put("<cac:PaymentMeans>", &payee),
+                "ibr-105",
+                "/Invoice/cac:PayeeParty/cac:PartyIdentification[3]/cbc:ID".into(),
+                56,
+            ),
+            (
+                put("<cac:PartyTaxScheme>", &[taxed("TIN"), taxed("VAT")].concat()),
+                "aligned-ibrp-sr-12",
+                format!("{PARTY}/cac:PartyTaxScheme[3]"),
+                25,
+            ),
+            (
+                put("<cac:AccountingSupplierParty>", &referred("AdditionalDocumentReference", ["380", "130", "130"])),
+                "ibr-078",
+                "/Invoice/cac:AdditionalDocumentReference[3]".into(),
+                14,
+            ),
+            (
+                put("<cac:Item>", &referred("DocumentReference", ["380", "130", "130"])),
+                "ibr-089",
+                format!("{LINE}/cac:DocumentReference[3]"),
+                78,
+            ),
+            (
+                put("<cac:Item>", &referred("DocumentReference", ["130", "380", "380"])),
+                "ibr-sr-68",
+                format!("{LINE}/cac:DocumentReference[3]"),
+                78,
+            ),
         ] {
             let page = format!("https://docs.peppol.eu/poac/ae/v1.0.5/pint-ae/trn-invoice/rule/{rule}/");
             assert_eq!(found("1.0.5", &xml, rule), (xpath, line, page), "{rule}");
@@ -287,6 +375,84 @@ mod tests {
             let any = INVOICE_104.replace("billing-1@ae-1<", "billing-1@ae-1*<");
             let message = &said(version, &any)["ibr-sr-63"];
             assert!(message.contains(crate::ubl::BILLING) && message.contains(crate::ubl::SELF_BILLING), "{message}");
+        }
+    }
+
+    /// A sentence says what the rule asks for and names no cause that is not one: a rule fails for what is missing too,
+    /// and for either of two that do not go together. (Each claim was made once, and is not so in the document.)
+    #[test]
+    fn a_sentence_takes_nothing_for_granted() {
+        let without = |xml: &str, from: &str, to: &str| {
+            let start = xml.find(from).unwrap();
+            let end = start + xml[start..].find(to).unwrap() + to.len();
+            format!("{}{}", &xml[..start], &xml[end..])
+        };
+        let with = |xml: &str, old: &str, new: &str| {
+            assert!(xml.contains(old), "{old}");
+            xml.replacen(old, new, 1)
+        };
+        const LINE_VAT: &str = "<cac:ClassifiedTaxCategory><cbc:ID>S</cbc:ID><cbc:Percent>5</cbc:Percent>";
+        const VAT: &str = "<cac:TaxCategory><cbc:ID>S</cbc:ID><cbc:Percent>5</cbc:Percent><cac:TaxScheme><cbc:ID>VAT<";
+        let other_scheme = VAT.replace("VAT<", "GST<");
+        let allowance = format!(
+            "<cac:AllowanceCharge><cbc:ChargeIndicator>false</cbc:ChargeIndicator><cbc:AllowanceChargeReason>x\
+             </cbc:AllowanceChargeReason><cbc:Amount currencyID=\"AED\">0</cbc:Amount>{other_scheme}/cbc:ID>\
+             </cac:TaxScheme></cac:TaxCategory></cac:AllowanceCharge><cac:TaxTotal>"
+        );
+        let no_category = without(INVOICE, "<cac:ClassifiedTaxCategory>", "</cac:ClassifiedTaxCategory>");
+        let no_currency = without(INVOICE, "<cbc:DocumentCurrencyCode>", "</cbc:DocumentCurrencyCode>");
+        let no_rate = with(INVOICE, VAT, &VAT.replace("<cbc:Percent>5</cbc:Percent>", ""));
+        let no_vat = with(INVOICE, VAT, &other_scheme);
+        let out_of_scope = with(INVOICE, ">380<", ">480<");
+        let passport = with(
+            INVOICE,
+            "\"TL\" schemeAgencyName=\"Dubai Department of Economy and Tourism\"",
+            "\"PAS\" schemeAgencyName=\"Emirates\"",
+        );
+        let unknown_buyer = without(INVOICE, "<cbc:EndpointID schemeID=\"0235\">1007654321", "</cbc:EndpointID>");
+        let unknown_buyer = without(
+            &unknown_buyer,
+            "<cbc:CompanyID schemeAgencyID=\"TL\" schemeAgencyName=\"Abu Dhabi DED\">",
+            "</cbc:CompanyID>",
+        );
+        let words = "<cac:ClassifiedTaxCategory><cbc:ID>E</cbc:ID><cbc:TaxExemptionReason>x</cbc:TaxExemptionReason>";
+        let unlisted = "S</cbc:CommodityCode><cbc:ItemClassificationCode>88098432</cbc:ItemClassificationCode>";
+        let service = "<cac:AdditionalItemIdentification><cbc:ID>998313</cbc:ID></cac:AdditionalItemIdentification>\
+                       <cac:CommodityClassification>";
+        for (xml, rule, claim) in [
+            (&no_category, "ibr-151-ae", "Every line is exempt"),
+            (&no_category, "aligned-ibrp-s-01", "none without them"),
+            (&with(USD, DIRHAMS, ""), "ibr-084", "do not have the same sign"),
+            (&without(USD, "<cac:TaxTotal>", "</cac:TaxTotal>"), "ibr-co-15", "is wrong"),
+            (&without(INVOICE, "<cbc:BaseQuantity", "</cbc:BaseQuantity>"), "ibr-147-ae", "is wrong"),
+            (&no_rate, "aligned-ibrp-s-08", "is wrong"),
+            (&no_rate, "aligned-ibrp-s-09", "is wrong"),
+            (&no_vat, "aligned-ibrp-048", "has no rate"),
+            (&no_vat, "aligned-ibrp-047", "has no VAT category"),
+            (&with(INVOICE, "<cac:TaxTotal>", &allowance), "aligned-ibrp-032", "has no VAT category"),
+            (
+                &with(INVOICE, "<cbc:InvoicedQuantity unitCode=\"HUR\">", "<cbc:InvoicedQuantity>"),
+                "ibr-088",
+                "another unit",
+            ),
+            (&no_currency, "ibr-126", "is not in the currency"),
+            (&no_currency, "ibr-159-ae", "A document in another currency"),
+            (&no_currency, "ibr-175-ae", "A document in another currency"),
+            (&without(USD, "<cbc:CalculationRate>", "</cbc:CalculationRate>"), "ibr-153-ae", "does not name"),
+            (&out_of_scope, "ibr-122-ae", "write one of them"),
+            (&with(&out_of_scope, ">00000000<", ">01000000<"), "ibr-157-ae", "write 0"),
+            (&passport, "ibr-012-ae", "has no issuing country"),
+            (&passport.replace(" schemeAgencyID=\"PAS\"", ""), "ibr-173-ae", "is not in the code list"),
+            (&with(INVOICE, "<cbc:ID>VAT</cbc:ID>", "<cbc:Name>VAT</cbc:Name>"), "ibr-148-ae", "is not a TIN"),
+            (&unknown_buyer, "ibr-149-ae", "is not a TIN"),
+            (&with(INVOICE, LINE_VAT, words), "ibr-167-ae", "has no exemption reason"),
+            (&with(INVOICE, "S</cbc:CommodityCode>", unlisted), "ibr-188-ae", "is not of the Harmonized System"),
+            (&with(INVOICE, "<cac:CommodityClassification>", service), "ibr-189-ae", "has another scheme"),
+        ] {
+            let (u, d) = crate::ubl::parse(xml).unwrap_or_else(|v| panic!("{rule}: {v:?}"));
+            let found = check(CURRENT, &u, &d);
+            let v = found.iter().find(|v| v.rule == rule).unwrap_or_else(|| panic!("no {rule}: {found:?}"));
+            assert!(!v.message.contains(claim), "{rule}: {}", v.message);
         }
     }
 

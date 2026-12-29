@@ -4,46 +4,46 @@
 aligned-ibrp-001-ae /CustomizationID cbc:CustomizationID (IBT-024) is not one of PINT AE: write urn:peppol:pint:billing-1@ae-1, or urn:peppol:pint:selfbilling-1@ae-1 for self-billing
 aligned-ibrp-002-ae /ProfileID cbc:ProfileID (IBT-023) is not one of PINT AE: write urn:peppol:bis:billing, or urn:peppol:bis:selfbilling for self-billing
 aligned-ibrp-004 . The net price does not follow from the gross price: cbc:PriceAmount (IBT-146) must be cbc:BaseAmount (IBT-148) minus cbc:Amount (IBT-147)
-aligned-ibrp-032 . The allowance has no VAT category: add cac:TaxCategory with cbc:ID (IBT-095) and VAT in cac:TaxScheme/cbc:ID
-aligned-ibrp-037 . The charge has no VAT category: add cac:TaxCategory with cbc:ID (IBT-102) and VAT in cac:TaxScheme/cbc:ID
+aligned-ibrp-032 . The allowance needs a VAT category: cac:TaxCategory with cbc:ID (IBT-095) and VAT in cac:TaxScheme/cbc:ID
+aligned-ibrp-037 . The charge needs a VAT category: cac:TaxCategory with cbc:ID (IBT-102) and VAT in cac:TaxScheme/cbc:ID
 aligned-ibrp-045 . The VAT breakdown has no taxable amount: add cbc:TaxableAmount (IBT-116)
 aligned-ibrp-046 . The VAT breakdown has no VAT amount: add cbc:TaxAmount (IBT-117)
-aligned-ibrp-047 TaxCategory The VAT breakdown has no VAT category: write it in cac:TaxCategory/cbc:ID (IBT-118), with VAT in cac:TaxScheme/cbc:ID
-aligned-ibrp-048 TaxCategory The VAT breakdown has no rate: add cbc:Percent (IBT-119) to its cac:TaxCategory of the scheme VAT (only the categories E and O have none)
+aligned-ibrp-047 TaxCategory The VAT breakdown needs its VAT category: cac:TaxCategory with cbc:ID (IBT-118) and VAT in cac:TaxScheme/cbc:ID
+aligned-ibrp-048 TaxCategory The VAT breakdown needs a rate: cbc:Percent (IBT-119) in a cac:TaxCategory with VAT in cac:TaxScheme/cbc:ID (only the categories E and O have none)
 aligned-ibrp-057 . The allowance has a percentage without its base amount, or the reverse: write both cbc:MultiplierFactorNumeric (IBT-094, on a line IBT-138) and cbc:BaseAmount (IBT-093, on a line IBT-137), or neither
 aligned-ibrp-058 . The charge has a percentage without its base amount, or the reverse: write both cbc:MultiplierFactorNumeric (IBT-101, on a line IBT-143) and cbc:BaseAmount (IBT-100, on a line IBT-142), or neither
 aligned-ibrp-ae-01-ae /TaxTotal The VAT breakdown lacks the reverse charge that a line, allowance or charge has: add a cac:TaxSubtotal with AE in cac:TaxCategory/cbc:ID (IBT-118)
 aligned-ibrp-ae-05-ae . The reverse charge line has no VAT rate: add cbc:Percent (IBT-152)
 aligned-ibrp-ae-06 Percent The VAT rate of an allowance under the reverse charge, cbc:Percent (IBT-096), must be above 0 (0 under PINT AE 1.0.4)
 aligned-ibrp-ae-07 Percent The VAT rate of a charge under the reverse charge, cbc:Percent (IBT-103), must be above 0 (0 under PINT AE 1.0.4)
-aligned-ibrp-ae-08-ae TaxableAmount The taxable amount of category AE is wrong: cbc:TaxableAmount (IBT-116) must be the net amounts of its lines (IBT-131), plus its charges (IBT-099), minus its allowances (IBT-092)
+aligned-ibrp-ae-08-ae TaxableAmount The taxable amount of category AE does not add up: cbc:TaxableAmount (IBT-116) must be the net amounts of its lines (IBT-131), plus its charges (IBT-099), minus its allowances (IBT-092)
 aligned-ibrp-ae-09-ae TaxAmount The VAT of category AE, cbc:TaxAmount (IBT-117), must be 0: under the reverse charge the buyer accounts for it
 aligned-ibrp-e-01 /TaxTotal Exempt lines, allowances or charges need exactly one VAT breakdown: write one cac:TaxSubtotal with E in cac:TaxCategory/cbc:ID (IBT-118)
 aligned-ibrp-e-05 Percent An exempt line (category E) has no VAT rate: remove cbc:Percent (IBT-152)
 aligned-ibrp-e-06 Percent The VAT rate of an exempt allowance must be 0: write 0 in cbc:Percent (IBT-096)
 aligned-ibrp-e-07 Percent The VAT rate of an exempt charge must be 0: write 0 in cbc:Percent (IBT-103)
-aligned-ibrp-e-08 TaxableAmount The taxable amount of category E is wrong: cbc:TaxableAmount (IBT-116) must be the net amounts of its lines (IBT-131), plus its charges (IBT-099), minus its allowances (IBT-092)
+aligned-ibrp-e-08 TaxableAmount The taxable amount of category E does not add up: cbc:TaxableAmount (IBT-116) must be the net amounts of its lines (IBT-131), plus its charges (IBT-099), minus its allowances (IBT-092)
 aligned-ibrp-e-09 TaxAmount The VAT of category E, cbc:TaxAmount (IBT-117), must be 0
 aligned-ibrp-o-01 /TaxTotal Lines, allowances or charges outside the scope of VAT need exactly one VAT breakdown: write one cac:TaxSubtotal with O in cac:TaxCategory/cbc:ID (IBT-118)
 aligned-ibrp-o-05 Percent A line outside the scope of VAT (category O) has no VAT rate: remove cbc:Percent (IBT-152)
 aligned-ibrp-o-06 Percent An allowance outside the scope of VAT (category O) has no VAT rate: remove cbc:Percent (IBT-096)
 aligned-ibrp-o-07 Percent A charge outside the scope of VAT (category O) has no VAT rate: remove cbc:Percent (IBT-103)
-aligned-ibrp-o-08 TaxableAmount The taxable amount of category O is wrong: cbc:TaxableAmount (IBT-116) must be the net amounts of its lines (IBT-131), plus its charges (IBT-099), minus its allowances (IBT-092)
+aligned-ibrp-o-08 TaxableAmount The taxable amount of category O does not add up: cbc:TaxableAmount (IBT-116) must be the net amounts of its lines (IBT-131), plus its charges (IBT-099), minus its allowances (IBT-092)
 aligned-ibrp-o-09 TaxAmount The VAT of category O, cbc:TaxAmount (IBT-117), must be 0
 aligned-ibrp-o-11-ae TaxCategory/Percent The breakdown of category O has no VAT rate: remove cbc:Percent (IBT-119) from its cac:TaxCategory
-aligned-ibrp-s-01 /TaxTotal Standard rated lines, allowances or charges and a breakdown of category S need each other: write one cac:TaxSubtotal with S in cac:TaxCategory/cbc:ID (IBT-118) for each rate, and none without them
+aligned-ibrp-s-01 /TaxTotal Standard rated lines, allowances or charges (S in IBT-151, IBT-095 or IBT-102) and a VAT breakdown of category S need each other: write one cac:TaxSubtotal with S in cac:TaxCategory/cbc:ID (IBT-118) for each rate that they have
 aligned-ibrp-s-05 Percent The VAT rate of a standard rated line must be above 0: write it in cbc:Percent (IBT-152)
 aligned-ibrp-s-06 Percent The VAT rate of a standard rated allowance must be above 0: write it in cbc:Percent (IBT-096)
 aligned-ibrp-s-07 Percent The VAT rate of a standard rated charge must be above 0: write it in cbc:Percent (IBT-103)
-aligned-ibrp-s-08 TaxableAmount The taxable amount of category S is wrong: cbc:TaxableAmount (IBT-116) must be the net amounts of the lines with this rate (IBT-131), plus such charges (IBT-099), minus such allowances (IBT-092)
-aligned-ibrp-s-09 TaxAmount The VAT of category S is wrong: cbc:TaxAmount (IBT-117) must be cbc:TaxableAmount (IBT-116) times cbc:Percent (IBT-119) divided by 100
+aligned-ibrp-s-08 TaxableAmount The taxable amount of category S does not add up: cbc:TaxableAmount (IBT-116) must be the net amounts of the lines with this rate (IBT-131), plus such charges (IBT-099), minus such allowances (IBT-092)
+aligned-ibrp-s-09 TaxAmount The VAT of category S does not add up: cbc:TaxAmount (IBT-117) must be cbc:TaxableAmount (IBT-116) times cbc:Percent (IBT-119) divided by 100
 aligned-ibrp-s-10 TaxCategory A standard rated breakdown has no exemption reason: remove cbc:TaxExemptionReasonCode (IBT-121) and cbc:TaxExemptionReason (IBT-120)
-aligned-ibrp-sr-12 /AccountingSupplierParty/Party/PartyTaxScheme The seller has more than one VAT number: keep one cac:PartyTaxScheme with cbc:CompanyID (IBT-031) and VAT in cac:TaxScheme/cbc:ID
+aligned-ibrp-sr-12 . The seller has more than one VAT number: keep one cac:PartyTaxScheme with cbc:CompanyID (IBT-031) and VAT in cac:TaxScheme/cbc:ID
 aligned-ibrp-z-01 /TaxTotal Zero rated lines, allowances or charges need exactly one VAT breakdown: write one cac:TaxSubtotal with Z in cac:TaxCategory/cbc:ID (IBT-118)
 aligned-ibrp-z-05 Percent The VAT rate of a zero rated line must be 0: write 0 in cbc:Percent (IBT-152)
 aligned-ibrp-z-06 Percent The VAT rate of a zero rated allowance must be 0: write 0 in cbc:Percent (IBT-096)
 aligned-ibrp-z-07 Percent The VAT rate of a zero rated charge must be 0: write 0 in cbc:Percent (IBT-103)
-aligned-ibrp-z-08 TaxableAmount The taxable amount of category Z is wrong: cbc:TaxableAmount (IBT-116) must be the net amounts of its lines (IBT-131), plus its charges (IBT-099), minus its allowances (IBT-092)
+aligned-ibrp-z-08 TaxableAmount The taxable amount of category Z does not add up: cbc:TaxableAmount (IBT-116) must be the net amounts of its lines (IBT-131), plus its charges (IBT-099), minus its allowances (IBT-092)
 aligned-ibrp-z-09 TaxAmount The VAT of category Z, cbc:TaxAmount (IBT-117), must be 0
 ibr-001 /CustomizationID The document does not name its specification: write urn:peppol:pint:billing-1@ae-1 in cbc:CustomizationID (IBT-024), or urn:peppol:pint:selfbilling-1@ae-1 for self-billing
 ibr-001-ae . The reason of the credit note, cbc:ResponseCode (BTAE-03), is not in the code list: write DL8.61.1.A, DL8.61.1.B, DL8.61.1.C, DL8.61.1.D, DL8.61.1.E or VD
@@ -59,10 +59,10 @@ ibr-007-ae /BuyerCustomerParty A free trade zone supply (first digit of cbc:Prof
 ibr-008 /AccountingSupplierParty/Party The seller has no postal address: add cac:PostalAddress (IBG-05)
 ibr-009 /AccountingSupplierParty/Party/PostalAddress/Country/IdentificationCode The seller's address has no country: add cac:Country/cbc:IdentificationCode (IBT-040), like AE
 ibr-010 /AccountingCustomerParty/Party The buyer has no postal address: add cac:PostalAddress (IBG-08)
-ibr-010-ae . The buyer's passport has no issuing country: write its ISO 3166-1 code in the attribute schemeAgencyName of cbc:CompanyID (BTAE-19)
+ibr-010-ae . The buyer's passport needs its issuing country: write its ISO 3166-1 code, like AE, in the attribute schemeAgencyName of cbc:CompanyID (BTAE-19)
 ibr-011 /AccountingCustomerParty/Party/PostalAddress/Country/IdentificationCode The buyer's address has no country: add cac:Country/cbc:IdentificationCode (IBT-055), like AE
 ibr-012 /LegalMonetaryTotal The totals lack the sum of the lines: add cbc:LineExtensionAmount (IBT-106)
-ibr-012-ae . The seller's passport has no issuing country: write its ISO 3166-1 code in the attribute schemeAgencyName of cbc:CompanyID (BTAE-18)
+ibr-012-ae . The seller's passport needs its issuing country: write its ISO 3166-1 code, like AE, in the attribute schemeAgencyName of cbc:CompanyID (BTAE-18)
 ibr-013 /LegalMonetaryTotal The totals lack the amount without VAT: add cbc:TaxExclusiveAmount (IBT-109)
 ibr-014 /LegalMonetaryTotal The totals lack the amount with VAT: add cbc:TaxInclusiveAmount (IBT-112)
 ibr-015 /LegalMonetaryTotal The totals lack the amount due: add cbc:PayableAmount (IBT-115)
@@ -107,18 +107,18 @@ ibr-074 . The attached file has no type: write it in the attribute mimeCode of c
 ibr-075 . The attached file has no name: write it in the attribute filename of cbc:EmbeddedDocumentBinaryObject (IBT-125-2)
 ibr-076 / The document does not name its process: write urn:peppol:bis:billing in cbc:ProfileID (IBT-023), or urn:peppol:bis:selfbilling for self-billing
 ibr-077 /TaxCurrencyCode The accounting currency is the one of the document: leave cbc:TaxCurrencyCode (IBT-006) out when it is the same as cbc:DocumentCurrencyCode (IBT-005)
-ibr-078 /AdditionalDocumentReference The document names more than one invoiced object: keep one cac:AdditionalDocumentReference with cbc:DocumentTypeCode 130 (IBT-018)
+ibr-078 . The document names more than one invoiced object: keep one cac:AdditionalDocumentReference with cbc:DocumentTypeCode 130 (IBT-018)
 ibr-079 . The element is empty: write its value, or leave the element out
 ibr-080 /AccountingCustomerParty/Party The buyer has no electronic address: write it in cbc:EndpointID (IBT-049), in the UAE the TIN under schemeID 0235
 ibr-081 /AccountingSupplierParty/Party The seller has no electronic address: write it in cbc:EndpointID (IBT-034), in the UAE the TIN under schemeID 0235
 ibr-082 ChargeIndicator cbc:ChargeIndicator must be true for a charge or false for an allowance
 ibr-083 ChargeIndicator A price has a discount (IBT-147), never a charge: write false in the cbc:ChargeIndicator of its cac:AllowanceCharge
-ibr-084 /TaxTotal The VAT totals in the two currencies (IBT-110 and IBT-111) do not have the same sign: cbc:TaxAmount must be above 0 in both, below 0 in both, or 0
+ibr-084 . The VAT totals in the two currencies (IBT-110 and IBT-111) do not go together: write both, each as cbc:TaxAmount of a cac:TaxTotal of its own, above 0 in both, below 0 in both, or 0
 ibr-085 StartDate The line's period begins before the document's: cbc:StartDate (IBT-134) must be that of the document's cac:InvoicePeriod (IBT-073) or later
 ibr-086 EndDate The line's period ends after the document's: cbc:EndDate (IBT-135) must be that of the document's cac:InvoicePeriod (IBT-074) or earlier
 ibr-087 Price/BaseQuantity The quantity that the price is for, cac:Price/cbc:BaseQuantity (IBT-149), must be above 0, like 1
-ibr-088 BaseQuantity The price is for another unit than the line's: the attribute unitCode of cbc:BaseQuantity (IBT-150) must be that of the line's quantity (IBT-130)
-ibr-089 DocumentReference The line names more than one invoiced object: keep one cac:DocumentReference with cbc:DocumentTypeCode 130 (IBT-128)
+ibr-088 BaseQuantity The price and the line need the same unit: the attribute unitCode of cbc:BaseQuantity (IBT-150) must be that of the line's quantity (IBT-130)
+ibr-089 . The line names more than one invoiced object: keep one cac:DocumentReference with cbc:DocumentTypeCode 130 (IBT-128)
 ibr-090 / The document names more than one project (IBT-011): keep one cac:ProjectReference, or in a credit note one cac:AdditionalDocumentReference with cbc:DocumentTypeCode 50
 ibr-091 /LegalMonetaryTotal/PayableAmount cbc:PayableAmount (IBT-115) has a space or too many decimals: write at most 2, or as many as its currency has, 3 for KWD or OMR (always 2 under PINT AE 1.0.4)
 ibr-092 DespatchLineReference The despatch advice is named for the document and for a line: keep cac:DespatchDocumentReference (IBT-016) or the lines' cac:DespatchLineReference (IBT-184), not both
@@ -133,12 +133,12 @@ ibr-100 /AccountingSupplierParty/Party/PartyLegalEntity The seller has more than
 ibr-101 /AccountingSupplierParty/Party/PartyLegalEntity The seller has more than one text of legal information: keep one cac:PartyLegalEntity/cbc:CompanyLegalForm (IBT-033)
 ibr-101-ae . The buyer's trade licence has no authority: write who issued it in the attribute schemeAgencyName of cbc:CompanyID (BTAE-11)
 ibr-102 /AccountingCustomerParty/Party/PartyLegalEntity The buyer has more than one name: keep one cac:PartyLegalEntity/cbc:RegistrationName (IBT-044)
-ibr-102-ae TaxableAmount The taxable amount of category N is wrong: cbc:TaxableAmount (IBT-116) must be the net amounts of the lines of category N with this rate (IBT-131)
+ibr-102-ae TaxableAmount The taxable amount of category N does not add up: cbc:TaxableAmount (IBT-116) must be the net amounts of the lines of category N with this rate (IBT-131)
 ibr-103 /AccountingCustomerParty/Party/PartyLegalEntity The buyer has more than one registration number: keep one cac:PartyLegalEntity/cbc:CompanyID (IBT-047)
 ibr-103-ae /AccountingCustomerParty/Party A reverse charge needs the buyer's VAT number: add cac:PartyTaxScheme with cbc:CompanyID (IBT-048) and VAT in cac:TaxScheme/cbc:ID
 ibr-104 /AccountingCustomerParty/Party/PartyTaxScheme The buyer has more than one tax number: keep one cac:PartyTaxScheme/cbc:CompanyID (IBT-048)
-ibr-104-ae ../../ItemPriceExtension The line lacks its amounts in AED: add cac:ItemPriceExtension with cbc:Amount (BTAE-10) and cac:TaxTotal/cbc:TaxAmount (BTAE-08)
-ibr-105 /PayeeParty/PartyIdentification The payee has more than one identifier: keep one cac:PartyIdentification/cbc:ID (IBT-060) beside that of schemeID SEPA
+ibr-104-ae ../../ItemPriceExtension The line lacks its amounts in AED: it needs cac:ItemPriceExtension with cbc:Amount (BTAE-10) and, unless it is exempt (category E), cac:TaxTotal/cbc:TaxAmount (BTAE-08)
+ibr-105 . The payee has more than one identifier: keep one cac:PartyIdentification/cbc:ID (IBT-060) beside that of schemeID SEPA
 ibr-105-ae /TaxTotal Lines of category N need exactly one VAT breakdown: write one cac:TaxSubtotal with N in cac:TaxCategory/cbc:ID (IBT-118)
 ibr-106 /PayeeParty/PartyLegalEntity The payee has more than one registration number: keep one cac:PartyLegalEntity/cbc:CompanyID (IBT-061)
 ibr-107 /Delivery The document has more than one delivery: keep one cac:Delivery (IBG-13)
@@ -162,14 +162,14 @@ ibr-120-ae TaxCategory/Percent The VAT rate of category Z must be 0: write 0 in 
 ibr-121 /LegalMonetaryTotal/AllowanceTotalAmount cbc:AllowanceTotalAmount (IBT-107) has a space or too many decimals: write at most 2, or as many as its currency has, 3 for KWD or OMR (always 2 under PINT AE 1.0.4)
 ibr-121-ae TaxCategory/Percent The breakdown of category E has no VAT rate: remove cbc:Percent (IBT-119) from its cac:TaxCategory
 ibr-122 /LegalMonetaryTotal/ChargeTotalAmount cbc:ChargeTotalAmount (IBT-108) has a space or too many decimals: write at most 2, or as many as its currency has, 3 for KWD or OMR (always 2 under PINT AE 1.0.4)
-ibr-122-ae . A document out of the scope of VAT (type 480 or 81, IBT-003) has the VAT categories E and O only: write one of them in cbc:ID (IBT-151, IBT-095 or IBT-102)
+ibr-122-ae . The VAT category, cbc:ID (IBT-151, IBT-095 or IBT-102), does not go with the type of the document (IBT-003): 480 and 81 are for documents out of the scope of VAT, with the categories E and O only
 ibr-123 /LegalMonetaryTotal/TaxExclusiveAmount cbc:TaxExclusiveAmount (IBT-109) has a space or too many decimals: write at most 2, or as many as its currency has, 3 for KWD or OMR (always 2 under PINT AE 1.0.4)
 ibr-123-ae Item The line must have one VAT category: write one cac:Item/cac:ClassifiedTaxCategory (IBG-30)
 ibr-124 TaxAmount The VAT total, cbc:TaxAmount (IBT-110 or IBT-111), has a space or too many decimals: write at most 2, or as many as its currency has, 3 for KWD or OMR (always 2 under PINT AE 1.0.4)
 ibr-124-ae /TaxPointDate A credit note has no VAT point date: remove cbc:TaxPointDate (IBT-007)
 ibr-125 /LegalMonetaryTotal/TaxInclusiveAmount cbc:TaxInclusiveAmount (IBT-112) has a space or too many decimals: write at most 2, or as many as its currency has, 3 for KWD or OMR (always 2 under PINT AE 1.0.4)
 ibr-125-ae . The item has no description: add cbc:Description (IBT-154)
-ibr-126 . The amount is not in the currency of the document: its attribute currencyID must be the code in cbc:DocumentCurrencyCode (IBT-005)
+ibr-126 . The amount and the document need the same currency: the attribute currencyID of the amount must be the code in cbc:DocumentCurrencyCode (IBT-005)
 ibr-126-ae . The price lacks its quantity or the gross price: add cbc:BaseQuantity (IBT-149), like 1, and cac:AllowanceCharge/cbc:BaseAmount (IBT-148)
 ibr-127 . The identifier under scheme 0007 is not a Swedish organisation number: write its 10 digits
 ibr-127-ae / An amount is due (cbc:PayableAmount, IBT-115) but no date: add cbc:DueDate (IBT-009)
@@ -190,41 +190,41 @@ ibr-143-ae /AccountingSupplierParty/Party/PostalAddress The seller's address is 
 ibr-144-ae /AccountingCustomerParty/Party/PostalAddress The buyer's address is not complete: it needs cbc:StreetName (IBT-050), cbc:CityName (IBT-052) and cbc:CountrySubentity (IBT-054)
 ibr-145-ae Item The line has no VAT category: write it in cac:Item/cac:ClassifiedTaxCategory/cbc:ID (IBT-151)
 ibr-146-ae Amount The charge is not its percentage of the base amount: cbc:Amount (IBT-099, on a line IBT-141) must be cbc:BaseAmount times cbc:MultiplierFactorNumeric divided by 100
-ibr-147-ae LineExtensionAmount The line's net amount is wrong: cbc:LineExtensionAmount (IBT-131) must be its quantity (IBT-129) times cbc:PriceAmount (IBT-146) divided by cbc:BaseQuantity (IBT-149), plus its charges (IBT-141), minus its allowances (IBT-136)
-ibr-148-ae . The seller's tax registration number, cbc:CompanyID (IBT-032), is not a TIN: write its 10 digits, which begin with 1
-ibr-149-ae /AccountingCustomerParty/Party The buyer's electronic address, cbc:EndpointID (IBT-049), is not a TIN: write 10 digits that begin with 1, or add the buyer's registration in cac:PartyLegalEntity/cbc:CompanyID (IBT-047; under PINT AE 1.0.4 the VAT number, IBT-048)
+ibr-147-ae LineExtensionAmount The line's net amount does not add up: cbc:LineExtensionAmount (IBT-131) must be its quantity (IBT-129) times cbc:PriceAmount (IBT-146) divided by cbc:BaseQuantity (IBT-149), plus its charges (IBT-141), minus its allowances (IBT-136)
+ibr-148-ae . Without VAT in cac:TaxScheme/cbc:ID the seller's tax number, cbc:CompanyID (IBT-032), is its TIN: write 10 digits, which begin with 1
+ibr-149-ae /AccountingCustomerParty/Party The buyer is known neither by a TIN nor by a registration: write 10 digits that begin with 1 in cbc:EndpointID (IBT-049), or add cac:PartyLegalEntity/cbc:CompanyID (IBT-047; under PINT AE 1.0.4 the VAT number, IBT-048)
 ibr-150-ae /AccountingSupplierParty/Party The seller has no registration number: add cac:PartyLegalEntity/cbc:CompanyID (IBT-030)
-ibr-151-ae /InvoiceTypeCode|CreditNoteTypeCode Every line is exempt or out of the scope of VAT (category E or O): such an invoice is of type 480, such a credit note of type 81 (IBT-003)
+ibr-151-ae /InvoiceTypeCode|CreditNoteTypeCode A document of type 380 or 381 (IBT-003) needs a line with another VAT category than E and O in cac:ClassifiedTaxCategory/cbc:ID (IBT-151): types 480 and 81 are for those whose lines are all exempt or out of the scope of VAT
 ibr-152-ae /Delivery/DeliveryLocation/Address An export (eighth digit of cbc:ProfileExecutionID, BTAE-02) needs its delivery address: cbc:StreetName (IBT-075), cbc:CityName (IBT-077) and cbc:CountrySubentity (IBT-079) in cac:Delivery/cac:DeliveryLocation/cac:Address
-ibr-153-ae /TaxExchangeRate The exchange rate does not name its currencies: cac:TaxExchangeRate needs that of the document (IBT-005) in cbc:SourceCurrencyCode, AED (IBT-006) in cbc:TargetCurrencyCode, and cbc:CalculationRate (BTAE-04)
+ibr-153-ae /TaxExchangeRate The exchange rate, cac:TaxExchangeRate, needs the currency of the document (IBT-005) in cbc:SourceCurrencyCode, AED (IBT-006) in cbc:TargetCurrencyCode, and the rate itself in cbc:CalculationRate (BTAE-04)
 ibr-154-ae /ProfileExecutionID The transaction type, cbc:ProfileExecutionID (BTAE-02), must be 8 digits of 0 and 1, a 1 in the place of each type that applies: write 00000000 when none does
-ibr-157-ae /ProfileExecutionID A document out of the scope of VAT (type 480 or 81, IBT-003) is no deemed supply, margin scheme or summary: write 0 as second, third and fourth digit of cbc:ProfileExecutionID (BTAE-02)
+ibr-157-ae /ProfileExecutionID The transaction type, cbc:ProfileExecutionID (BTAE-02), does not go with the type of the document (IBT-003): one out of the scope of VAT (480 or 81) is no deemed supply, margin scheme or summary, and has 0 as second, third and fourth digit
 ibr-158-ae / The credit note has no reason: write its code in cac:DiscrepancyResponse/cbc:ResponseCode (BTAE-03), like DL8.61.1.A when the supply was cancelled
-ibr-159-ae /TaxExchangeRate A document in another currency than AED needs the exchange rate: add cac:TaxExchangeRate/cbc:CalculationRate (BTAE-04)
+ibr-159-ae /TaxExchangeRate Unless the currency of the document, cbc:DocumentCurrencyCode (IBT-005), is AED, it needs the exchange rate: add cac:TaxExchangeRate/cbc:CalculationRate (BTAE-04)
 ibr-160-ae /InvoicePeriod/DescriptionCode The billing frequency is OTH (IBT-008): say in cbc:Note (IBT-022) which one it is
 ibr-162-ae ../../ItemPriceExtension/TaxTotal/TaxAmount The VAT of a reverse charge line must be 0: write 0 in cac:ItemPriceExtension/cac:TaxTotal/cbc:TaxAmount (BTAE-08)
 ibr-163-ae ../../ItemPriceExtension/TaxTotal An exempt line has no VAT amount: remove cac:TaxTotal (BTAE-08) from its cac:ItemPriceExtension
 ibr-165-ae ../../ItemPriceExtension/TaxTotal/TaxAmount The VAT of a zero rated line must be 0: write 0 in cac:ItemPriceExtension/cac:TaxTotal/cbc:TaxAmount (BTAE-08)
 ibr-166-ae CommodityClassification An item under the reverse charge needs its type of goods: write it in cac:CommodityClassification/cbc:NatureCode (BTAE-09), like DL8.48.8.1 for gold and diamonds
-ibr-167-ae . An exempt line has no exemption reason: add cbc:TaxExemptionReasonCode (IBT-186) to its cac:ClassifiedTaxCategory, like DL8.46.1 for financial services
-ibr-168-ae . An exempt allowance has no exemption reason: add cbc:TaxExemptionReasonCode (IBT-196) to its cac:TaxCategory (under PINT AE 1.0.4 cbc:AllowanceChargeReasonCode, IBT-098, to the allowance)
-ibr-169-ae . An exempt charge has no exemption reason: add cbc:TaxExemptionReasonCode (IBT-198) to its cac:TaxCategory (under PINT AE 1.0.4 cbc:AllowanceChargeReasonCode, IBT-105, to the charge)
+ibr-167-ae . An exempt line needs the code of its exemption reason: add cbc:TaxExemptionReasonCode (IBT-186) to its cac:ClassifiedTaxCategory, like DL8.46.1 for financial services
+ibr-168-ae . An exempt allowance needs the code of its exemption reason: add cbc:TaxExemptionReasonCode (IBT-196) to its cac:TaxCategory (under PINT AE 1.0.4 cbc:AllowanceChargeReasonCode, IBT-098, to the allowance)
+ibr-169-ae . An exempt charge needs the code of its exemption reason: add cbc:TaxExemptionReasonCode (IBT-198) to its cac:TaxCategory (under PINT AE 1.0.4 cbc:AllowanceChargeReasonCode, IBT-105, to the charge)
 ibr-172-ae . The seller's trade licence has no authority: write who issued it in the attribute schemeAgencyName of cbc:CompanyID (BTAE-12)
-ibr-173-ae . The type of the seller's registration is not in the code list: write TL (trade licence), EID (Emirates ID), PAS (passport) or CD (cabinet decision) in the attribute schemeAgencyID of cbc:CompanyID (BTAE-15)
+ibr-173-ae . The seller's registration needs a type of the code list: write TL (trade licence), EID (Emirates ID), PAS (passport) or CD (cabinet decision) in the attribute schemeAgencyID of cbc:CompanyID (BTAE-15)
 ibr-174-ae ../StandardItemIdentification/ID An item under the reverse charge needs its GTIN: write it in cac:Item/cac:StandardItemIdentification/cbc:ID (IBT-157) under schemeID 0160
-ibr-175-ae /TaxCurrencyCode A document in another currency than AED also states its VAT in AED: write AED in cbc:TaxCurrencyCode (IBT-006), a cac:TaxTotal in AED (IBT-111), and the total with VAT in AED (BTAE-20) in the cbc:DocumentDescription of a cac:AdditionalDocumentReference with cbc:DocumentTypeCode aedtotal-incl-vat
+ibr-175-ae . Unless its currency, cbc:DocumentCurrencyCode (IBT-005), is AED, a document also states its VAT in AED: AED in cbc:TaxCurrencyCode (IBT-006), a cac:TaxTotal in AED (IBT-111), and the total with VAT in AED (BTAE-20) in the cbc:DocumentDescription of a cac:AdditionalDocumentReference with cbc:DocumentTypeCode aedtotal-incl-vat
 ibr-176-ae /SellerSupplierParty The principal (BTAE-14) and the seller, its agent, have the same VAT number or one lacks it: cac:SellerSupplierParty/cac:Party/cac:PartyIdentification/cbc:ID must differ from the seller's cac:PartyTaxScheme/cbc:CompanyID (IBT-031)
 ibr-177-ae /AccountingSupplierParty/Party The seller has no tax number: write its TRN (IBT-031) or its TIN (IBT-032) in cac:PartyTaxScheme/cbc:CompanyID
 ibr-178-ae /AccountingSupplierParty/Party/PartyTaxScheme Of the seller's two tax numbers one is the VAT number: keep one cac:PartyTaxScheme with VAT in cac:TaxScheme/cbc:ID (IBT-031) and one with another code (IBT-032)
 ibr-179-ae /AccountingCustomerParty/Party/PartyTaxScheme The buyer has more than one VAT number: keep one cac:PartyTaxScheme/cbc:CompanyID (IBT-048)
 ibr-180-ae . The buyer's registration has no type: write TL (trade licence), EID (Emirates ID), PAS (passport) or CD (cabinet decision) in the attribute schemeAgencyID of cbc:CompanyID (BTAE-16)
 ibr-181-ae . The seller's registration has no type: write TL (trade licence), EID (Emirates ID), PAS (passport) or CD (cabinet decision) in the attribute schemeAgencyID of cbc:CompanyID (BTAE-15)
-ibr-183-ae . The type of the buyer's registration is not in the code list: write TL (trade licence), EID (Emirates ID), PAS (passport) or CD (cabinet decision) in the attribute schemeAgencyID of cbc:CompanyID (BTAE-16)
+ibr-183-ae . The buyer's registration needs a type of the code list: write TL (trade licence), EID (Emirates ID), PAS (passport) or CD (cabinet decision) in the attribute schemeAgencyID of cbc:CompanyID (BTAE-16)
 ibr-184-ae CommodityClassification Goods (cbc:CommodityCode G, BTAE-13) need a classification: add cbc:ItemClassificationCode (IBT-158) with listID HS
 ibr-185-ae . A service (cbc:CommodityCode S, BTAE-13) needs its accounting code under PINT AE 1.0.4: add cac:AdditionalItemIdentification/cbc:ID (BTAE-17) with schemeID SAC
 ibr-186-ae CommodityClassification Goods with services (cbc:CommodityCode B, BTAE-13) need a classification: add cbc:ItemClassificationCode (IBT-158) with listID HS (under PINT AE 1.0.4 also the service accounting code, BTAE-17)
-ibr-188-ae CommodityClassification/ItemClassificationCode The item's classification is not of the Harmonized System: write such a code in cbc:ItemClassificationCode, with listID HS (IBT-158-1)
-ibr-189-ae AdditionalItemIdentification/ID The service accounting code has another scheme than SAC: write SAC in the attribute schemeID of cac:AdditionalItemIdentification/cbc:ID (BTAE-17-1)
+ibr-188-ae CommodityClassification/ItemClassificationCode The item needs a classification of the Harmonized System: write such a code in cbc:ItemClassificationCode, with HS in its attribute listID (IBT-158-1)
+ibr-189-ae AdditionalItemIdentification/ID The service accounting code needs the scheme SAC: write it in the attribute schemeID of cac:AdditionalItemIdentification/cbc:ID (BTAE-17-1)
 ibr-190-ae Percent The standard rate in the UAE is 5: write 5 in the cbc:Percent of category S (IBT-096, IBT-103 or IBT-119)
 ibr-191-ae / The document has no means of payment: add cac:PaymentMeans/cbc:PaymentMeansCode (IBT-081), like 30 for a credit transfer
 ibr-192-ae . A credit transfer (cbc:PaymentMeansCode 30, IBT-081) needs the account: write it in cac:PayeeFinancialAccount/cbc:ID (IBT-084)
@@ -250,13 +250,13 @@ ibr-cl-23 . The unit, the attribute unitCode (IBT-130 or IBT-150), is not in the
 ibr-cl-24 . The type of the attached file, the attribute mimeCode (IBT-125-1), is not one of those allowed: attach a PDF, PNG, JPEG, CSV, XML, XLSX or ODS file
 ibr-cl-25 . The scheme of the electronic address, the attribute schemeID of cbc:EndpointID (IBT-034-1 or IBT-049-1), is not in the code list: write 0235 for a TIN
 ibr-cl-26 . The scheme of the delivery location, the attribute schemeID of cbc:ID (IBT-071-1), is not in the ISO 6523 list: write its four digits, like 0088 for a GLN, or leave the attribute out
-ibr-co-10 /LegalMonetaryTotal/LineExtensionAmount The sum of the lines is wrong: cbc:LineExtensionAmount (IBT-106) must be the sum of the lines' net amounts (IBT-131)
-ibr-co-11 /LegalMonetaryTotal/AllowanceTotalAmount The sum of the allowances is wrong: cbc:AllowanceTotalAmount (IBT-107) must be the sum of the document's own allowances (IBT-092)
-ibr-co-12 /LegalMonetaryTotal/ChargeTotalAmount The sum of the charges is wrong: cbc:ChargeTotalAmount (IBT-108) must be the sum of the document's own charges (IBT-099)
-ibr-co-13 /LegalMonetaryTotal/TaxExclusiveAmount The total without VAT is wrong: cbc:TaxExclusiveAmount (IBT-109) must be cbc:LineExtensionAmount (IBT-106) minus cbc:AllowanceTotalAmount (IBT-107) plus cbc:ChargeTotalAmount (IBT-108)
-ibr-co-14 TaxAmount The VAT total is wrong: cbc:TaxAmount (IBT-110) must be the sum of the VAT in its breakdown (IBT-117)
-ibr-co-15 /LegalMonetaryTotal/TaxInclusiveAmount The total with VAT is wrong: cbc:TaxInclusiveAmount (IBT-112) must be cbc:TaxExclusiveAmount (IBT-109) plus the VAT total (IBT-110)
-ibr-co-16 /LegalMonetaryTotal/PayableAmount The amount due is wrong: cbc:PayableAmount (IBT-115) must be cbc:TaxInclusiveAmount (IBT-112) minus cbc:PrepaidAmount (IBT-113) plus cbc:PayableRoundingAmount (IBT-114)
+ibr-co-10 /LegalMonetaryTotal/LineExtensionAmount The sum of the lines does not add up: cbc:LineExtensionAmount (IBT-106) must be the sum of the lines' net amounts (IBT-131)
+ibr-co-11 /LegalMonetaryTotal/AllowanceTotalAmount The sum of the allowances does not add up: cbc:AllowanceTotalAmount (IBT-107) must be the sum of the document's own allowances (IBT-092)
+ibr-co-12 /LegalMonetaryTotal/ChargeTotalAmount The sum of the charges does not add up: cbc:ChargeTotalAmount (IBT-108) must be the sum of the document's own charges (IBT-099)
+ibr-co-13 /LegalMonetaryTotal/TaxExclusiveAmount The total without VAT does not add up: cbc:TaxExclusiveAmount (IBT-109) must be cbc:LineExtensionAmount (IBT-106) minus cbc:AllowanceTotalAmount (IBT-107) plus cbc:ChargeTotalAmount (IBT-108)
+ibr-co-14 TaxAmount The VAT total does not add up: cbc:TaxAmount (IBT-110) must be the sum of the VAT in its breakdown (IBT-117)
+ibr-co-15 /LegalMonetaryTotal/TaxInclusiveAmount The total with VAT does not add up: cbc:TaxInclusiveAmount (IBT-112) must be cbc:TaxExclusiveAmount (IBT-109) plus the VAT total (IBT-110)
+ibr-co-16 /LegalMonetaryTotal/PayableAmount The amount due does not add up: cbc:PayableAmount (IBT-115) must be cbc:TaxInclusiveAmount (IBT-112) minus cbc:PrepaidAmount (IBT-113) plus cbc:PayableRoundingAmount (IBT-114)
 ibr-co-19 . The invoicing period is empty: write cbc:StartDate (IBT-073), cbc:EndDate (IBT-074) or both
 ibr-co-20 . The line's period is empty: write cbc:StartDate (IBT-134), cbc:EndDate (IBT-135) or both
 ibr-co-26 /AccountingSupplierParty/Party The seller has no identifier: add cac:PartyIdentification/cbc:ID (IBT-029), cac:PartyLegalEntity/cbc:CompanyID (IBT-030) or cac:PartyTaxScheme/cbc:CompanyID (IBT-031)
@@ -289,9 +289,9 @@ ibr-sr-60 PaymentMeansID The payment terms name more than one means of payment: 
 ibr-sr-61 TaxExemptionReason The allowance or charge has more than one exemption reason in words: keep one cbc:TaxExemptionReason (IBT-197 or IBT-199)
 ibr-sr-63 /CustomizationID cbc:CustomizationID (IBT-024) must not have a * in it: write the whole identifier, urn:peppol:pint:billing-1@ae-1, or urn:peppol:pint:selfbilling-1@ae-1 for self-billing
 ibr-sr-64 /TaxRepresentativeParty/PartyTaxScheme The tax representative has more than one tax scheme: keep one cac:PartyTaxScheme (IBT-063)
-ibr-sr-65 /TaxTotal The document needs exactly one VAT total in its own currency: write one cac:TaxTotal whose cbc:TaxAmount (IBT-110) is in that of cbc:DocumentCurrencyCode (IBT-005)
-ibr-sr-66 /TaxTotal The document has more than one VAT total in the accounting currency: keep one cac:TaxTotal whose cbc:TaxAmount (IBT-111) is in that of cbc:TaxCurrencyCode (IBT-006)
+ibr-sr-65 . The document needs exactly one VAT total in its own currency: write one cac:TaxTotal whose cbc:TaxAmount (IBT-110) is in that of cbc:DocumentCurrencyCode (IBT-005)
+ibr-sr-66 . The document has more than one VAT total in the accounting currency: keep one cac:TaxTotal whose cbc:TaxAmount (IBT-111) is in that of cbc:TaxCurrencyCode (IBT-006)
 ibr-sr-67 DespatchLineReference The line names more than one despatch advice: keep one cac:DespatchLineReference (IBT-184)
-ibr-sr-68 DocumentReference The line names more than one document: keep one cac:DocumentReference (IBG-36) beside the one with cbc:DocumentTypeCode 130 (IBT-128)
-ibr-sr-69 /AccountingSupplierParty/Party/PartyIdentification The seller has more than one SEPA creditor identifier: keep one cac:PartyIdentification/cbc:ID with schemeID SEPA (IBT-090)
+ibr-sr-68 . The line names more than one document: keep one cac:DocumentReference (IBG-36) beside the one with cbc:DocumentTypeCode 130 (IBT-128)
+ibr-sr-69 . The seller has more than one SEPA creditor identifier: keep one cac:PartyIdentification/cbc:ID with schemeID SEPA (IBT-090)
 ibr-sr-70 /AccountingSupplierParty/Party/PartyTaxScheme The seller has two tax numbers of the same kind: keep one cac:PartyTaxScheme with the VAT number (IBT-031) and one with the TIN (IBT-032)

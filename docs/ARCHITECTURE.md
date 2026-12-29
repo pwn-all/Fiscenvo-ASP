@@ -427,9 +427,9 @@ the serde model and the guide's field reference kept equal by a test; an end-to-
 corner-5 report. For EN 16931 (`tests/official_rules.rs`, `make official`): the guide's examples and 900 generated documents
 (every category, allowances and charges at both levels, foreign currency, exemptions, credit notes, self-billing, negative
 invoices, half cents) accepted by the UBL 2.1 XSD and by every release of their specification's rules, BIS Billing 3.1.0
-among them, their amounts calculated once more in the test; 66 defects refused at their field under each release;
-every fatal rule of the releases either in the table or on a list of those that our UBL cannot break; the examples sent as
-JSON and delivered.
+among them, their amounts calculated once more in the test; 70 defects refused at their field under each release, and
+what the rules only advise said at its field; every rule of the releases either in the table or on a list of those that are
+about no one field or that our UBL cannot break; the examples sent as JSON and delivered.
 
 ## Document life cycle
 

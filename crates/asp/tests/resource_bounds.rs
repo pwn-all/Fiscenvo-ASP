@@ -122,27 +122,31 @@ fn a_report_reads_its_document_once() {
 
 #[test]
 fn a_search_for_fields_that_has_spent_its_budget_copies_the_document_no_more() {
-    // Rules that may be about several fields each, on a document with 5 000 identifiers. (Its unknown field ends the
-    // reading of each variant at once: the copies are what is counted.)
+    // Rules that may each be about one of eight fields, on a document with 5 000 identifiers. (Its unknown field ends
+    // the reading of each variant at once: the copies are what is counted.)
     let mut doc: serde_json::Value = serde_json::from_str(&common::fixture("../json/bis-billing-3.json")).unwrap();
+    let id = serde_json::json!({ "id": "1" });
     doc["a"] = true.into();
-    doc["seller"]["identifiers"] = vec![serde_json::json!({ "id": "1" }); 5000].into();
-    doc["charges"] = doc["allowances"].clone();
+    doc["payee"] = serde_json::json!({ "name": "P", "identifier": id, "legal_registration_id": "1" });
+    doc["buyer"]["identifiers"] = vec![id.clone()].into();
+    doc["seller"]["identifiers"] = vec![id; 5000].into();
     let body = doc.to_string();
-    let search = |rules: &[String]| {
-        let found = rules.iter().map(|r| ubl::fatal(r, ""));
-        let (found, official) = (found.collect::<Vec<_>>(), Default::default());
+    let search = |rules: &[&str]| {
+        let found: Vec<_> = rules.iter().map(|r| ubl::fatal(r, "")).collect();
+        let official = Default::default();
         let judge = fiscenvo_asp::json_doc::Judge::today(fiscenvo_asp::pint::CURRENT, &official);
         allocated_by(|| fiscenvo_asp::json_doc::errors(body.as_bytes(), &found, judge)).1
     };
-    let mut rules: Vec<String> = (40..58).map(|n| format!("PEPPOL-COMMON-R0{n}")).collect();
-    let others = "PEPPOL-COMMON-R056-1 PEPPOL-COMMON-R056-2 PEPPOL-EN16931-CL008 BR-CO-09 BR-CL-14 BR-CL-25 BR-AE-02 \
-                  BR-AE-03 BR-AE-04 BR-IC-02 BR-IC-03 BR-IC-04 BR-O-02 BR-O-03 BR-O-04 BR-CO-17 SE-R-006 BR-CL-19 BR-CL-20";
-    rules.extend(others.split_whitespace().map(String::from));
-    let spent = search(&rules);
-    rules.extend((104..112).map(|n| format!("PEPPOL-EN16931-P0{n}")));
-    let more = search(&rules);
-    assert!(more < spent + spent / 10, "{more} bytes allocated, where spending the budget takes {spent}");
+    // 128 variants, where a request has 120; and 32 more.
+    let rules = "PEPPOL-COMMON-R040 PEPPOL-COMMON-R041 PEPPOL-COMMON-R042 PEPPOL-COMMON-R043 PEPPOL-COMMON-R044 \
+                 PEPPOL-COMMON-R045 PEPPOL-COMMON-R047 PEPPOL-COMMON-R049 PEPPOL-COMMON-R050 PEPPOL-COMMON-R052 \
+                 PEPPOL-COMMON-R053 PEPPOL-COMMON-R054 PEPPOL-COMMON-R055 PEPPOL-COMMON-R056-1 PEPPOL-COMMON-R057 \
+                 PEPPOL-COMMON-R059 BR-NL-36 BR-NL-37 BR-NL-38-1 BR-NL-39";
+    let rules: Vec<&str> = rules.split_whitespace().collect();
+    let (first, others) = rules.split_at(16);
+    let (spent, alone, all) = (search(first), search(others), search(&rules));
+    assert!(alone > spent / 5, "the others copy too while they may: {alone} bytes allocated, and {spent}");
+    assert!(all < spent + spent / 20, "{all} bytes allocated, where spending the budget takes {spent}");
 }
 
 /// The fixture invoice with `content` as the content of its one extension.

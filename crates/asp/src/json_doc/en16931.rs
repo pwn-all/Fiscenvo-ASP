@@ -112,8 +112,9 @@ pub fn reasons(doc: &Document) -> HashMap<Category, Reason<'_>> {
     let mut found = HashMap::new();
     for (.., vat) in vats(doc) {
         if let Some(reason) = given(vat) {
-            let one = found.entry(vat.category).or_insert(reason);
-            *one = as_one(*one, reason).unwrap_or(*one);
+            // (`check` has refused two different ones.)
+            let one: &mut Reason<'_> = found.entry(vat.category).or_insert(reason);
+            *one = (one.0.or(reason.0), one.1.or(reason.1));
         }
     }
     // As a code, which every language reads, or in words where the codes are not recommended (NLCIUS, BR-NL-35).
@@ -122,11 +123,6 @@ pub fn reasons(doc: &Document) -> HashMap<Category, Reason<'_>> {
         found.entry(category).or_insert(implied);
     }
     found
-}
-
-/// Two reasons of a category, when they are one: the same, or the same code once with words and once without.
-fn as_one<'a>(a: Reason<'a>, b: Reason<'a>) -> Option<Reason<'a>> {
-    (a.0 == b.0 && (a.1 == b.1 || a.1.is_none() || b.1.is_none())).then_some((a.0, a.1.or(b.1)))
 }
 
 /// The reason that a line, an allowance or a charge gives.
@@ -179,7 +175,19 @@ pub fn check(doc: &Document, p: &mut Vec<Problem>) {
         let message = "is required for category K, or a billing_period (EN 16931 BR-IC-11)";
         p.push(Problem::new("delivery.date", "json-schema", message));
     }
-    // One breakdown, and so one reason, for all of a category (BR-E-01, BR-AE-01, ...).
+    // BT-126 names one line. One without it goes out with the number of its place.
+    let places = doc.lines.iter().enumerate().filter(|(_, l)| l.id.is_none()).map(|(i, _)| (i + 1).to_string());
+    let mut ids: HashSet<String> = places.collect();
+    for (i, id) in doc.lines.iter().enumerate().filter_map(|(i, l)| Some((i, l.id.as_ref()?))) {
+        if !ids.insert(id.0.clone()) {
+            let message = "is another line's too (a line without one has the number of its place)";
+            p.push(Problem::new(&format!("lines[{i}].id"), "json-value", message));
+        }
+    }
+    // One breakdown, and so one reason, for all of a category (BR-E-01, BR-AE-01, ...). A code here and words there are
+    // one where a third place says both.
+    let both = |v: &Vat| v.exemption_reason_code.is_some() && v.exemption_reason.is_some();
+    let tied: HashSet<Category> = vats(doc).filter(|(.., v)| both(v)).map(|(.., v)| v.category).collect();
     let mut reasons: HashMap<Category, Reason<'_>> = HashMap::new();
     let mut exempt = None;
     for (list, i, vat) in vats(doc) {
@@ -200,23 +208,28 @@ pub fn check(doc: &Document, p: &mut Vec<Problem>) {
             say(field(reason.0.is_some()), message);
             continue;
         }
-        // (The codes of a country pass: they say more of the same. The published rules take small letters too.)
-        let eu = reason.0.map(str::to_ascii_uppercase).filter(|code| code.starts_with("VATEX-EU-"));
+        // (A country may have a code of its own for AE and O, as France for the reverse charge. BR-IC-10 and BR-G-10
+        // want the one of their category; what is published of them looks for any.)
+        let abroad = matches!(category, Category::K | Category::G);
+        let code = reason.0.map(str::to_ascii_uppercase).filter(|code| abroad || code.starts_with("VATEX-EU-"));
         let another = |code| OWN_REASONS.iter().find(|(of, own, _)| (*of == category) != (*own == code));
-        if let Some((of, own, _)) = eu.as_deref().and_then(another) {
+        if let Some((of, own, _)) = code.as_deref().and_then(another) {
             let (category, of) = (category.code(), of.code());
             say(field(true), format!("does not go with category {category}: {own} is the one of category {of}"));
         }
         let one = reasons.entry(category).or_insert(reason);
-        match as_one(*one, reason) {
-            Some(both) => *one = both,
-            None => {
-                let message = format!(
-                    "is another reason than the first one of category {}: {name} has one for all of it",
-                    category.code()
-                );
-                say(field(reason.0.is_some() && reason.0 != one.0), message);
-            }
+        // Whether it is the same (None: not both of them say it). The published rules read a code in any case.
+        let code = one.0.zip(reason.0).map(|(a, b)| a.eq_ignore_ascii_case(b));
+        let words = one.1.zip(reason.1).map(|(a, b)| a == b);
+        let common = code.is_some() || words.is_some() || tied.contains(&category);
+        if common && code != Some(false) && words != Some(false) {
+            *one = (one.0.or(reason.0), one.1.or(reason.1));
+        } else {
+            let message = format!(
+                "is another reason than the first one of category {}: {name} has one for all of it",
+                category.code()
+            );
+            say(field(reason.0.is_some() && code != Some(true)), message);
         }
     }
     if let Some((list, i)) = exempt.filter(|_| !reasons.contains_key(&Category::E)) {

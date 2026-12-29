@@ -36,6 +36,7 @@ impl Rules<'_> {
             match a.value("DocumentTypeCode").as_str() {
                 "130" => {
                     objects += usize::from(top);
+                    self.require("ibr-078", objects <= 1);
                     self.require("ibr-071", !a.group("Attachment").exists());
                     self.require("ibr-072", !a.has("DocumentDescription"));
                 }
@@ -43,7 +44,6 @@ impl Rules<'_> {
                 _ => {}
             }
         }
-        self.require("ibr-078", objects <= 1);
         self.require("ibr-090", projects <= 1 && r.groups("ProjectReference").count() <= 1);
         let mut cards = 0;
         let mut mandates = 0;
@@ -165,9 +165,11 @@ impl Rules<'_> {
             } else {
                 other += 1
             }
+            self.at(d);
+            self.require("ibr-089", objects <= 1);
+            self.require("ibr-sr-68", self.legacy || other <= 1);
         }
-        self.require("ibr-089", objects <= 1);
-        self.require("ibr-sr-68", self.legacy || other <= 1);
+        self.at(l);
         let item = l.group("Item");
         self.require("ibr-025", !item.value("Name").trim_matches(WS).is_empty());
         self.require("ibr-sr-50", item.fields("Description").count() <= 1);

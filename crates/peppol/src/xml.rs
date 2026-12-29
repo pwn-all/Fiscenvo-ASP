@@ -363,6 +363,10 @@ impl Document {
                     if t.contains('&') {
                         return err("stray '&'");
                     }
+                    if stack.is_empty() {
+                        // (Only blanks may be here: an error is at what is none.)
+                        *at += t.find(|c| !blank(c)).unwrap_or(0);
+                    }
                     text(&mut nodes, &stack, &t, root.is_some(), max_nodes)?;
                 }
                 Event::GeneralRef(r) => {
@@ -590,9 +594,14 @@ fn set_end(nodes: &mut [Node], id: NodeId, end: usize) {
     }
 }
 
+/// White space, after `line_ends`.
+fn blank(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n')
+}
+
 fn text(nodes: &mut Vec<Node>, stack: &[NodeId], t: &str, after_root: bool, max_nodes: usize) -> Result<(), XmlError> {
     let Some(&p) = stack.last() else {
-        if !t.chars().all(|c| matches!(c, ' ' | '\t' | '\n')) {
+        if !t.chars().all(blank) {
             return err(if after_root { "text after the root element" } else { "text before the root element" });
         }
         return Ok(());
@@ -719,6 +728,10 @@ mod tests {
             ("<r>\na\nb &x;\n</r>", 3),
             ("<r>\n<s\n a='1\n2'\n a='2'/></r>", 2),
             ("<r>\n<s\n a='1\n2'\n p:b='2'/></r>", 2),
+            ("<r/>\n\n \ttext\nmore", 3),
+            ("<r/>\n<!-- c -->\n\ntext", 4),
+            ("\u{FEFF}\r\n\r\ntext\r\n<r/>", 3),
+            ("<r/>\n\n&amp;", 3),
         ] {
             assert_eq!(Document::parse(xml).unwrap_err().1, Some(line), "{xml:?}");
         }

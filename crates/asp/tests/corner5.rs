@@ -176,6 +176,9 @@ async fn a_refused_slovak_invoice_is_corrected_or_cancelled() {
     w.reaches(&second, "sent", "accepted").await;
     let d = w.env.doc(&w.key, &first).await;
     assert!(d["state"] == "rejected" && d.to_string().contains(&format!("its correction {second}")), "{d}");
+    // It was accepted once: who and how much stays with it.
+    let amounts = json!([d["seller_name"], d["buyer_name"], d["currency"], d["amount_due"], d["due_date"]]);
+    assert_eq!(amounts, json!(["AccountingSupplierParty", "AccountingCustomerParty", "EUR", "184.50", null]));
     let r = w.reports("SK");
     assert_eq!((r.len(), r[1].0.as_str(), &r[1].2), (2, "R", &s[0].2), "{r:?}");
 

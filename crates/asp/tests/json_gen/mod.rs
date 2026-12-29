@@ -670,7 +670,8 @@ fn european_line(r: &mut Rng, i: usize, category: &str, taxes: &Taxes, negative:
         "vat": taxes.vat(r, category),
     });
     if r.chance(30) {
-        l["id"] = json!(format!("{}", i + 1));
+        // (The number of its place, or one of the client's own that no line's place has.)
+        l["id"] = json!(if i.is_multiple_of(2) { format!("{}", i + 1) } else { format!("{}", 1000 + i) });
     }
     if r.chance(20) {
         l["base_quantity"] = json!(*r.pick(&["1", "2", "10", "2.5", "3"]));

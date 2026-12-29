@@ -144,7 +144,7 @@ answers refuse nothing ([API.md](API.md#what-is-wrong-and-what-will-be)).
 | ------ | ------- | --- |
 | `json-syntax` | Not JSON, or something after it. | Send one JSON object. |
 | `json-schema` | Unknown, missing or duplicate field, one of another specification, wrong type, blank text, a decimal with an exponent, a comma or too many decimals, a date that does not exist, a field that does not go with another (`percent` without `base_amount`, both `uri` and `content` on an attachment), something that the specification requires, more than 250 000 values in the document. | See the [fields](#fields); the message names the specification's rule where there is one. |
-| `json-value` | A value of the right form but impossible: `base_quantity` or `exchange_rate` 0, a negative price, a `gross_price` below the price, an endpoint without its scheme, `self_billing` where the specification has none, a `type_code` of self-billing without it, a `vat_accounting.vat_total` that is negative where the document's VAT is positive or the reverse, amounts too large to calculate with. | Correct the value. |
+| `json-value` | A value of the right form but impossible: `base_quantity` or `exchange_rate` 0, a negative price, a `gross_price` below the price, an endpoint without its scheme, `self_billing` where the specification has none, a `type_code` of self-billing without it, a `vat_accounting.vat_total` that is negative where the document's VAT is positive or the reverse, in EN 16931 a line `id` that another line has, amounts too large to calculate with. | Correct the value. |
 | `json-total` | A figure you stated differs from ours. `expected` is ours. | Use our value, or fix your calculation (see above). |
 | `asp-specification` | This service does not exchange the `specification`. | One of those that the message names, or UBL. |
 | `asp-uae-issuer`, `asp-issuer`, `asp-sk-specification` | The issuer's country has a specification of its own, or a sale within Slovakia is not in BIS Billing 3.0. | `specification`. |
@@ -299,10 +299,11 @@ for `K` and `G`) or a `tax_representative`; it then needs its `legal_registratio
 
 **Why there is no VAT** stands once for each category, in the VAT breakdown. Give the reason with any of its lines,
 allowances or charges: `exemption_reason_code`, `exemption_reason`, or both. Two different reasons in one category do not
-fit into one invoice and are refused; the same code once with words and once without is one reason, with those words. For
-`AE`, `K`, `G` and `O` you may leave it out: we then write the category's own (`VATEX-EU-AE`, `VATEX-EU-IC`, `VATEX-EU-G`,
-`VATEX-EU-O`; in NLCIUS, which advises against codes, its words). These categories take no other `VATEX-EU-` code, and no
-other category takes theirs; the codes of a country (`VATEX-FR-…`) go with any. If your law wants certain words on the
+fit into one invoice and are refused. Two are one when they have the code or the words in common and differ in nothing: the
+breakdown then has all that either of them says. For `AE`, `K`, `G` and `O` you may leave it out: we then write the
+category's own (`VATEX-EU-AE`, `VATEX-EU-IC`, `VATEX-EU-G`, `VATEX-EU-O`; in NLCIUS, which advises against codes, its words).
+No other category takes these four codes. `K` and `G` take no code but their own, a country's neither; `AE` and `O` no other
+`VATEX-EU-` code, but one that a country has for them, such as `VATEX-FR-AE`. If your law wants certain words on the
 invoice, such as "Steuerschuldnerschaft des Leistungsempfängers", give them.
 
 ### Parties
@@ -355,8 +356,9 @@ What the Dutch rules want from a seller in the Netherlands (their messages are i
 | `order_reference` | With any `lines[].order_line_reference` (BR-NL-13). |
 | `preceding_invoices` | With `type_code` 384 (BR-NL-9). |
 
-They advise against some fields, which are accepted all the same: `vat_accounting`, `tax_point_date`,
-`tax_point_date_code`, `line` and `subdivision` of an address, and the reason codes of allowances and exemptions.
+They advise against some fields, which are accepted all the same, each with a warning that names it: `vat_accounting`,
+`tax_point_date`, `tax_point_date_code`, `line` and `subdivision` of an address, the reason codes of allowances, charges and
+exemptions, and a few more.
 
 ## Examples
 
@@ -933,7 +935,7 @@ neither mark belongs to all. The numbers are PINT AE's: IBT-005 is BT-5 of EN 16
 | `base_quantity` | decimal | IBT-149, default 1. | `"1"` |
 | `charges` | array of Line allowance or charge (below) | IBG-28. |  |
 | `gross_price` | decimal | IBT-148, default the price. | `"250"` |
-| `id` | text | IBT-126; the position (1, 2, …) when left out. | `"1"` |
+| `id` | text | IBT-126; the position (1, 2, …) when left out. EN 16931: no two lines go out with the same. | `"1"` |
 | `item` | Item (below) | IBG-31 the item. Required. |  |
 | `net_amount` | amount | IBT-131 optional check: must equal ours. | `"1000.00"` |
 | `note` | text | IBT-127. | `"Installed on site"` |

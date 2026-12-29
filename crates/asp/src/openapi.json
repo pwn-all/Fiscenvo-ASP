@@ -1624,7 +1624,7 @@
             "type": "string"
           },
           "seller_name": {
-            "description": "The seller's legal name (IBT-027), its first 200 characters. This and the next four are what the document says, in every specification; `null` for a refused document, and for one stored before the service kept them.",
+            "description": "The seller's legal name (IBT-027), its first 200 characters. This and the next four are what the document says, in every specification; `null` for a document that was refused when it was submitted or received, and for one stored before the service kept them. One that was accepted, and replaced or refused later, keeps them.",
             "type": [
               "string",
               "null"
@@ -3072,7 +3072,7 @@
           },
           "id": {
             "$ref": "#/components/schemas/JsonDocumentText",
-            "description": "IBT-126; the position (1, 2, …) when left out."
+            "description": "IBT-126; the position (1, 2, …) when left out. EN 16931: no two lines go out with the same."
           },
           "item": {
             "$ref": "#/components/schemas/JsonDocumentItem",
@@ -5221,7 +5221,7 @@
                         {
                           "line": 71,
                           "link": "https://docs.peppol.eu/poac/ae/v1.0.5/pint-ae/trn-invoice/rule/ibr-co-15/",
-                          "message": "The total with VAT is wrong: cbc:TaxInclusiveAmount (IBT-112) must be cbc:TaxExclusiveAmount (IBT-109) plus the VAT total (IBT-110)",
+                          "message": "The total with VAT does not add up: cbc:TaxInclusiveAmount (IBT-112) must be cbc:TaxExclusiveAmount (IBT-109) plus the VAT total (IBT-110)",
                           "rule": "ibr-co-15",
                           "severity": "fatal",
                           "xpath": "/Invoice/cac:LegalMonetaryTotal/cbc:TaxInclusiveAmount"
@@ -5231,7 +5231,7 @@
                       "id": "7a1e2b3c-4d5e-4f60-8a1b-2c3d4e5f6a7b",
                       "issue_date": null,
                       "kind": "unknown",
-                      "message": "Rejected: The total with VAT is wrong: cbc:TaxInclusiveAmount (IBT-112) must be cbc:TaxExclusiveAmount (IBT-109) plus the VAT total (IBT-110)",
+                      "message": "Rejected: The total with VAT does not add up: cbc:TaxInclusiveAmount (IBT-112) must be cbc:TaxExclusiveAmount (IBT-109) plus the VAT total (IBT-110)",
                       "number": null,
                       "pint_version": null,
                       "receiver": "",

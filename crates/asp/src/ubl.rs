@@ -151,14 +151,24 @@ fn aed_totals(doc: &Document) -> impl Iterator<Item = NodeId> + '_ {
         .filter(move |adr| code(adr).is_some_and(|c| doc.text(c) == "aedtotal-incl-vat"))
 }
 
-/// The element that `steps` lead to from `from`: names with `/` between them, `a|b` for either, `..` for the parent.
-/// The last one on the way that is there, when something is missing: it is wanted in that one.
+/// The first element that `steps` lead to from `from`: names with `/` between them, `a|b` for either, `..` for the
+/// parent. When something is missing on every way, the last one that is there on the first: it is wanted in that one.
 pub(crate) fn deepest(doc: &Document, from: NodeId, steps: &str) -> NodeId {
-    let step = |n: NodeId, names: &str| match names {
-        ".." => doc.parent(n),
-        _ => doc.children(n).find(|c| names.split('|').any(|name| doc.el(*c).local == name)),
-    };
-    steps.split('/').try_fold(from, |n, names| step(n, names).ok_or(n)).unwrap_or_else(|n| n)
+    fn way(doc: &Document, n: NodeId, steps: &[&str]) -> Result<NodeId, NodeId> {
+        let Some((names, rest)) = steps.split_first() else { return Ok(n) };
+        let up = doc.parent(n).filter(|_| *names == "..");
+        let down = doc.children(n).filter(|c| names.split('|').any(|name| doc.el(*c).local == name));
+        let mut last = Err(n);
+        for next in up.into_iter().chain(down) {
+            match way(doc, next, rest) {
+                Ok(found) => return Ok(found),
+                missing if last == Err(n) => last = missing,
+                Err(_) => {}
+            }
+        }
+        last
+    }
+    way(doc, from, &steps.split('/').collect::<Vec<_>>()).unwrap_or_else(|n| n)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

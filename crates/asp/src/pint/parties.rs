@@ -37,13 +37,11 @@ impl Rules<'_> {
                     .groups("PartyTaxScheme")
                     .any(|t| t.group("TaxScheme").value("ID") == "VAT" && t.has("CompanyID")),
         );
-        self.require(
+        self.one(
             "aligned-ibrp-sr-12",
             seller
                 .groups("PartyTaxScheme")
-                .filter(|t| t.group("TaxScheme").value("ID").eq_ignore_ascii_case("VAT") && t.has("CompanyID"))
-                .count()
-                <= 1,
+                .filter(|t| t.group("TaxScheme").value("ID").eq_ignore_ascii_case("VAT") && t.has("CompanyID")),
         );
         self.require("ibr-136-ae", !self.scope || buyer.path("PartyLegalEntity", "CompanyID").next().is_some());
         self.party(seller, true);
@@ -159,14 +157,11 @@ impl Rules<'_> {
                     .filter(|t| t.group("TaxScheme").value("ID").trim_matches(WS) == "VAT")
                     .count();
                 self.require("ibr-sr-70", vat <= 1 && count - vat <= 1);
-                self.require(
+                self.one(
                     "ibr-sr-69",
-                    p.path("PartyIdentification", "ID")
-                        .filter(|id| {
-                            id.attr("schemeID").is_some_and(|s| s.trim_matches(WS).eq_ignore_ascii_case("SEPA"))
-                        })
-                        .count()
-                        <= 1,
+                    p.path("PartyIdentification", "ID").filter(|id| {
+                        id.attr("schemeID").is_some_and(|s| s.trim_matches(WS).eq_ignore_ascii_case("SEPA"))
+                    }),
                 );
             }
         } else {
@@ -251,12 +246,11 @@ impl Rules<'_> {
         };
         self.require("ibr-017", distinct && names.iter().any(|n| self.legacy || !n.trim_matches(WS).is_empty()));
         if !(self.legacy && same_name) {
-            self.require(
+            self.one(
                 "ibr-105",
-                p.path("PartyIdentification", "ID")
-                    .filter(|id| !id.attr("schemeID").unwrap_or_default().trim_matches(WS).eq_ignore_ascii_case("SEPA"))
-                    .count()
-                    <= 1,
+                p.path("PartyIdentification", "ID").filter(|id| {
+                    !id.attr("schemeID").unwrap_or_default().trim_matches(WS).eq_ignore_ascii_case("SEPA")
+                }),
             );
             self.require("ibr-106", p.path("PartyLegalEntity", "CompanyID").count() <= 1);
             self.require("ibr-sr-19", names.len() <= 1);

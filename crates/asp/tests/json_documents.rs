@@ -3,7 +3,7 @@
 //! rounding edge cases, and the parser's handling of hostile input.
 mod json_gen;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 
@@ -690,12 +690,13 @@ fn decimal(s: &str) -> D {
 fn generated_en16931_documents_are_valid_ubl_with_exact_amounts() {
     let away = |x: D| x.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero);
     let number = |v: &Value| v.as_str().map(decimal);
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut mixed = 0;
     for seed in 0..900u64 {
         let specification = EN16931[seed as usize % 3];
         let doc = european(&mut Rng::new(seed), specification);
         let p = prepare(&doc).unwrap_or_else(|e| panic!("seed {seed}: {e:?}\n{doc:#}"));
-        let (u, _) = ubl::parse(&p.xml).unwrap_or_else(|e| panic!("seed {seed}: {e:?}\n{}", p.xml));
+        let (u, xml) = ubl::parse(&p.xml).unwrap_or_else(|e| panic!("seed {seed}: {e:?}\n{}", p.xml));
         let spec = u.spec().unwrap();
         assert_eq!((spec.name, u.self_billed), (specification, doc["self_billing"] == true), "seed {seed}");
         assert_eq!(
@@ -754,12 +755,21 @@ fn generated_en16931_documents_are_valid_ubl_with_exact_amounts() {
         assert_eq!(written, breakdown, "seed {seed}");
         assert_eq!((u.tax_exclusive, u.payable), (without, Some(due)), "seed {seed}");
         assert_eq!((p.half_cents.len(), u.uuid.as_str()), (0, ""), "nothing of PINT AE's");
+        // Each line goes out with its identifier, or else the number of its place, and no two with the same.
+        let place = |(i, l): (usize, &Value)| l["id"].as_str().map_or((i + 1).to_string(), str::to_string);
+        let ids: Vec<_> = list(&doc, "lines").iter().enumerate().map(place).collect();
+        let lines = xml.children(xml.root).filter(|n| xml.el(*n).local.ends_with("Line"));
+        let written: Vec<_> = lines.map(|n| xml.text(xml.child(n, ubl::CBC, "ID").unwrap())).collect();
+        assert_eq!((&written, ids.iter().collect::<BTreeSet<_>>().len()), (&ids, ids.len()), "seed {seed}");
+        let given = list(&doc, "lines").iter().filter(|l| l.get("id").is_some()).count();
+        mixed += usize::from((1..ids.len()).contains(&given));
         // A client that states the same figures is not contradicted.
         let mut stated = doc.clone();
         stated["totals"] = serde_json::to_value(ours).unwrap();
         assert_eq!(prepare(&stated).unwrap().xml, p.xml, "seed {seed}");
     }
     assert_eq!(seen.len(), 9, "every category: {seen:?}");
+    assert!(mixed > 200, "lines with and without an identifier in one document: {mixed}");
 }
 
 /// Takes `path` (`lines[].item.name`) out of the first catalogue and puts it into `doc`.
@@ -790,7 +800,7 @@ fn a_field_of_another_specification_is_refused_by_its_name() {
     let of = |v: &Value| {
         let mut all = Vec::new();
         value_paths(v, "", &mut all);
-        all.into_iter().collect::<std::collections::BTreeSet<_>>()
+        all.into_iter().collect::<BTreeSet<_>>()
     };
     let schema: Value = serde_json::from_str(json_doc::SCHEMA).unwrap();
     for (name, own, foreign, from, says) in [
@@ -800,7 +810,7 @@ fn a_field_of_another_specification_is_refused_by_its_name() {
         ("nlcius", &en16931, &uae, "PINT AE only", "nlcius"),
     ] {
         let (own, foreign_paths) = (of(own), of(foreign));
-        let only: std::collections::BTreeSet<_> = foreign_paths.difference(&own).collect();
+        let only: BTreeSet<_> = foreign_paths.difference(&own).collect();
         let mut checked = 0;
         for path in &only {
             // With an object goes what is in it.
@@ -963,9 +973,20 @@ fn reasons_without_vat_go_into_the_breakdown() {
         let vats = [exempt.clone(), education.clone(), last];
         assert_eq!(paths(&with(&vats)), [format!("lines[2].vat.{field}")]);
     }
+    // So are the same words once with a code and once without; a code in small letters, as the published rules read it
+    // too, is the same code. What has nothing in common is not one.
     let words = json!({ "category": "E", "exemption_reason": "Education" });
-    assert_eq!(paths(&with(&[words.clone(), exempt.clone()])), ["lines[1].vat.exemption_reason_code"]);
-    assert_eq!(paths(&with(&[education, words])), ["lines[1].vat.exemption_reason"]);
+    let small = |words: &str| of("vatex-eu-132-1i", words);
+    for one in [
+        [&education, &words, &silent],
+        [&words, &education, &exempt],
+        [&exempt, &small("Education"), &words],
+        [&exempt, &words, &education],
+    ] {
+        assert_eq!(reason(&with(&one.map(Value::clone))), own("VATEX-EU-132-1I", "Education"));
+    }
+    assert_eq!(paths(&with(&[education, small("Courses")])), ["lines[1].vat.exemption_reason"]);
+    assert_eq!(paths(&with(&[words, exempt])), ["lines[1].vat.exemption_reason_code"]);
     let standard = json!({ "category": "S", "rate": "21" });
     assert_eq!(paths(&with(&[standard, silent])), ["lines[1].vat.exemption_reason_code"]);
     let taxed = json!({ "category": "S", "rate": "21", "exemption_reason_code": "VATEX-EU-132-1I" });
@@ -998,6 +1019,9 @@ fn a_category_takes_no_reason_of_another_one() {
         ("AE", "VATEX-EU-D", "VATEX-EU-AE is the one of category AE"),
         ("O", "VATEX-EU-79-C", "VATEX-EU-O is the one of category O"),
         ("E", "VATEX-EU-G", "VATEX-EU-G is the one of category G"),
+        // Nor what a country exempts at home.
+        ("K", "VATEX-FR-FRANCHISE", "VATEX-EU-IC is the one of category K"),
+        ("G", "vatex-fr-franchise", "VATEX-EU-G is the one of category G"),
     ] {
         let path = "lines[0].vat.exemption_reason_code";
         let expected = format!("{path}|{path} does not go with category {category}: {says}");
@@ -1010,11 +1034,43 @@ fn a_category_takes_no_reason_of_another_one() {
         ("O", "VATEX-EU-O"),
         ("E", "VATEX-EU-132-1I"),
         ("E", "VATEX-EU-J"),
-        // A country's own list says more of the same.
+        ("E", "VATEX-FR-FRANCHISE"),
+        // A country has its own for these two.
         ("AE", "VATEX-FR-AE"),
-        ("K", "VATEX-FR-CGI262TER"),
+        ("O", "VATEX-ES-N1"),
     ] {
         assert_eq!(refused(category, code), [""; 3], "{category} {code}");
+    }
+}
+
+/// An identifier names one line (BT-126), and a line that has none goes out with the number of its place.
+#[test]
+fn an_identifier_names_one_line() {
+    let with = |name: &str, ids: [Option<&str>; 3]| {
+        let mut doc = example(name);
+        doc.as_object_mut().unwrap().remove("totals");
+        let line = |id| {
+            let mut line = doc["lines"][0].clone();
+            line["id"] = json!(id);
+            line
+        };
+        doc["lines"] = ids.map(line).into();
+        doc
+    };
+    for (ids, refused) in [
+        ([Some("2"), None, None], Some(0)),
+        ([None, None, Some("1")], Some(2)),
+        ([Some("A"), None, Some("A")], Some(2)),
+        ([None; 3], None),
+        // In whose places no line is that has none.
+        ([Some("2"), Some("1"), None], None),
+        ([Some("01"), None, Some("a")], None),
+    ] {
+        for name in ["bis-billing-3", "bis-credit-note", "bis-self-billing", "xrechnung", "nlcius"] {
+            let expected: Vec<_> = refused.iter().map(|i| format!("lines[{i}].id")).collect();
+            assert_eq!(paths(&with(name, ids)), expected, "{name}: {ids:?}");
+        }
+        assert_eq!(problems(&with("standard-invoice", ids)), [], "PINT AE: {ids:?}");
     }
 }
 

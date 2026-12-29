@@ -146,6 +146,15 @@ impl<'a> Rules<'a> {
             *first = self.at.min(*first);
         }
     }
+    /// At most one of `these` is there: the rule fails at a second one, not at another element of the same name.
+    pub fn one<'n>(&mut self, rule: &'static str, mut these: impl Iterator<Item = Node<'n>>) {
+        if let Some(second) = these.nth(1) {
+            let at = self.at;
+            self.at(second);
+            self.require(rule, false);
+            self.at = at;
+        }
+    }
     /// What failed, with the page of each rule: `pages` is where its release has them.
     pub fn finish(self, pages: &str) -> Vec<Violation> {
         let doc = self.root.doc;

@@ -43,6 +43,8 @@ generate -g python -o /local/asp-python
   `submitDocument({ contentType: 'application/xml', body })`, in Python `submit_document_with_json(invoice)` or
   `submit_document_with_xml(ubl)`. Without `splitOperationsByContentType` there is only one of the two.
 * The webhook events are not calls of yours: the client has their payloads (`DocumentUpdatedEvent`), no methods.
+* After an upgrade of the service make it again only when every node runs the new release: one of the release before
+  answers without the fields that are new, and the description has them as required.
 * The generated Python reads only JSON. XML comes with `get_document_xml_without_preload_content(id)`, which raises no
   error: look at its `status`.
 * The evidence is typed as the JSON that only `part: 'all'` gives. For the receipt, which is XML, add
@@ -121,7 +123,7 @@ A refused document has `errors`, one for each rule that it breaks:
 
 ```json
 {"rule": "ibr-co-15", "severity": "fatal",
- "message": "The total with VAT is wrong: cbc:TaxInclusiveAmount (IBT-112) must be cbc:TaxExclusiveAmount (IBT-109) plus the VAT total (IBT-110)",
+ "message": "The total with VAT does not add up: cbc:TaxInclusiveAmount (IBT-112) must be cbc:TaxExclusiveAmount (IBT-109) plus the VAT total (IBT-110)",
  "xpath": "/Invoice/cac:LegalMonetaryTotal/cbc:TaxInclusiveAmount", "line": 71,
  "link": "https://docs.peppol.eu/poac/ae/v1.0.5/pint-ae/trn-invoice/rule/ibr-co-15/"}
 ```
@@ -284,8 +286,8 @@ what it waits for.
 Documents for your participants arrive with `direction` `inbound`. Poll
 `GET /v1/documents?direction=inbound&acknowledged=false`, or wait for the `document.received` webhook. Both say who asks for
 how much and by when: `seller_name`, `buyer_name`, `currency`, `amount_due` and `due_date`, as every view of a document
-that you sent does (`null` for one stored before the service kept them; an event that was queued before the upgrade from
-2.1 comes without them). Fetch the UBL, then
+that you sent does (`null` for one that was refused when it came, and for one stored before the service kept them; an event
+that was queued before the upgrade from 2.1 comes without them). Fetch the UBL, then
 `POST /v1/documents/{id}/acknowledge`: the sender's access point then gets the MLS `AP` ("delivered, and the receiver has
 it"). Without an acknowledgement it gets `AB` after 5 minutes (`MLS_GRACE_SECONDS`, default `300` s), and one that comes
 later changes nothing about that.

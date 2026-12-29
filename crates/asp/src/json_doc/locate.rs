@@ -531,6 +531,45 @@ mod tests {
         assert_eq!(located(&doc, "BR-CL-23").as_deref(), Some("lines[*].unit_code"));
     }
 
+    /// What several fields make together is not the fault of the first of them.
+    #[test]
+    fn a_rule_that_is_about_no_one_field_has_none() {
+        // A credit note that is paid already, and an allowance with VAT where all else is outside its scope.
+        let mut credit = example("bis-credit-note");
+        credit["paid_amount"] = json!("1000.00");
+        assert_eq!(located(&credit, "DK-R-016", "number(//cbc:PayableAmount) lt 0"), None);
+        let mut free = example("bis-billing-3");
+        free["lines"].as_array_mut().unwrap().iter_mut().for_each(|l| l["vat"] = json!({ "category": "O" }));
+        let groups =
+            "//cac:TaxSubtotal[cac:TaxCategory/cbc:ID = 'O'][../cac:TaxSubtotal/cac:TaxCategory/cbc:ID != 'O']";
+        assert_eq!(located(&free, "BR-O-11", groups), None);
+    }
+
+    /// A document names one creditor of a direct debit (BT-90): the mandate's goes with whoever is paid, and each party
+    /// may have one among its own identifiers.
+    #[test]
+    fn a_second_creditor_is_found_with_its_party() {
+        const TWO: &str = "count(//cac:PartyIdentification/cbc:ID[upper-case(@schemeID) = 'SEPA']) gt 1";
+        let id = "DE98ZZZ09999999999";
+        let mandate = json!({ "id": "M1", "creditor_id": id, "payer_account": "AT611904300234573201" });
+        let named = |payee: Value, seller: Value, buyer: Value, mandate: &Value| {
+            let mut doc = example("bis-billing-3");
+            doc["payment_means"] = json!([{ "code": "59", "mandate": mandate }]);
+            (doc["payee"], doc["seller"]["identifiers"], doc["buyer"]["identifiers"]) = (payee, seller, buyer);
+            located(&doc, "UBL-SR-29", TWO)
+        };
+        let sepa = json!({ "id": id, "scheme": "SEPA" });
+        let factor = json!({ "name": "Factor BV" });
+        let payee = json!({ "name": "Factor BV", "identifier": sepa });
+        assert_eq!(named(payee.clone(), json!([]), json!([]), &mandate).as_deref(), Some("payee.identifier"));
+        for payee in [Value::Null, factor] {
+            assert_eq!(named(payee.clone(), json!([sepa]), json!([]), &mandate).as_deref(), Some("seller.identifiers"));
+            assert_eq!(named(payee, json!([]), json!([sepa]), &mandate).as_deref(), Some("buyer.identifiers"));
+        }
+        // Without one in the mandate either may be the one too many.
+        assert_eq!(named(payee, json!([sepa]), json!([]), &json!({ "id": "M1" })), None);
+    }
+
     /// The field of `rule` in a document of BIS Billing 3.0 that breaks it: here a rule of ours, which finds `wrong`
     /// elements as the published one does.
     fn located(doc: &Value, rule: &str, wrong: &str) -> Option<String> {

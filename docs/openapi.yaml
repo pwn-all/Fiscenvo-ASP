@@ -431,8 +431,8 @@ paths:
                     id: 7a1e2b3c-4d5e-4f60-8a1b-2c3d4e5f6a7b
                     status: rejected
                     message: >-
-                      Rejected: The total with VAT is wrong: cbc:TaxInclusiveAmount (IBT-112) must be cbc:TaxExclusiveAmount
-                      (IBT-109) plus the VAT total (IBT-110)
+                      Rejected: The total with VAT does not add up: cbc:TaxInclusiveAmount (IBT-112) must be
+                      cbc:TaxExclusiveAmount (IBT-109) plus the VAT total (IBT-110)
                     direction: outbound
                     state: rejected
                     fta_state: not_required
@@ -453,8 +453,8 @@ paths:
                       - rule: ibr-co-15
                         severity: fatal
                         message: >-
-                          The total with VAT is wrong: cbc:TaxInclusiveAmount (IBT-112) must be cbc:TaxExclusiveAmount
-                          (IBT-109) plus the VAT total (IBT-110)
+                          The total with VAT does not add up: cbc:TaxInclusiveAmount (IBT-112) must be
+                          cbc:TaxExclusiveAmount (IBT-109) plus the VAT total (IBT-110)
                         xpath: /Invoice/cac:LegalMonetaryTotal/cbc:TaxInclusiveAmount
                         line: 71
                         link: https://docs.peppol.eu/poac/ae/v1.0.5/pint-ae/trn-invoice/rule/ibr-co-15/
@@ -3775,7 +3775,8 @@ components:
           type: [string, 'null']
           description: >-
             The seller's legal name (IBT-027), its first 200 characters. This and the next four are what the document says, in
-            every specification; `null` for a refused document, and for one stored before the service kept them.
+            every specification; `null` for a document that was refused when it was submitted or received, and for one stored
+            before the service kept them. One that was accepted, and replaced or refused later, keeps them.
         buyer_name:
           type: [string, 'null']
           description: The buyer's legal name (IBT-044), its first 200 characters.
