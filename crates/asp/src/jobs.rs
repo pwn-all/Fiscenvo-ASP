@@ -1721,20 +1721,20 @@ const LOOKS: u32 = 3;
 /// Every name server on the way keeps "no such name" for 15 minutes (the SML zone's SOA record): each look is past them.
 const BETWEEN_LOOKS: Duration = Duration::from_secs(20 * 60);
 
-/// When the clock of the answer to a message started that goes out at `$at`, by the job `$job` (`levels`). The time of its
-/// first transmission stays, as the other side may have that one, and only its receipt was lost. What the operator has
-/// sent again has a job, and a clock, of its own (a minute: the clocks of worker and database differ), unless the other
-/// side has answered (`$answered`) before it goes out.
+/// The clock of the answer to a message that goes out at `$at`, by the job `$job` (`levels`). The time of its first
+/// transmission stays, as the other side may have that one, and only its receipt was lost. What the operator has sent
+/// again has a job, and a clock, of its own, unless the other side has answered (`$answered`) before it goes out.
 macro_rules! clock {
     ($answered:literal, $at:literal, $job:literal) => {
         concat!(
-            "CASE WHEN ",
+            "as4_timestamp = CASE WHEN ",
             $answered,
-            " IS NOT NULL OR as4_timestamp > (SELECT created_at - interval '1 minute' FROM jobs WHERE id = ",
+            " IS NOT NULL OR as4_job = ",
             $job,
-            ") THEN as4_timestamp ELSE ",
+            " AND as4_timestamp IS NOT NULL THEN as4_timestamp ELSE ",
             $at,
-            " END"
+            " END, as4_job = ",
+            $job
         )
     };
 }
@@ -1754,7 +1754,7 @@ async fn record_dispatch(
     fence(&mut tx, job).await?;
     // Confirmed or refused by another one since this job looked for the receiver: `send` looks again.
     let recorded = sqlx::query(concat!(
-        "UPDATE documents SET peer_ap = $2, send_tried_at = $3, as4_timestamp = ",
+        "UPDATE documents SET peer_ap = $2, send_tried_at = $3, ",
         clock!("mls_received_at", "$4", "$6"),
         ", envelope_bytes = CASE WHEN envelope_bytes IS NOT NULL THEN $5 END
           WHERE id = $1 AND (state NOT IN ('delivered', 'failed') OR peer_ap = $2)"
@@ -2125,7 +2125,7 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
                         // The last time it may have reached corner 5: `report_unanswered` counts from there.
                         sqlx::query(concat!(
                             "UPDATE tdd_attempts SET peer_ap = $2, dispatched_at = now(),
-                                    unanswered = coalesce(unanswered, (dispatched_at IS NOT NULL)::int) + 1, as4_timestamp = ",
+                                    unanswered = coalesce(unanswered, (dispatched_at IS NOT NULL)::int) + 1, ",
                             clock!("mls_at", "$4", "$6"),
                             ", envelope_bytes = $5
                               WHERE document_id = $1 AND transmission_key = $3",
@@ -2646,7 +2646,7 @@ async fn report_withdraw(st: &AppState, job: &Job) -> Outcome {
                         .await?;
                         sqlx::query(concat!(
                             "UPDATE tdd_attempts SET peer_ap = $2, dispatched_at = coalesce(dispatched_at, now()),
-                                    unanswered = coalesce(unanswered, (dispatched_at IS NOT NULL)::int) + 1, as4_timestamp = ",
+                                    unanswered = coalesce(unanswered, (dispatched_at IS NOT NULL)::int) + 1, ",
                             clock!("mls_at", "$4", "$6"),
                             ", envelope_bytes = $5
                               WHERE document_id = $1 AND transmission_key = $3",

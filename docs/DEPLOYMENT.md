@@ -119,6 +119,7 @@ export ASP_IMAGE=ghcr.io/pwn-all/fiscenvo-asp:2.1.0
 docker compose --profile prod run --rm prod-migrate
 asp end-users-deadline 2027-06-30
 docker compose --profile prod up -d --no-deps prod-worker   # is over when the old ones have stopped
+docker compose --profile prod up -d --no-deps prod-ap prod-smp
 docker compose --profile prod up -d
 ```
 
@@ -158,8 +159,13 @@ audit log until the last of them is gone is named by `audit-verify` an hour late
      ```
 
    * Kubernetes: `k rollout pause deployment/asp-worker`, delete the Job as above, apply what you had with 2.0.1 (with its
-     `config.yaml`, which has none of the new limits), then once more `kubectl apply -f deploy/k8s/network-policies.yaml` of
-     2.1, without which the operator's commands reach nothing outside, and `finished asp-api asp-ap asp-smp`.
+     `config.yaml`, which has none of the new limits), let the operator's commands reach the Internet again, which the
+     policies of 2.0.1 do not know, and `finished asp-api asp-ap asp-smp`:
+
+     ```sh
+     k patch networkpolicy to-public-internet --type json \
+       -p '[{"op":"add","path":"/spec/podSelector/matchExpressions/0/values/-","value":"asp-operator"}]'
+     ```
 
    A worker that runs keeps the settings that it was started with. One that starts now, on a host or on Kubernetes, has
    the old limits: it takes the large documents that are left one at a time.

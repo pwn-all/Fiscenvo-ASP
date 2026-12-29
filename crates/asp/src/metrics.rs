@@ -377,7 +377,7 @@ impl Metrics {
                 ),
                 (
                     "asp_documents_delayed",
-                    "Documents without a receipt ten minutes after their sending began (their clients have been told)",
+                    "Documents without a receipt ten minutes after they were accepted (their clients have been told, unless no worker has tried them yet)",
                     q.documents_delayed as f64,
                 ),
                 ("asp_jobs_dead", "Jobs that ran out of attempts in the last 7 days", q.dead_7d as f64),

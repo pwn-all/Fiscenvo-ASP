@@ -595,6 +595,22 @@ async fn a_company_leaves_when_its_last_sales_have_gone_to_iras() {
     w.reaches(&id, "sent", "accepted").await;
     w.env.until("it has left", async || shown().await.0 == "deleted").await;
     assert_eq!(w.kept(), 1);
+
+    // One that never reached its buyer does not go there any more, as IRAS would not get it.
+    let given_up = "UPDATE documents SET state = 'failed', receipt = NULL, fta_state = 'pending'";
+    sqlx::query(given_up).execute(&w.env.st.db).await.unwrap();
+    sqlx::query("DELETE FROM peer_acceptances").execute(&w.env.st.db).await.unwrap();
+    let open = "SELECT count(*) FROM jobs WHERE kind = 'send' AND done_at IS NULL";
+    let retry = async || {
+        fiscenvo_asp::ops::cli(&w.env.st, "document-retry", std::slice::from_ref(&id), "operator").await.unwrap()
+    };
+    let said = retry().await;
+    assert!(said.contains("its company in Singapore has left"), "{said}");
+    assert_eq!(w.env.count(open).await, 0);
+    // It would as long as the company is here.
+    sqlx::query("UPDATE participants SET status = 'delete_failed'").execute(&w.env.st.db).await.unwrap();
+    retry().await;
+    assert_eq!(w.env.count(open).await, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

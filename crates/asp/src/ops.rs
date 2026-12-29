@@ -425,11 +425,14 @@ macro_rules! for_its_client {
     };
 }
 
-/// Whom a job `j` about the document `d` was for: whom its last attempt waited for, else the access point that it went to.
+/// Whom a job `j` about the document `d` was for: whom its last attempt waited for, or the access point that it went to
+/// (as the document knows it: a job that was given up by a release before 2.1 may name an earlier one).
 macro_rules! for_whom {
     () => {
-        "coalesce(j.waits_for, 'ap:' || CASE j.kind WHEN 'report' THEN d.tdd_peer_ap WHEN 'report_withdraw' THEN d.tdd_withdraw_peer_ap
-                                                    WHEN 'send' THEN d.peer_ap WHEN 'mls' THEN d.peer_ap END, '')"
+        "CASE WHEN j.waits_for IS NULL OR starts_with(j.waits_for, 'ap:')
+              THEN coalesce('ap:' || CASE j.kind WHEN 'report' THEN d.tdd_peer_ap WHEN 'report_withdraw' THEN d.tdd_withdraw_peer_ap
+                                                 WHEN 'send' THEN d.peer_ap WHEN 'mls' THEN d.peer_ap END, j.waits_for, '')
+              ELSE j.waits_for END"
     };
 }
 
@@ -767,10 +770,14 @@ async fn find(st: &AppState, what: &str) -> Result<Vec<Value>, String> {
     if ids.is_empty() {
         ids.extend(sent_under(st, what).await.map_err(text)?);
     }
-    // One between two of our own clients is there twice: with the received one the one that was sent.
-    let sent = "SELECT o.id FROM documents i JOIN documents o ON o.sbdh_instance_id = i.sbdh_instance_id AND o.direction = 'outbound'
-                 WHERE i.id = ANY($1) AND i.direction = 'inbound'";
-    ids.extend(sqlx::query_scalar::<_, Uuid>(sent).bind(&ids).fetch_all(&st.db).await.map_err(text)?);
+    // One between two of our own clients is there twice.
+    let other = "SELECT o.id FROM documents d JOIN documents o ON o.sbdh_instance_id = d.sbdh_instance_id AND o.direction = 'outbound'
+                  WHERE d.id = ANY($1) AND d.direction = 'inbound'
+                 UNION ALL
+                 SELECT o.id FROM documents d JOIN documents o ON o.peer_ap = d.peer_ap AND o.sbdh_instance_id = d.sbdh_instance_id
+                                                              AND o.direction = 'inbound'
+                  WHERE d.id = ANY($1) AND d.direction = 'outbound'";
+    ids.extend(sqlx::query_scalar::<_, Uuid>(other).bind(&ids).fetch_all(&st.db).await.map_err(text)?);
     sqlx::query_scalar(concat!(
         "SELECT to_jsonb(t) FROM (
            SELECT d.id AS document, d.direction, d.state, d.fta_state, d.kind, d.number, d.sender, d.receiver, ",
@@ -903,7 +910,7 @@ struct Candidate {
     left_out: Option<String>,
 }
 
-const NOT_AGAIN: &str = "nothing to send again: it is on its way already, has arrived, or was cancelled";
+const NOT_AGAIN: &str = "nothing to send again: it is on its way already, has arrived, or was cancelled (or its company in Singapore has left, and IRAS would not get it any more)";
 
 /// The value of an option that is a time.
 fn moment(option: &str, value: &str) -> Result<OffsetDateTime, String> {
@@ -917,6 +924,8 @@ fn moment(option: &str, value: &str) -> Result<OffsetDateTime, String> {
 /// selection. For one document that is named: at once.
 async fn retry(st: &AppState, mut args: Vec<String>, json: bool, actor: &str) -> Result<Option<String>, String> {
     let (since, receiver) = (option(&mut args, "--failed-since")?, option(&mut args, "--receiver")?);
+    // (As `status` names an access point, too.)
+    let receiver = receiver.map(|r| r.trim_start_matches("ap:").to_string());
     let (unanswered, confirmed) = (flag(&mut args, "--reports-unanswered"), flag(&mut args, "--confirm-c5-missing"));
     let (until, yes) = (option(&mut args, "--until")?, flag(&mut args, "--yes"));
     let mut by = None;
