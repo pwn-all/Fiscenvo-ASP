@@ -192,6 +192,10 @@ impl World {
         let held = "UPDATE jobs SET locked_until = now() + interval '1 minute' WHERE ref_id = $1 AND kind = 'send'";
         self.sql(held, &id).await;
         self.reaches(&id, "validated", fta).await;
+        // (`pending` it is from the start: one that has no report yet needs no withdrawal.)
+        let unbuilt =
+            "SELECT count(*) FROM documents WHERE state = 'validated' AND fta_state = 'pending' AND tdd IS NULL";
+        self.env.until("its report is built", async || self.env.count(unbuilt).await == 0).await;
         self.c3.refuse.store(true, Relaxed);
         self.sql("UPDATE jobs SET locked_until = NULL, run_at = now() WHERE ref_id = $1 AND kind = 'send'", &id).await;
         fiscenvo_asp::jobs::run_due(&self.env.st).await.unwrap();
@@ -249,6 +253,16 @@ impl World {
             }
         });
         (next, there.await)
+    }
+
+    /// This service where it finds no connection to anybody.
+    async fn cut_off(&self, schema: &str) -> fiscenvo_asp::AppState {
+        let closed = |peers: &mut Value| {
+            for participant in [BUYER, omani().buyer.endpoint, SLOVAK.buyer.endpoint, "0242:000773"] {
+                peers[participant]["url"] = json!("http://127.0.0.1:9/as4");
+            }
+        };
+        self.finds(schema, closed).await
     }
 
     /// Every part of its evidence.
@@ -1895,7 +1909,7 @@ async fn a_document_refused_each_time_goes_again_as_another_message() {
 /// as the same message for as long as it takes, so that he does not book it twice, and he has the last word.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_document_that_may_be_there_goes_again_as_it_was() {
-    let w = need_db!(world_with("und_perhaps", |c| c.http_timeout = Duration::from_millis(900)).await);
+    let w = need_db!(world_with("und_maybe_there", |c| c.http_timeout = Duration::from_millis(900)).await);
     w.c3.remembers.store(true, Relaxed);
     // By a node of the release before, which did not count: before one of ours did, or after one that had found no connection.
     for (n, country, counted) in [(1, "AE", "1"), (2, "SK", "NULL"), (3, "SK", "0")] {
@@ -2011,15 +2025,9 @@ async fn a_report_refused_each_time_goes_again_as_another_message() {
 /// as it was, with its report.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_attempt_that_reached_nobody_does_not_count() {
-    let schema = "und_nobody";
+    let schema = "und_unreached";
     let w = need_db!(world(schema).await);
-    let nobody = w
-        .finds(schema, |peers| {
-            for participant in [BUYER, omani().buyer.endpoint, SLOVAK.buyer.endpoint, "0242:000773"] {
-                peers[participant]["url"] = json!("http://127.0.0.1:9/as4");
-            }
-        })
-        .await;
+    let nobody = w.cut_off(schema).await;
     w.c3.remembers.store(true, Relaxed);
     let again = async |id: &str| {
         let first = w.instance(id, "sbdh_instance_id").await;
@@ -2388,9 +2396,11 @@ async fn whatever_happens_the_reports_match_what_has_arrived() {
                         BEGIN NEW.at := NEW.at - interval '2 hours'; RETURN NEW; END $$;
                     CREATE TRIGGER long_ago BEFORE INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION long_ago()";
     sqlx::raw_sql(long_ago).execute(&w.env.st.db).await.unwrap();
-    // In some storms the receivers are moving to another access point, and one of the workers finds them there.
-    let moving = roll(3) == 0;
+    // In some storms the receivers are moving to another access point, and one of the workers finds them there. In some
+    // another one finds no connection to anybody, until the weather is fair.
+    let (moving, cut_off) = (roll(3) == 0, roll(3) == 0);
     let (next, moved) = w.moved(schema).await;
+    let nobody = w.cut_off(schema).await;
     let receivers = [&w.c3, &next];
     for peer in [&w.c3, &next, &w.env.c5] {
         peer.remembers.store(true, Relaxed);
@@ -2437,9 +2447,14 @@ async fn whatever_happens_the_reports_match_what_has_arrived() {
     // Their receiver is hardly ever there, or often enough to refuse some; or it is, and its access point refuses the most.
     let (away, refuses) = [(9, 8), (5, 8), (1, 2)][roll(3) as usize];
     let (stop, stopped) = tokio::sync::watch::channel(false);
+    let (fair, no_longer) = tokio::sync::watch::channel(false);
     let mut workers = tokio::task::JoinSet::new();
     for n in 0..3 {
-        let cfg = if n == 0 && moving { &moved.cfg } else { &w.env.st.cfg };
+        let (cfg, stopped) = match n {
+            0 if moving => (&moved.cfg, &stopped),
+            1 if cut_off => (&nobody.cfg, &no_longer),
+            _ => (&w.env.st.cfg, &stopped),
+        };
         let st = fiscenvo_asp::AppState::with_pool((**cfg).clone(), pool(schema).await).unwrap();
         workers.spawn(fiscenvo_asp::jobs::worker(st, stopped.clone()));
     }
@@ -2545,6 +2560,7 @@ async fn whatever_happens_the_reports_match_what_has_arrived() {
     // Fair weather. The operator goes through what corner 5 has refused, and in every other storm the clients have the rest sent
     // again.
     let again = roll(2) == 0;
+    fair.send(true).unwrap();
     for peer in [&w.c3, &next, &w.env.c5] {
         for trouble in [&peer.down, &peer.loses_receipts, &peer.refuse, &peer.cannot_decrypt] {
             trouble.store(false, Relaxed);
@@ -2595,15 +2611,33 @@ async fn whatever_happens_the_reports_match_what_has_arrived() {
     }
     stop.send(true).unwrap();
     while workers.join_next().await.is_some() {}
-    let seen = "SELECT format('moving: %s; refused each time: %s documents, %s reports, %s withdrawals; sent again by a client: %s; replaced: %s',
-                    $1, (SELECT count(DISTINCT (document_id, send_no)) FROM earlier_transmissions e
+    let seen = "SELECT format('moving: %s; cut off: %s; refused each time: %s documents, %s reports, %s withdrawals; sent again by a client: %s; replaced: %s',
+                    $1, $2, (SELECT count(DISTINCT (document_id, send_no)) FROM earlier_transmissions e
                           WHERE (document_id, send_no) NOT IN (SELECT id, send_no FROM documents)),
                     (SELECT count(*) FROM tdd_attempts WHERE kind <> 'W' AND receipt IS NULL AND dispatched_at IS NOT NULL AND unanswered = 0),
                     (SELECT count(*) FROM tdd_attempts WHERE kind = 'W' AND receipt IS NULL AND dispatched_at IS NOT NULL AND unanswered = 0),
                     (SELECT count(*) FROM audit_log WHERE action = 'document.retry' AND actor LIKE 'key:%'),
                     (SELECT count(*) FROM documents WHERE state = 'rejected'))";
-    println!("{}", sqlx::query_scalar::<_, String>(seen).bind(moving).fetch_one(&w.env.st.db).await.unwrap());
+    let seen = sqlx::query_scalar::<_, String>(seen).bind(moving).bind(cut_off).fetch_one(&w.env.st.db);
+    println!("{}", seen.await.unwrap());
     let mut wrong = vec![];
+    // What has a receipt here, and was refused each time: the refusal was lost on the way, and its repeat is a duplicate for
+    // the other side. Nobody can tell that from a lost receipt. But one that was heard here is no delivery.
+    let signed = "SELECT p.ref_id::text, p.as4_message_id, CASE WHEN p.transmission LIKE 'tdd%' THEN a.refusal ELSE d.send_refusal END IS NOT NULL
+                    FROM peer_acceptances p JOIN documents d ON d.id = p.ref_id
+                    LEFT JOIN tdd_attempts a ON a.document_id = p.ref_id AND a.transmission_key = p.transmission";
+    let signed: Vec<(String, String, bool)> = sqlx::query_as(signed).fetch_all(&w.env.st.db).await.unwrap();
+    let mut unheard = std::collections::HashSet::new();
+    for (id, message, heard) in signed {
+        if [&w.c3, &next, &w.env.c5].iter().any(|peer| peer.message_ids.lock().unwrap().contains(&message)) {
+            continue;
+        }
+        if heard {
+            wrong.push(format!("{id}: the refusal of {message} counts as a receipt"));
+        }
+        unheard.insert(id);
+    }
+    println!("refusals that were lost: {}", unheard.len());
     for (id, before) in &replaced {
         if before.is_some() && Some(arrived(id).await) > *before {
             wrong.push(format!("{id} was replaced and arrives"));
@@ -2615,7 +2649,7 @@ async fn whatever_happens_the_reports_match_what_has_arrived() {
             wrong.push(format!("{id} has arrived more than once"));
         }
     }
-    for Sent { id, country, said, cancelled, .. } in &sent {
+    for Sent { id, country, said, cancelled, .. } in sent.iter().filter(|s| !unheard.contains(&s.id)) {
         let d = w.env.doc(&w.key, id).await;
         let (state, fta) = (d["state"].as_str().unwrap(), d["fta_state"].as_str().unwrap());
         // Corner 5's own books: a report that it accepted stands under its UUID until it accepts the withdrawal of that one.
@@ -2636,9 +2670,14 @@ async fn whatever_happens_the_reports_match_what_has_arrived() {
             };
         }
         let stands = *country == "SK" && cancelled.is_none();
+        let arrived = arrived(id).await;
         let right = match state {
             "sent" | "delivered" => {
-                standing.len() == 1 && fta == "accepted" && cancelled.is_none() && *said != Some(Code::Rejected)
+                arrived > 0
+                    && standing.len() == 1
+                    && fta == "accepted"
+                    && cancelled.is_none()
+                    && *said != Some(Code::Rejected)
             }
             "failed" if stands => standing.len() == usize::from(fta == "accepted"),
             "failed" => {
@@ -2648,7 +2687,6 @@ async fn whatever_happens_the_reports_match_what_has_arrived() {
             }
             _ => false,
         };
-        let arrived = arrived(id).await;
         // Whoever of them confirms it, however late, is heard.
         let heard = *said != Some(Code::Accepted) || cancelled.is_some() || state == "delivered";
         if !right || !heard || cancelled.is_some_and(|before| arrived > before) {
