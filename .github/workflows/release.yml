@@ -207,12 +207,13 @@ jobs:
             test "$got" = "$b $VERSION"
           done
           name="fiscenvo-asp-$LABEL-linux-$ARCH"
-          mkdir -p "dist/$name/deploy/systemd"
+          mkdir -p "dist/$name"
           cp out/fiscenvo-asp out/asp-api out/asp-ap out/asp-smp out/asp-worker "dist/$name/"
-          cp LICENSE THIRD-PARTY-LICENSES README.md .env.example "dist/$name/"
-          cp deploy/systemd/INSTALL.txt "dist/$name/INSTALL.txt"
-          cp deploy/systemd/*.service "dist/$name/deploy/systemd/"
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          cp LICENSE THIRD-PARTY-LICENSES README.md .env.example docker-compose.yml "dist/$name/"
+          cp -r deploy docs "dist/$name/"
+          mv "dist/$name/deploy/systemd/INSTALL.txt" "dist/$name/"
+          # Unpacked by root its files are root's, and not those of whoever has the runner's number there.
+          tar -C dist --owner=0 --group=0 --numeric-owner -czf "dist/$name.tar.gz" "$name"
           rm -rf "dist/$name"
           scripts/sbom.sh out "$VERSION" > "dist/$name.cdx.json"
           ls -lh dist/

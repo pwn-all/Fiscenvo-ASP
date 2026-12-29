@@ -7,7 +7,10 @@ Contents:
   asp-smp              Scaled Peppol SMP read API
   asp-worker           Scaled background workers
   deploy/systemd/      Systemd unit files
+  deploy/              Also: Kubernetes manifests, limits, alert rules, PgBouncer's settings
+  docker-compose.yml   Compose file (profile `prod` for production)
   .env.example         Environment variable reference
+  docs/                Documentation: INSTALL.md, DEPLOYMENT.md (with upgrades), OPERATIONS.md, ...
   README.md, LICENSE   Overview and AGPL-3.0-or-later licence
   THIRD-PARTY-LICENSES Licences of what is compiled into the programs
 
@@ -28,7 +31,7 @@ Quick install (single host, all-in-one):
 
 4. Apply database migrations (using systemd's EnvironmentFile parser so `&` and `$` in
    DATABASE_URL or secrets are never interpreted by a shell):
-     sudo systemd-run --pipe --wait \
+     sudo systemd-run --pipe --wait --collect \
        -p User=fiscenvo-asp -p Group=fiscenvo-asp \
        -p EnvironmentFile=/etc/fiscenvo-asp/asp.env \
        /usr/local/bin/fiscenvo-asp migrate
@@ -46,5 +49,5 @@ Quick install (single host, all-in-one):
      curl -s http://127.0.0.1:9090/healthz
      curl -s http://127.0.0.1:9090/readyz
 
-Full guide (scaled units, PostgreSQL setup, verification, TLS):
-  https://github.com/pwn-all/Fiscenvo-ASP/blob/main/docs/INSTALL.md
+Full guide (scaled units, PostgreSQL setup, verification, TLS, the SML before the first participant): docs/INSTALL.md
+Upgrades, and the way back: docs/DEPLOYMENT.md

@@ -554,6 +554,10 @@ fn a_release_is_signed_attested_and_verified_before_it_is_public() {
 fn every_archive_and_image_has_the_licences_and_its_programs_name_their_crates() {
     let (release, dockerfile) = (read(".github/workflows/release.yml"), read("Dockerfile"));
     assert!(release.contains("cp LICENSE THIRD-PARTY-LICENSES "), "the archives");
+    // The guides have their reader take these from there, as root.
+    for part in [" docker-compose.yml \"dist/", "cp -r deploy docs \"dist/", "tar -C dist --owner=0 --group=0 "] {
+        assert!(release.contains(part), "{part}");
+    }
     assert!(dockerfile.contains("COPY LICENSE THIRD-PARTY-LICENSES /usr/share/doc/fiscenvo-asp/"), "the image");
     for text in [&release, &dockerfile] {
         assert!(text.contains("cargo auditable build --release --locked"), "the programs name their crates");
