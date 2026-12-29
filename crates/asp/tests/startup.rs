@@ -288,6 +288,18 @@ async fn the_operator_commands_manage_clients_keys_participants_and_report_previ
     let out = set.wait_with_output().unwrap();
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success() && said.contains("record lacks legal_id, address, contact, "), "{said}");
+    // Somebody types one for as long as it takes: until then there is no transaction, which the database would end.
+    let typed = f.path("typed");
+    assert!(Command::new("mkfifo").arg(&typed).status().unwrap().success());
+    let named = with(env.clone(), "PGAPPNAME", Some("st_typed"));
+    let set = cmd(&named, &["end-user-set", &pid, &typed]).stdout(Stdio::piped()).spawn().unwrap();
+    // (This end opens once the command has the other one.)
+    let mut keyboard = std::fs::File::options().write(true).open(&typed).unwrap();
+    let begun = "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'st_typed' AND state LIKE 'idle in transaction%'";
+    assert_eq!(sqlx::query_scalar::<_, i64>(begun).fetch_one(&pool).await.unwrap(), 0);
+    std::io::Write::write_all(&mut keyboard, br#"{"legal_name":"Acme Trading L.L.C"}"#).unwrap();
+    drop(keyboard);
+    assert!(set.wait_with_output().unwrap().status.success());
     // Every command that is given a file takes its own standard input: all of it is read, and `junk` is not what they want.
     for input in ["-", "/dev/stdin"] {
         let (done, said) = run_with_input(&env, &["end-user-set", &pid, input], r#"{"agreement_date":"2026-12-01"}"#);

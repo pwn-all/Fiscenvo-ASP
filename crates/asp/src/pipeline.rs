@@ -1179,16 +1179,18 @@ const TRIED_AGAIN: [&str; 6] = [JOB_SEND.0, JOB_CLEAR.0, JOB_REPORT.0, JOB_REPOR
 /// The jobs of these `kinds` that wait for their next attempt are due now, unless a worker has them. Returns until when
 /// they would have waited.
 ///
-/// The attempt is never the last one: nothing is given up because somebody has asked for it. The looks for a buyer who
-/// is not on Peppol begin again, as they count only with some time between them (`jobs::reported_only`). And a status
-/// message that has not been tried goes on waiting for the buyer's word (MLS_GRACE_SECONDS).
+/// It is an extra attempt, which costs a job none of its own, as in `jobs::answers`: whoever asks for it ten times in
+/// an outage does not have the document given up days earlier. (One that was tried stays one that was tried.) The looks
+/// for a buyer who is not on Peppol begin again, as they count only with some time between them
+/// (`jobs::reported_only`). And a status message that has not been tried goes on waiting for the buyer's word
+/// (MLS_GRACE_SECONDS).
 async fn hurry_in(
     conn: &mut Conn,
     id: Uuid,
     kinds: &[&str],
 ) -> Result<Vec<(String, time::OffsetDateTime)>, sqlx::Error> {
     sqlx::query_as(concat!(
-        "UPDATE jobs SET run_at = now(), attempts = least(attempts, max_attempts - 2),
+        "UPDATE jobs SET run_at = now(), attempts = attempts - (attempts > 1)::int,
                 last_error = CASE WHEN waits_for IS DISTINCT FROM 'registration' THEN last_error END
            FROM (SELECT id AS waiting, run_at AS until FROM jobs WHERE ref_id = $1 AND kind = ANY($2) AND ",
         open_job!(),

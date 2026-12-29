@@ -641,7 +641,7 @@ async fn unserved(st: &AppState) -> Result<Vec<Value>, String> {
            SELECT (array_agg(id ORDER BY value))[1] AS participant, min(value) AS identifier, 'registered' AS status,
                   specifications, count(*) AS participants,
                   count(*) || ' registered for ' || array_to_string(specifications, ', ')
-                      || ', not in PEPPOL_SPECIFICATIONS: our SMP publishes nothing for them' AS detail
+                      || ', not in PEPPOL_SPECIFICATIONS: with this setting our SMP publishes nothing for them' AS detail
              FROM participants
             WHERE status = 'registered' AND NOT specifications && $1 AND NOT split_part(value, ':', 1) = ANY($2)
             GROUP BY specifications ORDER BY participants DESC, specifications) t",

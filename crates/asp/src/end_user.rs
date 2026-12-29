@@ -520,6 +520,14 @@ fn id(s: &str) -> Result<Uuid, String> {
 /// Runs one of [`CLI_COMMANDS`] for `actor`; Ok is what to print.
 pub async fn cli(st: &AppState, cmd: &str, args: &[String], actor: &str) -> Result<String, String> {
     let e = |e: sqlx::Error| e.to_string();
+    // Before the transaction: somebody may be typing it, and the database ends one that says nothing for two leases.
+    let given: EndUser = match (cmd, args) {
+        ("end-user-set", [_, path]) => {
+            let file = crate::cli::input(path).and_then(std::io::read_to_string).map_err(|e| format!("{path}: {e}"))?;
+            serde_json::from_str(&file).map_err(|e| format!("{path}: {e}"))?
+        }
+        _ => EndUser::default(),
+    };
     let begin = if crate::cli::changes(cmd, args) { "BEGIN" } else { ONE_MOMENT };
     let mut tx = st.db.begin_with(begin).await.map_err(e)?;
     let out = match (cmd, args) {
@@ -537,10 +545,8 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String], actor: &str) -> Resu
             taken_on.ok_or("no participant with this id was taken on (a claim is checked by participant-verify)")?;
             check_in(&mut tx, st, participant, &check).await?
         }
-        ("end-user-set", [participant, path]) => {
+        ("end-user-set", [participant, _]) => {
             let participant = id(participant)?;
-            let file = crate::cli::input(path).and_then(std::io::read_to_string).map_err(|e| format!("{path}: {e}"))?;
-            let given: EndUser = serde_json::from_str(&file).map_err(|e| format!("{path}: {e}"))?;
             let changed = change_in(&mut tx, st, participant, None, &given, actor).await;
             changed.map_err(|e| format!("{participant}: {}", e.message))?;
             let items: Vec<String> = sqlx::query_scalar("SELECT end_user_items FROM participants WHERE id = $1")

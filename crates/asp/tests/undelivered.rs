@@ -553,12 +553,20 @@ async fn what_waits_for_its_next_attempt_is_tried_now_at_the_operators_word() {
         (w.env.doc(&w.key, &id).await["state"].as_str(), job("run_at > now()").await),
         (Some("validated"), "true".into())
     );
+    // However often somebody asks: that costs none of the attempts, which last for three days.
+    w.sql("UPDATE jobs SET attempts = 9 WHERE ref_id = $1 AND kind = 'send'", &id).await;
+    for _ in 0..3 {
+        again(&id).await;
+        fiscenvo_asp::jobs::run_due(&w.env.st).await.unwrap();
+        assert_eq!(job("(attempts, woken, run_at > now() + interval '2 hours')").await, "(9,1,t)");
+    }
     // A worker has it in hand: it stays with that one, as it is.
     let taken = "UPDATE jobs SET locked_until = now() + interval '1 minute' WHERE ref_id = $1 AND kind = 'send'";
     w.sql(taken, &id).await;
-    let before = job("concat(run_at, lease, locked_until, attempts)").await;
+    let as_it_is = async || (job("concat(run_at, lease, locked_until, attempts)").await, entries().await.len());
+    let before = as_it_is().await;
     assert!(w.retry(&id).await.unwrap_err().contains("nothing to retry"));
-    assert_eq!((job("concat(run_at, lease, locked_until, attempts)").await, entries().await.len()), (before, 1));
+    assert_eq!(as_it_is().await, before);
     w.sql("UPDATE jobs SET locked_until = NULL WHERE ref_id = $1 AND kind = 'send'", &id).await;
     w.down(false);
     w.retry(&id).await.unwrap();

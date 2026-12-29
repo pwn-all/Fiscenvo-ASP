@@ -1139,7 +1139,7 @@ async fn status_names_participants_for_whom_nothing_is_published() {
     assert_eq!((&row["participant"], &row["identifier"]), (&json!(norwegian), &json!("0192:900000111")), "{row}");
     assert_eq!(row["specifications"], json!(["bis-billing-3"]));
     let (text, _) = ops::status(&w.env.st, false).await.unwrap();
-    assert!(text.contains("  2 registered for bis-billing-3, not in PEPPOL_SPECIFICATIONS: our SMP pub"), "{text}");
+    assert!(text.contains("  2 registered for bis-billing-3, not in PEPPOL_SPECIFICATIONS: with this"), "{text}");
     // It is exchanged again.
     let mut cfg = (*w.env.st.cfg).clone();
     cfg.specifications = fiscenvo_asp::spec::parse_list(["pint-ae", "bis-billing-3"].into_iter()).unwrap();
