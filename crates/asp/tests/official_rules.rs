@@ -565,6 +565,22 @@ fn json_documents_pass_the_schema_and_every_release_of_their_rules() {
         let spec = specs[seed as usize % specs.len()];
         documents.push((format!("seed-{seed}"), european(&mut Rng::new(seed), spec.name)));
     }
+    // The creditor of a direct debit as an identifier of the seller or the payee, named by the mandate too or not.
+    let id = "DE98ZZZ09999999999";
+    let sepa = json!({ "id": id, "scheme": "SEPA" });
+    let payee = json!({ "name": "P", "identifier": sepa });
+    for name in ["bis-billing-3", "xrechnung", "nlcius"] {
+        for (of, who) in
+            [("seller", json!({ "seller": { "identifiers": [sepa] } })), ("payee", json!({ "payee": payee }))]
+        {
+            for creditor in [json!(null), json!(id)] {
+                let mandate = json!({ "id": "M", "payer_account": "AT611904300234573201", "creditor_id": creditor });
+                let debit = json!({ "payment_means": [{ "code": "59", "mandate": mandate }] });
+                let doc = changed(changed(json_example(name), who.clone()), debit);
+                documents.push((format!("creditor-{name}-{of}-{}", creditor.is_null()), doc));
+            }
+        }
+    }
     let tmp = std::env::temp_dir().join(format!("asp-official-json-{}", std::process::id()));
     let kinds = [("invoice", "UBL-Invoice-2.1.xsd"), ("credit_note", "UBL-CreditNote-2.1.xsd")];
     kinds.iter().for_each(|(kind, _)| std::fs::create_dir_all(tmp.join(kind)).unwrap());
@@ -796,12 +812,16 @@ fn defects() -> (Vec<Defect>, Vec<Defect>) {
             v["buyer"]["legal_registration"] = json!({ "id": "1", "scheme": "QQQQ" });
             "buyer.legal_registration.scheme".into()
         }),
-        ("creditor of the payee beside that of the mandate", |v| {
-            let sepa = "DE98ZZZ09999999999";
-            v["payee"] = json!({ "name": "P", "identifier": { "id": sepa, "scheme": "SEPA" } });
-            let mandate = json!({ "id": "M", "creditor_id": sepa, "payer_account": "AT611904300234573201" });
+        ("creditor of the mandate that is not the payee's", |v| {
+            v["payee"] = json!({ "name": "P", "identifier": { "id": "DE98ZZZ09999999999", "scheme": "SEPA" } });
+            let mandate = json!({ "id": "M", "creditor_id": "1", "payer_account": "AT611904300234573201" });
             v["payment_means"] = json!([{ "code": "59", "mandate": mandate }]);
-            "payee.identifier".into()
+            "payment_means[0].mandate.creditor_id".into()
+        }),
+        ("two creditors", |v| {
+            let sepa = |id: &str| json!({ "id": id, "scheme": "SEPA" });
+            v["seller"]["identifiers"] = json!([sepa("DE98ZZZ09999999999"), sepa("BE68ZZZ0123456789")]);
+            "seller.identifiers".into()
         }),
         ("the number of a line's place for another line", |v| {
             let mut line = v["lines"][0].clone();

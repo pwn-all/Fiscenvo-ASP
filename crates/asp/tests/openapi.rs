@@ -85,6 +85,20 @@ fn the_served_json_is_docs_openapi_yaml() {
     assert_eq!(yaml["openapi"], "3.1.0");
 }
 
+/// YAML 1.1, which many tools still read, takes these words for true or false where they stand alone as a value or key.
+#[test]
+fn no_word_of_the_yaml_is_a_boolean_to_older_readers() {
+    let yaml = std::fs::read_to_string(dir().join("../../docs/openapi.yaml")).unwrap();
+    let boolean = |s: &str| ["y", "n", "yes", "no", "on", "off"].contains(&s.trim().to_lowercase().as_str());
+    let bare = |line: &&str| {
+        let line = line.trim_start_matches([' ', '-', '{', '[']);
+        let (key, value) = line.split_once(':').unwrap_or((line, ""));
+        // (A key with a space in it is a sentence.)
+        boolean(key) || !key.contains(' ') && value.split([',', '[', ']', '{', '}']).any(boolean)
+    };
+    assert_eq!(yaml.lines().filter(bare).collect::<Vec<_>>(), Vec::<&str>::new(), "quote them");
+}
+
 /// JSON Schema validation against the document's schemas, with formats and base64 content checked.
 struct Validator {
     compiler: boon::Compiler,
@@ -181,6 +195,12 @@ fn every_example_validates_against_its_schema() {
     assert_eq!(v.check("/components/schemas/DocumentReceivedEvent", &event), Ok(()));
     event["data"]["amount_due"] = json!(1050);
     assert!(v.check("/components/schemas/DocumentReceivedEvent", &event).is_err(), "what is there has its type");
+    event["type"] = json!("document.updated");
+    event["data"] = json!({ "id": "0d8c5e7a-1b2c-4d3e-8f9a-0b1c2d3e4f5a", "event": "sent", "state": "sent",
+                            "fta_state": "pending", "status": "accepted", "detail": null });
+    assert_eq!(v.check("/components/schemas/DocumentUpdatedEvent", &event), Ok(()));
+    event["data"]["failure"] = json!("refused");
+    assert!(v.check("/components/schemas/DocumentUpdatedEvent", &event).is_err(), "what is there has its type");
     // Partner schemas accept explicit `null` for optional fields that handlers treat as omitted.
     assert!(v.check("/components/schemas/NewKey", &json!({ "scopes": null, "label": null })).is_ok());
     assert!(v.check("/components/schemas/Rotation", &json!({ "grace_seconds": null })).is_ok());

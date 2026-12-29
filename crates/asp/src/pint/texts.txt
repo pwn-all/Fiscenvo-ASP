@@ -85,7 +85,7 @@ ibr-038 . The charge has no reason: add cbc:AllowanceChargeReason (IBT-104) or c
 ibr-042 . The line's allowance has no reason: add cbc:AllowanceChargeReason (IBT-139) or cbc:AllowanceChargeReasonCode (IBT-140)
 ibr-044 . The line's charge has no reason: add cbc:AllowanceChargeReason (IBT-144) or cbc:AllowanceChargeReasonCode (IBT-145)
 ibr-052 ID The additional document has no reference: write one in cbc:ID (IBT-122)
-ibr-053 /TaxCurrencyCode The VAT total in the accounting currency is missing: add a cac:TaxTotal whose cbc:TaxAmount (IBT-111) is in the currency of cbc:TaxCurrencyCode (IBT-006)
+ibr-053 / The VAT total in the accounting currency is missing: add a cac:TaxTotal whose cbc:TaxAmount (IBT-111) is in the currency of cbc:TaxCurrencyCode (IBT-006)
 ibr-054 . An item attribute needs both its name and its value: cbc:Name (IBT-160) and cbc:Value (IBT-161)
 ibr-055 . The reference to an earlier invoice has no number: write it in cac:InvoiceDocumentReference/cbc:ID (IBT-025)
 ibr-055-ae /DiscrepancyResponse/ResponseCode A credit note needs its reason in cac:DiscrepancyResponse/cbc:ResponseCode (BTAE-03) and the invoice in cac:BillingReference (IBG-03), but no invoice when the reason is VD, a volume discount
@@ -136,7 +136,7 @@ ibr-102 /AccountingCustomerParty/Party/PartyLegalEntity The buyer has more than 
 ibr-102-ae TaxableAmount The taxable amount of category N does not add up: cbc:TaxableAmount (IBT-116) must be the net amounts of the lines of category N with this rate (IBT-131)
 ibr-103 /AccountingCustomerParty/Party/PartyLegalEntity The buyer has more than one registration number: keep one cac:PartyLegalEntity/cbc:CompanyID (IBT-047)
 ibr-103-ae /AccountingCustomerParty/Party A reverse charge needs the buyer's VAT number: add cac:PartyTaxScheme with cbc:CompanyID (IBT-048) and VAT in cac:TaxScheme/cbc:ID
-ibr-104 /AccountingCustomerParty/Party/PartyTaxScheme The buyer has more than one tax number: keep one cac:PartyTaxScheme/cbc:CompanyID (IBT-048)
+ibr-104 . The buyer has more than one tax number: keep one cac:PartyTaxScheme/cbc:CompanyID (IBT-048)
 ibr-104-ae ../../ItemPriceExtension The line lacks its amounts in AED: it needs cac:ItemPriceExtension with cbc:Amount (BTAE-10) and, unless it is exempt (category E), cac:TaxTotal/cbc:TaxAmount (BTAE-08)
 ibr-105 . The payee has more than one identifier: keep one cac:PartyIdentification/cbc:ID (IBT-060) beside that of schemeID SEPA
 ibr-105-ae /TaxTotal Lines of category N need exactly one VAT breakdown: write one cac:TaxSubtotal with N in cac:TaxCategory/cbc:ID (IBT-118)
@@ -176,7 +176,7 @@ ibr-127-ae / An amount is due (cbc:PayableAmount, IBT-115) but no date: add cbc:
 ibr-128-ae CountrySubentity An address in the UAE names its emirate: write AUH, DXB, SHJ, UAQ, FUJ, AJM or RAK in cbc:CountrySubentity (IBT-039, IBT-054, IBT-068 or IBT-079)
 ibr-131-ae Amount The allowance is not its percentage of the base amount: cbc:Amount (IBT-092, on a line IBT-136) must be cbc:BaseAmount times cbc:MultiplierFactorNumeric divided by 100
 ibr-132-ae . The VAT number (IBT-031, IBT-048, IBT-063 or BTAE-14) is not a TRN: write its 15 digits, which begin with 1 and end with 03, without spaces
-ibr-133-ae ID The tax scheme is not VAT: write VAT in cac:TaxScheme/cbc:ID (only a seller with a TIN, IBT-032, may name another one)
+ibr-133-ae ID The tax scheme is not VAT: write VAT in cac:TaxScheme/cbc:ID, or leave out the cac:PartyTaxScheme when its number is no VAT number, like the TIN of a buyer (only the seller may have one there, IBT-032)
 ibr-134-ae /AccountingSupplierParty/Party The seller has no VAT number: add cac:PartyTaxScheme with its TRN in cbc:CompanyID (IBT-031) and VAT in cac:TaxScheme/cbc:ID
 ibr-135-ae /AccountingCustomerParty/Party The buyer's electronic address is not a TIN, so another identifier is needed: add cac:PartyIdentification/cbc:ID (IBT-046) or cac:PartyTaxScheme/cbc:CompanyID (IBT-048)
 ibr-136-ae /AccountingCustomerParty/Party A document out of the scope of VAT (type 480 or 81, IBT-003) needs the buyer's registration: add cac:PartyLegalEntity/cbc:CompanyID (IBT-047)
@@ -215,8 +215,8 @@ ibr-174-ae ../StandardItemIdentification/ID An item under the reverse charge nee
 ibr-175-ae . Unless its currency, cbc:DocumentCurrencyCode (IBT-005), is AED, a document also states its VAT in AED: AED in cbc:TaxCurrencyCode (IBT-006), a cac:TaxTotal in AED (IBT-111), and the total with VAT in AED (BTAE-20) in the cbc:DocumentDescription of a cac:AdditionalDocumentReference with cbc:DocumentTypeCode aedtotal-incl-vat
 ibr-176-ae /SellerSupplierParty The principal (BTAE-14) and the seller, its agent, have the same VAT number or one lacks it: cac:SellerSupplierParty/cac:Party/cac:PartyIdentification/cbc:ID must differ from the seller's cac:PartyTaxScheme/cbc:CompanyID (IBT-031)
 ibr-177-ae /AccountingSupplierParty/Party The seller has no tax number: write its TRN (IBT-031) or its TIN (IBT-032) in cac:PartyTaxScheme/cbc:CompanyID
-ibr-178-ae /AccountingSupplierParty/Party/PartyTaxScheme Of the seller's two tax numbers one is the VAT number: keep one cac:PartyTaxScheme with VAT in cac:TaxScheme/cbc:ID (IBT-031) and one with another code (IBT-032)
-ibr-179-ae /AccountingCustomerParty/Party/PartyTaxScheme The buyer has more than one VAT number: keep one cac:PartyTaxScheme/cbc:CompanyID (IBT-048)
+ibr-178-ae . Of the seller's two tax numbers one is the VAT number: keep one cac:PartyTaxScheme with VAT in cac:TaxScheme/cbc:ID (IBT-031) and one with another code (IBT-032)
+ibr-179-ae . The buyer has more than one tax number: keep one cac:PartyTaxScheme, that of its VAT number (IBT-048), in the UAE the TRN
 ibr-180-ae . The buyer's registration has no type: write TL (trade licence), EID (Emirates ID), PAS (passport) or CD (cabinet decision) in the attribute schemeAgencyID of cbc:CompanyID (BTAE-16)
 ibr-181-ae . The seller's registration has no type: write TL (trade licence), EID (Emirates ID), PAS (passport) or CD (cabinet decision) in the attribute schemeAgencyID of cbc:CompanyID (BTAE-15)
 ibr-183-ae . The buyer's registration needs a type of the code list: write TL (trade licence), EID (Emirates ID), PAS (passport) or CD (cabinet decision) in the attribute schemeAgencyID of cbc:CompanyID (BTAE-16)
@@ -273,7 +273,7 @@ ibr-sr-33 DocumentDescription The additional document has more than one descript
 ibr-sr-34 Note The line has more than one note: keep one cbc:Note (IBT-127)
 ibr-sr-38 Item/ClassifiedTaxCategory/TaxExemptionReason The line has more than one exemption reason in words: keep one cbc:TaxExemptionReason (IBT-185)
 ibr-sr-39 /ProjectReference The document names more than one project: keep one cac:ProjectReference (IBT-011)
-ibr-sr-42 /AccountingSupplierParty/Party/PartyTaxScheme The seller has more than two tax numbers: keep one cac:PartyTaxScheme with the VAT number (IBT-031) and one with the TIN (IBT-032)
+ibr-sr-42 . The seller has more than two tax numbers: keep one cac:PartyTaxScheme with the VAT number (IBT-031) and one with the TIN (IBT-032)
 ibr-sr-49 /InvoicePeriod/DescriptionCode The invoicing period has more than one frequency: keep one cbc:DescriptionCode (IBT-008)
 ibr-sr-50 Item/Description The item has more than one description: keep one cbc:Description (IBT-154)
 ibr-sr-51 /Note The document has more than one note: keep one cbc:Note (IBT-022)
@@ -294,4 +294,4 @@ ibr-sr-66 . The document has more than one VAT total in the accounting currency:
 ibr-sr-67 DespatchLineReference The line names more than one despatch advice: keep one cac:DespatchLineReference (IBT-184)
 ibr-sr-68 . The line names more than one document: keep one cac:DocumentReference (IBG-36) beside the one with cbc:DocumentTypeCode 130 (IBT-128)
 ibr-sr-69 . The seller has more than one SEPA creditor identifier: keep one cac:PartyIdentification/cbc:ID with schemeID SEPA (IBT-090)
-ibr-sr-70 /AccountingSupplierParty/Party/PartyTaxScheme The seller has two tax numbers of the same kind: keep one cac:PartyTaxScheme with the VAT number (IBT-031) and one with the TIN (IBT-032)
+ibr-sr-70 . The seller has two tax numbers of the same kind: keep one cac:PartyTaxScheme with the VAT number (IBT-031) and one with the TIN (IBT-032)

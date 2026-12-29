@@ -147,16 +147,21 @@ impl Rules<'_> {
             self.require("ibr-173-ae", !uae || !ae || companies.is_empty() || allowed);
             self.require("ibr-co-26", taxes > 0 || p.group("PartyIdentification").has("ID") || !companies.is_empty());
             self.require("ibr-177-ae", self.legacy && !self.flags[5] || taxes > 0);
-            let count = p.groups("PartyTaxScheme").count();
-            let vat = p.groups("PartyTaxScheme").filter(|t| t.group("TaxScheme").value("ID") == "VAT").count();
-            self.require("ibr-178-ae", count < 2 || count == 2 && vat == 1);
-            self.require("ibr-sr-42", count <= 2);
+            // One VAT number and one other: the second of either kind is at fault, and three always have one.
+            let three = p.groups("PartyTaxScheme").nth(2).is_some();
+            for vat in [true, false] {
+                let scheme = |t: &Node<'_>| t.group("TaxScheme").value("ID");
+                let kind = || p.groups("PartyTaxScheme").filter(|t| (scheme(t) == "VAT") == vat);
+                self.one("ibr-178-ae", kind());
+                if three {
+                    self.one("ibr-sr-42", kind());
+                }
+                if !self.legacy {
+                    let trimmed = |t: &Node<'_>| (scheme(t).trim_matches(WS) == "VAT") == vat;
+                    self.one("ibr-sr-70", p.groups("PartyTaxScheme").filter(trimmed));
+                }
+            }
             if !self.legacy {
-                let vat = p
-                    .groups("PartyTaxScheme")
-                    .filter(|t| t.group("TaxScheme").value("ID").trim_matches(WS) == "VAT")
-                    .count();
-                self.require("ibr-sr-70", vat <= 1 && count - vat <= 1);
                 self.one(
                     "ibr-sr-69",
                     p.path("PartyIdentification", "ID").filter(|id| {
@@ -186,8 +191,11 @@ impl Rules<'_> {
                 !uae || self.flags[7] || tin(&value) || taxes > 0 || p.group("PartyIdentification").has("ID"),
             );
             self.require("ibr-sr-16", p.path("PartyIdentification", "ID").count() <= 1);
-            self.require("ibr-104", taxes <= 1);
-            self.require("ibr-179-ae", taxes <= 1);
+            // The VAT number is the one to keep, wherever it stands.
+            let numbers = |vat| p.groups("PartyTaxScheme").filter(move |t| t.has("CompanyID") && t.vat() == vat);
+            for rule in ["ibr-104", "ibr-179-ae"] {
+                self.one(rule, numbers(true).chain(numbers(false)));
+            }
         }
     }
 

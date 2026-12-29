@@ -302,9 +302,9 @@ allowances or charges: `exemption_reason_code`, `exemption_reason`, or both. Two
 fit into one invoice and are refused. Two are one when they have the code or the words in common and differ in nothing: the
 breakdown then has all that either of them says. For `AE`, `K`, `G` and `O` you may leave it out: we then write the
 category's own (`VATEX-EU-AE`, `VATEX-EU-IC`, `VATEX-EU-G`, `VATEX-EU-O`; in NLCIUS, which advises against codes, its words).
-No other category takes these four codes, and none of the four another `VATEX-EU-` code. `AE` and `O` take one that a country
-has for them, such as `VATEX-FR-AE`. For `K` and `G` only Spain has some: `VATEX-ES-IVA25` for `K`; `VATEX-ES-IVA21`,
-`VATEX-ES-IVA22`, `VATEX-ES-IGIC11`, `VATEX-ES-IGIC12` and `VATEX-ES-IPSI8` for `G` (new in the code list of BIS Billing 3.0
+No other category takes these four codes, and each of the four takes beside its own only what a country has for it:
+`VATEX-FR-AE` for `AE`; `VATEX-ES-IVA25` for `K`; `VATEX-ES-IVA21`, `VATEX-ES-IVA22`, `VATEX-ES-IGIC11`, `VATEX-ES-IGIC12`
+and `VATEX-ES-IPSI8` for `G`; `VATEX-ES-N1` and `VATEX-ES-N2` for `O` (Spain's are new in the code list of BIS Billing 3.0
 that is in force from 22 February 2027). If your law wants certain words on the invoice, such as "Steuerschuldnerschaft des
 Leistungsempfängers", give them.
 
@@ -323,7 +323,8 @@ Leistungsempfängers", give them.
 * The buyer's reference or its order: `buyer_reference` or `order_reference` is required.
 * `payment_means`: 30 or 58 (credit transfer) with `account`, 48 (card) with `card`, 59 (direct debit) with `mandate`,
   and `creditor_id` where the bank has given you one. Several entries offer several accounts for one way to pay: the same
-  `code`, and the same `payment_id`.
+  `code`, and the same `payment_id`. An identifier of the seller or the payee with the `scheme` `SEPA` is a `creditor_id`
+  too: leave out the mandate's then, or give the same, as an invoice has one.
 * UBL has the due date of a credit note with its payment: `due_date` needs `payment_means` there.
 * An invoice in another currency than that of the seller's VAT return names the VAT total in both (BT-6, BT-111):
   `vat_accounting: { "currency": "NOK", "vat_total": "2510.42" }`. EN 16931 has no exchange rate, unlike PINT AE, so the
@@ -342,7 +343,7 @@ at once, at the field:
 | `seller.contact` | With `name`, `telephone` and `email` (BR-DE-2, 5, 6, 7). |
 | `seller.vat_id` | Or `seller.tax_registration_id`, or a `tax_representative`, unless everything is `O` (BR-DE-16). |
 | `seller.address`, `buyer.address`, `delivery.address` | With `city` and `postal_code` (BR-DE-3, 4, 8 to 11). |
-| `payment_means` | Always (BR-DE-1), and each with the group of its code only: 30 and 58 `account`; 48, 54 and 55 `card`; 59 `mandate` with `creditor_id` and `payer_account` (BR-DE-23 to 25, 30, 31). |
+| `payment_means` | Always (BR-DE-1), and each with the group of its code only: 30 and 58 `account`; 48, 54 and 55 `card`; 59 `mandate` with `payer_account` and `creditor_id`, which may be an identifier of the seller or the payee instead (BR-DE-23 to 25, 30, 31). |
 | `payment_terms` | A cash discount on a line of its own, `#SKONTO#TAGE=14#PROZENT=2.00#`, or with the part of the amount that it is for, `#SKONTO#TAGE=14#PROZENT=2.00#BASISBETRAG=357.93#` (BR-DE-18). |
 | `attachments` | Each `filename` once (BR-DE-22); an absolute `uri` (BR-TMP-2). |
 

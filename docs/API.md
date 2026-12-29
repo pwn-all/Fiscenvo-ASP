@@ -148,7 +148,8 @@ A refused document has `errors`, one for each rule that it breaks:
 To try a document with rules that are not in force yet, name a day: `POST /v1/validate?on=2027-02-22`. The service has the
 releases that were published before its own version; by the last of them it checks every later day. That day is also today
 for the rules that ask for it: Oman's refuse an invoice whose issue date is still to come. A day before today is refused
-(`400`): the service does not have the rules of the past.
+(`400`): the service does not have the rules of the past. Use `on` once every `asp-api` runs release 2.2.0: an answer
+without `warnings` is of an older one, which takes no notice of `on` and has checked by today's rules.
 
 ### A document that is delayed
 
@@ -174,7 +175,8 @@ when it is urgent, or give it up as below. In the sandbox a document for
 
 `status` is `failed` when the document has failed (`state`), or its report to the tax authority (`fta_state` `rejected` or
 `failed`). `failure` says why, and what helps: in `GET /v1/documents/{id}`, in the list, and in every `document.updated`. It
-is `null` as long as nothing has failed. (A received document that was refused here stays `rejected` when its report fails.)
+is `null` as long as nothing has failed. (A received document that was refused here stays `rejected` when its report fails.
+An event that was queued before the upgrade from 2.1 comes without `failure`.)
 
 ```json
 "failure": {

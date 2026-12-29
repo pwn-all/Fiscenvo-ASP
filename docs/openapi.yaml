@@ -993,7 +993,7 @@ paths:
         - sandboxKey: [documents:write]
       parameters:
         - $ref: '#/components/parameters/traceparent'
-        - name: on
+        - name: 'on'
           in: query
           description: >-
             Checks as on this day, today or a later one, instead of now: the official rules change on the day on which OpenPeppol
@@ -5055,7 +5055,8 @@ components:
           format: date-time
         data:
           type: object
-          required: [id, event, state, fta_state, status, detail, failure]
+          required: [id, event, state, fta_state, status, detail]
+          description: An event that release 2.1 of the service had queued comes without `failure`.
           properties:
             id:
               type: string

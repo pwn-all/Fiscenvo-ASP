@@ -70,7 +70,8 @@ const CANDIDATES: &[(&str, &[&str])] = &[
     ("ibr-co-26", &["seller.trn"]),
     ("ibr-177-ae", &["seller.trn"]),
     ("ibr-148-ae", &["seller.tin"]),
-    ("ibr-133-ae", &["seller.tin"]),
+    // (Left out, as in `official`: a good TIN of the seller would excuse the buyer's.)
+    ("ibr-133-ae", &["-seller.tin", "-buyer.tin"]),
     ("ibr-132-ae", &["seller.trn", "buyer.trn", "tax_representative.trn", "principal_id"]),
     ("ibr-103-ae", &["buyer.trn"]),
     ("ibr-104", &["buyer.tin"]),
@@ -545,29 +546,27 @@ mod tests {
         assert_eq!(located(&free, "BR-O-11", groups), None);
     }
 
-    /// A document names one creditor of a direct debit (BT-90): the mandate's goes with whoever is paid, and each party
-    /// may have one among its own identifiers.
+    /// A document names one creditor of a direct debit (BT-90): the mandate's goes with whoever is paid, unless the
+    /// seller or the payee has it as an identifier of its own. The buyer is none.
     #[test]
     fn a_second_creditor_is_found_with_its_party() {
         const TWO: &str = "count(//cac:PartyIdentification/cbc:ID[upper-case(@schemeID) = 'SEPA']) gt 1";
         let id = "DE98ZZZ09999999999";
-        let mandate = json!({ "id": "M1", "creditor_id": id, "payer_account": "AT611904300234573201" });
-        let named = |payee: Value, seller: Value, buyer: Value, mandate: &Value| {
+        let named = |payee: Value, seller: Value, buyer: Value| {
             let mut doc = example("bis-billing-3");
-            doc["payment_means"] = json!([{ "code": "59", "mandate": mandate }]);
+            doc["payment_means"] = json!([{ "code": "59", "mandate": { "id": "M1", "creditor_id": id } }]);
             (doc["payee"], doc["seller"]["identifiers"], doc["buyer"]["identifiers"]) = (payee, seller, buyer);
             located(&doc, "UBL-SR-29", TWO)
         };
         let sepa = json!({ "id": id, "scheme": "SEPA" });
         let factor = json!({ "name": "Factor BV" });
         let payee = json!({ "name": "Factor BV", "identifier": sepa });
-        assert_eq!(named(payee.clone(), json!([]), json!([]), &mandate).as_deref(), Some("payee.identifier"));
         for payee in [Value::Null, factor] {
-            assert_eq!(named(payee.clone(), json!([sepa]), json!([]), &mandate).as_deref(), Some("seller.identifiers"));
-            assert_eq!(named(payee, json!([]), json!([sepa]), &mandate).as_deref(), Some("buyer.identifiers"));
+            assert_eq!(named(payee.clone(), json!([sepa, sepa]), json!([])).as_deref(), Some("seller.identifiers"));
+            assert_eq!(named(payee, json!([]), json!([sepa])).as_deref(), Some("buyer.identifiers"));
         }
-        // Without one in the mandate either may be the one too many.
-        assert_eq!(named(payee, json!([sepa]), json!([]), &json!({ "id": "M1" })), None);
+        // With both of them either may be the one too many.
+        assert_eq!(named(payee, json!([sepa]), json!([])), None);
     }
 
     /// The field of `rule` in a document of BIS Billing 3.0 that breaks it: here a rule of ours, which finds `wrong`

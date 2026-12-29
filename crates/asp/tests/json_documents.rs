@@ -135,9 +135,10 @@ fn generated_documents_pass_the_official_artefacts_of_both_versions() {
     }
     for seed in 0..40u64 {
         let g = document(&mut Rng::new(seed), SELLER, BUYER);
-        for (k, (_, mutate)) in mutations().into_iter().enumerate() {
+        for (k, (name, mutate)) in mutations().into_iter().enumerate() {
             let mut doc = g.doc.clone();
-            if !mutate(&mut doc).is_empty() && prepare(&doc).is_ok() {
+            // (How long a number may be is a limit of ours alone.)
+            if name != "number too long to be stored" && !mutate(&mut doc).is_empty() && prepare(&doc).is_ok() {
                 generated.push((format!("mutated-{seed}-{k}"), doc, None));
             }
         }
@@ -468,6 +469,25 @@ fn the_first_offending_line_of_many_is_named() {
         let expected = (format!("{party}.identifiers[0].id"), "ibr-069".to_string());
         assert_eq!(refusal(&serde_json::to_vec(&doc).unwrap()), [expected]);
     }
+}
+
+/// A buyer has one tax number, its TRN: a TIN beside it is the one to leave out, whichever rule sees it. A seller may
+/// have both.
+#[test]
+fn a_buyers_tin_beside_its_trn_is_the_one_too_many() {
+    let mut doc = example("standard-invoice");
+    let mut check = |seller: Value, buyer: Value, expected: &[(&str, &str)]| {
+        (doc["seller"]["tin"], doc["buyer"]["tin"]) = (seller, buyer);
+        let expected: Vec<_> = expected.iter().map(|(path, rule)| (path.to_string(), rule.to_string())).collect();
+        assert_eq!(refusal(&serde_json::to_vec(&doc).unwrap()), expected);
+    };
+    let (seller, buyer) = ("seller.tin", "buyer.tin");
+    let (one, vat, only) = ("ibr-104", "ibr-133-ae", "ibr-179-ae");
+    check(json!(null), json!("1007654321"), &[(buyer, one), (buyer, vat), (buyer, only)]);
+    check(json!("1001234567"), json!("1007654321"), &[(buyer, one), (buyer, only)]);
+    check(json!("1001234567"), json!(null), &[]);
+    check(json!("123"), json!(null), &[(seller, vat), (seller, "ibr-148-ae")]);
+    check(json!("123"), json!("1007654321"), &[(buyer, one), (seller, vat), (seller, "ibr-148-ae"), (buyer, only)]);
 }
 
 // ==== Totals and rounding =========================================================================================
@@ -1025,6 +1045,10 @@ fn a_category_takes_no_reason_of_another_one() {
         ("K", "VATEX-ES-IVA20", "VATEX-EU-IC is the one of category K"),
         ("K", "VATEX-ES-IVA21", "VATEX-EU-IC is the one of category K"),
         ("G", "VATEX-ES-IVA25", "VATEX-EU-G is the one of category G"),
+        ("AE", "VATEX-FR-FRANCHISE", "VATEX-EU-AE is the one of category AE"),
+        ("AE", "VATEX-ES-N2", "VATEX-EU-AE is the one of category AE"),
+        ("O", "VATEX-FR-FRANCHISE", "VATEX-EU-O is the one of category O"),
+        ("O", "vatex-fr-ae", "VATEX-EU-O is the one of category O"),
     ] {
         let path = "lines[0].vat.exemption_reason_code";
         let expected = format!("{path}|{path} does not go with category {category}: {says}");
@@ -1041,6 +1065,7 @@ fn a_category_takes_no_reason_of_another_one() {
         // A country has its own.
         ("AE", "VATEX-FR-AE"),
         ("O", "VATEX-ES-N1"),
+        ("O", "VATEX-ES-N2"),
         ("K", "vatex-es-iva25"),
         ("G", "VATEX-ES-IVA21"),
         ("G", "VATEX-ES-IVA22"),
@@ -1259,6 +1284,10 @@ fn what_xrechnung_requires_is_said_at_the_field() {
     let account = json!({ "id": "DE75512108001245126199" });
     let card = json!({ "number": "1234", "network": "VISA" });
     let mandate = json!({ "id": "MD-1" });
+    // (BR-DE-30 finds the creditor among the identifiers of the seller or the payee too.)
+    let (sepa, other) =
+        (json!({ "id": "DE98ZZZ09999999999", "scheme": "SEPA" }), json!({ "id": "1", "scheme": "0088" }));
+    let debit = json!([{ "code": "59", "mandate": { "id": "MD-1", "payer_account": "AT611904300234573201" } }]);
     let discount = |terms: &str| json!({ "payment_terms": terms });
     let file = json!({ "id": "A", "filename": "a.csv", "mime_code": "text/csv", "content": "ZGF0ZQo=" });
     for (change, expected) in [
@@ -1274,6 +1303,12 @@ fn what_xrechnung_requires_is_said_at_the_field() {
         (
             json!({ "payment_means": [{ "code": "59", "mandate": mandate }] }),
             vec!["payment_means[0].mandate.creditor_id", "payment_means[0].mandate.payer_account"],
+        ),
+        (json!({ "payment_means": debit, "seller": { "identifiers": [other, sepa] } }), vec![]),
+        (json!({ "payment_means": debit, "payee": { "name": "P", "identifier": sepa } }), vec![]),
+        (
+            json!({ "payment_means": debit, "seller": { "identifiers": [other] }, "buyer": { "identifiers": [sepa] } }),
+            vec!["payment_means[0].mandate.creditor_id"],
         ),
         // (Neither rule speaks of other ways to pay.)
         (json!({ "payment_means": [{ "code": "10" }] }), vec![]),
@@ -1329,6 +1364,7 @@ fn en16931_fields_land_where_ubl_has_them() {
     assert_eq!(paths(&credit), ["due_date"]);
     // The bank's identifier of who collects belongs to the payee, or to the seller where there is none.
     let mut debit = example("bis-intra-community");
+    let of_payee = debit.clone();
     let creditor =
         "<cac:PartyIdentification><cbc:ID schemeID=\"SEPA\">BE68ZZZ0123456789</cbc:ID></cac:PartyIdentification>";
     let written = |doc: &Value| prepare(doc).unwrap().xml.matches("schemeID=\"SEPA\"").count();
@@ -1343,6 +1379,27 @@ fn en16931_fields_land_where_ubl_has_them() {
     other["mandate"]["creditor_id"] = json!("BE68ZZZ9876543210");
     debit["payment_means"][1] = other;
     assert_eq!(paths(&debit), ["payment_means[1].mandate.creditor_id"], "UBL has it once");
+    // So where either has it among its own identifiers already; another one there contradicts the mandate's.
+    let own = |id: &str| {
+        let sepa = json!({ "id": id, "scheme": "SEPA" });
+        let (mut seller, mut payee) = (of_payee.clone(), of_payee.clone());
+        seller["seller"]["identifiers"] = json!([sepa]);
+        payee["payee"]["identifier"] = sepa;
+        [seller, payee]
+    };
+    for (doc, place) in own("BE68ZZZ0123456789").iter().zip(["0123456749</cbc:EndpointID>", "<cac:PayeeParty>"]) {
+        has(doc, &[&format!("{place}{creditor}")]);
+        assert_eq!(written(doc), 1);
+    }
+    // (Also where its scheme is misspelt, which BR-CL-10 says: UBL-SR-29 counts it all the same.)
+    let mut small = own("BE68ZZZ0123456789")[0].clone();
+    small["seller"]["identifiers"][0]["scheme"] = json!("sepa");
+    assert_eq!(written(&small), 0);
+    let path = "payment_means[0].mandate.creditor_id";
+    let message = format!("{path} is another one than the seller or the payee has as identifier: a document has one");
+    for doc in own("BE68ZZZ9876543210") {
+        assert_eq!(problems(&doc), [(path.to_string(), message.clone())]);
+    }
     // A document that the buyer has already, as Greece names its MARK number.
     let mut mark = example("bis-billing-3");
     mark["attachments"] = json!([{ "id": "400001234567890", "description": "##M.AR.K##" }]);
