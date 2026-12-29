@@ -155,7 +155,8 @@ What is new:
   receiver's or the tax authority's own reasons, and what helps: send it again, correct it under the same number, a credit note, or your
   service provider ([API.md](API.md#why-a-document-has-failed)). `document-show` prints it too.
 - **Sent again by its client.** `POST /v1/documents/{id}/retry` sends a document again that could not be delivered, or whose report could not, up
-  to five times an hour, with an entry in the audit log. In the sandbox a buyer `0235:1999999905` shows it.
+  to five times an hour and until it has gone out anew 20 times, with an entry in the audit log. Not where the tax authority has refused its
+  report: `409`, and `repair` says `operator`. In the sandbox a buyer `0235:1999999905` shows it.
 - **What was refused each time goes as a new message** when it is sent again, by the client or with `document-retry`: an access point that
   has refused a message with a signed error refuses its repeat for ever. After an attempt without an answer it stays the same message, so
   that nobody books it twice.
@@ -180,9 +181,13 @@ For clients:
   `AE`, `E` and the like was taken without a word.
 - A receiver whose entry on Peppol names no SMP that can be used is `422 receiver_unreachable`, and no longer `receiver_not_on_peppol`.
 
-For operators: until the next releases of the rules are in force (22 February and 8 March 2027), checking a submitted document by its
-official rules takes about twice the processor time, 1 to 3 ms more for an ordinary invoice. `?on=` and the warnings about the next release
-are not there where you have set `VALIDATOR_URL`.
+For operators:
+
+- Until the next releases of the rules are in force (22 February and 8 March 2027), checking a submitted document by its official rules
+  takes about twice the processor time, 1 to 3 ms more for an ordinary invoice. `?on=` and the warnings about the next release are not there
+  where you have set `VALIDATOR_URL`.
+- `document-retry --failed-since` leaves out a document whose report a tax authority has refused, and names it: another report would go out
+  with it. Look at the reason first, then run `document-retry <document-id>`.
 
 Known: the releases of the official rules that are in force from 22 February 2027 (BIS Billing 3.1.0, NLCIUS 2.0.3.14) refuse Greek VAT
 numbers with their prefix `EL`. CEN has mended that on 20 December 2026 (issue 532); the archives that this service carries follow when a
