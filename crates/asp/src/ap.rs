@@ -526,12 +526,13 @@ async fn on_mls(
                     Option<String>,
                     Option<String>,
                     i32,
+                    bool,
                 )> = sqlx::query_as(
                     "SELECT direction, CASE direction WHEN 'outbound' THEN sender ELSE receiver END, state, fta_state,
                             (mls_rejected OR report_stands) AND NOT undelivered,
                             mls_rejected, tdd_withdraw_mls_rejected, sbdh_instance_id, peer_ap,
                             tdd_instance_id, tdd_peer_ap,
-                            tdd_withdraw_instance_id, tdd_withdraw_peer_ap, tdd_report_no
+                            tdd_withdraw_instance_id, tdd_withdraw_peer_ap, tdd_report_no, receipt IS NOT NULL
                        FROM documents WHERE id = $1 FOR UPDATE",
                 )
                 .bind(id)
@@ -553,6 +554,7 @@ async fn on_mls(
                     tdd_withdraw_instance_id,
                     tdd_withdraw_peer_ap,
                     tdd_report_no,
+                    signed_for,
                 )) = doc_row
                 else {
                     crate::peppol_reporting::record_rx_in(&mut tx, msg.peer, h, &st.cfg.country).await.map_err(db)?;
@@ -652,7 +654,10 @@ async fn on_mls(
                         if !accepted {
                             failure::keep_refusal_in(&mut tx, st, id, &m).await.map_err(db)?;
                         }
-                        pipeline::transition_in_by(&mut tx, st, id, state, None, Some(&detail), By::Receiver)
+                        // (Of an access point that the receiver has left, when the next one has signed for it: `levels`
+                        // would take the time for the next one's.)
+                        let by = if confirms_earlier && signed_for { By::Service } else { By::Receiver };
+                        pipeline::transition_in_by(&mut tx, st, id, state, None, Some(&detail), by)
                             .await
                             .map_err(db)?;
                         // (`rejected`: another document has taken its place since it was cancelled or refused.)
@@ -763,7 +768,8 @@ async fn on_mls(
                         // (A document from before migration 0030 has no attempts.)
                         let answer = pipeline::settled_in(&mut tx, id).await.map_err(db)?;
                         let present = attempt_row.as_ref().is_none_or(|a| a.1 != "W" && a.4 == tdd_report_no);
-                        if present && !accepted {
+                        // (Of several refusals the first one is relevant: guideline on MLS 1.0.0, 6.3.2.)
+                        if present && !accepted && prior_attempt_mls.is_none() && cur_fta != "rejected" {
                             let failure = Failure::report_refused(&reporter).because(failure::said(&m));
                             failure::keep_of_report_in(&mut tx, st, id, &failure).await.map_err(db)?;
                         }

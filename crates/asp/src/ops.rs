@@ -834,7 +834,8 @@ async fn show(st: &AppState, id: Uuid) -> Result<Value, String> {
         shown.retain(|k, _| !["seller_name", "buyer_name", "currency", "amount_due", "due_date"].contains(&k.as_str()));
     }
     shown["client"] = json!({ "id": client, "name": name });
-    // `answer`: what its receiver, or corner 5, said of it in a status message.
+    // `answer`: what its receiver, or corner 5, said of it in a status message. `refused`: nobody has kept by which
+    // access point, so by the one that was asked last, and not by one that the receiver has left.
     let mut messages: Vec<Value> = sqlx::query_scalar(concat!(
         "SELECT to_jsonb(t) FROM (
            SELECT m.message, m.transmission, coalesce(a.peer_ap, m.peer_ap) AS access_point, m.sbdh_id, coalesce(a.as4_message_id, m.as4_id) AS as4_id, ",
@@ -842,7 +843,7 @@ async fn show(st: &AppState, id: Uuid) -> Result<Value, String> {
         " AS sent, ",
         utc!("coalesce(a.accepted_at, m.received)"),
         " AS receipt, ",
-        utc!("r.refused_at"),
+        utc!("CASE WHEN row_number() OVER (PARTITION BY m.transmission ORDER BY m.n DESC, m.at DESC NULLS LAST) = 1 THEN r.refused_at END"),
         " AS refused, m.answer, ",
         utc!("m.answered"),
         " AS answered

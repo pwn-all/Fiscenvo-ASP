@@ -400,6 +400,13 @@ impl World {
             .await
     }
 
+    /// `service-report` of the month in which the documents were stored.
+    async fn service_report(&self) -> Value {
+        let month = "SELECT to_char(min(created_at) AT TIME ZONE 'UTC', 'YYYY-MM') FROM documents";
+        let month: String = sqlx::query_scalar(month).fetch_one(&self.env.st.db).await.unwrap();
+        fiscenvo_asp::levels::measure(&self.env.st.db, &month).await.unwrap().json()
+    }
+
     async fn events(&self, id: &str) -> String {
         self.env.doc(&self.key, id).await["events"].to_string()
     }
@@ -1476,6 +1483,10 @@ async fn a_late_refusal_counts_when_the_repeat_never_got_there() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             w.say(&first, &w.env.c5, Code::Rejected).await;
+            // (And once more, in other words, which count as little as any after the first.)
+            let (h, mls) = mls_message("000773", &first, Code::Rejected);
+            let mls = mls.replace("The document failed validation", "Rejected");
+            assert_eq!(w.env.as4_send(&w.env.c5.creds, &h, &mls, &new_message_id()).await.0, 200);
             w.env.c5.delay_ms.store(0, Relaxed);
             worker.await.unwrap();
         } else {
@@ -1483,7 +1494,9 @@ async fn a_late_refusal_counts_when_the_repeat_never_got_there() {
             w.say(&first, &w.env.c5, Code::Rejected).await;
         }
         w.env.c5.refuse.store(false, Relaxed);
-        assert_eq!(w.env.doc(&w.key, &id).await["fta_state"], "rejected");
+        let d = w.env.doc(&w.key, &id).await;
+        assert_eq!(d["fta_state"], "rejected");
+        assert_eq!(d["failure"]["reasons"][0]["text"], "The document failed validation", "{n}");
         w.has_evidence(&id, "tdd", &first).await;
         w.verdict(Some(Code::Accepted));
         w.retry(&id).await.unwrap();
@@ -1685,10 +1698,19 @@ async fn a_refusal_after_a_document_was_given_up_is_told() {
     {
         let id = w.given_up(country, 1, reported).await;
         w.reaches(&id, "failed", fta).await;
+        w.sql("UPDATE documents SET as4_timestamp = as4_timestamp - interval '3 days' WHERE id = $1", &id).await;
         for _ in 0..2 {
             w.receiver_says(&id, Code::Rejected).await;
             assert_eq!(w.events(&id).await.matches("MLS RE").count(), 1, "{country}");
         }
+        // That status message has come, and three days late.
+        let month = w.service_report().await;
+        let levels = month["levels"].as_array().unwrap();
+        let answers = levels.iter().find(|l| l["level"] == "mls-received").unwrap();
+        let late = answers["breaches"].as_array().unwrap().iter().find(|b| b["document_id"] == id.as_str());
+        let late = late.unwrap_or_else(|| panic!("{country}: {month:#}"));
+        assert!(late["seconds"].as_f64().unwrap() > 250_000.0 && late["access_point"] == "POP000333", "{late}");
+        assert_eq!(month["documents_not_measured"], 0, "{month:#}");
         let failure = &w.env.doc(&w.key, &id).await["failure"];
         assert_eq!(
             (&failure["code"], &failure["repair"]),
@@ -2176,6 +2198,30 @@ async fn a_report_that_may_be_there_is_for_the_operator() {
     assert_eq!(w.reported(&id).await.0, "S");
 }
 
+/// "It's always the first received valid MLS message that is relevant" (guideline on MLS 1.0.0, 6.3.2): the client
+/// reads what corner 5 has said first of the attempt that counts, whatever it says later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_report_keeps_the_reasons_that_came_first() {
+    let w = need_db!(world("und_first_word").await);
+    w.verdict(None);
+    let id = w.accepted(&document("AE", 1)).await;
+    w.reaches(&id, "sent", "reported").await;
+    let first = w.instance(&id, "tdd_instance_id").await;
+    w.retry_unanswered(&id).await.unwrap();
+    w.reaches(&id, "sent", "reported").await;
+    let second = w.instance(&id, "tdd_instance_id").await;
+    let counts = "the seller is unknown";
+    for (report, why) in [(&second, counts), (&second, "its repeat says something else"), (&first, "so does the first")]
+    {
+        let (h, mls) = mls_message("000773", report, Code::Rejected);
+        let mls = mls.replace("The document failed validation", why);
+        assert_eq!(w.env.as4_send(&w.env.c5.creds, &h, &mls, &new_message_id()).await.0, 200);
+        let failure = &w.env.doc(&w.key, &id).await["failure"];
+        let (code, said) = (&failure["code"], &failure["reasons"][0]["text"]);
+        assert_eq!((code, said), (&json!("report_refused"), &json!(counts)), "{why}");
+    }
+}
+
 /// Whatever goes out anew stays in the evidence, so a client can do that so often and no more, however it is spread
 /// over the document, its reports and their withdrawals.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2335,7 +2381,8 @@ async fn the_access_point_that_a_receiver_has_left_may_have_the_document() {
         assert_eq!(earlier.as_array().map(Vec::len), Some(1), "{then}: {earlier}");
         // Without a receipt from the next one, the one that has confirmed it is the one that counts.
         assert_eq!(earlier[0]["peer_ap"], if there { "POP000333" } else { "POP000444" }, "{then}");
-        assert_eq!(earlier[0]["confirmed_at"].is_string(), there && code == Code::Accepted, "{then}: {earlier}");
+        let from_the_first = code == Code::Accepted;
+        assert_eq!(earlier[0]["confirmed_at"].is_string(), there && from_the_first, "{then}: {earlier}");
         if code == Code::Rejected {
             assert_eq!(w.env.doc(&w.key, &id).await["state"], "sent", "{then}");
             w.answer(&id, "sbdh_instance_id", &next, Code::Accepted).await;
@@ -2351,8 +2398,46 @@ async fn the_access_point_that_a_receiver_has_left_may_have_the_document() {
         // Each access point that has the document counts once in Peppol's statistics.
         let has = i64::from(there);
         let after = (received("POP000333").await, received("POP000444").await, got());
-        assert_eq!(after, (before.0 + i64::from(code == Code::Accepted), before.1 + has, before.2 + has), "{then}");
+        assert_eq!(after, (before.0 + i64::from(from_the_first), before.1 + has, before.2 + has), "{then}");
         assert_eq!(w.arrived(&id).await, 1, "{then}");
+        // In the month's report the document is the next one's, once that has signed for it. When the first one has
+        // answered is no time of the next one's.
+        let timed = w.instance(&id, "concat(mls_received_at)").await;
+        assert_eq!(timed.is_empty(), there && from_the_first, "{then}: {timed}");
+    }
+    assert_eq!(w.service_report().await["documents_not_measured"], 2);
+}
+
+/// `document-show`: nobody has kept which access point has refused a message, but it was asked last. The one that the
+/// receiver has left had not answered, or refused it for a reason that passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_is_shown_with_the_access_point_that_was_asked_last() {
+    let schema = "und_who_refused";
+    let w = need_db!(world_with(schema, |c| c.http_timeout = Duration::from_millis(900)).await);
+    let (next, moved) = w.moved(schema).await;
+    for (n, answers) in [(1, false), (2, true)] {
+        let id = w.accepted(&document("SK", n)).await;
+        w.c3.delay_ms.store(if answers { 0 } else { 1300 }, Relaxed);
+        w.c3.cannot_decrypt.store(answers, Relaxed);
+        w.attempt(&w.env.st, &id).await;
+        next.refuse.store(true, Relaxed);
+        w.attempt(&moved, &id).await;
+        next.refuse.store(false, Relaxed);
+        assert_eq!(w.env.doc(&w.key, &id).await["failure"]["code"], "refused_by_access_point");
+        if answers {
+            // Refused each time that it went out: it goes to the next one as another message.
+            assert_eq!(w.send_again(&id).await.0, 202);
+            w.attempt(&moved, &id).await;
+        }
+        let shown = fiscenvo_asp::ops::cli(&w.env.st, "document-show", &[id, "--json".into()], "operator").await;
+        let shown: Value = serde_json::from_str(&shown.unwrap()).unwrap();
+        let of = |name: &str| -> Vec<(String, bool)> {
+            let these = shown["messages"].as_array().unwrap().iter().filter(|m| m["message"] == name);
+            these.map(|m| (m["access_point"].as_str().unwrap().into(), m["refused"].is_string())).collect()
+        };
+        let (left, next) = (("POP000333".to_string(), false), "POP000444".to_string());
+        let earlier = if answers { vec![left, (next.clone(), true)] } else { vec![left] };
+        assert_eq!((of("earlier document"), of("document")), (earlier, vec![(next, !answers)]), "{shown:#}");
     }
 }
 

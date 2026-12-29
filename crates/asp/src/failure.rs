@@ -166,11 +166,13 @@ pub(crate) async fn keep_in(conn: &mut Conn, st: &AppState, id: Uuid, failure: &
         .map(|_| ())
 }
 
-/// The receiver's status message refuses the document. One that had been given up is refused from now on, and one that
-/// was cancelled stays so.
+/// The receiver's status message refuses the document. One that had been given up is refused from now on (with the
+/// time: else `levels::answered_sometime` takes it for one that an older node has seen), and one that was cancelled
+/// stays so.
 pub(crate) async fn keep_refusal_in(conn: &mut Conn, st: &AppState, id: Uuid, m: &Mls) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE documents SET failure = $2, undelivered = undelivered AND state <> 'failed'
+        "UPDATE documents SET failure = $2, undelivered = undelivered AND state <> 'failed',
+                mls_received_at = coalesce(mls_received_at, now())
           WHERE id = $1 AND state NOT IN ('delivered', 'rejected')
             AND (undelivered OR NOT (mls_rejected OR report_stands))",
     )
