@@ -370,6 +370,8 @@ pub fn ubl(doc: &Document, c: &Computed, uuid: Option<&str>, limit: usize) -> Re
         return Err(w.out.len());
     }
     let creditor_id = doc.payment_means.iter().find_map(|m| m.mandate.as_ref()?.creditor_id.as_ref());
+    // (Not a second time where the seller or the payee has one of its own: UBL-SR-29.)
+    let creditor_id = creditor_id.filter(|_| en16931::own_creditor(doc).is_none());
     party(&mut w, "cac:AccountingSupplierParty", &doc.seller, creditor_id.filter(|_| doc.payee.is_none()));
     party(&mut w, "cac:AccountingCustomerParty", &doc.buyer, None);
     if let Some(p) = &doc.payee {

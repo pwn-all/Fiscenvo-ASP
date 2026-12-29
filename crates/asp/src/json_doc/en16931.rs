@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::Problem;
-use super::model::{Category, Document, Kind, Line, Text, Vat};
+use super::model::{Category, Document, Identifier, Kind, Line, Text, Vat};
 
 /// The VAT of every line and of every allowance and charge of the document, with the list it is in and its place there.
 fn vats(doc: &Document) -> impl Iterator<Item = (&'static str, usize, &Vat)> {
@@ -107,11 +107,14 @@ const OWN_REASONS: [(Category, &str, &str); 4] = [
     (Category::O, "VATEX-EU-O", "Not subject to VAT"),
 ];
 
-/// What the VATEX list has of a country's own for K and G, by the titles of the articles: a supply to another member
-/// state, and exports with what the Spanish acts (VAT, IGIC, IPSI) put on a level with them. France has none.
-const OWN_ABROAD: [(Category, &[&str]); 2] = [
+/// What the VATEX list of November 2026 has of a country's own for them, by its texts and the titles of the articles:
+/// France's reverse charge, and of Spain a supply to another member state, exports with what its acts (VAT, IGIC, IPSI)
+/// put on a level with them, and what is not subject to VAT.
+const OWN_ABROAD: [(Category, &[&str]); 4] = [
+    (Category::AE, &["VATEX-FR-AE"]),
     (Category::K, &["VATEX-ES-IVA25"]),
     (Category::G, &["VATEX-ES-IVA21", "VATEX-ES-IVA22", "VATEX-ES-IGIC11", "VATEX-ES-IGIC12", "VATEX-ES-IPSI8"]),
+    (Category::O, &["VATEX-ES-N1", "VATEX-ES-N2"]),
 ];
 
 /// The reasons that belong into the VAT breakdown, by category.
@@ -139,6 +142,14 @@ pub fn given(vat: &Vat) -> Option<Reason<'_>> {
     (reason != (None, None)).then_some(reason)
 }
 
+/// The creditor of a direct debit (BT-90) that the seller or the payee has as an identifier of its own (the scheme in
+/// any case, as UBL-SR-29 counts them).
+pub fn own_creditor(doc: &Document) -> Option<&Text> {
+    let payee = doc.payee.as_ref().and_then(|p| p.identifier.as_ref());
+    let sepa = |i: &&Identifier| i.scheme.as_ref().is_some_and(|s| s.as_str().eq_ignore_ascii_case("SEPA"));
+    doc.seller.identifiers.iter().chain(payee).find(sepa).map(|i| &i.id)
+}
+
 /// The codes of UNCL 1001 for what the buyer issues instead of the seller (the EU's code lists for EN 16931, v18).
 const SELF_BILLED: [&str; 8] = ["261", "389", "471", "473", "500", "501", "502", "527"];
 
@@ -162,11 +173,15 @@ pub fn check(doc: &Document, p: &mut Vec<Problem>) {
     // Written once, with whoever is paid (BT-90): another one would be lost.
     let mandates = doc.payment_means.iter().map(|m| m.mandate.as_ref());
     let mut creditors = mandates.enumerate().filter_map(|(i, m)| Some((i, m?.creditor_id.as_ref()?)));
-    if let Some((_, first)) = creditors.next()
+    let (first, whose) = match own_creditor(doc) {
+        Some(own) => (Some(own), "the seller or the payee has as identifier"),
+        None => (creditors.next().map(|(_, id)| id), "the first"),
+    };
+    if let Some(first) = first
         && let Some((i, _)) = creditors.find(|(_, other)| *other != first)
     {
         let path = format!("payment_means[{i}].mandate.creditor_id");
-        p.push(Problem::new(&path, "json-schema", "is another one than the first: a document has one"));
+        p.push(Problem::new(&path, "json-schema", format!("is another one than {whose}: a document has one")));
     }
     if doc.tax_representative.as_ref().is_some_and(|r| r.vat_id.is_none() && r.trn.is_none()) {
         p.push(Problem::new("tax_representative.vat_id", "json-schema", "is required"));
@@ -215,12 +230,9 @@ pub fn check(doc: &Document, p: &mut Vec<Problem>) {
             say(field(reason.0.is_some()), message);
             continue;
         }
-        // (A country may have a code of its own for AE and O, as France for the reverse charge. BR-IC-10 and BR-G-10
-        // want one that says K or G; what is published of them looks for any.)
-        let abroad = OWN_ABROAD.iter().find(|(of, _)| *of == category);
-        let code = reason.0.map(str::to_ascii_uppercase).filter(|code| {
-            code.starts_with("VATEX-EU-") || abroad.is_some_and(|(_, codes)| !codes.contains(&code.as_str()))
-        });
+        // (BR-AE-10, BR-IC-10, BR-G-10 and BR-O-10 want one that says so; what is published of them looks for any.)
+        let abroad = |code: &str| OWN_ABROAD.iter().any(|(of, codes)| *of == category && codes.contains(&code));
+        let code = reason.0.map(str::to_ascii_uppercase).filter(|code| !abroad(code));
         let another = |code| OWN_REASONS.iter().find(|(of, own, _)| (*of == category) != (*own == code));
         if let Some((of, own, _)) = code.as_deref().and_then(another) {
             let (category, of) = (category.code(), of.code());
@@ -289,6 +301,7 @@ fn xrechnung(doc: &Document, p: &mut Vec<Problem>) {
         say(a.postal_code.is_none(), &format!("{at}.postal_code"), &required(postal_code));
     }
     say(doc.payment_means.is_empty(), "payment_means", "is required by xrechnung (BR-DE-1)");
+    let no_creditor = own_creditor(doc).is_none();
     for (i, m) in doc.payment_means.iter().enumerate() {
         let at = |field: &str| format!("payment_means[{i}].{field}");
         let code = m.code.as_str();
@@ -306,7 +319,8 @@ fn xrechnung(doc: &Document, p: &mut Vec<Problem>) {
             say((group == only) != given, &at(group), &format!("{what} with code {code} (xrechnung BR-DE-{rule})"));
         }
         if let Some(d) = &m.mandate {
-            say(d.creditor_id.is_none(), &at("mandate.creditor_id"), "is required by xrechnung (BR-DE-30)");
+            let creditor = "is required by xrechnung (BR-DE-30)";
+            say(no_creditor && d.creditor_id.is_none(), &at("mandate.creditor_id"), creditor);
             say(d.payer_account.is_none(), &at("mandate.payer_account"), "is required by xrechnung (BR-DE-31)");
         }
     }
