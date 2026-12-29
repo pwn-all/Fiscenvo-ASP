@@ -664,6 +664,19 @@ async fn real_answers_and_webhooks_match_the_document() {
     }
     let (code, d) = a.call(&env, M::GET, &late, Some(&sk), Body::None).await;
     assert_eq!((code, d["delay"]["next_attempt_at"].is_string()), (200, true), "{d}");
+    // One that has failed says why, its event too, and is sent again.
+    let refused = invoice_between(9, "1001234567", "1999999905");
+    let (code, d) = a.call(&env, M::POST, "/v1/documents", Some(&sk), xml(refused)).await;
+    assert_eq!((code, &d["failure"]), (202, &json!(null)), "{d}");
+    let refused = format!("/v1/documents/{}", d["id"].as_str().unwrap());
+    env.until("refused", async || env.get(&sk, &refused).await.1["state"] == "failed").await;
+    let (code, d) = a.call(&env, M::GET, &refused, Some(&sk), Body::None).await;
+    assert_eq!((code, &d["failure"]["repair"]), (200, &json!("retry")), "{d}");
+    assert_eq!(a.call(&env, M::GET, "/v1/documents?state=failed", Some(&sk), Body::None).await.0, 200);
+    let retry = format!("{refused}/retry");
+    let (code, d) = a.call(&env, M::POST, &retry, Some(&sk), Body::None).await;
+    assert_eq!((code, &d["state"], &d["failure"]), (202, &json!("validated"), &json!(null)), "{d}");
+    assert_eq!(a.call(&env, M::POST, &retry, Some(&sk), Body::None).await.0, 409);
 
     // Every webhook delivered, then removed; a registered participant deregistered.
     env.until("webhooks delivered", async || {
@@ -688,6 +701,7 @@ async fn real_answers_and_webhooks_match_the_document() {
     let mut types = BTreeSet::new();
     let event = |body: &[u8]| serde_json::from_slice::<Value>(body).unwrap()["data"]["event"].clone();
     assert!(deliveries.iter().any(|(_, body)| event(body) == "delayed"), "the event of the delayed document");
+    assert!(deliveries.iter().any(|(_, body)| event(body) == "failed"), "the event of the one that has failed");
     for (signature, body) in &deliveries {
         let body: Value = serde_json::from_slice(body).unwrap();
         let kind = body["type"].as_str().unwrap().to_string();

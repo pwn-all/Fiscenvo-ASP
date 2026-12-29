@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::*;
 use fiscenvo_asp::config::Directory;
-use fiscenvo_asp::sandbox::{ANSWERS_LATE, FTA_REJECTS, RECEIVER_REJECTS, REFUSED, UNREACHABLE};
+use fiscenvo_asp::sandbox::{ANSWERS_LATE, FTA_REJECTS, RECEIVER_REJECTS, REFUSED, REFUSED_AT_FIRST, UNREACHABLE};
 use fiscenvo_asp::{jobs, net, transport};
 use peppol::sbdh::Id;
 use peppol::testpki::self_signed;
@@ -232,6 +232,14 @@ async fn test_triggers_force_a_delivery_failure_a_rejection_and_an_fta_refusal()
     let c = env.doc(&key, &fta).await;
     assert_eq!(c["status"], "failed", "an FTA refusal needs the client's attention: {c}");
     assert!(detail(&c, "fta_rejected").contains("MLS RE"), "{c}");
+    for (d, code, repair) in [(&b, "refused_by_receiver", "credit_note"), (&c, "report_refused", "operator")] {
+        let failure = &d["failure"];
+        assert_eq!((&failure["code"], &failure["repair"]), (&json!(code), &json!(repair)), "{failure}");
+        assert_eq!(
+            (&failure["reasons"][0]["code"], failure["reasons"][0]["location"].is_string()),
+            (&json!("BV"), true)
+        );
+    }
 
     // Inbound: from the FTA trigger, the report is refused; an invalid document is rejected (MLS RE, TDD type F).
     let (code, i) = simulate_inbound(&env, &key, &inbound_from(4, FTA_REJECTS)).await;
@@ -280,6 +288,29 @@ async fn a_test_trigger_delays_a_document_until_its_second_attempt() {
     let ev: Vec<String> = events(&env, &key, &id).await.into_iter().filter(|e| !e.starts_with("fta_")).collect();
     assert_eq!(ev, ["received", "validated", "delayed", "sent", "delivered"].map(String::from));
     assert!(env.doc(&key, &id).await["delay"].is_null(), "it is over");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+/// As in production the client reads that a retry helps, and has the document sent again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_test_trigger_refuses_a_document_until_its_client_sends_it_again() {
+    let (env, hits, _) = need_db!(trapped("sb_retry").await);
+    let (_, pkey) = env.partner("Desert ERP", false).await;
+    let (_, key) = env.sandbox_client(&pkey, "Falcon Trading (test)").await;
+    let id = submit_ok(&env, &key, &invoice_to(1, REFUSED_AT_FIRST)).await;
+    env.until("failed", async || env.doc(&key, &id).await["state"] == "failed").await;
+    let failure = &env.doc(&key, &id).await["failure"];
+    assert_eq!(
+        (&failure["code"], &failure["repair"]),
+        (&json!("refused_by_access_point"), &json!("retry")),
+        "{failure}"
+    );
+    assert_eq!(failure["reasons"][0]["code"], "EBMS:0004", "{failure}");
+    let retry = async || env.call(&key, reqwest::Method::POST, &format!("/v1/documents/{id}/retry"), None).await;
+    let (code, d) = retry().await;
+    assert_eq!((code, &d["state"], &d["failure"]), (202, &json!("validated"), &Value::Null), "{d}");
+    env.until("delivered", async || env.doc(&key, &id).await["state"] == "delivered").await;
+    assert_eq!(retry().await.0, 409);
     assert_eq!(hits.load(Ordering::SeqCst), 0);
 }
 

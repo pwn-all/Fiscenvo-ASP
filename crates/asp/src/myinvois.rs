@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use crate::blob::{unless_large, whole};
 use crate::cache::Entry;
+use crate::failure::{self, Failure};
 use crate::jobs::{Job, Outcome, db, fence, fence_done};
 use crate::pipeline::{self, Conn, transition_in};
 use crate::ubl::{Violation, fatal};
@@ -600,6 +601,7 @@ async fn poll(client: &Client<'_>, job: &Job, row: &Row) -> Result<Outcome, Trou
                 .execute(&mut *tx)
                 .await?;
             let note = "cancelled at MyInvois before it was sent";
+            failure::keep_in(&mut tx, st, id, &Failure::cancelled_at_the_authority()).await?;
             transition_in(&mut tx, st, id, Some("failed"), None, Some(note)).await?;
             tx.commit().await?;
             st.wake.notify_one();
@@ -794,7 +796,7 @@ pub async fn request_cancel(
 
 /// The job's attempts ran out: a cancellation can be asked for again, and until MyInvois has said whether it is cancelled a
 /// document that was not sent yet waits (`jobs::record_dispatch`); one that was not validated has failed.
-pub async fn give_up(conn: &mut Conn, st: &AppState, id: Uuid, msg: &str) -> Result<(), sqlx::Error> {
+pub async fn give_up(conn: &mut Conn, st: &AppState, id: Uuid, msg: &str, failure: Failure) -> Result<(), sqlx::Error> {
     let cancelling: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM clearances WHERE document_id = $1 AND state = 'valid')")
             .bind(id)
@@ -804,6 +806,7 @@ pub async fn give_up(conn: &mut Conn, st: &AppState, id: Uuid, msg: &str) -> Res
         let note = format!("MyInvois has not said whether it is cancelled ({msg}): request the cancellation again");
         transition_in(conn, st, id, None, None, Some(&note)).await
     } else {
+        failure::keep_in(conn, st, id, &failure.of_clearance()).await?;
         transition_in(conn, st, id, Some("failed"), None, Some(msg)).await
     }
 }

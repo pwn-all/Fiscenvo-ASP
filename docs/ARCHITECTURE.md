@@ -160,7 +160,8 @@ It implements no cryptographic primitive and no certificate arithmetic; those co
   fetched only for certificates that already chained to a Peppol CA, through the SSRF-safe client, with size
   (64 KiB, 20 MiB) and time limits.
 * **Who may say what.** An MLS changes a document only when it comes from the access point the transmission went
-  to (recorded before sending), and a verdict on a report only from the corner 5 configured for its country. A client's
+  to (recorded before sending), and a verdict on a report only from the corner 5 configured for its country. One that an
+  earlier transmission went to may only confirm it (`jobs::confirmed_earlier_in`). A client's
   participant is usable only after the operator verified the client owns the identifier (in the UAE the TIN); only registered
   participants send and receive (one that its country's SMP publishes receives from the verification on).
 * **Nothing half-done.** A submission or an inbound document is stored with its events, webhooks, duplicate marker
@@ -175,7 +176,8 @@ It implements no cryptographic primitive and no certificate arithmetic; those co
   answer, and as final when the receiver had refused it with a signed error (docs/REAL-WORLD-ERRORS.md). Such a
   refusal is recorded when it arrives, by message (`peer_refusals`: the document or report and what was sent,
   as the MessageId is made), so it holds across the job's failures, the operator's retries and the job history's
-  retention, and for each of the two monthly reports apart.
+  retention, and for each of the two monthly reports apart. What was refused each time that it went out is not there:
+  sent again by hand it is another message (["Exactly once"](#work-queue)).
 * **Consistency.** ebMS `originalSender`/`finalRecipient`, Service and Action must equal the SBDH, and the SBDH
   sender, receiver, document type and process must equal the invoice's (otherwise it is rejected: MLS `RE`, in the UAE also
   a TDD of type `F`); duplicates are detected per sending access point and ebMS MessageId (with a digest of the envelope's
@@ -440,6 +442,12 @@ receiving AP) | `failed` (permanent AS4 error, MLS RE, or retries exhausted). Ou
 the number of one that the receiver refused, which then becomes `rejected`. A document that a tax authority hears of at once
 (`Authority::withdraws_refused`) is refused with the request when the network says that its receiver is not there: later its number
 would be taken and its report out (`pipeline::not_on_peppol`; no answer within 5 s is no such word).
+
+Whatever makes a document or its report fail keeps the reason with it for the client (`asp::failure`; `failure` and
+`fta_failure`, sealed): a code, a sentence and the other side's own words. What helps is not kept: it depends on what has
+become of the document since, and is worked out when somebody asks. The events say more, addresses and errors of this
+service among it.
+
 Report-only receivers (the three UAE DCTCE SA 1.0.5 §13.4 predefined endpoints:
 `0235:9900000097` deemed supply, `0235:9900000098` buyer not subject to UAE e-invoicing, `0235:9900000099`
 non-Peppol exports) stay `validated` and report to corner 5 with `TDT-011=INP`. So do Oman's five (`0248:997770000095` to
@@ -471,12 +479,13 @@ client (`pipeline::cancel`). A report that never went out or that C5 refused is 
 a new `S` (`tdd_kind`); so does one that its receiver confirms after all. Its first report counts again as long as no withdrawal of
 it has gone out (`pipeline::keep_report_in`; `tdd_attempts` knows). Each `S` after a withdrawal begins another report of the
 document (`tdd_report_no`): what corner 5 says about the one before has no bearing on it, and it begins only when the job of the
-withdrawal is over. When C5
+withdrawal is over. The UAE's report names the transmission of its document (SA 1.0.5 §2.2, `pxs:TransportHeaderID`): where the
+next one will be another message, its first report is not kept, but taken back and made anew. When C5
 rejects a TDD (`fta_state=rejected`), `fiscenvo-asp document-retry` queues a Resubmit TDD (`TDT-006=R`) with a fresh
 SBDH `InstanceIdentifier` and a distinct transmission key; one that C5 never answers it sends again as what it was
-(§3.2.2, §7.2.2). One answer counts for all attempts at a report (`pipeline::answer_in`): that C5 has one of them, or else that it
-refuses the last that it may have; a repeat that its access point refused each time is not there. Of a withdrawal, a refusal of an
-earlier attempt never counts.
+(§3.2.2, §7.2.2). One answer counts for all attempts at a report (`pipeline::answer_in`): that C5 has one of them (of several, one
+that has a receipt to show), or else that it refuses the last that it may have; a repeat that its access point refused each time is
+not there. Of a withdrawal, a refusal of an earlier attempt never counts.
 
 Oman and Slovakia (`asp::corner5`) use the same jobs, columns and states with a report of their own and these differences:
 what is exempt (`Authority::exempt`), the code that takes a report back (`D`), and what a refusal by C3 means. In Oman the report is
@@ -698,6 +707,14 @@ idempotent so that the outcome is exactly once:
   instance id) is stored before the first attempt: a retry is the same message again, which the receiver drops
   as a duplicate and receipts again (ebMS3 duplicate elimination). Our receiver recognises a retry by its envelope,
   not by its signature digests, which change every time a message is signed and encrypted again;
+* what an access point has refused with a signed error it may remember by its MessageId, and then refuses each repeat.
+  How often a document, a report or its withdrawal went out is counted before it goes, and each signed refusal takes one
+  off, as does an attempt that found no connection (`documents.send_unanswered`, `tdd_attempts.unanswered`): at none it is
+  nowhere, and what was refused goes as another message when it is wanted again: a document at a retry by hand
+  (`documents.send_no`), a report and a withdrawal also when the document arrives or is cancelled after all
+  (`pipeline::refused_each_time_in`, the next attempt). After one attempt without an answer it stays the same;
+* where a document went before is kept (`earlier_transmissions`): it was refused there, or the receiver has left that
+  access point while our receipt was lost. When that one confirms it, its transmission counts, and no other goes out;
 * a document's Tax Data Document is built and stored once (a second worker that loses the race uses the stored
   one), so corner 5 always gets the same report under the same MessageId;
 * MLS messages have stable ids per document and status, and the same content on every attempt (issued when the
@@ -880,9 +897,9 @@ The service assumes every dependency fails, and each failure has one tested beha
 ## Data at rest
 
 Document payloads, what lists show of them (names, amount, due date: `documents.overview`), Tax Data Documents, what
-MyInvois gets, AS4 receipts (ours and corner 5's), validation errors, event details, the records of end users, a partner's
-evidence, webhook payloads and webhook secrets are sealed with XChaCha20-Poly1305 under `ARCHIVE_KEYS`; the row id and
-column are authenticated, so a ciphertext cannot be moved to another row. Identifiers, states and dates stay in clear for
+MyInvois gets, AS4 receipts (ours and corner 5's), validation errors, why a document has failed, event details, the records
+of end users, a partner's evidence, webhook payloads and webhook secrets are sealed with XChaCha20-Poly1305 under
+`ARCHIVE_KEYS`; the row id and column are authenticated, so a ciphertext cannot be moved to another row. Identifiers, states and dates stay in clear for
 queries. API keys are stored as HMAC-SHA256 with a pepper. Retention is `RETENTION_YEARS` (default 7; with `pint-ae` at
 least 7, per UAE PASR Annexure Item 5).
 

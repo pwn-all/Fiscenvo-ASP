@@ -16,7 +16,7 @@ with ApiClient(Configuration(host="http://127.0.0.1:8080", access_token="fasp_te
     assert invoice
     invoice.lines = [line]
     sent = documents.submit_document_with_json(invoice, idempotency_key="1")
-    assert (sent.status, sent.fta_state) == ("submitted", "pending"), sent
+    assert (sent.status, sent.fta_state, sent.failure) == ("submitted", "pending", None), sent
     documents.submit_document_with_xml("<Invoice/>")
     # The generated client reads JSON; other answers come as they are.
     xml = documents.get_document_xml_without_preload_content(sent.id)

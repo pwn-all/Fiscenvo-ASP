@@ -54,7 +54,7 @@ info:
     | `invalid_document` | 422 | A JSON document that cannot become UBL, or a simulated inbound document that cannot be read. Nothing was stored. |
     | `receiver_not_on_peppol` | 422 | A document of a UAE or Omani seller to somebody who cannot get it over Peppol. Nothing was stored or reported, and no number taken. |
     | `receiver_unreachable` | 422 | The same, but the receiver is registered for it, and that entry cannot be used. The receiver's provider has to mend it; submit the document again then. |
-    | `rate_limited` | 429 | Over the key's per-minute limit, or too many requests in progress. |
+    | `rate_limited` | 429 | Over the key's per-minute limit, too many requests in progress, or a document sent again too often. |
     | `quota_exceeded` | 429 | A sandbox company stored its daily number of documents. |
     | `internal` | 500 | An unexpected failure. Quote `X-Request-Id`. |
     | `lookup_failed` | 502 | The Peppol SML, a receiver's SMP or a revocation service did not answer. |
@@ -71,6 +71,8 @@ info:
       `PARTNER_RATE_LIMIT_PER_MINUTE` for partner keys (default 300). Over it: `429 rate_limited`, without
       `Retry-After`; wait and retry.
     * Requests of one company (or one partner) in progress at once: `CLIENT_MAX_CONCURRENT` (default 32); more get
+      `429 rate_limited`.
+    * One document is sent again (`POST /v1/documents/{id}/retry`) at most 5 times within an hour; more get
       `429 rate_limited`.
     * A sandbox company stores at most `SANDBOX_DAILY_DOCUMENTS` documents in any 24 hours (default 1000; `429
       quota_exceeded`).
@@ -89,8 +91,8 @@ info:
     same key with another body or other query parameters is `409`. (The simulated inbound call answers `200` to every
     repeat.)
     Repeat a request after a timeout, a broken connection, a `408`, a `503` or a `502`/`504` from a load balancer with
-    the same key and body. Other `4xx` answers are final, but for `429` and the `409` of a correction or a cancellation that
-    comes too early (its message says what it waits for).
+    the same key and body. Other `4xx` answers are final, but for `429` and the `409` of a correction, a cancellation or a
+    retry that comes too early (its message says what it waits for).
 
     ## Pages
 
@@ -377,6 +379,7 @@ paths:
                 document_type: 'peppol-doctype-wildcard::urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:peppol:pint:billing-1@ae-1::2.1'
                 pint_version: 1.0.5
                 errors: []
+                failure: null
                 acknowledged_at: null
                 created_at: '2026-12-16T10:00:00.123456Z'
                 updated_at: '2026-12-16T10:00:00.123456Z'
@@ -458,6 +461,7 @@ paths:
                         xpath: /Invoice/cac:LegalMonetaryTotal/cbc:TaxInclusiveAmount
                         line: 71
                         link: https://docs.peppol.eu/poac/ae/v1.0.5/pint-ae/trn-invoice/rule/ibr-co-15/
+                    failure: null
                     acknowledged_at: null
                     created_at: '2026-12-16T10:00:00.123456Z'
                     updated_at: '2026-12-16T10:00:00.123456Z'
@@ -625,6 +629,7 @@ paths:
                 document_type: 'peppol-doctype-wildcard::urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:peppol:pint:billing-1@ae-1::2.1'
                 pint_version: 1.0.5
                 errors: []
+                failure: null
                 acknowledged_at: null
                 created_at: '2026-12-16T10:00:00.123456Z'
                 updated_at: '2026-12-16T10:00:04.512345Z'
@@ -851,7 +856,7 @@ paths:
         sent; one that was sent stays with its receiver, whom you have to tell.
 
         Also for a document of the UAE, Oman or Slovakia that has a report and has not reached its receiver: one that is still
-        being tried (`state` `validated`), one that could not be delivered (`failed`; the operator cannot send it again then), a
+        being tried (`state` `validated`), one that could not be delivered (`failed`; it cannot be sent again then), a
         Slovak one that the receiver's access point refused (`failed`), and in the UAE one whose receiver, in the UAE too, signed
         for it and never said what became of it (`sent` for longer than `MLS_DEADLINE_MINUTES`). It is not sent any more: `state`
         is `failed`,
@@ -908,6 +913,59 @@ paths:
           $ref: '#/components/responses/UnsupportedMediaType'
         '422':
           $ref: '#/components/responses/UnreadableJson'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/documents/{id}/retry:
+    parameters:
+      - $ref: '#/components/parameters/DocumentId'
+    post:
+      tags: [Documents]
+      operationId: retryDocument
+      summary: Send a document again that has failed
+      description: |
+        For a document that could not be delivered, or whose report could not (`failure.repair` `retry`): it is tried for
+        another three days, under the same number, and its report too. Also once your service provider has mended what
+        `failure.repair` `operator` is about; but a report that the tax authority has refused only they send again.
+
+        The receiver does not book it twice. The document goes out as another message only when their access point has refused
+        every earlier one; when an attempt had no answer, it is the same message, which an access point that has it already
+        refuses as a repeat (`delivered` or `sent` then, not `failed`).
+
+        `409` when nothing has failed, when the receiver has refused the document or you have cancelled it (`failure.repair`
+        says what helps), and while a report is being taken back, because its document could not be delivered: ask again once
+        `fta_state` is `withdrawn` or `not_required`. No body. When the answer is lost look at the document first: the repeat
+        of a retry that was taken is `409`. At most 5 times an hour for each document (`429`).
+      security:
+        - clientKey: [documents:write]
+        - sandboxKey: [documents:write]
+      parameters:
+        - $ref: '#/components/parameters/traceparent'
+      responses:
+        '202':
+          description: It will be sent again. The document, without events.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            traceparent:
+              $ref: '#/components/headers/traceparent'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Document'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '408':
+          $ref: '#/components/responses/Timeout'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '429':
           $ref: '#/components/responses/RateLimited'
         '500':
@@ -1601,6 +1659,7 @@ paths:
                       fta_state: reported
                       status: delivered
                       detail: MLS AP
+                      failure: null
                 next_before: '2026-12-16T10:00:03.001200Z'
                 next_before_id: 9a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d
         '400':
@@ -2566,14 +2625,25 @@ webhooks:
             example:
               id: 9a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d
               type: document.updated
-              created_at: '2026-12-16T10:00:04.512345Z'
+              created_at: '2026-12-16T10:00:03.001200Z'
               data:
                 id: 0d8c5e7a-1b2c-4d3e-8f9a-0b1c2d3e4f5a
-                event: fta_accepted
-                state: delivered
+                event: failed
+                state: failed
                 fta_state: accepted
-                status: delivered
-                detail: MLS AP
+                status: failed
+                detail: 'MLS RE: the document is not accepted ([BV] [ibr-co-15] The total with VAT is wrong)'
+                failure:
+                  code: refused_by_receiver
+                  message: The receiver's access point has refused the document
+                  reasons:
+                    - code: null
+                      text: the document is not accepted
+                      location: null
+                    - code: BV
+                      text: '[ibr-co-15] The total with VAT is wrong'
+                      location: /Invoice/cac:LegalMonetaryTotal
+                  repair: credit_note
       responses:
         2XX:
           $ref: '#/components/responses/WebhookReceived'
@@ -3689,7 +3759,7 @@ components:
       type: string
       description: >-
         The document's Peppol state: `received`, then `validated` or `rejected`; an outbound document then `sent`
-        and `delivered` (or `failed`).
+        and `delivered` (or `failed`: `failure` says why).
       enum: [received, validated, rejected, sent, delivered, failed]
     FtaState:
       type: string
@@ -3724,6 +3794,7 @@ components:
         - document_type
         - pint_version
         - errors
+        - failure
         - acknowledged_at
         - created_at
         - updated_at
@@ -3736,8 +3807,8 @@ components:
           description: >-
             One word for client software: `submitted` (accepted, on its way), `accepted` (sent), `delivered`
             (delivered; for a document only reported to the tax authority, reported), `rejected` (refused by
-            validation, here or by MyInvois, or replaced by its correction) or `failed` (sending failed, or the tax
-            authority refused or could not take the report).
+            validation, here or by MyInvois, or replaced by its correction) or `failed` (the receiver refused it, its sending
+            failed, or the tax authority refused or could not take the report: `failure` says which).
           enum: [submitted, accepted, delivered, rejected, failed]
         message:
           type: [string, 'null']
@@ -3806,6 +3877,13 @@ components:
           description: In the answer to the submission that stored the document only. What refuses nothing.
           items:
             $ref: '#/components/schemas/Problem'
+        failure:
+          description: >-
+            Why it has failed, or its report, and what can be done about it; `null` when nothing has. (A received document that
+            was refused here keeps the `status` `rejected` when its report fails.)
+          oneOf:
+            - $ref: '#/components/schemas/Failure'
+            - type: 'null'
         acknowledged_at:
           type: [string, 'null']
           format: date-time
@@ -3852,7 +3930,7 @@ components:
             In `GET /v1/documents/{id}`, and in the answer to a submission that is repeated, not in the list: a document that
             has no receipt from its receiver's access point ten minutes after its sending began, as long as that lasts; the
             client was told with the event `delayed`. Nothing is asked of the client: the document is tried for three days,
-            then it is `failed`. (In Slovakia it may end earlier when the buyer is not on Peppol: an event then says that the
+            then it is `failed`, and `failure` says why. (In Slovakia it may end earlier when the buyer is not on Peppol: an event then says that the
             document was only reported and has to reach the buyer another way.)
           required: [since, reason, next_attempt_at]
           properties:
@@ -3867,6 +3945,55 @@ components:
               type: [string, 'null']
               format: date-time
               description: At the latest then; `null` while an attempt is under way.
+    Failure:
+      type: object
+      description: Why a document has failed, or its report, for software and for people. Its events say more.
+      required: [code, message, reasons, repair]
+      properties:
+        code:
+          type: string
+          description: |
+            What has happened. Later versions may add codes: go by `repair` when you do not know one.
+
+            * `refused_by_receiver`: the receiver's access point has refused the document with a status message (MLS `RE`),
+              for these `reasons`.
+            * `cancelled`: by you, or at the tax authority before it was sent.
+            * `receiver_not_on_peppol`: the receiver is not registered there, or not for this document.
+            * `receiver_unreachable`: the receiver is registered, and that entry cannot be used.
+            * `refused_by_access_point`: the receiver's access point has refused the message itself, whatever is in it, for
+              these `reasons`.
+            * `not_delivered`: somebody on the way to the receiver has not answered for three days.
+            * `not_validated`: MyInvois has not validated the document in that time, so it was not sent.
+            * `service_error`: this service could not send the document, or its report.
+            * `report_refused`: the tax authority has refused the report, for these `reasons`.
+            * `report_not_delivered`: the report could not be delivered to the tax authority.
+        message:
+          type: string
+          description: The same in a sentence. Safe to show.
+        reasons:
+          type: array
+          description: What the other side has said, in its own words; 100 at most, and empty when it has said nothing.
+          items:
+            type: object
+            required: [code, text, location]
+            properties:
+              code:
+                type: [string, 'null']
+                description: >-
+                  Of a status message: `SV` (the syntax is wrong), `BV` (a rule is broken), `BW` (one that only warns) or
+                  `FD` (it could not be delivered). Of an access point: its ebMS error (`EBMS:0004`).
+              text:
+                type: string
+              location:
+                type: [string, 'null']
+                description: Where in the document, as the other side names it.
+        repair:
+          type: [string, 'null']
+          description: >-
+            What helps: `retry` (`POST /v1/documents/{id}/retry`, once the reason is gone), `correct` (submit the corrected
+            document under the same number), `credit_note` (its number stays taken, and it counts: take it back with a credit
+            note), `operator` (your service provider has to look at it first), or `null` (nothing, or not here).
+          enum: [retry, correct, credit_note, operator, null]
     DocumentEvent:
       type: object
       required: [event, detail, at]
@@ -4486,6 +4613,27 @@ components:
         created_at:
           type: string
           format: date-time
+    EarlierTransmission:
+      type: object
+      description: >-
+        A message with the document before the one that counts: the receiver's access point refused it, so that the document
+        was sent again as another one, or it went to the access point that the receiver has left since.
+      required: [instance_id, as4_message_id, peer_ap, sent_at, confirmed_at]
+      properties:
+        instance_id:
+          type: string
+          description: The id in its envelope (SBDH), which a status message names.
+        as4_message_id:
+          type: string
+        peer_ap:
+          type: string
+        sent_at:
+          type: [string, 'null']
+          format: date-time
+        confirmed_at:
+          type: [string, 'null']
+          format: date-time
+          description: When that access point confirmed the document all the same.
     DocumentEvidence:
       type: object
       description: All retained AS4 receipts, signed reference digests, and immutable TDD attempts for a document (`?part=all`).
@@ -4503,6 +4651,7 @@ components:
         - tdd_withdraw_ref_digests
         - tdd_withdraw_receipt_base64
         - tdd_attempts
+        - earlier_transmissions
       properties:
         id:
           type: string
@@ -4559,6 +4708,10 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/TddAttempt'
+        earlier_transmissions:
+          type: array
+          items:
+            $ref: '#/components/schemas/EarlierTransmission'
     ArchiveLine:
       type: object
       description: One document of an archive export, with its records (base64), immutable TDD attempt history, and every event.
@@ -4578,6 +4731,7 @@ components:
         - tdd_withdraw_base64
         - tdd_withdraw_receipt_base64
         - tdd_attempts
+        - earlier_transmissions
         - pint_version
         - events
       properties:
@@ -4629,6 +4783,10 @@ components:
           description: Immutable chronological history of every TDD attempt (`S`, `F`, `R`, `W`).
           items:
             $ref: '#/components/schemas/TddAttempt'
+        earlier_transmissions:
+          type: array
+          items:
+            $ref: '#/components/schemas/EarlierTransmission'
         pint_version:
           type: [string, 'null']
         events:
@@ -4893,7 +5051,7 @@ components:
           format: date-time
         data:
           type: object
-          required: [id, event, state, fta_state, status, detail]
+          required: [id, event, state, fta_state, status, detail, failure]
           properties:
             id:
               type: string
@@ -4911,6 +5069,11 @@ components:
               enum: [submitted, accepted, delivered, rejected, failed]
             detail:
               type: [string, 'null']
+            failure:
+              description: As in the document at that moment.
+              oneOf:
+                - $ref: '#/components/schemas/Failure'
+                - type: 'null'
     DocumentReceivedEvent:
       type: object
       required: [id, type, created_at, data]

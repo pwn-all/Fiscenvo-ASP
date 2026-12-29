@@ -223,6 +223,9 @@ async fn iras_gets_the_envelope_the_receiver_signed_for() {
     let id = w.accepted(&sale(3)).await;
     let d = w.reaches(&id, "sent", "rejected").await;
     assert!(d["events"].to_string().contains("IRASC5-008"), "{d}");
+    let failure = &d["failure"];
+    assert_eq!((&failure["code"], &failure["repair"]), (&json!("report_refused"), &Value::Null), "{failure}");
+    assert!(failure["reasons"][0]["text"].as_str().unwrap().contains("IRASC5-008"), "{failure}");
 
     // Its answer was lost, and then it gave the document up or refused it: nothing that a repeat could change.
     for (n, status, fta, says) in [
@@ -311,6 +314,11 @@ async fn iras_gets_the_envelope_the_receiver_signed_for() {
     fiscenvo_asp::jobs::run_due(&off).await.unwrap();
     let d = w.env.doc(&w.key, &id).await;
     assert!(d["fta_state"] == "failed" && d["events"].to_string().contains("IRAS_REPORTING is off"), "{d}");
+    assert_eq!((&d["failure"]["code"], &d["failure"]["repair"]), (&json!("service_error"), &json!("operator")), "{d}");
+    // Its client is not told that it is on its way, as long as there is none.
+    let client = sqlx::query_scalar("SELECT client_id FROM documents LIMIT 1").fetch_one(&w.env.st.db).await.unwrap();
+    let e = fiscenvo_asp::pipeline::retry_for(&off, client, id.parse().unwrap(), "key:1").await.unwrap_err();
+    assert!(e.status == 409 && e.message.contains("your service provider"), "{e:?}");
     fiscenvo_asp::cli::command(&w.env.st, "document-retry", std::slice::from_ref(&id)).await.unwrap();
     w.reaches(&id, "sent", "accepted").await;
 }
@@ -422,7 +430,8 @@ async fn iras_is_asked_again_when_it_says_so_and_after_an_hour_at_the_latest() {
 async fn iras_gets_nothing_that_was_not_delivered_and_the_correction_of_what_was_refused() {
     let w = need_db!(world("iras_order").await);
     let nowhere = w.accepted(&sale(1).replace("SGUEN53012345D", "SGUEN53012345E")).await;
-    w.reaches(&nowhere, "failed", "pending").await;
+    let d = w.reaches(&nowhere, "failed", "pending").await;
+    assert_eq!(d["failure"]["code"], "receiver_not_on_peppol", "{d}");
     assert!(w.iras.lock().unwrap().calls.is_empty());
 
     let first = w.accepted(&sale(2)).await;
@@ -463,19 +472,29 @@ async fn iras_gets_nothing_that_was_not_delivered_and_the_correction_of_what_was
     assert_eq!(w.kept(), 4);
 
     // Refused by the buyer's access point after the attempts to reach IRAS ran out: the operator may still send it.
-    w.next(&["503"]);
-    let late = w.accepted(&sale(5)).await;
-    w.reaches(&late, "sent", "pending").await;
-    sqlx::query("UPDATE jobs SET max_attempts = 1 WHERE kind = 'iras' AND ref_id = $1::uuid")
-        .bind(&late)
-        .execute(&w.env.st.db)
-        .await
-        .unwrap();
-    w.reaches(&late, "sent", "failed").await;
+    let given_up = async |n: u32| {
+        w.next(&["503"]);
+        let id = w.accepted(&sale(n)).await;
+        w.reaches(&id, "sent", "pending").await;
+        sqlx::query("UPDATE jobs SET max_attempts = 1 WHERE kind = 'iras' AND ref_id = $1::uuid")
+            .bind(&id)
+            .execute(&w.env.st.db)
+            .await
+            .unwrap();
+        let d = w.reaches(&id, "sent", "failed").await;
+        assert_eq!((&d["failure"]["code"], &d["failure"]["repair"]), (&json!("report_not_delivered"), &json!("retry")));
+        id
+    };
+    let late = given_up(5).await;
     refuse(&w, &late).await;
     let all = ["--failed-since", "2026-01-01", "--yes"].map(str::to_string);
     fiscenvo_asp::cli::command(&w.env.st, "document-retry", &all).await.unwrap();
     w.reaches(&late, "failed", "accepted").await;
+    // Not refused: its client can have it sent again as well.
+    let again = given_up(9).await;
+    let (code, d) = w.env.call(&w.key, M::POST, &format!("/v1/documents/{again}/retry"), None).await;
+    assert_eq!((code, &d["failure"]), (202, &Value::Null), "{d}");
+    w.reaches(&again, "sent", "accepted").await;
 
     // The seller knows which sales IRAS wants.
     let (code, v) = submit_as(&w, "?iras=false", &sale(6)).await;
@@ -517,7 +536,7 @@ async fn iras_gets_nothing_that_was_not_delivered_and_the_correction_of_what_was
         .unwrap();
     let d = w.reaches(&id, "sent", "failed").await;
     assert!(d.to_string().contains("no longer for IRAS"), "{d}");
-    assert_eq!(w.kept(), 5);
+    assert_eq!(w.kept(), 6);
 
     // Nothing is due for an exempt seller.
     fiscenvo_asp::cli::command(&w.env.st, "participant-tax-id", &[participant(&w).await, "exempt".into()])
@@ -525,7 +544,7 @@ async fn iras_gets_nothing_that_was_not_delivered_and_the_correction_of_what_was
         .unwrap();
     let id = w.accepted(&sale(3)).await;
     w.reaches(&id, "sent", "not_required").await;
-    assert_eq!(w.kept(), 5);
+    assert_eq!(w.kept(), 6);
 }
 
 /// The buyer's access point refuses the document.

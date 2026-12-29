@@ -21,7 +21,7 @@ async function main() {
   const line: JsonDocumentLine = { quantity: 4, unitCode: 'HUR', price: '250', item, vat: { category: 'S', rate: 5 } };
   const jsonDocument: JsonDocument = { ...JsonDocumentFromJSON(invoice), lines: [line] };
   const sent = await documents.submitDocument({ contentType: 'application/json', jsonDocument, idempotencyKey: '1' });
-  equal([sent.status, sent.ftaState], ['submitted', 'pending']);
+  equal([sent.status, sent.ftaState, sent.failure], ['submitted', 'pending', null]);
   await documents.submitDocument({ contentType: 'application/xml', body: '<Invoice/>' });
   equal(await documents.getDocumentXml({ id: sent.id }), '<Invoice/>');
   const receipt: string = await documents.getDocumentEvidence({ id: sent.id, accept: 'application/soap+xml' });
@@ -39,7 +39,8 @@ async function main() {
 
   // The payload of a webhook event.
   const { example } = description.webhooks['document.updated'].post.requestBody.content['application/json'];
-  equal(DocumentUpdatedEventFromJSON(example).type, DocumentUpdatedEventTypeEnum.DocumentUpdated);
+  const event = DocumentUpdatedEventFromJSON(example);
+  equal([event.type, event.data.failure?.repair], [DocumentUpdatedEventTypeEnum.DocumentUpdated, 'credit_note']);
 }
 
 void main();

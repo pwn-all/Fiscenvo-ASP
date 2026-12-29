@@ -59,7 +59,7 @@ prints them all; the chapters below use those that they need. What the person on
 | ------- | - |
 | `status` | What needs somebody now, on one screen: the queue and its workers, who does not answer, what was given up, overdue and refused reports, overdue status messages, participants, the monthly Peppol reports, certificates, end users. The exit code is 1 when anything does. (Not a sale that IRAS has refused: its seller corrects that there, [API.md](API.md#singapore-iras-afterwards)) |
 | `document-find <what>` | The documents with this number, UUID, SBDH instance id or AS4 message id (theirs or ours, also that of a report or a status message; of a status message to us the AS4 message id, since release 2.1), or of this participant: those in its own account, and in the other accounts those of the last 30 days; the newest 100. The AS4 message id of what came to us is known for 400 days: look for an older document by its SBDH instance id. By its number you find the document that counts now; one that a correction has replaced, by its UUID |
-| `document-show <document-id>` | Its way in time order, its messages with the ids that the other side sees, its jobs with the attempts, the last error and the next attempt |
+| `document-show <document-id>` | What has failed and what helps, as its client reads it ([API.md](API.md#why-a-document-has-failed)); its way in time order, its messages with the ids that the other side sees, its jobs with the attempts, the last error and the next attempt |
 | `document-retry <document-id>`, or `--failed-since <time>`, or `--reports-unanswered` | Sends again what was given up, one document or all of them ([Incidents](#incidents)) |
 | `mls-list`, `mls-send`, `mls-end` | Our status messages that an access point does not take: list them, send them now, end them ([Incidents](#incidents)) |
 | `client-list`, `client-show <client-id>` | The accounts; one of them with its keys (never the secret), its participants and what became of its documents |
@@ -781,7 +781,7 @@ changes and reviewed frequently: §6.6.2.6 and §6.6.2.7 of OpenPeppol's
 [Internal Regulations Part II 5.0.0](https://openpeppol.atlassian.net/wiki/spaces/AF/pages/3963191334), read on
 28 December 2026. The audit log covers what is changed through the service: every operator command that changes something, every
 change with a partner key, and of what a client does with its own key the participants, the records of the companies behind
-them, its webhook, an export of its archive and a cancellation. That a document was submitted or acknowledged is with that
+them, its webhook, an export of its archive, a cancellation and a document sent again. That a document was submitted or acknowledged is with that
 document (its event `received`, its `acknowledged_at`), and that a webhook was tested is among its deliveries (`webhook.test`), both
 without the key that did it.
 
@@ -1044,7 +1044,11 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   the disk.
 * **Receiving AP answers EBMS:4001 DuplicateDetected (phase4):** when our earlier attempt got no answer, the
   document counts as sent (the signed notice is the evidence, see its events); when the receiver had refused the
-  earlier attempt, the document fails with the reason: ask the receiver's operator, it does not have it.
+  earlier attempt, the document fails with the reason: ask the receiver's operator, it does not have it. Sent again it
+  is another message, which that access point looks at anew. Only where one attempt had no answer and another was refused
+  does it stay the same one, as it may be there (`repair` `operator`): `document-show` has the ids to ask with. If they
+  have the document, their status message makes it `delivered`; if not, they have to forget the message id, or the client
+  cancels the document and issues it anew.
 
 * **Registered, and not in the SML's DNS** (`asp_participants_unpublished`): once a day the leader looks up every participant
   registered in the SML and compares the SMP that DNS names with `SMP_PUBLIC_URL`. The workers' log names each one
@@ -1102,8 +1106,12 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   or rejected Withdraw TDD, even if the synchronous AS4 receipt was lost) preserves the prior attempt immutably in
   `tdd_attempts`, increments `tdd_attempt`/`tdd_withdraw_attempt` and queues a fresh Resubmit TDD (`TDT-006=R`) or
   Withdraw TDD (`TDT-006=W`) with a new SBDH `InstanceIdentifier` (UAE DCTCE SA 1.0.5 §3.2.1/§4.2.1/§5.2.1/§7.2.1),
-  each with an event and a webhook in one transaction. After an outage take all of them together, as far back as finished jobs are
-  kept (`RETENTION_OPERATIONAL_DAYS`):
+  each with an event and a webhook in one transaction. What the other access point has refused with a signed error each
+  time that it went out, the document, its report or its withdrawal, goes as another message, with a new SBDH id and
+  MessageId: it would refuse the same one as a repeat for ever. After an attempt without an answer (one that found no
+  connection is none) it stays the same message, so that nobody books it twice.
+
+  After an outage take all of them together, as far back as finished jobs are kept (`RETENTION_OPERATIONAL_DAYS`):
 
   ```sh
   fiscenvo-asp document-retry --failed-since 2026-12-27         # only counts them, by whom they were for and why
@@ -1117,6 +1125,9 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   ([API.md](API.md#malaysia-myinvois-first)). Tell it; `status` goes on naming the document. Stopped in the middle, the command goes on
   where it was when you repeat it. A report that corner 5 has rejected is not among them: it needs a look first, and its own
   `document-retry <document-id>`.
+
+  A client can do the same for its own document with `POST /v1/documents/{id}/retry`, five times an hour, but not for a
+  report that corner 5 has rejected: `failure` tells it when to ask you (`repair` `operator`).
 
   For an overdue `fta_state = 'reported'` document awaiting a
   missing C5 MLS past `MLS_DEADLINE_MINUTES` (UAE DCTCE SA §§3.2.2/4.2.2/5.2.2/7.2.2), reconcile status with corner 5
@@ -1137,7 +1148,8 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   after its TDD was already submitted or dispatched, a Withdraw TDD (`TDT-006=W`; in Oman `D`) is queued automatically
   (`fta_state = withdrawn` once C5 confirms); none when C5 has refused the TDD, and so has nothing to withdraw (`not_required`). One
   that was only not delivered can be sent again with `document-retry`: at once while the withdrawal has not gone out, which is then
-  dropped and the first report stands, or with a new report once the withdrawal is over; the command says so when it is too early, and
+  dropped and the first report stands, or with a new report once the withdrawal is over (in the UAE always, where the document goes
+  as another message, as its report names the message); the command says so when it is too early, and
   only has the withdrawal tried again at once. Nobody can send the document after its issuer has cancelled it. When C5 has refused the
   withdrawal of such a document, the
   command sends the document too, as its first report still stands; is it to be given up instead, let its issuer cancel it first, and
@@ -1147,7 +1159,7 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   `document-retry`, which sends that report and then its withdrawal. A receiver's earlier signed refusal of the same message stays recorded
   (`peer_refusals`, kept with the document): if it then answers EBMS:4001, the document fails again with that reason.
   A received document whose status message (MLS) the sender's access point refused for good (`asp_mls_overdue`) gets it sent
-  again by the same command.
+  again by the same command, also when its report, which corner 5 has rejected, cannot be corrected: the command says both.
   A document already delivered, one rejected by its receiver's MLS after delivery (sending is not retried), or one
   whose job is still running is left alone (the command says so).
 * **A worker or node lost:** nothing to do; its jobs are taken over when their leases expire and the leader lease

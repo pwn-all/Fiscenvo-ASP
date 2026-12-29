@@ -12,6 +12,7 @@ use serde::Deserialize;
 
 use crate::config::Directory;
 use crate::edelivery::Partner;
+use crate::failure::Reason;
 use crate::{AppState, net};
 
 #[derive(Debug, Clone)]
@@ -37,6 +38,12 @@ pub enum SendError {
     /// The receiver is not on Peppol at all: as final as [`SendError::Permanent`].
     #[error("{0}")]
     Unregistered(String),
+    /// It is, and cannot get this document there: as final.
+    #[error("{0}")]
+    Unsupported(String),
+    /// Its access point has refused the message with a signed error, and will do so again: as final.
+    #[error("{why}")]
+    Refused { why: String, said: Reason },
     /// A certificate on the receiver's side is no good now: it has run out or was revoked, or its CA is no longer
     /// trusted. Its operator's to mend: nothing is sent, and it is asked again later.
     #[error("{0}")]
@@ -308,7 +315,7 @@ async fn registrations_live(st: &AppState, receiver: &Id) -> Result<(String, Vec
         .ok_or_else(|| SendError::Unregistered(format!("{} is not registered in the Peppol SML", receiver.value)))?;
     let registered = service_group(st, &smp_url, receiver)
         .await?
-        .ok_or_else(|| SendError::Permanent(format!("{} is unknown to its SMP", receiver.value)))?;
+        .ok_or_else(|| SendError::Unsupported(format!("{} is unknown to its SMP", receiver.value)))?;
     Ok((smp_url, registered))
 }
 
@@ -352,7 +359,7 @@ async fn signed_metadata(st: &AppState, receiver: &Id, doctype: &Id, process: &I
     let fetch = async || -> Result<String, SendError> {
         let (smp_url, registered) = registrations(st, receiver).await?;
         let chosen = smp::best_match(doctype, &registered)
-            .ok_or_else(|| SendError::Permanent(format!("{} cannot receive {}", receiver.value, doctype.value)))?;
+            .ok_or_else(|| SendError::Unsupported(format!("{} cannot receive {}", receiver.value, doctype.value)))?;
         let signed = ask(&smp::service_metadata_url(&smp_url, receiver, &chosen)).await?;
         if !signed.contains("Redirect") {
             return Ok(signed);
@@ -400,16 +407,17 @@ pub(crate) struct Dispatch {
 }
 
 /// There was no connection, so this attempt does not start the time for the answer (`levels`): that counts from "the AS4
-/// message received by C3" (Guideline on MLS 1.0.0, 7.2). After any other failure the receiver may have it.
+/// message received by C3" (Guideline on MLS 1.0.0, 7.2). Nor does it count as one after which the receiver may have the
+/// message, as after any other failure (`send_unanswered`, 0058).
 async fn reached_nobody(st: &AppState, (id, transmission): (uuid::Uuid, &str), at: time::OffsetDateTime) {
-    let of_document = "UPDATE documents SET as4_timestamp = NULL WHERE id = $1 AND as4_timestamp = $2";
-    let of_report = "UPDATE tdd_attempts SET as4_timestamp = NULL
-                      WHERE document_id = $1 AND as4_timestamp = $2 AND transmission_key = $3";
-    let clock = match transmission {
-        "document" => sqlx::query(of_document).bind(id).bind(at),
-        _ => sqlx::query(of_report).bind(id).bind(at).bind(transmission),
-    };
-    if let Err(e) = clock.execute(&st.db).await {
+    let not_out = concat!(
+        "WITH report AS (UPDATE tdd_attempts SET unanswered = unanswered - 1, as4_timestamp = nullif(as4_timestamp, $3)
+                          WHERE document_id = $1 AND transmission_key = $2)
+         UPDATE documents d SET send_unanswered = send_unanswered - 1, as4_timestamp = nullif(as4_timestamp, $3)
+          WHERE id = $1 AND $2 = ",
+        crate::jobs::present_transmission!()
+    );
+    if let Err(e) = sqlx::query(not_out).bind(id).bind(transmission).bind(at).execute(&st.db).await {
         tracing::warn!(error = %e, ref_id = %id, transmission, "the time for its answer counts from an attempt that reached nobody");
     }
 }
@@ -436,9 +444,9 @@ pub(crate) fn digests_json(ref_digests: &[(String, String)]) -> Option<serde_jso
 /// neither fail its invoices for good nor hold them until the cache expires.
 pub async fn resolve(st: &AppState, receiver: &Id, doctype: &Id, process: &Id) -> Result<Endpoint, SendError> {
     match resolve_once(st, receiver, doctype, process).await {
-        Err(SendError::Permanent(_) | SendError::Unregistered(_) | SendError::Lapsed(_))
-            if matches!(st.lookup.as_ref(), Lookup::Sml { .. }) && !st.cfg.cluster.smp_lookup_cache.is_zero() =>
-        {
+        Err(
+            SendError::Permanent(_) | SendError::Unregistered(_) | SendError::Unsupported(_) | SendError::Lapsed(_),
+        ) if matches!(st.lookup.as_ref(), Lookup::Sml { .. }) && !st.cfg.cluster.smp_lookup_cache.is_zero() => {
             forget_smp(st, receiver, doctype, process).await;
             resolve_once(st, receiver, doctype, process).await
         }
@@ -526,22 +534,26 @@ pub(crate) async fn is_accepted(st: &AppState, key: (uuid::Uuid, &str)) -> Resul
         .await
 }
 
-/// Remembers a receiver's signed refusal of the transmission `key` (see migrations 0021 and 0024), and that this time it was
-/// answered (0048): once for each `refusal`, however often this is called. Skips inserting when `peer_acceptances` already
-/// holds a verified signed Receipt for `key`.
+/// Remembers a receiver's signed refusal of the transmission `key` (see migrations 0021 and 0024), and that this time
+/// it was answered (0048, 0058): once for each `refusal`, however often this is called. Skips inserting when
+/// `peer_acceptances` already holds a verified signed Receipt for `key`.
 pub(crate) async fn record_refusal(
     st: &AppState,
     key: (uuid::Uuid, &str),
     refusal: uuid::Uuid,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "WITH answered AS (UPDATE tdd_attempts SET unanswered = unanswered - 1, refusal = $3
-                            WHERE document_id = $1 AND transmission_key = $2 AND refusal IS DISTINCT FROM $3)
+    sqlx::query(concat!(
+        "WITH report AS (UPDATE tdd_attempts SET unanswered = unanswered - 1, refusal = $3
+                          WHERE document_id = $1 AND transmission_key = $2 AND refusal IS DISTINCT FROM $3),
+              document AS (UPDATE documents d SET send_unanswered = send_unanswered - 1, send_refusal = $3
+                            WHERE id = $1 AND $2 = ",
+        crate::jobs::present_transmission!(),
+        " AND send_refusal IS DISTINCT FROM $3)
          INSERT INTO peer_refusals (ref_id, transmission)
          SELECT $1, $2
           WHERE NOT EXISTS (SELECT 1 FROM peer_acceptances WHERE ref_id = $1 AND transmission = $2)
-         ON CONFLICT (ref_id, transmission) DO NOTHING",
-    )
+         ON CONFLICT (ref_id, transmission) DO NOTHING"
+    ))
     .bind(key.0)
     .bind(key.1)
     .bind(refusal)
@@ -586,7 +598,7 @@ pub(crate) async fn record_acceptance(
     let sealed = st.vault.seal(&acceptance_ctx(key), delivered.receipt.as_bytes());
     let ref_digests = digests_json(&delivered.ref_digests);
     let job_spec = match key.1 {
-        "document" => Some(crate::pipeline::JOB_SEND),
+        t if t == "document" || t.starts_with("document-") => Some(crate::pipeline::JOB_SEND),
         "tdd" => Some(crate::pipeline::JOB_REPORT),
         t if t.starts_with("tdd-r-") => Some(crate::pipeline::JOB_REPORT),
         "tdd-w" => Some(crate::pipeline::JOB_REPORT_WITHDRAW),
@@ -885,6 +897,7 @@ where
         Ok(Response::Error { code, detail, signed }) => {
             crate::metrics::inc(&st.metrics.as4_send_failed);
             let m = format!("receiving AP refused the message: {code} {detail}");
+            let said = Reason::new(Some(&code), &detail);
             // Only a signed refusal of this very message is final, and only when sending again cannot help and
             // we have not already recorded a verified signed Receipt for this transmission.
             Err(PostError::Send(if !signed {
@@ -896,7 +909,7 @@ where
                     Ok(true) => SendError::Transient(format!(
                         "transmission was previously accepted by a verified signed receipt; refusing permanent failure: {m}"
                     )),
-                    Ok(false) => SendError::Permanent(m),
+                    Ok(false) => SendError::Refused { why: m, said },
                     Err(e) => {
                         tracing::error!(error = %e, ref_id = %key.0, transmission = key.1, "could not verify prior acceptance before permanent failure");
                         SendError::Transient("database unavailable".into())

@@ -100,15 +100,27 @@ Send the invoice to one of these buyers (`cbc:EndpointID` of the buyer, scheme `
 | `0235:1999999902` | the receiver's access point rejects it (MLS `RE`) | `sent`, then `failed` |
 | `0235:1999999903` | the FTA refuses the Tax Data Document (MLS `RE` from corner 5) | `delivered`, `fta_state` `rejected`, `status` `failed` |
 | `0235:1999999904` | the receiver's access point does not answer at first: the event `delayed` and [`delay`](API.md#a-document-that-is-delayed), after `SANDBOX_STEP_SECS` instead of ten minutes, until the second attempt about half a minute later | `delivered` |
+| `0235:1999999905` | the receiver's access point does not take the message, until you [send it again](API.md#sending-it-again) | `failed`; after `POST /v1/documents/{id}/retry` `delivered` |
 
 ```sh
-for BUYER in 1999999901 1999999902 1999999903 1999999904; do
+for BUYER in 1999999901 1999999902 1999999903 1999999904 1999999905; do
   U=$(python3 -c 'import uuid; print(uuid.uuid4())')
   sed -e "s/6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d/$U/" -e "s/INV-2026-0001/SB-${U:0:8}/" \
       -e "s/>1007654321</>$BUYER</" crates/asp/tests/fixtures/invoice.xml > /tmp/sb-$BUYER.xml
   curl -sS $ASP_API/v1/documents -H "Authorization: Bearer $KEY" -H 'Content-Type: application/xml' \
     -H "Idempotency-Key: $U" --data-binary @/tmp/sb-$BUYER.xml; echo
 done
+```
+
+Each one that fails says why and what helps, in [`failure`](API.md#why-a-document-has-failed): `credit_note` for `…902`,
+`operator` for `…903`, and `retry` for `…905`, which this sends again:
+
+```sh
+sleep 6
+FAILED=$(curl -sS "$ASP_API/v1/documents?state=failed&counterparty=0235:1999999905&limit=1" -H "Authorization: Bearer $KEY" \
+  | field '["items"][0]["id"]')
+curl -sS $ASP_API/v1/documents/$FAILED -H "Authorization: Bearer $KEY" | field '["failure"]'
+curl -sS -X POST $ASP_API/v1/documents/$FAILED/retry -H "Authorization: Bearer $KEY"
 ```
 
 A validation refusal needs no trigger: change an amount and you get `422` with the rule ids, as in production.

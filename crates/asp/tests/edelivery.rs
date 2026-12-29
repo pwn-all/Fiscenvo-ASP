@@ -2,6 +2,7 @@
 //! happens for them while the tax authority still gets its reports, and that the two AS4 paths do not mix. Against Domibus: tests/interop/domibus-env.sh.
 mod common;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
@@ -27,6 +28,8 @@ struct Blue {
     creds: Arc<Credentials>,
     pmode: Arc<Pmode>,
     got: Arc<Mutex<Vec<(UserMessage, String)>>>,
+    /// While true, it refuses every message for good.
+    refuses: Arc<AtomicBool>,
 }
 
 impl Blue {
@@ -45,7 +48,7 @@ impl Blue {
             }),
             ..as4::PEPPOL.clone()
         };
-        Blue { creds: Arc::new(creds), pmode: Arc::new(pmode), got: Default::default() }
+        Blue { creds: Arc::new(creds), pmode: Arc::new(pmode), got: Default::default(), refuses: Default::default() }
     }
 
     fn router(self) -> Router {
@@ -86,6 +89,10 @@ impl Blue {
 async fn blue(State(b): State<Blue>, headers: HeaderMap, body: Bytes) -> impl IntoResponse {
     let ct = headers["content-type"].to_str().unwrap();
     let answer = match as4::receive_in(&b.pmode, ct, &body, &b.creds, &|_| Ok(()), Limits::default()) {
+        Ok(i) if b.refuses.load(Ordering::Relaxed) => {
+            let e = as4::EbmsError::value_inconsistent("refused");
+            as4::build_error(&b.creds, Some(&i.meta.message_id), &e, "blue.test")
+        }
         Ok(i) => {
             b.got.lock().unwrap().push((i.meta.clone(), String::from_utf8(i.sbd).unwrap()));
             as4::build_receipt(&b.creds, &i.meta.message_id, &i.signed_references, "blue.test")
@@ -261,6 +268,33 @@ async fn a_partner_that_is_down_gets_each_document_once_and_the_tax_authority_do
         got.iter().map(|(_, sbd)| sbdh::parse(sbd).unwrap().0.instance_id).collect();
     assert_eq!((messages.len(), documents.len()), (ids.len(), ids.len()));
     assert!(got.len() > ids.len(), "half an answer");
+}
+
+/// A partner refuses a document for good. Sent again it is another message, as on Peppol, and goes to this partner again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_document_that_a_partner_refused_is_sent_again_as_another_message() {
+    let (env, blue) = need_db!(setup_blue("edel_again", |_| ()).await);
+    let ((_, key), _) = env.seller_and_buyer().await;
+    blue.refuses.store(true, Ordering::Relaxed);
+    let (code, d) = env.submit(&key, &invoice(1), None).await;
+    assert_eq!(code, 202, "{d}");
+    let id = d["id"].as_str().unwrap();
+    env.until("refused, and its report taken back", async || {
+        let d = env.doc(&key, id).await;
+        d["state"] == "failed" && ["withdrawn", "not_required"].contains(&d["fta_state"].as_str().unwrap())
+    })
+    .await;
+    assert_eq!(env.doc(&key, id).await["failure"]["repair"], "retry");
+    blue.refuses.store(false, Ordering::Relaxed);
+    let retry = format!("/v1/documents/{id}/retry");
+    assert_eq!(env.call(&key, reqwest::Method::POST, &retry, None).await.0, 202);
+    env.until("sent", async || env.doc(&key, id).await["state"] == "sent").await;
+    let evidence = env.get(&key, &format!("/v1/documents/{id}/evidence?part=all")).await.1;
+    let refused = &evidence["earlier_transmissions"][0];
+    assert_eq!(refused["peer_ap"], "edelivery:blue", "{refused}");
+    assert_ne!(refused["as4_message_id"], evidence["as4_message_id"]);
+    let got = blue.got.lock().unwrap();
+    assert_eq!((got.len(), &json!(got[0].0.message_id)), (1, &evidence["as4_message_id"]));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

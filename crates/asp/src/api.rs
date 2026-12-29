@@ -40,6 +40,7 @@ pub fn router(st: AppState) -> Router {
         .route("/v1/documents/{id}/evidence", get(evidence))
         .route("/v1/documents/{id}/acknowledge", post(acknowledge))
         .route("/v1/documents/{id}/cancel", post(cancel))
+        .route("/v1/documents/{id}/retry", post(retry))
         .route("/v1/validate", post(validate).layer(DefaultBodyLimit::disable()))
         .route("/v1/schemas/document", get(document_schema))
         .route("/v1/usage", get(usage))
@@ -662,6 +663,7 @@ async fn evidence(
                 "tdd_withdraw_ref_digests": tdd_withdraw_ref_digests,
                 "tdd_withdraw_receipt_base64": open("tdd_withdraw_receipt", None, tdd_withdraw_receipt).await?,
                 "tdd_attempts": attempts,
+                "earlier_transmissions": crate::archive::earlier_transmissions(&st, &st.db, id).await?,
             }))
             .into_response())
         }
@@ -729,6 +731,14 @@ async fn cancel(
     if !pipeline::cancel(&st, c.client_id, id, reason, &c.actor()).await? {
         crate::myinvois::request_cancel(&st, c.client_id, id, reason, &c.actor()).await?;
     }
+    Ok((StatusCode::ACCEPTED, Json(pipeline::view(&st, c.client_id, id, false).await?)).into_response())
+}
+
+/// Sends a document again that could not be delivered, or its report.
+async fn retry(State(st): State<AppState>, c: Caller, Path(id): Path<String>) -> ApiResult<Response> {
+    c.require("documents:write")?;
+    let id = parse_id(&id)?;
+    pipeline::retry_for(&st, c.client_id, id, &c.actor()).await?;
     Ok((StatusCode::ACCEPTED, Json(pipeline::view(&st, c.client_id, id, false).await?)).into_response())
 }
 
@@ -1162,7 +1172,9 @@ async fn lookup(State(st): State<AppState>, c: Caller, Params(q): Params<LookupQ
                                      "serial": ep.cert.serial_decimal(), "not_before": at(from), "not_after": at(to) } })
         }
         // A certificate that has lapsed too: documents wait for a new one, and the client hears why.
-        Err(SendError::Permanent(m) | SendError::Unregistered(m) | SendError::Lapsed(m)) => {
+        Err(
+            SendError::Permanent(m) | SendError::Unregistered(m) | SendError::Unsupported(m) | SendError::Lapsed(m),
+        ) => {
             json!({ "participant": p.value, "reachable": false, "reason": m })
         }
         Err(e) => {

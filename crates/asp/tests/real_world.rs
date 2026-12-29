@@ -384,6 +384,8 @@ struct Refuser {
     answer: Arc<Mutex<EbmsError>>,
     /// Answers for the next requests, before `answer`.
     script: Arc<Mutex<std::collections::VecDeque<Reply>>>,
+    /// The MessageIds of what it has read.
+    seen: Arc<Mutex<Vec<String>>>,
 }
 
 /// One scripted answer of [`Refuser`].
@@ -412,9 +414,10 @@ async fn refuse(State(r): State<Refuser>, headers: HeaderMap, body: Bytes) -> ax
             return (axum::http::StatusCode::BAD_GATEWAY, "upstream timed out").into_response();
         }
         Some(Reply::Receipt) => {
-            let creds = r.creds.clone();
+            let (creds, seen) = (r.creds.clone(), r.seen.clone());
             let xml = tokio::task::spawn_blocking(move || {
                 let i = as4::receive(&ct, &body, &creds, &|_| Ok(()), Limits::default()).unwrap();
+                seen.lock().unwrap().push(i.meta.message_id.clone());
                 as4::build_receipt(&creds, &i.meta.message_id, &i.signed_references, "receiver.test")
             })
             .await
@@ -425,9 +428,10 @@ async fn refuse(State(r): State<Refuser>, headers: HeaderMap, body: Bytes) -> ax
         Some(Reply::Unsigned(e)) => (e, false),
         None => (r.answer.lock().unwrap().clone(), true),
     };
-    let creds = r.creds.clone();
+    let (creds, seen) = (r.creds.clone(), r.seen.clone());
     let xml = tokio::task::spawn_blocking(move || {
         let id = as4::receive(&ct, &body, &creds, &|_| Ok(()), Limits::default()).ok().map(|i| i.meta.message_id);
+        seen.lock().unwrap().extend(id.clone());
         if signed {
             as4::build_error(&creds, id.as_deref(), &e, "receiver.test")
         } else {
@@ -456,6 +460,7 @@ async fn refuser_env(
         creds: Arc::new(Credentials::from_pem(&receiver_pem, &receiver_key).unwrap()),
         answer: Arc::new(Mutex::new(EbmsError::other("x"))),
         script: Default::default(),
+        seen: Default::default(),
     };
     let (l, url) = bind().await;
     serve(l, Router::new().route("/as4", post(refuse)).with_state(r.clone()));
@@ -603,24 +608,35 @@ async fn rw30_a_status_message_that_its_receiver_refuses_for_good_is_given_up_at
     assert_eq!(attempts, Some(1));
 }
 
+/// Refused for good (a signed, final error), then retried by the operator after the job's history is gone
+/// (RETENTION_OPERATIONAL_DAYS). Where the first attempt had no answer the same message goes again: the receiver registered
+/// its MessageId, so its duplicate notice is no delivery. What was refused each time is not there, and goes as another one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rw31_a_refusal_still_counts_after_the_operators_retry_once_the_job_history_is_gone() {
     let (env, r) = need_db!(refuser_env("rw_refused_retry", &[], |_| {}).await);
     let ((_, a), _) = env.seller_and_buyer().await;
-    // Refused for good (a signed, final error), then retried by the operator after the job's history is gone
-    // (RETENTION_OPERATIONAL_DAYS): the receiver registered the MessageId, so its duplicate notice is no delivery.
-    *r.script.lock().unwrap() = [Reply::Signed(EbmsError::new("EBMS:0004", "Other", "PEPPOL:NOT_SERVICED"))].into();
-    let (_, d) = env.submit(&a, &invoice(1), None).await;
-    let id = d["id"].as_str().unwrap().to_string();
-    attempts(&env, 1).await;
-    assert_eq!(env.doc(&a, &id).await["state"], "failed");
-    sqlx::query("DELETE FROM jobs WHERE kind = 'send'").execute(&env.st.db).await.unwrap();
-    sqlx::query("DELETE FROM job_history").execute(&env.st.db).await.unwrap();
-    fiscenvo_asp::cli::command(&env.st, "document-retry", std::slice::from_ref(&id)).await.unwrap();
-    *r.script.lock().unwrap() = [Reply::Signed(duplicate_notice())].into();
-    attempts(&env, 1).await;
-    let v = env.doc(&a, &id).await;
-    assert_eq!(v["state"], "failed", "RW-31: {v}");
+    let refused = || Reply::Signed(EbmsError::new("EBMS:0004", "Other", "PEPPOL:NOT_SERVICED"));
+    for (n, first, then, state) in [
+        (1, vec![Reply::Gateway, refused()], Reply::Signed(duplicate_notice()), "failed"),
+        (2, vec![refused()], Reply::Receipt, "sent"),
+    ] {
+        let rounds = first.len();
+        *r.script.lock().unwrap() = first.into();
+        r.seen.lock().unwrap().clear();
+        let (_, d) = env.submit(&a, &invoice(n), None).await;
+        let id = d["id"].as_str().unwrap().to_string();
+        attempts(&env, rounds).await;
+        assert_eq!(env.doc(&a, &id).await["state"], "failed");
+        sqlx::query("DELETE FROM jobs WHERE kind = 'send'").execute(&env.st.db).await.unwrap();
+        sqlx::query("DELETE FROM job_history").execute(&env.st.db).await.unwrap();
+        fiscenvo_asp::cli::command(&env.st, "document-retry", std::slice::from_ref(&id)).await.unwrap();
+        *r.script.lock().unwrap() = [then].into();
+        attempts(&env, 1).await;
+        let v = env.doc(&a, &id).await;
+        assert_eq!(v["state"], state, "RW-31 case {n}: {v}");
+        let seen = r.seen.lock().unwrap().clone();
+        assert_eq!((seen.len(), seen[0] == seen[1]), (2, state == "failed"), "RW-31 case {n}: {seen:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -676,6 +692,7 @@ async fn refused_while_the_database_goes_away(
         creds: Arc::new(Credentials::from_pem(&receiver_pem, &receiver_key).unwrap()),
         answer: Arc::new(Mutex::new(duplicate_notice())),
         script: Arc::new(Mutex::new([Reply::Signed(EbmsError::other("backend failure"))].into())),
+        seen: Default::default(),
     };
     let (l, url) = bind().await;
     serve(l, Router::new().route("/as4", post(refuse)).with_state(r));
@@ -783,6 +800,7 @@ async fn rw31_a_signed_receipt_clears_an_earlier_refusal_and_delivered_report_pa
         creds: Arc::new(Credentials::from_pem(&receiver_pem, &receiver_key).unwrap()),
         answer: Arc::new(Mutex::new(EbmsError::other("x"))),
         script: Default::default(),
+        seen: Default::default(),
     };
     let (l, url) = bind().await;
     serve(l, Router::new().route("/as4", post(refuse)).with_state(r2.clone()));
@@ -838,6 +856,7 @@ async fn rw31_signed_acceptance_is_monotonic_and_persisted() {
         creds: Arc::new(Credentials::from_pem(&receiver_pem, &receiver_key).unwrap()),
         answer: Arc::new(Mutex::new(EbmsError::other("x"))),
         script: Default::default(),
+        seen: Default::default(),
     };
     let (l, url) = bind().await;
     serve(l, Router::new().route("/as4", post(refuse)).with_state(r.clone()));
@@ -949,6 +968,7 @@ async fn rw32_signed_permanent_error_cannot_fail_previously_accepted_document() 
         creds: Arc::new(Credentials::from_pem(&receiver_pem, &receiver_key).unwrap()),
         answer: Arc::new(Mutex::new(EbmsError::other("x"))),
         script: Default::default(),
+        seen: Default::default(),
     };
     let (l, url) = bind().await;
     serve(l, Router::new().route("/as4", post(refuse)).with_state(r.clone()));
@@ -1499,11 +1519,13 @@ async fn rw31_monthly_report_checkpoints_bind_receiver_and_fence_lease() {
         creds: Arc::new(Credentials::from_pem(&pem_a, &key_a).unwrap()),
         answer: Arc::new(Mutex::new(EbmsError::other("x"))),
         script: Default::default(),
+        seen: Default::default(),
     };
     let rb = Refuser {
         creds: Arc::new(Credentials::from_pem(&pem_b, &key_b).unwrap()),
         answer: Arc::new(Mutex::new(EbmsError::other("x"))),
         script: Default::default(),
+        seen: Default::default(),
     };
     let (la, url_a) = bind().await;
     let (lb, url_b) = bind().await;
@@ -1616,6 +1638,7 @@ async fn rw34_a_receiver_that_rotated_its_certificate_is_looked_up_again_on_the_
         creds: Arc::new(receiver.clone()),
         answer: Arc::new(Mutex::new(EbmsError::decrypt())),
         script: Default::default(),
+        seen: Default::default(),
     };
     let (l, url) = bind().await;
     serve(

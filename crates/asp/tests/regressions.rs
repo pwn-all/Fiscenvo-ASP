@@ -486,7 +486,12 @@ async fn a_job_whose_worker_died_on_the_last_attempt_still_gets_its_final_state(
         .await
         .unwrap();
     env.run_jobs().await;
-    assert_eq!(env.doc(&ka, &id.to_string()).await["fta_state"], "failed");
+    let d = env.doc(&ka, &id.to_string()).await;
+    assert_eq!(
+        (d["fta_state"].as_str(), d["failure"]["code"].as_str()),
+        (Some("failed"), Some("service_error")),
+        "{d}"
+    );
 }
 
 // ---- SSRF through SMP endpoints --------------------------------------------------------------------------------

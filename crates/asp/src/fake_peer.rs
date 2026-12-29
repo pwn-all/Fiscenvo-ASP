@@ -32,8 +32,17 @@ pub struct FakePeer {
     pub fail_next: Arc<Mutex<u32>>,
     /// While true, answer HTTP 503 to every AS4 POST (simulates a Corner 5 outage without losing stats).
     pub down: Arc<std::sync::atomic::AtomicBool>,
+    /// While true, take every message, and lose the receipt on the way (HTTP 502).
+    pub loses_receipts: Arc<std::sync::atomic::AtomicBool>,
     /// While true, refuse every message for good (a signed ebMS error).
     pub refuse: Arc<std::sync::atomic::AtomicBool>,
+    /// While true, refuse every message for a reason that passes (EBMS:0102).
+    pub cannot_decrypt: Arc<std::sync::atomic::AtomicBool>,
+    /// Remember the MessageIds of what was refused, and refuse their repeats as duplicates (EBMS:4001), as phase4 does. Such
+    /// a refusal is never slow, and not remembered when the sender has hung up before it: nobody can tell one that is lost
+    /// from a lost receipt, once the repeat is a duplicate.
+    pub remembers: Arc<std::sync::atomic::AtomicBool>,
+    pub refused: Arc<Mutex<std::collections::HashSet<String>>>,
     /// Where to send MLS confirmations for Tax Data Documents: AS4 URL and certificate of the reporter's AP.
     pub confirm_to: Option<(String, Cert)>,
     pub http: reqwest::Client,
@@ -57,7 +66,11 @@ impl FakePeer {
             delay_ms: Default::default(),
             fail_next: Default::default(),
             down: Default::default(),
+            loses_receipts: Default::default(),
             refuse: Default::default(),
+            cannot_decrypt: Default::default(),
+            remembers: Default::default(),
+            refused: Default::default(),
             confirm_to,
             verdict: Arc::new(Mutex::new(Some(Code::Accepted))),
             verdicts: Default::default(),
@@ -144,24 +157,41 @@ async fn receive(State(p): State<FakePeer>, headers: HeaderMap, body: Bytes) -> 
     }
     let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let creds = p.creds.clone();
-    let refuse = p.refuse.load(std::sync::atomic::Ordering::Relaxed);
+    let is = |switch: &std::sync::atomic::AtomicBool| switch.load(std::sync::atomic::Ordering::Relaxed);
+    let refusal = match (is(&p.refuse), is(&p.cannot_decrypt)) {
+        (true, _) => Some(as4::EbmsError::value_inconsistent("refused")),
+        (_, true) => Some(as4::EbmsError::decrypt()),
+        _ => None,
+    };
+    let remembered = is(&p.remembers).then(|| p.refused.clone());
+    let remembers = remembered.is_some();
     let result = tokio::task::spawn_blocking(move || {
         let inbound = as4::receive(&ct, &body, &creds, &|_| Ok(()), Limits::default());
-        match inbound {
-            Ok(i) if refuse => {
-                let e = as4::EbmsError::value_inconsistent("refused");
-                (None, as4::build_error(&creds, Some(&i.meta.message_id), &e, "fake.peer"), None)
+        let refusal = match (&inbound, remembered) {
+            (Ok(i), Some(ids)) if ids.lock().expect("lock").contains(&i.meta.message_id) => {
+                Some(as4::EbmsError::new("EBMS:4001", "DuplicateDetected", "Duplicate message"))
             }
-            Ok(i) => {
+            _ => refusal,
+        };
+        match (inbound, refusal) {
+            (Ok(i), Some(e)) => {
+                (None, as4::build_error(&creds, Some(&i.meta.message_id), &e, "fake.peer"), Some(i.meta.message_id))
+            }
+            (Ok(i), None) => {
                 let receipt = as4::build_receipt(&creds, &i.meta.message_id, &i.signed_references, "fake.peer");
                 (Some(String::from_utf8_lossy(&i.sbd).into_owned()), receipt, Some(i.meta.message_id))
             }
-            Err(r) => (None, as4::build_error(&creds, r.ref_to.as_deref(), &r.error, "fake.peer"), None),
+            (Err(r), _) => (None, as4::build_error(&creds, r.ref_to.as_deref(), &r.error, "fake.peer"), None),
         }
     })
     .await;
     let Ok((sbd, answer, message_id)) = result else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
-    let repeat = message_id.is_some_and(|m| !p.message_ids.lock().expect("lock").insert(m));
+    let at_once = remembers && sbd.is_none();
+    if at_once && let Some(id) = &message_id {
+        p.refused.lock().expect("lock").insert(id.clone());
+    }
+    let lost = sbd.is_some() && p.loses_receipts.load(std::sync::atomic::Ordering::Relaxed);
+    let repeat = sbd.is_some() && message_id.is_some_and(|m| !p.message_ids.lock().expect("lock").insert(m));
     if repeat {
         p.duplicates.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     } else if let Some(sbd) = sbd {
@@ -175,10 +205,13 @@ async fn receive(State(p): State<FakePeer>, headers: HeaderMap, body: Bytes) -> 
             tokio::spawn(confirm(p.clone(), target, h, code));
         }
     }
+    if lost {
+        return (StatusCode::BAD_GATEWAY, "simulated loss of the receipt").into_response();
+    }
     // Slow after taking the message, until `delay_ms` says otherwise: a sender that gives up now has delivered it without
     // knowing.
     let taken = std::time::Instant::now();
-    while taken.elapsed().as_millis() < u128::from(p.delay_ms.load(std::sync::atomic::Ordering::Relaxed)) {
+    while !at_once && taken.elapsed().as_millis() < u128::from(p.delay_ms.load(std::sync::atomic::Ordering::Relaxed)) {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     (StatusCode::OK, [(header::CONTENT_TYPE, as4::SOAP_CT)], answer).into_response()

@@ -232,6 +232,30 @@ pub(crate) async fn load_tdd_attempts(
     Ok(out)
 }
 
+/// Where a document of ours went before the transmission that counts: refused there each time, or without an answer
+/// until its receiver moved to another access point.
+pub(crate) async fn earlier_transmissions(
+    st: &AppState,
+    pool: &sqlx::PgPool,
+    id: Uuid,
+) -> Result<Vec<serde_json::Value>, sqlx::Error> {
+    let rows: Vec<(i32, String, String, Option<time::OffsetDateTime>, Option<time::OffsetDateTime>)> = sqlx::query_as(
+        "SELECT e.send_no, e.peer_ap, e.instance_id, e.sent_at, e.confirmed_at
+           FROM earlier_transmissions e JOIN documents d ON d.id = e.document_id
+          WHERE e.document_id = $1 AND (e.send_no, e.peer_ap) IS DISTINCT FROM (d.send_no, d.peer_ap)
+          ORDER BY e.send_no, e.sent_at",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?;
+    let line = |(no, peer_ap, instance_id, sent, confirmed): (i32, String, String, Option<_>, Option<_>)| {
+        let as4_message_id = crate::transport::message_id(st, (id, &crate::jobs::document_transmission(no)));
+        json!({ "instance_id": instance_id, "as4_message_id": as4_message_id, "peer_ap": peer_ap,
+                "sent_at": sent.map(crate::rfc3339), "confirmed_at": confirmed.map(crate::rfc3339) })
+    };
+    Ok(rows.into_iter().map(line).collect())
+}
+
 async fn write_lines(
     st: &AppState,
     client: Uuid,
@@ -295,6 +319,7 @@ async fn write_lines(
             .map(|(s, d, at)| json!({ "event": s, "detail": d.and_then(|d| st.vault.open_string(&format!("event:{id}"), &d).ok()), "at": crate::rfc3339(at) }))
             .collect();
         let tdd_attempts = load_tdd_attempts(st, &st.read_db, id).await?;
+        let earlier = earlier_transmissions(st, &st.read_db, id).await.map_err(|e| e.to_string())?;
         let (tdd_id, withdraw_id) = (d.tdd_instance_id.as_deref(), d.tdd_withdraw_instance_id.as_deref());
         let record = json!({
             "id": id, "direction": d.direction, "state": d.state, "fta_state": d.fta_state, "number": d.number,
@@ -307,6 +332,7 @@ async fn write_lines(
             "tdd_withdraw_base64": open("tdd_withdraw", withdraw_id, d.tdd_withdraw).await?.map(b64),
             "tdd_withdraw_receipt_base64": open("tdd_withdraw_receipt", None, d.tdd_withdraw_receipt).await?.map(b64),
             "tdd_attempts": tdd_attempts,
+            "earlier_transmissions": earlier,
             "pint_version": d.pint_version,
             "events": events,
         });

@@ -3,7 +3,8 @@
 //! the sealed archive, events and webhooks, and the job queue; there its jobs run here instead of on the Peppol
 //! network: a simulated receiving access point (delivery, then its MLS) and a simulated corner 5 (the Tax Data
 //! Document is built and kept, then a verdict). A few receiver ids force failures (`UNREACHABLE`,
-//! `RECEIVER_REJECTS`, `FTA_REJECTS`, `ANSWERS_LATE`). Its participants need no verification and are never published.
+//! `RECEIVER_REJECTS`, `FTA_REJECTS`, `ANSWERS_LATE`, `REFUSED_AT_FIRST`). Its participants need no verification and
+//! are never published.
 //!
 //! Defence in depth: a sandbox account's API requests and jobs run inside `net::sandboxed`, where the Peppol
 //! client, the transport, the clients of the SML and the Peppol Directory and the corner-5 sender all refuse to act; the
@@ -28,6 +29,7 @@ use crate::AppState;
 use crate::auth::{Caller, SANDBOX_KEY_PREFIX};
 use crate::blob::{unless_large, whole};
 use crate::error::{ApiError, ApiResult};
+use crate::failure::{self, Failure, Reason};
 use crate::jobs::{Job, Outcome};
 use crate::pipeline::{self, ReceiveError, Received};
 use crate::transport::SendError;
@@ -42,6 +44,9 @@ pub const RECEIVER_REJECTS: &str = "0235:1999999902";
 pub const FTA_REJECTS: &str = "0235:1999999903";
 /// Its access point takes a document at the second attempt only, and the client is told of the delay before.
 pub const ANSWERS_LATE: &str = "0235:1999999904";
+
+/// Its access point does not take the message: the document fails, and arrives once its client has it sent again.
+pub const REFUSED_AT_FIRST: &str = "0235:1999999905";
 
 /// The access point a simulated inbound document comes from, as events name it.
 pub const SANDBOX_PEER: &str = "SANDBOX";
@@ -374,6 +379,8 @@ struct Doc {
     has_tdd: bool,
     /// Its client was told that it has not arrived yet.
     delayed: bool,
+    /// Its access point has refused it, and its client had it sent again.
+    sent_again: bool,
 }
 
 impl Doc {
@@ -386,16 +393,16 @@ impl Doc {
 /// A sandbox document (never a production one, whatever the job says).
 async fn doc(st: &AppState, id: Uuid) -> Result<Doc, Outcome> {
     #[allow(clippy::type_complexity)]
-    let row: Option<(String, bool, String, String, String, String, bool, bool, bool)> = sqlx::query_as(
+    let row: Option<(String, bool, String, String, String, String, bool, bool, bool, bool)> = sqlx::query_as(
         "SELECT direction, report_only, state, fta_state, sender, receiver, acknowledged_at IS NOT NULL, tdd IS NOT NULL,
-                delayed_at IS NOT NULL
+                delayed_at IS NOT NULL, send_no > 0
            FROM documents WHERE id = $1 AND sandbox",
     )
     .bind(id)
     .fetch_optional(&st.db)
     .await
     .map_err(db)?;
-    let (direction, report_only, state, fta_state, sender, receiver, acknowledged, has_tdd, delayed) =
+    let (direction, report_only, state, fta_state, sender, receiver, acknowledged, has_tdd, delayed, sent_again) =
         row.ok_or_else(|| Outcome::Fail("no such sandbox document".into()))?;
     Ok(Doc {
         outbound: direction == pipeline::OUTBOUND,
@@ -407,6 +414,7 @@ async fn doc(st: &AppState, id: Uuid) -> Result<Doc, Outcome> {
         acknowledged,
         has_tdd,
         delayed,
+        sent_again,
     })
 }
 
@@ -415,26 +423,35 @@ fn db(e: sqlx::Error) -> Outcome {
     Outcome::Retry("database unavailable".into())
 }
 
-/// A state change (and the next simulated step, after SANDBOX_STEP_SECS), recorded by the job's lease holder in
-/// the transaction that ends the job: a lost COMMIT answer or a lease taken over never records a step twice.
+/// A state change (and the next simulated step, after SANDBOX_STEP_SECS), recorded by the job's lease holder in the
+/// transaction that ends the job: a lost COMMIT answer or a lease taken over never records a step twice. `refused`: by
+/// the other side, the document or its report.
 async fn step(
     st: &AppState,
     job: &Job,
     state: Option<&str>,
     fta: Option<&str>,
     detail: &str,
+    refused: Option<Failure>,
     next: Option<(&str, i32)>,
 ) -> Outcome {
     let r = async {
         let mut tx = st.db.begin().await?;
         crate::jobs::fence_done(&mut tx, job).await?;
+        // (Before the event, whose webhook says why.)
+        match (&refused, state) {
+            (Some(why), Some(_)) => {
+                failure::keep_in(&mut tx, st, job.ref_id, why).await?;
+                sqlx::query("UPDATE documents SET mls_rejected = true WHERE id = $1 AND state = 'sent'")
+                    .bind(job.ref_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            (Some(why), None) => failure::keep_of_report_in(&mut tx, st, job.ref_id, why).await?,
+            (None, _) => {}
+        }
         pipeline::transition_in(&mut tx, st, job.ref_id, state, fta, Some(detail)).await?;
-        if job.kind == "sim_mls" && state == Some("failed") {
-            sqlx::query("UPDATE documents SET mls_rejected = true WHERE id = $1 AND state = 'failed'")
-                .bind(job.ref_id)
-                .execute(&mut *tx)
-                .await?;
-        } else if job.kind == "sim_fta" && fta == Some("rejected") {
+        if refused.is_some() {
             sqlx::query("UPDATE documents SET fta_mls_rejected = true WHERE id = $1 AND fta_state = 'rejected'")
                 .bind(job.ref_id)
                 .execute(&mut *tx)
@@ -455,6 +472,12 @@ async fn step(
     }
 }
 
+/// What a status message says when the simulated other side refuses something.
+fn simulated_reason() -> [Reason; 1] {
+    let text = "[TEST-01] refused by the sandbox's test receiver, whatever the document says";
+    [Reason { location: Some("/*/cbc:ID".into()), ..Reason::new(Some("BV"), text) }]
+}
+
 /// The simulated receiving access point takes the document (a signed receipt, in the real network).
 async fn send(st: &AppState, job: &Job) -> Outcome {
     let d = match doc(st, job.ref_id).await {
@@ -465,7 +488,17 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
         return Outcome::Done;
     }
     if let Some(why) = unreachable(&d.receiver) {
-        return Outcome::Fail(why);
+        return Outcome::FailFor(why, Failure::receiver_not_on_peppol());
+    }
+    if d.receiver.eq_ignore_ascii_case(REFUSED_AT_FIRST) && !d.sent_again {
+        // It has gone out once, and the refusal is its answer (`transport::record_refusal`).
+        let counted = "UPDATE documents SET send_unanswered = 0, send_refusal = gen_random_uuid() WHERE id = $1";
+        if let Err(e) = sqlx::query(counted).bind(job.ref_id).execute(&st.db).await {
+            return db(e);
+        }
+        let (code, detail) = ("EBMS:0004", "PEPPOL:NOT_SERVICED");
+        let why = format!("the simulated access point refused the message: {code} {detail} (sandbox test trigger)");
+        return Outcome::FailFor(why, Failure::refused_by_access_point(Reason::new(Some(code), detail)));
     }
     if d.receiver.eq_ignore_ascii_case(ANSWERS_LATE) && !d.delayed {
         let step = st.cfg.cluster.sandbox_step.as_secs() as i64;
@@ -481,7 +514,7 @@ async fn send(st: &AppState, job: &Job) -> Outcome {
     let answered = ubl::is_uae(&d.sender)
         || st.cfg.mls_type.eq_ignore_ascii_case("ALWAYS_SEND")
         || d.receiver.eq_ignore_ascii_case(RECEIVER_REJECTS);
-    step(st, job, Some("sent"), None, detail, answered.then_some(pipeline::JOB_SIM_MLS)).await
+    step(st, job, Some("sent"), None, detail, None, answered.then_some(pipeline::JOB_SIM_MLS)).await
 }
 
 /// The receiver's MLS: AP, or RE for the trigger.
@@ -493,17 +526,15 @@ async fn receiver_answers(st: &AppState, job: &Job) -> Outcome {
     if d.state != "sent" {
         return Outcome::Done;
     }
-    let (state, detail) = if d.receiver.eq_ignore_ascii_case(RECEIVER_REJECTS) {
-        (
-            "failed",
-            format!(
-                "MLS RE: the receiver refused the document (simulated receiver; sandbox test trigger {RECEIVER_REJECTS})"
-            ),
-        )
-    } else {
-        ("delivered", "MLS AP: the receiver accepted the document (simulated receiver)".to_string())
-    };
-    step(st, job, Some(state), None, &detail, None).await
+    if d.receiver.eq_ignore_ascii_case(RECEIVER_REJECTS) {
+        let detail = format!(
+            "MLS RE: the receiver refused the document (simulated receiver; sandbox test trigger {RECEIVER_REJECTS})"
+        );
+        let refused = Failure::refused_by_receiver(simulated_reason());
+        return step(st, job, Some("failed"), None, &detail, Some(refused), None).await;
+    }
+    let detail = "MLS AP: the receiver accepted the document (simulated receiver)";
+    step(st, job, Some("delivered"), None, detail, None, None).await
 }
 
 /// The Tax Data Document is built and kept as for a real report, then handed to the simulated corner 5.
@@ -522,7 +553,7 @@ async fn report(st: &AppState, job: &Job) -> Outcome {
         return o;
     }
     let detail = "Tax Data Document handed to the sandbox's simulated corner 5 (nothing was reported to the FTA)";
-    step(st, job, None, Some("reported"), detail, Some(pipeline::JOB_SIM_FTA)).await
+    step(st, job, None, Some("reported"), detail, None, Some(pipeline::JOB_SIM_FTA)).await
 }
 
 async fn build_tdd(st: &AppState, job: &Job, d: &Doc) -> Result<(), Outcome> {
@@ -592,12 +623,13 @@ async fn fta_answers(st: &AppState, job: &Job) -> Outcome {
     if d.fta_state != "reported" {
         return Outcome::Done;
     }
-    let (fta, detail) = if d.counterparty().eq_ignore_ascii_case(FTA_REJECTS) {
-        ("rejected", format!("MLS RE from the simulated corner 5 (sandbox test trigger {FTA_REJECTS})"))
-    } else {
-        ("accepted", "MLS AP from the simulated corner 5".to_string())
-    };
-    step(st, job, None, Some(fta), &detail, None).await
+    if d.counterparty().eq_ignore_ascii_case(FTA_REJECTS) {
+        let detail = format!("MLS RE from the simulated corner 5 (sandbox test trigger {FTA_REJECTS})");
+        let reporter = if d.outbound { &d.sender } else { &d.receiver };
+        let refused = Failure::report_refused(reporter).because(simulated_reason());
+        return step(st, job, None, Some("rejected"), &detail, Some(refused), None).await;
+    }
+    step(st, job, None, Some("accepted"), "MLS AP from the simulated corner 5", None, None).await
 }
 
 /// The MLS to the sender of an inbound document: as on the real network (RE when it failed validation, AP once
@@ -616,7 +648,7 @@ async fn mls(st: &AppState, job: &Job) -> Outcome {
         _ => "AB",
     };
     let detail = format!("MLS {code} to the sender's access point (simulated; nothing left this service)");
-    step(st, job, None, None, &detail, None).await
+    step(st, job, None, None, &detail, None, None).await
 }
 
 // ---- retention ----------------------------------------------------------------------------------------------

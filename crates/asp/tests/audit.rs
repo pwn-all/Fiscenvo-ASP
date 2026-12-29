@@ -336,6 +336,8 @@ async fn what_a_client_changes_with_its_key_is_recorded_with_the_key() {
     let (code, d) = env.submit(&key, &invoice(1), None).await;
     assert_eq!(code, 202, "{d}");
     let d = d["id"].as_str().unwrap();
+    sql(&env, "UPDATE jobs SET done_at = now() WHERE kind = 'send'; UPDATE documents SET state = 'failed'").await;
+    call(M::POST, &format!("/v1/documents/{d}/retry"), None).await;
     call(M::POST, &format!("/v1/documents/{d}/cancel"), Some(json!({ "reason": "Mariam said so" }))).await;
     let days = url::form_urlencoded::parse(around_now().as_bytes()).into_owned().collect::<Vec<_>>();
     let host = env.hook_url.strip_suffix("/hook").unwrap();
@@ -348,6 +350,7 @@ async fn what_a_client_changes_with_its_key_is_recorded_with_the_key() {
             ("webhook.set", host, json!({})),
             ("webhook.delete", "", json!({})),
             ("archive.export", "", json!({ "from": days[0].1, "to": days[1].1 })),
+            ("document.retry", d, json!({ "queued": ["send"], "confirm_c5_missing": false })),
             ("document.cancel", d, json!({})),
         ]
         .map(|(action, target, detail)| (action.to_string(), target.to_string(), detail))
@@ -359,7 +362,8 @@ async fn what_a_client_changes_with_its_key_is_recorded_with_the_key() {
     assert_eq!(env.call(&key, M::DELETE, &format!("/v1/participants/{p}"), None).await.0, 404);
     assert_eq!(env.call(&key, M::PUT, "/v1/webhook", Some(json!({ "url": "ftp://x" }))).await.0, 400);
     assert_eq!(env.get(&key, "/v1/archive/export?from=2026-01-01&to=2025-01-01").await.0, 400);
-    assert_eq!(recorded().await.len(), 7);
+    assert_eq!(env.call(&key, M::POST, &format!("/v1/documents/{d}/retry"), None).await.0, 409);
+    assert_eq!(recorded().await.len(), 8);
     verify(&env, None).await.unwrap();
     // A partner's client: its partner finds the entry too.
     let customer = op(&env, "client-create", &["Oasis Retail", "production", &partner.to_string()]).await;
