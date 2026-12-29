@@ -148,7 +148,7 @@ to your overlay, as the base looks at the CPU only now. From 2.1 or 2.0.1 it is 
 New for operators:
 
 - **Upgrades to paste.** [One block](DEPLOYMENT.md#upgrades) for each way to run it, and one for the way back: one process for everything,
-  separate services on hosts, Compose, Kubernetes. Each ends at what fails, while the old release goes on.
+  separate services on hosts, Compose, Kubernetes. Each ends at what fails, and what still runs goes on.
 - **A restart of one process** is over in a moment. It finishes its jobs first and answers requests meanwhile; it was away for as long as
   its slowest receiver took, up to a minute. And it no longer looks through all stored documents at each start.
 - **`migrate` says what it has done:** the number of the schema, and how many migrations it has applied. When a backup or a long report

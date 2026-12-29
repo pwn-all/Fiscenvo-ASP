@@ -174,7 +174,7 @@ fn pasted(block: &str, fails: &str) -> (bool, Vec<String>) {
         kubectl() {
           case "$*" in
             *' get pods') ;;
-            *'{.status.succeeded}{.status.failed}') echo 1 ;;
+            *'{.status.succeeded}{.status.failed}') [ ! -e looked ] || echo 1; : > looked ;;
             *'{.status.succeeded}') [ "$FAILS" = migrated ] || echo 1 ;;
             *) call kubectl "$@" ;;
           esac
@@ -268,6 +268,7 @@ fn each_block_of_an_upgrade_goes_in_its_order_and_ends_at_what_fails() {
             &[
                 "delete job asp-migrate",
                 "apply -k ",
+                resumed[2],
                 "status deployment/asp-api ",
                 stops[0],
                 resumed[1],
@@ -301,6 +302,9 @@ fn each_block_of_an_upgrade_goes_in_its_order_and_ends_at_what_fails() {
                 );
             }
             assert!(pasted(&block, "rollout pause").0, "a second time");
+            // A pod whose image cannot be pulled never ends: the reader has to see it.
+            let seen = when(&calls, "get pods -l job-name=asp-migrate ").is_some();
+            assert_eq!(seen, steps.contains(&"migrated"));
         }
     }
 }

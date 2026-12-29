@@ -38,16 +38,16 @@ round. Newer workers know what older nodes write, not the other way round.
 * No backup (`pg_dump`) or long report may be running: `migrate` waits five seconds for a table that is in use, the clients
   wait with it, and then it gives up with nothing changed. Run it again later.
 
-**What others see:** nothing on Kubernetes, or wherever a second replica stands behind a load balancer. On one host the web
-server in front answers `502` while a process is replaced: for 0.5 to 4 s with separate services or Compose, for a second or
-less with one process for everything (one of a release before 2.2.1 first ends its last job, up to a minute). Clients
+**What others see:** nothing on Kubernetes, or where a load balancer has a second replica and looks at `/readyz`. On one host
+the web server in front answers `502` while a process is replaced: for 0.5 to 4 s with separate services or Compose, for a
+second or less with one process for everything (one of a release before 2.2.1 first ends its last job, up to a minute). Clients
 [repeat](API.md#retrying-safely), and so do other access points. A worker finishes what it has in hand, a large document in up
 to a minute; nothing else is sent meanwhile.
 
-**Each block is one chain,** for `bash`: what fails ends it, and what still runs goes on. Mend what it says, or what the log of
-a program says that does not start, and paste it again. After each step it waits for the new process, as `systemctl restart`
-succeeds also when a program ends at once. The way back stops twice until you press Enter: to 2.1 or 2.0.1 [a
-query](#back-to-21-or-201) has to be empty first. (Ctrl-D ends it there.)
+**Each block is one chain,** for `bash`: it waits after each step until the new process is ready, what fails ends it, and what
+still runs goes on. Mend what it says, or what the log of a program says that does not start, and paste it again; or go back
+from there. The way back stops twice until you press Enter: to 2.1 or 2.0.1 [a query](#back-to-21-or-201) has to be empty
+first. (Ctrl-D ends it there.)
 
 ### On hosts
 
@@ -55,9 +55,9 @@ As root in the unpacked archive. **One process for everything** (with PgBouncer 
 below; where several such processes run, stop all of them before the first one starts again):
 
 ```sh
-ready() { for p; do curl -fs --retry 60 --retry-delay 1 --retry-connrefused "127.0.0.1:$p/readyz" && echo " :$p" ||
-  { curl -sS "127.0.0.1:$p/readyz"; echo; return 1; }; done; }          # waits a minute at most, then says why
-install -m 0755 fiscenvo-asp asp-* /usr/local/bin/ &&                   # what runs goes on
+ready() { for p; do curl -fs --retry 60 --retry-delay 1 --retry-max-time 60 --retry-connrefused "127.0.0.1:$p/readyz" &&
+  echo " :$p" || { curl -sS "127.0.0.1:$p/readyz"; echo; return 1; }; done; }     # waits for a minute, then says why not
+install -m 0755 fiscenvo-asp asp-* /usr/local/bin/ &&                              # what runs goes on
 systemd-run --pipe --wait --collect -p User=fiscenvo-asp -p Group=fiscenvo-asp \
   -p EnvironmentFile=/etc/fiscenvo-asp/asp.env /usr/local/bin/fiscenvo-asp migrate &&
 systemctl restart fiscenvo-asp && ready 9090
@@ -65,12 +65,12 @@ systemctl restart fiscenvo-asp && ready 9090
 
 Back it is the same block, in the unpacked archive of the older release: to 2.1 or 2.0.1 once the query is empty.
 
-**Separate services.** With several hosts run `migrate` on one of them, and each line after it on all that have the service
-before you go on to the next:
+**Separate services.** With several hosts run `migrate` on one of them, and each line after it on one host after the other
+before you go on to the next line. Leave out what a host does not run.
 
 ```sh
-ready() { for p; do curl -fs --retry 60 --retry-delay 1 --retry-connrefused "127.0.0.1:$p/readyz" && echo " :$p" ||
-  { curl -sS "127.0.0.1:$p/readyz"; echo; return 1; }; done; }
+ready() { for p; do curl -fs --retry 60 --retry-delay 1 --retry-max-time 60 --retry-connrefused "127.0.0.1:$p/readyz" &&
+  echo " :$p" || { curl -sS "127.0.0.1:$p/readyz"; echo; return 1; }; done; }
 install -m 0755 fiscenvo-asp /usr/local/bin/ &&
 systemd-run --pipe --wait --collect -p User=asp-worker -p Group=asp-worker -p EnvironmentFile=/etc/fiscenvo-asp/asp.env \
   -p EnvironmentFile=/etc/fiscenvo-asp/migrate.env /usr/local/bin/fiscenvo-asp migrate &&
@@ -92,7 +92,8 @@ install -m 0755 asp-worker fiscenvo-asp /usr/local/bin/ && systemctl restart asp
 
 ### With Compose
 
-As root in the directory of your `docker-compose.yml`, with the variables exported that you start it with:
+As root in the directory of your `docker-compose.yml`, with the variables exported that you start it with. The block replaces
+that file: what you have changed in it goes into [your override file](#docker-compose-the-prod-profile) first.
 
 ```sh
 cp -r ../fiscenvo-asp-2.2.1-linux-x86_64/{docker-compose.yml,deploy} . &&      # from the unpacked archive
@@ -108,8 +109,8 @@ No plain `up -d` instead: it runs `migrate` once more while the old containers a
 in any case: choose its hour.
 
 Back, with the older files in the place of the newer ones, so that every later command stays at the older release too. Those up
-to 2.2.0 have no health check, and `--wait` is content with a container that runs: see before each step that `docker compose
---profile prod ps` does not say `Restarting`.
+to 2.2.0 know no variables for [the ports](#docker-compose-the-prod-profile). Nor have they a health check, and `--wait` is
+content with a container that runs: see before each step that `docker compose --profile prod ps` does not say `Restarting`.
 
 ```sh
 cp -r ../fiscenvo-asp-2.2.0/{docker-compose.yml,deploy} . && export ASP_IMAGE=ghcr.io/pwn-all/fiscenvo-asp:2.2.0 &&
@@ -129,7 +130,8 @@ and names the manifests of the new release now:
 k() { kubectl -n fiscenvo-asp "$@"; }
 finished() { for d; do k rollout status "deployment/$d" || return; done    # the new pods are ready, and the old ones gone
   while k get pods | grep Terminating; do sleep 5; done; }
-migrated() { until k get job asp-migrate -o jsonpath='{.status.succeeded}{.status.failed}' | grep -q .; do sleep 2; done
+migrated() { until k get job asp-migrate -o jsonpath='{.status.succeeded}{.status.failed}' | grep -q .; do sleep 5
+    k get pods -l job-name=asp-migrate --no-headers; done                  # (`ErrImagePull`? Ctrl-C, mend it, paste again)
   k logs job/asp-migrate; [ "$(k get job asp-migrate -o jsonpath='{.status.succeeded}')" = 1 ]; }
 k rollout pause deployment/asp-{worker,ap,smp,api}                         # (`already paused` when you repeat it: no harm)
 k delete job asp-migrate --ignore-not-found && kubectl apply -k overlay && migrated &&
@@ -142,8 +144,9 @@ Back, with these functions, once the overlay names the older manifests again. It
 specification that you have turned on since would be off otherwise, and its participants refuse everything.
 
 ```sh
-k rollout pause deployment/asp-{worker,ap,smp}
-k delete job asp-migrate --ignore-not-found && kubectl apply -k overlay && finished asp-api &&
+k rollout pause deployment/asp-{worker,ap,smp,api}
+k delete job asp-migrate --ignore-not-found && kubectl apply -k overlay &&
+k rollout resume deployment/asp-api && finished asp-api &&
 read -rp 'To 2.0.1 only when the query is empty [Enter] ' &&
 k rollout resume deployment/asp-ap deployment/asp-smp && finished asp-ap asp-smp &&
 read -rp 'To 2.1 or 2.0.1 only when the query is empty [Enter] ' &&
@@ -210,9 +213,9 @@ SELECT j.kind, j.ref_id AS document, d.envelope_bytes, j.waits_for, j.first_atte
 ```
 
 Most of it is through in a moment, and whatever else is queued may stay. What the query goes on showing waits for somebody who
-does not answer (`waits_for`), up to three days. Have its client cancel the document (`POST /v1/documents/{id}/cancel`; the
-older releases know it too), or put its sending aside like this. (`document-retry <document>` sends it once the newer release
-is back.)
+does not answer (`waits_for`). A `report` may stay then: it is built already. A `send` goes on for up to three days: have its
+client cancel the document (`POST /v1/documents/{id}/cancel`, which the older releases know too), or put it aside like this.
+(`UPDATE 0`: it is being tried, repeat it. `document-retry <document>` sends it once the newer release is back.)
 
 ```sql
 UPDATE jobs SET run_at = now() + interval '1 year', waits_for = NULL, done_at = CASE kind WHEN 'delay' THEN now() END
@@ -222,32 +225,49 @@ UPDATE jobs SET run_at = now() + interval '1 year', waits_for = NULL, done_at = 
 * **Clients go first:** no `/retry`, `?on=` or `specification` any more, for 2.0.1 no `end_user` and `directory` either, and no
   client that was generated from the reference of 2.2: the older answers lack its fields.
 * **No `document-retry` of the newer release** from the first step on. It makes another message (`send_no`) of what an access
-  point has refused, and an older worker sends that under the id of the first one, to be refused again, or to be booked twice
-  where an attempt had no answer. So leave alone what has failed as such a message (`SELECT id FROM documents WHERE send_no > 0
-  AND state = 'failed'`), also with `document-retry --failed-since … --yes` of the older release: it takes them along.
+  point has refused, and an older worker sends that under the id of the first one, to be refused again or booked twice. So leave
+  alone what has failed as such a message (`SELECT id FROM documents WHERE send_no > 0 AND state = 'failed'`), also with
+  `document-retry --failed-since … --yes` of the older release: it takes them along.
 
 **To 2.0.1 also:**
 
 * **Large documents may not wait.** Its workers fail for good at the report of an invoice of more than 500 000 XML nodes (some
-  5 MB of lines), and its access point refuses for good what is larger than its `MAX_DOCUMENT_BYTES`, also when your own client
-  has a `202` for it. Nor does it find a receiver behind its SMP's redirect, which is rare and shows in no query. What has
-  failed so, `document-retry` sends once the newer release is back.
-* **It gets the limits that it had**, as it does not bound what many large documents take at once: on hosts take [the
-  five](#what-peppol-asks-for) out of `asp.env`, `ap.env` and `smp.env` first; its Compose file and manifests have none. On
-  Kubernetes those that wait still have to pass the Ingress: at the first stop run `kubectl -n fiscenvo-asp annotate ingress
-  asp --overwrite nginx.ingress.kubernetes.io/proxy-body-size=201m` in another shell.
+  5 MB of lines), and its access point refuses for good what is larger than its `MAX_DOCUMENT_BYTES`, also from a client of
+  yours that has a `202` for it. Nor does it find a receiver behind its SMP's redirect, which is rare and shows in no query. What
+  has failed so, `document-retry` sends once the newer release is back.
+* **It gets the limits that it had**, as it does not bound what many large documents take at once: take [the
+  five](#what-peppol-asks-for) out of your own settings first (on hosts `asp.env`, `ap.env` and `smp.env`). Its Compose file and
+  its manifests have none.
+* **On Kubernetes, at the first stop** and in another shell: what waits still has to pass the Ingress, and the operator's
+  commands need the Internet, which the manifests of 2.0.1 do not give them. (Every later `apply` takes both back.)
+
+  ```sh
+  kubectl -n fiscenvo-asp annotate ingress asp --overwrite nginx.ingress.kubernetes.io/proxy-body-size=201m
+  kubectl -n fiscenvo-asp patch networkpolicy to-public-internet --type json \
+    -p '[{"op":"add","path":"/spec/podSelector/matchExpressions/0/values/-","value":"asp-operator"}]'
+  ```
+
 * **When the last newer worker has gone:** `UPDATE jobs SET done_at = now() WHERE kind IN ('delay', 'directory') AND done_at IS
   NULL`. Workers of 2.0.1 leave these alone, and they would count as work that nobody does. The clients of documents that wait
-  then hear nothing of the delay (`service-report` lists them under `client-told`).
-* **The operator's commands** of the newer release work beside it, all but `document-retry`. On Kubernetes the CronJob
-  `asp-operator` stays. The Compose file of 2.0.1 has no `prod-cli`: keep the newer one beside it as `docker-compose.cli.yml`.
-  In the function `asp` name that, then your override file, with `-f` and the whole path, and the newer image in `ASP_IMAGE`.
+  then hear nothing of the delay (`service-report` lists them under `client-told`), and a company whose removal was among them
+  stays in the Peppol Directory until the next upgrade.
+* **The operator's commands** of the newer release work beside it, all but `document-retry`: on Kubernetes with the CronJob
+  `asp-operator`, which stays; on hosts under another name (`install -m 0755 fiscenvo-asp /usr/local/bin/fiscenvo-asp-2.2.1` in
+  the newer archive, and that name in the function `asp`). The Compose file of 2.0.1 has no `prod-cli`: take the newer one.
+
+  ```sh
+  cp ../fiscenvo-asp-2.2.1-linux-x86_64/docker-compose.yml docker-compose.cli.yml
+  asp() ( cd /srv/fiscenvo-asp && export ASP_IMAGE=ghcr.io/pwn-all/fiscenvo-asp:2.2.1 &&
+    docker compose -f docker-compose.cli.yml -f docker-compose.override.yml run --rm -T -e OPERATOR prod-cli "$@" )
+  # (without `-f docker-compose.override.yml` where you have none)
+  ```
+
 * **As long as it runs** a document larger than the old `MAX_BODY_BYTES_IN_FLIGHT` (64 MiB) cannot be read (`503`), and the
   report of one with more than 500 000 nodes is neither corrected nor withdrawn. Move no participant that is in the Peppol
   Directory to another provider: its entry would stay there. After the next upgrade `status` names what the Directory has not
   heard, and `end-users-deadline` has to run again.
 
-### Specifications and tax authorities: on, off and back
+## Specifications and tax authorities: on, off and back
 
 **To turn a specification on**, run `migrate` with the new `COUNTRY` or `PEPPOL_SPECIFICATIONS`: it stores the validation rules
 (from `repo1.maven.org`, port 443, or with [`rules-import`](CONFIGURATION.md#country)), without which `asp-api` and `asp-ap` do
@@ -417,8 +437,11 @@ docker compose run --rm prod-cli status   # with the same three variables
 
 * **A value with a `$`** (a password in `DATABASE_URL`) stands in single quotes in these files: Compose takes what follows the `$`
   for the name of a variable, and leaves it out. (systemd takes it as it is.)
+* **`up` does not come to an end?** It waits for `prod-migrate`, also while that fails again and again: `docker compose --profile
+  prod logs prod-migrate` says why.
 * **Ports:** `127.0.0.1:8080` (client API), `8081` (AS4) and `8082` (SMP), or `ASP_PROD_API_PORT`, `ASP_PROD_AP_PORT` and
-  `ASP_PROD_SMP_PORT`.
+  `ASP_PROD_SMP_PORT`. (Compose files up to 2.2.0 do not know these: `ports: !override ["127.0.0.1:18080:8080"]` for each
+  service in the override file does it there, and here too.)
 * **What else is your own** goes into `docker-compose.override.yml`, as an upgrade replaces `docker-compose.yml`. A database on the
   same host, for one: its `127.0.0.1` is not that of the containers, so put it on a Docker network, and name that:
 

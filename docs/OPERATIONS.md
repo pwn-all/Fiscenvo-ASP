@@ -637,8 +637,8 @@ still run, with the files that they have read before. With systemd, as root:
 ```sh
 S=/etc/fiscenvo-asp/secrets
 put() { install -o root -g "asp-$1" -m 0440 "$2" "$S/$1/$3"; }   # put <service> <file> <its name there>
-ready() { for p; do curl -fs --retry 60 --retry-delay 1 --retry-connrefused "127.0.0.1:$p/readyz" && echo " :$p" ||
-  { curl -sS "127.0.0.1:$p/readyz"; echo; return 1; }; done; }
+ready() { for p; do curl -fs --retry 60 --retry-delay 1 --retry-max-time 60 --retry-connrefused "127.0.0.1:$p/readyz" &&
+  echo " :$p" || { curl -sS "127.0.0.1:$p/readyz"; echo; return 1; }; done; }
 declare -A OPS=([api]=9091 [ap]=9092 [smp]=9093 [worker]=9094)
 restart() { for s; do systemctl restart "asp-$s" && ready "${OPS[$s]}" || return; done; }
 ```
