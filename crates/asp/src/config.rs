@@ -77,6 +77,11 @@ pub(crate) fn secret_at(name: &str, path: &str, stage: Stage) -> Result<String, 
     std::fs::read_to_string(path).map_err(unreadable)
 }
 
+/// OPS_ADDR alone, which is enough to ask a service whether it is ready.
+pub(crate) fn ops_addr(source: Source<'_>) -> Result<SocketAddr, ConfigError> {
+    Env(source).parsed("OPS_ADDR", "127.0.0.1:9090".parse().unwrap())
+}
+
 fn b64_key(name: &str, v: &str) -> Result<Vec<u8>, ConfigError> {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD
@@ -623,7 +628,7 @@ impl Config {
             smp_addr: var("SMP_ADDR")
                 .map(|v| v.parse().map_err(|_| ConfigError("SMP_ADDR is ip:port".into())))
                 .transpose()?,
-            ops_addr: env.parsed("OPS_ADDR", "127.0.0.1:9090".parse().unwrap())?,
+            ops_addr: ops_addr(source)?,
             archive_keys,
             api_key_pepper: pepper,
             retention_years: env.parsed("RETENTION_YEARS", 7)?,

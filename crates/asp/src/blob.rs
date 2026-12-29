@@ -170,7 +170,10 @@ impl Blobs {
     pub async fn ready(&self) -> Result<(), String> {
         match self {
             Blobs::Db => Ok(()),
-            Blobs::S3(b) => b.ready().await.map_err(|e| e.to_string()),
+            Blobs::S3(b) => b.ready().await.map_err(|e| match e {
+                S3Error::NotFound => "object store: no such bucket (`fiscenvo-asp migrate` creates it)".into(),
+                e => e.to_string(),
+            }),
         }
     }
 }

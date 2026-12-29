@@ -988,7 +988,17 @@ async fn ready(st: &AppState) -> Result<(), &'static str> {
     }
     sqlx::query("SELECT 1").execute(&st.read_db).await.map_err(|_| "read replica unavailable")?;
     if st.service != Service::Smp {
-        st.blobs.ready().await.map_err(|_| "object store unavailable")?;
+        // (One that never answers is named, too.)
+        let store = tokio::time::timeout(READY_WITHIN * 4 / 5, st.blobs.ready()).await;
+        if let Err(why) = store.unwrap_or_else(|_| Err("no answer".into())) {
+            // Once a minute: probes ask every few seconds.
+            static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let minute = now_secs() / 60;
+            if TOLD.swap(minute, std::sync::atomic::Ordering::Relaxed) != minute {
+                tracing::warn!(error = why, "not ready: object store unavailable");
+            }
+            return Err("object store unavailable");
+        }
     }
     Ok(())
 }
@@ -1298,7 +1308,8 @@ pub async fn main_for(service: Service) {
         println!("asp-{} {}", service.name(), env!("CARGO_PKG_VERSION"));
         return;
     }
-    init_logging();
+    init_logging(true);
+    starts(service);
     let run = async {
         let cfg = Config::from_env_for(service).map_err(|e| e.to_string())?;
         let st = AppState::connect(cfg, service).await?;
@@ -1337,18 +1348,26 @@ fn lossy_write(w: &mut impl std::io::Write, buf: &[u8]) -> usize {
     buf.len()
 }
 
-/// JSON logs on stderr (stdout carries command output: keys, ids, report previews), with the trace and span
-/// ids of the request or job each line belongs to.
-pub fn init_logging() {
+/// JSON logs on stderr (stdout carries command output: keys, ids, report previews), with the trace and span ids of the
+/// request or job each line belongs to. Slow statements (sqlx tells of each that takes a second, with all of its SQL)
+/// are for the log of a `service`: into the terminal of whoever runs a command comes the answer.
+pub fn init_logging(service: bool) {
+    let mut filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,sqlx=warn".into());
+    if !service {
+        filter = filter.add_directive("sqlx::query=off".parse().expect("a directive"));
+    }
     let _ = tracing_subscriber::fmt()
         .json()
         .with_current_span(true)
         .with_span_list(false)
         .with_writer(|| LossyStderr)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,sqlx=warn".into()),
-        )
+        .with_env_filter(filter)
         .try_init();
+}
+
+/// The first line in the log of a service: which release runs here.
+pub(crate) fn starts(service: Service) {
+    tracing::info!(service = service.name(), version = env!("CARGO_PKG_VERSION"), "starting");
 }
 
 #[cfg(test)]

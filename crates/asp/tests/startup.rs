@@ -464,6 +464,150 @@ async fn serve_answers_until_sigterm_then_drains_and_exits_cleanly() {
     assert!(!log.contains("Peppol asks for"), "the test stage may have any limits: {log}");
 }
 
+/// `serve` with these settings, which logs into the file.
+fn serving(env: &[(&'static str, String)], log: &std::path::Path) -> std::process::Child {
+    let log = std::fs::File::create(log).unwrap();
+    cmd(env, &["serve"]).stdout(Stdio::null()).stderr(log).spawn().unwrap()
+}
+
+/// What the health check of a container asks: with the service's own address and no other setting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_asks_a_service_whether_it_is_ready_hears_why_not() {
+    let port = common::free_port();
+    for (listens, asked) in [("127.0.0.1", "127.0.0.1"), ("0.0.0.0", "127.0.0.1"), ("[::]", "[::1]")] {
+        let (code, out, err) = run(&[("OPS_ADDR", format!("{listens}:{port}"))], &["ready"]);
+        assert_eq!((code, out.as_str()), (1, ""));
+        assert!(err.starts_with(&format!("no answer at {asked}:{port} (OPS_ADDR): ")), "{err}");
+    }
+    let (code, _, err) = run(&[("OPS_ADDR", "9090".into())], &["ready"]);
+    assert_eq!((code, err.as_str()), (1, "configuration: OPS_ADDR has an invalid value"));
+
+    let Some(db) = schema_url("st_ready").await else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let f = Files::new();
+    // Its database is behind a line that can be cut.
+    let line = common::fault::Proxy::start(vec![common::db_addr()]).await;
+    let mut through = url::Url::parse(&db).unwrap();
+    through.set_host(Some("127.0.0.1")).unwrap();
+    through.set_port(Some(line.addr.port())).unwrap();
+    let (ops, smp) = (common::free_port(), common::free_port());
+    let mut env = with(test_stage(&f, &db), "DATABASE_URL", Some(through.as_str()));
+    env = with(env, "OPS_ADDR", Some(&format!("0.0.0.0:{ops}")));
+    env.extend([
+        ("SMP_ADDR", format!("127.0.0.1:{smp}")),
+        ("SMP_PUBLIC_URL", format!("http://127.0.0.1:{smp}")),
+        ("SMP_CERT_PATH", f.path("smp.pem")),
+        ("SMP_KEY_PATH", f.path("smp.key")),
+        ("SHUTDOWN_DELAY_SECS", "4".into()),
+    ]);
+    let log = f.dir.join("log");
+    let mut child = serving(&env, &log);
+    let ask = || run(&[("OPS_ADDR", format!("0.0.0.0:{ops}"))], &["ready"]);
+    let until = async |wanted: (i32, &str, &str)| {
+        for _ in 0..300 {
+            let (code, out, err) = ask();
+            if (code, out.as_str(), err.as_str()) == wanted {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("never {wanted:?}: {:?} {}", ask(), std::fs::read_to_string(&log).unwrap());
+    };
+    until((0, "ready", "")).await;
+    line.set(common::fault::Fault::Down);
+    until((1, "", "database unavailable")).await;
+    // Whoever looks a participant up meanwhile sends no AS4 message.
+    let lookup = format!("http://127.0.0.1:{smp}/iso6523-actorid-upis%3A%3A0235%3A1001234567");
+    assert_eq!(reqwest::get(&lookup).await.unwrap().status(), 503);
+    line.set(common::fault::Fault::None);
+    until((0, "ready", "")).await;
+    assert!(Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap().success());
+    until((1, "", "draining")).await;
+    assert!(child.wait().unwrap().success());
+    let log = std::fs::read_to_string(&log).unwrap();
+    let first: serde_json::Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+    let said = ["message", "service", "version"].map(|field| first["fields"][field].as_str());
+    assert_eq!(said, [Some("starting"), Some("all"), Some(env!("CARGO_PKG_VERSION"))], "{first}");
+    assert!(log.contains("SMP lookup not answered now; whoever asked will ask again"), "{log}");
+    assert!(!log.contains("AS4 message"), "{log}");
+}
+
+/// An object store whose key may do everything but ask for the bucket (`s3:ListBucket`): the log says what `/readyz`
+/// does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_log_has_what_the_object_store_says_when_it_is_not_ready() {
+    use axum::http::StatusCode;
+    let Some(db) = schema_url("st_store").await else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let f = Files::new();
+    let answer = std::sync::Arc::new(std::sync::Mutex::new(StatusCode::OK));
+    let (l, store) = common::bind().await;
+    let now = answer.clone();
+    common::serve(l, axum::Router::new().fallback(move || async move { *now.lock().unwrap() }));
+    let mut env = test_stage(&f, &db);
+    env.extend([
+        ("BLOB_STORE", "s3".into()),
+        ("S3_ENDPOINT", store),
+        ("S3_BUCKET", "asp-archive".into()),
+        ("S3_ACCESS_KEY_ID", "key".into()),
+        ("S3_SECRET_ACCESS_KEY", "secret".into()),
+        ("SHUTDOWN_DELAY_SECS", "0".into()),
+    ]);
+    let ops: Vec<_> = env.iter().filter(|(name, _)| *name == "OPS_ADDR").cloned().collect();
+    let log = f.dir.join("log");
+    let mut child = serving(&env, &log);
+    while run(&ops, &["ready"]).0 != 0 {
+        assert!(child.try_wait().unwrap().is_none(), "{}", std::fs::read_to_string(&log).unwrap());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    *answer.lock().unwrap() = StatusCode::FORBIDDEN;
+    for _ in 0..10 {
+        assert_eq!(run(&ops, &["ready"]), (1, String::new(), "object store unavailable".into()));
+    }
+    assert!(Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap().success());
+    assert!(child.wait().unwrap().success());
+    let log = std::fs::read_to_string(&log).unwrap();
+    let told: Vec<_> = log.lines().filter(|l| l.contains("not ready: object store unavailable")).collect();
+    let says = |l: &&str| l.contains("\"level\":\"WARN\"") && l.contains("HEAD bucket answered HTTP 403");
+    assert!(!told.is_empty() && told.iter().all(says), "{log}");
+    assert!(told.len() <= 2, "once a minute, not at each probe: {told:#?}");
+}
+
+/// Whoever runs a command sees its answer, however long the database takes for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_command_prints_its_answer_and_no_slow_statement() {
+    let Some(db) = schema_url("st_quiet").await else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let f = Files::new();
+    let mut env = with(test_stage(&f, &db), "PEPPOL_TRUST_ANY", None);
+    env.extend([("PEPPOL_AP_TRUST_ROOTS_PATH", f.path("ap.pem")), ("RUST_LOG", "info,sqlx=warn".into())]);
+    let latest = fiscenvo_asp::MIGRATOR.iter().map(|m| m.version).max().unwrap();
+    let all = fiscenvo_asp::MIGRATOR.iter().count();
+    for applied in [all, 0] {
+        let (code, out, err) = run(&env, &["migrate"]);
+        assert_eq!((code, out), (0, format!("The schema is at migration {latest}: {applied} applied now")), "{err}");
+    }
+    let pool = sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&db).await.unwrap();
+    let mut busy = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE clients IN ACCESS EXCLUSIVE MODE").execute(&mut *busy).await.unwrap();
+    let command = cmd(&env, &["client-list"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let waits = "SELECT count(*) > 0 FROM pg_locks WHERE NOT granted AND relation = 'clients'::regclass
+                    AND waitstart < clock_timestamp() - interval '1.2 seconds'";
+    while !sqlx::query_scalar::<_, bool>(waits).fetch_one(&mut *busy).await.unwrap() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    busy.rollback().await.unwrap();
+    let out = command.wait_with_output().unwrap();
+    let said = [&out.stdout, &out.stderr].map(|s| String::from_utf8_lossy(s).trim().to_string());
+    assert!(out.status.success() && said == ["none", ""], "{said:?}");
+}
+
 /// Peppol asks a provider to keep a silent connection for 120 seconds and to take documents of 100 MB.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn production_says_at_its_start_which_settings_are_below_what_peppol_asks_for() {

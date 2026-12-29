@@ -53,7 +53,8 @@ async fn each_service_runs_its_own_listeners_and_drains_on_a_signal() {
     assert_eq!(status(&format!("http://{api}/healthz")).await, Some((200, "ok".into())));
     assert!(status(&format!("http://{ap}/as4")).await.is_none(), "the API service runs no AS4 listener");
     let (_, metrics) = status(&format!("http://{ops}/metrics")).await.unwrap();
-    assert!(metrics.contains("asp_service_info{service=\"api\"} 1") && !metrics.contains("asp_jobs_ready"));
+    let which = concat!("asp_service_info{service=\"api\",version=\"", env!("CARGO_PKG_VERSION"), "\"} 1\n");
+    assert!(metrics.contains(which) && !metrics.contains("asp_jobs_ready"), "{metrics}");
     // The signal: readiness fails at once, requests are still served during the delay, then everything stops.
     tx.send(()).unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;

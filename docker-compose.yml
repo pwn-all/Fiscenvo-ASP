@@ -57,6 +57,16 @@ x-asp-prod: &asp-prod
   security_opt: ["no-new-privileges:true"]
   restart: unless-stopped
 
+# `up -d --wait` returns once the service is ready, and fails when it has ended or is not ready after three quarters of
+# a minute. (From release 2.2.1 on: a container of an older one runs, and stays `unhealthy`.)
+x-asp-ready: &asp-ready
+  test: ["CMD", "/usr/local/bin/fiscenvo-asp", "ready"]
+  interval: 5s
+  # The command itself waits 6 s for the answer.
+  timeout: 8s
+  start_period: 30s
+  retries: 3
+
 x-asp-env: &asp-env
   # With the "pgbouncer" profile: ASP_DB_HOST=pgbouncer ASP_DB_PORT=6432 DATABASE_PGBOUNCER=on (see the header).
   DATABASE_URL: postgres://asp:${POSTGRES_PASSWORD:-}@${ASP_DB_HOST:-db}:${ASP_DB_PORT:-5432}/asp
@@ -272,6 +282,7 @@ services:
     <<: *asp-prod
     entrypoint: ["/usr/local/bin/asp-api"]
     command: []
+    healthcheck: *asp-ready
     env_file: [deploy/peppol.env, "${ASP_PROD_ENV_FILE:-/nonexistent/set-ASP_PROD_ENV_FILE}", "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/api.env"]
     volumes:
       - { type: bind, source: "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/api", target: /run/secrets/asp, read_only: true, bind: { create_host_path: false } }
@@ -286,6 +297,7 @@ services:
     <<: *asp-prod
     entrypoint: ["/usr/local/bin/asp-ap"]
     command: []
+    healthcheck: *asp-ready
     env_file: [deploy/peppol.env, "${ASP_PROD_ENV_FILE:-/nonexistent/set-ASP_PROD_ENV_FILE}", "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/ap.env"]
     volumes:
       - { type: bind, source: "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/ap", target: /run/secrets/asp, read_only: true, bind: { create_host_path: false } }
@@ -302,6 +314,7 @@ services:
     <<: *asp-prod
     entrypoint: ["/usr/local/bin/asp-smp"]
     command: []
+    healthcheck: *asp-ready
     env_file: [deploy/peppol.env, "${ASP_PROD_ENV_FILE:-/nonexistent/set-ASP_PROD_ENV_FILE}", "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/smp.env"]
     volumes:
       - { type: bind, source: "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/smp", target: /run/secrets/asp, read_only: true, bind: { create_host_path: false } }
@@ -317,6 +330,7 @@ services:
     <<: *asp-prod
     entrypoint: ["/usr/local/bin/asp-worker"]
     command: []
+    healthcheck: *asp-ready
     env_file: [deploy/peppol.env, "${ASP_PROD_ENV_FILE:-/nonexistent/set-ASP_PROD_ENV_FILE}", "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/worker.env"]
     volumes:
       - { type: bind, source: "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/worker", target: /run/secrets/asp, read_only: true, bind: { create_host_path: false } }

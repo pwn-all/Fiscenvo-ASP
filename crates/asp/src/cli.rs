@@ -15,6 +15,7 @@ use crate::{AppState, crypto, directory, ops, sml};
 pub const USAGE: &str = "usage: (and the partner and account commands below; one that changes something takes --by <name>, or OPERATOR from the environment: who runs it, in production not without)
   fiscenvo-asp serve             (every service in one process; scaled deployments run asp-api, asp-ap, asp-smp, asp-worker)
   fiscenvo-asp migrate           (applies the database migrations; run once per release, before the services)
+  fiscenvo-asp ready             (asks the service at OPS_ADDR whether it is ready, and says why not; the exit code is 0 only when it is)
   fiscenvo-asp participant-verify <participant-id> --against <register or document> --record <n>   (after checking that the client is who its record says, as end-user-evidence prints it with its number; registers it in the SML)
   fiscenvo-asp participant-checked <participant-id> --against <register or document> --record <n>   (its record again: every year, and after a change)
   fiscenvo-asp end-users-due     (whose record is incomplete, or due for a check within 30 days)
@@ -157,6 +158,9 @@ pub async fn run(args: &[String]) -> Result<(), String> {
     if cmd == "fake-peer" {
         return fake_peer().await;
     }
+    if cmd == "ready" {
+        return ready().await;
+    }
     if !commands().any(|c| c == cmd) {
         return Err(usage());
     }
@@ -169,6 +173,9 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         "participants-republish" | "testbed-send" => Service::Worker,
         _ => Service::Cli,
     };
+    if service == Service::All {
+        crate::starts(service);
+    }
     let cfg = Config::from_env_for(service).map_err(|e| e.to_string())?;
     let st = AppState::connect(cfg, service).await?;
     command(&st, cmd, &args[1..]).await
@@ -646,6 +653,21 @@ pub async fn verify_participant(st: &AppState, id: Uuid, check: &Check) -> Resul
     crate::audit::commit(tx, st).await.map_err(|e| e.to_string())?;
     st.wake.notify_one();
     Ok(checked)
+}
+
+/// What `/readyz` says at OPS_ADDR, which is all that this command reads: the health check of a container, whose
+/// environment is that of the service in it.
+async fn ready() -> Result<(), String> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let mut at = crate::config::ops_addr(&|name| std::env::var(name).ok()).map_err(|e| e.to_string())?;
+    if at.ip().is_unspecified() {
+        at.set_ip(if at.is_ipv4() { [127, 0, 0, 1].into() } else { std::net::Ipv6Addr::LOCALHOST.into() });
+    }
+    let http = crate::net::client(true, crate::READY_WITHIN + std::time::Duration::from_secs(1));
+    let nobody = |e| format!("no answer at {at} (OPS_ADDR): {}", crate::net::why(e));
+    let answer = http.get(format!("http://{at}/readyz")).send().await.map_err(nobody)?;
+    let says = answer.text().await.map_err(nobody)?;
+    if says == "ready" { print(&says) } else { Err(says) }
 }
 
 /// FAKE_PEER_ADDR, FAKE_PEER_CERT_PATH, FAKE_PEER_KEY_PATH; optional FAKE_PEER_CONFIRM_URL and

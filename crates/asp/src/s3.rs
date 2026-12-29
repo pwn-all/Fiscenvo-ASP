@@ -351,6 +351,9 @@ mod tests {
         // How large an object is, without reading it.
         assert_eq!(store(vec![("HEAD", 200, "12345")]).await.size("doc/1").await.unwrap(), 5);
         assert!(matches!(store(vec![("HEAD", 404, "")]).await.size("doc/1").await, Err(S3Error::NotFound)));
+        // For the log of a service that is not ready: what is missing is no object.
+        let ready = crate::blob::Blobs::S3(store(vec![("HEAD", 404, "")]).await).ready().await;
+        assert_eq!(ready.unwrap_err(), "object store: no such bucket (`fiscenvo-asp migrate` creates it)");
         // A bucket another `migrate` created a moment ago.
         let mine = "<Error><Code>BucketAlreadyOwnedByYou</Code></Error>";
         assert!(!store(vec![("HEAD", 404, ""), ("PUT", 409, mine)]).await.ensure_bucket().await.unwrap());

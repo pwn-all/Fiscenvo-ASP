@@ -4,8 +4,8 @@
 
 #[tokio::main]
 async fn main() {
-    fiscenvo_asp::init_logging();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    fiscenvo_asp::init_logging(args.first().is_some_and(|command| command == "serve"));
     if let Err(e) = fiscenvo_asp::cli::run(&args).await {
         eprintln!("{e}");
         std::process::exit(1);

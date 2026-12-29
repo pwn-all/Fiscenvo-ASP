@@ -262,8 +262,9 @@ pub async fn queue(db: &PgPool, fta_deadline: std::time::Duration, mls_deadline:
 
 impl Metrics {
     pub fn render(&self, service: &str, queue: Option<Queue>) -> String {
+        let version = env!("CARGO_PKG_VERSION");
         let mut out = format!(
-            "# HELP asp_service_info The service this process runs\n# TYPE asp_service_info gauge\nasp_service_info{{service=\"{service}\"}} 1\n"
+            "# HELP asp_service_info The service this process runs, and its release\n# TYPE asp_service_info gauge\nasp_service_info{{service=\"{service}\",version=\"{version}\"}} 1\n"
         );
         for (name, help, v) in [
             ("asp_documents_submitted_total", "Documents submitted by clients", &self.submitted),
@@ -426,7 +427,11 @@ mod tests {
         assert!(out.contains("asp_as4_send_seconds_bucket{le=\"0.05\"} 1\n"), "{out}");
         assert!(out.contains("asp_as4_send_seconds_bucket{le=\"0.5\"} 2\n"));
         assert!(out.contains("asp_as4_send_seconds_bucket{le=\"+Inf\"} 3\n"));
-        assert!(out.contains("asp_service_info{service=\"worker\"} 1"));
+        assert!(out.contains(concat!(
+            "asp_service_info{service=\"worker\",version=\"",
+            env!("CARGO_PKG_VERSION"),
+            "\"} 1\n"
+        )));
         assert!(!out.contains("asp_jobs_ready"), "queue gauges only where jobs run");
         m.job("send").observe(0.2);
         m.job("smp_register").observe(0.2);
