@@ -338,20 +338,10 @@ struct RetryRow {
     mls_failed: bool,
     tdd_attempt: i32,
     tdd_kind: Option<String>,
-    tdd_report_no: i32,
     tdd_withdraw_attempt: i32,
     pint_ae: bool,
     iras: bool,
     reporter: String,
-    payload: Vec<u8>,
-    tdd: Option<Vec<u8>>,
-    tdd_instance_id: Option<String>,
-    tdd_receipt: Option<Vec<u8>>,
-    tdd_peer_ap: Option<String>,
-    tdd_withdraw: Option<Vec<u8>>,
-    tdd_withdraw_instance_id: Option<String>,
-    tdd_withdraw_receipt: Option<Vec<u8>>,
-    tdd_withdraw_peer_ap: Option<String>,
 }
 
 pub async fn retry(st: &AppState, id: Uuid) -> Result<Vec<&'static str>, RetryError> {
@@ -640,11 +630,8 @@ async fn retry_in(
                 EXISTS (SELECT 1 FROM clearances c WHERE c.document_id = d.id AND c.state IN ('queued', 'submitted')) AS uncleared,
                 (direction = 'inbound' AND mls_required AND mls_sent_at IS NULL
                   AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'mls' AND ref_id = d.id AND done_at IS NULL)) AS mls_failed,
-                tdd_attempt, tdd_kind, tdd_report_no, tdd_withdraw_attempt, doctype LIKE '%@ae-1%' AS pint_ae, starts_with(sender, '0195:') AS iras,
-                CASE direction WHEN 'outbound' THEN sender ELSE receiver END AS reporter,
-                payload,
-                tdd, tdd_instance_id, tdd_receipt, tdd_peer_ap,
-                tdd_withdraw, tdd_withdraw_instance_id, tdd_withdraw_receipt, tdd_withdraw_peer_ap
+                tdd_attempt, tdd_kind, tdd_withdraw_attempt, doctype LIKE '%@ae-1%' AS pint_ae, starts_with(sender, '0195:') AS iras,
+                CASE direction WHEN 'outbound' THEN sender ELSE receiver END AS reporter
          FROM documents d, LATERAL (SELECT NOT starts_with(CASE direction WHEN 'outbound' THEN sender ELSE receiver END, '0248:')
                                            AND updated_at <= coalesce($4, 'infinity') AS again) may,
               LATERAL (SELECT fta_state IN ('withdrawn', 'not_required')
@@ -685,20 +672,10 @@ async fn retry_in(
         mls_failed,
         tdd_attempt,
         tdd_kind,
-        tdd_report_no,
         tdd_withdraw_attempt,
         pint_ae,
         iras,
         reporter,
-        payload: payload_blob,
-        tdd: old_tdd,
-        tdd_instance_id: old_tdd_instance_id,
-        tdd_receipt: old_tdd_receipt,
-        tdd_peer_ap: old_tdd_peer_ap,
-        tdd_withdraw: old_tdd_withdraw,
-        tdd_withdraw_instance_id: old_tdd_withdraw_instance_id,
-        tdd_withdraw_receipt: old_tdd_withdraw_receipt,
-        tdd_withdraw_peer_ap: old_tdd_withdraw_peer_ap,
     }) = row
     else {
         return Ok(RetryOutcome { queued, needs_c5_confirmation: false, withdrawing: false, uncorrectable: None });
@@ -831,10 +808,13 @@ async fn retry_in(
         // Pre-validate that the stored payload can build a complete Resubmit TDD (TDT-006=R) BEFORE
         // clearing fta_mls_rejected or mutating fta_state, so an un-resubmittable document preserves its
         // authenticated C5 rejection intact. Elsewhere only a document that satisfied the rules is reported at all.
+        // (Read without `AppState::room`: only the operator gets this far, in a process with one of them in hand.)
+        let payload: Vec<u8> =
+            sqlx::query_scalar("SELECT payload FROM documents WHERE id = $1").bind(id).fetch_one(&mut *tx).await?;
         let correctable = async {
             let payload_xml = st
                 .blobs
-                .get_string(&st.vault, &format!("doc:{id}:payload"), &payload_blob)
+                .get_string(&st.vault, &format!("doc:{id}:payload"), &payload)
                 .await
                 .map_err(|e| RetryError::Blob(e.to_string()))?;
             tokio::task::spawn_blocking(move || crate::tdd::validate_resubmit_payload(&payload_xml))
@@ -852,25 +832,17 @@ async fn retry_in(
     if report_resubmit {
         // Ensure prior attempt XML and receipt (if any) are preserved immutably in tdd_attempts
         // (never delete blobs before retain_until per UAE PASR Annexure Item 5).
-        if let (Some(xml_blob), Some(inst)) = (old_tdd.as_ref(), old_tdd_instance_id.as_ref()) {
-            let old_tx = crate::jobs::tdd_transmission(tdd_attempt);
-            sqlx::query(
-                "INSERT INTO tdd_attempts (document_id, attempt_no, kind, transmission_key, instance_id, peer_ap, xml, receipt, report_no)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-                 ON CONFLICT DO NOTHING",
-            )
-            .bind(id)
-            .bind(tdd_attempt)
-            .bind(old_kind)
-            .bind(&old_tx)
-            .bind(inst)
-            .bind(old_tdd_peer_ap.as_deref())
-            .bind(xml_blob)
-            .bind(old_tdd_receipt.as_deref())
-            .bind(tdd_report_no)
-            .execute(&mut *tx)
-            .await?;
-        }
+        sqlx::query(
+            "INSERT INTO tdd_attempts (document_id, attempt_no, kind, transmission_key, instance_id, peer_ap, xml, receipt, report_no)
+             SELECT id, tdd_attempt, $2, $3, tdd_instance_id, tdd_peer_ap, tdd, tdd_receipt, tdd_report_no
+               FROM documents WHERE id = $1 AND tdd IS NOT NULL AND tdd_instance_id IS NOT NULL
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(id)
+        .bind(old_kind)
+        .bind(crate::jobs::tdd_transmission(tdd_attempt))
+        .execute(&mut *tx)
+        .await?;
         // What corner 5 refused is corrected (`R`); what it never answered goes again as it was.
         let again = (!fta_mls_rejected).then_some(old_kind);
         if let Some(kind) = again {
@@ -894,24 +866,17 @@ async fn retry_in(
     }
     if withdraw_resubmit && !withdraw_failed && !withdraw_reconcile {
         // Preserve the prior Withdraw TDD attempt immutably in tdd_attempts before queueing a new attempt.
-        if let (Some(xml_blob), Some(inst)) = (old_tdd_withdraw.as_ref(), old_tdd_withdraw_instance_id.as_ref()) {
-            let old_tx = crate::jobs::tdd_withdraw_transmission(tdd_withdraw_attempt);
-            sqlx::query(
-                "INSERT INTO tdd_attempts (document_id, attempt_no, kind, transmission_key, instance_id, peer_ap, xml, receipt, report_no)
-                 VALUES ($1, $2, 'W', $3, $4, $5, $6, $7, $8)
-                 ON CONFLICT DO NOTHING",
-            )
-            .bind(id)
-            .bind(tdd_withdraw_attempt)
-            .bind(&old_tx)
-            .bind(inst)
-            .bind(old_tdd_withdraw_peer_ap.as_deref())
-            .bind(xml_blob)
-            .bind(old_tdd_withdraw_receipt.as_deref())
-            .bind(tdd_report_no)
-            .execute(&mut *tx)
-            .await?;
-        }
+        sqlx::query(
+            "INSERT INTO tdd_attempts (document_id, attempt_no, kind, transmission_key, instance_id, peer_ap, xml, receipt, report_no)
+             SELECT id, tdd_withdraw_attempt, 'W', $2, tdd_withdraw_instance_id, tdd_withdraw_peer_ap, tdd_withdraw,
+                    tdd_withdraw_receipt, tdd_report_no
+               FROM documents WHERE id = $1 AND tdd_withdraw IS NOT NULL AND tdd_withdraw_instance_id IS NOT NULL
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(id)
+        .bind(crate::jobs::tdd_withdraw_transmission(tdd_withdraw_attempt))
+        .execute(&mut *tx)
+        .await?;
         if !tdd_withdraw_mls_rejected {
             let cur = Current { client_id, state: &state, fta_state: &fta, report_only };
             event_in(
