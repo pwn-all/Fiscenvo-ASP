@@ -2,7 +2,7 @@
 -- change it anyway. NULL in what an older release stored or did: that is not measured.
 -- as4_timestamp: when the document was sent, by its sender's clock (AS4 MessageInfo/Timestamp); of a document of ours
 --   when it went out for the first time and may have arrived. A repeat does not change it, a new sending by the
---   operator has its own.
+--   operator has its own: as4_job is the job that sent it.
 -- envelope_bytes: its SBDH envelope, uncompressed; of a document of ours its own size until it is sent. Also how much
 --   room it takes in a service that has it in hand (asp::AppState::size_of). Set by whoever stores a document, never
 --   filled in later: NULL says that an older release has stored it.
@@ -17,6 +17,7 @@ SET LOCAL lock_timeout = '5s';
 
 ALTER TABLE documents
     ADD COLUMN as4_timestamp timestamptz,
+    ADD COLUMN as4_job bigint,
     ADD COLUMN envelope_bytes integer,
     ADD COLUMN receipt_ms integer,
     ADD COLUMN mls_tried_at timestamptz,

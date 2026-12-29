@@ -293,9 +293,10 @@ fiscenvo-asp participant-remove <participant-id> "contract ended on 31 January" 
 fiscenvo-asp participant-list --status deleting    # its detail: what it waits for
 ```
 
-Nothing new is sent for it from that moment; what was accepted before still goes out. In Singapore it stays `deleting` until its last
-sales have gone to IRAS too, and only then says that you may take it out of the national SMP. What was given up on the way there
-(`status` names it) `document-retry` sends as long as the company is here.
+Nothing new is sent for it from that moment; what was accepted before still goes out. In Singapore its last sales go to IRAS too, as
+long as it is `deleting`: its `status_detail` says so until they are through, and then asks you to take it out of the national SMP.
+What was given up on the way there (`status` names it) send again with `document-retry` before that. Should IRAS, or a buyer, not
+answer for days, your three working days do not wait: take it out there in time all the same.
 
 Until it is `deleted` no other provider can register the company, so the authorities give you a time from the day on which it was
 asked for: in Oman 1 working day, in Italy 2, in the UAE, Singapore, Slovakia, the Netherlands, Finland and Malaysia 3 (the

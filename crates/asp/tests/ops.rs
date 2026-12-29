@@ -454,9 +454,12 @@ async fn a_document_is_found_by_everything_that_somebody_may_quote() {
     for id in [&uuid, &uuid.to_uppercase()] {
         assert_eq!(found(id).await, [sent.as_str()], "{id}");
     }
-    // One between two clients of ours is there twice, and its AS4 message id names both.
+    // One between two clients of ours is there twice, and each AS4 message id names both: that of the document, which came
+    // to the one, and that of the status message, which came to the other.
     exec(&w.env, &format!("UPDATE documents SET sbdh_instance_id = '{its_sbdh}' WHERE id = '{sent}'")).await;
-    assert_eq!(found(&its_as4).await, [received.as_str(), sent.as_str()]);
+    for id in [&its_as4, &their_message] {
+        assert_eq!(found(id).await, [received.as_str(), sent.as_str()], "{id}");
+    }
     // More than one answer lists.
     exec(&w.env, "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, sender, receiver, doctype, process,
                                          request_sha256, payload, sbdh_instance_id, retain_until)
@@ -629,7 +632,11 @@ async fn what_was_given_up_is_selected_by_the_access_point_that_it_was_for() {
     w.down(false);
     w.reaches(&refused, "failed", "withdrawn").await;
     assert_eq!(w.env.count(waits).await, 0);
-    assert_eq!(selected("POP000333").await, [("send".to_string(), "ap:POP000333".to_string())]);
+    let send = [("send".to_string(), "ap:POP000333".to_string())];
+    assert_eq!(selected("POP000333").await, send);
+    // (A worker of 2.0 left the access point of an earlier attempt there.)
+    exec(&w.env, "UPDATE jobs SET waits_for = 'ap:POP000444' WHERE kind = 'send' AND last_error IS NOT NULL").await;
+    assert_eq!((selected("POP000333").await, selected("POP000444").await), (send.to_vec(), vec![]));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

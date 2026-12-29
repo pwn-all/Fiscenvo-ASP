@@ -296,7 +296,7 @@ async fn write_lines(
             .collect();
         let tdd_attempts = load_tdd_attempts(st, &st.read_db, id).await?;
         let (tdd_id, withdraw_id) = (d.tdd_instance_id.as_deref(), d.tdd_withdraw_instance_id.as_deref());
-        let line = json!({
+        let record = json!({
             "id": id, "direction": d.direction, "state": d.state, "fta_state": d.fta_state, "number": d.number,
             "sender": d.sender, "receiver": d.receiver,
             "created_at": crate::rfc3339(created),
@@ -310,8 +310,8 @@ async fn write_lines(
             "pint_version": d.pint_version,
             "events": events,
         });
-        let mut line = axum::body::Bytes::from(format!("{line}\n"));
-        drop(room);
+        let mut line = axum::body::Bytes::from(format!("{record}\n"));
+        drop((record, room));
         // In pieces: the export ends, and leaves its place among those of the account, when its client has the last of them.
         loop {
             let piece = line.split_to(line.len().min(crate::server::ANSWER_PIECE));

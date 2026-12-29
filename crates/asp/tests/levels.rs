@@ -709,21 +709,27 @@ async fn an_answer_counts_from_the_first_transmission_until_the_operator_sends_a
     .await;
     reaches(&undelivered, "failed", "withdrawn").await;
     f.peer.set(Fault::None);
-    // Three days later the operator sends both again.
-    let days = "SET as4_timestamp = now() - interval '3 days'";
-    exec(&f.direct, &format!("UPDATE documents {days}; UPDATE tdd_attempts {days}")).await;
-    for id in [&refused, &undelivered] {
+    // The operator sends both again, one at once and one after three days: the clock is that of the new sending.
+    for (id, ago) in [(&refused, 0), (&undelivered, 3)] {
+        let old = format!("SET as4_timestamp = now() - interval '{ago} days'");
+        let of_both =
+            format!("UPDATE documents {old} WHERE id = '{id}'; UPDATE tdd_attempts {old} WHERE document_id = '{id}'");
+        exec(&f.direct, &of_both).await;
+        let clocks = async || -> (Option<OffsetDateTime>, Option<OffsetDateTime>) {
+            let sql =
+                "SELECT as4_timestamp, (SELECT as4_timestamp FROM tdd_attempts WHERE instance_id = tdd_instance_id)
+                         FROM documents WHERE id = $1::uuid";
+            sqlx::query_as(sql).bind(id).fetch_one(&f.direct).await.unwrap()
+        };
+        let (document, report) = clocks().await;
         fiscenvo_asp::cli::command(&env.st, "document-retry", std::slice::from_ref(id)).await.unwrap();
         // (Its client may hear of a delay before it goes out: `delay`.)
         let told = "UPDATE documents SET delayed_at = now(), send_tried_at = now() WHERE id =";
         exec(&f.direct, &format!("{told} '{id}'")).await;
         reaches(id, "sent", "accepted").await;
+        let now = clocks().await;
+        assert!(now.1 > report && (now.0 > document) == (id == &undelivered), "{ago}: {document:?} {report:?} {now:?}");
     }
-    let anew = "SELECT count(*) FROM documents d JOIN tdd_attempts a ON a.instance_id = d.tdd_instance_id
-                 WHERE a.as4_timestamp > now() - interval '1 hour'
-                   AND (d.id::text = $1 OR d.id::text = $2 AND d.as4_timestamp > now() - interval '1 hour')";
-    let anew: i64 = sqlx::query_scalar(anew).bind(&refused).bind(&undelivered).fetch_one(&f.direct).await.unwrap();
-    assert_eq!(anew, 2);
 
     // Another one had arrived all the same, and its receiver says so when it is about to go out again: after three days,
     // whatever goes out later.
@@ -734,7 +740,8 @@ async fn an_answer_counts_from_the_first_transmission_until_the_operator_sends_a
     exec(&f.direct, last).await;
     reaches(&confirmed, "failed", "withdrawn").await;
     f.peer.set(Fault::None);
-    exec(&f.direct, &format!("UPDATE documents {days} WHERE id = '{confirmed}'")).await;
+    let old = "UPDATE documents SET as4_timestamp = now() - interval '3 days' WHERE id =";
+    exec(&f.direct, &format!("{old} '{confirmed}'")).await;
     fiscenvo_asp::cli::command(&env.st, "document-retry", std::slice::from_ref(&confirmed)).await.unwrap();
     let instance = format!("SELECT sbdh_instance_id FROM documents WHERE id = '{confirmed}'");
     let instance: String = sqlx::query_scalar(sqlx::AssertSqlSafe(instance)).fetch_one(&f.direct).await.unwrap();

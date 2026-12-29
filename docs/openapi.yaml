@@ -1563,9 +1563,9 @@ paths:
         Every document the company sent or received in the range, in the order the service received them, as
         NDJSON: one `ArchiveLine` per line, each ending with a newline. Streamed: the answer starts at once.
 
-        At most two exports of one company run at once (a third gets `429 rate_limited`). An export ends early,
-        the stream cut without a final newline, when the client reads slower than `BODY_MIN_RATE` (default
-        8 KiB/s) or after an hour: export a shorter range then.
+        At most two exports of one company run at once (a third gets `429 rate_limited`). An export ends early
+        when the client reads slower than `BODY_MIN_RATE` (default 8 KiB/s) or after an hour. The transfer then
+        fails: what has come is not all of it, also where it ends with a whole line. Export a shorter range.
       security:
         - clientKey: [archive:read]
         - sandboxKey: [archive:read]
@@ -3651,7 +3651,8 @@ components:
             In `GET /v1/documents/{id}`, and in the answer to a submission that is repeated, not in the list: a document that
             has no receipt from its receiver's access point ten minutes after its sending began, as long as that lasts; the
             client was told with the event `delayed`. Nothing is asked of the client: the document is tried for three days,
-            then it is `failed`.
+            then it is `failed`. (In Slovakia a buyer who is not on Peppol ends it earlier: the document is only reported, and
+            an event says that it has to reach the buyer another way.)
           required: [since, reason, next_attempt_at]
           properties:
             since:
