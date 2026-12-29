@@ -129,9 +129,11 @@ What Peppol and the tax authorities ask of an accredited provider, and commands 
 Upgrading from 2.0.1:
 
 1. Take over `deploy/k8s` (memory, limits, `AP_CONTACT_URL`; new: `operator.yaml`), the Compose file with `deploy/peppol.env`, and
-   `deploy/prometheus/alerts.yml`. Both now take documents of 100 MB and wait 120 seconds, as Peppol asks: `asp-ap` and `asp-worker` may
-   use 2 GiB of memory each and `asp-api` 3 GiB, your ingress controller needs `client-body-timeout: "120"`, and a smaller
-   `MAX_BODY_BYTES_IN_FLIGHT` of your own has to go up ([DEPLOYMENT.md](DEPLOYMENT.md#what-peppol-asks-for)).
+   `deploy/prometheus/alerts.yml`. With Compose keep the `docker-compose.yml` of 2.0.1 beside the new one, as
+   `docker-compose.2.0.1.yml`: the way back needs it. Both deployments now take documents of 100 MB and wait 120 seconds, as Peppol asks:
+   `asp-ap` and `asp-worker` may use 2 GiB of memory each and `asp-api` 3 GiB, your ingress controller needs
+   `client-body-timeout: "120"`, and a smaller `MAX_BODY_BYTES_IN_FLIGHT` of your own has to go up
+   ([DEPLOYMENT.md](DEPLOYMENT.md#what-peppol-asks-for)).
 2. Set `AP_CONTACT_URL`, a page or `mailto:` address where other providers reach you: our SMP publishes it.
 3. Workers and, for `participant-migrate-out`, the operator's commands connect to `directory.peppol.eu` now (test stage:
    `test-directory.peppol.eu`), port 443. Open that, or set `DIRECTORY_API_URL=off`.
