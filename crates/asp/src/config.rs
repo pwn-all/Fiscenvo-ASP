@@ -750,9 +750,13 @@ impl Config {
         if cfg.max_document_bytes < 64 * 1024 || cfg.max_document_bytes > 100 * 1024 * 1024 {
             return Err(ConfigError("MAX_DOCUMENT_BYTES must be between 64 KiB and 100 MiB".into()));
         }
-        if service.takes_bodies() && cfg.cluster.max_body_bytes_in_flight < cfg.documents_in_hand() {
+        // `migrate` says it for asp-api and asp-ap: it runs while those of the old release still serve.
+        if (service.takes_bodies() || service == Service::Migrate)
+            && cfg.cluster.max_body_bytes_in_flight < cfg.documents_in_hand()
+        {
             return Err(ConfigError(
-                "MAX_BODY_BYTES_IN_FLIGHT must hold the largest AS4 message: at least 2 x MAX_DOCUMENT_BYTES + 1 MiB"
+                "MAX_BODY_BYTES_IN_FLIGHT must hold the largest AS4 message: at least 2 x MAX_DOCUMENT_BYTES + 1 MiB \
+                 (asp-api and asp-ap do not start with less; `migrate` wants the values that they have)"
                     .into(),
             ));
         }
@@ -1442,8 +1446,13 @@ mod tests {
         let mut m = base();
         m.insert("MAX_DOCUMENT_BYTES", (40 << 20).to_string());
         refused(&m, "MAX_BODY_BYTES_IN_FLIGHT");
-        // Only the services that take request bodies are refused; a worker makes room for two of the largest by itself.
-        for s in [Service::Worker, Service::Smp, Service::Cli, Service::Migrate] {
+        // Only the services that take request bodies are refused, and `migrate`, before they are replaced; a worker
+        // makes room for two of the largest by itself.
+        for s in [Service::Api, Service::Ap, Service::Migrate] {
+            let e = Config::from_lookup_for(&|n| m.get(n).cloned(), s).unwrap_err();
+            assert!(e.0.contains("MAX_BODY_BYTES_IN_FLIGHT"), "{s:?}: {e}");
+        }
+        for s in [Service::Worker, Service::Smp, Service::Cli] {
             let mut ms = m.clone();
             ms.insert("SMP_ADDR", "0.0.0.0:8082".into());
             let c = Config::from_lookup_for(&|n| ms.get(n).cloned(), s).unwrap();
@@ -1451,6 +1460,7 @@ mod tests {
         }
         m.insert("MAX_BODY_BYTES_IN_FLIGHT", (81 << 20).to_string());
         assert!(load(&m).is_ok());
+        assert!(Config::from_lookup_for(&|n| m.get(n).cloned(), Service::Migrate).is_ok());
     }
 
     #[test]

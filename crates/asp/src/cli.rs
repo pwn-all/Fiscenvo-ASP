@@ -210,7 +210,10 @@ pub async fn command(st: &AppState, cmd: &str, args: &[String]) -> Result<(), St
         // The migrations ran when connecting; then the partitions ahead and the object store's bucket.
         ("migrate", _) => {
             crate::partitions::ensure(&st.db).await.map_err(|e| format!("partitions: {e}"))?;
-            st.blobs.ensure().await
+            st.blobs.ensure().await?;
+            let latest = sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations WHERE success");
+            let latest: i64 = latest.fetch_one(&st.db).await.map_err(e)?;
+            print(&format!("The schema is at migration {latest}: {} applied now", st.migrated))
         }
         ("rules-import", [path]) => {
             let jar = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;

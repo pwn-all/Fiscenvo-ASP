@@ -420,7 +420,8 @@ async fn services_start_only_on_a_current_schema_and_production_refuses_developm
     {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let e = fiscenvo_asp::migrate_with(&migrated, None, std::time::Duration::from_millis(500)).await.unwrap_err();
+    let wait = Duration::from_millis(500);
+    let e = fiscenvo_asp::migrate_with(&migrated, None, wait, true).await.unwrap_err();
     assert!(e.contains("migration lock"), "{e}");
     other.close().await.unwrap();
     fiscenvo_asp::migrate(&migrated, None).await.unwrap();
@@ -719,6 +720,77 @@ async fn upgrading_from_2_0_0_gives_what_still_waits_the_time_until_it_arrives()
     // One that was tried before is not taken for new: its day is counted from when it was queued.
     let tried = "SELECT array_agg(kind) FROM jobs WHERE first_attempt_at = created_at";
     assert_eq!(sqlx::query_scalar::<_, Vec<String>>(tried).fetch_one(&db).await.unwrap(), ["mls"]);
+}
+
+/// A backup, or a long report, has the tables when the operator upgrades.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_migration_that_finds_its_table_in_use_says_so_and_goes_through_later() {
+    use sqlx::ConnectOptions;
+    let db = need_db!(empty_db("svc_in_use").await);
+    migrate("svc_in_use", Some(57)).await;
+    let (url, direct) = url_for("svc_in_use").unwrap();
+    let url = direct.unwrap_or(url);
+    let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+    let mut backup = options.application_name("pg_dump").connect().await.unwrap();
+    sqlx::raw_sql("BEGIN; LOCK TABLE documents IN ACCESS SHARE MODE").execute(&mut backup).await.unwrap();
+    // (Somebody who came while the migration was waiting is not named.)
+    let old = "SELECT clock_timestamp() > now() + interval '2 seconds'";
+    while !sqlx::query_scalar::<_, bool>(old).fetch_one(&mut backup).await.unwrap() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let applied = async || -> Vec<i64> {
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version").fetch_all(&db).await.unwrap()
+    };
+    let before = applied().await;
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let e = fiscenvo_asp::migrate(&pool, None).await.unwrap_err();
+    for says in [
+        "migrations: migration 58 needs a table that somebody else is using, as a rule a backup or a long report (at this moment: pg_dump since 20",
+        "Z). It has changed nothing, and the services that run go on: run `fiscenvo-asp migrate` again once that is over",
+    ] {
+        assert!(e.contains(says), "{says:?}: {e}");
+    }
+    assert_eq!(applied().await, before);
+    sqlx::raw_sql("COMMIT").execute(&mut backup).await.unwrap();
+    let later = fiscenvo_asp::MIGRATOR.iter().filter(|m| m.version > 57).count();
+    assert_eq!(fiscenvo_asp::migrate(&pool, None).await, Ok(later));
+    assert_eq!(fiscenvo_asp::migrate(&pool, None).await, Ok(0));
+}
+
+/// Looking through all documents at every start would keep the one process away the longer the more there are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_looks_through_what_is_stored_only_when_it_has_applied_a_migration() {
+    let db = need_db!(empty_db("svc_look_again").await);
+    migrate("svc_look_again", Some(57)).await;
+    let (cert, key) = peppol::testpki::self_signed("POP000001");
+    let mut cfg = config(&cert, &key, "http://127.0.0.1:1/as4", "");
+    cfg.directory = fiscenvo_asp::config::Directory::Sml { zone: "test.local".into() };
+    let (url, direct) = url_for("svc_look_again").unwrap();
+    cfg.database_url = url;
+    cfg.cluster.database_direct_url = direct.map(Secret);
+    let start = async |service: Service| AppState::connect(cfg.clone(), service).await.unwrap().migrated;
+    // As release 2.0.0 queued it: it is to be tried for longer.
+    let old = async || {
+        let sql = "INSERT INTO jobs (kind, ref_id, max_attempts) VALUES ('mls', gen_random_uuid(), 22)";
+        sqlx::query(sql).execute(&db).await.unwrap();
+    };
+    let left = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM jobs WHERE max_attempts = 22").fetch_one(&db).await.unwrap()
+    };
+    old().await;
+    // Somebody has that row in hand: the process starts all the same, as its next start would have nothing to apply.
+    let mut busy = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM jobs FOR UPDATE").execute(&mut *busy).await.unwrap();
+    assert!(start(Service::All).await > 0);
+    busy.rollback().await.unwrap();
+    assert_eq!(left().await, 1);
+    assert_eq!((start(Service::Migrate).await, left().await), (0, 0), "`migrate` looks each time");
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 57").execute(&db).await.unwrap();
+    sqlx::query("CREATE INDEX jobs_waiting ON jobs (waits_for)").execute(&db).await.unwrap();
+    old().await;
+    assert_eq!((start(Service::All).await, left().await), (1, 0), "it has applied one");
+    old().await;
+    assert_eq!((start(Service::All).await, left().await), (0, 1), "it has not");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

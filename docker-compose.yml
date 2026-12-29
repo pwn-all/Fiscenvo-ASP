@@ -258,7 +258,8 @@ services:
     <<: *asp-prod
     command: ["migrate"]
     restart: on-failure
-    env_file: ["${ASP_PROD_ENV_FILE:-/nonexistent/set-ASP_PROD_ENV_FILE}", "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/migrate.env"]
+    # The limits too: it refuses what prod-api and prod-ap would refuse, before they are replaced.
+    env_file: [deploy/peppol.env, "${ASP_PROD_ENV_FILE:-/nonexistent/set-ASP_PROD_ENV_FILE}", "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/migrate.env"]
     volumes:
       - { type: bind, source: "${ASP_SECRETS_DIR:-/nonexistent/set-ASP_SECRETS_DIR}/migrate", target: /run/secrets/asp, read_only: true, bind: { create_host_path: false } }
     # Its DATABASE_URL (migrate.env) is PostgreSQL itself, whatever the shared settings say about PgBouncer.

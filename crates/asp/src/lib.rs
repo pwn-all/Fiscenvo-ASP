@@ -118,6 +118,8 @@ pub struct AppState {
     pub line: Arc<tokio::sync::Mutex<()>>,
     /// Set on a shutdown signal: readiness fails so load balancers stop sending requests.
     pub draining: Arc<std::sync::atomic::AtomicBool>,
+    /// How many migrations this process has applied ([`AppState::connect`]).
+    pub migrated: usize,
     /// Our SPID (scheme 0242 value): MLS sender/receiver and TDD reporter's representative.
     pub spid: String,
 }
@@ -230,16 +232,23 @@ pub static MIGRATOR: sqlx::migrate::Migrator =
 /// starts it again).
 pub const MIGRATION_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
-/// Applies the migrations (all, or up to `target`); see [`migrate_with`].
-pub async fn migrate(pool: &PgPool, target: Option<i64>) -> Result<(), String> {
-    migrate_with(pool, target, MIGRATION_LOCK_WAIT).await
+/// Applies the migrations (all, or up to `target`) and fills in what they need; see [`migrate_with`].
+pub async fn migrate(pool: &PgPool, target: Option<i64>) -> Result<usize, String> {
+    migrate_with(pool, target, MIGRATION_LOCK_WAIT, true).await
 }
 
-/// [`migrate`], waiting at most `wait` for another process's migrations. Processes that start at once take turns
-/// under an advisory lock that is polled, not awaited: sqlx's own lock waits inside a statement, and CREATE INDEX
-/// CONCURRENTLY (0010, 0012), run while holding the lock, waits for every older statement to finish, so the two
-/// deadlocked. The wait is logged every 10 s.
-pub async fn migrate_with(pool: &PgPool, target: Option<i64>, wait: std::time::Duration) -> Result<(), String> {
+/// [`migrate`], waiting at most `wait` for another process's migrations; how many it has applied. Processes that start
+/// at once take turns under an advisory lock that is polled, not awaited: sqlx's own lock waits inside a statement, and
+/// CREATE INDEX CONCURRENTLY (0010, 0012), run while holding the lock, waits for every older statement to finish, so
+/// the two deadlocked. The wait is logged every 10 s. `look_again`: the stored documents are looked through
+/// ([`backfill`]) also when there was nothing to apply, which takes the longer the more there are.
+pub async fn migrate_with(
+    pool: &PgPool,
+    target: Option<i64>,
+    wait: std::time::Duration,
+    look_again: bool,
+) -> Result<usize, String> {
+    use sqlx::migrate::{Migrate, MigrateError};
     const LOCK: i64 = 0x6173_705f_6d69_6772; // "asp_migr"
     let e = |e: &dyn std::fmt::Display| format!("migrations: {e}");
     let mut conn = pool.acquire().await.map_err(|x| e(&x))?;
@@ -263,13 +272,33 @@ pub async fn migrate_with(pool: &PgPool, target: Option<i64>, wait: std::time::D
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
-    let ran = match target {
-        Some(v) => MIGRATOR.run_to(v, &mut *conn).await,
-        None => MIGRATOR.run(&mut *conn).await,
+    let table = &*MIGRATOR.table_name;
+    let apply = async {
+        conn.ensure_migrations_table(table).await?;
+        let before = conn.list_applied_migrations(table).await?.len();
+        match target {
+            Some(v) => MIGRATOR.run_to(v, &mut *conn).await?,
+            None => MIGRATOR.run(&mut *conn).await?,
+        }
+        Ok::<_, MigrateError>(conn.list_applied_migrations(table).await?.len() - before)
     };
-    let ran = match ran {
-        Ok(()) if target.is_none_or(|v| v >= 49) => backfill_pasr_batched(&mut conn).await,
-        Ok(()) => Ok(()),
+    // One that runs without a transaction may leave an index half built (docs/OPERATIONS.md, "Migrations").
+    let all_or_nothing = |version| MIGRATOR.iter().any(|m| m.version == version && !m.no_tx);
+    let ran = match apply.await {
+        Ok(applied) if (applied > 0 || look_again) && target.is_none_or(|v| v >= 49) => {
+            match backfill(&mut conn).await {
+                // The next start has nothing to apply, and would not do it again.
+                Err(why) if !look_again => {
+                    tracing::error!(error = why, "stored documents not looked through: run `fiscenvo-asp migrate`");
+                    Ok(applied)
+                }
+                filled => filled.map(|()| applied),
+            }
+        }
+        Ok(applied) => Ok(applied),
+        Err(MigrateError::ExecuteMigration(x, version)) if all_or_nothing(version) => {
+            Err(e(&not_applied(&mut conn, &format!("migration {version}"), x).await))
+        }
         Err(x) => Err(e(&x)),
     };
     // Close the session now so the advisory lock is released before returning (close_on_drop still covers early
@@ -278,10 +307,35 @@ pub async fn migrate_with(pool: &PgPool, target: Option<i64>, wait: std::time::D
     ran
 }
 
+/// Why `what` has failed. A table that somebody else uses is waited for no longer than 5 s (`lock_timeout`), as every
+/// request that comes after us waits behind us: then in words for an operator, with who has our tables at this moment
+/// and had them before (a session of another role does not show since when).
+async fn not_applied(conn: &mut sqlx::PgConnection, what: &str, e: sqlx::Error) -> String {
+    if !matches!(&e, sqlx::Error::Database(d) if d.code().as_deref() == Some("55P03")) {
+        return format!("{what}: {e}");
+    }
+    let users: Option<String> = sqlx::query_scalar(
+        "SELECT string_agg(DISTINCT concat_ws(' since ', coalesce(nullif(a.application_name, ''), a.usename, a.backend_type),
+                                              to_char(a.xact_start AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')), ', ')
+           FROM pg_locks l
+           JOIN pg_class c ON c.oid = l.relation AND c.relnamespace = current_schema()::regnamespace
+           JOIN pg_stat_activity a ON a.pid = l.pid AND a.datname = current_database()
+          WHERE l.granted AND a.pid <> pg_backend_pid() AND coalesce(a.xact_start, '-infinity') < now() - interval '6 seconds'",
+    )
+    .fetch_one(conn)
+    .await
+    .unwrap_or_default();
+    let users = users.map(|u| format!(" (at this moment: {u})")).unwrap_or_default();
+    format!(
+        "{what} needs a table that somebody else is using, as a rule a backup or a long report{users}. It has changed \
+         nothing, and the services that run go on: run `fiscenvo-asp migrate` again once that is over"
+    )
+}
+
 /// Online, idempotent, bounded batched backfills (at most 5 000 rows per transaction, `lock_timeout = '5s'`)
 /// for the UAE PASR / DCTCE columns introduced in migrations 0030–0032, and for the attempts of jobs that release 2.0.0
 /// queued. Runs outside any `ALTER TABLE` lock so live traffic is never blocked while upgrading from pre-PASR schemas.
-async fn backfill_pasr_batched(conn: &mut sqlx::PgConnection) -> Result<(), String> {
+async fn backfill(conn: &mut sqlx::PgConnection) -> Result<(), String> {
     use sqlx::Connection;
     const BATCHES: &[(&str, &str)] = &[
         (
@@ -528,19 +582,18 @@ async fn backfill_pasr_batched(conn: &mut sqlx::PgConnection) -> Result<(), Stri
         ),
     ];
     for &(name, sql) in BATCHES {
+        let batch = async |conn: &mut sqlx::PgConnection| {
+            let mut tx = conn.begin().await?;
+            sqlx::query("SET LOCAL lock_timeout = '5s'").execute(&mut *tx).await?;
+            let n = sqlx::query(sql).execute(&mut *tx).await?.rows_affected();
+            tx.commit().await.map(|()| n)
+        };
         let mut total = 0u64;
         loop {
-            let mut tx = conn.begin().await.map_err(|e| format!("backfill {name}: {e}"))?;
-            sqlx::query("SET LOCAL lock_timeout = '5s'")
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| format!("backfill {name}: {e}"))?;
-            let n =
-                sqlx::query(sql).execute(&mut *tx).await.map_err(|e| format!("backfill {name}: {e}"))?.rows_affected();
-            tx.commit().await.map_err(|e| format!("backfill {name}: {e}"))?;
-            total += n;
-            if n == 0 {
-                break;
+            match batch(conn).await {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(e) => return Err(not_applied(conn, &format!("backfill {name}"), e).await),
             }
         }
         if total > 0 {
@@ -701,12 +754,17 @@ impl AppState {
         drop(room.split(room.num_permits() / 4 * 3));
     }
 
-    /// Connects for `service`. The all-in-one process and `fiscenvo-asp migrate` apply the migrations (sqlx
-    /// takes a lock, so concurrent starts are safe; through PgBouncer run `migrate` against the database
-    /// directly); the scaled services and the other operator commands only check the schema is current.
+    /// Connects for `service`. The all-in-one process and `fiscenvo-asp migrate` apply the migrations (under a lock, so
+    /// concurrent starts are safe; through PgBouncer run `migrate` against the database directly); the scaled services
+    /// and the other operator commands only check the schema is current. What an older release has stored is looked
+    /// through by whoever has applied one, and by `migrate` each time: every start would take the longer the more
+    /// documents there are.
     pub async fn connect(cfg: Config, service: Service) -> Result<AppState, String> {
         let db = pool(&cfg.database_url, &cfg.cluster).await?;
+        let mut migrated = 0;
         if matches!(service, Service::All | Service::Migrate) {
+            let apply =
+                async |db: &PgPool| migrate_with(db, None, MIGRATION_LOCK_WAIT, service == Service::Migrate).await;
             if cfg.cluster.pgbouncer {
                 // The migration lock is a session lock: through transaction pooling it can land on one server
                 // connection and its release on another, and stay held there (the next release's migrate waits).
@@ -715,10 +773,10 @@ impl AppState {
                 )?;
                 let one = config::Cluster { pgbouncer: false, db_max_connections: 1, ..cfg.cluster.clone() };
                 let d = pool(direct, &one).await?;
-                migrate(&d, None).await?;
+                migrated = apply(&d).await?;
                 d.close().await;
             } else {
-                migrate(&db, None).await?;
+                migrated = apply(&db).await?;
             }
         } else {
             check_schema(&db).await?;
@@ -731,6 +789,7 @@ impl AppState {
             _ => db.clone(),
         };
         let mut st = AppState::build(cfg, service, db, read_db)?;
+        st.migrated = migrated;
         if st.cfg.validator_url.is_none() {
             let enabled = &st.cfg.specifications;
             if matches!(service, Service::All | Service::Migrate) {
@@ -887,6 +946,7 @@ impl AppState {
             metrics: Default::default(),
             wake: Default::default(),
             draining: Default::default(),
+            migrated: 0,
             spid,
             cfg: Arc::new(cfg),
         })
