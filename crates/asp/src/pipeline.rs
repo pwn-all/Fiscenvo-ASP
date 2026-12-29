@@ -220,10 +220,14 @@ pub async fn transition_in_by(
     if (state.is_some() || fta_state.is_some()) && new_state == cur_state && new_fta == cur_fta {
         tracing::debug!(%id, ?state, ?fta_state, "no state change");
         if by == By::Receiver {
-            sqlx::query("UPDATE documents SET mls_received_at = now() WHERE id = $1 AND mls_received_at IS NULL")
-                .bind(id)
-                .execute(&mut *conn)
-                .await?;
+            // (Where an access point of 2.0.1 took the first one, this is another.)
+            sqlx::query(concat!(
+                "UPDATE documents d SET mls_received_at = now() WHERE id = $1 AND mls_received_at IS NULL AND NOT ",
+                crate::levels::answered_sometime!()
+            ))
+            .bind(id)
+            .execute(&mut *conn)
+            .await?;
         }
         return Ok(());
     }

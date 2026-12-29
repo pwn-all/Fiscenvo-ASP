@@ -960,6 +960,8 @@ law names none. They give no percentage, so every message counts; they are left 
   The report names this, and what else it cannot know, at its end.
 * **What you do afterwards changes nothing.** A status message that you have ended (`mls-end`) was due all the same, and stays in the
   list. A document that you have sent again counts in `client-told` once for each sending that took so long.
+* **Beside nodes of 2.0**, during the upgrade or after a rollback: they do not write down when a status message came that they take,
+  nor when one went out that they are the first to send. Such a document counts as not measured, and is no breach for that.
 * **Not in it:** documents of sandbox accounts, and those of eDelivery partners, except in the number of documents. What a release
   before 2.1 has stored lacks some of the times, whoever sends or reports it since: the report says how many documents that are.
 * **What it costs.** It reads the month's documents once, day by day through an index, from the read replica where

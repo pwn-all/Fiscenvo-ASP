@@ -2907,7 +2907,8 @@ async fn send_mls(st: &AppState, job: &Job) -> Outcome {
             let (outcome, target, instance) = (code.as_str(), target_c2.as_str(), m.id.as_str());
             // Lock outcome, destination, and MLS instance id before AS4 POST so retries never switch
             // outcome (e.g. AB -> AP) or change destination under the same transmission MessageId. With the time
-            // from which the service levels count (`levels`), and only if the operator has not ended the message.
+            // from which the service levels count (`levels`), unless a worker of 2.0.1 has sent it before and kept
+            // none, and only if the operator has not ended the message.
             let sent = match transport::post_with_preflight(
                 st,
                 (id, &transmission),
@@ -2926,7 +2927,7 @@ async fn send_mls(st: &AppState, job: &Job) -> Outcome {
                                 SET mls_outcome = coalesce(mls_outcome, $2),
                                     mls_target = coalesce(mls_target, $3),
                                     mls_instance_id = coalesce(mls_instance_id, $4),
-                                    mls_tried_at = coalesce(mls_tried_at, $5)
+                                    mls_tried_at = CASE WHEN mls_instance_id IS NULL THEN $5 ELSE mls_tried_at END
                               WHERE id = $1 AND mls_ended_at IS NULL
                               RETURNING mls_outcome = $2 AND lower(mls_target) = lower($3) AND mls_instance_id = $4",
                         )
