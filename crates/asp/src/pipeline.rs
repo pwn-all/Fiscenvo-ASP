@@ -774,12 +774,15 @@ pub async fn retry_only(
     if withdrawing && only.is_none() {
         hurry_withdrawal_in(&mut tx, id).await?;
     }
-    // By the rows themselves, as a withdrawal may have been brought forward, or ended, and nothing queued.
-    let mut changed: Vec<String> =
-        sqlx::query_scalar("SELECT kind FROM jobs WHERE ref_id = $1 AND xmin = pg_current_xact_id()::xid ORDER BY id")
-            .bind(id)
-            .fetch_all(&mut *tx)
-            .await?;
+    // By the rows themselves, as a withdrawal may have been brought forward, or ended, and nothing queued. (With their
+    // kinds: the index that has finished jobs too begins with them, and without PostgreSQL 16 and 17 read all jobs.)
+    let mut changed: Vec<String> = sqlx::query_scalar(
+        "SELECT kind FROM jobs WHERE ref_id = $1 AND kind = ANY($2) AND xmin = pg_current_xact_id()::xid ORDER BY id",
+    )
+    .bind(id)
+    .bind(crate::jobs::KNOWN_JOB_KINDS)
+    .fetch_all(&mut *tx)
+    .await?;
     changed.retain(|kind| !queued.contains(&kind.as_str()));
     if !(queued.is_empty() && changed.is_empty()) {
         let mut detail = json!({ "queued": queued, "confirm_c5_missing": confirm_c5_missing });

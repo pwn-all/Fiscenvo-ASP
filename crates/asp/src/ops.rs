@@ -710,7 +710,7 @@ const FIND: &str = "
     UNION SELECT document_id FROM clearances WHERE authority_id = $1
     UNION SELECT d.id FROM clients c JOIN documents d ON d.client_id = c.id AND d.direction = 'outbound' AND d.state <> 'rejected'
                                                    AND d.doc_uuid IN ($1, lower($1), upper($1))
-    UNION SELECT id FROM documents WHERE direction = 'inbound' AND doc_uuid IN ($1, lower($1), upper($1))
+    UNION SELECT id FROM documents WHERE (direction = 'inbound' OR state = 'rejected') AND doc_uuid IN ($1, lower($1), upper($1))
     UNION SELECT d.id FROM clients c JOIN documents d ON d.client_id = c.id AND d.direction = 'inbound' AND d.number = $1
     UNION SELECT d.id FROM (SELECT DISTINCT lower(value) AS sender FROM participants) p CROSS JOIN (VALUES ('invoice'), ('credit_note')) k(kind)
                       JOIN documents d ON lower(d.sender) = p.sender AND d.kind = k.kind AND d.number = $1 AND d.direction = 'outbound'

@@ -158,7 +158,7 @@ pub(crate) async fn queue_unsent_in(
                  AND period >= to_char((now() AT TIME ZONE 'UTC') - interval '12 months', 'YYYY-MM')
                  AND (NOT EXISTS (SELECT 1 FROM peer_refusals p WHERE p.ref_id = r.id)
                       OR (SELECT attempts >= max_attempts
-                            FROM (SELECT id, attempts, max_attempts FROM jobs WHERE ref_id = r.id
+                            FROM (SELECT id, attempts, max_attempts FROM jobs WHERE kind = 'peppol_report' AND ref_id = r.id
                                   UNION ALL SELECT id, attempts, max_attempts FROM job_history WHERE ref_id = r.id) ended
                            ORDER BY id DESC LIMIT 1)))
           RETURNING id",

@@ -58,7 +58,7 @@ prints them all; the chapters below use those that they need. What the person on
 | Command | |
 | ------- | - |
 | `status` | What needs somebody now, on one screen: the queue and its workers, who does not answer, what was given up, overdue and refused reports, overdue status messages, participants, the monthly Peppol reports, certificates, end users. The exit code is 1 when anything does. (Not a sale that IRAS has refused: its seller corrects that there, [API.md](API.md#singapore-iras-afterwards)) |
-| `document-find <what>` | The documents with this number, UUID, SBDH instance id or AS4 message id (theirs or ours, also that of a report or a status message; of a status message to us the AS4 message id, since release 2.1), or of this participant: those in its own account, and in the other accounts those of the last 30 days; the newest 100 |
+| `document-find <what>` | The documents with this number, UUID, SBDH instance id or AS4 message id (theirs or ours, also that of a report or a status message; of a status message to us the AS4 message id, since release 2.1), or of this participant: those in its own account, and in the other accounts those of the last 30 days; the newest 100. The AS4 message id of what came to us is known for 400 days: look for an older document by its SBDH instance id |
 | `document-show <document-id>` | Its way in time order, its messages with the ids that the other side sees, its jobs with the attempts, the last error and the next attempt |
 | `document-retry <document-id>`, or `--failed-since <time>`, or `--reports-unanswered` | Sends again what was given up, one document or all of them ([Incidents](#incidents)) |
 | `mls-list`, `mls-send`, `mls-end` | Our status messages that an access point does not take: list them, send them now, end them ([Incidents](#incidents)) |
@@ -207,7 +207,7 @@ required in production:
 | 1. Legal identifier and its type | `legal_id` | It has to be active in its register. Of a public body without one, another official code. |
 | 2. Legal name | `legal_name` | As the register has it. The participant's `name` may be one it trades under. |
 | 3. Legal address | `address` | At least the country, and the territory where there are any. |
-| 4. What it receives and sends | – | The participant's `specifications`. |
+| 4. What it receives and sends | – | The participant's `specifications`, those of them that the service exchanges now. |
 | 5. Its identifiers, with the name behind each | – | All participants of the client. |
 | 6. How to reach it | `contact` | A name with an e-mail address or a phone number; in Australia and New Zealand both (A-NZ Guidance Note 10). |
 | 7. Proof that the company itself gave all this | `proof_of_ownership` | In words. The Dutch authority (NPA best practice 2.4, §6) takes a small payment from the company's account, the representative's name in the trade register, or an electronic identification. |

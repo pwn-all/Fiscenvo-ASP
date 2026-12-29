@@ -449,6 +449,11 @@ async fn a_document_is_found_by_everything_that_somebody_may_quote() {
             "{nothing}"
         );
     }
+    // Its correction has the number and a UUID of its own. Its receiver goes on quoting the first one.
+    exec(&w.env, &format!("UPDATE documents SET state = 'rejected' WHERE id = '{sent}'")).await;
+    for id in [&uuid, &uuid.to_uppercase()] {
+        assert_eq!(found(id).await, [sent.as_str()], "{id}");
+    }
     // More than one answer lists.
     exec(&w.env, "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, sender, receiver, doctype, process,
                                          request_sha256, payload, sbdh_instance_id, retain_until)
@@ -1032,8 +1037,9 @@ async fn the_commands_read_the_documents_by_their_indexes() {
                   SELECT gen_random_uuid(), md5('c' || g)::uuid, '0235', '0235:10000' || g, 'n', 'registered' FROM generate_series(1, 40) g").await;
     exec(&w.env, "INSERT INTO documents (id, client_id, direction, state, fta_state, kind, number, doc_uuid, sender, receiver, doctype, process,
                                          request_sha256, payload, sbdh_instance_id, created_at, retain_until, peer_ap)
-                  SELECT md5('d' || g)::uuid, md5('c' || (1 + g % 40))::uuid, CASE g % 3 WHEN 0 THEN 'inbound' ELSE 'outbound' END, 'delivered',
-                         'accepted', 'invoice', 'N-' || g, md5('u' || g)::uuid::text, '0235:10000' || (1 + g % 40), '0192:' || g % 500, 'd', 'p',
+                  SELECT md5('d' || g)::uuid, md5('c' || (1 + g % 40))::uuid, CASE g % 3 WHEN 0 THEN 'inbound' ELSE 'outbound' END,
+                         CASE g % 100 WHEN 1 THEN 'rejected' ELSE 'delivered' END, 'accepted', 'invoice', 'N-' || g, md5('u' || g)::uuid::text,
+                         '0235:10000' || (1 + g % 40), '0192:' || g % 500, 'd', 'p',
                          '\\x00', '\\x00', md5('s' || g)::uuid::text, now() - g * interval '1 minute', now() + interval '7 years', 'POP000' || 100 + g % 9
                     FROM generate_series(1, 40000) g").await;
     exec(&w.env, "ANALYZE clients, participants, documents, jobs").await;
@@ -1042,14 +1048,14 @@ async fn the_commands_read_the_documents_by_their_indexes() {
     let one = sqlx::postgres::PgPoolOptions::new().max_connections(1);
     let db = one.connect(&direct.unwrap_or(service)).await.unwrap();
     let st = AppState::with_pool((*w.env.st.cfg).clone(), db.clone()).unwrap();
-    let scans = async || -> i64 {
+    let scans = async |table: &str| -> i64 {
         sqlx::query("SELECT pg_stat_force_next_flush()").execute(&db).await.unwrap();
-        let scans = "SELECT seq_scan FROM pg_stat_user_tables WHERE relid = 'documents'::regclass";
-        sqlx::query_scalar(scans).fetch_one(&db).await.unwrap()
+        let scans = "SELECT seq_scan FROM pg_stat_user_tables WHERE relid = $1::regclass";
+        sqlx::query_scalar(scans).bind(table).fetch_one(&db).await.unwrap()
     };
-    let (document, client): (String, String) =
-        sqlx::query_as("SELECT md5('d1')::uuid::text, md5('c1')::uuid::text").fetch_one(&db).await.unwrap();
-    let mut before = scans().await;
+    let ids = "SELECT md5('d1')::uuid::text, md5('u1')::uuid::text, md5('c1')::uuid::text";
+    let (document, uuid, client): (String, String, String) = sqlx::query_as(ids).fetch_one(&db).await.unwrap();
+    let mut before = scans("documents").await;
     for command in [
         "status",
         "document-find N-1",
@@ -1059,6 +1065,7 @@ async fn the_commands_read_the_documents_by_their_indexes() {
         "document-find 0235:100001",
         "document-find 0192:1",
         &format!("document-find {document}"),
+        &format!("document-find {uuid}"),
         &format!("document-show {document}"),
         "document-retry --failed-since 2026-01-01",
         "document-retry --reports-unanswered",
@@ -1077,8 +1084,27 @@ async fn the_commands_read_the_documents_by_their_indexes() {
             .await
             .unwrap()
             .unwrap_or_else(|e| panic!("{command}: {e}"));
-        let now = scans().await;
+        let now = scans("documents").await;
         assert_eq!(now, before, "{command} has read all documents");
         before = now;
     }
+    // Nor all finished jobs: once for each document that goes again, and for a report that OpenPeppol has refused.
+    // (Before PostgreSQL 18 no index of them serves a statement that does not name the kind.)
+    exec(
+        &w.env,
+        "INSERT INTO jobs (kind, ref_id, max_attempts, done_at)
+         SELECT (ARRAY['send', 'report', 'webhook'])[1 + g % 3], gen_random_uuid(), 9, now() FROM generate_series(1, 40000) g;
+         UPDATE documents SET state = 'failed' WHERE id = md5('d1')::uuid;
+         INSERT INTO peppol_reports (id, period, receiver)
+         VALUES (md5('r')::uuid, to_char(now() - interval '1 month', 'YYYY-MM'), '9925:be');
+         INSERT INTO peer_refusals (ref_id, transmission) VALUES (md5('r')::uuid, 'TransactionStatisticsReport')",
+    )
+    .await;
+    exec(&w.env, "ANALYZE jobs").await;
+    let before = scans("jobs").await;
+    let again = ops::cli(&st, "document-retry", &[document, "--json".into()], "operator").await.unwrap();
+    assert!(again.contains("\"send\""), "{again}");
+    assert_eq!(scans("jobs").await, before, "document-retry has read all jobs");
+    peppol_reporting::schedule_in(&mut db.acquire().await.unwrap(), "9925:be").await.unwrap();
+    assert_eq!(scans("jobs").await, before, "the reports of the month have read all jobs");
 }

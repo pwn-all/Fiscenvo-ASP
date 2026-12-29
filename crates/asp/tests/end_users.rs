@@ -392,6 +392,13 @@ async fn the_record_is_sealed_and_an_authority_gets_all_of_it() {
     ] {
         assert!(printed.contains(line), "{line:?} is not in\n{printed}");
     }
+    // What the service exchanges now, and not what else the participant was registered with.
+    let more = "UPDATE participants SET specifications = '{pint-ae,bis-billing-3}'";
+    sqlx::query(more).execute(&env.st.db).await.unwrap();
+    let item_4 =
+        |evidence: &str| evidence.split_once("4. Receives").unwrap().1.split_once("5. Ident").unwrap().0.to_string();
+    assert_eq!(item_4(&said(&env, "end-user-evidence", &[&id]).await.unwrap()), item_4(&printed));
+
     let nothing = said(&env, "end-user-evidence", &[&branch]).await.unwrap();
     assert!(
         nothing.contains("2. Legal name: MISSING") && nothing.contains("Last check: never; next: due now"),
