@@ -195,7 +195,7 @@ fn pasted(block: &str, fails: &str) -> (bool, Vec<String>) {
         kubectl() {
           case "$*" in
             *' get pods') pods ;;
-            *'{.status.succeeded}{.status.failed}') [ ! -e looked ] || echo 1; : > looked ;;
+            *'{.status.conditions[*].type}') [ ! -e looked ] || echo Complete; : > looked ;;
             *'{.status.succeeded}') [ "$FAILS" = migrated ] || echo 1 ;;
             *) call kubectl "$@" ;;
           esac

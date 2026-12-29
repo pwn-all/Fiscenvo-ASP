@@ -299,6 +299,9 @@ pub async fn migrate_with(
         Err(MigrateError::ExecuteMigration(x, version)) if all_or_nothing(version) => {
             Err(e(&not_applied(&mut conn, &format!("migration {version}"), x).await))
         }
+        Err(x @ MigrateError::ExecuteMigration(..)) => {
+            Err(format!("{} (docs/OPERATIONS.md, \"Migrations\", says how to go on)", e(&x)))
+        }
         Err(x) => Err(e(&x)),
     };
     // Close the session now so the advisory lock is released before returning (close_on_drop still covers early

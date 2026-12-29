@@ -249,7 +249,7 @@ Errors are the client API's JSON: `{"error":"<code>","message":"<text>"}`.
 | `415` | `unsupported_media_type` | Not `application/json`. |
 | `422` | `bad_request` | A body that is not the expected JSON, including any field the call does not name (`sandbox` or `partner_id` on a rename, `status` on a participant): nothing is set that the call does not name. |
 | `429` | `rate_limited` | Over `PARTNER_RATE_LIMIT_PER_MINUTE` for this key, too many requests in progress, or a company's record changed 100 times in 24 hours. |
-| `503` | `unavailable` | Temporarily unavailable; nothing changed; retry after `Retry-After`. |
+| `503` | `unavailable` | Temporarily unavailable; retry after `Retry-After`. When the database failed at the last moment the change may have been made: look before you create something a second time (a key that you have not seen: revoke it). |
 
 ## The operator's commands
 

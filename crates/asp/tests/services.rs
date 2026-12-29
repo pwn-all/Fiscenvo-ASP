@@ -797,6 +797,19 @@ async fn a_migration_that_finds_its_table_in_use_says_so_and_goes_through_later(
     assert_eq!(fiscenvo_asp::migrate(&pool, None).await, Ok(0));
 }
 
+/// An index whose migration was cut off before it was recorded: only somebody who knows how can help.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_migration_that_finds_its_index_there_already_says_where_to_read_on() {
+    let db = need_db!(empty_db("svc_index_left").await);
+    migrate("svc_index_left", Some(50)).await;
+    sqlx::query("CREATE INDEX documents_report_refused ON documents (created_at)").execute(&db).await.unwrap();
+    let (url, direct) = url_for("svc_index_left").unwrap();
+    let pool = sqlx::PgPool::connect(&direct.unwrap_or(url)).await.unwrap();
+    let e = fiscenvo_asp::migrate(&pool, None).await.unwrap_err();
+    let remedy = " (docs/OPERATIONS.md, \"Migrations\", says how to go on)";
+    assert!(e.contains("migration 51") && e.contains("already exists") && e.ends_with(remedy), "{e}");
+}
+
 /// Looking through all documents at every start would keep the one process away the longer the more there are.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_start_looks_through_what_is_stored_only_when_it_has_applied_a_migration() {

@@ -125,15 +125,17 @@ docker compose --profile prod up -d --no-deps --wait prod-worker
 ### On Kubernetes
 
 `kubectl apply -k` alone would roll everything at once, so it finds the Deployments paused. `overlay` is [yours](#an-overlay),
-and names the manifests of the new release now:
+and names the manifests of the new release now. As long as the migration has not ended, its pods and the last line of their logs come
+every five seconds. A backup that is in its way: wait, the Job tries again by itself. An image that is not to be had, or settings that it
+refuses: Ctrl-C, mend it, and paste the block again.
 
 ```sh
 k() { kubectl -n fiscenvo-asp "$@"; }
 hold() { for d; do k patch "deployment/$d" -p '{"spec":{"paused":true}}' || return; done; }
 finished() { for d; do k rollout status "deployment/$d" || return; done    # the new pods are ready, and the old ones gone
   until pods=$(k get pods) && ! grep Terminating <<< "$pods"; do sleep 5; done; }
-migrated() { until k get job asp-migrate -o jsonpath='{.status.succeeded}{.status.failed}' | grep -q .; do sleep 5
-    k get pods -l job-name=asp-migrate --no-headers; done                  # (`ErrImagePull`? Ctrl-C, mend it, paste again)
+migrated() { until k get job asp-migrate -o jsonpath='{.status.conditions[*].type}' | grep -Eq 'Complete|Failed'; do sleep 5
+    k get pods -l job-name=asp-migrate --no-headers; k logs -l job-name=asp-migrate --tail 1; done
   k logs job/asp-migrate; [ "$(k get job asp-migrate -o jsonpath='{.status.succeeded}')" = 1 ]; }
 hold asp-worker asp-ap asp-smp asp-api &&
 k delete job asp-migrate --ignore-not-found && kubectl apply -k overlay && migrated &&
