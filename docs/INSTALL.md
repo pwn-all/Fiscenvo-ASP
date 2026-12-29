@@ -12,8 +12,8 @@ static Linux binary archive with systemd.
   manifests are in the [Linux archive](RELEASES.md#the-files-of-a-release) of the same release.
 
 ```sh
-docker pull ghcr.io/pwn-all/fiscenvo-asp:2.2.0
-docker run --rm ghcr.io/pwn-all/fiscenvo-asp:2.2.0 --version
+docker pull ghcr.io/pwn-all/fiscenvo-asp:2.2.1
+docker run --rm ghcr.io/pwn-all/fiscenvo-asp:2.2.1 --version
 ```
 
 ## Without containers (Linux binaries and systemd)
@@ -29,7 +29,7 @@ from the [GitHub release](https://github.com/pwn-all/Fiscenvo-ASP/releases), the
 the checksum ([RELEASES.md](RELEASES.md#verifying-a-release)):
 
 ```sh
-V=v2.2.0
+V=v2.2.1
 ARCH=x86_64   # or aarch64
 BASE="https://github.com/pwn-all/Fiscenvo-ASP/releases/download/$V"
 

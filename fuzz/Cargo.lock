@@ -751,7 +751,7 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "fiscenvo-asp"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -1774,7 +1774,7 @@ dependencies = [
 
 [[package]]
 name = "peppol"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "aes-gcm",
  "base64 0.23.1",

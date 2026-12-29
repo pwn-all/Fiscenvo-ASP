@@ -125,7 +125,7 @@ fn compose_knows_when_a_production_service_is_ready_and_its_migration_has_the_li
     for (name, body) in blocks(services, 2).into_iter().filter(|(k, _)| k.starts_with("prod-")) {
         let runs = !["prod-migrate", "prod-cli"].contains(&name.as_str());
         assert_eq!(runs, body.contains("\n    healthcheck: *asp-ready\n"), "{name}");
-        assert_eq!(!runs, body.contains("\n    init: true\n"), "{name}: Ctrl-C ends a command; a service stops by itself");
+        assert_eq!(!runs, body.contains("\n    init: true\n"), "{name}: Ctrl-C ends a command");
         let limits = body.contains("\n    env_file: [deploy/peppol.env, \"${ASP_PROD_ENV_FILE:-");
         assert_eq!(name != "prod-cli", limits, "{name}: what Peppol asks for, and then the operator's own settings");
     }
@@ -722,5 +722,5 @@ fn systemd_scaled_units_isolate_users_and_install_docs_never_source_env_through_
         assert!(text.contains("systemd-run --pipe --wait"), "{doc}: migrate uses systemd-run EnvironmentFile");
     }
     let kustomize = read("deploy/k8s/kustomization.yaml");
-    assert!(kustomize.contains("newTag: \"2.2.0\""), "kustomization.yaml matches the published tag");
+    assert!(kustomize.contains("newTag: \"2.2.1\""), "kustomization.yaml matches the published tag");
 }

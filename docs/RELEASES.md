@@ -15,7 +15,7 @@ service binaries in `/usr/local/bin/`, `LICENSE` and `THIRD-PARTY-LICENSES` in `
 
 | Tag | Updated for |
 | --- | ----------- |
-| `ghcr.io/pwn-all/fiscenvo-asp:<version>` (e.g. `2.2.0`) | Every release and pre-release |
+| `ghcr.io/pwn-all/fiscenvo-asp:<version>` (e.g. `2.2.1`) | Every release and pre-release |
 | `ghcr.io/pwn-all/fiscenvo-asp:latest` | Highest stable release only (never pre-releases or older patch lines) |
 
 ### Linux archives
@@ -67,7 +67,7 @@ before publishing.
 Download the archive, `SHA256SUMS` and `SHA256SUMS.sigstore.json` into an empty directory, then:
 
 ```sh
-V=v2.2.0
+V=v2.2.1
 
 # 1. Verify that SHA256SUMS was signed by the release workflow for this tag.
 cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
@@ -83,7 +83,7 @@ Both commands must succeed (`Verified OK` and `OK` for the archive).
 ### Container image
 
 ```sh
-V=v2.2.0
+V=v2.2.1
 
 cosign verify "ghcr.io/pwn-all/fiscenvo-asp:${V#v}" \
   --certificate-identity "https://github.com/pwn-all/Fiscenvo-ASP/.github/workflows/release.yml@refs/tags/$V" \
@@ -102,7 +102,7 @@ SLSA provenance) says from which commit and in which run of the workflow each fi
 GitHub's [`gh`](https://cli.github.com), signed in to any account:
 
 ```sh
-V=v2.2.0
+V=v2.2.1
 ID="https://github.com/pwn-all/Fiscenvo-ASP/.github/workflows/release.yml@refs/tags/$V"
 
 gh attestation verify "fiscenvo-asp-${V#v}-linux-x86_64.tar.gz" --repo pwn-all/Fiscenvo-ASP --cert-identity "$ID"
@@ -118,7 +118,7 @@ Each command must exit 0. With `--format json --jq '.[0].verificationResult.sign
   `0.1.0-rc.1`).
 - `[workspace.package].version` in [`Cargo.toml`](../Cargo.toml) is the single source of truth; every crate
   inherits it via `version.workspace = true`, and every binary prints it on `--version`.
-- Release tags are `v<version>` (for example `v2.2.0`). The release workflow refuses to publish if the tag
+- Release tags are `v<version>` (for example `v2.2.1`). The release workflow refuses to publish if the tag
   does not match `Cargo.toml`, if this file has no matching section under **Release notes**, if `ci.yml` has not passed
   for the tag's commit within an hour, or if the tag was moved or deleted meanwhile.
 - Pre-releases (versions containing `-`) are marked as GitHub Pre-releases and publish only the versioned image
