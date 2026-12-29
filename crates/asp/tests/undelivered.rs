@@ -1068,6 +1068,26 @@ async fn whichever_attempt_corner_5_accepts_the_report_stands() {
         w.rounds().await;
         assert_eq!(w.reported(&id).await.0, "S");
     }
+    // It accepts both, and no receipt can be had for the second one any more, as its repeat is refused: the first one has one.
+    let id = w.accepted(&document("AE", 11)).await;
+    w.reaches(&id, "sent", "reported").await;
+    let first = w.instance(&id, "tdd_instance_id").await;
+    w.env.c5.loses_receipts.store(true, Relaxed);
+    w.retry_unanswered(&id).await.unwrap();
+    fiscenvo_asp::jobs::run_due(&w.env.st).await.unwrap();
+    w.env.c5.loses_receipts.store(false, Relaxed);
+    for report in [&w.instance(&id, "tdd_instance_id").await, &first] {
+        w.say(report, &w.env.c5, Code::Accepted).await;
+    }
+    w.env.c5.refuse.store(true, Relaxed);
+    let open = "SELECT count(*) FROM jobs WHERE kind = 'report' AND done_at IS NULL";
+    w.env.until("refused", async || w.env.count(open).await == 0).await;
+    w.env.c5.refuse.store(false, Relaxed);
+    assert_eq!(
+        (w.env.doc(&w.key, &id).await["fta_state"].as_str(), w.reported(&id).await.0.as_str()),
+        (Some("accepted"), "SS")
+    );
+    w.has_evidence(&id, "tdd", &first).await;
     // Of two without an answer it refuses the first, and the third is on its way: that one is no answer to the second.
     let (id, first) = twice(7, false).await;
     w.c5_busy(true).await;
@@ -1706,6 +1726,25 @@ async fn a_client_has_its_document_sent_again() {
     assert_eq!(w.send_again(&id).await.0, 202);
     w.reaches(&id, "sent", "accepted").await;
 
+    // The withdrawal was given up, and corner 5 may have it all the same: only that goes again now, and not the document yet.
+    w.verdict(None);
+    let id = w.given_up("AE", 5, "reported").await;
+    w.env.c5.loses_receipts.store(true, Relaxed);
+    fiscenvo_asp::jobs::run_due(&w.env.st).await.unwrap();
+    w.env.c5.loses_receipts.store(false, Relaxed);
+    w.env.c5.refuse.store(true, Relaxed);
+    let open = "SELECT count(*) FROM jobs WHERE kind = 'report_withdraw' AND done_at IS NULL";
+    w.env.until("refused", async || w.env.count(open).await == 0).await;
+    w.env.c5.refuse.store(false, Relaxed);
+    refused(&id, "is being taken back").await;
+    w.verdict(Some(Code::Accepted));
+    w.answer(&id, "tdd_withdraw_instance_id", &w.env.c5, Code::Accepted).await;
+    w.env.until("its receipt", async || w.env.count(open).await == 0).await;
+    w.down(false);
+    assert_eq!(w.send_again(&id).await.0, 202);
+    w.reaches(&id, "sent", "accepted").await;
+    assert_eq!((w.arrived(&id).await, w.reported(&id).await.0.as_str()), (1, "SWS"));
+
     // The document goes, and not the report that corner 5 has refused: somebody has to see why first.
     w.verdict(Some(Code::Rejected));
     let slovak = w.given_up("SK", 2, "rejected").await;
@@ -1858,14 +1897,16 @@ async fn a_document_refused_each_time_goes_again_as_another_message() {
 async fn a_document_that_may_be_there_goes_again_as_it_was() {
     let w = need_db!(world_with("und_perhaps", |c| c.http_timeout = Duration::from_millis(900)).await);
     w.c3.remembers.store(true, Relaxed);
-    for (n, country) in [(1, "AE"), (2, "SK")] {
+    // By a node of the release before, which did not count: before one of ours did, or after one that had found no connection.
+    for (n, country, counted) in [(1, "AE", "1"), (2, "SK", "NULL"), (3, "SK", "0")] {
         let id = w.accepted(&document(country, n)).await;
         w.c3.delay_ms.store(1300, Relaxed);
         w.attempt(&w.env.st, &id).await;
         w.c3.delay_ms.store(0, Relaxed);
-        if country == "SK" {
-            // By a node of the release before, which did not count.
-            w.sql("UPDATE documents SET send_unanswered = NULL WHERE id = $1", &id).await;
+        match counted {
+            "NULL" => w.sql("UPDATE documents SET send_unanswered = NULL WHERE id = $1", &id).await,
+            "0" => w.sql("UPDATE documents SET send_unanswered = 0 WHERE id = $1", &id).await,
+            _ => {}
         }
         w.c3.refuse.store(true, Relaxed);
         w.attempt(&w.env.st, &id).await;
@@ -1917,6 +1958,23 @@ async fn a_report_refused_each_time_goes_again_as_another_message() {
         assert_eq!((kept.as_array().map(Vec::len), &kept[0]["mls_code"]), (Some(2), &Value::Null), "{kept}");
         assert_ne!(kept[0]["instance_id"], kept[1]["instance_id"]);
     }
+    // The document has not arrived either: both go again, or its receiver confirms it after all.
+    for (n, country, confirmed) in [(4, "OM", false), (5, "SK", false), (6, "SK", true)] {
+        refuse(true);
+        w.down(true);
+        let id = w.accepted(&document(country, n)).await;
+        w.reaches(&id, "validated", "failed").await;
+        w.last_attempt(&id).await;
+        refuse(false);
+        w.down(false);
+        if confirmed {
+            w.receiver_says(&id, Code::Accepted).await;
+        } else {
+            assert_eq!(w.send_again(&id).await.0, 202, "{country}");
+        }
+        w.reaches(&id, if confirmed { "delivered" } else { "sent" }, "accepted").await;
+        assert_eq!(w.reported(&id).await.0, "S", "{country}");
+    }
     // The correction of a report that corner 5 has rejected.
     w.verdict(Some(Code::Rejected));
     let id = w.accepted(&document("AE", 4)).await;
@@ -1937,6 +1995,14 @@ async fn a_report_refused_each_time_goes_again_as_another_message() {
     w.env.until("refused", async || w.env.count(open).await == 0).await;
     refuse(false);
     w.retry(&id).await.unwrap();
+    w.reaches(&id, "failed", "withdrawn").await;
+    assert_eq!(w.reported(&id).await.0, "SW");
+    // Or it was refused before, and the issuer cancels the document since.
+    let id = w.given_up("AE", 7, "accepted").await;
+    refuse(true);
+    w.env.until("refused", async || w.env.count(open).await == 0).await;
+    refuse(false);
+    assert_eq!(w.cancel(&id).await.0, 202);
     w.reaches(&id, "failed", "withdrawn").await;
     assert_eq!(w.reported(&id).await.0, "SW");
 }

@@ -1878,8 +1878,9 @@ async fn record_dispatch(
 ) -> Result<bool, sqlx::Error> {
     let mut tx = st.db.begin().await?;
     fence(&mut tx, job).await?;
-    // Confirmed or refused by another one since this job looked for the receiver: `send` looks again. (Release 2.1.0
-    // did not count how often a document went out, but wrote down that it did.)
+    // Confirmed or refused by another one since this job looked for the receiver: `send` looks again. (A worker of release
+    // 2.1.0 does not count that a document goes out, but writes down when it did. Unless it was refused since, one that
+    // did has no answer.)
     let recorded = sqlx::query(concat!(
         "WITH before AS (SELECT id, send_no, peer_ap, sbdh_instance_id, as4_timestamp FROM documents
                           WHERE id = $1 AND send_no = $6 AND (state NOT IN ('delivered', 'failed') OR peer_ap = $2) FOR UPDATE),
@@ -1889,8 +1890,8 @@ async fn record_dispatch(
          UPDATE documents d SET peer_ap = $2, send_tried_at = $3,
                 as4_timestamp = CASE WHEN before.peer_ap <> $2 THEN $4 ELSE coalesce(d.as4_timestamp, $4) END,
                 envelope_bytes = CASE WHEN d.envelope_bytes IS NOT NULL THEN $5 END,
-                send_unanswered = 1 + coalesce(d.send_unanswered,
-                    (d.as4_timestamp IS NOT NULL OR d.peer_ap IS NOT NULL AND NOT starts_with(d.peer_ap, 'edelivery:'))::int)
+                send_unanswered = 1 + greatest(d.send_unanswered, (d.send_refusal IS NULL AND (d.as4_timestamp IS NOT NULL
+                    OR d.send_unanswered IS NULL AND d.peer_ap IS NOT NULL AND NOT starts_with(d.peer_ap, 'edelivery:')))::int)
            FROM before WHERE d.id = before.id"
     ))
     .bind(job.ref_id)

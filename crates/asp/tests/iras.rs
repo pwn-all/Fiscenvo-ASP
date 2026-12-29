@@ -315,6 +315,10 @@ async fn iras_gets_the_envelope_the_receiver_signed_for() {
     let d = w.env.doc(&w.key, &id).await;
     assert!(d["fta_state"] == "failed" && d["events"].to_string().contains("IRAS_REPORTING is off"), "{d}");
     assert_eq!((&d["failure"]["code"], &d["failure"]["repair"]), (&json!("service_error"), &json!("operator")), "{d}");
+    // Its client is not told that it is on its way, as long as there is none.
+    let client = sqlx::query_scalar("SELECT client_id FROM documents LIMIT 1").fetch_one(&w.env.st.db).await.unwrap();
+    let e = fiscenvo_asp::pipeline::retry_for(&off, client, id.parse().unwrap(), "key:1").await.unwrap_err();
+    assert!(e.status == 409 && e.message.contains("your service provider"), "{e:?}");
     fiscenvo_asp::cli::command(&w.env.st, "document-retry", std::slice::from_ref(&id)).await.unwrap();
     w.reaches(&id, "sent", "accepted").await;
 }

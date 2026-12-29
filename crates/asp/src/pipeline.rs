@@ -321,8 +321,6 @@ struct RetryRow {
     fta_mls_rejected: bool,
     tdd_withdraw_mls_rejected: bool,
     message_refused: bool,
-    report_refused: bool,
-    withdrawal_refused: bool,
     send_failed: bool,
     report_failed: bool,
     send_reconcile: bool,
@@ -445,14 +443,18 @@ pub async fn retry_for(st: &AppState, client: Uuid, id: Uuid, actor: &str) -> Ap
         ));
     }
     let done = retry_in(tx, st, id, false, None, "client", actor).await?;
-    if !done.queued.is_empty() {
+    // (Or only the withdrawal of its report goes again, which had been given up.)
+    let withdrawing = done.withdrawing || done.queued == [JOB_REPORT_WITHDRAW.0];
+    if !withdrawing && !done.queued.is_empty() {
         return Ok(());
     }
-    Err(ApiError::conflict(match done.withdrawing {
+    Err(ApiError::conflict(match withdrawing {
         true => {
             "it could not be delivered, and its report to the tax authority is being taken back: send it again once its fta_state is withdrawn or not_required"
         }
-        false => "it is being sent at this moment",
+        false => {
+            "it is being sent at this moment, or your service provider does not report to its tax authority now: ask them"
+        }
     }))
 }
 
@@ -481,6 +483,22 @@ async fn next_transmission_in(conn: &mut Conn, id: Uuid) -> Result<(), sqlx::Err
     .execute(conn)
     .await
     .map(|_| ())
+}
+
+/// Whether the present attempt at the report of a document (`back`: at its withdrawal) was refused each time that it went
+/// out: then it goes again as another message ([`retry_in`]).
+async fn refused_each_time_in(conn: &mut Conn, id: Uuid, back: bool) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(concat!(
+        "SELECT EXISTS (SELECT 1 FROM documents d JOIN tdd_attempts a ON a.document_id = d.id AND (a.kind = 'W') = $2
+                           AND a.attempt_no = CASE WHEN $2 THEN d.tdd_withdraw_attempt ELSE d.tdd_attempt END
+                         WHERE d.id = $1 AND a.refusal IS NOT NULL AND ",
+        refused_at_the_door!(),
+        ")"
+    ))
+    .bind(id)
+    .bind(back)
+    .fetch_one(conn)
+    .await
 }
 
 /// The next attempt at the present report of a document is another message; what was sent before stays in
@@ -552,14 +570,6 @@ async fn retry_in(
                 undelivered AND mls_rejected AND state = 'failed' AND NOT taken.back AS withdrawing,
                 fta_mls_rejected, tdd_withdraw_mls_rejected,
                 coalesce(send_unanswered = 0 AND send_refusal IS NOT NULL, false) AS message_refused,
-                EXISTS (SELECT 1 FROM tdd_attempts a WHERE a.document_id = d.id AND a.kind <> 'W' AND a.attempt_no = d.tdd_attempt
-                           AND a.refusal IS NOT NULL AND ",
-        refused_at_the_door!(),
-        ") AS report_refused,
-                EXISTS (SELECT 1 FROM tdd_attempts a WHERE a.document_id = d.id AND a.kind = 'W' AND a.attempt_no = d.tdd_withdraw_attempt
-                           AND a.refusal IS NOT NULL AND ",
-        refused_at_the_door!(),
-        ") AS withdrawal_refused,
                 (direction = 'outbound' AND state = 'failed' AND receipt IS NULL
                   AND (NOT (mls_rejected OR report_stands) OR undelivered AND taken.back)
                   AND NOT EXISTS (SELECT 1 FROM clearances c WHERE c.document_id = d.id AND c.state = 'cancelled')
@@ -653,8 +663,6 @@ async fn retry_in(
         fta_mls_rejected,
         tdd_withdraw_mls_rejected,
         message_refused,
-        report_refused,
-        withdrawal_refused,
         send_failed,
         report_failed,
         send_reconcile,
@@ -702,12 +710,11 @@ async fn retry_in(
     let report_resubmit = report_resubmit && another(fta_mls_rejected);
     let withdraw_resubmit = withdraw_resubmit && another(tdd_withdraw_mls_rejected);
     let old_kind = report_kind(tdd_kind.as_deref(), tdd_attempt, direction == INBOUND && state == "rejected");
-    for (job, failed, reconcile, refused_each_time, label, reset_sql) in [
+    for (job, failed, reconcile, label, reset_sql) in [
         (
             if uncleared { JOB_CLEAR } else { JOB_SEND },
             send_failed,
             send_reconcile,
-            message_refused,
             "validated",
             // (Another sending, with times of its own: what its client heard of the last one stays, for `levels`.)
             "UPDATE documents
@@ -720,7 +727,6 @@ async fn retry_in(
             if iras { JOB_IRAS } else { JOB_REPORT },
             report_failed,
             report_reconcile,
-            report_refused,
             "fta_pending",
             "UPDATE documents SET fta_state = 'pending', fta_failure = NULL, updated_at = now() WHERE id = $1
              RETURNING state, fta_state",
@@ -729,7 +735,6 @@ async fn retry_in(
             JOB_REPORT_WITHDRAW,
             withdraw_failed,
             withdraw_reconcile,
-            withdrawal_refused,
             "fta_pending",
             "UPDATE documents SET fta_state = 'pending', tdd_withdraw_requested_at = coalesce(tdd_withdraw_requested_at, now()), updated_at = now() WHERE id = $1 RETURNING state, fta_state",
         ),
@@ -737,7 +742,13 @@ async fn retry_in(
         if !failed && !reconcile || !may(job.0) {
             continue;
         }
-        let anew = failed && refused_each_time;
+        let anew = failed
+            && match job.0 {
+                "iras" => false,
+                "report" => refused_each_time_in(&mut tx, id, false).await?,
+                "report_withdraw" => refused_each_time_in(&mut tx, id, true).await?,
+                _ => message_refused,
+            };
         if anew {
             match job.0 {
                 "report_withdraw" => clear_withdrawal_in(&mut tx, id).await?,
@@ -1040,6 +1051,9 @@ pub(crate) async fn unsent_in(conn: &mut Conn, st: &AppState, id: Uuid, why: Uns
 
 /// Queues the withdrawal of a document's report, or notes that ENABLE_TDD_WITHDRAW keeps it back.
 pub(crate) async fn request_withdrawal_in(conn: &mut Conn, st: &AppState, id: Uuid) -> Result<(), sqlx::Error> {
+    if refused_each_time_in(conn, id, true).await? {
+        clear_withdrawal_in(conn, id).await?;
+    }
     let undelivered: bool = sqlx::query_scalar(
         "UPDATE documents SET tdd_withdraw_requested_at = coalesce(tdd_withdraw_requested_at, now()) WHERE id = $1 RETURNING undelivered",
     )
@@ -1153,8 +1167,9 @@ async fn hurry_withdrawal_in(conn: &mut Conn, id: Uuid) -> Result<(), sqlx::Erro
 }
 
 /// Corner 5's answer to the present report of a document (its row locked), and the SBDH id of the attempt that it is about: one that
-/// corner 5 has accepted, or else the last that it may have. A repeat that it refused at the door each time is not there; and the
-/// refusal that a correction (`R`) follows is no answer to the correction.
+/// corner 5 has accepted (of several one that has a receipt, or may still get it), or else the last that it may have. A repeat
+/// that it refused at the door each time is not there; and the refusal that a correction (`R`) follows is no answer to the
+/// correction.
 pub(crate) async fn answer_in(conn: &mut Conn, id: Uuid) -> Result<Option<(String, String)>, sqlx::Error> {
     let last: Option<(Option<String>, String, bool)> = sqlx::query_as(concat!(
         "SELECT a.mls_code, a.instance_id, d.tdd_kind IS NULL AND a.instance_id IS DISTINCT FROM d.tdd_instance_id
@@ -1162,7 +1177,10 @@ pub(crate) async fn answer_in(conn: &mut Conn, id: Uuid) -> Result<Option<(Strin
           WHERE d.id = $1 AND (a.mls_code IS NOT NULL OR a.dispatched_at IS NOT NULL AND NOT ",
         refused_at_the_door!(),
         ")
-          ORDER BY coalesce(a.mls_code <> 'RE', false) DESC, a.attempt_no DESC LIMIT 1"
+          ORDER BY coalesce(a.mls_code <> 'RE', false) DESC,
+                   coalesce(a.mls_code <> 'RE' AND (a.receipt IS NOT NULL OR a.attempt_no = d.tdd_attempt
+                       AND EXISTS (SELECT 1 FROM jobs WHERE kind = 'report' AND ref_id = d.id AND done_at IS NULL)), false) DESC,
+                   a.attempt_no DESC LIMIT 1"
     ))
     .bind(id)
     .fetch_optional(conn)
@@ -1254,8 +1272,9 @@ pub(crate) async fn answered_in(
 /// withdrawal or may get it: also one that a worker has in hand goes out; nor while its receipt is still to be recorded. True when
 /// the report itself is still to go out.
 async fn keep_report_in(conn: &mut Conn, st: &AppState, id: Uuid) -> Result<bool, sqlx::Error> {
-    let report: Option<(String, bool, bool)> = sqlx::query_as(concat!(
-        "SELECT d.fta_state, d.tdd_receipt IS NOT NULL, d.fta_mls_rejected FROM documents d
+    let report: Option<(String, bool, bool, Option<String>)> = sqlx::query_as(concat!(
+        "SELECT d.fta_state, d.tdd_receipt IS NOT NULL, d.fta_mls_rejected, CASE d.tdd_attempt WHEN 0 THEN 'S' ELSE d.tdd_kind END
+           FROM documents d
           WHERE d.id = $1 AND d.undelivered AND d.state <> 'rejected' AND d.fta_state NOT IN ('withdrawn', 'not_required')
             AND NOT EXISTS (SELECT 1 FROM tdd_attempts a
                              WHERE a.document_id = d.id AND a.kind = 'W' AND a.report_no = d.tdd_report_no
@@ -1269,7 +1288,7 @@ async fn keep_report_in(conn: &mut Conn, st: &AppState, id: Uuid) -> Result<bool
     .bind(id)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((fta_state, receipt, refused)) = report else { return Ok(false) };
+    let Some((fta_state, receipt, refused, kind)) = report else { return Ok(false) };
     sqlx::query(
         "UPDATE jobs SET done_at = now(), last_error = NULL
           WHERE id IN (SELECT id FROM jobs WHERE ref_id = $1 AND kind = 'report_withdraw' AND done_at IS NULL
@@ -1306,6 +1325,9 @@ async fn keep_report_in(conn: &mut Conn, st: &AppState, id: Uuid) -> Result<bool
         record_event_in(conn, st, id, &format!("fta_{now}"), Some(note)).await?;
     }
     if now == "pending" {
+        if refused_each_time_in(conn, id, false).await? {
+            next_report_in(conn, id, kind.as_deref()).await?;
+        }
         report_again_in(conn, id).await?;
     }
     Ok(now == "pending")

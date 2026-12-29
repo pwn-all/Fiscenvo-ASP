@@ -482,9 +482,9 @@ withdrawal is over. The UAE's report names the transmission of its document (SA 
 next one will be another message, its first report is not kept, but taken back and made anew. When C5
 rejects a TDD (`fta_state=rejected`), `fiscenvo-asp document-retry` queues a Resubmit TDD (`TDT-006=R`) with a fresh
 SBDH `InstanceIdentifier` and a distinct transmission key; one that C5 never answers it sends again as what it was
-(§3.2.2, §7.2.2). One answer counts for all attempts at a report (`pipeline::answer_in`): that C5 has one of them, or else that it
-refuses the last that it may have; a repeat that its access point refused each time is not there. Of a withdrawal, a refusal of an
-earlier attempt never counts.
+(§3.2.2, §7.2.2). One answer counts for all attempts at a report (`pipeline::answer_in`): that C5 has one of them (of several, one
+that has a receipt to show), or else that it refuses the last that it may have; a repeat that its access point refused each time is
+not there. Of a withdrawal, a refusal of an earlier attempt never counts.
 
 Oman and Slovakia (`asp::corner5`) use the same jobs, columns and states with a report of their own and these differences:
 what is exempt (`Authority::exempt`), the code that takes a report back (`D`), and what a refusal by C3 means. In Oman the report is
@@ -708,8 +708,9 @@ idempotent so that the outcome is exactly once:
 * what an access point has refused with a signed error it may remember by its MessageId, and then refuses each repeat.
   How often a document, a report or its withdrawal went out is counted before it goes, and each signed refusal takes one
   off, as does an attempt that found no connection (`documents.send_unanswered`, `tdd_attempts.unanswered`): at none it is
-  nowhere, and once it was refused a retry by hand sends another message (`documents.send_no`, the next attempt at the
-  report). After one attempt without an answer it stays the same;
+  nowhere, and what was refused goes as another message when it is wanted again: a document at a retry by hand
+  (`documents.send_no`), a report and a withdrawal also when the document arrives or is cancelled after all
+  (`pipeline::refused_each_time_in`, the next attempt). After one attempt without an answer it stays the same;
 * where a document went before is kept (`earlier_transmissions`): it was refused there, or the receiver has left that
   access point while our receipt was lost. When that one confirms it, its transmission counts, and no other goes out;
 * a document's Tax Data Document is built and stored once (a second worker that loses the race uses the stored
