@@ -219,10 +219,13 @@ impl Bucket {
         Ok(true)
     }
 
-    /// Why nothing comes back from the store, or only from a gateway in front of it. (One that refuses what it is asked is there.)
+    /// Why nothing comes back from the store, or only that it cannot. (One that refuses what it is asked, or does not know the
+    /// question, is there.)
     pub async fn unreachable(&self) -> Option<String> {
         match self.call(reqwest::Method::HEAD, "", vec![]).await {
-            Ok(res) => Some(res.status()).filter(|s| matches!(s.as_u16(), 502..=504)).map(|s| format!("HTTP {s}")),
+            Ok(res) => {
+                Some(res.status()).filter(|s| s.is_server_error() && s.as_u16() != 501).map(|s| format!("HTTP {s}"))
+            }
             Err(e) => Some(e.to_string()),
         }
     }

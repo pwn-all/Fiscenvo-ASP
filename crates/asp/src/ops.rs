@@ -1160,7 +1160,9 @@ async fn given_up_since(st: &AppState, since: OffsetDateTime, of: Option<&str>) 
         for_its_client!(),
         ", ",
         settled!(),
-        ", CASE WHEN j.kind = 'send' AND d.undelivered AND d.mls_rejected AND (
+        ", CASE WHEN j.kind = 'clear' AND $3 THEN 'MyInvois is not connected here any more'
+                WHEN j.kind = 'iras' AND $4 THEN 'IRAS is not connected here any more'
+                WHEN j.kind = 'send' AND d.undelivered AND d.mls_rejected AND (
                                SELECT bool_and(a.mls_code = 'RE') FROM tdd_attempts a
                                 WHERE a.document_id = d.id AND a.report_no = d.tdd_report_no AND a.kind <> 'W')
                              THEN 'corner 5 has refused its report: see why first, then document-retry <document-id>' END) AS settled
@@ -1177,6 +1179,8 @@ async fn given_up_since(st: &AppState, since: OffsetDateTime, of: Option<&str>) 
     ))
     .bind(since)
     .bind(of)
+    .bind(st.cfg.myinvois.is_none())
+    .bind(st.cfg.iras.is_none())
     .fetch_all(&st.db)
     .await
     .map_err(text)

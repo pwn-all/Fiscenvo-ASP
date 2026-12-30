@@ -184,7 +184,7 @@ fn every_kubernetes_workload_meets_the_restricted_pod_security_standard() {
 
 /// What becomes of a block of commands from the documents when its reader pastes it: whether it went well, and what was called,
 /// with programs in the place of the real ones that only write that down. The first call with `fails` in it fails, and all like
-/// it; `migrated` is the migration's Job on Kubernetes.
+/// it; `migrated` is the migration's Job on Kubernetes, `starting` a worker that does not get ready.
 fn pasted(block: &str, fails: &str) -> (bool, Vec<String>) {
     let programs = r#"
         call() { local it="$* ${ASP_IMAGE:-}"; echo "$it" >> calls; [ -z "$FAILS" ] || [[ "$it" != *"$FAILS"* ]]; }
@@ -194,6 +194,9 @@ fn pasted(block: &str, fails: &str) -> (bool, Vec<String>) {
           case "$*" in
             *' ps -aq prod-worker') echo prod-worker-1 prod-worker-2 ;;
             *' ps -aq '*) echo "${*: -1}-1" ;;
+            *' ps -a --format '*) call docker "$@" || return
+              for s; do case $s in prod-*) echo "$s-1 healthy" ;; esac; done
+              [ "$FAILS" != starting ] || echo prod-worker-2 starting ;;
             inspect*) echo "ip-of-${*: -1} 10.0.0.9 " ;;
             logs*) ;;
             *) call docker "$@" ;;
@@ -286,12 +289,28 @@ fn each_block_of_an_upgrade_goes_in_its_order_and_ends_at_what_fails() {
                 ":9094/readyz",
             ],
         ),
-        (compose.to_string(), &["cp -r ", "run --rm prod-migrate ghcr.io/", up[0], up[1], up[2]]),
+        // (Compose may say that all are there when the time is over: so each container is looked at.)
+        (
+            compose.to_string(),
+            &[
+                "--profile prod rm -f",
+                "cp -r ",
+                "run --rm prod-migrate ghcr.io/",
+                up[0],
+                "{{.Health}} prod-worker ",
+                "starting",
+                up[1],
+                "{{.Health}} prod-ap prod-smp ",
+                up[2],
+                "{{.Health}} prod-api ",
+            ],
+        ),
         // With the older files in their place, and the older image, no later command goes forward unasked.
         // The older ones have no health check: each container is asked, both workers too.
         (
             compose_back.to_string(),
             &[
+                "--profile prod rm -f",
                 "/docker-compose.yml ../fiscenvo-asp-",
                 up[2],
                 "ip-of-prod-api-1:9090/readyz",
@@ -347,7 +366,8 @@ fn each_block_of_an_upgrade_goes_in_its_order_and_ends_at_what_fails() {
     ] {
         let when = |calls: &[String], step: &str| calls.iter().position(|call| call.contains(step));
         let (went, calls) = pasted(&block, "");
-        let at: Vec<_> = steps.iter().filter(|s| **s != "migrated").map(|s| when(&calls, s)).collect();
+        let called = steps.iter().filter(|s| !["migrated", "starting"].contains(s));
+        let at: Vec<_> = called.map(|s| when(&calls, s)).collect();
         assert!(went && !at.contains(&None) && at.is_sorted(), "{steps:?} in this order: {calls:#?}");
         for (i, step) in steps.iter().enumerate() {
             let (went, calls) = pasted(&block, step);

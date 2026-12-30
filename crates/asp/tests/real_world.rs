@@ -1173,8 +1173,8 @@ fn mock_s3_config(endpoint: String, bucket: &str) -> fiscenvo_asp::config::S3Con
 }
 
 /// A worker on a node that does not reach the object store (its network, or a CA that it does not know) fails at every document
-/// sooner than the others are done, and would get most of them. It leaves them alone until it does. A status message needs no
-/// object, and cannot wait.
+/// sooner than the others are done, and would get most of them. It leaves them alone until it does, however long the store takes to
+/// answer. A status message needs no object, and cannot wait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_worker_that_does_not_reach_the_object_store_leaves_the_documents_to_others() {
     use fiscenvo_asp::config::BlobStore;
@@ -1183,7 +1183,13 @@ async fn a_worker_that_does_not_reach_the_object_store_leaves_the_documents_to_o
     let blobs = BlobStore::S3(mock_s3_config(store, "asp-rw-away"));
     let env = need_db!(setup_with("rw_store_away", |c| c.cluster.blob_store = blobs).await);
     let ((_, key), _) = env.seller_and_buyer().await;
-    let (_, d) = env.submit(&key, &invoice(1), None).await;
+    // Three have come, and their status messages are due, one after the other.
+    for n in 1..=3 {
+        env.submit(&key, &invoice(n), None).await;
+    }
+    let waiting = "SELECT count(*) FROM jobs WHERE kind = 'mls' AND done_at IS NULL";
+    env.until("received", async || env.count(waiting).await == 3).await;
+    let (_, d) = env.submit(&key, &invoice(4), None).await;
     let mut cfg = (*env.st.cfg).clone();
     cfg.cluster.blob_store = BlobStore::S3(mock_s3_config(line.url(), "asp-rw-away"));
     let gateway = b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_vec();
@@ -1194,17 +1200,22 @@ async fn a_worker_that_does_not_reach_the_object_store_leaves_the_documents_to_o
         let (stop, stopped) = tokio::sync::watch::channel(false);
         (stop, tokio::spawn(fiscenvo_asp::jobs::worker(sick, stopped)))
     };
-    let tried = "SELECT count(*) FROM jobs WHERE kind <> 'mls' AND (attempts > 0 OR last_error IS NOT NULL)";
-    let status_message = "INSERT INTO jobs (kind, ref_id, client_id, max_attempts) SELECT 'mls', id, client_id, 5 FROM documents LIMIT 1";
+    let tried = "SELECT count(*) FROM jobs WHERE done_at IS NULL AND kind <> 'mls' AND (attempts > 0 OR last_error IS NOT NULL)";
+    let due =
+        "UPDATE jobs SET run_at = now() WHERE id = (SELECT min(id) FROM jobs WHERE kind = 'mls' AND done_at IS NULL)";
     let mut last = None;
-    for fault in [common::fault::Fault::Respond(gateway), common::fault::Fault::Hang, common::fault::Fault::Down] {
+    for (sent, fault) in
+        [common::fault::Fault::Respond(gateway), common::fault::Fault::Hang, common::fault::Fault::Down]
+            .into_iter()
+            .enumerate()
+    {
         if let Some((stop, worker)) = last.replace(started(fault.clone())) {
             stop.send(true).unwrap();
             worker.await.unwrap();
         }
-        sqlx::query(status_message).execute(&env.st.db).await.unwrap();
+        sqlx::query(due).execute(&env.st.db).await.unwrap();
         for waited in 0.. {
-            if env.count("SELECT count(*) FROM jobs WHERE kind = 'mls' AND done_at IS NULL").await == 0 {
+            if env.count("SELECT count(*) FROM documents WHERE mls_sent_at IS NOT NULL").await == sent as i64 + 1 {
                 break;
             }
             assert!(waited < 100, "{fault:?}: the status message waits for the object store");
@@ -1214,9 +1225,10 @@ async fn a_worker_that_does_not_reach_the_object_store_leaves_the_documents_to_o
         assert_eq!(env.count(tried).await, 0, "{fault:?}");
     }
     let (stop, worker) = last.unwrap();
-    line.set(common::fault::Fault::None);
+    // Four seconds for each answer.
+    line.set(common::fault::Fault::Latency(Duration::from_millis(2100)));
     // (It looks every ten seconds.)
-    for _ in 0..200 {
+    for _ in 0..400 {
         if env.doc(&key, d["id"].as_str().unwrap()).await["state"] == "sent" {
             break;
         }

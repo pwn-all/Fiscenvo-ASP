@@ -1313,6 +1313,11 @@ async fn nothing_is_queued_for_a_myinvois_that_is_gone() {
     let query = guide.split("**To turn one off**").nth(1).unwrap().split("```sql\n").nth(1).unwrap();
     let query = format!("SELECT count(*) FROM ({}) q", query.split(';').next().unwrap());
     assert_eq!(env.count(&query).await, 1, "the operator could have sent it before");
+    for (reason, found) in [("'Wrong buyer'", 2), ("NULL", 1)] {
+        let cancelled = format!("UPDATE clearances SET cancel_reason = {reason} WHERE document_id = '{valid}'");
+        sqlx::query(sqlx::AssertSqlSafe(cancelled)).execute(&env.st.db).await.unwrap();
+        assert_eq!(env.count(&query).await, found, "a cancellation that MyInvois has not answered: {reason}");
+    }
     let cfg = fiscenvo_asp::config::Config { myinvois: None, ..(*env.st.cfg).clone() };
     let gone = AppState::with_pool(cfg, env.st.db.clone()).unwrap();
     let (l, api) = bind().await;
@@ -1321,6 +1326,9 @@ async fn nothing_is_queued_for_a_myinvois_that_is_gone() {
     let answer = cancel.json(&json!({ "reason": "Wrong buyer" })).send().await.unwrap();
     let (code, said) = (answer.status(), answer.text().await.unwrap());
     assert!(code == 409 && said.contains("not connected to MyInvois any more"), "{code} {said}");
+    let shown = env.http.get(format!("{api}/v1/documents/{uncleared}")).bearer_auth(&key).send().await.unwrap();
+    let shown: Value = shown.json().await.unwrap();
+    assert_eq!(shown["failure"]["repair"], "operator", "nobody takes it there: {shown}");
     // (Nor does anybody read a reason that is none.)
     let many = fiscenvo_asp::ops::cli(&gone, "document-retry", &[uncleared.clone(), "--json".into()], "operator")
         .await

@@ -66,47 +66,54 @@ async fn run_task_in(st: &AppState, task: &Task, token: i64, now: u64, recorded:
     }
     tx.commit().await.map_err(e)?;
     crate::metrics::inc(&st.metrics.singleton_runs);
-    let done: Result<(), sqlx::Error> = match task.name {
-        "peppol_reporting" => {
-            st.wake.notify_one();
-            Ok(())
-        }
-        "retention_purge" => crate::archive::purge_expired(st).await.map(|n| {
-            if n > 0 {
-                tracing::info!(n, "expired documents purged")
-            }
-        }),
-        "sandbox_cleanup" => crate::sandbox::cleanup(st).await.map(|n| {
-            if n > 0 {
-                tracing::info!(n, "expired sandbox documents removed")
-            }
-        }),
-        "revocation_refresh" => crate::revocation::refresh_due(st).await.map(|n| {
-            if n > 0 {
-                tracing::info!(n, "revocation answers refreshed")
-            }
-        }),
-        "sml_check" => crate::sml::check(st).await,
-        "partitions" => {
-            async {
-                let created = crate::partitions::ensure(&st.db).await?;
-                let moved = crate::partitions::move_finished_jobs(&st.db).await?;
-                tracing::info!(?created, moved, "partitions ahead; finished jobs moved to history");
+    let work = async {
+        match task.name {
+            "peppol_reporting" => {
+                st.wake.notify_one();
                 Ok(())
             }
-            .await
-        }
-        "housekeeping" => {
-            async {
-                crate::cache::Cache::purge_expired(&st.db).await?;
-                crate::limits::purge_expired(st).await?;
-                sqlx::query("DELETE FROM singleton_runs WHERE at < now() - interval '90 days'").execute(&st.db).await?;
-                crate::audit::seal(st).await
+            "retention_purge" => crate::archive::purge_expired(st).await.map(|n| {
+                if n > 0 {
+                    tracing::info!(n, "expired documents purged")
+                }
+            }),
+            "sandbox_cleanup" => crate::sandbox::cleanup(st).await.map(|n| {
+                if n > 0 {
+                    tracing::info!(n, "expired sandbox documents removed")
+                }
+            }),
+            "revocation_refresh" => crate::revocation::refresh_due(st).await.map(|n| {
+                if n > 0 {
+                    tracing::info!(n, "revocation answers refreshed")
+                }
+            }),
+            "sml_check" => crate::sml::check(st).await,
+            "partitions" => {
+                async {
+                    let created = crate::partitions::ensure(&st.db).await?;
+                    let moved = crate::partitions::move_finished_jobs(&st.db).await?;
+                    tracing::info!(?created, moved, "partitions ahead; finished jobs moved to history");
+                    Ok(())
+                }
+                .await
             }
-            .await
+            "housekeeping" => {
+                async {
+                    crate::cache::Cache::purge_expired(&st.db).await?;
+                    crate::limits::purge_expired(st).await?;
+                    sqlx::query("DELETE FROM singleton_runs WHERE at < now() - interval '90 days'")
+                        .execute(&st.db)
+                        .await?;
+                    crate::audit::seal(st).await
+                }
+                .await
+            }
+            _ => Ok(()),
         }
-        _ => Ok(()),
     };
+    // (One that crashes has failed like any other: its period runs again, and the tasks behind it go on.)
+    let done = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(work)).await;
+    let done: Result<(), sqlx::Error> = done.unwrap_or_else(|_| Err(sqlx::Error::Protocol("it crashed".into())));
     if let Err(err) = done {
         tracing::error!(task = task.name, period, error = %err, "periodic task failed; it runs again at the next tick");
         unrecord(st, task, token, &period).await.map_err(e)?;

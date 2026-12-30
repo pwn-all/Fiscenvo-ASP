@@ -78,7 +78,11 @@ pub async fn refuse_oversized(
     let refused = |said| ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", said).into_response();
     match declared {
         Some(n) if n > limit => {
-            let waits = req.headers().contains_key(header::EXPECT);
+            let waits = req.version() > axum::http::Version::HTTP_10
+                && req
+                    .headers()
+                    .get(header::EXPECT)
+                    .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"));
             let ended = !waits && dropped(&mut req.into_body().into_data_stream(), drain).await;
             let mut r = refused(format!("the body is {n} bytes; at most {limit} are accepted"));
             if !ended {

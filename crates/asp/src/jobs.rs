@@ -328,7 +328,7 @@ fn job_kinds(st: &AppState) -> Vec<&'static str> {
     let reports = st.cfg.reports();
     let store_away = st.metrics.store_away.load(Ordering::Relaxed);
     let taken = |k: &&str| match *k {
-        "send" | "report" | "report_withdraw" | "iras" | "sim_fta" if store_away => false,
+        "send" | "report" | "report_withdraw" | "iras" if store_away => false,
         "clear" => st.cfg.myinvois.is_some(),
         "iras" => st.cfg.iras.is_some(),
         k => reports || !k.starts_with("report"),
@@ -493,8 +493,8 @@ impl Drop for AbortOnDrop {
 }
 
 /// Runs one claimed job to its result: the heartbeat renews the lease every third of its length; when the
-/// lease turns out to be lost the job is cancelled and nothing is recorded.
-pub async fn run_one(st: &AppState, job: Job) {
+/// lease turns out to be lost the job is cancelled and nothing is recorded. False: the result could not be written down.
+pub async fn run_one(st: &AppState, job: Job) -> bool {
     let ctx = crate::trace::Context::continue_from(job.traceparent.as_deref());
     let started = Instant::now();
     let (st2, j2) = (st.clone(), job.clone());
@@ -549,26 +549,56 @@ pub async fn run_one(st: &AppState, job: Job) {
         }
     };
     st.metrics.job(&job.kind).observe(started.elapsed().as_secs_f64());
-    if let Err(e) = answered(lease, finish(st, &job, outcome)).await {
+    let recorded = answered(lease, finish(st, &job, outcome)).await;
+    if let Err(e) = &recorded {
         tracing::error!(error = %e, job = job.id, "recording a job result");
     }
+    recorded.is_ok()
 }
 
-/// The jobs that a worker has taken and that have no result yet: the lease of each, and whether it was begun.
-type Held = Arc<Mutex<HashMap<i64, (Uuid, bool)>>>;
+/// The jobs that a worker has taken and that have no result yet, each with its lease (it may have the next one before it has done
+/// with the last), and whether they were begun.
+type Held = Arc<Mutex<HashMap<(i64, Uuid), bool>>>;
 
 /// [`hand_back`] of these of them, all at once: one may have to wait for what its own job was writing. What did not get through
 /// stays among them.
-async fn hand_back_all(st: &AppState, held: &Held, jobs: Vec<i64>) {
-    futures_util::future::join_all(jobs.into_iter().map(|id| async move {
-        let job = held.lock().expect("lease set").get(&id).copied();
-        if let Some((lease, begun)) = job
-            && hand_back(st, id, lease, begun).await
+async fn hand_back_all(st: &AppState, held: &Held, jobs: Vec<(i64, Uuid)>) {
+    futures_util::future::join_all(jobs.into_iter().map(|job| async move {
+        let begun = held.lock().expect("lease set").get(&job).copied();
+        if let Some(begun) = begun
+            && hand_back(st, job.0, job.1, begun).await
         {
-            held.lock().expect("lease set").remove(&id);
+            held.lock().expect("lease set").remove(&job);
         }
     }))
     .await;
+}
+
+/// Looks every ten seconds whether this worker reaches the object store: until it has, and as long as it does not, it takes no
+/// job that needs a document ([`job_kinds`]). It would fail sooner than the others are done, take more than its share, and have
+/// all that tried again later. (Beside the jobs, with the patience that they have: a store that takes its time is there.)
+async fn watch_store(st: AppState) {
+    let crate::blob::Blobs::S3(store) = &st.blobs else { return };
+    let mut away = None;
+    loop {
+        let why = store.unreachable().await;
+        st.metrics.store_away.store(why.is_some(), Ordering::Relaxed);
+        match &why {
+            Some(why) if away != Some(true) => {
+                tracing::warn!(
+                    error = why,
+                    "the object store cannot be reached from here: this worker takes no documents until it can"
+                );
+            }
+            None if away == Some(true) => tracing::info!("the object store can be reached again"),
+            _ => {}
+        }
+        if why.is_none() && away != Some(false) {
+            st.wake.notify_one();
+        }
+        away = Some(why.is_some());
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
 }
 
 /// Gives a job back to whoever claims next: this attempt does not count, and one that was not `begun` is as if nobody had taken it.
@@ -604,6 +634,9 @@ pub async fn worker(st: AppState, mut stop: tokio::sync::watch::Receiver<bool>) 
         let _ = told.wait_for(|stop| *stop).await;
         Instant::now()
     });
+    let _told = AbortOnDrop(told.abort_handle());
+    st.metrics.store_away.store(matches!(st.blobs, crate::blob::Blobs::S3(_)), Ordering::Relaxed);
+    let _looks = AbortOnDrop(tokio::spawn(watch_store(st.clone())).abort_handle());
     let c = st.cfg.cluster.clone();
     let slots = Arc::new(tokio::sync::Semaphore::new(c.worker_concurrency));
     let held = Held::default();
@@ -617,21 +650,6 @@ pub async fn worker(st: AppState, mut stop: tokio::sync::watch::Receiver<bool>) 
                 done = answered(c.job_lease, housekeeping(&st)) => {
                     if let Err(e) = done {
                         tracing::error!(error = %e, "job queue");
-                    }
-                }
-                Ok(()) = stop.changed() => break,
-            }
-            // It would fail sooner than the others are done, take more than its share, and have all that tried again later.
-            tokio::select! {
-                away = tokio::time::timeout(Duration::from_secs(4), st.blobs.unreachable()) => {
-                    let away = away.unwrap_or_else(|_| Some("no answer in 4 s".into()));
-                    let before = st.metrics.store_away.swap(away.is_some(), Ordering::Relaxed);
-                    match away {
-                        Some(why) if !before => {
-                            tracing::warn!(error = why, "the object store cannot be reached from here: this worker takes no documents until it can");
-                        }
-                        None if before => tracing::info!("the object store can be reached again"),
-                        _ => {}
                     }
                 }
                 Ok(()) = stop.changed() => break,
@@ -652,8 +670,9 @@ pub async fn worker(st: AppState, mut stop: tokio::sync::watch::Receiver<bool>) 
                     running.spawn(async move {
                         let _guard = guard;
                         let late = claiming.await.ok().and_then(Result::ok).unwrap_or_default();
-                        held.lock().expect("lease set").extend(late.iter().map(|job| (job.id, (job.lease, false))));
-                        hand_back_all(&st, &held, late.iter().map(|job| job.id).collect()).await;
+                        let late: Vec<_> = late.iter().map(|job| (job.id, job.lease)).collect();
+                        held.lock().expect("lease set").extend(late.iter().map(|job| (*job, false)));
+                        hand_back_all(&st, &held, late).await;
                     });
                     break;
                 }
@@ -663,17 +682,18 @@ pub async fn worker(st: AppState, mut stop: tokio::sync::watch::Receiver<bool>) 
                     got = jobs.len() as i64;
                     for job in jobs {
                         let Ok(permit) = slots.clone().acquire_owned().await else { break };
-                        held.lock().expect("lease set").insert(job.id, (job.lease, false));
+                        let taken = (job.id, job.lease);
+                        held.lock().expect("lease set").insert(taken, false);
                         let (st, held, stopped) = (st.clone(), held.clone(), stop.clone());
                         running.spawn(async move {
-                            let id = job.id;
                             // (The signal may have come by now.)
                             if *stopped.borrow() {
-                                return hand_back_all(&st, &held, vec![id]).await;
+                                return hand_back_all(&st, &held, vec![taken]).await;
                             }
-                            held.lock().expect("lease set").insert(id, (job.lease, true));
-                            run_one(&st, job).await;
-                            held.lock().expect("lease set").remove(&id);
+                            held.lock().expect("lease set").insert(taken, true);
+                            if run_one(&st, job).await {
+                                held.lock().expect("lease set").remove(&taken);
+                            }
                             drop(permit);
                         });
                     }
@@ -696,9 +716,22 @@ pub async fn worker(st: AppState, mut stop: tokio::sync::watch::Receiver<bool>) 
         running.abort_all();
         while running.join_next().await.is_some() {}
     }
-    // (The process has 5 s for this.)
-    let left = held.lock().expect("lease set").keys().copied().collect();
-    hand_back_all(&st, &held, left).await;
+    // (The process has 5 s for this: time for another go when a connection breaks.)
+    let since = Instant::now();
+    loop {
+        let left: Vec<_> = held.lock().expect("lease set").keys().copied().collect();
+        if left.is_empty() {
+            return;
+        }
+        if since.elapsed() > Duration::from_secs(4) {
+            return tracing::warn!(
+                jobs = left.len(),
+                "not handed back: others take them over once their leases are over"
+            );
+        }
+        hand_back_all(&st, &held, left).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// Claims and runs one batch to the end (tests and tools); returns how many jobs ran.

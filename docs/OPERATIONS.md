@@ -110,7 +110,8 @@ passes `OPERATOR` on. (Not for [`ready`](#monitoring), which asks a service at i
   asp() (
     k() { kubectl -n fiscenvo-asp "$@"; }
     job=asp-operator-$(od -An -N6 -tx1 /dev/urandom | tr -d ' ')
-    gone() { k delete job "$job" --ignore-not-found --cascade=foreground >&2; exit "$1"; }     # and waits until its pod has ended
+    gone() { k delete job "$job" --ignore-not-found --cascade=foreground >&2 ||               # (it waits until its pod has ended)
+        echo "$job is still there, and runs as soon as it can: delete it" >&2; exit "$1"; }
     trap 'gone 130' INT        # Ctrl-C: it would still run by itself as soon as it can
     k create job "$job" --from=cronjob/asp-operator --dry-run=client -o json \
       | jq '.spec.template.spec.containers[0] |= (.args = $ARGS.positional | .env += [{name: "OPERATOR", value: $by}])' \
@@ -135,7 +136,8 @@ passes `OPERATOR` on. (Not for [`ready`](#monitoring), which asks a service at i
   which does not belong there; and of more than 10 MiB `kubectl logs` has
   [only the end](https://kubernetes.io/docs/concepts/cluster-administration/logging/#log-rotation): an `audit-export` may be that
   long, and `audit-verify` where it has very many entries to name, as after a rollback of days. Run these in a pod of `asp-api`,
-  which has the secrets for it: `kubectl -n fiscenvo-asp exec -i deployment/asp-api -- /usr/local/bin/fiscenvo-asp key-create …`
+  which has the secrets for it, but not your `OPERATOR`:
+  `kubectl -n fiscenvo-asp exec -i deployment/asp-api -- /usr/local/bin/fiscenvo-asp key-create … --by "<your name>"`
   (`keygen` needs none: as long as there is no such pod, `docker run --rm <image> keygen`). A file that a command reads goes
   into the Secret `asp-operator-files` first, also the key for `participant-migrate-out`, which prints one when it gets none:
 
@@ -633,9 +635,9 @@ step 2: put both pairs in place and add the two settings to `asp.env`, then rest
   anything is wrong, go back to the settings of step 1: they open both as well.
 * **Step 3 when nobody uses the old one any more**: `sum(increase(asp_as4_inbound_second_certificate_total[1d]))` has been 0 for
   a day or two. It counts what other access points encrypted to the second certificate. While it rises, somebody still has the
-  old one: a national SMP, or a sender that keeps our SMP's answer for long. The log of `asp-ap` names the access point each time
-  (`from`, in the line `encrypted to PEPPOL_AP_SECOND_CERT_PATH`). After step 3 such a sender gets `EBMS:0102` and has to look us
-  up again.
+  old one: a national SMP, or a sender that keeps our SMP's answer for long. The log of `asp-ap` names the access point of each
+  message that it has taken so (`from`, in the line `encrypted to PEPPOL_AP_SECOND_CERT_PATH`). After step 3 such a sender gets
+  `EBMS:0102` and has to look us up again.
 
 An expired second certificate is not used, as if you had taken it away, and stops nothing: `asp_certificate_expiry_seconds` does
 not watch it.
@@ -1184,8 +1186,8 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
 
   After an outage take all of them together, as far back as finished jobs are kept (`RETENTION_OPERATIONAL_DAYS`). **Ask first**
   whether a client has invoiced one of these sales anew, under another number: the buyer would get both. (In the UAE, Oman and
-  Slovakia he cancels the first one, which is left out then. Elsewhere he cannot, and should not have.) Then send the others one by
-  one, `document-retry <document-id>`, instead of this:
+  Slovakia, and for 72 hours in Malaysia, he cancels the first one, which is left out then. Elsewhere he cannot, and should not have.) If
+  one has, send the others one by one, `document-retry <document-id>`, instead of this:
 
   ```sh
   fiscenvo-asp document-retry --failed-since 2026-12-27         # only counts them, by whom they were for and why

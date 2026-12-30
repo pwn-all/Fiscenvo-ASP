@@ -797,7 +797,7 @@ async fn a_body_of_many_times_the_limit_is_taken_and_its_sender_can_read_the_ans
     // Who asks before sending it, as curl does, hears it before the first byte.
     let mut asks = tokio::net::TcpStream::connect(env.api.trim_start_matches("http://")).await.unwrap();
     let head =
-        format!("POST /v1/documents HTTP/1.1\r\nHost: x\r\nContent-Length: {length}\r\nExpect: 100-continue\r\n\r\n");
+        format!("POST /v1/documents HTTP/1.1\r\nHost: x\r\nContent-Length: {length}\r\nExpect: 100-Continue\r\n\r\n");
     asks.write_all(head.as_bytes()).await.unwrap();
     let mut answer = String::new();
     let read = asks.read_to_string(&mut answer);

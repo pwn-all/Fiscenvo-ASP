@@ -44,11 +44,11 @@ round. Newer workers know what older nodes write, not the other way round.
   index it waits until that is over, and nobody waits with it.)
 
 **What others see:** nothing on Kubernetes, or where a load balancer has a second replica and looks at `/readyz`. On one host
-the web server in front answers `502` while a process is replaced: for 0.5 to 4 s with separate services or Compose, for a
-second or less with one process for everything (one of a release before 2.2.1 first ends its last job, up to a minute). While
-somebody still sends or fetches something large, or exports an archive, it takes longer: up to a minute
-(`SHUTDOWN_DRAIN_SECS`), with one process 15 s; then that is cut off. Clients [repeat](API.md#retrying-safely), and so do
-other access points. A worker finishes what it has in hand, a large document in up to a minute; nothing else is sent
+the web server in front answers `502` while a process is replaced: for 0.5 to 4 s with separate services or Compose (13 s were
+seen on a busy host), for a second or less with one process for everything (one of a release before 2.2.1 first ends its last
+job, up to a minute). While somebody still sends or fetches something large, or exports an archive, it takes longer: up to a
+minute (`SHUTDOWN_DRAIN_SECS`), with one process 15 s; then that is cut off. Clients [repeat](API.md#retrying-safely), and so
+do other access points. A worker finishes what it has in hand, a large document in up to a minute; nothing else is sent
 meanwhile.
 
 **Each block is one chain,** for `bash`: it waits after each step until the new process is ready, what fails ends it, and what
@@ -113,15 +113,16 @@ that file: what you have changed in it goes into [your override file](#docker-co
 
 ```sh
 up() { docker compose --profile prod up -d --no-deps --wait --wait-timeout 120 "$@" &&     # may end well when the time is over, so:
-  ! docker compose --profile prod ps -a --format '{{.Name}} {{.Health}}' "$@" | grep -v ' healthy$'; }
+  all=$(docker compose --profile prod ps -a --format '{{.Name}} {{.Health}}' "$@") && [ -n "$all" ] && ! grep -v ' healthy$' <<< "$all"; }
+docker compose --profile prod rm -f &&                                         # what an attempt that broke off has left
 \cp -r ../fiscenvo-asp-2.2.1-linux-x86_64/{docker-compose.yml,deploy} . &&     # from the unpacked archive (\: Red Hat's `cp` asks)
 export ASP_IMAGE=ghcr.io/pwn-all/fiscenvo-asp:2.2.1 &&                         # also where you keep it for later
 docker compose --profile prod run --rm prod-migrate &&
 up prod-worker && up prod-ap prod-smp && up prod-api
 ```
 
-Paste it in `tmux` or `screen`: when the connection is lost while Compose replaces a service, that service stays stopped, also after a
-restart of the host, until you paste the block again.
+Paste it in `tmux` or `screen`: when the connection is lost, or you press Ctrl-C, while Compose replaces a service, that service stays
+stopped, also after a restart of the host, until you paste the block again.
 
 No plain `up -d` instead: it runs `migrate` once more while the old containers are gone already, and Compose up to 2.29.0
 (Debian 13 has 2.26.1) recreates everything that `--no-deps` has started, all at once. There the next plain `up -d` does that
@@ -140,6 +141,7 @@ ready() { for s; do all=$(docker compose --profile prod ps -aq "$s") && [ -n "$a
       [ $((t -= 1)) -gt 0 ] || { docker logs --tail 3 "$c"; return 1; }; sleep 1
     done; echo " $s"
   done; done; }
+docker compose --profile prod rm -f &&
 \cp -r ../fiscenvo-asp-2.2.0/{docker-compose.yml,deploy} . &&
 export ASP_IMAGE=ghcr.io/pwn-all/fiscenvo-asp:2.2.0 &&                         # also where you keep it
 up prod-api &&
@@ -329,16 +331,18 @@ k rollout restart deployment/asp-api && finished asp-api
 participant outside the sandbox, or while a `report` or `report_withdraw` job of a sandbox account is open; nor `pint-om`, or
 `bis-billing-3` with `SK_C5_PARTICIPANT`, once there was an Omani or a Slovak participant):
 
-1. For those whose sales go to MyInvois or IRAS: their clients stop submitting and sending again first, as what is taken from an
-   `exempt` participant goes to the buyer alone. What this query shows is still on its way there, or has failed, and neither of the two
-   hears of it after this step. Wait, send again what can be sent, and ask its client about the rest. Repeat it right before
-   `participant-tax-id <id> exempt`: what was sent again may have failed again.
+1. For those whose sales go to MyInvois or IRAS: their clients stop first, submitting, sending again and cancelling, as what is taken
+   from an `exempt` participant goes to the buyer alone. (What they have asked for before is through after `REQUEST_TIMEOUT_SECS`.) What
+   this query shows then is still on its way there, a cancellation too, or has failed, and neither of the two hears of it after this
+   step. Wait, send again what can be sent, and ask its client about the rest. Repeat it right before `participant-tax-id <id> exempt`:
+   what was sent again may have failed again.
 
    ```sql
    SELECT d.id, d.number, d.sender, d.state, d.fta_state, d.created_at
      FROM documents d LEFT JOIN clearances c ON c.document_id = d.id
     WHERE d.direction = 'outbound' AND d.state <> 'rejected'
-      AND (c.state IN ('queued', 'submitted') OR starts_with(d.sender, '0195:') AND d.fta_state IN ('pending', 'failed'));
+      AND (c.state IN ('queued', 'submitted') OR c.state = 'valid' AND c.cancel_reason IS NOT NULL
+           OR starts_with(d.sender, '0195:') AND d.fta_state IN ('pending', 'failed'));
    ```
 2. Take it out of `asp-api` and of your operator's commands, and wait until the old `asp-api` processes are gone. With `pint-my` or
    `pint-sg` go, here and in each service below, all settings of MyInvois or IRAS, which do not start without it. (Where you run its
@@ -354,8 +358,8 @@ participant outside the sandbox, or while a `report` or `report_withdraw` job of
 
 On Kubernetes all four read one ConfigMap, and a pod that starts while you wait (the autoscaler's, one of a drained node) would
 have the new list already and refuse its documents for good. So before step 2 three of them get the present settings for
-themselves, as `asp-config` has them now: the list, and `IRAS_REPORTING=on` or `MYINVOIS_CLIENT_ID=…` where it is about `pint-sg` or
-`pint-my`. With the functions [above](#on-kubernetes):
+themselves, as `asp-config` has them now: the list, and with `pint-sg` or `pint-my` what is there of IRAS (`IRAS_REPORTING=on`) or
+MyInvois (`MYINVOIS_CLIENT_ID=…` and any other). With the functions [above](#on-kubernetes):
 
 ```sh
 k set env deployment/asp-smp deployment/asp-ap deployment/asp-worker PEPPOL_SPECIFICATIONS=pint-ae,bis-billing-3 &&
@@ -377,9 +381,9 @@ k set env deployment/asp-smp PEPPOL_SPECIFICATIONS- IRAS_REPORTING- MYINVOIS_CLI
 Step 5, after what step 4 waits for, and without what the overlay has given `asp-worker` for MyInvois or IRAS:
 
 ```sh
-kubectl apply -k overlay &&
+hold asp-worker && kubectl apply -k overlay &&
 k set env deployment/asp-ap deployment/asp-worker PEPPOL_SPECIFICATIONS- IRAS_REPORTING- MYINVOIS_CLIENT_ID- &&
-finished asp-ap asp-worker
+k rollout resume deployment/asp-worker && finished asp-ap asp-worker
 ```
 
 One process for everything does it all at once: have the clients stop, and stop every old process before the first new one
@@ -637,8 +641,8 @@ patches:
 ```
 
 `kubectl kustomize overlay` prints what comes of it. The first time make [the Secrets](#secrets-never-in-git), then
-`kubectl apply -k overlay`. (Until the Job `asp-migrate` has made the schema the pods end and start again, `CrashLoopBackOff`: after
-a minute all of them are ready.) **A setting that you change later** reaches only pods that start afterwards: restart the services
+`kubectl apply -k overlay`. (Until the Job `asp-migrate` is through the pods end and start again, `CrashLoopBackOff`: some minutes
+later all of them are ready.) **A setting that you change later** reaches only pods that start afterwards: restart the services
 after the `apply`, in the order that the change asks for ([a specification](#specifications-and-tax-authorities-on-off-and-back), for
 example), otherwise `k rollout restart deployment/asp-{worker,ap,smp,api}`.
 

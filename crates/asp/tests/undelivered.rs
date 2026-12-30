@@ -1113,15 +1113,19 @@ async fn what_waits_for_a_busy_receiver_stands_in_line() {
     // Their buyers' access point has two places too, and is quick.
     until("sent", 20, "state = 'sent' AND fta_state = 'pending'").await;
     let in_line = "SELECT count(*) FROM jobs WHERE kind = 'report' AND waits_for IS NULL AND last_error IS NULL AND attempts IN (3, 4)";
-    while w.env.count(in_line).await < 20 {
+    for waited in 0.. {
+        if w.env.count(in_line).await == 20 {
+            break;
+        }
+        assert!(waited < 300, "not all of them know that they stand in line");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let in_vain = || w.env.st.metrics.jobs_deferred.load(Relaxed);
-    let before = in_vain();
+    let (before, since) = (in_vain(), std::time::Instant::now());
     tokio::time::sleep(Duration::from_secs(2)).await;
-    // For each of the two places at corner 5 four times a second.
-    let asked = in_vain() - before;
-    assert!((1..=20).contains(&asked), "{asked}");
+    // For each of the two places at corner 5 four times a second, however many they are.
+    let (asked, seconds) = (in_vain() - before, since.elapsed().as_secs_f64());
+    assert!((asked as f64) < 4.0 + 8.0 * seconds, "{asked} in {seconds} s");
     for (age, shown) in [("9 minutes", None), ("11 minutes", Some(false)), ("2 days", Some(true))] {
         let since = format!("UPDATE jobs SET created_at = now() - interval '{age}' WHERE kind = 'report'");
         sqlx::query(sqlx::AssertSqlSafe(since)).execute(&w.env.st.db).await.unwrap();

@@ -190,7 +190,7 @@ Mended:
   moment.
 - A worker that does not reach the object store, while others do, leaves documents and reports to them, and goes on with status messages. It
   failed sooner than they were done, and so got most of them, each to be tried again later.
-- When its worker or one of its periodic tasks crashes, a service begins that work anew. It went on answering that it was ready, and sent
+- When its worker or one of its periodic tasks crashes, a service starts them again. It went on answering that it was ready, and sent
   nothing until somebody restarted it.
 - After the connection to MyInvois was ended, a client's cancellation was queued for it all the same, and with that no service started
   any more. It is refused now, with the reason.

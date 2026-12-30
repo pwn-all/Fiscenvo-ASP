@@ -403,6 +403,33 @@ async fn a_claim_that_is_committed_after_the_signal_is_handed_back() {
     assert_eq!(count(as_before).await, queued);
 }
 
+/// Nor does it cost a job an attempt when the connection breaks in the moment in which it is given back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_is_handed_back_although_the_connection_breaks_in_that_moment() {
+    let (env, f) =
+        need_db!(setup_faulty("svc_drain_breaks", |c| c.cluster.shutdown_drain = Duration::from_millis(500)).await);
+    let ((_, key), _) = env.seller_and_buyer().await;
+    post_invoice(&env.api, &key, 1).await;
+    f.peer.set(fault::Fault::Hang);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(fiscenvo_asp::jobs::worker(env.st.clone(), stopped));
+    let count = async |sql: &'static str| sqlx::query_scalar::<_, i64>(sql).fetch_one(&f.direct).await.unwrap();
+    while count("SELECT count(*) FROM jobs WHERE kind = 'send' AND attempts = 1 AND locked_until > now()").await == 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    f.db.set(fault::Fault::Down);
+    f.db.cut();
+    stop.send(true).unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!worker.is_finished(), "it tries again");
+    f.db.set(fault::Fault::None);
+    tokio::time::timeout(Duration::from_secs(10), worker).await.unwrap().unwrap();
+    assert_eq!(
+        count("SELECT count(*) FROM jobs WHERE kind = 'send' AND attempts = 0 AND locked_until IS NULL").await,
+        1
+    );
+}
+
 /// A load balancer that asks in the very moment of the signal must not go on sending for that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn readiness_that_was_asked_for_before_the_signal_is_not_answered_with_yes_after_it() {
@@ -955,8 +982,9 @@ async fn a_start_looks_through_what_is_stored_only_when_it_has_applied_a_migrati
     };
     old().await;
     // Somebody has that row in hand: the process starts all the same, as its next start would have nothing to apply.
+    // (Sent as text, it leaves no snapshot behind: another test's `CREATE INDEX CONCURRENTLY` would wait for that, and we for it.)
     let mut busy = db.begin().await.unwrap();
-    sqlx::query("SELECT 1 FROM jobs FOR UPDATE").execute(&mut *busy).await.unwrap();
+    sqlx::raw_sql("SELECT 1 FROM jobs FOR UPDATE").execute(&mut *busy).await.unwrap();
     assert!(start(Service::All).await > 0);
     busy.rollback().await.unwrap();
     assert_eq!(left().await, 1);
