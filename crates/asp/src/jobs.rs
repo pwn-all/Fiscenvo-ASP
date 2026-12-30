@@ -576,8 +576,8 @@ async fn hand_back_all(st: &AppState, held: &Held, jobs: Vec<(i64, Uuid)>) {
 
 /// Looks every ten seconds whether this worker reaches the object store: until it has, and as long as it does not, it takes no
 /// job that needs a document ([`job_kinds`]). It would fail sooner than the others are done, take more than its share, and have
-/// all that tried again later. (Beside the jobs, with the patience that they have: a store that takes its time is there, and only
-/// while it says nothing the next documents wait.)
+/// all that tried again later. (Beside the jobs, and with some patience: a store that takes its time is there, and only while it says
+/// nothing the next documents wait. Then somebody else is asked: this connection may be the only one that is silent.)
 async fn watch_store(st: AppState) {
     let crate::blob::Blobs::S3(store) = &st.blobs else { return };
     let mut told = false;
@@ -588,7 +588,8 @@ async fn watch_store(st: AppState) {
             Ok(why) => why,
             Err(_) => {
                 st.metrics.store_away.store(true, Ordering::Relaxed);
-                look.await
+                let look = tokio::time::timeout(Duration::from_secs(10), look).await;
+                look.unwrap_or_else(|_| Some("no answer in 14 s".into()))
             }
         };
         match &why {
@@ -623,7 +624,7 @@ async fn hand_back(st: &AppState, id: i64, lease: Uuid, begun: bool) -> bool {
     .bind(lease)
     .bind(begun)
     .execute(&st.db);
-    let back = answered(Duration::from_millis(1500), back).await;
+    let back = answered(Duration::from_millis(1400), back).await;
     if back.as_ref().is_ok_and(|back| back.rows_affected() == 1) {
         crate::metrics::inc(&st.metrics.leases_released);
         tracing::info!(job = id, "job handed back at shutdown");

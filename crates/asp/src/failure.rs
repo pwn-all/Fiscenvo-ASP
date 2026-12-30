@@ -280,7 +280,8 @@ impl Row {
         let unreported = self.reporter().starts_with("0195:")
             && ["pending", "failed"].contains(&self.fta_state.as_str())
             && st.cfg.iras.is_none();
-        let repair = self.repair(failure.code).map(|who| if uncleared || unreported { "operator" } else { who });
+        let nowhere = |who: &str| who == "retry" && (uncleared || unreported);
+        let repair = self.repair(failure.code).map(|who| if nowhere(who) { "operator" } else { who });
         Some((failure, repair))
     }
 

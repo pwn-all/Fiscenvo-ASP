@@ -375,7 +375,7 @@ kubectl apply -k overlay && k rollout restart deployment/asp-api && finished asp
 Step 4, after what step 3 waits for:
 
 ```sh
-off="PEPPOL_SPECIFICATIONS- IRAS_REPORTING- MYINVOIS_CLIENT_ID- MYINVOIS_CERT_PATH- MYINVOIS_KEY_PATH-"      # all that you have set above
+off="PEPPOL_SPECIFICATIONS-"      # and each other that you have set above: IRAS_REPORTING-, MYINVOIS_CLIENT_ID-, …
 k set env deployment/asp-smp $off && finished asp-smp
 ```
 
