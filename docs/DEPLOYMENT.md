@@ -612,7 +612,8 @@ docker compose --profile prod up -d && docker compose run --rm prod-cli status
 ### An overlay
 
 A directory of your own beside the files of the release, here `overlay/kustomization.yaml`. An upgrade changes the path under
-`resources`, and nothing else; so does the way back.
+`resources`, and nothing else; so does the way back. (If you pin the image by its digest, `digest: sha256:…` under `images`, change
+that line too: it outweighs the tag that the release brings, and the old program would go on running.)
 
 ```yaml
 apiVersion: kustomize.config.k8s.io/v1beta1

@@ -1011,7 +1011,7 @@ fiscenvo-asp service-report 2027-01            # that month (UTC, by the day a d
 ```
 
 It prints for each level how many messages it applied to, how many kept it, their share, whether that is enough, and each one that
-did not: document id, access point, and from when to when it took (`to` is `-` as long as it is not over). With that you can answer an
+did not: document id, access point, and from when to when it took (`to` is `-` where that has not happened). With that you can answer an
 authority that asks, or the operator at the other end. In JSON a level has `messages`, `kept`, `share_percent`, `met` and
 `breaches`, each of those with `document_id`, `access_point`, `from`, `first_attempt_at`, `to` and `seconds`. A month that is not over
 can be asked for too.
