@@ -362,19 +362,28 @@ async fn a_worker_begins_nothing_that_it_has_claimed_after_the_signal() {
     assert_eq!(as_new().await, queued);
 }
 
-/// The same when the signal comes while its claim is being committed: the database has given it the jobs before it knows.
+/// The same when the signal comes while its claim is being committed: the database has given it the jobs before it knows. There is
+/// little time then to give them back, each of which may take a while.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_claim_that_is_committed_after_the_signal_is_handed_back() {
-    let (env, f) = need_db!(setup_faulty("svc_drain_commit", |_| ()).await);
+    let (env, f) =
+        need_db!(setup_faulty("svc_drain_commit", |c| c.cluster.shutdown_drain = Duration::from_millis(2500)).await);
     let ((_, key), _) = env.seller_and_buyer().await;
-    post_invoice(&env.api, &key, 1).await;
+    for n in 1..=6 {
+        post_invoice(&env.api, &key, n).await;
+    }
     let last = "UPDATE jobs SET attempts = max_attempts - 1, first_attempt_at = now() - interval '3 days'";
     sqlx::query(last).execute(&f.direct).await.unwrap();
+    let slow =
+        "CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(0.5); RETURN NEW; END $$;
+                CREATE TRIGGER slow BEFORE UPDATE ON jobs FOR EACH ROW
+                    WHEN (OLD.locked_until IS NOT NULL AND NEW.locked_until IS NULL) EXECUTE FUNCTION slow()";
+    sqlx::raw_sql(slow).execute(&f.direct).await.unwrap();
     let claimed = "SELECT count(*) FROM jobs WHERE attempts = max_attempts AND locked_until > now()";
     let as_before = "SELECT count(*) FROM jobs WHERE attempts = max_attempts - 1 AND locked_until IS NULL AND first_attempt_at IS NOT NULL";
     let count = async |sql: &'static str| sqlx::query_scalar::<_, i64>(sql).fetch_one(&f.direct).await.unwrap();
     let queued = count(as_before).await;
-    assert!(queued > 0);
+    assert!(queued >= 6);
     // (Held back at a table first, or it would be another COMMIT.)
     let mut lock = f.direct.begin().await.unwrap();
     sqlx::query("LOCK TABLE clients IN ACCESS EXCLUSIVE MODE").execute(&mut *lock).await.unwrap();
@@ -387,7 +396,7 @@ async fn a_claim_that_is_committed_after_the_signal_is_handed_back() {
     lock.rollback().await.unwrap();
     f.db.stalled().await;
     stop.send(true).unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!((count(claimed).await, worker.is_finished()), (0, false), "it is not committed yet");
     f.db.set(fault::Fault::None);
     tokio::time::timeout(Duration::from_secs(10), worker).await.unwrap().unwrap();

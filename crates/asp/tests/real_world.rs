@@ -1173,7 +1173,8 @@ fn mock_s3_config(endpoint: String, bucket: &str) -> fiscenvo_asp::config::S3Con
 }
 
 /// A worker on a node that does not reach the object store (its network, or a CA that it does not know) fails at every document
-/// sooner than the others are done, and would get most of them. It leaves them alone until it does.
+/// sooner than the others are done, and would get most of them. It leaves them alone until it does. A status message needs no
+/// object, and cannot wait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_worker_that_does_not_reach_the_object_store_leaves_the_documents_to_others() {
     use fiscenvo_asp::config::BlobStore;
@@ -1185,13 +1186,34 @@ async fn a_worker_that_does_not_reach_the_object_store_leaves_the_documents_to_o
     let (_, d) = env.submit(&key, &invoice(1), None).await;
     let mut cfg = (*env.st.cfg).clone();
     cfg.cluster.blob_store = BlobStore::S3(mock_s3_config(line.url(), "asp-rw-away"));
-    let sick = fiscenvo_asp::AppState::with_pool(cfg, env.st.db.clone()).unwrap();
-    line.set(common::fault::Fault::Down);
-    let (stop, stopped) = tokio::sync::watch::channel(false);
-    let worker = tokio::spawn(fiscenvo_asp::jobs::worker(sick, stopped));
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let tried = "SELECT count(*) FROM jobs WHERE attempts > 0 OR last_error IS NOT NULL";
-    assert_eq!(env.count(tried).await, 0);
+    let gateway = b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_vec();
+    // (A worker of its own each time, as it looks when it starts, and then every ten seconds.)
+    let started = |fault| {
+        line.set(fault);
+        let sick = fiscenvo_asp::AppState::with_pool(cfg.clone(), env.st.db.clone()).unwrap();
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        (stop, tokio::spawn(fiscenvo_asp::jobs::worker(sick, stopped)))
+    };
+    let tried = "SELECT count(*) FROM jobs WHERE kind <> 'mls' AND (attempts > 0 OR last_error IS NOT NULL)";
+    let status_message = "INSERT INTO jobs (kind, ref_id, client_id, max_attempts) SELECT 'mls', id, client_id, 5 FROM documents LIMIT 1";
+    let mut last = None;
+    for fault in [common::fault::Fault::Respond(gateway), common::fault::Fault::Hang, common::fault::Fault::Down] {
+        if let Some((stop, worker)) = last.replace(started(fault.clone())) {
+            stop.send(true).unwrap();
+            worker.await.unwrap();
+        }
+        sqlx::query(status_message).execute(&env.st.db).await.unwrap();
+        for waited in 0.. {
+            if env.count("SELECT count(*) FROM jobs WHERE kind = 'mls' AND done_at IS NULL").await == 0 {
+                break;
+            }
+            assert!(waited < 100, "{fault:?}: the status message waits for the object store");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(env.count(tried).await, 0, "{fault:?}");
+    }
+    let (stop, worker) = last.unwrap();
     line.set(common::fault::Fault::None);
     // (It looks every ten seconds.)
     for _ in 0..200 {

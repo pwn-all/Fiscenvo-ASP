@@ -112,7 +112,8 @@ As root in the directory of your `docker-compose.yml`, with the variables that y
 that file: what you have changed in it goes into [your override file](#docker-compose-the-prod-profile) first.
 
 ```sh
-up() { docker compose --profile prod up -d --no-deps --wait --wait-timeout 120 "$@"; }
+up() { docker compose --profile prod up -d --no-deps --wait --wait-timeout 120 "$@" &&     # may end well when the time is over, so:
+  ! docker compose --profile prod ps -a --format '{{.Name}} {{.Health}}' "$@" | grep -v ' healthy$'; }
 \cp -r ../fiscenvo-asp-2.2.1-linux-x86_64/{docker-compose.yml,deploy} . &&     # from the unpacked archive (\: Red Hat's `cp` asks)
 export ASP_IMAGE=ghcr.io/pwn-all/fiscenvo-asp:2.2.1 &&                         # also where you keep it for later
 docker compose --profile prod run --rm prod-migrate &&
@@ -328,14 +329,16 @@ k rollout restart deployment/asp-api && finished asp-api
 participant outside the sandbox, or while a `report` or `report_withdraw` job of a sandbox account is open; nor `pint-om`, or
 `bis-billing-3` with `SK_C5_PARTICIPANT`, once there was an Omani or a Slovak participant):
 
-1. For those whose sales go to MyInvois or IRAS: their clients stop submitting first, as what is taken from an `exempt` participant goes to
-   the buyer alone. Once the query of step 3 is empty for them, look at what has failed (it cannot be sent again after this step), then
-   `participant-tax-id <id> exempt`:
+1. For those whose sales go to MyInvois or IRAS: their clients stop submitting and sending again first, as what is taken from an
+   `exempt` participant goes to the buyer alone. What this query shows is still on its way there, or has failed, and neither of the two
+   hears of it after this step. Wait, send again what can be sent, and ask its client about the rest. Repeat it right before
+   `participant-tax-id <id> exempt`: what was sent again may have failed again.
 
    ```sql
-   SELECT d.id, d.number, d.sender, d.created_at FROM documents d LEFT JOIN clearances c ON c.document_id = d.id
-    WHERE d.direction = 'outbound' AND d.state = 'failed'
-      AND (c.state IN ('queued', 'submitted') OR starts_with(d.sender, '0195:') AND d.fta_state = 'pending');
+   SELECT d.id, d.number, d.sender, d.state, d.fta_state, d.created_at
+     FROM documents d LEFT JOIN clearances c ON c.document_id = d.id
+    WHERE d.direction = 'outbound' AND d.state <> 'rejected'
+      AND (c.state IN ('queued', 'submitted') OR starts_with(d.sender, '0195:') AND d.fta_state IN ('pending', 'failed'));
    ```
 2. Take it out of `asp-api` and of your operator's commands, and wait until the old `asp-api` processes are gone. With `pint-my` or
    `pint-sg` go, here and in each service below, all settings of MyInvois or IRAS, which do not start without it. (Where you run its
@@ -344,18 +347,18 @@ participant outside the sandbox, or while a `report` or `report_withdraw` job of
    documents d ON d.id = j.ref_id WHERE j.done_at IS NULL AND j.kind IN ('clear', 'send', 'iras') AND d.doctype LIKE ANY
    ('{%<its CustomizationID>%,%<its self-billing one>%}')`; `SELECT DISTINCT doctype FROM documents` shows them). Another one that
    failed can still be sent later: it was accepted.
-4. Take it out of `asp-smp`, and wait until no more of its documents arrive: senders cache their lookups, and a participant
-   that is removed before refuses them for good.
+4. Take it out of `asp-smp`, and for participants of Malaysia, Oman, Singapore and Slovakia out of their entry at the national SMP. Then
+   wait until no more of its documents arrive: senders cache their lookups, and a participant that is removed before refuses them for good.
 5. Remove or migrate the participants that have no other (`participant-list --status registered` names the specifications of
    each): senders would find nothing for them. Then take it out of `asp-ap` and `asp-worker`.
 
 On Kubernetes all four read one ConfigMap, and a pod that starts while you wait (the autoscaler's, one of a drained node) would
 have the new list already and refuse its documents for good. So before step 2 three of them get the present settings for
-themselves: the list, and with `pint-my` or `pint-sg` what `asp-config` has for MyInvois or IRAS (`IRAS_REPORTING=on`, …). With the
-functions [above](#on-kubernetes):
+themselves, as `asp-config` has them now: the list, and `IRAS_REPORTING=on` or `MYINVOIS_CLIENT_ID=…` where it is about `pint-sg` or
+`pint-my`. With the functions [above](#on-kubernetes):
 
 ```sh
-k set env deployment/asp-smp deployment/asp-ap deployment/asp-worker PEPPOL_SPECIFICATIONS=pint-ae,bis-billing-3 &&   # as it is now
+k set env deployment/asp-smp deployment/asp-ap deployment/asp-worker PEPPOL_SPECIFICATIONS=pint-ae,bis-billing-3 &&
 finished asp-smp asp-ap asp-worker
 ```
 
@@ -368,14 +371,15 @@ kubectl apply -k overlay && k rollout restart deployment/asp-api && finished asp
 Step 4, after what step 3 waits for:
 
 ```sh
-k set env deployment/asp-smp PEPPOL_SPECIFICATIONS- && finished asp-smp      # `IRAS_REPORTING-` and so on, where you have set them
+k set env deployment/asp-smp PEPPOL_SPECIFICATIONS- IRAS_REPORTING- MYINVOIS_CLIENT_ID- && finished asp-smp
 ```
 
-Step 5, after what step 4 waits for. (What the overlay gives `asp-worker` for MyInvois or IRAS goes out of it now, and `kubectl apply -k
-overlay` belongs in front.)
+Step 5, after what step 4 waits for, and without what the overlay has given `asp-worker` for MyInvois or IRAS:
 
 ```sh
-k set env deployment/asp-ap deployment/asp-worker PEPPOL_SPECIFICATIONS- && finished asp-ap asp-worker
+kubectl apply -k overlay &&
+k set env deployment/asp-ap deployment/asp-worker PEPPOL_SPECIFICATIONS- IRAS_REPORTING- MYINVOIS_CLIENT_ID- &&
+finished asp-ap asp-worker
 ```
 
 One process for everything does it all at once: have the clients stop, and stop every old process before the first new one
@@ -633,7 +637,8 @@ patches:
 ```
 
 `kubectl kustomize overlay` prints what comes of it. The first time make [the Secrets](#secrets-never-in-git), then
-`kubectl apply -k overlay`. **A setting that you change later** reaches only pods that start afterwards: restart the services
+`kubectl apply -k overlay`. (Until the Job `asp-migrate` has made the schema the pods end and start again, `CrashLoopBackOff`: after
+a minute all of them are ready.) **A setting that you change later** reaches only pods that start afterwards: restart the services
 after the `apply`, in the order that the change asks for ([a specification](#specifications-and-tax-authorities-on-off-and-back), for
 example), otherwise `k rollout restart deployment/asp-{worker,ap,smp,api}`.
 
@@ -738,6 +743,7 @@ patches:
           nginx.org/proxy-send-timeout: "310s"
           nginx.org/policies: asp-connections
           nginx.org/use-cluster-ip: "true"          # who is still sending while the services restart gets through, too
+          nginx.org/proxy-connect-timeout: "5s"     # else a request hangs for a minute while no pod is ready
   - target: { kind: NetworkPolicy, name: from-ingress-controller }
     patch: |-
       - op: replace

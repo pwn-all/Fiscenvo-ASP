@@ -1269,6 +1269,16 @@ pub async fn serve_service(service: Service) -> Result<(), String> {
     run_until(st, signal).await
 }
 
+/// Runs `work` until it ends by itself. When it crashes it begins anew: the process would go on answering that it is ready, and
+/// send nothing. (The jobs that it had in hand are taken over once their leases are over.)
+async fn again<F: std::future::Future<Output = ()>>(what: &str, work: impl Fn() -> F) {
+    use futures_util::FutureExt;
+    while std::panic::AssertUnwindSafe(work()).catch_unwind().await.is_err() {
+        tracing::error!("crashed, and begins anew: {what}");
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    }
+}
+
 /// [`serve_service`], connected, with any shutdown trigger (tests).
 pub async fn run_until(
     st: AppState,
@@ -1314,7 +1324,10 @@ pub async fn run_until(
         let st = st.clone();
         let stopped = work_stopped.clone();
         tokio::spawn(async move {
-            tokio::join!(jobs::worker(st.clone(), stopped.clone()), periodic::leader(st, stopped));
+            tokio::join!(
+                again("the worker", || jobs::worker(st.clone(), stopped.clone())),
+                again("the periodic tasks", || periodic::leader(st.clone(), stopped.clone())),
+            );
         })
     });
     // A listener that fails (address in use) stops everything at once; otherwise wait for the signal.
@@ -1419,6 +1432,16 @@ pub fn init_logging(service: bool) {
 mod tests {
     use std::io::Write;
     use std::sync::atomic::Ordering;
+
+    #[tokio::test(start_paused = true)]
+    async fn work_that_crashes_begins_anew() {
+        let begun = std::sync::atomic::AtomicU32::new(0);
+        super::again("a test", || async {
+            assert!(begun.fetch_add(1, Ordering::Relaxed) == 2, "it crashes twice");
+        })
+        .await;
+        assert_eq!(begun.into_inner(), 3);
+    }
 
     #[test]
     fn a_log_line_that_cannot_be_written_is_counted_not_an_error() {

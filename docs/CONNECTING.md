@@ -108,8 +108,8 @@ curl -sS https://api.example.ae/v1/documents -H "Authorization: Bearer $ASP_KEY"
 * `409`: this UUID or number was already submitted (or the key was used for another document).
 * `503`: send the same again later, with the same `Idempotency-Key`. (Should it have been stored at the last moment, you get that one.)
 * `502` or `504` (from the web server in front, while the service is restarted for a moment), network error or timeout: retry with the
-  same `Idempotency-Key`: `202` when it is taken only now, `200` with that same document when it was taken before, `422` again when it
-  was refused; never a second invoice.
+  same `Idempotency-Key`: `202` when it is taken only now, `200` with that same document when it was taken before, `422` when it was or
+  is refused; never a second invoice.
 
 To check a document without submitting it (while building your export, or in a test suite), `POST` it to
 `/v1/validate`: the same verdict, nothing stored. To check a buyer first,
@@ -175,13 +175,14 @@ much (`seller_name`, `currency`, `amount_due`, `due_date`):
 
 ```sh
 curl -fsS 'https://api.example.ae/v1/documents?direction=inbound&state=validated&acknowledged=false' -H "Authorization: Bearer $ASP_KEY"
-curl -fsS https://api.example.ae/v1/documents/$ID/xml -H "Authorization: Bearer $ASP_KEY" -o received.xml
+RECEIVED=…          # the `id` of one of the `items`; when there is none, nothing has come
+curl -fsS https://api.example.ae/v1/documents/$RECEIVED/xml -H "Authorization: Bearer $ASP_KEY" -o $RECEIVED.xml
 ```
 
 Only once your system has taken the document (not after a `503`, or half a file), acknowledge it:
 
 ```sh
-curl -fsS -X POST https://api.example.ae/v1/documents/$ID/acknowledge -H "Authorization: Bearer $ASP_KEY"
+curl -fsS -X POST https://api.example.ae/v1/documents/$RECEIVED/acknowledge -H "Authorization: Bearer $ASP_KEY"
 ```
 
 The sender's access point then gets the MLS `AP` ("accepted

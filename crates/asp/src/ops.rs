@@ -1132,7 +1132,7 @@ async fn retry(st: &AppState, mut args: Vec<String>, json: bool, actor: &str) ->
             left_out.push(json!({ "document": c.id, "why": why }));
         }
         if !json {
-            eprintln!("{} queued, {} left out, of {}", queued.len(), left_out.len(), candidates.len());
+            crate::cli::note(&format!("{} queued, {} left out, of {}", queued.len(), left_out.len(), candidates.len()));
         }
     }
     if json {

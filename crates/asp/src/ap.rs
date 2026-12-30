@@ -238,6 +238,9 @@ async fn receive(st: AppState, partner: Option<Arc<Partner>>, ct: String, body: 
     // What a stranger sends does not count: the operator waits for this number to stand still.
     if second && authenticated {
         crate::metrics::inc(&st.metrics.as4_inbound_second);
+        if let Ok(Ok((inbound, ..))) = &result {
+            tracing::info!(from = %inbound.sender_cert.subject(), "encrypted to PEPPOL_AP_SECOND_CERT_PATH");
+        }
     }
     let (inbound, bytes, parsed, _turn) = match result {
         Ok(Ok(v)) => v,

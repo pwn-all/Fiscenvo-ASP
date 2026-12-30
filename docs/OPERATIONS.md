@@ -109,8 +109,8 @@ passes `OPERATOR` on. (Not for [`ready`](#monitoring), which asks a service at i
   ```sh
   asp() (
     k() { kubectl -n fiscenvo-asp "$@"; }
-    job=asp-operator-$(date +%s)-$$
-    gone() { k delete job "$job" --ignore-not-found >&2; exit "$1"; }
+    job=asp-operator-$(od -An -N6 -tx1 /dev/urandom | tr -d ' ')
+    gone() { k delete job "$job" --ignore-not-found --cascade=foreground >&2; exit "$1"; }     # and waits until its pod has ended
     trap 'gone 130' INT        # Ctrl-C: it would still run by itself as soon as it can
     k create job "$job" --from=cronjob/asp-operator --dry-run=client -o json \
       | jq '.spec.template.spec.containers[0] |= (.args = $ARGS.positional | .env += [{name: "OPERATOR", value: $by}])' \
@@ -141,7 +141,7 @@ passes `OPERATOR` on. (Not for [`ready`](#monitoring), which asks a service at i
 
   ```sh
   ( kubectl -n fiscenvo-asp create secret generic asp-operator-files --from-file=smp-new.pem || exit
-    trap 'kubectl -n fiscenvo-asp delete secret asp-operator-files' EXIT; trap 'exit 130' INT
+    trap 'kubectl -n fiscenvo-asp delete secret asp-operator-files || exit 1' EXIT; trap 'exit 130' INT
     asp sml-smp-certificate /run/secrets/asp/files/smp-new.pem 2027-02-10 )
   ```
 
@@ -633,8 +633,9 @@ step 2: put both pairs in place and add the two settings to `asp.env`, then rest
   anything is wrong, go back to the settings of step 1: they open both as well.
 * **Step 3 when nobody uses the old one any more**: `sum(increase(asp_as4_inbound_second_certificate_total[1d]))` has been 0 for
   a day or two. It counts what other access points encrypted to the second certificate. While it rises, somebody still has the
-  old one: a national SMP, or a sender that keeps our SMP's answer for long. After step 3 such a sender gets `EBMS:0102` and has
-  to look us up again.
+  old one: a national SMP, or a sender that keeps our SMP's answer for long. The log of `asp-ap` names the access point each time
+  (`from`, in the line `encrypted to PEPPOL_AP_SECOND_CERT_PATH`). After step 3 such a sender gets `EBMS:0102` and has to look us
+  up again.
 
 An expired second certificate is not used, as if you had taken it away, and stops nothing: `asp_certificate_expiry_seconds` does
 not watch it.
@@ -1069,7 +1070,8 @@ job none of its attempts, and each time that did not help the next is later (30 
 that answers `429` or `503` with `Retry-After` is left alone that long (an hour at most).
 
 * **PostgreSQL down, restarting or failing over:** the API answers `503 unavailable` (also for writes that reach
-  a standby after a failover), `/readyz` fails, the AS4 endpoint answers 503; workers retry. Nothing to do
+  a standby after a failover), `/readyz` fails, the AS4 endpoint answers 503; workers retry. (On Kubernetes no pod is ready then,
+  and the controller in front answers in their place: `502`, `503` or `504`, without `Retry-After`.) Nothing to do
   after it is back: a connection whose server takes no writes (a standby, the old primary that came back as one) is
   dropped when it returns to the pool, and `/readyz` says `the database takes no writes` until the name leads to the new
   primary. PgBouncer keeps its own connections to the old server: run `RECONNECT` on its console. Else through PgBouncer the same: its own errors are SQLSTATE `08P01` (the first requests wait up
@@ -1093,7 +1095,8 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   the attempts have run out), and `asp_documents_delayed` counts these documents: Peppol asks you to look into it at once
   (Service Level Requirements 1.0.1, 7). What they wait for is `who` under "Waiting" in `status`: `ap:<name>` is an access point
   that does not answer: tell its operator (the receiver's entry in the SMP has a `TechnicalContactUrl`). `ap:<name> (HTTP 413)`
-  takes no message of this size: its operator raises the limit, or the client makes the attachments smaller. `certificate`: a
+  takes no message of this size: its operator raises the limit, and the document arrives. (Its client issues a smaller one in its place
+  only after [cancelling](API.md#a-document-that-does-not-arrive) it, where that is possible: else the buyer gets both.) `certificate`: a
   certificate of the receiver's provider is not valid. `registration`: the SML does not know the receiver. `smp:<host>` or
   `sml`: the receiver's SMP or the SML's DNS does not answer. Nothing: a problem of this service, or that access point is busy
   with our other messages; the `reason` says which. Has the receiver moved to another access point, or do you know that it works
@@ -1179,16 +1182,15 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   MessageId: it would refuse the same one as a repeat for ever. After an attempt without an answer (one that found no
   connection is none) it stays the same message, so that nobody books it twice.
 
-  After an outage take all of them together, as far back as finished jobs are kept (`RETENTION_OPERATIONAL_DAYS`):
+  After an outage take all of them together, as far back as finished jobs are kept (`RETENTION_OPERATIONAL_DAYS`). **Ask first**
+  whether a client has invoiced one of these sales anew, under another number: the buyer would get both. (In the UAE, Oman and
+  Slovakia he cancels the first one, which is left out then. Elsewhere he cannot, and should not have.) Then send the others one by
+  one, `document-retry <document-id>`, instead of this:
 
   ```sh
   fiscenvo-asp document-retry --failed-since 2026-12-27         # only counts them, by whom they were for and why
   fiscenvo-asp document-retry --failed-since 2026-12-27T14:00:00Z --receiver POP000333 --yes   # to one access point, or 0235:…
   ```
-
-  **Ask before that** whether a client has invoiced one of these sales anew, under another number: the buyer would get both. (In the
-  UAE, Oman and Slovakia he cancels the first one, which is left out then. Elsewhere he cannot, and should not have.) Then send the
-  others one by one, `document-retry <document-id>`.
 
   Of each document it sends again what was given up since then, and nothing else: a report without its document, a document with the
   report that it needs. It names what it leaves out, and why: a document that has arrived since, that its receiver has refused, that its
@@ -1241,7 +1243,9 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
 * **OCSP responder or CRL point down:** OCSP falls back to the CRL; with neither, deliveries and inbound messages
   are retried (hard-fail), never accepted unchecked. Cached answers keep working until their `nextUpdate`.
 * **Object store down:** submissions answer `503 storage_unavailable`, inbound senders get 503 and retry,
-  `/readyz` fails; nothing is half-stored. An object that the store does not have (it failed over to a copy that lags
+  `/readyz` fails; nothing is half-stored. A worker that does not reach it says so in its log and begins no document and no report
+  until it does (it looks every ten seconds), so that others who reach it have them; status messages go on. An object that the store
+  does not have (it failed over to a copy that lags
   behind, or was restored to an earlier time) is waited for like the store itself; when the attempts run out, the document
   is `failed` with "object … is missing" in its events: bring the object back and run `document-retry`.
 * **Key compromise (AP or SMP):** revoke at the Peppol PKI and get a new certificate. The access point's takes the place of the

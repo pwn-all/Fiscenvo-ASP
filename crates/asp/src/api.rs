@@ -63,7 +63,8 @@ pub fn router(st: AppState) -> Router {
 /// A body over the limit gets its 413 as an answer the client can read: HTTP/1.1 clients write the whole body
 /// before reading, so an early answer and a closed connection reach them as a broken pipe, which they retry as
 /// a network error, for ever (and a proxy that hears the answer early hangs up on them itself). So the body is read
-/// and dropped first, however long it says it is, for at most `drain` (then the connection is closed). It runs before
+/// and dropped first, however long it says it is, for at most `drain` (then the connection is closed); not that of a client
+/// that waits for the answer before it sends anything (`Expect: 100-continue`). It runs before
 /// authentication and outside the request slots (`crate::limit`): draining holds a connection, nothing else.
 /// Whoever reads a body without a length refuses it at the limit: its rest is dropped then, before the answer.
 /// Layer: `from_fn_with_state((limit, drain), refuse_oversized)`.
@@ -77,7 +78,8 @@ pub async fn refuse_oversized(
     let refused = |said| ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", said).into_response();
     match declared {
         Some(n) if n > limit => {
-            let ended = dropped(&mut req.into_body().into_data_stream(), drain).await;
+            let waits = req.headers().contains_key(header::EXPECT);
+            let ended = !waits && dropped(&mut req.into_body().into_data_stream(), drain).await;
             let mut r = refused(format!("the body is {n} bytes; at most {limit} are accepted"));
             if !ended {
                 r.headers_mut().insert(header::CONNECTION, axum::http::HeaderValue::from_static("close"));

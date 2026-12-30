@@ -322,13 +322,13 @@ pub const KNOWN_JOB_KINDS: &[&str] = &[
 
 /// Those of them this worker takes: with no tax authority to report to (a rollout that is turning one on) the reports
 /// wait for a worker that knows it, and so do MyInvois's clearances and IRAS's submissions. One that does not reach the object
-/// store leaves everything about a document to the others.
+/// store leaves to the others what needs a document's payload; a status message, due within minutes, does not. (Nor does a
+/// cancellation at MyInvois: a clearance may be one.)
 fn job_kinds(st: &AppState) -> Vec<&'static str> {
     let reports = st.cfg.reports();
     let store_away = st.metrics.store_away.load(Ordering::Relaxed);
     let taken = |k: &&str| match *k {
-        "delay" | "webhook" | "smp_register" | "smp_delete" | "directory" => true,
-        _ if store_away => false,
+        "send" | "report" | "report_withdraw" | "iras" | "sim_fta" if store_away => false,
         "clear" => st.cfg.myinvois.is_some(),
         "iras" => st.cfg.iras.is_some(),
         k => reports || !k.starts_with("report"),
@@ -554,6 +554,23 @@ pub async fn run_one(st: &AppState, job: Job) {
     }
 }
 
+/// The jobs that a worker has taken and that have no result yet: the lease of each, and whether it was begun.
+type Held = Arc<Mutex<HashMap<i64, (Uuid, bool)>>>;
+
+/// [`hand_back`] of these of them, all at once: one may have to wait for what its own job was writing. What did not get through
+/// stays among them.
+async fn hand_back_all(st: &AppState, held: &Held, jobs: Vec<i64>) {
+    futures_util::future::join_all(jobs.into_iter().map(|id| async move {
+        let job = held.lock().expect("lease set").get(&id).copied();
+        if let Some((lease, begun)) = job
+            && hand_back(st, id, lease, begun).await
+        {
+            held.lock().expect("lease set").remove(&id);
+        }
+    }))
+    .await;
+}
+
 /// Gives a job back to whoever claims next: this attempt does not count, and one that was not `begun` is as if nobody had taken it.
 /// False: that is not in the database.
 async fn hand_back(st: &AppState, id: i64, lease: Uuid, begun: bool) -> bool {
@@ -589,7 +606,7 @@ pub async fn worker(st: AppState, mut stop: tokio::sync::watch::Receiver<bool>) 
     });
     let c = st.cfg.cluster.clone();
     let slots = Arc::new(tokio::sync::Semaphore::new(c.worker_concurrency));
-    let held: Arc<Mutex<HashMap<i64, Uuid>>> = Default::default();
+    let held = Held::default();
     let mut running = tokio::task::JoinSet::new();
     let mut kept = Instant::now() - Duration::from_secs(3600);
     while !*stop.borrow() {
@@ -605,10 +622,9 @@ pub async fn worker(st: AppState, mut stop: tokio::sync::watch::Receiver<bool>) 
                 Ok(()) = stop.changed() => break,
             }
             // It would fail sooner than the others are done, take more than its share, and have all that tried again later.
-            // (One that only does not answer in time keeps nobody from working.)
             tokio::select! {
                 away = tokio::time::timeout(Duration::from_secs(4), st.blobs.unreachable()) => {
-                    let away = away.unwrap_or_default();
+                    let away = away.unwrap_or_else(|_| Some("no answer in 4 s".into()));
                     let before = st.metrics.store_away.swap(away.is_some(), Ordering::Relaxed);
                     match away {
                         Some(why) if !before => {
@@ -632,12 +648,12 @@ pub async fn worker(st: AppState, mut stop: tokio::sync::watch::Receiver<bool>) 
                 Ok(()) = stop.changed() => {
                     // It may go through all the same: what it has taken goes back. (When the time is over it is given up, or it
                     // would take what the running jobs give back then.)
-                    let st = st.clone();
+                    let (st, held) = (st.clone(), held.clone());
                     running.spawn(async move {
                         let _guard = guard;
-                        for job in claiming.await.ok().and_then(Result::ok).into_iter().flatten() {
-                            hand_back(&st, job.id, job.lease, false).await;
-                        }
+                        let late = claiming.await.ok().and_then(Result::ok).unwrap_or_default();
+                        held.lock().expect("lease set").extend(late.iter().map(|job| (job.id, (job.lease, false))));
+                        hand_back_all(&st, &held, late.iter().map(|job| job.id).collect()).await;
                     });
                     break;
                 }
@@ -647,17 +663,16 @@ pub async fn worker(st: AppState, mut stop: tokio::sync::watch::Receiver<bool>) 
                     got = jobs.len() as i64;
                     for job in jobs {
                         let Ok(permit) = slots.clone().acquire_owned().await else { break };
-                        held.lock().expect("lease set").insert(job.id, job.lease);
+                        held.lock().expect("lease set").insert(job.id, (job.lease, false));
                         let (st, held, stopped) = (st.clone(), held.clone(), stop.clone());
                         running.spawn(async move {
                             let id = job.id;
                             // (The signal may have come by now.)
-                            let too_late = *stopped.borrow();
-                            if !too_late {
-                                run_one(&st, job).await;
-                            } else if !hand_back(&st, id, job.lease, false).await {
-                                return;
+                            if *stopped.borrow() {
+                                return hand_back_all(&st, &held, vec![id]).await;
                             }
+                            held.lock().expect("lease set").insert(id, (job.lease, true));
+                            run_one(&st, job).await;
                             held.lock().expect("lease set").remove(&id);
                             drop(permit);
                         });
@@ -681,9 +696,9 @@ pub async fn worker(st: AppState, mut stop: tokio::sync::watch::Receiver<bool>) 
         running.abort_all();
         while running.join_next().await.is_some() {}
     }
-    // (All at once: one may have to wait for what its own job was writing. The process has 5 s for this.)
-    let left: Vec<(i64, Uuid)> = held.lock().expect("lease set").drain().collect();
-    futures_util::future::join_all(left.into_iter().map(|(id, lease)| hand_back(&st, id, lease, true))).await;
+    // (The process has 5 s for this.)
+    let left = held.lock().expect("lease set").keys().copied().collect();
+    hand_back_all(&st, &held, left).await;
 }
 
 /// Claims and runs one batch to the end (tests and tools); returns how many jobs ran.
@@ -945,15 +960,18 @@ pub(crate) async fn answers(st: &AppState, who: &str) {
 
 /// A place at an access point has become free: it is for the job that has waited longest for one (`limits::Lines`).
 pub(crate) async fn next_in_line(st: &AppState, line: &str) {
-    // (Some are not in line any more: another worker has taken them. One that has failed there waits for its next attempt.)
+    // (Some are not in line any more: another worker has taken them. One that has failed there waits for its next attempt, and
+    // one that is due later than anybody in line was put aside by the operator.)
     for _ in 0..100 {
         let Some(job) = st.lines.next(line) else { return };
         let due = sqlx::query(concat!(
-            "UPDATE jobs SET run_at = now() WHERE id = $1 AND locked_until IS NULL AND run_at > now()
+            "UPDATE jobs SET run_at = now() WHERE id = $1 AND locked_until IS NULL
+                AND run_at > now() AND run_at <= now() + make_interval(secs => $2)
                 AND wake_from = 'infinity' AND last_error IS NULL AND ",
             open_job!()
         ))
         .bind(job)
+        .bind(crate::limits::LONGEST_TURN.as_secs_f64())
         .execute(&st.db);
         match answered(Duration::from_secs(10), due).await {
             Ok(there) if there.rows_affected() == 0 => {}

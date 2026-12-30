@@ -147,13 +147,11 @@ pub fn actor(st: &AppState, cmd: &str, args: &[String]) -> Result<(String, Vec<S
 pub async fn run(args: &[String]) -> Result<(), String> {
     let Some(cmd) = args.first().map(String::as_str) else { return Err(usage()) };
     if matches!(cmd, "--version" | "-V" | "version") {
-        println!("fiscenvo-asp {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
+        return print(concat!("fiscenvo-asp ", env!("CARGO_PKG_VERSION")));
     }
     if cmd == "keygen" {
         use base64::Engine;
-        println!("{}", base64::engine::general_purpose::STANDARD.encode(crypto::random_bytes::<32>()));
-        return Ok(());
+        return print(&base64::engine::general_purpose::STANDARD.encode(crypto::random_bytes::<32>()));
     }
     if cmd == "country" {
         let text = match args.get(1) {
@@ -162,8 +160,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
                 .ok_or_else(|| format!("{code} has no preset\n{}", crate::country::list()))?
                 .describe(),
         };
-        print!("{text}");
-        return Ok(());
+        return print(text.trim_end());
     }
     if cmd == "fake-peer" {
         return fake_peer().await;
@@ -193,6 +190,11 @@ pub async fn run(args: &[String]) -> Result<(), String> {
 pub(crate) fn print(answer: &str) -> Result<(), String> {
     use std::io::Write;
     writeln!(std::io::stdout(), "{answer}").map_err(|e| format!("the answer could not be printed: {e}"))
+}
+
+/// A line for whoever runs a command, beside its answer. (`eprintln!` panics when nobody reads on, as before `2>&1 | head`.)
+pub fn note(said: &str) {
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("{said}\n").as_bytes());
 }
 
 /// The file that a command is given, or its own standard input (`-`, `/dev/stdin`). That one is not opened by its name:

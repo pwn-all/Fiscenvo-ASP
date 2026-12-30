@@ -275,7 +275,9 @@ impl Row {
             _ => return None,
         };
         let failure = failure.unwrap_or_else(|| self.unrecorded());
-        let repair = self.repair(failure.code);
+        // (Nobody takes it to MyInvois any more: `pipeline::retry_in`.)
+        let nowhere = failure.code == Code::NotValidated && st.cfg.myinvois.is_none();
+        let repair = self.repair(failure.code).map(|who| if nowhere { "operator" } else { who });
         Some((failure, repair))
     }
 

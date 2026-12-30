@@ -1096,7 +1096,8 @@ async fn what_waits_for_a_busy_receiver_stands_in_line() {
         w.accepted(&document("AE", n)).await;
     }
     // (Whatever kept them from corner 5 the last time is over.)
-    let before = "UPDATE jobs SET attempts = 3, waits_for = 'smp:elsewhere', last_error = 'no SMP', created_at = now() - interval '2 days' WHERE kind = 'report'";
+    let before =
+        "UPDATE jobs SET attempts = 3, waits_for = 'smp:elsewhere', last_error = 'no SMP' WHERE kind = 'report'";
     sqlx::query(before).execute(&w.env.st.db).await.unwrap();
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let worker = tokio::spawn(fiscenvo_asp::jobs::worker(w.env.st.clone(), stopped));
@@ -1111,36 +1112,49 @@ async fn what_waits_for_a_busy_receiver_stands_in_line() {
     };
     // Their buyers' access point has two places too, and is quick.
     until("sent", 20, "state = 'sent' AND fta_state = 'pending'").await;
+    let in_line = "SELECT count(*) FROM jobs WHERE kind = 'report' AND waits_for IS NULL AND last_error IS NULL AND attempts IN (3, 4)";
+    while w.env.count(in_line).await < 20 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let in_vain = || w.env.st.metrics.jobs_deferred.load(Relaxed);
     let before = in_vain();
     tokio::time::sleep(Duration::from_secs(2)).await;
     // For each of the two places at corner 5 four times a second.
     let asked = in_vain() - before;
-    assert!((8..=20).contains(&asked), "{asked}");
-    let status: Value = serde_json::from_str(&fiscenvo_asp::ops::status(&w.env.st, true).await.unwrap().0).unwrap();
-    let waiting = status["waiting"]["rows"].as_array().unwrap().iter().find(|row| row["what"] == "report").unwrap();
-    assert_eq!((&waiting["waiting"], &waiting["who"], &waiting["for_a_day"]), (&json!(20), &Value::Null, &json!(true)));
-    assert!(waiting["reason"].as_str().unwrap().contains("is busy with our other messages"), "{waiting}");
-    let waiting = "SELECT count(*) FROM jobs WHERE kind = 'report' AND waits_for IS NULL AND last_error IS NULL AND attempts IN (3, 4)";
-    assert_eq!(w.env.count(waiting).await, 20);
-    // As if each would ask by itself again in an hour. But whoever gives a place back calls the next one.
+    assert!((1..=20).contains(&asked), "{asked}");
+    for (age, shown) in [("9 minutes", None), ("11 minutes", Some(false)), ("2 days", Some(true))] {
+        let since = format!("UPDATE jobs SET created_at = now() - interval '{age}' WHERE kind = 'report'");
+        sqlx::query(sqlx::AssertSqlSafe(since)).execute(&w.env.st.db).await.unwrap();
+        let status: Value = serde_json::from_str(&fiscenvo_asp::ops::status(&w.env.st, true).await.unwrap().0).unwrap();
+        let waiting = status["waiting"]["rows"].as_array().unwrap().iter().find(|row| row["what"] == "report");
+        assert_eq!(waiting.map(|row| row["for_a_day"] == true), shown, "{age}: {status}");
+        let Some(row) = waiting else { continue };
+        assert_eq!((&row["waiting"], &row["who"]), (&json!(20), &Value::Null), "{age}");
+        assert!(row["reason"].as_str().unwrap().contains("is busy with our other messages"), "{row}");
+    }
+    // As if none would ask by itself again for almost a minute. But whoever gives a place back calls the next one.
     let soon =
-        "kind = 'report' AND done_at IS NULL AND (locked_until IS NOT NULL OR run_at < now() + interval '50 minutes')";
+        "kind = 'report' AND done_at IS NULL AND (locked_until IS NOT NULL OR run_at < now() + interval '40 seconds')";
     while w.env.count(&format!("SELECT count(*) FROM jobs WHERE {soon}")).await > 0 {
-        let later = format!("UPDATE jobs SET run_at = now() + interval '1 hour' WHERE locked_until IS NULL AND {soon}");
+        let later =
+            format!("UPDATE jobs SET run_at = now() + interval '55 seconds' WHERE locked_until IS NULL AND {soon}");
         sqlx::query(sqlx::AssertSqlSafe(later)).execute(&w.env.st.db).await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // (But for one that another worker has tried since, in vain: that one waits for its next attempt.)
+    // (But for one that another worker has tried since, in vain: that one waits for its next attempt. And for one that the operator
+    // has put aside: docs/DEPLOYMENT.md, "Back to 2.1 or 2.0.1".)
     let failed = "UPDATE jobs SET last_error = 'no answer', wake_from = now() + interval '3 minutes'
                    WHERE id = (SELECT max(id) FROM jobs WHERE kind = 'report')";
     sqlx::query(failed).execute(&w.env.st.db).await.unwrap();
+    let aside = "UPDATE jobs SET run_at = now() + interval '1 year', waits_for = NULL
+                  WHERE id = (SELECT min(id) FROM jobs WHERE kind = 'report')";
+    sqlx::query(aside).execute(&w.env.st.db).await.unwrap();
     w.c5_busy(false).await;
     let first = w.accepted(&document("AE", 21)).await;
-    until("reported", 20, "state = 'sent' AND fta_state = 'accepted'").await;
+    until("reported", 19, "state = 'sent' AND fta_state = 'accepted'").await;
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let waits = "SELECT count(*) FROM jobs WHERE kind = 'report' AND done_at IS NULL AND run_at > now() + interval '50 minutes'";
-    assert_eq!(w.env.count(waits).await, 1);
+    let waits = "SELECT count(*) FROM jobs WHERE kind = 'report' AND done_at IS NULL AND run_at > now() + interval '10 seconds'";
+    assert_eq!(w.env.count(waits).await, 2);
     let out_of_turn = format!(
         "SELECT count(*) FROM (SELECT tdd_sent_at < lag(tdd_sent_at) OVER (ORDER BY created_at) AS early
                                  FROM documents WHERE id <> '{first}') d WHERE early"

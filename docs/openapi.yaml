@@ -1693,7 +1693,8 @@ paths:
         when the client reads slower than `BODY_MIN_RATE` (default 8 KiB/s) or after an hour (export a shorter range then), or
         when the service is restarted. The transfer then fails: what has come is not all of it, also where it ends with a whole
         line. A web server in front may hide that: once the range is over, a whole export has as many lines as the four figures
-        under `total` in `GET /v1/usage` (which needs `documents:read`) for the same range add up to.
+        under `total` in `GET /v1/usage` (which needs `documents:read`) for the same range add up to. (Refused submissions are
+        deleted after 30 days: while that happens in the range it lies between the figures before and after the export.)
       security:
         - clientKey: [archive:read]
         - sandboxKey: [archive:read]

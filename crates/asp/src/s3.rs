@@ -219,9 +219,12 @@ impl Bucket {
         Ok(true)
     }
 
-    /// Why nothing at all comes back from the store. (One that refuses what it is asked is there.)
+    /// Why nothing comes back from the store, or only from a gateway in front of it. (One that refuses what it is asked is there.)
     pub async fn unreachable(&self) -> Option<String> {
-        self.call(reqwest::Method::HEAD, "", vec![]).await.err().map(|e| e.to_string())
+        match self.call(reqwest::Method::HEAD, "", vec![]).await {
+            Ok(res) => Some(res.status()).filter(|s| matches!(s.as_u16(), 502..=504)).map(|s| format!("HTTP {s}")),
+            Err(e) => Some(e.to_string()),
+        }
     }
 
     /// The bucket exists and our credentials work (readiness).

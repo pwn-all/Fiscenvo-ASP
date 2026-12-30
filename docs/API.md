@@ -501,8 +501,8 @@ UBL, the Tax Data Document, both receipts (base64), every event and where it wen
 the service keeps for at least `RETENTION_YEARS`. A range is at most 366 days. A transfer that fails, for example because the
 service is restarted, has not brought all of it: export again. To be sure of a whole one (not every web server in front passes a break
 on), count: once a range is over, its export has as many lines as the four figures under `total` in `GET /v1/usage` (`documents:read`) for
-the same range add up to. `GET /v1/usage` counts documents sent, refused and
-received per day, week or month.
+the same range add up to. (Refused submissions are deleted after 30 days: while that happens in the range, ask for the figures before
+and after the export, which lies between them then.) `GET /v1/usage` counts documents sent, refused and received per day, week or month.
 
 ## Errors and limits
 

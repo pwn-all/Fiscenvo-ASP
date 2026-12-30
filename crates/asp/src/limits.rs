@@ -209,7 +209,10 @@ struct Line {
 }
 
 /// No job sleeps longer than this in line: the process that would have woken it may be gone.
-const LONGEST_TURN: Duration = Duration::from_secs(60);
+pub(crate) const LONGEST_TURN: Duration = Duration::from_secs(60);
+
+/// So many of a line are remembered (another worker may have sent them long ago); the others ask by themselves meanwhile.
+const REMEMBERED: usize = 10_000;
 
 impl Lines {
     fn all(&self) -> std::sync::MutexGuard<'_, HashMap<String, Line>> {
@@ -230,7 +233,7 @@ impl Lines {
 
     /// `job` sleeps there now, as its row says.
     pub fn join(&self, key: &str, job: i64) {
-        if let Some(line) = self.all().get_mut(key) {
+        if let Some(line) = self.all().get_mut(key).filter(|line| line.jobs.len() < REMEMBERED) {
             line.jobs.insert(job);
         }
     }

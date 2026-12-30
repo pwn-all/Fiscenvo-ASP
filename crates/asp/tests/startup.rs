@@ -343,8 +343,10 @@ async fn the_operator_commands_manage_clients_keys_participants_and_report_previ
     assert_eq!((code, said), (1, [true, false]), "no worker is running: {last} {err}");
     let (code, _, err) = run(&env, &["status", "--json"]);
     assert_eq!((code, err.contains("need somebody")), (1, false), "{err}");
-    let out = cmd(&env, &["status", "--json"]).output().unwrap().stdout;
-    let all: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let out = cmd(&env, &["status", "--json"]).output().unwrap();
+    let beside = String::from_utf8_lossy(&out.stderr);
+    assert!(beside.lines().all(|line| line.starts_with("{\"timestamp\"")), "not even an empty line: {beside:?}");
+    let all: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(all["needs_somebody"] == true && all["queue"]["needs_somebody"] == true, "{all:#}");
     let (code, out, err) = run(&env, &["document-retry", "--failed-since", "2026-12-01"]);
     assert_eq!((code, out.as_str()), (0, "none"), "{err}");
