@@ -909,14 +909,27 @@ async fn upgrading_from_2_0_0_gives_what_still_waits_the_time_until_it_arrives()
     assert_eq!(sqlx::query_scalar::<_, Vec<String>>(tried).fetch_one(&db).await.unwrap(), ["mls"]);
 }
 
+/// An empty database of its own, for a test that holds a transaction open while it migrates: in the one that all share somebody
+/// else's `CREATE INDEX CONCURRENTLY` may wait for the end of that transaction, and we for those migrations.
+async fn own_database(name: &str) -> Option<String> {
+    let url = std::env::var(DIRECT_ENV).or_else(|_| std::env::var(DB_ENV)).ok()?;
+    let admin = sqlx::PgPool::connect(&url).await.unwrap();
+    let mut own = url::Url::parse(&url).unwrap();
+    let name = format!("{}_{name}", own.path().trim_start_matches('/'));
+    own.set_path(&name);
+    for sql in [format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"), format!("CREATE DATABASE {name}")] {
+        sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&admin).await.unwrap();
+    }
+    Some(own.into())
+}
+
 /// A backup, or a long report, has the tables when the operator upgrades.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_migration_that_finds_its_table_in_use_says_so_and_goes_through_later() {
     use sqlx::ConnectOptions;
-    let db = need_db!(empty_db("svc_in_use").await);
-    migrate("svc_in_use", Some(57)).await;
-    let (url, direct) = url_for("svc_in_use").unwrap();
-    let url = direct.unwrap_or(url);
+    let url = need_db!(own_database("in_use").await);
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    fiscenvo_asp::migrate(&db, Some(57)).await.unwrap();
     let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
     let mut backup = options.application_name("pg_dump").connect().await.unwrap();
     sqlx::raw_sql("BEGIN; LOCK TABLE documents IN ACCESS SHARE MODE").execute(&mut backup).await.unwrap();
@@ -960,14 +973,13 @@ async fn a_migration_that_finds_its_index_there_already_says_where_to_read_on() 
 /// Looking through all documents at every start would keep the one process away the longer the more there are.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_start_looks_through_what_is_stored_only_when_it_has_applied_a_migration() {
-    let db = need_db!(empty_db("svc_look_again").await);
-    migrate("svc_look_again", Some(57)).await;
+    let url = need_db!(own_database("look_again").await);
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    fiscenvo_asp::migrate(&db, Some(57)).await.unwrap();
     let (cert, key) = peppol::testpki::self_signed("POP000001");
     let mut cfg = config(&cert, &key, "http://127.0.0.1:1/as4", "");
     cfg.directory = fiscenvo_asp::config::Directory::Sml { zone: "test.local".into() };
-    let (url, direct) = url_for("svc_look_again").unwrap();
-    cfg.database_url = url;
-    cfg.cluster.database_direct_url = direct.map(Secret);
+    (cfg.database_url, cfg.cluster.pgbouncer) = (url, false);
     let start = async |service: Service| AppState::connect(cfg.clone(), service).await.unwrap().migrated;
     // As release 2.0.0 queued it: it is to be tried for longer.
     let old = async || {
@@ -979,9 +991,8 @@ async fn a_start_looks_through_what_is_stored_only_when_it_has_applied_a_migrati
     };
     old().await;
     // Somebody has that row in hand: the process starts all the same, as its next start would have nothing to apply.
-    // (Sent as text, it leaves no snapshot behind: another test's `CREATE INDEX CONCURRENTLY` would wait for that, and we for it.)
     let mut busy = db.begin().await.unwrap();
-    sqlx::raw_sql("SELECT 1 FROM jobs FOR UPDATE").execute(&mut *busy).await.unwrap();
+    sqlx::query("SELECT 1 FROM jobs FOR UPDATE").execute(&mut *busy).await.unwrap();
     assert!(start(Service::All).await > 0);
     busy.rollback().await.unwrap();
     assert_eq!(left().await, 1);
