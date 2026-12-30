@@ -163,9 +163,10 @@ pub static LEVELS: [Level; 12] = [
         national: false,
         legs: &[Leg {
             applies: "NOT starts_with(d.peer_ap, 'edelivery:')",
-            from: "d.created_at",
+            // (It is stored at the end of whatever it waited for.)
+            from: "d.created_at - make_interval(secs => coalesce(d.receipt_ms, 0) / 1000.0)",
             tried: NEVER,
-            to: "d.created_at + make_interval(secs => coalesce(d.receipt_ms, 0) / 1000.0)",
+            to: "d.created_at",
             ..OUR_MLS
         }],
     },

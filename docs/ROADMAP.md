@@ -63,6 +63,7 @@ published.
 | A check that every stored document still opens, and sealing old ones with a new key | the first restore in production |
 | Events of all companies of a partner in one feed | software that cannot take webhooks |
 | `deploy/k8s` and the Compose file without an SMP of one's own (until then: [DEPLOYMENT.md](DEPLOYMENT.md#the-services)) | the first operator for Malaysia, Oman, Singapore or Slovakia alone |
+| Strictly the oldest first, also when thousands of reports wait for a slow corner 5 (now about every second one; tried with 7 489, of which 24 came later than 15 minutes for that reason) | an authority whose access point takes many seconds for each report |
 | Invoice Response | an operator in Singapore, or bookkeeping software in Denmark |
 | ZUGFeRD and CII | a German operator |
 | EN 16931:2026 | CEN's and KoSIT's files; accepted beside the 2017 edition from 2027-10-01 |

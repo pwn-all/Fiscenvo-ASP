@@ -164,6 +164,8 @@ async fn a_month_has_a_breach_at_each_edge_and_none_before_it() {
         assert!(never.is_none_or(|n| ids(name).contains(&n)), "{name}: never");
     }
     assert_eq!(ids("receipt"), [slow]);
+    let b = &of(&report, "receipt").unwrap()["breaches"][0];
+    assert!(b["to"] == b["stored_at"] && b["seconds"] == 2.001, "whoever looks for the cause looks before that: {b}");
     // Nothing else is broken but what a case for one level is for another as well: the UAE's never-tried status message (a
     // minute of its ten), and what took longer than another limit.
     for (name, messages, kept) in [

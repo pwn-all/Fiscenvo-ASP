@@ -138,8 +138,9 @@ Each command must exit 0. With `--format json --jq '.[0].verificationResult.sign
 ### 2.2.1
 
 For whoever runs it: shorter restarts, commands that say more, and one text for every upgrade. Real installations, on systemd, Compose
-and Kubernetes, went from 2.0.1 to 2.2.0 and back by the documents while invoices were flowing. None of 127 049 was lost or doubled; what
-their operators stumbled over is mended here.
+and Kubernetes, went from 2.0.1, 2.1.0 and 2.2.0 to this release and back by these documents while invoices were flowing, and twice their
+servers were switched off in the middle of it. None of 444 482 invoices was lost or doubled; what their operators stumbled over is
+mended here.
 
 Upgrading from 2.2.0: there is no migration, and the order does not matter. Take the new Compose file and `deploy/` too; on hosts with
 their own database, [one line of the units](DEPLOYMENT.md#on-hosts). From 2.1 or 2.0.1 it is one step as well ([DEPLOYMENT.md](DEPLOYMENT.md#upgrades)). Before it:
@@ -169,6 +170,8 @@ New for operators:
   specification is not in `PEPPOL_SPECIFICATIONS`. `document-show` has the receiver's answer and its time. `-` in the place of a file is
   what you pipe into the command. A name (`--by`) is asked for only when something changes. `sml-smp-register`, `-update` and `-delete` say
   that it is done.
+- **A new access point certificate:** [the steps](OPERATIONS.md#the-access-point-certificate) have a block for one process for everything
+  too, and the log names each access point that still encrypts to the old one.
 - **Compose:** the ports of the profile `prod` can be set (`ASP_PROD_API_PORT`, `ASP_PROD_AP_PORT`, `ASP_PROD_SMP_PORT`).
 - **Kubernetes:** [a controller in the place of ingress-nginx](DEPLOYMENT.md#another-ingress-controller), which is retired, and [an object store
   with a certificate of your own CA](DEPLOYMENT.md#an-overlay), both as they were tried.
@@ -182,9 +185,9 @@ Mended:
 - With one process for everything, documents and status messages between two of its own clients no longer fail during a restart, to be
   repeated minutes later. And a client that fetches its archive then holds it up for 15 s at most, not for a minute.
 - When an access point, or corner 5, is slow and has as many of our messages in hand as it may (`PEER_SEND_MAX_CONCURRENT`), the others
-  stand in line, and as a rule the oldest goes first. It was chance who came next, so that a report could miss its time while younger ones
-  went; and a thousand that waited kept a worker busy with nothing else, and an autoscaler starting more of them. `status` shows
-  documents and reports that wait so after ten minutes.
+  stand in line, and as a rule the oldest goes first (with thousands in line, for every second place). It was chance who came next, so that
+  a report could miss its time while younger ones went; and a thousand that waited kept a worker busy with nothing else, and an autoscaler
+  starting more of them. `status` shows documents and reports that wait so after ten minutes.
 - A host that is shut down stops the service before its database: the units name PostgreSQL's.
 - A worker that is stopped while it waits for a lock hands back in time what it has in hand, and begins nothing that it is given at that
   moment.

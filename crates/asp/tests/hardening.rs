@@ -235,6 +235,8 @@ fn each_block_of_an_upgrade_goes_in_its_order_and_ends_at_what_fails() {
     let [one, hosts, hosts_back, compose, compose_back, kubernetes, kubernetes_back] = blocks[..] else {
         panic!("{} blocks", blocks.len())
     };
+    // By name: without one it takes away whatever does not run, as the reader's own database that was stopped for a copy.
+    let ours = "--profile prod rm -f prod-worker prod-ap prod-smp prod-api ";
     // The way back has its functions from the block before it.
     let ready = hosts.split("\ninstall ").next().unwrap();
     let rollout = kubernetes.split("\nhold ").next().unwrap();
@@ -295,7 +297,7 @@ fn each_block_of_an_upgrade_goes_in_its_order_and_ends_at_what_fails() {
         (
             compose.to_string(),
             &[
-                "--profile prod rm -f",
+                ours,
                 "cp -r ",
                 "run --rm prod-migrate ghcr.io/",
                 up[0],
@@ -312,7 +314,7 @@ fn each_block_of_an_upgrade_goes_in_its_order_and_ends_at_what_fails() {
         (
             compose_back.to_string(),
             &[
-                "--profile prod rm -f",
+                ours,
                 "/docker-compose.yml ../fiscenvo-asp-",
                 up[2],
                 "ip-of-prod-api-1:9090/readyz",

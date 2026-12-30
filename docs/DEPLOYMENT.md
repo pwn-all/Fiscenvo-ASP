@@ -42,11 +42,13 @@ round. Newer workers know what older nodes write, not the other way round.
 * No backup (`pg_dump`) or long report may be running: `migrate` waits five seconds for a table that is in use, the clients
   wait with it, and then it gives up. What it has applied by then stays, and does no harm: run it again later. (Where it builds an
   index it waits until that is over, and nobody waits with it.)
+* With many stored documents `migrate` is silent for a while, as it looks through all of them, also when there is nothing to apply: 2 to
+  16 s were measured for each 100 000. Everything goes on meanwhile.
 
 **What others see:** nothing on Kubernetes, or where a load balancer has a second replica and looks at `/readyz`. On one host
 the web server in front answers `502` while a process is replaced: for 0.5 to 4 s with separate services or Compose (13 s were
-seen on a busy host), for a second or less with one process for everything (one of a release before 2.2.1 first ends its last
-job, up to a minute). While somebody still sends or fetches something large, or exports an archive, it takes longer: up to a
+seen on a busy host), for 0.5 to 2 s with one process for everything (one of a release before 2.2.1 first ends its last job, up
+to a minute). While somebody still sends or fetches something large, or exports an archive, it takes longer: up to a
 minute (`SHUTDOWN_DRAIN_SECS`), with one process 15 s; then that is cut off. Clients [repeat](API.md#retrying-safely), and so
 do other access points. A worker finishes what it has in hand, a large document in up to a minute; nothing else is sent
 meanwhile.
@@ -114,7 +116,7 @@ that file: what you have changed in it goes into [your override file](#docker-co
 ```sh
 up() { docker compose --profile prod up -d --no-deps --wait --wait-timeout 120 "$@" &&     # may end well when the time is over, so:
   all=$(docker compose --profile prod ps -a --format '{{.Name}} {{.Health}}' "$@") && [ -n "$all" ] && ! grep -v ' healthy$' <<< "$all"; }
-docker compose --profile prod rm -f &&                                         # what an attempt that broke off has left
+docker compose --profile prod rm -f prod-worker prod-ap prod-smp prod-api &&   # what an attempt that broke off has left
 \cp -r ../fiscenvo-asp-2.2.1-linux-x86_64/{docker-compose.yml,deploy} . &&     # from the unpacked archive (\: Red Hat's `cp` asks)
 export ASP_IMAGE=ghcr.io/pwn-all/fiscenvo-asp:2.2.1 &&                         # also where you keep it for later
 docker compose --profile prod run --rm prod-migrate &&
@@ -122,15 +124,18 @@ up prod-worker && up prod-ap prod-smp && up prod-api
 ```
 
 Paste it in `tmux` or `screen`: when the connection is lost, or you press Ctrl-C, while Compose replaces a service, that service stays
-stopped, also after a restart of the host, until you paste the block again.
+stopped, also after a restart of the host, until you paste the block again. When it has ended at a service that failed, and you have
+mended a file or its database is back, wait a minute first: Docker starts such a service only after a pause, which grows up to that, and
+calls it `unhealthy` until then. (A setting needs no wait: with another one Compose makes a new container.)
 
 No plain `up -d` instead: it runs `migrate` once more while the old containers are gone already, and Compose up to 2.29.0
 (Debian 13 has 2.26.1) recreates everything that `--no-deps` has started, all at once. There the next plain `up -d` does that
 in any case: choose its hour.
 
 Back, with the older files in the place of the newer ones, so that every later command stays at the older release too. Those up
-to 2.2.0 know no variables for [the ports](#docker-compose-the-prod-profile). Nor have they a health check, and `--wait` is
-content with a container that runs: so `ready` asks each one.
+to 2.2.0 know no variables for the ports: where you have set some, put [the `ports` lines](#docker-compose-the-prod-profile) into
+your override file first, or your addresses are away although every service is ready. Nor have they a health check, and `--wait`
+is content with a container that runs: so `ready` asks each one.
 
 ```sh
 up() { docker compose --profile prod up -d --no-deps --wait --wait-timeout 120 "$@" && ready "$@"; }
@@ -138,10 +143,10 @@ ready() { for s; do all=$(docker compose --profile prod ps -aq "$s") && [ -n "$a
   for c in $all; do t=60
     until ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$c") &&
         curl -fs -m 6 "${ip%% *}:9090/readyz"; do
-      [ $((t -= 1)) -gt 0 ] || { docker logs --tail 3 "$c"; return 1; }; sleep 1
+      [ $((t -= 1)) -gt 0 ] || { echo "$s is not ready:"; docker logs --tail 3 "$c"; return 1; }; sleep 1
     done; echo " $s"
   done; done; }
-docker compose --profile prod rm -f &&
+docker compose --profile prod rm -f prod-worker prod-ap prod-smp prod-api &&
 \cp -r ../fiscenvo-asp-2.2.0/{docker-compose.yml,deploy} . &&
 export ASP_IMAGE=ghcr.io/pwn-all/fiscenvo-asp:2.2.0 &&                         # also where you keep it
 up prod-api &&

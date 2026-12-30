@@ -76,8 +76,8 @@ and invoice numbers: treat them like the log. What they change is in the audit l
 your shell, or `--by` ([Who did what](#who-did-what)). They answer within seconds with millions of documents too.
 
 A command needs the settings of the service and the secrets of `cli` in [DEPLOYMENT.md](DEPLOYMENT.md#docker-compose-the-prod-profile).
-Define the one of these that is yours in your shell, and type `asp` where this document says `fiscenvo-asp`: `asp status`. Each
-passes `OPERATOR` on. (Not for [`ready`](#monitoring), which asks a service at its own address.)
+Define the one of these that is yours in your shell (`bash`; in `zsh` say `setopt interactivecomments` first), and type `asp` where
+this document says `fiscenvo-asp`: `asp status`. Each passes `OPERATOR` on. (Not for [`ready`](#monitoring), which asks a service at its own address.)
 
 * On a host that [INSTALL.md](INSTALL.md) has set up, as root, with the all-in-one process:
 
@@ -131,6 +131,9 @@ passes `OPERATOR` on. (Not for [`ready`](#monitoring), which asks a service at i
     [ "$(k get job "$job" -o jsonpath='{.status.succeeded}')" = 1 ]
   )
   ```
+
+  Ctrl-C takes back only a command that has not begun. One that runs goes on for up to 30 s, and `asp` waits for that: what it has
+  changed is in the audit log.
 
   What it prints is in the pod's log, and so wherever you collect logs. `key-create`, `partner-key-create` and `keygen` print a key,
   which does not belong there; and of more than 10 MiB `kubectl logs` has
@@ -648,7 +651,8 @@ not watch it.
 
 ```sh
 S=/etc/fiscenvo-asp/secrets; put() { install -o root -g fiscenvo-asp -m 0440 "$1" "$S/$2"; }   # put <file> <its name there>
-restart() { systemctl restart fiscenvo-asp && curl -fsS --retry 60 --retry-delay 1 --retry-max-time 60 --retry-connrefused 127.0.0.1:9090/readyz; }
+restart() { systemctl restart fiscenvo-asp && curl -fs --retry 60 --retry-delay 1 --retry-max-time 60 --retry-connrefused 127.0.0.1:9090/readyz &&
+  echo || { curl -sS 127.0.0.1:9090/readyz; echo; return 1; }; }     # waits for a minute, then says why not
 put ap-old.pem ap-second.pem && put ap-old.key ap-second.key && put ap-new.pem ap.pem && put ap-new.key ap.key &&
 printf '\nPEPPOL_AP_SECOND_CERT_PATH=%s/ap-second.pem\nPEPPOL_AP_SECOND_KEY_PATH=%s/ap-second.key\n' $S $S >> /etc/fiscenvo-asp/asp.env && restart
 ```
@@ -1246,7 +1250,7 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
 * **OCSP responder or CRL point down:** OCSP falls back to the CRL; with neither, deliveries and inbound messages
   are retried (hard-fail), never accepted unchecked. Cached answers keep working until their `nextUpdate`.
 * **Object store down:** submissions answer `503 storage_unavailable`, inbound senders get 503 and retry,
-  `/readyz` fails; nothing is half-stored. A worker that does not reach it says so in its log and begins no document and no report
+  `/readyz` fails (on Kubernetes the controller in front answers then, as above); nothing is half-stored. A worker that does not reach it says so in its log and begins no document and no report
   until it does (it looks every ten seconds), so that others who reach it have them; status messages go on. An object that the store
   does not have (it failed over to a copy that lags
   behind, or was restored to an earlier time) is waited for like the store itself; when the attempts run out, the document
