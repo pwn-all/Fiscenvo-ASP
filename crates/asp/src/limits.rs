@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
@@ -83,6 +83,7 @@ pub struct Slot {
     key: String,
     slot: i32,
     holder: Uuid,
+    since: Instant,
 }
 
 impl std::fmt::Debug for Slot {
@@ -95,6 +96,7 @@ impl Drop for Slot {
     fn drop(&mut self) {
         let Some(st) = self.st.take() else { return };
         let (key, slot, holder) = (std::mem::take(&mut self.key), self.slot, self.holder);
+        st.lines.took(&key, self.since.elapsed());
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move {
                 let release = sqlx::query("DELETE FROM quota_slots WHERE key = $1 AND slot = $2 AND holder = $3")
@@ -175,7 +177,7 @@ pub async fn acquire(st: &AppState, key: &str, limit: u32, ttl: Duration) -> Res
         .fetch_optional(&st.db)
         .await?;
         if let Some((slot,)) = got {
-            return Ok(Some(Slot { st: Some(st.clone()), key: key.to_string(), slot, holder }));
+            return Ok(Some(Slot { st: Some(st.clone()), key: key.to_string(), slot, holder, since: Instant::now() }));
         }
         let used: (i64,) = sqlx::query_as("SELECT count(*) FROM quota_slots WHERE key = $1 AND expires_at > now()")
             .bind(key)
@@ -188,6 +190,45 @@ pub async fn acquire(st: &AppState, key: &str, limit: u32, ttl: Duration) -> Res
     Ok(None)
 }
 
+/// Those who wait in this process for a place among the messages in flight to an access point (PEER_SEND_MAX_CONCURRENT). They
+/// ask again one behind the other, for each place four times while a message there takes its time: a thousand reports for a slow
+/// corner 5 would keep the worker busy with nothing else if each came back within a second.
+#[derive(Default)]
+pub struct Lines(Mutex<HashMap<String, Line>>);
+
+struct Line {
+    /// When the last of them asks again.
+    last: Instant,
+    /// How long the latest message there has held its place.
+    took: Duration,
+}
+
+/// Nobody is asked for less often than this allows: a slow one may be quick again.
+const SLOW: Duration = Duration::from_secs(1);
+
+impl Lines {
+    fn all(&self) -> std::sync::MutexGuard<'_, HashMap<String, Line>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// How long one more waits that has found all `places` of `key` taken.
+    pub fn turn(&self, key: &str, places: u32) -> Duration {
+        let now = Instant::now();
+        let mut lines = self.all();
+        lines.retain(|_, line| now.saturating_duration_since(line.last) < Duration::from_secs(60));
+        let line = lines.entry(key.into()).or_insert(Line { last: now, took: SLOW });
+        let next = line.last + line.took.min(SLOW) / places.saturating_mul(4).max(1);
+        line.last = next.max(now + Duration::from_millis(250));
+        line.last - now
+    }
+
+    fn took(&self, key: &str, time: Duration) {
+        if let Some(line) = self.all().get_mut(key) {
+            line.took = time;
+        }
+    }
+}
+
 /// Removes expired slots and idle buckets (a periodic task of the leader).
 pub async fn purge_expired(st: &AppState) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM quota_slots WHERE expires_at < now()").execute(&st.db).await?;
@@ -197,6 +238,25 @@ pub async fn purge_expired(st: &AppState) -> Result<(), sqlx::Error> {
 
 #[cfg(test)]
 mod tests {
+    /// Few who wait come back at once, many one behind the other: the sooner, the quicker the messages are that they wait for.
+    #[test]
+    fn who_waits_for_a_place_has_a_turn() {
+        use std::time::Duration;
+        let lines = super::Lines::default();
+        let ms = |key, places| lines.turn(key, places).as_millis();
+        lines.took("send:C5", Duration::from_millis(1));
+        assert!(lines.all().is_empty(), "nobody waits there");
+        let turns: Vec<_> = (0..1600).map(|_| ms("send:C5", 16)).collect();
+        assert!((249..=250).contains(&turns[0]) && turns.is_sorted(), "{turns:?}");
+        assert!((24_000..=25_250).contains(&turns[1599]), "64 a second: {}", turns[1599]);
+        lines.took("send:C5", Duration::from_secs(30));
+        assert!(ms("send:C5", 16) < 25_250, "no less often");
+        assert!((249..=250).contains(&ms("send:OTHER", 16)), "a line of its own");
+        lines.took("send:OTHER", Duration::from_millis(64));
+        assert!((0..1000).map(|_| ms("send:OTHER", 16)).max().unwrap() <= 1250, "a thousand a second");
+        assert!(ms("send:C5", u32::MAX) > 24_000);
+    }
+
     #[test]
     fn local_windows() {
         let l = super::LocalLimiter::default();

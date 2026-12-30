@@ -74,11 +74,11 @@ pub async fn refuse_oversized(
 ) -> Response {
     let declared =
         req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
+    let refused = |said| ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", said).into_response();
     match declared {
         Some(n) if n > limit => {
             let ended = dropped(&mut req.into_body().into_data_stream(), drain).await;
-            let said = format!("the body is {n} bytes; at most {limit} are accepted");
-            let mut r = ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", said).into_response();
+            let mut r = refused(format!("the body is {n} bytes; at most {limit} are accepted"));
             if !ended {
                 r.headers_mut().insert(header::CONNECTION, axum::http::HeaderValue::from_static("close"));
             }
@@ -100,10 +100,9 @@ pub async fn refuse_oversized(
                 })
             };
             let answer = next.run(req.map(|body| Body::from_stream(within(body)))).await;
-            if let Ok(mut rest) = rest.try_recv() {
-                dropped(&mut rest, drain).await;
-            }
-            answer
+            let Ok(mut rest) = rest.try_recv() else { return answer };
+            dropped(&mut rest, drain).await;
+            refused(format!("the body is too large; at most {limit} bytes are accepted"))
         }
         _ => next.run(req).await,
     }

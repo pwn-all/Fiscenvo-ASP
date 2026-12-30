@@ -498,7 +498,9 @@ repeats, and `GET /v1/documents/{id}` for the current state.
 
 `GET /v1/archive/export?from=&to=` streams every document of a range as NDJSON, one line per document with the
 UBL, the Tax Data Document, both receipts (base64), every event and where it went before: your own copy of the archive
-the service keeps for at least `RETENTION_YEARS`. A range is at most 366 days. `GET /v1/usage` counts documents sent, refused and
+the service keeps for at least `RETENTION_YEARS`. A range is at most 366 days. A transfer that fails, for example because the
+service is restarted, has not brought all of it: export again. (Behind Caddy before 2.7.6 it looks like a whole one: see that the
+last line ends, and is the last document of the range.) `GET /v1/usage` counts documents sent, refused and
 received per day, week or month.
 
 ## Errors and limits

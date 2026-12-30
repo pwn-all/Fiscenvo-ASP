@@ -188,7 +188,7 @@ fn every_kubernetes_workload_meets_the_restricted_pod_security_standard() {
 fn pasted(block: &str, fails: &str) -> (bool, Vec<String>) {
     let programs = r#"
         call() { local it="$* ${ASP_IMAGE:-}"; echo "$it" >> calls; [ -z "$FAILS" ] || [[ "$it" != *"$FAILS"* ]]; }
-        for p in install systemd-run systemctl cp docker curl read; do eval "$p() { call $p \"\$@\"; }"; done
+        for p in install systemd-run systemctl cp rm docker curl read; do eval "$p() { call $p \"\$@\"; }"; done
         sleep() { :; }
         # (The pods cannot be read at first, then there is an old one, then none.)
         pods() { call listing; echo >> asked; case $(($(wc -l < asked) % 3)) in 1) return 1 ;; 2) echo a Terminating ;; esac; }
@@ -231,18 +231,23 @@ fn each_block_of_an_upgrade_goes_in_its_order_and_ends_at_what_fails() {
     let held =
         ["worker", "ap", "smp", "api"].map(|d| format!("patch deployment/asp-{d} -p {{\"spec\":{{\"paused\":true}}}}"));
     let held = held.each_ref().map(String::as_str);
-    let migrate = "/usr/local/bin/fiscenvo-asp migrate";
+    // Whoever puts the upgrade off after this has failed keeps the programs of the present release, whatever starts again.
+    let (new, migrate) =
+        ("install -m 0755 fiscenvo-asp /usr/local/bin/fiscenvo-asp.new", "/usr/local/bin/fiscenvo-asp.new migrate");
     // Until what the older access point, and then the older worker, cannot do is through ("Back to 2.1 or 2.0.1").
     let stops =
         ["read -rp To 2.0.1 only when the query is empty", "read -rp To 2.1 or 2.0.1 only when the query is empty"];
     for (block, steps) in [
-        (one.to_string(), &["install -m 0755 fiscenvo-asp ", migrate, "restart fiscenvo-asp", ":9090/readyz"][..]),
+        (
+            one.to_string(),
+            &[new, migrate, "install -m 0755 fiscenvo-asp asp-", "restart fiscenvo-asp", ":9090/readyz"][..],
+        ),
         (
             hosts.to_string(),
             &[
-                "install -m 0755 fiscenvo-asp /usr/local/bin/",
+                new,
                 migrate,
-                "install -m 0755 asp-",
+                "install -m 0755 fiscenvo-asp asp-",
                 "restart asp-worker",
                 ":9094/readyz",
                 "restart asp-ap asp-smp",
@@ -721,6 +726,8 @@ fn systemd_scaled_units_isolate_users_and_install_docs_never_source_env_through_
         assert!(text.contains(&format!("User={user}\n")), "{unit}: User={user}");
         assert!(text.contains(&format!("Group={user}\n")), "{unit}: Group={user}");
         assert!(text.contains(&format!("EnvironmentFile={env}\n")), "{unit}: EnvironmentFile={env}");
+        // A host that is shut down stops them the other way round, and the service still has to write.
+        assert!(text.contains("\nAfter=network-online.target postgresql.service "), "{unit} before its database");
         if let Some(addr) = ops_addr {
             assert!(
                 text.contains(&format!("Environment=OPS_ADDR={addr}\n")),

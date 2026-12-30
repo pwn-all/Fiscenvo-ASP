@@ -105,6 +105,7 @@ pub struct AppState {
     pub cache: cache::Cache,
     pub lookup: Arc<transport::Lookup>,
     pub local_limiter: Arc<limits::LocalLimiter>,
+    pub lines: Arc<limits::Lines>,
     pub metrics: Arc<metrics::Metrics>,
     /// Wakes this process's worker after work was queued here (other replicas poll).
     pub wake: Arc<tokio::sync::Notify>,
@@ -147,7 +148,14 @@ pub async fn pool(url: &str, cfg: &config::Cluster) -> Result<PgPool, String> {
 async fn open(url: &str, options: sqlx::postgres::PgPoolOptions) -> Result<PgPool, String> {
     use std::str::FromStr;
     let opts = sqlx::postgres::PgConnectOptions::from_str(url).map_err(|e| format!("database URL: {e}"))?;
-    options.connect_with(opts).await.map_err(|e| format!("database: {e}"))
+    let e = match options.connect_with(opts.clone()).await {
+        // The pool has asked again and again until its time was over, and does not say what it heard.
+        Err(late @ sqlx::Error::PoolTimedOut) => {
+            answered(PING, <sqlx::PgConnection as sqlx::Connection>::connect_with(&opts)).await.err().unwrap_or(late)
+        }
+        connected => return connected.map_err(|e| format!("database: {e}")),
+    };
+    Err(format!("database {}:{}: {e}", opts.get_host(), opts.get_port()))
 }
 
 /// A statement that waits for its answer, but no longer than `limit`. When the database's host vanishes (power, network, a
@@ -947,6 +955,7 @@ impl AppState {
             rules: Default::default(),
             lookup: Arc::new(lookup),
             local_limiter: Default::default(),
+            lines: Default::default(),
             metrics: Default::default(),
             wake: Default::default(),
             draining: Default::default(),
@@ -974,24 +983,28 @@ pub const READY_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 /// object store (where used) answer.
 async fn readyz(State(st): State<AppState>) -> impl IntoResponse {
     let draining = || st.draining.load(std::sync::atomic::Ordering::Relaxed);
-    let answer = if draining() { Ok(Ok(())) } else { tokio::time::timeout(READY_WITHIN, ready(&st)).await };
+    let mut asked = "database unavailable";
+    let answer = if draining() { Ok(Ok(())) } else { tokio::time::timeout(READY_WITHIN, ready(&st, &mut asked)).await };
     match answer {
         // (Also when the signal has come while the database was asked.)
         _ if draining() => (StatusCode::SERVICE_UNAVAILABLE, "draining"),
         Ok(Ok(())) => (StatusCode::OK, "ready"),
         Ok(Err(why)) => (StatusCode::SERVICE_UNAVAILABLE, why),
-        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "no answer in time"),
+        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, asked),
     }
 }
 
-async fn ready(st: &AppState) -> Result<(), &'static str> {
+/// `asked`: what to say when somebody never answers.
+async fn ready(st: &AppState, asked: &mut &'static str) -> Result<(), &'static str> {
     let primary = async { usable(&mut *st.db.acquire().await?, true).await };
     match primary.await {
         Ok(true) => {}
         Ok(false) => return Err("the database takes no writes"),
-        Err(_) => return Err("database unavailable"),
+        Err(_) => return Err(*asked),
     }
-    sqlx::query("SELECT 1").execute(&st.read_db).await.map_err(|_| "read replica unavailable")?;
+    *asked = "read replica unavailable";
+    sqlx::query("SELECT 1").execute(&st.read_db).await.map_err(|_| *asked)?;
+    *asked = "object store unavailable";
     if st.service != Service::Smp {
         // (One that never answers is named, too.)
         let store = tokio::time::timeout(READY_WITHIN * 4 / 5, st.blobs.ready()).await;
@@ -1002,7 +1015,7 @@ async fn ready(st: &AppState) -> Result<(), &'static str> {
             if TOLD.swap(minute, std::sync::atomic::Ordering::Relaxed) != minute {
                 tracing::warn!(error = why, "not ready: object store unavailable");
             }
-            return Err("object store unavailable");
+            return Err(*asked);
         }
     }
     Ok(())
@@ -1210,8 +1223,8 @@ pub(crate) fn shutdown() -> impl Future<Output = ()> + Send + 'static {
 }
 
 /// What the listeners have at least to finish the requests in hand, however long the jobs took (SHUTDOWN_DRAIN_SECS
-/// where that is less). With the default settings a process is gone 80 s after the signal at the latest: systemd,
-/// Compose and Kubernetes kill it after 90.
+/// where that is less); those of the all-in-one process have no more. With the default settings a process is gone 80 s
+/// after the signal at the latest: systemd, Compose and Kubernetes kill it after 90.
 const LAST_REQUESTS: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Runs `service` until a shutdown signal (the all-in-one process runs everything). On the signal readiness fails at
@@ -1219,7 +1232,7 @@ const LAST_REQUESTS: std::time::Duration = std::time::Duration::from_secs(15);
 /// of those that do not within SHUTDOWN_DRAIN_SECS (and the leader lease). Requests are served all that time, and for
 /// SHUTDOWN_DELAY_SECS at least: a job may be sending to this very process, and its clients would meet a closed door
 /// for as long as its slowest receiver takes. Then the listeners stop accepting and finish their requests in what is
-/// left of SHUTDOWN_DRAIN_SECS ([`LAST_REQUESTS`]).
+/// left of SHUTDOWN_DRAIN_SECS, or in [`LAST_REQUESTS`].
 ///
 /// A signal that comes before it is ready ends it, too: the first process of a container does not die of one that it does
 /// not handle, and would be killed only after all the time that a stop may take.
@@ -1330,7 +1343,12 @@ pub async fn run_until(
     };
     let (took, ()) = tokio::join!(jobs, tokio::time::sleep(delay));
     let _ = stop_http.send(true);
-    let left = drain.saturating_sub(took).max(LAST_REQUESTS.min(drain));
+    let least = LAST_REQUESTS.min(drain);
+    let left = match s {
+        // Nobody else answers meanwhile: one client that fetches its archive would keep all others out for a minute.
+        Service::All => least,
+        _ => drain.saturating_sub(took).max(least),
+    };
     let _ = tokio::time::timeout(left, async { while set.join_next().await.is_some() {} }).await;
     set.abort_all();
     tracing::info!("stopped");

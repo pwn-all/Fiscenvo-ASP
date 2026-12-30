@@ -170,6 +170,15 @@ fn an_unknown_command_or_none_prints_the_usage() {
     }
 }
 
+/// Whoever starts a service before its database, or with a wrong address, reads which one it is and what became of the attempt.
+#[test]
+fn a_database_that_is_not_there_is_named() {
+    let at = format!("127.0.0.1:{}", common::free_port());
+    let env = test_stage(&Files::new(), &format!("postgres://asp:asp@{at}/asp_test_none"));
+    let (code, _, err) = run(&env, &["status"]);
+    assert!(code == 1 && err.starts_with(&format!("database {at}: ")) && err.contains("Connection refused"), "{err}");
+}
+
 #[test]
 fn missing_invalid_or_dangerous_settings_stop_startup_with_a_message_naming_the_setting() {
     use std::os::unix::fs::PermissionsExt;

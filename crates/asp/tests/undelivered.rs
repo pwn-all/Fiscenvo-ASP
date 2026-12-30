@@ -1072,6 +1072,40 @@ async fn a_report_that_corner_5_refused_is_not_taken_back() {
     w.reaches(&id, "sent", "accepted").await;
 }
 
+/// Corner 5 has as many reports in hand as it may, for minutes. The others stand in line: they do not keep the worker busy
+/// with nothing else, however many they are, and they go as soon as there is room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_waits_for_a_busy_receiver_stands_in_line() {
+    let w = need_db!(world_with("und_line", |c| c.cluster.peer_send_max_concurrent = 2).await);
+    w.c5_busy(true).await;
+    for n in 1..=20 {
+        w.accepted(&document("AE", n)).await;
+    }
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(fiscenvo_asp::jobs::worker(w.env.st.clone(), stopped));
+    let until = async |what: &str, documents: &str| {
+        for _ in 0..150 {
+            if w.env.count(&format!("SELECT count(*) FROM documents WHERE {documents}")).await == 20 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("not all {what}");
+    };
+    // Their buyers' access point has two places too, and is quick.
+    until("sent", "state = 'sent' AND fta_state = 'pending'").await;
+    let in_vain = || w.env.st.metrics.jobs_deferred.load(Relaxed);
+    let before = in_vain();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    // For each of the two places at corner 5 four times a second.
+    let asked = in_vain() - before;
+    assert!((8..=20).contains(&asked), "{asked}");
+    w.c5_busy(false).await;
+    until("reported", "state = 'sent' AND fta_state = 'accepted'").await;
+    stop.send(true).unwrap();
+    worker.await.unwrap();
+}
+
 /// The confirmation comes while a worker ends the report's job, as the document had been given up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_report_of_a_document_that_arrived_after_all_is_not_lost_with_its_job() {

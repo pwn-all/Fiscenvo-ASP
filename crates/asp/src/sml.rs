@@ -403,7 +403,7 @@ pub async fn announce(st: &AppState, pem: &str, day: Option<Date>) -> Result<Dat
     let day = day.unwrap_or(first);
     if !(first..=last).contains(&day) {
         return Err(format!(
-            "{day} will not do: name a day from {first} (after today) to {last} (while the present one is valid)"
+            "{day} will not do: name a day from {first} (after today by the SML's clock, UTC+2) to {last} (while the present one is valid)"
         ));
     }
     let begins = day.midnight().assume_utc().unix_timestamp() as u64 - CEST;

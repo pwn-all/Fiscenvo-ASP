@@ -481,7 +481,7 @@ impl Report {
                     secs(b.start),
                     at(b.tried),
                     at(b.done),
-                    b.done.map_or("not yet".into(), |done| format!("{} s", (done - b.start).whole_seconds())),
+                    b.done.map_or("not yet".into(), |done| format!("{:.3} s", (done - b.start).as_seconds_f64())),
                 );
             }
         }

@@ -279,6 +279,10 @@ pub async fn command(st: &AppState, cmd: &str, args: &[String]) -> Result<(), St
                     );
                 }
                 if outcome.due.is_empty() {
+                    let there = "SELECT EXISTS (SELECT 1 FROM documents WHERE id = $1)";
+                    if !sqlx::query_scalar::<_, bool>(there).bind(id).fetch_one(&st.db).await.map_err(e)? {
+                        return Err("no document with this id".into());
+                    }
                     return Err(
                         "nothing to retry: the document has no failed sending (before delivery), failed or C5-rejected Tax Data Document (TDT-006=R), failed/rejected Withdraw TDD (TDT-006=W) or unsent status message (MLS), and nothing of it waits for a later attempt; or it is being tried, or about to be (or its company in Singapore has left, or is exempt now, and IRAS would not get it)"
                             .into(),

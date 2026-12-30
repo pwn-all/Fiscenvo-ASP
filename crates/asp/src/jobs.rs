@@ -78,10 +78,7 @@ impl From<SendError> for Outcome {
                 Outcome::FailFor(m, Failure::receiver_not_on_peppol())
             }
             SendError::Refused { why, said } => Outcome::FailFor(why, Failure::refused_by_access_point(said)),
-            // Another worker's message to the same access point will be done in a moment.
-            SendError::Busy => {
-                Outcome::Defer(Duration::from_millis(250 + u64::from(crate::crypto::random_bytes::<1>()[0])))
-            }
+            SendError::Busy(after) => Outcome::Defer(after),
             SendError::Duplicate(_) => Outcome::Fail(e.to_string()),
         }
     }

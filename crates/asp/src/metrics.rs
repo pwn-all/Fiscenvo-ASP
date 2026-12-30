@@ -274,7 +274,7 @@ impl Metrics {
             ("asp_as4_send_failed_total", "AS4 sending attempts that failed", &self.as4_send_failed),
             (
                 "asp_as4_inbound_refused_total",
-                "Inbound AS4 messages answered with an ebMS error",
+                "Inbound AS4 messages answered with an ebMS error, or with HTTP 413",
                 &self.as4_inbound_refused,
             ),
             (

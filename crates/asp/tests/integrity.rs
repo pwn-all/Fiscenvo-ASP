@@ -516,9 +516,10 @@ async fn a_document_whose_attempts_ran_out_is_sent_and_reported_once_the_operato
         v["state"] == "sent" && v["fta_state"] == "accepted"
     })
     .await;
-    // Once is enough: nothing failed is left to retry, and an unknown document has nothing either.
+    // Once is enough: nothing failed is left to retry.
     assert!(fiscenvo_asp::cli::command(&env.st, "document-retry", &[id.to_string()]).await.is_err());
-    assert!(fiscenvo_asp::cli::command(&env.st, "document-retry", &[Uuid::new_v4().to_string()]).await.is_err());
+    let said = fiscenvo_asp::cli::command(&env.st, "document-retry", &[Uuid::new_v4().to_string()]).await.unwrap_err();
+    assert_eq!(said, "no document with this id", "a mistyped one is no good news");
     // The flag may stand on either side of the id; two ids are no command.
     for (args, says) in [
         (["--confirm-c5-missing".to_string(), id.to_string()], "nothing to retry"),

@@ -1,7 +1,8 @@
 [Unit]
 Description=Fiscenvo ASP Peppol SMP read API
 Documentation=https://github.com/pwn-all/Fiscenvo-ASP/blob/main/docs/INSTALL.md
-After=network-online.target
+# (The database, where it runs on this host: switched off, the host then stops it after this service, which still has to write.)
+After=network-online.target postgresql.service postgresql-16.service postgresql-17.service postgresql-18.service
 Wants=network-online.target
 
 [Service]

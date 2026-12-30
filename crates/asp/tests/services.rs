@@ -262,6 +262,30 @@ async fn a_request_in_hand_is_answered_also_when_the_jobs_have_taken_all_the_tim
     tokio::time::timeout(Duration::from_secs(10), task).await.unwrap().unwrap().unwrap();
 }
 
+/// Somebody sends a large document over a slow line, or fetches an archive, while the process is replaced: that is cut off,
+/// and all others do not wait for as long as it takes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_slow_client_does_not_keep_all_others_out() {
+    use tokio::io::AsyncWriteExt;
+    let env = need_db!(setup("svc_drain_slow_client").await);
+    let ((_, key), _) = env.seller_and_buyer().await;
+    let api = free_addr();
+    let mut cfg = (*env.st.cfg).clone();
+    (cfg.api_addr, cfg.ap_addr, cfg.ops_addr) = (api, free_addr(), free_addr());
+    (cfg.cluster.shutdown_drain, cfg.cluster.body_min_rate) = (Duration::from_secs(60), 0);
+    let (stop, task) = started(&env, Service::All, cfg).await;
+    let mut upload = tokio::net::TcpStream::connect(api).await.unwrap();
+    let head = format!(
+        "POST /v1/documents HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer {key}\r\nContent-Type: application/xml\r\nContent-Length: 9000\r\n\r\n<"
+    );
+    upload.write_all(head.as_bytes()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    stop.send(()).unwrap();
+    let began = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(30), task).await.expect("cut off").unwrap().unwrap();
+    assert!(began.elapsed() > Duration::from_secs(10), "it had some time: {:?}", began.elapsed());
+}
+
 /// The database is slow at the moment in which a worker has to stop. The time that its jobs have runs from the signal on: what
 /// does not get through is handed back all the same before the process ends, and not left until its lease is over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -710,7 +734,10 @@ async fn readiness_waits_for_a_busy_database_and_answers_in_time_whatever_it_doe
     serve(l, fiscenvo_asp::ops_router(AppState::with_pool((*env.st.cfg).clone(), pool.clone()).unwrap()));
     let ask = || {
         let url = format!("{ops}/readyz");
-        tokio::spawn(async move { reqwest::get(url).await.unwrap().status().as_u16() })
+        tokio::spawn(async move {
+            let r = reqwest::get(url).await.unwrap();
+            (r.status().as_u16(), r.text().await.unwrap())
+        })
     };
     // Longer than the second that a probe waits by default.
     let busy = pool.acquire().await.unwrap();
@@ -718,10 +745,10 @@ async fn readiness_waits_for_a_busy_database_and_answers_in_time_whatever_it_doe
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert!(!asked.is_finished());
     drop(busy);
-    assert_eq!(asked.await.unwrap(), 200);
+    assert_eq!(asked.await.unwrap(), (200, "ready".into()));
     let _busy = pool.acquire().await.unwrap();
     let started = std::time::Instant::now();
-    assert_eq!(ask().await.unwrap(), 503);
+    assert_eq!(ask().await.unwrap(), (503, "database unavailable".into()), "whose answer it waited for");
     let took = started.elapsed();
     assert!(took < fiscenvo_asp::READY_WITHIN + Duration::from_secs(3), "{took:?}");
     // The probes wait for that answer.

@@ -49,9 +49,9 @@ more of them, and lets the running ones finish within `SHUTDOWN_DRAIN_SECS`; it 
 at once, the attempt not counted), and the leader lease. Requests are served all that time, and for `SHUTDOWN_DELAY_SECS` at
 least (load balancers stop sending). Only then it stops accepting connections, finishes the requests that it has in hand, and
 exits with 0: a restart of one process for everything is away for the moment between the two processes, not for as long as its
-slowest receiver takes. A job cut off by a hard kill is taken over when its lease expires (`JOB_LEASE_SECS`, 60 s; the lease is
-renewed while the job runs); on its last attempt it ends then, and its document or report is `failed`, unless the receiver's
-signed receipt is stored already.
+slowest receiver takes (up to 15 s more while a client still sends or fetches something large, and is cut off then). A job cut
+off by a hard kill is taken over when its lease expires (`JOB_LEASE_SECS`, 60 s; the lease is renewed while the job runs); on
+its last attempt it ends then, and its document or report is `failed`, unless the receiver's signed receipt is stored already.
 
 ## Operator commands
 
@@ -548,7 +548,7 @@ nothing of this concerns you.) The Peppol Directory knows it by the same certifi
 
 1. **Announce it**, at least some days before the present one expires, on the operator host, where `SMP_CERT_PATH` and
    `SMP_KEY_PATH` still name the present files. Choose the day of the change: one on which somebody is at work, before the
-   present certificate expires.
+   present certificate expires, and tomorrow at the earliest (by the SML's clock, two hours ahead of UTC).
 
    ```sh
    fiscenvo-asp sml-smp-certificate smp-new.pem 2027-02-10
@@ -913,8 +913,9 @@ was written, or not that old by the clock of the service.
 * `/readyz` (the database takes writes, the read replica where it is used, the object store, whose own answer is in the log when
   it is not; `503 draining` during shutdown) for load balancers and Kubernetes. It answers within 5 s, and while the database is
   busy not much sooner: give probes a longer timeout than that (`deploy/k8s` has 6 s). `fiscenvo-asp ready` asks it at
-  `OPS_ADDR`, says why not, and exits with 0 only for `ready`: the health check of the Compose profile `prod`. Which
-  release a process runs is in the first line of its log and in `asp_service_info{service=…,version=…}` (since 2.2.1).
+  `OPS_ADDR`, says why not, and exits with 0 only for `ready`: the health check of the Compose profile `prod`. On hosts with
+  separate services name the one that you ask: `OPS_ADDR=127.0.0.1:9091 fiscenvo-asp ready`. Which release a process runs is in
+  the first line of its log and in `asp_service_info{service=…,version=…}` (since 2.2.1).
   `/metrics` for Prometheus on every service: submitted, rejected, received, AS4 sent and failed, inbound refused, receipts that
   took more than 2 s (`asp_as4_receipts_late_total`), inbound for the second certificate of a renewal
   (`asp_as4_inbound_second_certificate_total`), TDDs reported, MLS sent, webhooks delivered and failed; jobs done, failed,

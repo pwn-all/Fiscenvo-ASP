@@ -755,7 +755,7 @@ async fn oversized_bodies_being_drained_hold_no_request_slot_and_are_cut_off() {
     }
     // The drain lasts HEADER_READ_TIMEOUT_SECS at most: then 413 and the connection closes.
     let declared = format!("the body is {over} bytes");
-    for (s, says) in slow.iter_mut().zip([declared.as_str(), "length limit exceeded"].into_iter().cycle()) {
+    for (s, says) in slow.iter_mut().zip([declared.as_str(), "at most 65536 bytes are accepted"].into_iter().cycle()) {
         let mut answer = vec![];
         tokio::time::timeout(std::time::Duration::from_secs(5), s.read_to_end(&mut answer)).await.unwrap().unwrap();
         let answer = String::from_utf8(answer).unwrap();
@@ -784,7 +784,9 @@ async fn a_body_of_many_times_the_limit_is_taken_and_its_sender_can_read_the_ans
     chunked.write_all(&vec![b'x'; length]).await.unwrap();
     chunked.write_all(b"\r\n0\r\n\r\n").await.unwrap();
     let says = format!("the body is {length} bytes; at most 1048576 are accepted");
-    for (mut s, says) in [(declared, says.as_str()), (chunked, "\"error\":\"payload_too_large\"")] {
+    for (mut s, says) in
+        [(declared, says.as_str()), (chunked, "the body is too large; at most 1048576 bytes are accepted")]
+    {
         // The connection is good for the next request too.
         s.write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await.unwrap();
         let mut answers = String::new();
@@ -816,6 +818,9 @@ async fn an_as4_message_that_is_too_long_for_the_whole_budget_hears_that_it_is_t
         s.read_to_string(&mut answer).await.unwrap();
         assert!(answer.starts_with(says), "{length}: {answer}");
     }
+    // Its operator can see that somebody's messages do not get in. (The other one was no AS4 message.)
+    let refused = env.st.metrics.as4_inbound_refused.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(refused, 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

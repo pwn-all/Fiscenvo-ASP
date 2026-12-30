@@ -40,45 +40,51 @@ round. Newer workers know what older nodes write, not the other way round.
 
 **What others see:** nothing on Kubernetes, or where a load balancer has a second replica and looks at `/readyz`. On one host
 the web server in front answers `502` while a process is replaced: for 0.5 to 4 s with separate services or Compose, for a
-second or less with one process for everything (longer while it still takes a large upload; and one of a release before 2.2.1 first
-ends its last job, up to a minute). Clients [repeat](API.md#retrying-safely), and so do other access points. A worker finishes what it has in hand, a large document in up
-to a minute; nothing else is sent meanwhile.
+second or less with one process for everything (up to 15 s more while somebody still sends or fetches something large, or
+exports an archive, which is cut off then; and one of a release before 2.2.1 first ends its last job, up to a minute).
+Clients [repeat](API.md#retrying-safely), and so do other access points. A worker finishes what it has in hand, a large
+document in up to a minute; nothing else is sent meanwhile.
 
 **Each block is one chain,** for `bash`: it waits after each step until the new process is ready, what fails ends it, and what
 still runs goes on. Mend what it says, or what the log of a program says that does not start, and paste it again; or go back
 from there. The way back stops twice until you press Enter: to 2.1 or 2.0.1 [a query](#back-to-21-or-201) has to be empty
-first. (Ctrl-D ends it there.)
+first. (Ctrl-D ends it there.) Read that section before you begin: on the way to 2.0.1 your limits go out of the settings first.
 
 ### On hosts
 
-As root in the unpacked archive. **One process for everything** (where several such processes run, stop all of them before the
-first one starts again):
+As root in the unpacked archive. (`migrate` runs from `fiscenvo-asp.new`: until it has gone through, your commands and a service
+that starts again after a crash stay with the release that you have.) **One process for everything** (where several such
+processes run, stop all of them before the first one starts again):
 
 ```sh
 ready() { for p; do curl -fs --retry 60 --retry-delay 1 --retry-max-time 60 --retry-connrefused "127.0.0.1:$p/readyz" &&
   echo " :$p" || { curl -sS "127.0.0.1:$p/readyz"; echo; return 1; }; done; }     # waits for a minute, then says why not
-install -m 0755 fiscenvo-asp asp-* /usr/local/bin/ &&                              # what runs goes on
+install -m 0755 fiscenvo-asp /usr/local/bin/fiscenvo-asp.new &&
 systemd-run --pipe --wait --collect -p User=fiscenvo-asp -p Group=fiscenvo-asp \
-  -p EnvironmentFile=/etc/fiscenvo-asp/asp.env /usr/local/bin/fiscenvo-asp migrate &&
+  -p EnvironmentFile=/etc/fiscenvo-asp/asp.env /usr/local/bin/fiscenvo-asp.new migrate &&
+install -m 0755 fiscenvo-asp asp-* /usr/local/bin/ && rm -f /usr/local/bin/fiscenvo-asp.new &&
 systemctl restart fiscenvo-asp && ready 9090
 ```
 
 Back it is the same block, in the unpacked archive of the older release: to 2.1 or 2.0.1 once the query is empty.
 
-**Separate services.** With several hosts run `migrate` on one of them, and each line after it on one host after the other
-before you go on to the next line. Leave out what a host does not run.
+**Separate services.** With several hosts run the block as far as `migrate` on one of them. Then `ready` and each further line,
+without the `&&` at its end, on one host after the other before you go on to the next line. Leave out what a host does not run.
 
 ```sh
 ready() { for p; do curl -fs --retry 60 --retry-delay 1 --retry-max-time 60 --retry-connrefused "127.0.0.1:$p/readyz" &&
   echo " :$p" || { curl -sS "127.0.0.1:$p/readyz"; echo; return 1; }; done; }
-install -m 0755 fiscenvo-asp /usr/local/bin/ &&
+install -m 0755 fiscenvo-asp /usr/local/bin/fiscenvo-asp.new &&
 systemd-run --pipe --wait --collect -p User=asp-worker -p Group=asp-worker -p EnvironmentFile=/etc/fiscenvo-asp/asp.env \
-  -p EnvironmentFile=/etc/fiscenvo-asp/migrate.env /usr/local/bin/fiscenvo-asp migrate &&
-install -m 0755 asp-* /usr/local/bin/ &&                                # only now: they refuse the older schema
+  -p EnvironmentFile=/etc/fiscenvo-asp/migrate.env /usr/local/bin/fiscenvo-asp.new migrate &&
+install -m 0755 fiscenvo-asp asp-* /usr/local/bin/ && rm -f /usr/local/bin/fiscenvo-asp.new &&
 systemctl restart asp-worker && ready 9094 &&
 systemctl restart asp-ap asp-smp && ready 9092 9093 &&
 systemctl restart asp-api && ready 9091
 ```
+
+`migrate` refuses limits that do not go together, as far as they are in `asp.env`. One that is in `ap.env` or `api.env` only is seen
+when that service starts, and its addresses are away until you have mended it.
 
 Back, in the unpacked archive of the older release, with `ready` from above:
 
@@ -90,13 +96,17 @@ read -rp 'To 2.1 or 2.0.1 only when the query is empty [Enter] ' &&
 install -m 0755 asp-worker fiscenvo-asp /usr/local/bin/ && systemctl restart asp-worker && ready 9094
 ```
 
+**The units** in `deploy/systemd` are those of 2.0.1 but for one line: since 2.2.1 `After=` also names PostgreSQL's. Where your database
+runs on the same host, take that line over into your units (`systemctl daemon-reload`). Without it a host that is shut down
+stops the database while the service still ends its work, and what it cannot write down any more goes out twice.
+
 ### With Compose
 
 As root in the directory of your `docker-compose.yml`, with the variables exported that you start it with. The block replaces
 that file: what you have changed in it goes into [your override file](#docker-compose-the-prod-profile) first.
 
 ```sh
-cp -r ../fiscenvo-asp-2.2.1-linux-x86_64/{docker-compose.yml,deploy} . &&      # from the unpacked archive
+\cp -r ../fiscenvo-asp-2.2.1-linux-x86_64/{docker-compose.yml,deploy} . &&     # from the unpacked archive (\: Red Hat's `cp` asks)
 export ASP_IMAGE=ghcr.io/pwn-all/fiscenvo-asp:2.2.1 &&                         # also where you keep it for later
 docker compose --profile prod run --rm prod-migrate &&
 docker compose --profile prod up -d --no-deps --wait prod-worker &&
@@ -114,7 +124,8 @@ content with a container that runs: see before each step, and after the last one
 not say `Restarting`.
 
 ```sh
-cp -r ../fiscenvo-asp-2.2.0/{docker-compose.yml,deploy} . && export ASP_IMAGE=ghcr.io/pwn-all/fiscenvo-asp:2.2.0 &&
+\cp -r ../fiscenvo-asp-2.2.0/{docker-compose.yml,deploy} . &&
+export ASP_IMAGE=ghcr.io/pwn-all/fiscenvo-asp:2.2.0 &&                         # also where you keep it
 docker compose --profile prod up -d --no-deps --wait prod-api &&
 read -rp 'To 2.0.1 only when the query is empty [Enter] ' &&
 docker compose --profile prod up -d --no-deps --wait prod-ap prod-smp &&
@@ -219,7 +230,8 @@ SELECT j.kind, j.ref_id AS document, d.envelope_bytes, j.waits_for, j.first_atte
 Most of it is through in a moment, and whatever else is queued may stay. What the query goes on showing waits for somebody who
 does not answer (`waits_for`). A `report` may stay then: it is built already. A `send` goes on for up to three days: put it aside
 like this, or have its client cancel the document, [where that is possible](API.md#a-document-that-does-not-arrive). (No row: it is
-being tried at this moment, repeat it. `document-retry <document>` sends it once the newer release is back.)
+being tried at this moment, repeat it.) Tell the client, who hears nothing more of the delay, and keep the document's id: once the newer
+release is back, `document-retry <document>` sends it.
 
 ```sql
 WITH aside AS (
@@ -265,7 +277,7 @@ WITH aside AS (
   the newer archive, and that name in the function `asp`). The Compose file of 2.0.1 has no `prod-cli`: take the newer one.
 
   ```sh
-  cp ../fiscenvo-asp-2.2.1-linux-x86_64/docker-compose.yml docker-compose.cli.yml
+  \cp ../fiscenvo-asp-2.2.1-linux-x86_64/docker-compose.yml docker-compose.cli.yml
   asp() ( cd /srv/fiscenvo-asp && export ASP_IMAGE=ghcr.io/pwn-all/fiscenvo-asp:2.2.1 &&
     docker compose -f docker-compose.cli.yml -f docker-compose.override.yml run --rm -T -e OPERATOR prod-cli "$@" )
   # (without `-f docker-compose.override.yml` where you have none)

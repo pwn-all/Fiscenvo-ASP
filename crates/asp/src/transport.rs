@@ -48,9 +48,9 @@ pub enum SendError {
     /// trusted. Its operator's to mend: nothing is sent, and it is asked again later.
     #[error("{0}")]
     Lapsed(String),
-    /// The receiving access point already has PEER_SEND_MAX_CONCURRENT messages from us in flight: later.
+    /// The receiving access point already has PEER_SEND_MAX_CONCURRENT messages from us in flight: again after this long.
     #[error("the receiving access point is busy with our other messages")]
-    Busy,
+    Busy(std::time::Duration),
     /// A signed EBMS:4001 DuplicateDetected about this very message (phase4 answers a repeated MessageId so):
     /// the receiver has a message with this id. Whether it kept it depends on what it said before (the caller
     /// knows); the signed answer is the evidence.
@@ -792,15 +792,12 @@ where
         None => ep.cert.common_name().unwrap_or_default(),
     };
     // Cluster-wide: at most PEER_SEND_MAX_CONCURRENT messages to one access point at once.
-    let _slot = crate::limits::acquire(
-        st,
-        &format!("send:{peer}"),
-        st.cfg.cluster.peer_send_max_concurrent,
-        allowed(st, sbd.len()) + std::time::Duration::from_secs(30),
-    )
-    .await
-    .map_err(|e| PostError::Send(SendError::Transient(format!("quota: {e}"))))?
-    .ok_or(PostError::Send(SendError::Busy))?;
+    let (key_of_places, places) = (format!("send:{peer}"), st.cfg.cluster.peer_send_max_concurrent);
+    let held = allowed(st, sbd.len()) + std::time::Duration::from_secs(30);
+    let _slot = crate::limits::acquire(st, &key_of_places, places, held)
+        .await
+        .map_err(|e| PostError::Send(SendError::Transient(format!("quota: {e}"))))?
+        .ok_or_else(|| PostError::Send(SendError::Busy(st.lines.turn(&key_of_places, places))))?;
     let started = std::time::Instant::now();
     let cert = ep.cert.clone();
     let domain = st.cfg.message_domain.clone();

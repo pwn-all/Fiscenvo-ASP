@@ -141,8 +141,8 @@ For whoever runs it: shorter restarts, commands that say more, and one text for 
 and Kubernetes, went from 2.0.1 to 2.2.0 and back by the documents while invoices were flowing. None of 127 049 was lost or doubled; what
 their operators stumbled over is mended here.
 
-Upgrading from 2.2.0: there is no migration, and the order does not matter. Take the new Compose file and `deploy/` too. From 2.1 or 2.0.1
-it is one step as well ([DEPLOYMENT.md](DEPLOYMENT.md#upgrades)). Before it:
+Upgrading from 2.2.0: there is no migration, and the order does not matter. Take the new Compose file and `deploy/` too; on hosts with
+their own database, [one line of the units](DEPLOYMENT.md#on-hosts). From 2.1 or 2.0.1 it is one step as well ([DEPLOYMENT.md](DEPLOYMENT.md#upgrades)). Before it:
 
 - `migrate` wants the `MAX_BODY_BYTES_IN_FLIGHT` that `asp-api` and `asp-ap` have: on hosts it belongs into `asp.env`, not into `api.env` and
   `ap.env` only.
@@ -178,14 +178,19 @@ Mended:
 - A client reads `413` for a document over the limit whatever its size, and also when it did not say the size first; through a web server
   it mostly got `502` for one of more than four times the limit, and repeated it.
 - When the receiver's access point answers `413`, client and operator read that it takes no message of this size, not that it does not
-  answer.
+  answer. When ours does, its operator finds that in the log and in `asp_as4_inbound_refused_total`.
 - With one process for everything, documents and status messages between two of its own clients no longer fail during a restart, to be
-  repeated minutes later.
+  repeated minutes later. And a client that fetches its archive then holds it up for 15 s at most, not for a minute.
+- When an access point, or corner 5, is slow and has as many of our messages in hand as it may (`PEER_SEND_MAX_CONCURRENT`), the others
+  stand in line. A thousand waiting reports kept a worker busy with nothing else, and an autoscaler starting more of them.
+- A host that is shut down stops the service before its database: the units name PostgreSQL's.
 - A container that is stopped, or replaced, while its service is still starting ends in seconds; it was killed after a minute and a half.
 - `deploy/k8s`: the workers' autoscaler took no worker away as long as the queue's metrics could not be read; and a migration Job that
   fails keeps its log.
 - `fiscenvo-asp` without a command prints the list of commands; it crashed. Slow statements are not logged into the terminal any more.
-  `sml-smp-certificate` writes the serial number into the audit log also from a file with the whole chain.
+  `sml-smp-certificate` writes the serial number into the audit log also from a file with the whole chain. `document-retry` says that
+  there is no such document, and `service-report` shows by how many milliseconds a receipt was late.
+- `/readyz` names the database when that never answers, and a service that does not find it at its start says which one, and why.
 
 ### 2.2.0
 

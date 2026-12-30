@@ -36,7 +36,19 @@ pub fn as4_router(st: AppState) -> Router {
     let r = r
         .layer(axum::extract::DefaultBodyLimit::disable())
         .layer(tower_http::limit::RequestBodyLimitLayer::new(max_as4_body(&st)));
-    crate::limit(r, &st, max_as4_body(&st)).layer(axum::middleware::from_fn(crate::trace::middleware)).with_state(st)
+    // (Its sender tries again for days, and nobody here would know.)
+    let told = |State(st): State<AppState>, answer: Response| async move {
+        if answer.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            crate::metrics::inc(&st.metrics.as4_inbound_refused);
+            let detail = format!("over {} bytes, which MAX_DOCUMENT_BYTES allows", max_as4_body(&st));
+            tracing::info!(code = "HTTP 413", detail, authenticated = false, "AS4 message refused");
+        }
+        answer
+    };
+    crate::limit(r, &st, max_as4_body(&st))
+        .layer(axum::middleware::map_response_with_state(st.clone(), told))
+        .layer(axum::middleware::from_fn(crate::trace::middleware))
+        .with_state(st)
 }
 
 fn soap(body: String) -> Response {
