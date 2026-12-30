@@ -1309,6 +1309,10 @@ async fn nothing_is_queued_for_a_myinvois_that_is_gone() {
          UPDATE jobs SET done_at = now() WHERE ref_id = '{uncleared}'"
     );
     sqlx::raw_sql(sqlx::AssertSqlSafe(given_up)).execute(&env.st.db).await.unwrap();
+    let guide = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/DEPLOYMENT.md")).unwrap();
+    let query = guide.split("**To turn one off**").nth(1).unwrap().split("```sql\n").nth(1).unwrap();
+    let query = format!("SELECT count(*) FROM ({}) q", query.split(';').next().unwrap());
+    assert_eq!(env.count(&query).await, 1, "the operator could have sent it before");
     let cfg = fiscenvo_asp::config::Config { myinvois: None, ..(*env.st.cfg).clone() };
     let gone = AppState::with_pool(cfg, env.st.db.clone()).unwrap();
     let (l, api) = bind().await;
@@ -1317,6 +1321,11 @@ async fn nothing_is_queued_for_a_myinvois_that_is_gone() {
     let answer = cancel.json(&json!({ "reason": "Wrong buyer" })).send().await.unwrap();
     let (code, said) = (answer.status(), answer.text().await.unwrap());
     assert!(code == 409 && said.contains("not connected to MyInvois any more"), "{code} {said}");
+    // (Nor does anybody read a reason that is none.)
+    let many = fiscenvo_asp::ops::cli(&gone, "document-retry", &[uncleared.clone(), "--json".into()], "operator")
+        .await
+        .unwrap();
+    assert!(many.contains("MyInvois is not connected here any more"), "{many}");
     let said = cli(&gone, "document-retry", &[&uncleared]).await.unwrap_err();
     assert!(said.contains("MyInvois is not connected here any more"), "{said}");
     assert_eq!(env.count("SELECT count(*) FROM jobs WHERE kind = 'clear' AND done_at IS NULL").await, 0);

@@ -341,9 +341,13 @@ async fn a_worker_begins_nothing_that_it_has_claimed_after_the_signal() {
     let env = need_db!(setup("svc_drain_late_claim").await);
     let ((_, key), _) = env.seller_and_buyer().await;
     post_invoice(&env.api, &key, 1).await;
-    let as_new = "SELECT count(*) FROM jobs WHERE attempts = 0 AND first_attempt_at IS NULL AND locked_until IS NULL AND done_at IS NULL";
-    let queued = env.count(as_new).await;
-    assert!(queued > 0);
+    // (Also their places in the queue.)
+    let as_new = async || -> Vec<(i64, i32, Option<time::OffsetDateTime>, bool, time::OffsetDateTime)> {
+        let jobs = "SELECT id, attempts, first_attempt_at, locked_until IS NULL AND done_at IS NULL, run_at FROM jobs ORDER BY id";
+        sqlx::query_as(jobs).fetch_all(&env.st.db).await.unwrap()
+    };
+    let queued = as_new().await;
+    assert!(!queued.is_empty());
     let mut lock = env.st.db.begin().await.unwrap();
     sqlx::query("LOCK TABLE clients IN ACCESS EXCLUSIVE MODE").execute(&mut *lock).await.unwrap();
     let (stop, stopped) = tokio::sync::watch::channel(false);
@@ -355,7 +359,39 @@ async fn a_worker_begins_nothing_that_it_has_claimed_after_the_signal() {
     stop.send(true).unwrap();
     lock.rollback().await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), worker).await.unwrap().unwrap();
-    assert_eq!(env.count(as_new).await, queued);
+    assert_eq!(as_new().await, queued);
+}
+
+/// The same when the signal comes while its claim is being committed: the database has given it the jobs before it knows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claim_that_is_committed_after_the_signal_is_handed_back() {
+    let (env, f) = need_db!(setup_faulty("svc_drain_commit", |_| ()).await);
+    let ((_, key), _) = env.seller_and_buyer().await;
+    post_invoice(&env.api, &key, 1).await;
+    let last = "UPDATE jobs SET attempts = max_attempts - 1, first_attempt_at = now() - interval '3 days'";
+    sqlx::query(last).execute(&f.direct).await.unwrap();
+    let claimed = "SELECT count(*) FROM jobs WHERE attempts = max_attempts AND locked_until > now()";
+    let as_before = "SELECT count(*) FROM jobs WHERE attempts = max_attempts - 1 AND locked_until IS NULL AND first_attempt_at IS NOT NULL";
+    let count = async |sql: &'static str| sqlx::query_scalar::<_, i64>(sql).fetch_one(&f.direct).await.unwrap();
+    let queued = count(as_before).await;
+    assert!(queued > 0);
+    // (Held back at a table first, or it would be another COMMIT.)
+    let mut lock = f.direct.begin().await.unwrap();
+    sqlx::query("LOCK TABLE clients IN ACCESS EXCLUSIVE MODE").execute(&mut *lock).await.unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(fiscenvo_asp::jobs::worker(env.st.clone(), stopped));
+    while count("SELECT count(*) FROM pg_locks WHERE NOT granted AND relation = 'clients'::regclass").await == 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    f.db.set(fault::Fault::StallAt(b"COMMIT".to_vec()));
+    lock.rollback().await.unwrap();
+    f.db.stalled().await;
+    stop.send(true).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!((count(claimed).await, worker.is_finished()), (0, false), "it is not committed yet");
+    f.db.set(fault::Fault::None);
+    tokio::time::timeout(Duration::from_secs(10), worker).await.unwrap().unwrap();
+    assert_eq!(count(as_before).await, queued);
 }
 
 /// A load balancer that asks in the very moment of the signal must not go on sending for that.

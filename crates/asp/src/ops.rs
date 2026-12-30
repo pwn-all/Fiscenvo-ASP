@@ -310,21 +310,24 @@ pub(crate) fn second(at: OffsetDateTime) -> String {
 
 async fn queue(st: &AppState) -> Result<Part, String> {
     let c = &st.cfg.cluster;
-    let q = metrics::queue(&st.db, c.fta_reporting_deadline, c.mls_deadline).await.ok_or("the queue cannot be read")?;
+    // (One moment for all figures, or they would not agree.)
+    let mut tx = st.db.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY").await.map_err(text)?;
+    let q = metrics::queue(&mut *tx, c.fta_reporting_deadline, c.mls_deadline).await;
+    let q = q.ok_or("the queue cannot be read")?;
     let (leader, kinds): (Option<String>, Value) = sqlx::query_as(
         "SELECT (SELECT holder FROM leader_leases WHERE name = $1 AND expires_at > now()),
                 (SELECT coalesce(jsonb_object_agg(kind, n), '{}')
                    FROM (SELECT kind, count(*) AS n FROM jobs WHERE done_at IS NULL GROUP BY kind) open)",
     )
     .bind(crate::periodic::LEASE)
-    .fetch_one(&st.db)
+    .fetch_one(&mut *tx)
     .await
     .map_err(text)?;
+    tx.rollback().await.map_err(text)?;
     let by_kind = kinds.as_object().into_iter().flatten().map(|(kind, n)| format!("{kind} {n}"));
-    // (Not `q.open`, which was counted a moment earlier.)
-    let open: i64 = kinds.as_object().into_iter().flatten().filter_map(|(_, n)| n.as_i64()).sum();
     let mut says = format!(
-        "Queue: {open} jobs open ({}), {} could run now, {} running",
+        "Queue: {} jobs open ({}), {} could run now, {} running",
+        q.open,
         by_kind.collect::<Vec<_>>().join(", "),
         q.ready,
         q.running
@@ -344,7 +347,7 @@ async fn queue(st: &AppState) -> Result<Part, String> {
     for w in &wrong {
         says += &format!("; {w}");
     }
-    let figures = json!({ "open": open, "ready": q.ready, "running": q.running, "open_by_kind": kinds, "leader": leader,
+    let figures = json!({ "open": q.open, "ready": q.ready, "running": q.running, "open_by_kind": kinds, "leader": leader,
                           "oldest_ready_seconds": q.oldest_ready_secs.round(), "partitions_ahead_days": q.partitions_ahead_days.round() });
     Ok(Part { name: "queue", needs_somebody: !wrong.is_empty(), says, rows: vec![figures], columns: "" })
 }
@@ -365,7 +368,7 @@ async fn waiting(st: &AppState) -> Result<Part, String> {
              FROM (SELECT *, kind = 'send' AND created_at < now() - interval '10 minutes' AND waits_for IS DISTINCT FROM 'registration' AS delayed,
                           kind IN ('send', 'clear', 'report', 'report_withdraw', 'iras', 'mls') AS of_a_document,
                           coalesce(last_error, CASE kind
-                                 WHEN 'report_withdraw' THEN 'the report that it takes back has not arrived yet'
+                                 WHEN 'report_withdraw' THEN 'the report that it takes back has not arrived yet, or corner 5 is busy with our other messages'
                                  WHEN 'clear' THEN 'MyInvois has not decided yet, or no worker has its connection'
                                  WHEN 'report' THEN 'the corner 5 of its tax authority is busy with our other messages, or no worker has it'
                                  WHEN 'iras' THEN 'no worker has the connection to IRAS'
@@ -374,7 +377,7 @@ async fn waiting(st: &AppState) -> Result<Part, String> {
                                  ELSE 'not tried yet' END) AS why
                      FROM jobs j
                     WHERE done_at IS NULL AND kind NOT IN ('smp_register', 'smp_delete', 'peppol_report')
-                      AND (last_error IS NOT NULL OR created_at < now() - CASE kind WHEN 'send' THEN interval '10 minutes' ELSE interval '1 day' END)
+                      AND (last_error IS NOT NULL OR created_at < now() - CASE WHEN kind IN ('send', 'report') THEN interval '10 minutes' ELSE interval '1 day' END)
                       AND NOT EXISTS (SELECT 1 FROM clients c WHERE c.id = j.client_id AND c.sandbox)) j
             GROUP BY waits_for, CASE WHEN waits_for IS NULL OR waits_for = 'certificate' THEN why END
             ORDER BY for_a_day DESC, delayed DESC, bool_or(of_a_document) DESC, waiting DESC, since) t"
@@ -993,7 +996,7 @@ struct Candidate {
     left_out: Option<String>,
 }
 
-const NOT_AGAIN: &str = "nothing to send again: it is on its way already, has arrived, or was cancelled (or corner 5 has refused its report meanwhile; or its company in Singapore has left, or is exempt now, and IRAS would not get it)";
+const NOT_AGAIN: &str = "nothing to send again: it is on its way already, has arrived, or was cancelled (or corner 5 has refused its report meanwhile; or its company in Singapore has left, or is exempt now, and IRAS would not get it; or MyInvois is not connected here any more)";
 
 /// The value of an option that is a time.
 fn moment(option: &str, value: &str) -> Result<OffsetDateTime, String> {

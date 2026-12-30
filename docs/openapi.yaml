@@ -1692,8 +1692,8 @@ paths:
         At most two exports of one company run at once (a third gets `429 rate_limited`). An export ends early
         when the client reads slower than `BODY_MIN_RATE` (default 8 KiB/s) or after an hour (export a shorter range then), or
         when the service is restarted. The transfer then fails: what has come is not all of it, also where it ends with a whole
-        line. A web server in front may hide that: a whole one has as many lines as the four figures under `total` in
-        `GET /v1/usage` for the same range add up to.
+        line. A web server in front may hide that: once the range is over, a whole export has as many lines as the four figures
+        under `total` in `GET /v1/usage` (which needs `documents:read`) for the same range add up to.
       security:
         - clientKey: [archive:read]
         - sandboxKey: [archive:read]

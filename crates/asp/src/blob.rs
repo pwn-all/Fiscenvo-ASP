@@ -166,6 +166,14 @@ impl Blobs {
         }
     }
 
+    /// Why this process does not reach the object store, if it has one and does not.
+    pub async fn unreachable(&self) -> Option<String> {
+        match self {
+            Blobs::Db => None,
+            Blobs::S3(b) => b.unreachable().await,
+        }
+    }
+
     /// For readiness: the object store answers (always true for the database store).
     pub async fn ready(&self) -> Result<(), String> {
         match self {

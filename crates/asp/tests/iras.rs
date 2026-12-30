@@ -628,6 +628,11 @@ async fn a_company_leaves_when_its_last_sales_have_gone_to_iras() {
     let said = retry().await;
     assert!(said.contains("its company in Singapore has left"), "{said}");
     assert_eq!(w.env.count(open).await, 0);
+    // An operator who ends the connection finds it before, however long ago it failed (DEPLOYMENT.md, "To turn one off").
+    let guide = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/DEPLOYMENT.md")).unwrap();
+    let query = guide.split("**To turn one off**").nth(1).unwrap().split("```sql\n").nth(1).unwrap();
+    let query = format!("SELECT count(*) FROM ({}) q", query.split(';').next().unwrap());
+    assert_eq!(w.env.count(&query).await, 1);
     // Nor when the company is exempt now. It would as long as IRAS takes its sales from here.
     let exempt = "UPDATE participants SET status = 'delete_failed', tax_id = 'exempt'";
     sqlx::query(exempt).execute(&w.env.st.db).await.unwrap();

@@ -3,7 +3,7 @@
 //! receiving access point). PostgreSQL is enough at the rates measured in docs/DEPLOYMENT.md; the state is in
 //! UNLOGGED tables (no WAL), and a quota slot held by a replica that dies frees itself when it expires.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -100,11 +100,12 @@ impl Drop for Slot {
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move {
                 let release = sqlx::query("DELETE FROM quota_slots WHERE key = $1 AND slot = $2 AND holder = $3")
-                    .bind(key)
+                    .bind(&key)
                     .bind(slot)
                     .bind(holder)
                     .execute(&st.db);
                 let _ = crate::answered(Duration::from_secs(10), release).await;
+                crate::jobs::next_in_line(&st, &key).await;
             });
         }
     }
@@ -190,36 +191,53 @@ pub async fn acquire(st: &AppState, key: &str, limit: u32, ttl: Duration) -> Res
     Ok(None)
 }
 
-/// Those who wait in this process for a place among the messages in flight to an access point (PEER_SEND_MAX_CONCURRENT). They
-/// ask again one behind the other, for each place four times while a message there takes its time: a thousand reports for a slow
-/// corner 5 would keep the worker busy with nothing else if each came back within a second.
+/// The jobs that wait for a place among the messages in flight to an access point (PEER_SEND_MAX_CONCURRENT), as far as this process
+/// has met them. The one that has waited longest gets the next place that becomes free here ([`crate::jobs::next_in_line`]).
+/// For those that become free elsewhere they ask by themselves, one behind the other, for each place some four times while a
+/// message there takes its time: a thousand reports for a slow corner 5 kept the worker busy with nothing else when each came
+/// back twice a second, and which of them got the place was chance.
 #[derive(Default)]
 pub struct Lines(Mutex<HashMap<String, Line>>);
 
 struct Line {
-    /// When the last of them asks again.
+    /// The lower its number, the longer a job waits.
+    jobs: BTreeSet<i64>,
+    /// When the last of them asks by itself.
     last: Instant,
     /// How long the latest message there has held its place.
     took: Duration,
 }
 
-/// Nobody is asked for less often than this allows: a slow one may be quick again.
-const SLOW: Duration = Duration::from_secs(1);
+/// No job sleeps longer than this in line: the process that would have woken it may be gone.
+const LONGEST_TURN: Duration = Duration::from_secs(60);
 
 impl Lines {
     fn all(&self) -> std::sync::MutexGuard<'_, HashMap<String, Line>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// How long one more waits that has found all `places` of `key` taken.
+    /// How long one more sleeps that has found all `places` of `key` taken.
     pub fn turn(&self, key: &str, places: u32) -> Duration {
         let now = Instant::now();
         let mut lines = self.all();
-        lines.retain(|_, line| now.saturating_duration_since(line.last) < Duration::from_secs(60));
-        let line = lines.entry(key.into()).or_insert(Line { last: now, took: SLOW });
-        let next = line.last + line.took.min(SLOW) / places.saturating_mul(4).max(1);
-        line.last = next.max(now + Duration::from_millis(250));
+        lines.retain(|_, line| now.saturating_duration_since(line.last) < LONGEST_TURN);
+        let new = || Line { jobs: BTreeSet::new(), last: now, took: Duration::from_secs(1) };
+        let line = lines.entry(key.into()).or_insert_with(new);
+        let next = line.last + line.took / places.saturating_mul(4).max(1);
+        line.last = next.clamp(now + Duration::from_millis(250), now + LONGEST_TURN);
         line.last - now
+    }
+
+    /// `job` sleeps there now, as its row says.
+    pub fn join(&self, key: &str, job: i64) {
+        if let Some(line) = self.all().get_mut(key) {
+            line.jobs.insert(job);
+        }
+    }
+
+    /// Who has waited longest; not in line any more.
+    pub fn next(&self, key: &str) -> Option<i64> {
+        self.all().get_mut(key)?.jobs.pop_first()
     }
 
     fn took(&self, key: &str, time: Duration) {
@@ -245,16 +263,25 @@ mod tests {
         let lines = super::Lines::default();
         let ms = |key, places| lines.turn(key, places).as_millis();
         lines.took("send:C5", Duration::from_millis(1));
+        lines.join("send:C5", 1);
         assert!(lines.all().is_empty(), "nobody waits there");
         let turns: Vec<_> = (0..1600).map(|_| ms("send:C5", 16)).collect();
         assert!((249..=250).contains(&turns[0]) && turns.is_sorted(), "{turns:?}");
         assert!((24_000..=25_250).contains(&turns[1599]), "64 a second: {}", turns[1599]);
-        lines.took("send:C5", Duration::from_secs(30));
-        assert!(ms("send:C5", 16) < 25_250, "no less often");
+        // A slow one is asked less often; but nobody sleeps for more than a minute.
+        lines.took("send:C5", Duration::from_secs(16));
+        let next = ms("send:C5", 16);
+        assert!((24_200..=25_500).contains(&next), "four a second: {next}");
+        assert_eq!((0..1000).map(|_| ms("send:C5", 16)).max(), Some(60_000));
         assert!((249..=250).contains(&ms("send:OTHER", 16)), "a line of its own");
         lines.took("send:OTHER", Duration::from_millis(64));
         assert!((0..1000).map(|_| ms("send:OTHER", 16)).max().unwrap() <= 1250, "a thousand a second");
         assert!(ms("send:C5", u32::MAX) > 24_000);
+        for job in [12, 7, 9, 7] {
+            lines.join("send:C5", job);
+        }
+        let next = || lines.next("send:C5");
+        assert_eq!([next(), next(), next(), next()], [Some(7), Some(9), Some(12), None], "the oldest first");
     }
 
     #[test]

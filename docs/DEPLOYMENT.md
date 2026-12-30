@@ -112,13 +112,15 @@ As root in the directory of your `docker-compose.yml`, with the variables that y
 that file: what you have changed in it goes into [your override file](#docker-compose-the-prod-profile) first.
 
 ```sh
+up() { docker compose --profile prod up -d --no-deps --wait --wait-timeout 120 "$@"; }
 \cp -r ../fiscenvo-asp-2.2.1-linux-x86_64/{docker-compose.yml,deploy} . &&     # from the unpacked archive (\: Red Hat's `cp` asks)
 export ASP_IMAGE=ghcr.io/pwn-all/fiscenvo-asp:2.2.1 &&                         # also where you keep it for later
 docker compose --profile prod run --rm prod-migrate &&
-docker compose --profile prod up -d --no-deps --wait prod-worker &&
-docker compose --profile prod up -d --no-deps --wait prod-ap prod-smp &&
-docker compose --profile prod up -d --no-deps --wait prod-api
+up prod-worker && up prod-ap prod-smp && up prod-api
 ```
+
+Paste it in `tmux` or `screen`: when the connection is lost while Compose replaces a service, that service stays stopped, also after a
+restart of the host, until you paste the block again.
 
 No plain `up -d` instead: it runs `migrate` once more while the old containers are gone already, and Compose up to 2.29.0
 (Debian 13 has 2.26.1) recreates everything that `--no-deps` has started, all at once. There the next plain `up -d` does that
@@ -129,17 +131,21 @@ to 2.2.0 know no variables for [the ports](#docker-compose-the-prod-profile). No
 content with a container that runs: so `ready` asks each one.
 
 ```sh
-ready() { for s; do for c in $(docker compose --profile prod ps -aq "$s"); do
-    c=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$c")
-    curl -fsS --retry 60 --retry-delay 1 --retry-max-time 60 --retry-connrefused "${c%% *}:9090/readyz" && echo " $s" || return 1
+up() { docker compose --profile prod up -d --no-deps --wait --wait-timeout 120 "$@" && ready "$@"; }
+ready() { for s; do all=$(docker compose --profile prod ps -aq "$s") && [ -n "$all" ] || return
+  for c in $all; do t=60
+    until ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$c") &&
+        curl -fs -m 6 "${ip%% *}:9090/readyz"; do
+      [ $((t -= 1)) -gt 0 ] || { docker logs --tail 3 "$c"; return 1; }; sleep 1
+    done; echo " $s"
   done; done; }
 \cp -r ../fiscenvo-asp-2.2.0/{docker-compose.yml,deploy} . &&
 export ASP_IMAGE=ghcr.io/pwn-all/fiscenvo-asp:2.2.0 &&                         # also where you keep it
-docker compose --profile prod up -d --no-deps --wait prod-api && ready prod-api &&
+up prod-api &&
 read -rp 'To 2.0.1 only when the query is empty [Enter] ' &&
-docker compose --profile prod up -d --no-deps --wait prod-ap prod-smp && ready prod-ap prod-smp &&
+up prod-ap prod-smp &&
 read -rp 'To 2.1 or 2.0.1 only when the query is empty [Enter] ' &&
-docker compose --profile prod up -d --no-deps --wait prod-worker && ready prod-worker
+up prod-worker
 ```
 
 ### On Kubernetes
@@ -198,7 +204,7 @@ fi
 With Compose:
 
 ```sh
-S=$ASP_SECRETS_DIR; install -d -o root -g 65532 -m 0750 "$S/cli" &&
+S=${ASP_SECRETS_DIR:-$(sed -n 's/^ASP_SECRETS_DIR=//p' .env)}; [ -d "$S/api" ] && install -d -o root -g 65532 -m 0750 "$S/cli" &&
 install -o root -g 65532 -m 0440 -t "$S/cli" "$S"/api/* && install -m 0600 "$S/api.env" "$S/cli.env" &&
 if [ -e "$S/worker/smp.key" ]; then            # where you run an SMP of your own
   install -o root -g 65532 -m 0440 -t "$S/cli" "$S"/worker/smp.{pem,key}
@@ -322,31 +328,53 @@ k rollout restart deployment/asp-api && finished asp-api
 participant outside the sandbox, or while a `report` or `report_withdraw` job of a sandbox account is open; nor `pint-om`, or
 `bis-billing-3` with `SK_C5_PARTICIPANT`, once there was an Omani or a Slovak participant):
 
-1. `participant-tax-id <id> exempt` for those whose sales go to MyInvois or IRAS, once their documents are through, also those that have
-   failed (`document-retry --failed-since …` counts them): after that they cannot be sent again.
+1. For those whose sales go to MyInvois or IRAS: their clients stop submitting first, as what is taken from an `exempt` participant goes to
+   the buyer alone. Once the query of step 3 is empty for them, look at what has failed (it cannot be sent again after this step), then
+   `participant-tax-id <id> exempt`:
+
+   ```sql
+   SELECT d.id, d.number, d.sender, d.created_at FROM documents d LEFT JOIN clearances c ON c.document_id = d.id
+    WHERE d.direction = 'outbound' AND d.state = 'failed'
+      AND (c.state IN ('queued', 'submitted') OR starts_with(d.sender, '0195:') AND d.fta_state = 'pending');
+   ```
 2. Take it out of `asp-api` and of your operator's commands, and wait until the old `asp-api` processes are gone. With `pint-my` or
    `pint-sg` go, here and in each service below, all settings of MyInvois or IRAS, which do not start without it. (Where you run its
    SMP, `status` says from now on that nothing is published for its participants. That is so only after step 4.)
 3. Wait until no participant is `pending`, and none of its documents is still to be sent (`SELECT count(*) FROM jobs j JOIN
    documents d ON d.id = j.ref_id WHERE j.done_at IS NULL AND j.kind IN ('clear', 'send', 'iras') AND d.doctype LIKE ANY
-   ('{%<its CustomizationID>%,%<its self-billing one>%}')`). One that failed can still be sent later: it was accepted.
+   ('{%<its CustomizationID>%,%<its self-billing one>%}')`; `SELECT DISTINCT doctype FROM documents` shows them). Another one that
+   failed can still be sent later: it was accepted.
 4. Take it out of `asp-smp`, and wait until no more of its documents arrive: senders cache their lookups, and a participant
    that is removed before refuses them for good.
 5. Remove or migrate the participants that have no other (`participant-list --status registered` names the specifications of
    each): senders would find nothing for them. Then take it out of `asp-ap` and `asp-worker`.
 
 On Kubernetes all four read one ConfigMap, and a pod that starts while you wait (the autoscaler's, one of a drained node) would
-have the new list already and refuse its documents for good. So three of them get the present list for themselves first (with
-the functions [above](#on-kubernetes)):
+have the new list already and refuse its documents for good. So before step 2 three of them get the present settings for
+themselves: the list, and with `pint-my` or `pint-sg` what `asp-config` has for MyInvois or IRAS (`IRAS_REPORTING=on`, …). With the
+functions [above](#on-kubernetes):
 
 ```sh
 k set env deployment/asp-smp deployment/asp-ap deployment/asp-worker PEPPOL_SPECIFICATIONS=pint-ae,bis-billing-3 &&   # as it is now
 finished asp-smp asp-ap asp-worker
-# step 2, with the shorter list in the overlay:
+```
+
+Step 2, with the shorter list in the overlay:
+
+```sh
 kubectl apply -k overlay && k rollout restart deployment/asp-api && finished asp-api
-# step 4:
-k set env deployment/asp-smp PEPPOL_SPECIFICATIONS- && finished asp-smp
-# step 5:
+```
+
+Step 4, after what step 3 waits for:
+
+```sh
+k set env deployment/asp-smp PEPPOL_SPECIFICATIONS- && finished asp-smp      # `IRAS_REPORTING-` and so on, where you have set them
+```
+
+Step 5, after what step 4 waits for. (What the overlay gives `asp-worker` for MyInvois or IRAS goes out of it now, and `kubectl apply -k
+overlay` belongs in front.)
+
+```sh
 k set env deployment/asp-ap deployment/asp-worker PEPPOL_SPECIFICATIONS- && finished asp-ap asp-worker
 ```
 
@@ -359,8 +387,9 @@ a participant of the UAE, see the guide of 2.0.0 at its tag.)
 **The reports of Oman** (`pint-om`) **or Slovakia** (`SK_C5_PARTICIPANT`): set the corner 5 in every service, `asp-worker`
 first and `asp-api` last. Only documents submitted from then on are reported. Once there was such a participant outside the
 sandbox no service starts without the setting, as with `pint-ae`. MyInvois and IRAS, and their specifications, can be turned
-off once every participant's `tax_id` is `exempt`, no `clear` or `iras` job is open and no sale for IRAS is still to be sent. (Without
-the connection nobody can cancel here what MyInvois has validated in the last 72 hours: only in its portal.)
+off once every participant's `tax_id` is `exempt`, no `clear` or `iras` job is open, and none of their documents is still to be sent (the
+query in step 3). Without the connection nobody can cancel here what MyInvois has validated in the last 72 hours; and what is cancelled
+in its portal is not stopped here.
 
 **`pint-ae` in a service that ran without it:** as above, with the UAE settings (`FTA_C5_PARTICIPANT`, `FTA_REPORTING`,
 `MLS_TYPE`, `RETENTION_YEARS` of at least `7`, and in the worker `SML_SMP_ID` with the certificate and key of your own SMP) in
@@ -640,9 +669,9 @@ patches:
         value: { name: own-ca, mountPath: /run/secrets/asp/own-ca, readOnly: true }
 ```
 
-A changed file replaces the pods by itself (delete the Job `asp-migrate` before each `apply`, as for an upgrade). To change the CA, have
-the old and the new certificate in the file first, then give the store its new one. While the CA is missing new pods do not become
-ready, and the old ones go on. **Nothing warns you before the store's own certificate expires:** that shows when a pod starts or needs a
+A changed file replaces the pods by itself, so take [the block of an upgrade](#on-kubernetes) for it: its Job asks the store first, and
+says so when the certificate is not the right one, before anything is replaced. To change the CA, have the old and the new certificate
+in the file first, then give the store its new one. **Nothing warns you before the store's own certificate expires:** that shows when a pod starts or needs a
 new connection. All outgoing connections trust this CA then, not only those to the store.
 
 The manifests are validated with kubeconform (Kubernetes 1.31 schemas, strict) and on a kind cluster (Kubernetes
@@ -720,6 +749,8 @@ patches:
 * The limit counts by the address that the controller sees. If another proxy ends the connection in front of it, add
   `set-real-ip-from: "<its address>"` and `real-ip-header: X-Forwarded-For` to `entries`, or all clients count as one.
 * When a pod of a service crashes, some requests get `502` for about two seconds; senders repeat them.
+* The controller goes on over the connections that it has: a pod that the autoscaler adds gets little work for the first minutes. Before
+  a peak that you know of raise `minReplicas`.
 * **To change over,** run both side by side: a second Ingress with the new class, these annotations and your hosts, and
   `from-ingress-controller` for both namespaces. Move the DNS names, apply the overlay, and delete the second Ingress and then
   ingress-nginx. While a host goes from one Ingress to the other nobody answers for up to half a second.

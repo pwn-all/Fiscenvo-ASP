@@ -109,11 +109,12 @@ passes `OPERATOR` on. (Not for [`ready`](#monitoring), which asks a service at i
   ```sh
   asp() (
     k() { kubectl -n fiscenvo-asp "$@"; }
-    job=$(k create job asp-operator --from=cronjob/asp-operator --dry-run=client -o json \
-      | jq '.metadata |= (del(.name) | .generateName = "asp-operator-") | .spec.template.spec.containers[0] |=
-              (.args = $ARGS.positional | .env += [{name: "OPERATOR", value: $by}])' \
-          --arg by "${OPERATOR:-}" --args -- "$@" | k create -f - -o jsonpath='{.metadata.name}') || exit
-    trap 'k delete job "$job"; exit 130' INT        # Ctrl-C: it would still run by itself as soon as it can
+    job=asp-operator-$(date +%s)-$$
+    gone() { k delete job "$job" --ignore-not-found >&2; exit "$1"; }
+    trap 'gone 130' INT        # Ctrl-C: it would still run by itself as soon as it can
+    k create job "$job" --from=cronjob/asp-operator --dry-run=client -o json \
+      | jq '.spec.template.spec.containers[0] |= (.args = $ARGS.positional | .env += [{name: "OPERATOR", value: $by}])' \
+          --arg by "${OPERATOR:-}" --args -- "$@" | k create -f - > /dev/null || gone 1
     said= lost=0
     while :; do
       ended=$(k get job "$job" -o jsonpath='{.status.conditions[*].type}') && lost=0 || lost=$((lost + 1))
@@ -139,9 +140,9 @@ passes `OPERATOR` on. (Not for [`ready`](#monitoring), which asks a service at i
   into the Secret `asp-operator-files` first, also the key for `participant-migrate-out`, which prints one when it gets none:
 
   ```sh
-  kubectl -n fiscenvo-asp create secret generic asp-operator-files --from-file=smp-new.pem &&
-  { asp sml-smp-certificate /run/secrets/asp/files/smp-new.pem 2027-02-10; code=$?
-    kubectl -n fiscenvo-asp delete secret asp-operator-files; (exit $code); }
+  ( kubectl -n fiscenvo-asp create secret generic asp-operator-files --from-file=smp-new.pem || exit
+    trap 'kubectl -n fiscenvo-asp delete secret asp-operator-files' EXIT; trap 'exit 130' INT
+    asp sml-smp-certificate /run/secrets/asp/files/smp-new.pem 2027-02-10 )
   ```
 
   (`already exists`: another command is reading it at this moment, or one from before was left. Look, delete it then, and repeat.)
@@ -640,9 +641,21 @@ not watch it.
 
 ### On hosts
 
-The files are named as in [DEPLOYMENT.md](DEPLOYMENT.md#docker-compose-the-prod-profile). Do a step on one host after the other.
-`restart` takes one service after the other, and stops at one that does not get ready again. Look into its log then; the others
-still run, with the files that they have read before. With systemd, as root:
+**One process for everything,** as root. The access point's certificate is one step here, step 2 with both pairs:
+
+```sh
+S=/etc/fiscenvo-asp/secrets; put() { install -o root -g fiscenvo-asp -m 0440 "$1" "$S/$2"; }   # put <file> <its name there>
+restart() { systemctl restart fiscenvo-asp && curl -fsS --retry 60 --retry-delay 1 --retry-max-time 60 --retry-connrefused 127.0.0.1:9090/readyz; }
+put ap-old.pem ap-second.pem && put ap-old.key ap-second.key && put ap-new.pem ap.pem && put ap-new.key ap.key &&
+printf '\nPEPPOL_AP_SECOND_CERT_PATH=%s/ap-second.pem\nPEPPOL_AP_SECOND_KEY_PATH=%s/ap-second.key\n' $S $S >> /etc/fiscenvo-asp/asp.env && restart
+```
+
+Step 3, days later: take the two settings out again, `restart`, and remove the two files. The SMP's certificate in its step 4:
+`put smp-new.pem smp.pem && put smp-new.key smp.key && restart`.
+
+**Separate services:** the files are named as in [DEPLOYMENT.md](DEPLOYMENT.md#docker-compose-the-prod-profile). Do a step on one host
+after the other. `restart` takes one service after the other, and stops at one that does not get ready again. Look into its log then; the
+others still run, with the files that they have read before. With systemd, as root:
 
 ```sh
 S=/etc/fiscenvo-asp/secrets
@@ -653,8 +666,8 @@ declare -A OPS=([api]=9091 [ap]=9092 [smp]=9093 [worker]=9094)
 restart() { for s; do systemctl restart "asp-$s" && ready "${OPS[$s]}" || return; done; }
 ```
 
-With Compose, as root in the directory of its [`.env`](DEPLOYMENT.md#docker-compose-the-prod-profile), or with the variables exported
-that you start it with (the ports too, where you have set them):
+With Compose, as root in the directory of `docker-compose.yml` and its [`.env`](DEPLOYMENT.md#docker-compose-the-prod-profile) (or
+with the variables exported that you start it with, the ports too, where you have set them), with the new files there:
 
 ```sh
 S=${ASP_SECRETS_DIR:-$(sed -n 's/^ASP_SECRETS_DIR=//p' .env)}
@@ -671,7 +684,7 @@ put cli smp-new.pem smp.pem && put cli smp-new.key smp.key   # the operator's co
 ```
 
 The access point's, step 1. Before it add the two settings to `/etc/fiscenvo-asp/ap.env`, or with Compose to
-`$ASP_SECRETS_DIR/ap.env`, where the files are in `/run/secrets/asp/`:
+`$S/ap.env`, where the files are in `/run/secrets/asp/`:
 
 ```sh
 # PEPPOL_AP_SECOND_CERT_PATH=/etc/fiscenvo-asp/secrets/ap/ap-second.pem
@@ -1075,7 +1088,7 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   than a weekend, before they fail; so are those to a receiver whose certificate has expired, was revoked or is of a CA no
   longer trusted, or whose SMP's certificate has expired or was revoked: nothing is sent meanwhile. Once it answers again,
   `fiscenvo-asp document-retry --failed-since 2026-12-27 --receiver POP000333 --yes` sends again what was given up meanwhile;
-  without `--yes` it counts (below).
+  without `--yes` it counts (below, with what to ask before).
   The client is told within ten minutes, in words without addresses (the event `delayed`; the event `failed` has the reason once
   the attempts have run out), and `asp_documents_delayed` counts these documents: Peppol asks you to look into it at once
   (Service Level Requirements 1.0.1, 7). What they wait for is `who` under "Waiting" in `status`: `ap:<name>` is an access point
@@ -1125,12 +1138,12 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   with the connection or the corner 5 that it needs.
 * **Our status message does not reach the access point** that sent us the document (MLS; `asp_mls_overdue`, after a day
   `asp_mls_oldest_open_seconds`): it is tried until it arrives, again after 3 minutes, then at longer intervals up to 7.5 hours,
-  or sooner when that access point answers something else (but not before 3 minutes after the first attempt, 6 after the next,
-  and so on). Until 28 February 2027 it may not have an address for them yet (Peppol MLS Phase-in 1.0.0, 4; the reason is then
-  "unavailable in SMP"); they go out once it has. When one has not arrived 24 hours after the first attempt, tell that access
-  point's operator (Service Provider Operational Guideline on MLS 1.0.0, 5.5). What both of you need is in the workers' log, at
-  each attempt ("not delivered yet", later "not delivered for more than a day"; "not delivered, and not tried again" when that
-  access point has refused it for good), and here:
+  or sooner when that access point answers something else, though never within 3 minutes of the last attempt. Until 28 February
+  2027 it may not have an address for them yet (Peppol MLS Phase-in 1.0.0, 4; the reason is then "unavailable in SMP"); they go
+  out once it has. When one has not arrived 24 hours after the first attempt, tell that access point's operator (Service
+  Provider Operational Guideline on MLS 1.0.0, 5.5). What both of you need is in the workers' log, at each attempt ("not
+  delivered yet", later "not delivered for more than a day"; "not delivered, and not tried again" when that access point has
+  refused it for good), and here:
 
   ```sh
   fiscenvo-asp mls-list                                  # all that are overdue; mls-list POP000333: those to one access point
@@ -1173,9 +1186,9 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   fiscenvo-asp document-retry --failed-since 2026-12-27T14:00:00Z --receiver POP000333 --yes   # to one access point, or 0235:…
   ```
 
-  **Does a client have another document out for the same sale** by now, under another number, because the first one failed? The
-  buyer would get both. Only in the UAE, Oman and Slovakia the first one can be cancelled, and is left out then; elsewhere ask
-  before, and send the others one by one (`document-retry <document-id>`).
+  **Ask before that** whether a client has invoiced one of these sales anew, under another number: the buyer would get both. (In the
+  UAE, Oman and Slovakia he cancels the first one, which is left out then. Elsewhere he cannot, and should not have.) Then send the
+  others one by one, `document-retry <document-id>`.
 
   Of each document it sends again what was given up since then, and nothing else: a report without its document, a document with the
   report that it needs. It names what it leaves out, and why: a document that has arrived since, that its receiver has refused, that its

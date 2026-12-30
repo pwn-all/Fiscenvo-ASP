@@ -169,9 +169,9 @@ You need do nothing: it is tried for three days, sooner than `next_attempt_at` o
 is `sent` like any other. (A sale to a Slovak buyer who is not on Peppol may be the exception: when an event says that it was only
 [reported](#oman-and-slovakia-reports-and-corrections), you give it to the buyer another way.) Tell the buyer, or his provider,
 when it is urgent, or give it up as below. `The receiver's access point POP000123 takes no message of this size` is for their provider to
-mend, who raises its limit: then the document arrives, or does so once you [send it again](#sending-it-again). Or you issue another one with
-smaller attachments: [cancel](#a-document-that-does-not-arrive) this one first, or the buyer may get both. Where you cannot, let your
-service provider know before, who would send the failed one along with others when the limit is raised. In the sandbox a document for
+mend, who raises its limit: then the document arrives, or does so once you [send it again](#sending-it-again). Issue another one with
+smaller attachments only where you can [cancel](#a-document-that-does-not-arrive) this one, and have done so. Elsewhere the buyer may
+get both, days later: this one is still tried, and your service provider may send it again after it has failed. In the sandbox a document for
 `0235:1999999904` is delayed ([SANDBOX.md](SANDBOX.md#5-force-the-failures-your-software-must-handle)).
 
 ### Why a document has failed
@@ -262,8 +262,7 @@ sale that the buyer never got:
 * **You do not want to wait, or not have it sent any more:** in the UAE, Oman and Slovakia `POST /v1/documents/{id}/cancel` with a
   `reason`, also when it is `failed` already. Nobody can send it again then, and its report is withdrawn: do that before you
   invoice the same sale anew. (In Malaysia [MyInvois](#malaysia-myinvois-first) decides. Elsewhere it is tried until it is `sent` or
-  `failed`: until then the buyer may still get it, and after that when your service provider sends again what has failed. Tell him if you
-  have invoiced that sale anew.)
+  `failed`, and your service provider may send it again after that: so the buyer may still get it, and you do not invoice the sale anew.)
   Between two companies in the UAE that also goes for a document whose receiver signed for it and has not said what became of it by
   `MLS_DEADLINE_MINUTES` (10). The receiver may have a cancelled document all the same: tell them. An event says so when their access point confirms it
   later. The number of a document cancelled in the UAE stays taken.
@@ -501,7 +500,8 @@ repeats, and `GET /v1/documents/{id}` for the current state.
 UBL, the Tax Data Document, both receipts (base64), every event and where it went before: your own copy of the archive
 the service keeps for at least `RETENTION_YEARS`. A range is at most 366 days. A transfer that fails, for example because the
 service is restarted, has not brought all of it: export again. To be sure of a whole one (not every web server in front passes a break
-on), count: it has as many lines as the four figures under `total` in `GET /v1/usage` for the same range add up to. `GET /v1/usage` counts documents sent, refused and
+on), count: once a range is over, its export has as many lines as the four figures under `total` in `GET /v1/usage` (`documents:read`) for
+the same range add up to. `GET /v1/usage` counts documents sent, refused and
 received per day, week or month.
 
 ## Errors and limits

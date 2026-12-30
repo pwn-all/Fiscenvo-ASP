@@ -766,7 +766,7 @@ pub async fn request_cancel(
         // No worker would take it, and with an open job of MyInvois no service would start any more.
         (Some(s), ..) if s == "valid" => {
             return Err(ApiError::conflict(
-                "this service is not connected to MyInvois any more: cancel the document in the MyInvois portal, or ask your service provider",
+                "this service is not connected to MyInvois any more and cannot cancel the document there: ask your service provider",
             ));
         }
         // `pipeline::cancel` has done it and its answer was lost, or the receiver's refusal was enough.

@@ -4,8 +4,6 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use sqlx::PgPool;
-
 /// Upper bounds (seconds) of the latency histogram buckets.
 const BUCKETS: [f64; 15] = [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0];
 
@@ -66,6 +64,8 @@ pub struct Metrics {
     pub jobs_deferred: AtomicU64,
     /// Not exported: no job waits for anybody to answer, as far as this process has looked (`jobs::answers`; only workers look).
     pub nobody_waits: AtomicBool,
+    /// Nor this: this worker does not reach the object store, and takes no job that needs it (`jobs::job_kinds`).
+    pub store_away: AtomicBool,
     pub lease_expiries: AtomicU64,
     pub leases_lost: AtomicU64,
     pub leases_released: AtomicU64,
@@ -168,7 +168,11 @@ pub struct Queue {
     pub unpublished: i64,
 }
 
-pub async fn queue(db: &PgPool, fta_deadline: std::time::Duration, mls_deadline: std::time::Duration) -> Option<Queue> {
+pub async fn queue(
+    db: impl sqlx::PgExecutor<'_>,
+    fta_deadline: std::time::Duration,
+    mls_deadline: std::time::Duration,
+) -> Option<Queue> {
     #[allow(clippy::type_complexity)]
     let r: Result<(i64, i64, i64, f64, f64, f64, i64, i64, f64, i64, i64, i64, i64), _> = sqlx::query_as(
         "SELECT count(*),

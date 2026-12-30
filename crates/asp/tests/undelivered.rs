@@ -1087,7 +1087,7 @@ async fn a_report_that_corner_5_refused_is_not_taken_back() {
 }
 
 /// Corner 5 has as many reports in hand as it may, for minutes. The others stand in line: they do not keep the worker busy
-/// with nothing else, however many they are, and they go as soon as there is room.
+/// with nothing else, however many they are, and as soon as there is room the oldest goes first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_waits_for_a_busy_receiver_stands_in_line() {
     let w = need_db!(world_with("und_line", |c| c.cluster.peer_send_max_concurrent = 2).await);
@@ -1100,9 +1100,9 @@ async fn what_waits_for_a_busy_receiver_stands_in_line() {
     sqlx::query(before).execute(&w.env.st.db).await.unwrap();
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let worker = tokio::spawn(fiscenvo_asp::jobs::worker(w.env.st.clone(), stopped));
-    let until = async |what: &str, documents: &str| {
+    let until = async |what: &str, n: i64, documents: &str| {
         for _ in 0..150 {
-            if w.env.count(&format!("SELECT count(*) FROM documents WHERE {documents}")).await == 20 {
+            if w.env.count(&format!("SELECT count(*) FROM documents WHERE {documents}")).await == n {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1110,19 +1110,42 @@ async fn what_waits_for_a_busy_receiver_stands_in_line() {
         panic!("not all {what}");
     };
     // Their buyers' access point has two places too, and is quick.
-    until("sent", "state = 'sent' AND fta_state = 'pending'").await;
+    until("sent", 20, "state = 'sent' AND fta_state = 'pending'").await;
     let in_vain = || w.env.st.metrics.jobs_deferred.load(Relaxed);
     let before = in_vain();
     tokio::time::sleep(Duration::from_secs(2)).await;
     // For each of the two places at corner 5 four times a second.
     let asked = in_vain() - before;
     assert!((8..=20).contains(&asked), "{asked}");
-    let status = fiscenvo_asp::ops::cli(&w.env.st, "status", &["--json".into()], "operator").await;
-    assert_eq!(status.unwrap_err(), "", "they have waited for two days");
+    let status: Value = serde_json::from_str(&fiscenvo_asp::ops::status(&w.env.st, true).await.unwrap().0).unwrap();
+    let waiting = status["waiting"]["rows"].as_array().unwrap().iter().find(|row| row["what"] == "report").unwrap();
+    assert_eq!((&waiting["waiting"], &waiting["who"], &waiting["for_a_day"]), (&json!(20), &Value::Null, &json!(true)));
+    assert!(waiting["reason"].as_str().unwrap().contains("is busy with our other messages"), "{waiting}");
     let waiting = "SELECT count(*) FROM jobs WHERE kind = 'report' AND waits_for IS NULL AND last_error IS NULL AND attempts IN (3, 4)";
     assert_eq!(w.env.count(waiting).await, 20);
+    // As if each would ask by itself again in an hour. But whoever gives a place back calls the next one.
+    let soon =
+        "kind = 'report' AND done_at IS NULL AND (locked_until IS NOT NULL OR run_at < now() + interval '50 minutes')";
+    while w.env.count(&format!("SELECT count(*) FROM jobs WHERE {soon}")).await > 0 {
+        let later = format!("UPDATE jobs SET run_at = now() + interval '1 hour' WHERE locked_until IS NULL AND {soon}");
+        sqlx::query(sqlx::AssertSqlSafe(later)).execute(&w.env.st.db).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // (But for one that another worker has tried since, in vain: that one waits for its next attempt.)
+    let failed = "UPDATE jobs SET last_error = 'no answer', wake_from = now() + interval '3 minutes'
+                   WHERE id = (SELECT max(id) FROM jobs WHERE kind = 'report')";
+    sqlx::query(failed).execute(&w.env.st.db).await.unwrap();
     w.c5_busy(false).await;
-    until("reported", "state = 'sent' AND fta_state = 'accepted'").await;
+    let first = w.accepted(&document("AE", 21)).await;
+    until("reported", 20, "state = 'sent' AND fta_state = 'accepted'").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let waits = "SELECT count(*) FROM jobs WHERE kind = 'report' AND done_at IS NULL AND run_at > now() + interval '50 minutes'";
+    assert_eq!(w.env.count(waits).await, 1);
+    let out_of_turn = format!(
+        "SELECT count(*) FROM (SELECT tdd_sent_at < lag(tdd_sent_at) OVER (ORDER BY created_at) AS early
+                                 FROM documents WHERE id <> '{first}') d WHERE early"
+    );
+    assert_eq!(w.env.count(&out_of_turn).await, 0);
     stop.send(true).unwrap();
     worker.await.unwrap();
 }
@@ -2600,7 +2623,7 @@ async fn the_access_point_that_a_receiver_has_left_may_have_the_document() {
         assert_eq!(answered, [(&who, &json!("AP"), true)], "{then}: {shown:#}");
         // Nor has anybody signed for it whose receipt never came, although it is known to be there.
         let signed = "SELECT count(*) FROM documents WHERE id = $1::uuid AND receipt IS NOT NULL";
-        let signed: i64 = sqlx::query_scalar(signed).bind(&shown["id"].as_str()).fetch_one(&w.env.st.db).await.unwrap();
+        let signed: i64 = sqlx::query_scalar(signed).bind(shown["id"].as_str()).fetch_one(&w.env.st.db).await.unwrap();
         let its = shown["messages"].as_array().unwrap().iter().find(|m| m["message"] == "document").unwrap();
         assert_eq!(its["receipt"].is_string(), signed == 1, "{then}: {shown:#}");
     }
@@ -2840,7 +2863,8 @@ async fn during_an_upgrade_the_operator_can_mend_what_an_old_node_leaves() {
 async fn the_way_back_waits_for_what_an_older_worker_cannot_do_and_for_nothing_else() {
     let w = need_db!(world("und_way_back").await);
     let guide = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/DEPLOYMENT.md")).unwrap();
-    let sql: Vec<_> = guide.split("```sql\n").skip(1).map(|block| block.split("```").next().unwrap()).collect();
+    let back = guide.split("\n### Back to 2.1 or 2.0.1\n").nth(1).unwrap().split("\n## ").next().unwrap();
+    let sql: Vec<_> = back.split("```sql\n").skip(1).map(|block| block.split("```").next().unwrap()).collect();
     let [query, aside] = sql[..] else { panic!("{sql:?}") };
     let not_yet = async || -> std::collections::BTreeSet<String> {
         let ids = format!("SELECT kind || ' ' || document FROM ({}) q", query.trim_end().trim_end_matches(';'));

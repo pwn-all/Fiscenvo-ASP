@@ -1172,6 +1172,39 @@ fn mock_s3_config(endpoint: String, bucket: &str) -> fiscenvo_asp::config::S3Con
     }
 }
 
+/// A worker on a node that does not reach the object store (its network, or a CA that it does not know) fails at every document
+/// sooner than the others are done, and would get most of them. It leaves them alone until it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_that_does_not_reach_the_object_store_leaves_the_documents_to_others() {
+    use fiscenvo_asp::config::BlobStore;
+    let (store, _) = start_mock_s3().await;
+    let line = common::fault::Proxy::start(vec![common::fault::addr_of(&store)]).await;
+    let blobs = BlobStore::S3(mock_s3_config(store, "asp-rw-away"));
+    let env = need_db!(setup_with("rw_store_away", |c| c.cluster.blob_store = blobs).await);
+    let ((_, key), _) = env.seller_and_buyer().await;
+    let (_, d) = env.submit(&key, &invoice(1), None).await;
+    let mut cfg = (*env.st.cfg).clone();
+    cfg.cluster.blob_store = BlobStore::S3(mock_s3_config(line.url(), "asp-rw-away"));
+    let sick = fiscenvo_asp::AppState::with_pool(cfg, env.st.db.clone()).unwrap();
+    line.set(common::fault::Fault::Down);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(fiscenvo_asp::jobs::worker(sick, stopped));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let tried = "SELECT count(*) FROM jobs WHERE attempts > 0 OR last_error IS NOT NULL";
+    assert_eq!(env.count(tried).await, 0);
+    line.set(common::fault::Fault::None);
+    // (It looks every ten seconds.)
+    for _ in 0..200 {
+        if env.doc(&key, d["id"].as_str().unwrap()).await["state"] == "sent" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(env.doc(&key, d["id"].as_str().unwrap()).await["state"], "sent");
+    stop.send(true).unwrap();
+    worker.await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rw32_final_attempt_receipt_storage_failure_preserves_evidence_and_reporting() {
     let (s3_url, s3) = start_mock_s3().await;

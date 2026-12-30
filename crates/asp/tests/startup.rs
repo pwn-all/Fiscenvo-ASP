@@ -379,6 +379,10 @@ async fn the_operator_commands_manage_clients_keys_participants_and_report_previ
         let out = child.wait_with_output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.code() == Some(1) && err.contains(says), "{args:?}: {err}");
+        // (`2>&1 | head`: neither of both.)
+        let mut child = cmd(&env, args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        drop((child.stdout.take(), child.stderr.take()));
+        assert_eq!(child.wait().unwrap().code(), Some(1), "{args:?}");
     }
     // The same database, in production: nobody is taken on whose record is empty.
     let mut live = production(&f, &db);

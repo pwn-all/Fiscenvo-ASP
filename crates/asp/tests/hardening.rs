@@ -188,7 +188,17 @@ fn every_kubernetes_workload_meets_the_restricted_pod_security_standard() {
 fn pasted(block: &str, fails: &str) -> (bool, Vec<String>) {
     let programs = r#"
         call() { local it="$* ${ASP_IMAGE:-}"; echo "$it" >> calls; [ -z "$FAILS" ] || [[ "$it" != *"$FAILS"* ]]; }
-        for p in install systemd-run systemctl cp rm docker curl read; do eval "$p() { call $p \"\$@\"; }"; done
+        for p in install systemd-run systemctl cp rm curl read; do eval "$p() { call $p \"\$@\"; }"; done
+        # (Two workers; each container has an address.)
+        docker() {
+          case "$*" in
+            *' ps -aq prod-worker') echo prod-worker-1 prod-worker-2 ;;
+            *' ps -aq '*) echo "${*: -1}-1" ;;
+            inspect*) echo "ip-of-${*: -1} 10.0.0.9 " ;;
+            logs*) ;;
+            *) call docker "$@" ;;
+          esac
+        }
         sleep() { :; }
         # (The pods cannot be read at first, then there is an old one, then none.)
         pods() { call listing; echo >> asked; case $(($(wc -l < asked) % 3)) in 1) return 1 ;; 2) echo a Terminating ;; esac; }
@@ -223,7 +233,9 @@ fn each_block_of_an_upgrade_goes_in_its_order_and_ends_at_what_fails() {
     // The way back has its functions from the block before it.
     let ready = hosts.split("\ninstall ").next().unwrap();
     let rollout = kubernetes.split("\nhold ").next().unwrap();
-    let up = |services: &str| format!("docker compose --profile prod up -d --no-deps --wait {services} ghcr.io/");
+    let up = |services: &str| {
+        format!("docker compose --profile prod up -d --no-deps --wait --wait-timeout 120 {services} ghcr.io/")
+    };
     let up = ["prod-worker", "prod-ap prod-smp", "prod-api"].map(up);
     let up = up.each_ref().map(String::as_str);
     let resumed = ["asp-worker", "asp-ap deployment/asp-smp", "asp-api"].map(|d| format!("resume deployment/{d} "));
@@ -276,7 +288,23 @@ fn each_block_of_an_upgrade_goes_in_its_order_and_ends_at_what_fails() {
         ),
         (compose.to_string(), &["cp -r ", "run --rm prod-migrate ghcr.io/", up[0], up[1], up[2]]),
         // With the older files in their place, and the older image, no later command goes forward unasked.
-        (compose_back.to_string(), &["/docker-compose.yml ../fiscenvo-asp-", up[2], stops[0], up[1], stops[1], up[0]]),
+        // The older ones have no health check: each container is asked, both workers too.
+        (
+            compose_back.to_string(),
+            &[
+                "/docker-compose.yml ../fiscenvo-asp-",
+                up[2],
+                "ip-of-prod-api-1:9090/readyz",
+                stops[0],
+                up[1],
+                "ip-of-prod-ap-1:9090/readyz",
+                "ip-of-prod-smp-1:9090/readyz",
+                stops[1],
+                up[0],
+                "ip-of-prod-worker-1:9090/readyz",
+                "ip-of-prod-worker-2:9090/readyz",
+            ],
+        ),
         (
             kubernetes.to_string(),
             &[
@@ -327,7 +355,7 @@ fn each_block_of_an_upgrade_goes_in_its_order_and_ends_at_what_fails() {
             assert!(!went && after.is_none(), "{after:?} although {step} has failed: {calls:#?}");
         }
         // Compose runs `migrate` once more for a plain `up`, and up to 2.29.0 recreates everything that `--no-deps` has started.
-        let plain = calls.iter().find(|call| call.contains(" up ") && !call.contains(" --no-deps --wait prod-"));
+        let plain = calls.iter().find(|call| call.contains(" up ") && !call.contains(" --no-deps --wait "));
         assert_eq!(plain, None);
         if when(&calls, "kubectl apply ").is_some() {
             // Old pods still answer for a while: each service waits until a list of the pods has none any more.

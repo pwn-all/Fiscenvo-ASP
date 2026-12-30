@@ -370,7 +370,7 @@ async fn backfill(conn: &mut sqlx::PgConnection) -> Result<(), String> {
             "positive_mls_expected",
             "WITH batch AS (
                  SELECT id FROM documents
-                  WHERE positive_mls_expected
+                  WHERE direction = 'outbound' AND positive_mls_expected
                     AND (NOT (lower(receiver) LIKE '0235:%' OR receiver LIKE '0248:%' AND sender LIKE '0248:%') OR report_only)
                   LIMIT 5000
              )

@@ -855,9 +855,10 @@ state. Archive exports are a quota too (two per client), held for the whole expo
 Concurrency quotas — API requests per client (`CLIENT_MAX_CONCURRENT`), inbound AS4 messages per sending access
 point (`PEER_MAX_CONCURRENT`, counted only after the signature verified, so nobody can use up another's share),
 outbound messages per receiving access point (`PEER_SEND_MAX_CONCURRENT`) — are slot rows with an expiry: a replica
-that dies holding slots frees them when they expire. Jobs that find an access point's slots taken stand in line in their
-worker (`limits::Lines`): their next attempts are spread so that it asks for each slot some four times while a message there takes
-its time (within a second at most), however many wait. PostgreSQL is enough at the target rate (measured in
+that dies holding slots frees them when they expire. Jobs that find an access point's slots taken stand in line
+(`limits::Lines`): the slot that a worker gives back goes to the job that has waited longest there, as far as it knows them. For
+those of other workers they ask by themselves, spread so that each slot is asked for some four times while a message there takes its
+time, however many wait, and each job once a minute at least. PostgreSQL is enough at the target rate (measured in
 docs/BENCHMARK.md on PostgreSQL 18.7 with 32 concurrent tasks: 17 678 rate-limit decisions/s on a single hot key and
 24 404/s spread over 1 000 keys, 6 389 quota slot acquire-and-release cycles/s, and 272 batch job claims/s = 4 352
 jobs/s from a single claimer — 20× to 231× headroom on rate/quota operations and ~5× single-claimer headroom on jobs

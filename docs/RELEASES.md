@@ -182,10 +182,13 @@ Mended:
 - With one process for everything, documents and status messages between two of its own clients no longer fail during a restart, to be
   repeated minutes later. And a client that fetches its archive then holds it up for 15 s at most, not for a minute.
 - When an access point, or corner 5, is slow and has as many of our messages in hand as it may (`PEER_SEND_MAX_CONCURRENT`), the others
-  stand in line. A thousand waiting reports kept a worker busy with nothing else, and an autoscaler starting more of them.
+  stand in line, and the oldest goes first. It was chance who came next, so that a report could miss its time while younger ones went; and a
+  thousand that waited kept a worker busy with nothing else, and an autoscaler starting more of them. `status` shows them after ten minutes.
 - A host that is shut down stops the service before its database: the units name PostgreSQL's.
 - A worker that is stopped while it waits for a lock hands back in time what it has in hand, and begins nothing that it is given at that
   moment.
+- A worker that does not reach the object store, while others do, leaves the documents to them. It failed sooner than they were done, and
+  so got most of them, each to be tried again later.
 - After the connection to MyInvois was ended, a client's cancellation was queued for it all the same, and with that no service started
   any more. It is refused now, with the reason.
 - A container that is stopped, or replaced, while its service is still starting ends in seconds; it was killed after a minute and a half.

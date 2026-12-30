@@ -219,6 +219,11 @@ impl Bucket {
         Ok(true)
     }
 
+    /// Why nothing at all comes back from the store. (One that refuses what it is asked is there.)
+    pub async fn unreachable(&self) -> Option<String> {
+        self.call(reqwest::Method::HEAD, "", vec![]).await.err().map(|e| e.to_string())
+    }
+
     /// The bucket exists and our credentials work (readiness).
     pub async fn ready(&self) -> Result<(), S3Error> {
         let res = self.call(reqwest::Method::HEAD, "", vec![]).await?;
