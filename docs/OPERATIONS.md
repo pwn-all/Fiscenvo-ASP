@@ -647,6 +647,9 @@ not watch it.
 
 ### On hosts
 
+These blocks want the new pair in the current directory, as `ap-new.pem` and `ap-new.key`, and a copy of the present one as `ap-old.pem`
+and `ap-old.key`; the SMP's new one is `smp-new.*`.
+
 **One process for everything,** as root. The access point's certificate is one step here, step 2 with both pairs:
 
 ```sh
