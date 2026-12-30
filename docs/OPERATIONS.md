@@ -133,7 +133,7 @@ this document says `fiscenvo-asp`: `asp status`. Each passes `OPERATOR` on. (Not
   ```
 
   Ctrl-C takes back only a command that has not begun. One that runs goes on for up to 30 s, and `asp` waits for that: what it has
-  changed is in the audit log.
+  changed is in [the audit log](#read-the-log), and of a step that only begins there see what has become before you repeat it.
 
   What it prints is in the pod's log, and so wherever you collect logs. `key-create`, `partner-key-create` and `keygen` print a key,
   which does not belong there; and of more than 10 MiB `kubectl logs` has
@@ -1042,6 +1042,9 @@ the UAE's requirements 2025.06.10 (annexure, 1 to 4), Oman's (annex A), and the 
 such a message.
 
 * **Two clocks.** An AS4 timestamp is taken from the clock of the access point that sent the message. Keep yours right with NTP.
+* **When a receipt was late.** How long it took is measured, and that decides. `from` and `to` are reckoned from the moment at which the
+  document was stored: both may be early by as long as the database took, and where a repeat waited for its receipt they are those of
+  the first message.
 * **Not measured:** your own availability (99.5 % of a month, where 10 s without an answer are an outage; Service Level Requirements
   1.0.1, 3 and 4). A service does not notice its own absence: have the access point and the SMP asked from outside, every few seconds.
   An answer counts from when it is stored here, a moment after it came. The report names this, and what else it cannot know, at its

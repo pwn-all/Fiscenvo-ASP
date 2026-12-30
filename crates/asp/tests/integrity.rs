@@ -838,16 +838,10 @@ async fn stopping_a_leader_on_a_later_tick_keeps_already_completed_singleton_run
     .execute(&env.st.db)
     .await
     .unwrap();
-    env.until("next tick entered begin_run", async || {
-        let active: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE '%INSERT INTO singleton_runs%' AND pid <> pg_backend_pid()",
-        )
-        .fetch_one(&env.st.db)
-        .await
-        .unwrap();
-        active > 0
-    })
-    .await;
+    // (In the table of this test: the one before it holds the same statement up.)
+    let entered = "SELECT count(*) FROM pg_stat_activity a JOIN pg_locks l USING (pid)
+                    WHERE l.relation = 'singleton_runs'::regclass AND a.state = 'active' AND a.query LIKE '%INSERT INTO singleton_runs%'";
+    env.until("next tick entered begin_run", async || env.count(entered).await > 0).await;
     let _ = stop.send(true);
     tokio::time::timeout(Duration::from_secs(5), leader).await.expect("leader stopped promptly").unwrap();
     sqlx::raw_sql("DROP TRIGGER stall_insert ON singleton_runs; DROP FUNCTION stall_insert();")

@@ -931,8 +931,11 @@ async fn a_migration_that_finds_its_table_in_use_says_so_and_goes_through_later(
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     fiscenvo_asp::migrate(&db, Some(57)).await.unwrap();
     let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
-    let mut backup = options.application_name("pg_dump").connect().await.unwrap();
+    let mut backup = options.clone().application_name("pg_dump").connect().await.unwrap();
     sqlx::raw_sql("BEGIN; LOCK TABLE documents IN ACCESS SHARE MODE").execute(&mut backup).await.unwrap();
+    let mut untimed = options.application_name("a report").connect().await.unwrap();
+    let hold = "SET track_activities = off; BEGIN; LOCK TABLE documents IN ACCESS SHARE MODE";
+    sqlx::raw_sql(hold).execute(&mut untimed).await.unwrap();
     // (Somebody who came while the migration was waiting is not named.)
     let old = "SELECT clock_timestamp() > now() + interval '2 seconds'";
     while !sqlx::query_scalar::<_, bool>(old).fetch_one(&mut backup).await.unwrap() {
@@ -945,13 +948,14 @@ async fn a_migration_that_finds_its_table_in_use_says_so_and_goes_through_later(
     let pool = sqlx::PgPool::connect(&url).await.unwrap();
     let e = fiscenvo_asp::migrate(&pool, None).await.unwrap_err();
     for says in [
-        "migrations: migration 58 needs a table that somebody else is using, as a rule a backup or a long report (at this moment: pg_dump since 20",
+        "migrations: migration 58 needs a table that somebody else is using, as a rule a backup or a long report (at this moment: a report, pg_dump since 20",
         "Z). What came before it is done, this step has changed nothing, and the services that run go on: run `fiscenvo-asp migrate` again once that is over",
     ] {
         assert!(e.contains(says), "{says:?}: {e}");
     }
     assert_eq!(applied().await, before);
     sqlx::raw_sql("COMMIT").execute(&mut backup).await.unwrap();
+    sqlx::raw_sql("COMMIT").execute(&mut untimed).await.unwrap();
     let later = fiscenvo_asp::MIGRATOR.iter().filter(|m| m.version > 57).count();
     assert_eq!(fiscenvo_asp::migrate(&pool, None).await, Ok(later));
     assert_eq!(fiscenvo_asp::migrate(&pool, None).await, Ok(0));

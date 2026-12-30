@@ -321,7 +321,8 @@ pub async fn migrate_with(
 
 /// Why `what` has failed. A table that somebody else uses is waited for no longer than 5 s (`lock_timeout`), as every
 /// request that comes after us waits behind us: then in words for an operator, with who has our tables at this moment
-/// and had them before (a session of another role does not show since when; one of ours without a time has just let go).
+/// and had them before (one of another role, or with `track_activities` off, does not show since when; one that is idle
+/// has just let go).
 async fn not_applied(conn: &mut sqlx::PgConnection, what: &str, e: sqlx::Error) -> String {
     if !matches!(&e, sqlx::Error::Database(d) if d.code().as_deref() == Some("55P03")) {
         return format!("{what}: {e}");
@@ -334,7 +335,7 @@ async fn not_applied(conn: &mut sqlx::PgConnection, what: &str, e: sqlx::Error) 
            JOIN pg_stat_activity a ON a.pid = l.pid AND a.datname = current_database()
           WHERE l.granted AND a.pid <> pg_backend_pid()
             AND (a.xact_start < now() - interval '6 seconds'
-                 OR a.xact_start IS NULL AND a.usename IS DISTINCT FROM current_user)",
+                 OR a.xact_start IS NULL AND a.state IS DISTINCT FROM 'idle')",
     )
     .fetch_one(conn)
     .await
