@@ -617,6 +617,16 @@ impl Env {
         n.0
     }
 
+    /// How many statements wait for a lock of the server process `pid`, or for one of those that do (the second waiter of a
+    /// row waits for the first). Not a test beside this one that builds an index: that waits for every transaction there is.
+    pub async fn waiting_for(&self, pid: i32) -> i64 {
+        let waiting = "WITH RECURSIVE l AS (SELECT pid FROM pg_locks WHERE NOT granted AND locktype <> 'virtualxid'),
+                                      w AS (SELECT pid FROM l WHERE $1 = ANY (pg_blocking_pids(pid))
+                                            UNION SELECT l.pid FROM l JOIN w ON w.pid = ANY (pg_blocking_pids(l.pid)))
+                       SELECT count(*) FROM w";
+        sqlx::query_scalar(waiting).bind(pid).fetch_one(&self.st.db).await.unwrap()
+    }
+
     /// Sends an SBD to our AS4 endpoint as the access point `from`; returns the HTTP status and body.
     pub async fn as4_send(&self, from: &Credentials, h: &Header, payload: &str, message_id: &str) -> (u16, String) {
         let sbd = sbdh::wrap(h, payload);

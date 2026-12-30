@@ -854,8 +854,7 @@ async fn a_status_message_that_was_ended_does_not_go_out_any_more() {
     let st = w.env.st.clone();
     let sending =
         tokio::spawn(async move { ops::cli(&st, "mls-send", &["POP000333".into(), "--json".into()], "Ann").await });
-    let waits = format!("SELECT count(*) FROM pg_stat_activity WHERE {pid} = ANY (pg_blocking_pids(pid))");
-    while w.env.count(&waits).await == 0 {
+    while w.env.waiting_for(pid).await == 0 {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     ask(&w.env, "mls-end", &[&second, "they do not want it"]).await;
@@ -1188,8 +1187,7 @@ async fn a_monthly_report_that_openpeppol_has_refused_goes_again_when_it_is_sett
     let job = "SELECT pg_backend_pid() FROM jobs WHERE kind = 'peppol_report' AND done_at IS NULL FOR UPDATE";
     let pid: i32 = sqlx::query_scalar(job).fetch_one(&mut *worker).await.unwrap();
     let recorded = async {
-        let waits = format!("SELECT count(*) FROM pg_stat_activity WHERE {pid} = ANY (pg_blocking_pids(pid))");
-        while w.env.count(&waits).await == 0 {
+        while w.env.waiting_for(pid).await == 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let report = "SELECT 1 FROM peppol_reports WHERE sent_at IS NULL FOR UPDATE NOWAIT";

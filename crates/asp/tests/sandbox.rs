@@ -586,19 +586,7 @@ async fn concurrent_sandbox_retries_with_one_idempotency_key_return_200_even_at_
     let body = invoice(2);
     let calls = (0..4).map(|_| env.submit(&key, &body, Some("race-last-slot")));
     let release = async {
-        env.until("four requests waiting on the client row", async || {
-            let waiting: i64 = sqlx::query_scalar(
-                "WITH RECURSIVE w(pid) AS (SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))
-                   UNION SELECT a.pid FROM pg_stat_activity a JOIN w ON w.pid = ANY(pg_blocking_pids(a.pid)))
-                 SELECT count(*) FROM w",
-            )
-            .bind(pid)
-            .fetch_one(&env.st.db)
-            .await
-            .unwrap();
-            waiting >= 4
-        })
-        .await;
+        env.until("four requests waiting on the client row", async || env.waiting_for(pid).await >= 4).await;
         blocker.commit().await.unwrap();
     };
     let (answers, ()) = tokio::join!(futures_util::future::join_all(calls), release);
@@ -624,19 +612,7 @@ async fn concurrent_sandbox_retries_with_one_idempotency_key_return_200_even_at_
     let body2 = invoice(3);
     let calls2 = (0..4).map(|_| env2.submit(&key2, &body2, Some("race-below-quota")));
     let release2 = async {
-        env2.until("four requests waiting on the client row", async || {
-            let waiting: i64 = sqlx::query_scalar(
-                "WITH RECURSIVE w(pid) AS (SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))
-                   UNION SELECT a.pid FROM pg_stat_activity a JOIN w ON w.pid = ANY(pg_blocking_pids(a.pid)))
-                 SELECT count(*) FROM w",
-            )
-            .bind(pid2)
-            .fetch_one(&env2.st.db)
-            .await
-            .unwrap();
-            waiting >= 4
-        })
-        .await;
+        env2.until("four requests waiting on the client row", async || env2.waiting_for(pid2).await >= 4).await;
         blocker2.commit().await.unwrap();
     };
     let (answers2, ()) = tokio::join!(futures_util::future::join_all(calls2), release2);

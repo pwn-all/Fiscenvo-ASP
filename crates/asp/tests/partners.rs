@@ -672,19 +672,7 @@ async fn holding(env: &Env, sql: &str, id: Uuid) -> (sqlx::Transaction<'static, 
 
 /// Until `n` statements wait for a lock that `pid` holds (the second waiter of a row waits for the first).
 async fn blocked_by(env: &Env, pid: i32, n: i64) {
-    env.until("requests waiting on the lock", async || {
-        let waiting: i64 = sqlx::query_scalar(
-            "WITH RECURSIVE w(pid) AS (SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))
-               UNION SELECT a.pid FROM pg_stat_activity a JOIN w ON w.pid = ANY(pg_blocking_pids(a.pid)))
-             SELECT count(*) FROM w",
-        )
-        .bind(pid)
-        .fetch_one(&env.st.db)
-        .await
-        .unwrap();
-        waiting >= n
-    })
-    .await;
+    env.until("requests waiting on the lock", async || env.waiting_for(pid).await >= n).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

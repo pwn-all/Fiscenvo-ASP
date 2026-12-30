@@ -106,9 +106,8 @@ async fn sql(env: &Env, sql: &str) {
 
 /// Until a statement waits for a lock of the database connection `holder`.
 async fn until_blocked_by(env: &Env, holder: i32) {
-    let waits = format!("SELECT count(*) FROM pg_stat_activity WHERE {holder} = ANY (pg_blocking_pids(pid))");
     let waiting = async {
-        while env.count(&waits).await == 0 {
+        while env.waiting_for(holder).await == 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
