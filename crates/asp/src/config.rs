@@ -873,8 +873,8 @@ fn active<'a>(
     })
 }
 
-/// The most of anything a semaphore counts (connections, requests, bytes, jobs).
-const MAX_PERMITS: usize = tokio::sync::Semaphore::MAX_PERMITS;
+/// The most of anything a semaphore counts (connections, requests, jobs, and bytes, of which there is one more: [`crate::limit`]).
+const MAX_PERMITS: usize = tokio::sync::Semaphore::MAX_PERMITS - 1;
 
 /// A duration setting in seconds, at most a year: a longer one is a mistake, and overflows the clock arithmetic.
 fn secs(env: &Env<'_>, name: &str, default: u64) -> Result<Duration, ConfigError> {
