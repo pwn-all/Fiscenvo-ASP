@@ -410,15 +410,12 @@ async fn a_job_is_handed_back_although_the_connection_breaks_in_that_moment() {
         need_db!(setup_faulty("svc_drain_breaks", |c| c.cluster.shutdown_drain = Duration::from_millis(500)).await);
     let ((_, key), _) = env.seller_and_buyer().await;
     post_invoice(&env.api, &key, 1).await;
-    f.peer.set(fault::Fault::Hang);
+    f.peer.set(fault::Fault::StallAt(b"POST ".to_vec()));
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let worker = tokio::spawn(fiscenvo_asp::jobs::worker(env.st.clone(), stopped));
     let count = async |sql: &'static str| sqlx::query_scalar::<_, i64>(sql).fetch_one(&f.direct).await.unwrap();
-    while count("SELECT count(*) FROM jobs WHERE kind = 'send' AND attempts = 1 AND locked_until > now()").await == 0 {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    f.peer.stalled().await;
     f.db.set(fault::Fault::Down);
-    f.db.cut();
     stop.send(true).unwrap();
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert!(!worker.is_finished(), "it tries again");

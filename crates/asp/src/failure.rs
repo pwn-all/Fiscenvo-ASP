@@ -277,8 +277,9 @@ impl Row {
         let failure = failure.unwrap_or_else(|| self.unrecorded());
         // (Nobody here takes it to MyInvois or IRAS any more: `pipeline::retry_in`.)
         let uncleared = matches!(self.clearance.as_deref(), Some("queued" | "submitted")) && st.cfg.myinvois.is_none();
-        let unreported =
-            failure.code == Code::ReportNotDelivered && self.reporter().starts_with("0195:") && st.cfg.iras.is_none();
+        let unreported = self.reporter().starts_with("0195:")
+            && ["pending", "failed"].contains(&self.fta_state.as_str())
+            && st.cfg.iras.is_none();
         let repair = self.repair(failure.code).map(|who| if uncleared || unreported { "operator" } else { who });
         Some((failure, repair))
     }

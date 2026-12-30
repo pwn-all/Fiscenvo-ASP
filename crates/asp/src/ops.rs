@@ -1161,7 +1161,8 @@ async fn given_up_since(st: &AppState, since: OffsetDateTime, of: Option<&str>) 
         ", ",
         settled!(),
         ", CASE WHEN j.kind = 'clear' AND $3 THEN 'MyInvois is not connected here any more'
-                WHEN j.kind = 'iras' AND $4 THEN 'IRAS is not connected here any more'
+                WHEN $4 AND (j.kind = 'iras' OR j.kind = 'send' AND starts_with(d.sender, '0195:') AND d.fta_state = 'pending')
+                  THEN 'IRAS is not connected here any more'
                 WHEN j.kind = 'send' AND d.undelivered AND d.mls_rejected AND (
                                SELECT bool_and(a.mls_code = 'RE') FROM tdd_attempts a
                                 WHERE a.document_id = d.id AND a.report_no = d.tdd_report_no AND a.kind <> 'W')

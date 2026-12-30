@@ -367,8 +367,10 @@ async fn partial_post(addr: &str, path: &str, length: usize, send: usize) -> tok
     use tokio::io::AsyncWriteExt;
     let host = addr.trim_start_matches("http://").split('/').next().unwrap();
     let mut s = tokio::net::TcpStream::connect(host).await.unwrap();
-    let head =
-        format!("POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/xml\r\nContent-Length: {length}\r\n\r\n");
+    // (An `Expect` that asks for nothing, as some proxies pass it on.)
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: x\r\nExpect:\r\nContent-Type: application/xml\r\nContent-Length: {length}\r\n\r\n"
+    );
     s.write_all(head.as_bytes()).await.unwrap();
     s.write_all(&vec![b'x'; send]).await.unwrap();
     s

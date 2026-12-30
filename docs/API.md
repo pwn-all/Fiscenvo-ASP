@@ -167,7 +167,7 @@ document fail and be sent again. It keeps `state` `validated`, and as long as it
 
 You need do nothing: it is tried for three days, sooner than `next_attempt_at` once the receiver answers something else, and then it
 is `sent` like any other. (A sale to a Slovak buyer who is not on Peppol may be the exception: when an event says that it was only
-[reported](#oman-and-slovakia-reports-and-corrections), you give it to the buyer another way.) Tell the buyer, or his provider,
+[reported](#oman-and-slovakia-reports-and-corrections), you give it to the buyer another way.) Tell the buyer, or their provider,
 when it is urgent, or give it up as below. `The receiver's access point POP000123 takes no message of this size` is for their provider to
 mend, who raises its limit: then the document arrives, or does so once you [send it again](#sending-it-again). Issue another one with
 smaller attachments only where you can [cancel](#a-document-that-does-not-arrive) this one, and have done so. Elsewhere the buyer may
@@ -333,7 +333,7 @@ an access point alone and is not submitted here.
 | | Oman (`0248:`, PINT OM) | Slovakia (`0245:`, BIS Billing 3.0) |
 | --- | --- | --- |
 | Reported | every document issued, and every accepted one received from an Omani sender | what a seller with a VAT identifier issues to a Slovak buyer; nothing for the receiver |
-| Buyer not on Peppol | the substitute identifiers of the authority (`REPORT_ONLY_ENDPOINTS`) as the buyer's endpoint | his own identifier: the report goes out at once; when the network has said three times in a row, 20 minutes apart, that he is not there, the document is only reported, and an event says that he has to get it another way |
+| Buyer not on Peppol | the substitute identifiers of the authority (`REPORT_ONLY_ENDPOINTS`) as the buyer's endpoint | their own identifier: the report goes out at once; when the network has said three times in a row, 20 minutes apart, that he is not there, the document is only reported, and an event says that he has to get it another way |
 | The receiver's access point refuses it (`state` `failed`) | the report is withdrawn, as soon as the authority has answered it or `MLS_DEADLINE_MINUTES` are over; one never sent is not (`not_required`) | the report stands until the document is corrected or cancelled |
 | Correction | submit it again under the same number once `fta_state` is `withdrawn` or `not_required` (`409` before) | submit it again under the same number: its report replaces the refused one's (`409` until the authority has that one and has answered it, or the same time is over) |
 | Its receiver cannot be reached for three days (`state` `failed`) | the report is withdrawn in the same way | the report stands until the document is [sent again](#sending-it-again), corrected or cancelled |
@@ -500,9 +500,10 @@ repeats, and `GET /v1/documents/{id}` for the current state.
 UBL, the Tax Data Document, both receipts (base64), every event and where it went before: your own copy of the archive
 the service keeps for at least `RETENTION_YEARS`. A range is at most 366 days. A transfer that fails, for example because the
 service is restarted, has not brought all of it: export again. To be sure of a whole one (not every web server in front passes a break
-on), count: once a range is over, its export has as many lines as the four figures under `total` in `GET /v1/usage` (`documents:read`) for
-the same range add up to, before the export and after it. (Where the two differ, a document that is not kept any longer went in between,
-a refused submission after 30 days: do both again.) `GET /v1/usage` counts documents sent, refused and received per day, week or month.
+on), count: an hour after a range is over its export has as many lines as the four figures under `total` in `GET /v1/usage` (`documents:read`) for
+the same range add up to, before the export and after it. (Where the two differ, a document went in between that is not kept any longer,
+as a refused submission after 30 days, or one was late: do both again.) `GET /v1/usage` counts documents sent, refused and received per
+day, week or month.
 
 ## Errors and limits
 

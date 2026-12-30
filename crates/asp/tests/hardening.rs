@@ -195,8 +195,10 @@ fn pasted(block: &str, fails: &str) -> (bool, Vec<String>) {
             *' ps -aq prod-worker') echo prod-worker-1 prod-worker-2 ;;
             *' ps -aq '*) echo "${*: -1}-1" ;;
             *' ps -a --format '*) call docker "$@" || return
-              for s; do case $s in prod-*) echo "$s-1 healthy" ;; esac; done
-              [ "$FAILS" != starting ] || echo prod-worker-2 starting ;;
+              for s; do case $s in
+                prod-worker) echo prod-worker-1 healthy; echo "prod-worker-2 $([ "$FAILS" = starting ] && echo starting || echo healthy)" ;;
+                prod-*) echo "$s-1 healthy" ;;
+              esac; done ;;
             inspect*) echo "ip-of-${*: -1} 10.0.0.9 " ;;
             logs*) ;;
             *) call docker "$@" ;;

@@ -331,11 +331,11 @@ k rollout restart deployment/asp-api && finished asp-api
 participant outside the sandbox, or while a `report` or `report_withdraw` job of a sandbox account is open; nor `pint-om`, or
 `bis-billing-3` with `SK_C5_PARTICIPANT`, once there was an Omani or a Slovak participant):
 
-1. For those whose sales go to MyInvois or IRAS: their clients stop first, submitting, sending again and cancelling, as what is taken
-   from an `exempt` participant goes to the buyer alone. (What they have asked for before is through after `REQUEST_TIMEOUT_SECS`.) What
-   this query shows then is still on its way there, a cancellation too, or has failed, and neither of the two hears of it after this
-   step. Wait, send again what can be sent, and ask its client about the rest. Repeat it right before `participant-tax-id <id> exempt`:
-   what was sent again may have failed again.
+1. For those whose sales go to MyInvois or IRAS: their clients and partners stop first, as what is taken from an `exempt` participant goes
+   to the buyer alone: submitting, sending again, cancelling, and claiming participants. Let them say so once the last of their requests
+   has its answer, an upload too, and begin again after step 2. What this query shows then is still on its way there, a cancellation too,
+   or has failed, and neither of the two hears of it after this step. Wait, send again what can be sent, and ask its client about the
+   rest. Repeat it right before `participant-tax-id <id> exempt`: what was sent again may have failed again.
 
    ```sql
    SELECT d.id, d.number, d.sender, d.state, d.fta_state, d.created_at
@@ -375,14 +375,14 @@ kubectl apply -k overlay && k rollout restart deployment/asp-api && finished asp
 Step 4, after what step 3 waits for:
 
 ```sh
-k set env deployment/asp-smp PEPPOL_SPECIFICATIONS- IRAS_REPORTING- MYINVOIS_CLIENT_ID- && finished asp-smp
+off="PEPPOL_SPECIFICATIONS- IRAS_REPORTING- MYINVOIS_CLIENT_ID- MYINVOIS_CERT_PATH- MYINVOIS_KEY_PATH-"      # all that you have set above
+k set env deployment/asp-smp $off && finished asp-smp
 ```
 
 Step 5, after what step 4 waits for, and without what the overlay has given `asp-worker` for MyInvois or IRAS:
 
 ```sh
-hold asp-worker && kubectl apply -k overlay &&
-k set env deployment/asp-ap deployment/asp-worker PEPPOL_SPECIFICATIONS- IRAS_REPORTING- MYINVOIS_CLIENT_ID- &&
+hold asp-worker && kubectl apply -k overlay && k set env deployment/asp-ap deployment/asp-worker $off &&       # `off` as in step 4
 k rollout resume deployment/asp-worker && finished asp-ap asp-worker
 ```
 

@@ -1122,6 +1122,13 @@ async fn what_waits_for_a_busy_receiver_stands_in_line() {
     }
     let in_vain = || w.env.st.metrics.jobs_deferred.load(Relaxed);
     let (before, since) = (in_vain(), std::time::Instant::now());
+    for waited in 0.. {
+        if in_vain() > before {
+            break;
+        }
+        assert!(waited < 300, "nobody in line asks any more");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     tokio::time::sleep(Duration::from_secs(2)).await;
     // For each of the two places at corner 5 four times a second, however many they are.
     let (asked, seconds) = (in_vain() - before, since.elapsed().as_secs_f64());

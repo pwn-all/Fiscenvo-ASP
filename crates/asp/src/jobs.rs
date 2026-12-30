@@ -576,27 +576,35 @@ async fn hand_back_all(st: &AppState, held: &Held, jobs: Vec<(i64, Uuid)>) {
 
 /// Looks every ten seconds whether this worker reaches the object store: until it has, and as long as it does not, it takes no
 /// job that needs a document ([`job_kinds`]). It would fail sooner than the others are done, take more than its share, and have
-/// all that tried again later. (Beside the jobs, with the patience that they have: a store that takes its time is there.)
+/// all that tried again later. (Beside the jobs, with the patience that they have: a store that takes its time is there, and only
+/// while it says nothing the next documents wait.)
 async fn watch_store(st: AppState) {
     let crate::blob::Blobs::S3(store) = &st.blobs else { return };
-    let mut away = None;
+    let mut told = false;
     loop {
-        let why = store.unreachable().await;
-        st.metrics.store_away.store(why.is_some(), Ordering::Relaxed);
+        let look = store.unreachable();
+        tokio::pin!(look);
+        let why = match tokio::time::timeout(Duration::from_secs(4), &mut look).await {
+            Ok(why) => why,
+            Err(_) => {
+                st.metrics.store_away.store(true, Ordering::Relaxed);
+                look.await
+            }
+        };
         match &why {
-            Some(why) if away != Some(true) => {
+            Some(why) if !told => {
                 tracing::warn!(
                     error = why,
                     "the object store cannot be reached from here: this worker takes no documents until it can"
                 );
             }
-            None if away == Some(true) => tracing::info!("the object store can be reached again"),
+            None if told => tracing::info!("the object store can be reached again"),
             _ => {}
         }
-        if why.is_none() && away != Some(false) {
+        told = why.is_some();
+        if st.metrics.store_away.swap(told, Ordering::Relaxed) && !told {
             st.wake.notify_one();
         }
-        away = Some(why.is_some());
         tokio::time::sleep(Duration::from_secs(10)).await;
     }
 }
@@ -615,7 +623,7 @@ async fn hand_back(st: &AppState, id: i64, lease: Uuid, begun: bool) -> bool {
     .bind(lease)
     .bind(begun)
     .execute(&st.db);
-    let back = answered(Duration::from_secs(4), back).await;
+    let back = answered(Duration::from_millis(1500), back).await;
     if back.as_ref().is_ok_and(|back| back.rows_affected() == 1) {
         crate::metrics::inc(&st.metrics.leases_released);
         tracing::info!(job = id, "job handed back at shutdown");
@@ -691,7 +699,8 @@ pub async fn worker(st: AppState, mut stop: tokio::sync::watch::Receiver<bool>) 
                                 return hand_back_all(&st, &held, vec![taken]).await;
                             }
                             held.lock().expect("lease set").insert(taken, true);
-                            if run_one(&st, job).await {
+                            // (While this worker runs, one whose result could not be written down waits for the end of its lease.)
+                            if run_one(&st, job).await || !*stopped.borrow() {
                                 held.lock().expect("lease set").remove(&taken);
                             }
                             drop(permit);
@@ -716,14 +725,14 @@ pub async fn worker(st: AppState, mut stop: tokio::sync::watch::Receiver<bool>) 
         running.abort_all();
         while running.join_next().await.is_some() {}
     }
-    // (The process has 5 s for this: time for another go when a connection breaks.)
+    // (The process has 5 s for this: time for three goes, as a connection may break or say nothing.)
     let since = Instant::now();
     loop {
         let left: Vec<_> = held.lock().expect("lease set").keys().copied().collect();
         if left.is_empty() {
             return;
         }
-        if since.elapsed() > Duration::from_secs(4) {
+        if since.elapsed() > Duration::from_secs(3) {
             return tracing::warn!(
                 jobs = left.len(),
                 "not handed back: others take them over once their leases are over"

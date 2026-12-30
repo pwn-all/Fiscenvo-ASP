@@ -1186,8 +1186,9 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
 
   After an outage take all of them together, as far back as finished jobs are kept (`RETENTION_OPERATIONAL_DAYS`). **Ask first**
   whether a client has invoiced one of these sales anew, under another number: the buyer would get both. (In the UAE, Oman and
-  Slovakia, and for 72 hours in Malaysia, he cancels the first one, which is left out then. Elsewhere he cannot, and should not have.) If
-  one has, send the others one by one, `document-retry <document-id>`, instead of this:
+  Slovakia the client cancels the first one, and in Malaysia what MyInvois has validated in the last 72 hours; once it is cancelled it
+  is left out. Elsewhere that is not possible, and the sale should not have been invoiced anew.) If one has, send the others one by one,
+  `document-retry <document-id>`, instead of this:
 
   ```sh
   fiscenvo-asp document-retry --failed-since 2026-12-27         # only counts them, by whom they were for and why
