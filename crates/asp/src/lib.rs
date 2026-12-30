@@ -149,11 +149,12 @@ async fn open(url: &str, options: sqlx::postgres::PgPoolOptions) -> Result<PgPoo
     use std::str::FromStr;
     let opts = sqlx::postgres::PgConnectOptions::from_str(url).map_err(|e| format!("database URL: {e}"))?;
     let e = match options.connect_with(opts.clone()).await {
+        Ok(pool) => return Ok(pool),
         // The pool has asked again and again until its time was over, and does not say what it heard.
         Err(late @ sqlx::Error::PoolTimedOut) => {
             answered(PING, <sqlx::PgConnection as sqlx::Connection>::connect_with(&opts)).await.err().unwrap_or(late)
         }
-        connected => return connected.map_err(|e| format!("database: {e}")),
+        Err(e) => e,
     };
     Err(format!("database {}:{}: {e}", opts.get_host(), opts.get_port()))
 }
@@ -1002,8 +1003,10 @@ async fn ready(st: &AppState, asked: &mut &'static str) -> Result<(), &'static s
         Ok(false) => return Err("the database takes no writes"),
         Err(_) => return Err(*asked),
     }
-    *asked = "read replica unavailable";
-    sqlx::query("SELECT 1").execute(&st.read_db).await.map_err(|_| *asked)?;
+    if !Arc::ptr_eq(&st.read_db.connect_options(), &st.db.connect_options()) {
+        *asked = "read replica unavailable";
+        sqlx::query("SELECT 1").execute(&st.read_db).await.map_err(|_| *asked)?;
+    }
     *asked = "object store unavailable";
     if st.service != Service::Smp {
         // (One that never answers is named, too.)

@@ -2,7 +2,7 @@
 Description=Fiscenvo ASP client API (/v1)
 Documentation=https://github.com/pwn-all/Fiscenvo-ASP/blob/main/docs/INSTALL.md
 # (The database, where it runs on this host: switched off, the host then stops it after this service, which still has to write.)
-After=network-online.target postgresql.service postgresql-16.service postgresql-17.service postgresql-18.service
+After=network-online.target postgresql.service postgresql-16.service postgresql-17.service postgresql-18.service pgbouncer.service
 Wants=network-online.target
 
 [Service]

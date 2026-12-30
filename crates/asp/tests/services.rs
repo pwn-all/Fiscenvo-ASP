@@ -311,6 +311,53 @@ async fn a_worker_that_waits_for_the_database_when_it_has_to_stop_still_hands_it
     assert_eq!(env.count(handed_back).await, 1);
 }
 
+/// The same with a claim that waits for a lock (here somebody has `clients`) for longer than the running jobs have: they are
+/// handed back all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_whose_next_claim_waits_for_a_lock_hands_its_jobs_back_in_time() {
+    let env = need_db!(setup("svc_drain_claim").await);
+    let ((_, key), _) = env.seller_and_buyer().await;
+    let (mut cfg, line) = held_line(&env, fault::addr_of(&env.as4)).await;
+    cfg.ops_addr = free_addr();
+    cfg.cluster.shutdown_drain = Duration::from_secs(3);
+    let (stop, task) = started(&env, Service::Worker, cfg).await;
+    post_invoice(&env.api, &key, 1).await;
+    line.stalled().await;
+    let mut lock = env.st.db.begin().await.unwrap();
+    sqlx::query("LOCK TABLE clients IN ACCESS EXCLUSIVE MODE").execute(&mut *lock).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(20), task).await.unwrap().unwrap().unwrap();
+    lock.rollback().await.unwrap();
+    let handed_back =
+        "SELECT count(*) FROM jobs WHERE kind = 'send' AND attempts = 0 AND locked_until IS NULL AND done_at IS NULL";
+    assert_eq!(env.count(handed_back).await, 1);
+}
+
+/// What it claims in the moment of the signal it does not begin: that would take as long as a receiver takes, and may be for this
+/// very process, which closes its doors.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_begins_nothing_that_it_has_claimed_after_the_signal() {
+    let env = need_db!(setup("svc_drain_late_claim").await);
+    let ((_, key), _) = env.seller_and_buyer().await;
+    post_invoice(&env.api, &key, 1).await;
+    let as_new = "SELECT count(*) FROM jobs WHERE attempts = 0 AND first_attempt_at IS NULL AND locked_until IS NULL AND done_at IS NULL";
+    let queued = env.count(as_new).await;
+    assert!(queued > 0);
+    let mut lock = env.st.db.begin().await.unwrap();
+    sqlx::query("LOCK TABLE clients IN ACCESS EXCLUSIVE MODE").execute(&mut *lock).await.unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(fiscenvo_asp::jobs::worker(env.st.clone(), stopped));
+    let waits = "SELECT count(*) FROM pg_locks WHERE NOT granted AND relation = 'clients'::regclass";
+    while env.count(waits).await == 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    stop.send(true).unwrap();
+    lock.rollback().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), worker).await.unwrap().unwrap();
+    assert_eq!(env.count(as_new).await, queued);
+}
+
 /// A load balancer that asks in the very moment of the signal must not go on sending for that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn readiness_that_was_asked_for_before_the_signal_is_not_answered_with_yes_after_it() {
@@ -744,9 +791,13 @@ async fn readiness_waits_for_a_busy_database_and_answers_in_time_whatever_it_doe
     let asked = ask();
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert!(!asked.is_finished());
+    // Somebody else has the only connection next: there is no replica that has to be asked as well.
+    let next = pool.clone();
+    let next = tokio::spawn(async move { next.acquire().await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(100)).await;
     drop(busy);
     assert_eq!(asked.await.unwrap(), (200, "ready".into()));
-    let _busy = pool.acquire().await.unwrap();
+    let _busy = next.await.unwrap();
     let started = std::time::Instant::now();
     assert_eq!(ask().await.unwrap(), (503, "database unavailable".into()), "whose answer it waited for");
     let took = started.elapsed();

@@ -38,7 +38,7 @@ pub async fn send(st: &AppState, file: &str, dir: &str, instance: Option<&str>) 
     let mut without = 0;
     for (n, (name, content)) in files.iter().enumerate() {
         let receipt = one(st, n + 1, name, content, Path::new(dir), instance).await.unwrap_or_else(|why| {
-            println!("{name}: {why}");
+            say(&format!("{name}: {why}"));
             false
         });
         without += usize::from(!receipt);
@@ -53,6 +53,11 @@ fn within(content: &[u8]) -> Result<(), String> {
     if content.len() as u64 > MAX { Err(format!("larger than {MAX} bytes")) } else { Ok(()) }
 }
 
+/// Whoever has stopped reading finds it in the evidence: that is no reason not to keep it, nor to leave the other files unsent.
+fn say(line: &str) {
+    let _ = crate::cli::print(line);
+}
+
 /// What is known of a message: said as it becomes known, and kept in a folder of its own.
 struct Evidence {
     folder: PathBuf,
@@ -62,9 +67,9 @@ struct Evidence {
 impl Evidence {
     fn say(&mut self, what: &str, value: &str) {
         // A file's name and the other side's words may hold line breaks, or what a terminal obeys.
-        let line = format!("{what:<14} {}\n", value.replace(char::is_control, " "));
-        print!("{line}");
-        self.summary += &line;
+        let line = format!("{what:<14} {}", value.replace(char::is_control, " "));
+        say(&line);
+        self.summary += &(line + "\n");
     }
 
     fn keep(&self, file: &str, content: &[u8]) -> Result<(), String> {
@@ -108,7 +113,7 @@ async fn one(
     let result = deliver(st, &h, &sbd, &mut kept).await;
     kept.say("result", result.as_ref().map_or_else(String::as_str, |()| "receipt"));
     kept.keep("summary.txt", kept.summary.as_bytes())?;
-    println!("{:<14} {}\n", "evidence", kept.folder.display());
+    say(&format!("{:<14} {}\n", "evidence", kept.folder.display()));
     Ok(result.is_ok())
 }
 

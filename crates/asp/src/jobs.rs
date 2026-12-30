@@ -46,8 +46,11 @@ pub enum Outcome {
     Fail(String),
     /// The same, for a reason that a document's client is told.
     FailFor(String, Failure),
-    /// Not this worker's turn (a concurrency quota is full): run again after this long, no attempt counted.
+    /// Not this worker's turn: run again after this long, no attempt counted.
     Defer(Duration),
+    /// The same, because the receiver has as many of our messages in hand as it may. (So it is known, and what the job waited
+    /// for before is over.)
+    Busy(Duration),
     /// The other side answered properly: not yet. Run again after this long; a row of failures before it is over (the
     /// attempts start again), or what waits for weeks would fail of passing errors.
     NotYet(Duration),
@@ -78,7 +81,7 @@ impl From<SendError> for Outcome {
                 Outcome::FailFor(m, Failure::receiver_not_on_peppol())
             }
             SendError::Refused { why, said } => Outcome::FailFor(why, Failure::refused_by_access_point(said)),
-            SendError::Busy(after) => Outcome::Defer(after),
+            SendError::Busy(after) => Outcome::Busy(after),
             SendError::Duplicate(_) => Outcome::Fail(e.to_string()),
         }
     }
@@ -548,9 +551,25 @@ pub async fn run_one(st: &AppState, job: Job) {
 }
 
 /// Runs until `stop` turns true, keeping up to WORKER_CONCURRENCY jobs running and claiming more as they
-/// finish. On stop: claims nothing more, lets running jobs finish within SHUTDOWN_DRAIN_SECS, then cancels the
+/// finish. On stop: begins nothing more, lets running jobs finish within SHUTDOWN_DRAIN_SECS, then cancels the
 /// rest and hands their leases back (the attempt is not counted) so another worker takes them at once.
 pub async fn worker(st: AppState, mut stop: tokio::sync::watch::Receiver<bool>) {
+    // What this loop asks the database may wait for a lock longer than the running jobs have: once it has to stop it gives such
+    // a question up. (A claim that goes through all the same is taken over when its lease is over.)
+    async fn asked<T>(
+        mut stop: tokio::sync::watch::Receiver<bool>,
+        limit: Duration,
+        question: impl Future<Output = sqlx::Result<T>>,
+    ) -> Option<T> {
+        let given_up = async {
+            let _ = stop.wait_for(|stop| *stop).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        };
+        tokio::select! {
+            answer = answered(limit, question) => answer.inspect_err(|e| tracing::error!(error = %e, "job queue")).ok(),
+            () = given_up => None,
+        }
+    }
     // (That time runs from the signal on, also while this loop still waits for the database.)
     let mut told = stop.clone();
     let told = tokio::spawn(async move {
@@ -566,29 +585,29 @@ pub async fn worker(st: AppState, mut stop: tokio::sync::watch::Receiver<bool>) 
         while running.try_join_next().is_some() {}
         if kept.elapsed() > Duration::from_secs(10) {
             kept = Instant::now();
-            if let Err(e) = answered(c.job_lease, housekeeping(&st)).await {
-                tracing::error!(error = %e, "job queue");
-            }
+            asked(stop.clone(), c.job_lease, housekeeping(&st)).await;
         }
         let want = if *stop.borrow() { 0 } else { (slots.available_permits() as i64).min(c.worker_batch) };
         let mut got = 0;
-        if want > 0 {
-            match answered(c.job_lease, claim(&st, want)).await {
-                Ok(jobs) => {
-                    got = jobs.len() as i64;
-                    for job in jobs {
-                        let Ok(permit) = slots.clone().acquire_owned().await else { break };
-                        held.lock().expect("lease set").insert(job.id, job.lease);
-                        let (st, held) = (st.clone(), held.clone());
-                        running.spawn(async move {
-                            let id = job.id;
-                            run_one(&st, job).await;
-                            held.lock().expect("lease set").remove(&id);
-                            drop(permit);
-                        });
+        if want > 0
+            && let Some(jobs) = asked(stop.clone(), c.job_lease, claim(&st, want)).await
+        {
+            got = jobs.len() as i64;
+            for job in jobs {
+                let Ok(permit) = slots.clone().acquire_owned().await else { break };
+                held.lock().expect("lease set").insert(job.id, job.lease);
+                let (st, held, too_late) = (st.clone(), held.clone(), *stop.borrow());
+                running.spawn(async move {
+                    let id = job.id;
+                    if !too_late {
+                        run_one(&st, job).await;
+                    // The signal came while it was claimed: it is another worker's, as if nobody had taken it.
+                    } else if finish(&st, &job, Outcome::Defer(Duration::ZERO)).await.is_err() {
+                        return;
                     }
-                }
-                Err(e) => tracing::error!(error = %e, "job queue"),
+                    held.lock().expect("lease set").remove(&id);
+                    drop(permit);
+                });
             }
         }
         if want == 0 || got < want {
@@ -605,21 +624,23 @@ pub async fn worker(st: AppState, mut stop: tokio::sync::watch::Receiver<bool>) 
     if drained.is_err() {
         running.abort_all();
         while running.join_next().await.is_some() {}
-        let left: Vec<(i64, Uuid)> = held.lock().expect("lease set").drain().collect();
-        for (id, lease) in left {
-            let r = sqlx::query(concat!(
-                "UPDATE jobs SET locked_until = NULL, attempts = greatest(attempts - 1, 0) WHERE ",
-                held!()
-            ))
-            .bind(id)
-            .bind(lease)
-            .execute(&st.db);
-            if answered(Duration::from_secs(5), r).await.is_ok() {
-                crate::metrics::inc(&st.metrics.leases_released);
-                tracing::info!(job = id, "job handed back at shutdown");
-            }
-        }
     }
+    // (All at once: one may have to wait for what its own job was writing. The process has 5 s for this.)
+    let left: Vec<(i64, Uuid)> = held.lock().expect("lease set").drain().collect();
+    let hand_back = async |(id, lease)| {
+        let r = sqlx::query(concat!(
+            "UPDATE jobs SET locked_until = NULL, attempts = greatest(attempts - 1, 0) WHERE ",
+            held!()
+        ))
+        .bind(id)
+        .bind(lease)
+        .execute(&st.db);
+        if answered(Duration::from_secs(4), r).await.is_ok() {
+            crate::metrics::inc(&st.metrics.leases_released);
+            tracing::info!(job = id, "job handed back at shutdown");
+        }
+    };
+    futures_util::future::join_all(left.into_iter().map(hand_back)).await;
 }
 
 /// Claims and runs one batch to the end (tests and tools); returns how many jobs ran.
@@ -650,7 +671,7 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
     };
     // It had waited for the SML or an SMP and has got past them, perhaps with what the cache kept of their answer to another job.
     let past = job.waits_for.as_deref().filter(|waited| transport::is_lookup(waited)).filter(|_| match &outcome {
-        Outcome::Done => true,
+        Outcome::Done | Outcome::Busy(_) => true,
         Outcome::Unanswered { who, .. } => !transport::is_lookup(who),
         _ => false,
     });
@@ -670,10 +691,11 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
             .await?;
             crate::metrics::inc(&st.metrics.jobs_done);
         }
-        Outcome::Defer(after) | Outcome::NotYet(after) => {
+        Outcome::Defer(after) | Outcome::NotYet(after) | Outcome::Busy(after) => {
             crate::metrics::inc(&st.metrics.jobs_deferred);
             let not_yet = matches!(outcome, Outcome::NotYet(_));
-            // After "not yet" the earlier failures are no reason any more why it waits (`ops` shows it).
+            // After "not yet", or in line, the earlier failures are no reason any more why it waits (`ops` shows it).
+            let over = !matches!(outcome, Outcome::Defer(_));
             let long: Option<bool> = sqlx::query_scalar(concat!(
                 "UPDATE jobs SET run_at = now() + make_interval(secs => $3), locked_until = NULL,
                         wake_from = 'infinity', attempts = $4,
@@ -687,7 +709,7 @@ async fn finish(st: &AppState, job: &Job, outcome: Outcome) -> Result<(), sqlx::
             .bind(job.lease)
             .bind(after.as_secs_f64())
             .bind(if not_yet { 0 } else { (job.attempts - 1).max(0) })
-            .bind(not_yet)
+            .bind(over)
             .bind(crate::delay::WATCHED_FROM.as_secs_f64())
             .fetch_optional(&st.db)
             .await?;

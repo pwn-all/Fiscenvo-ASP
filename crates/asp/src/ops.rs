@@ -62,14 +62,13 @@ pub async fn cli(st: &AppState, cmd: &str, args: &[String], actor: &str) -> Resu
     let id = |s: &str, what: &str| Uuid::parse_str(s).map_err(|_| format!("{what} id is a UUID"));
     match (cmd, &args[..]) {
         ("status", []) => {
-            let (text, needs) = status(st, json).await?;
-            crate::cli::print(&text)?;
-            match needs {
-                0 => Ok(String::new()),
-                // (On Kubernetes the log has both streams: nothing beside the JSON.)
-                _ if json => Err(String::new()),
-                n => Err(format!("{n} of these need somebody: docs/OPERATIONS.md, \"Incidents\"")),
+            let (mut text, needs) = status(st, json).await?;
+            if needs > 0 && !json {
+                text += &format!("\n{needs} of these need somebody: docs/OPERATIONS.md, \"Incidents\"");
             }
+            // (All of it on one stream: on Kubernetes the log has both, in no order.)
+            crate::cli::print(&text)?;
+            if needs == 0 { Ok(String::new()) } else { Err(String::new()) }
         }
         ("document-find", [what]) => {
             let columns = "document direction state fta_state kind number sender receiver created client";
@@ -322,9 +321,10 @@ async fn queue(st: &AppState) -> Result<Part, String> {
     .await
     .map_err(text)?;
     let by_kind = kinds.as_object().into_iter().flatten().map(|(kind, n)| format!("{kind} {n}"));
+    // (Not `q.open`, which was counted a moment earlier.)
+    let open: i64 = kinds.as_object().into_iter().flatten().filter_map(|(_, n)| n.as_i64()).sum();
     let mut says = format!(
-        "Queue: {} jobs open ({}), {} could run now, {} running",
-        q.open,
+        "Queue: {open} jobs open ({}), {} could run now, {} running",
         by_kind.collect::<Vec<_>>().join(", "),
         q.ready,
         q.running
@@ -344,7 +344,7 @@ async fn queue(st: &AppState) -> Result<Part, String> {
     for w in &wrong {
         says += &format!("; {w}");
     }
-    let figures = json!({ "open": q.open, "ready": q.ready, "running": q.running, "open_by_kind": kinds, "leader": leader,
+    let figures = json!({ "open": open, "ready": q.ready, "running": q.running, "open_by_kind": kinds, "leader": leader,
                           "oldest_ready_seconds": q.oldest_ready_secs.round(), "partitions_ahead_days": q.partitions_ahead_days.round() });
     Ok(Part { name: "queue", needs_somebody: !wrong.is_empty(), says, rows: vec![figures], columns: "" })
 }
@@ -367,8 +367,10 @@ async fn waiting(st: &AppState) -> Result<Part, String> {
                           coalesce(last_error, CASE kind
                                  WHEN 'report_withdraw' THEN 'the report that it takes back has not arrived yet'
                                  WHEN 'clear' THEN 'MyInvois has not decided yet, or no worker has its connection'
-                                 WHEN 'report' THEN 'no worker has the corner 5 of its tax authority'
+                                 WHEN 'report' THEN 'the corner 5 of its tax authority is busy with our other messages, or no worker has it'
                                  WHEN 'iras' THEN 'no worker has the connection to IRAS'
+                                 WHEN 'send' THEN 'its access point is busy with our other messages, or it was not tried yet'
+                                 WHEN 'mls' THEN 'its access point is busy with our other messages, or it was not tried yet'
                                  ELSE 'not tried yet' END) AS why
                      FROM jobs j
                     WHERE done_at IS NULL AND kind NOT IN ('smp_register', 'smp_delete', 'peppol_report')
@@ -877,7 +879,7 @@ async fn show(st: &AppState, id: Uuid) -> Result<Value, String> {
              FROM (SELECT 1 AS n, 'document' AS message, ",
         present_transmission!(),
         " AS transmission, peer_ap, sbdh_instance_id AS sbdh_id, as4_message_id AS as4_id,
-                          NULL::timestamptz AS dispatched, CASE direction WHEN 'inbound' THEN created_at ELSE sent_at END AS received,
+                          NULL::timestamptz AS dispatched, CASE WHEN direction = 'inbound' THEN created_at WHEN receipt IS NOT NULL THEN sent_at END AS received,
                           NULL AS answer, mls_received_at AS answered, created_at AS at
                      FROM documents d WHERE id = $1
                    UNION ALL
@@ -1115,6 +1117,8 @@ async fn retry(st: &AppState, mut args: Vec<String>, json: bool, actor: &str) ->
                             None => continue,
                         }
                     }
+                    // (A mistyped one is no document that needs nothing.)
+                    Err(e @ pipeline::RetryError::Unknown) if !args.is_empty() => return Err(e.to_string()),
                     Err(pipeline::RetryError::Db(e)) => {
                         return Err(format!("{e}; {} documents were queued before: repeat the command", queued.len()));
                     }

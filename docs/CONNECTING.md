@@ -108,7 +108,7 @@ curl -sS https://api.example.ae/v1/documents -H "Authorization: Bearer $ASP_KEY"
 * `409`: this UUID or number was already submitted (or the key was used for another document).
 * `503`: send the same again later, with the same `Idempotency-Key`. (Should it have been stored at the last moment, you get that one.)
 * `502` or `504` (from the web server in front, while the service is restarted for a moment), network error or timeout: retry with the
-  same `Idempotency-Key`; you get the first answer, never a second invoice.
+  same `Idempotency-Key`; you get that same document, as it is by then (`200`), never a second invoice.
 
 To check a document without submitting it (while building your export, or in a test suite), `POST` it to
 `/v1/validate`: the same verdict, nothing stored. To check a buyer first,
@@ -173,12 +173,13 @@ Documents sent to your participant arrive as `direction=inbound` (and a `documen
 much (`seller_name`, `currency`, `amount_due`, `due_date`):
 
 ```sh
-curl -sS 'https://api.example.ae/v1/documents?direction=inbound&acknowledged=false' -H "Authorization: Bearer $ASP_KEY"
-curl -sS https://api.example.ae/v1/documents/$ID/xml -H "Authorization: Bearer $ASP_KEY" > received.xml
-curl -sS -X POST https://api.example.ae/v1/documents/$ID/acknowledge -H "Authorization: Bearer $ASP_KEY"
+curl -fsS 'https://api.example.ae/v1/documents?direction=inbound&acknowledged=false' -H "Authorization: Bearer $ASP_KEY"
+curl -fsS https://api.example.ae/v1/documents/$ID/xml -H "Authorization: Bearer $ASP_KEY" -o received.xml &&
+  : your system takes received.xml here &&
+  curl -fsS -X POST https://api.example.ae/v1/documents/$ID/acknowledge -H "Authorization: Bearer $ASP_KEY"
 ```
 
-Acknowledge once your system has taken the document: the sender's access point then gets the MLS `AP` ("accepted
+Acknowledge only once your system has taken the document (not after a `503`, or half a file): the sender's access point then gets the MLS `AP` ("accepted
 by the receiver"). Unacknowledged documents get `AB` ("made available") after 5 minutes (`MLS_GRACE_SECONDS`, default `300` s), within the 10-minute UAE PASR MLS
 time limit. Documents that fail validation are `rejected`; the sender gets an MLS `RE` with the rule ids, and the
 FTA a report of the failure, as the UAE rules require. What you receive from UAE senders is reported to the FTA on your
@@ -189,7 +190,7 @@ behalf too.
 Everything but refused submissions (30 days) is kept, sealed, for at least seven years (`RETENTION_YEARS`, UAE PASR). Export yours whenever you like:
 
 ```sh
-curl -sS 'https://api.example.ae/v1/archive/export?from=2026-01-01&to=2027-01-01' -H "Authorization: Bearer $ASP_KEY" > 2026.ndjson
+curl -fsS 'https://api.example.ae/v1/archive/export?from=2026-01-01&to=2027-01-01' -H "Authorization: Bearer $ASP_KEY" -o 2026.ndjson
 ```
 
 ## Usage

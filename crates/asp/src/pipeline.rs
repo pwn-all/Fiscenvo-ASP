@@ -295,6 +295,8 @@ pub struct RetryOutcome {
 pub enum RetryError {
     #[error(transparent)]
     Db(#[from] sqlx::Error),
+    #[error("no document with this id")]
+    Unknown,
     #[error("could not read stored document payload: {0}")]
     Blob(String),
     #[error("{0}")]
@@ -310,6 +312,7 @@ impl From<RetryError> for ApiError {
                 let why = "the document store is unavailable; nothing was queued, retry later";
                 ApiError::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable", why)
             }
+            RetryError::Unknown => ApiError::not_found(),
             RetryError::InvalidResubmit(why) => ApiError::conflict(why),
         }
     }
@@ -684,13 +687,7 @@ async fn retry_in(
         reporter,
     }) = row
     else {
-        return Ok(RetryOutcome {
-            queued,
-            due: vec![],
-            needs_c5_confirmation: false,
-            withdrawing: false,
-            uncorrectable: None,
-        });
+        return Err(RetryError::Unknown);
     };
     // Without its authority nobody would take a report job here: only the sending is retried.
     let reports = st.cfg.authority(&reporter).is_some() || iras && st.cfg.iras.is_some();
@@ -698,6 +695,8 @@ async fn retry_in(
         [report_failed, report_reconcile, report_resubmit, withdraw_failed, withdraw_reconcile, withdraw_resubmit]
             .map(|due| due && reports);
     let overdue_needs_confirm = overdue_needs_confirm && reports;
+    // Nor would anybody take what MyInvois has not validated yet, and then no service would start any more.
+    let send_failed = send_failed && (!uncleared || st.cfg.myinvois.is_some());
     // Another attempt at what corner 5 has, or should have: it has refused that one, or not answered it. (What it has refused
     // not at a client's word: somebody has to see why first.)
     let another = |refused: bool| match only {
@@ -742,8 +741,8 @@ async fn retry_in(
             "UPDATE documents SET fta_state = 'pending', tdd_withdraw_requested_at = coalesce(tdd_withdraw_requested_at, now()), updated_at = now() WHERE id = $1 RETURNING state, fta_state",
         ),
     ] {
-        // (Only the receipt is still to be recorded: a worker that has the job does so.)
-        if !failed && (!reconcile || in_hand_in(&mut tx, id, job.0).await?) || !may(job.0) {
+        // (Only the receipt is still to be recorded: a worker that has the job, or is about to take it, does so.)
+        if !failed && (!reconcile || on_its_way_in(&mut tx, id, job.0).await?) || !may(job.0) {
             continue;
         }
         let anew = failed
@@ -942,7 +941,8 @@ async fn retry_in(
         event_in(&mut tx, st, id, "fta_pending", &now, Some(reason)).await?;
         queued.push(JOB_REPORT_WITHDRAW.0);
     }
-    let withdrawing = queued.is_empty() && withdrawing;
+    // (Not where its receiver has signed for it, and a worker is about to write that down.)
+    let withdrawing = queued.is_empty() && withdrawing && !send_reconcile;
     // By the rows themselves, as an attempt may have been brought forward, or a withdrawal ended, and nothing queued.
     // (With their kinds: the index that has finished jobs too begins with them, and without PostgreSQL 16 and 17 read
     // all jobs.)
@@ -967,10 +967,10 @@ async fn retry_in(
     Ok(RetryOutcome { needs_c5_confirmation, withdrawing, uncorrectable, queued, due })
 }
 
-/// Whether a worker has the job of this `kind` about a document in hand.
-async fn in_hand_in(conn: &mut Conn, id: Uuid, kind: &str) -> Result<bool, sqlx::Error> {
-    let held = "SELECT EXISTS (SELECT 1 FROM jobs WHERE ref_id = $1 AND kind = $2 AND done_at IS NULL AND locked_until > now())";
-    sqlx::query_scalar(held).bind(id).bind(kind).fetch_one(conn).await
+/// Whether a worker has the job of this `kind` about a document in hand, or may take it at once.
+async fn on_its_way_in(conn: &mut Conn, id: Uuid, kind: &str) -> Result<bool, sqlx::Error> {
+    let now = "SELECT EXISTS (SELECT 1 FROM jobs WHERE ref_id = $1 AND kind = $2 AND done_at IS NULL AND (locked_until > now() OR run_at <= now()))";
+    sqlx::query_scalar(now).bind(id).bind(kind).fetch_one(conn).await
 }
 
 /// Whether the last job of this `kind` about a document ended with the last of its attempts. If not, somebody has
@@ -1110,16 +1110,20 @@ async fn clear_withdrawal_in(conn: &mut Conn, id: Uuid) -> Result<(), sqlx::Erro
 }
 
 /// Queues the report of a document that had been given up. A worker that saw it given up may be about to end the open job:
-/// the job is taken from it, unless the report is on its way.
-async fn report_again_in(conn: &mut Conn, id: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query(
+/// the job is taken from it, unless the report is on its way. False: it is, and its job stays as it was.
+async fn report_again_in(conn: &mut Conn, id: Uuid) -> Result<bool, sqlx::Error> {
+    let taken = sqlx::query(
         "UPDATE jobs j SET lease = gen_random_uuid(), locked_until = NULL, run_at = now(), attempts = 0 FROM documents d
           WHERE d.id = $1 AND d.tdd_dispatched_at IS NULL AND j.ref_id = d.id AND j.kind = 'report' AND j.done_at IS NULL",
     )
     .bind(id)
     .execute(&mut *conn)
     .await?;
-    enqueue_in(conn, JOB_REPORT, id, 0).await
+    let open = "SELECT EXISTS (SELECT 1 FROM jobs WHERE ref_id = $1 AND kind = 'report' AND done_at IS NULL)";
+    if taken.rows_affected() == 0 && sqlx::query_scalar(open).bind(id).fetch_one(&mut *conn).await? {
+        return Ok(false);
+    }
+    enqueue_in(conn, JOB_REPORT, id, 0).await.map(|()| true)
 }
 
 /// A new report (`S`, with a UUID of its own) about a document whose earlier one was taken back or never went out: the
@@ -1316,7 +1320,7 @@ pub(crate) async fn answered_in(
 /// The report about a document that had been given up (`undelivered`, its row locked) counts again, as corner 5 has answered
 /// it by now: its withdrawal has not gone out or was refused, or it stood anyway. Nothing changes while corner 5 has the
 /// withdrawal or may get it: also one that a worker has in hand goes out; nor while its receipt is still to be recorded. True when
-/// the report itself is still to go out.
+/// this has queued the report itself.
 async fn keep_report_in(conn: &mut Conn, st: &AppState, id: Uuid) -> Result<bool, sqlx::Error> {
     let report: Option<(String, bool, bool, Option<String>)> = sqlx::query_as(concat!(
         "SELECT d.fta_state, d.tdd_receipt IS NOT NULL, d.fta_mls_rejected, CASE d.tdd_attempt WHEN 0 THEN 'S' ELSE d.tdd_kind END
@@ -1374,9 +1378,9 @@ async fn keep_report_in(conn: &mut Conn, st: &AppState, id: Uuid) -> Result<bool
         if refused_each_time_in(conn, id, false).await? {
             next_report_in(conn, id, kind.as_deref()).await?;
         }
-        report_again_in(conn, id).await?;
+        return report_again_in(conn, id).await;
     }
-    Ok(now == "pending")
+    Ok(false)
 }
 
 /// A document's state after a change.

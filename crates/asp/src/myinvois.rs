@@ -750,6 +750,7 @@ pub async fn request_cancel(
     actor: &str,
 ) -> crate::error::ApiResult<()> {
     use crate::error::ApiError;
+    let connected = st.cfg.myinvois.is_some();
     let mut tx = st.db.begin().await?;
     let state: Option<(Option<String>, bool, String)> = sqlx::query_as(
         "SELECT c.state, d.mls_rejected AND NOT d.undelivered, d.sender
@@ -761,7 +762,13 @@ pub async fn request_cancel(
     .fetch_optional(&mut *tx)
     .await?;
     match state.ok_or_else(ApiError::not_found)? {
-        (Some(s), ..) if s == "valid" => {}
+        (Some(s), ..) if s == "valid" && connected => {}
+        // No worker would take it, and with an open job of MyInvois no service would start any more.
+        (Some(s), ..) if s == "valid" => {
+            return Err(ApiError::conflict(
+                "this service is not connected to MyInvois any more: cancel the document in the MyInvois portal, or ask your service provider",
+            ));
+        }
         // `pipeline::cancel` has done it and its answer was lost, or the receiver's refusal was enough.
         (None, true, sender) if crate::corner5::of(&sender).is_some() => {
             return Err(ApiError::conflict(

@@ -177,6 +177,9 @@ fn a_database_that_is_not_there_is_named() {
     let env = test_stage(&Files::new(), &format!("postgres://asp:asp@{at}/asp_test_none"));
     let (code, _, err) = run(&env, &["status"]);
     assert!(code == 1 && err.starts_with(&format!("database {at}: ")) && err.contains("Connection refused"), "{err}");
+    let env = test_stage(&Files::new(), "postgres://asp:asp@nowhere.invalid/asp_test_none");
+    let (code, _, err) = run(&env, &["status"]);
+    assert!(code == 1 && err.starts_with("database nowhere.invalid:5432: "), "{err}");
 }
 
 #[test]
@@ -316,11 +319,11 @@ async fn the_operator_commands_manage_clients_keys_participants_and_report_previ
         let evidence = f.path("evidence");
         for (args, answer) in [
             (&["end-user-set", &pid, input][..], "did not contain valid UTF-8"),
-            (&["rules-import", input], "is not that of an archive this release uses"),
+            (&["rules-import", input], "a8100ae6aa1940d0b663bb31cd466142ebbdbd5187131b92d93818987832eb89"),
             (&["sml-smp-certificate", input], "did not contain valid UTF-8"),
             (&["participant-migrate-out", &pid, input], "did not contain valid UTF-8"),
             (&["participant-migrate-in", &pid, input, "--against", "x"], "did not contain valid UTF-8"),
-            (&["testbed-send", input, &evidence], "1 of 1 files without a receipt"),
+            (&["testbed-send", input, &evidence], "not UTF-8 XML"),
         ] {
             let (done, said) = run_with_input(&env, args, b"\xff");
             assert!(!done && said.contains(answer), "{args:?}: {said}");
@@ -335,8 +338,9 @@ async fn the_operator_commands_manage_clients_keys_participants_and_report_previ
     let (code, _, err) = run(&env, &["end-users-due", "all"]);
     assert_eq!((code, err.contains("usage:")), (1, true), "{err}");
     // What the person on call asks: a script goes by the exit code, a program by the JSON and nothing beside it.
-    let (code, _, err) = run(&env, &["status"]);
-    assert_eq!((code, err.contains("1 of these need somebody")), (1, true), "no worker is running: {err}");
+    let (code, last, err) = run(&env, &["status"]);
+    let said = [&last, &err].map(|stream| stream.contains("1 of these need somebody"));
+    assert_eq!((code, said), (1, [true, false]), "no worker is running: {last} {err}");
     let (code, _, err) = run(&env, &["status", "--json"]);
     assert_eq!((code, err.contains("need somebody")), (1, false), "{err}");
     let out = cmd(&env, &["status", "--json"]).output().unwrap().stdout;
@@ -362,13 +366,19 @@ async fn the_operator_commands_manage_clients_keys_participants_and_report_previ
     assert_eq!((code, out.as_str()), (0, "]"), "it is pending: {out}");
     let (code, _, err) = run(&env, &["participant-remove", &pid]);
     assert_eq!((code, err.contains("usage:")), (1, true), "without a reason: {err}");
-    // Nobody reads on, as before `| head`.
-    for args in [&["client-list"][..], &["status"], &["service-report", "2026-11"]] {
+    // Nobody reads on, as before `| head`. (What the Testbed hands out is sent all the same: the evidence has the answers.)
+    let (no_xml, evidence) = (f.path("ap.pem"), f.path("evidence"));
+    for (args, says) in [
+        (&["client-list"][..], "could not be printed"),
+        (&["status"], "could not be printed"),
+        (&["service-report", "2026-11"], "could not be printed"),
+        (&["testbed-send", &no_xml, &evidence], "1 of 1 files without a receipt"),
+    ] {
         let mut child = cmd(&env, args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         drop(child.stdout.take());
         let out = child.wait_with_output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.code() == Some(1) && err.contains("could not be printed"), "{args:?}: {err}");
+        assert!(out.status.code() == Some(1) && err.contains(says), "{args:?}: {err}");
     }
     // The same database, in production: nobody is taken on whose record is empty.
     let mut live = production(&f, &db);

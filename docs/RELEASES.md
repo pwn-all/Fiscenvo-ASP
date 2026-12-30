@@ -184,12 +184,17 @@ Mended:
 - When an access point, or corner 5, is slow and has as many of our messages in hand as it may (`PEER_SEND_MAX_CONCURRENT`), the others
   stand in line. A thousand waiting reports kept a worker busy with nothing else, and an autoscaler starting more of them.
 - A host that is shut down stops the service before its database: the units name PostgreSQL's.
+- A worker that is stopped while it waits for a lock hands back in time what it has in hand, and begins nothing that it is given at that
+  moment.
+- After the connection to MyInvois was ended, a client's cancellation was queued for it all the same, and with that no service started
+  any more. It is refused now, with the reason.
 - A container that is stopped, or replaced, while its service is still starting ends in seconds; it was killed after a minute and a half.
 - `deploy/k8s`: the workers' autoscaler took no worker away as long as the queue's metrics could not be read; and a migration Job that
   fails keeps its log.
 - `fiscenvo-asp` without a command prints the list of commands; it crashed. Slow statements are not logged into the terminal any more.
   `sml-smp-certificate` writes the serial number into the audit log also from a file with the whole chain. `document-retry` says that
-  there is no such document, and `service-report` shows by how many milliseconds a receipt was late.
+  there is no such document, and names what it has queued, not what was on its way anyway. `document-show` no longer shows a receipt
+  that never came for a document which its receiver has confirmed. `service-report` shows by how many milliseconds a receipt was late.
 - `/readyz` names the database when that never answers, and a service that does not find it at its start says which one, and why.
 
 ### 2.2.0

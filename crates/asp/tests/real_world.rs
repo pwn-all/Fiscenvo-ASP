@@ -1977,6 +1977,13 @@ async fn rw36_receiver_mls_rejection_is_preserved_across_document_retry_and_reco
     fiscenvo_asp::cli::command(&env.st, "document-retry", std::slice::from_ref(&id))
         .await
         .expect("document-retry wakes evidence reconciliation");
+    // (Once: it is due now, and a repeat would only put it back behind the others.)
+    let due = "SELECT run_at::text FROM jobs WHERE kind = 'send' AND ref_id = $1::uuid AND done_at IS NULL";
+    let due = async || sqlx::query_scalar::<_, String>(due).bind(&id).fetch_one(&f.direct).await.unwrap();
+    let before = due().await;
+    let again = fiscenvo_asp::cli::command(&env.st, "document-retry", std::slice::from_ref(&id)).await.unwrap_err();
+    assert!(again.contains("nothing to retry"), "{again}");
+    assert_eq!((due().await, env.doc(&a, &id).await.to_string().matches("woken by").count()), (before, 1));
 
     let v_mid = env.doc(&a, &id).await;
     assert_eq!(

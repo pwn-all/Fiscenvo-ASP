@@ -77,7 +77,7 @@ your shell, or `--by` ([Who did what](#who-did-what)). They answer within second
 
 A command needs the settings of the service and the secrets of `cli` in [DEPLOYMENT.md](DEPLOYMENT.md#docker-compose-the-prod-profile).
 Define the one of these that is yours in your shell, and type `asp` where this document says `fiscenvo-asp`: `asp status`. Each
-passes `OPERATOR` on.
+passes `OPERATOR` on. (Not for [`ready`](#monitoring), which asks a service at its own address.)
 
 * On a host that [INSTALL.md](INSTALL.md) has set up, as root, with the all-in-one process:
 
@@ -95,7 +95,8 @@ passes `OPERATOR` on.
 
   A file that a command reads needs its full path, and has to be readable for that user; `-` is what you pipe into it:
   `asp end-user-set <participant-id> - < record.json`. (Up to 2.2.0 only the path works here.)
-* With Compose, and the variables exported that you start it with (`ASP_PROD_ENV_FILE`, `ASP_SECRETS_DIR`, `ASP_IMAGE`):
+* With Compose, and the variables that you start it with (`ASP_PROD_ENV_FILE`, `ASP_SECRETS_DIR`, `ASP_IMAGE`), in its
+  [`.env`](DEPLOYMENT.md#docker-compose-the-prod-profile) or exported:
 
   ```sh
   # /srv/fiscenvo-asp: the directory of your docker-compose.yml
@@ -112,8 +113,13 @@ passes `OPERATOR` on.
       | jq '.metadata |= (del(.name) | .generateName = "asp-operator-") | .spec.template.spec.containers[0] |=
               (.args = $ARGS.positional | .env += [{name: "OPERATOR", value: $by}])' \
           --arg by "${OPERATOR:-}" --args -- "$@" | k create -f - -o jsonpath='{.metadata.name}') || exit
-    said=
-    until k get job "$job" -o jsonpath='{.status.conditions[*].type}' | grep -Eq 'Complete|Failed'; do sleep 1
+    trap 'k delete job "$job"; exit 130' INT        # Ctrl-C: it would still run by itself as soon as it can
+    said= lost=0
+    while :; do
+      ended=$(k get job "$job" -o jsonpath='{.status.conditions[*].type}') && lost=0 || lost=$((lost + 1))
+      case $ended in *Complete*|*Failed*) break ;; esac
+      [ $lost -lt 60 ] || { echo "$job: nothing is known of it for a minute, perhaps it has run" >&2; exit 1; }
+      sleep 1
       # Why its pod does not start, as long as it does not:
       why=$(k get events --field-selector type=Warning,reason!=BackoffLimitExceeded \
         -o custom-columns=:involvedObject.name,:message | grep "^$job" || true)
@@ -134,9 +140,11 @@ passes `OPERATOR` on.
 
   ```sh
   kubectl -n fiscenvo-asp create secret generic asp-operator-files --from-file=smp-new.pem &&
-  asp sml-smp-certificate /run/secrets/asp/files/smp-new.pem 2027-02-10
-  kubectl -n fiscenvo-asp delete secret asp-operator-files   # (`already exists` above? One from before: once more)
+  { asp sml-smp-certificate /run/secrets/asp/files/smp-new.pem 2027-02-10; code=$?
+    kubectl -n fiscenvo-asp delete secret asp-operator-files; (exit $code); }
   ```
+
+  (`already exists`: another command is reading it at this moment, or one from before was left. Look, delete it then, and repeat.)
 
   Only the archives of `rules-import` are too large for that: run it like `key-create`, with `-` as the file. (Before the first
   start `asp-api` does not run without them. Then run it on any host that reaches the database, with the settings of `asp-api`.) And
@@ -359,21 +367,22 @@ docker compose --env-file secrets/.env.dev --profile dev up --build
 `fiscenvo-asp migrate` applies the migrations under an advisory lock it polls, so several processes may start at once; one that
 waits logs "waiting for another process's migrations" every 10 s and gives up after 15 minutes (start it again once the other is
 done). It ends with a line such as `The schema is at migration 59: 2 applied now`. When somebody else uses a table that it
-needs, as a rule a backup or a long report, it waits for five seconds, and whoever comes after it waits as well; then it says
-so. What it has done before that step stays, the step has changed nothing: run it again once that is over. Migrations of a later release are left alone, so an older release
-still starts on the newer schema: a rolling upgrade, and [the way back](DEPLOYMENT.md#upgrades) (0.1.1-beta takes [everybody for
-a participant of the UAE](DEPLOYMENT.md#specifications-and-tax-authorities-on-off-and-back)). Migrations 0010, 0012, 0015, 0016,
-0018, 0026, 0028, 0029, 0031, 0033, 0040 to 0042, 0044, 0051, 0053 and 0056 build indexes (on `documents`, `clients`,
-`participants`, `jobs`) with `CREATE INDEX CONCURRENTLY`: writes go on, and the build waits for transactions older than itself
-(a long report query delays it). After applying schema migrations, `fiscenvo-asp migrate` (and `serve`, when it has applied one
-itself; should they fail there, its log says to run `migrate`) runs idempotent bounded 5 000-row per-transaction online backfills for the PASR columns, and for the attempts of the
-status messages and reports that release 2.0.0 queued (run it once more when the last of its nodes is gone, for those that it
-queued in the meantime), without holding any `ALTER TABLE` lock. 0011 and 0017 then swap indexes and check a foreign key with
-`lock_timeout` set (a lock they wait for longer than 5 s fails them). 0017 locks several tables in one transaction, so on a live
-database it can also meet a worker locking them the other way round: PostgreSQL then cancels one of the two (`deadlock
-detected`); the migration rolls back whole, run `migrate` again. Migrations from 0019 on lock one existing table each
-(`tests/partitions.rs` checks it). If a concurrent build fails, PostgreSQL leaves an invalid index behind and `migrate` reports
-the error; then:
+needs, as a rule a backup or a long report, it waits for five seconds (with an index, below, for as long as that takes), and
+whoever comes after it waits as well; then it says so. What it has done before that step stays, the step has changed nothing:
+run it again once that is over. Migrations of a later release are left alone, so an older release still starts on the newer
+schema: a rolling upgrade, and [the way back](DEPLOYMENT.md#upgrades) (0.1.1-beta takes [everybody for a participant of the
+UAE](DEPLOYMENT.md#specifications-and-tax-authorities-on-off-and-back)). Migrations 0010, 0012, 0015, 0016, 0018, 0026, 0028,
+0029, 0031, 0033, 0040 to 0042, 0044, 0051, 0053 and 0056 build indexes (on `documents`, `clients`, `participants`, `jobs`) with
+`CREATE INDEX CONCURRENTLY`: writes go on, and the build waits for transactions older than itself (a long report query delays
+it). After applying schema migrations, `fiscenvo-asp migrate` (and `serve`, when it has applied one itself; should they fail
+there, its log says to run `migrate`) runs idempotent bounded 5 000-row per-transaction online backfills for the PASR columns,
+and for the attempts of the status messages and reports that release 2.0.0 queued (run it once more when the last of its nodes
+is gone, for those that it queued in the meantime), without holding any `ALTER TABLE` lock. 0011 and 0017 then swap indexes and
+check a foreign key with `lock_timeout` set (a lock they wait for longer than 5 s fails them). 0017 locks several tables in one
+transaction, so on a live database it can also meet a worker locking them the other way round: PostgreSQL then cancels one of
+the two (`deadlock detected`); the migration rolls back whole, run `migrate` again. Migrations from 0019 on lock one existing
+table each (`tests/partitions.rs` checks it). If a concurrent build fails, PostgreSQL leaves an invalid index behind and
+`migrate` reports the error; then:
 
 ```sh
 psql "$DATABASE_URL" -c "SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid"   # e.g. documents_outbound_number_live
@@ -644,10 +653,11 @@ declare -A OPS=([api]=9091 [ap]=9092 [smp]=9093 [worker]=9094)
 restart() { for s; do systemctl restart "asp-$s" && ready "${OPS[$s]}" || return; done; }
 ```
 
-With Compose, as root and with the variables exported that you start it with (`ASP_PROD_ENV_FILE`, `ASP_SECRETS_DIR`, `ASP_IMAGE`):
+With Compose, as root in the directory of its [`.env`](DEPLOYMENT.md#docker-compose-the-prod-profile), or with the variables exported
+that you start it with (the ports too, where you have set them):
 
 ```sh
-S=$ASP_SECRETS_DIR
+S=${ASP_SECRETS_DIR:-$(sed -n 's/^ASP_SECRETS_DIR=//p' .env)}
 put() { install -o root -g 65532 -m 0440 "$2" "$S/$1/$3"; }
 restart() { for s; do docker compose --profile prod up -d --no-deps --force-recreate --wait "prod-$s" || return; done; }
 ```
@@ -878,13 +888,14 @@ after that written wrong, or not at all. `\d audit_log` in `psql` shows the trig
 fiscenvo-asp audit-verify "$(cat head)" > said && sed -n 's/^head //p' said | grep . > next && mv next head   # (the first time without a head)
 ```
 
-It reads the whole log and ends with `head <number>:<seal>`, the last entry. Keep that outside the database and give it
-the next time: an end that was cut off shows nowhere else. (The leader writes the head into the workers' log too, every
-hour: "the audit log ends here". Wherever you send that log, there is one. So is there in every line of an export: `n`
-and `mac`.) The command above puts the new head in the place of the one that you have only when nothing was found, and never an empty
-one. Run it from cron once a day. When it finds something it exits with 1, and `said` has all of it, the new head too. What it finds it
-names again every day, but for entries that were not sealed by who wrote them: those not any more once you have looked at each and
-keep that head yourself (`sed -n 's/^head //p' said > head`).
+It reads the whole log and ends with `head <number>:<seal>`, the last entry. Keep that outside the database and give it the next
+time: an end that was cut off shows nowhere else. (The leader writes the head into the workers' log too, every hour: "the audit
+log ends here". Wherever you send that log, there is one. So is there in the lines of an export: `n` and `mac`, null for an
+entry that has no seal.) The command above puts the new head in the place of the one that you have only when nothing was found,
+and never an empty one. Run it from cron once a day. When it finds something it exits with 1, and `said` has all of it, the new
+head too. What it finds it names again every day, but for entries that were not sealed by who wrote them: those not any more
+once you have looked at each and keep that head yourself (`sed -n 's/^head //p' said > head`; one with `no place in the chain`
+gets its place within the hour, so wait for that before).
 
 | | |
 | - | - |
@@ -1113,12 +1124,13 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   IRBM); for an eDelivery partner that is not in `EDELIVERY_PARTNERS_PATH` any more, or whose certificate has expired; or for a worker
   with the connection or the corner 5 that it needs.
 * **Our status message does not reach the access point** that sent us the document (MLS; `asp_mls_overdue`, after a day
-  `asp_mls_oldest_open_seconds`): it is tried until it arrives, again after 3 minutes, then at longer intervals up to 7.5 hours, and
-  at once when that access point answers something else. Until 28 February 2027 it may not have an address for them yet (Peppol
-  MLS Phase-in 1.0.0, 4; the reason is then "unavailable in SMP"); they go out once it has. When one has not arrived 24 hours after the
-  first attempt, tell that access point's operator (Service Provider Operational Guideline on MLS 1.0.0, 5.5). What both of you
-  need is in the workers' log, at each attempt ("not delivered yet", later "not delivered for more than a day"; "not delivered, and
-  not tried again" when that access point has refused it for good), and here:
+  `asp_mls_oldest_open_seconds`): it is tried until it arrives, again after 3 minutes, then at longer intervals up to 7.5 hours,
+  or sooner when that access point answers something else (but not before 3 minutes after the first attempt, 6 after the next,
+  and so on). Until 28 February 2027 it may not have an address for them yet (Peppol MLS Phase-in 1.0.0, 4; the reason is then
+  "unavailable in SMP"); they go out once it has. When one has not arrived 24 hours after the first attempt, tell that access
+  point's operator (Service Provider Operational Guideline on MLS 1.0.0, 5.5). What both of you need is in the workers' log, at
+  each attempt ("not delivered yet", later "not delivered for more than a day"; "not delivered, and not tried again" when that
+  access point has refused it for good), and here:
 
   ```sh
   fiscenvo-asp mls-list                                  # all that are overdue; mls-list POP000333: those to one access point
@@ -1160,6 +1172,10 @@ that answers `429` or `503` with `Retry-After` is left alone that long (an hour 
   fiscenvo-asp document-retry --failed-since 2026-12-27         # only counts them, by whom they were for and why
   fiscenvo-asp document-retry --failed-since 2026-12-27T14:00:00Z --receiver POP000333 --yes   # to one access point, or 0235:…
   ```
+
+  **Does a client have another document out for the same sale** by now, under another number, because the first one failed? The
+  buyer would get both. Only in the UAE, Oman and Slovakia the first one can be cancelled, and is left out then; elsewhere ask
+  before, and send the others one by one (`document-retry <document-id>`).
 
   Of each document it sends again what was given up since then, and nothing else: a report without its document, a document with the
   report that it needs. It names what it leaves out, and why: a document that has arrived since, that its receiver has refused, that its

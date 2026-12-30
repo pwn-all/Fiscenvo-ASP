@@ -33,23 +33,23 @@ V=v2.2.1
 ARCH=x86_64   # or aarch64
 BASE="https://github.com/pwn-all/Fiscenvo-ASP/releases/download/$V"
 
-curl -fsSLO "$BASE/fiscenvo-asp-${V#v}-linux-$ARCH.tar.gz"
-curl -fsSLO "$BASE/SHA256SUMS"
-curl -fsSLO "$BASE/SHA256SUMS.sigstore.json"
-
+curl -fsSLO "$BASE/fiscenvo-asp-${V#v}-linux-$ARCH.tar.gz" &&
+curl -fsSLO "$BASE/SHA256SUMS" &&
+curl -fsSLO "$BASE/SHA256SUMS.sigstore.json" &&
 cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
   --certificate-identity "https://github.com/pwn-all/Fiscenvo-ASP/.github/workflows/release.yml@refs/tags/$V" \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com
-
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com &&
 sha256sum -c SHA256SUMS --ignore-missing
 ```
+
+`Verified OK` and `fiscenvo-asp-…: OK`: both, or go no further.
 
 ### 2. Unpack and install the binaries
 
 ```sh
-tar -xzf "fiscenvo-asp-${V#v}-linux-$ARCH.tar.gz"
-cd "fiscenvo-asp-${V#v}-linux-$ARCH"
-sudo install -m 0755 fiscenvo-asp asp-api asp-ap asp-smp asp-worker /usr/local/bin/
+tar -xzf "fiscenvo-asp-${V#v}-linux-$ARCH.tar.gz" &&
+cd "fiscenvo-asp-${V#v}-linux-$ARCH" &&
+sudo install -m 0755 fiscenvo-asp asp-api asp-ap asp-smp asp-worker /usr/local/bin/ &&
 fiscenvo-asp --version
 ```
 

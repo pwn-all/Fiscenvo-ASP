@@ -1690,8 +1690,10 @@ paths:
         NDJSON: one `ArchiveLine` per line, each ending with a newline. Streamed: the answer starts at once.
 
         At most two exports of one company run at once (a third gets `429 rate_limited`). An export ends early
-        when the client reads slower than `BODY_MIN_RATE` (default 8 KiB/s) or after an hour. The transfer then
-        fails: what has come is not all of it, also where it ends with a whole line. Export a shorter range.
+        when the client reads slower than `BODY_MIN_RATE` (default 8 KiB/s) or after an hour (export a shorter range then), or
+        when the service is restarted. The transfer then fails: what has come is not all of it, also where it ends with a whole
+        line. A web server in front may hide that: a whole one has as many lines as the four figures under `total` in
+        `GET /v1/usage` for the same range add up to.
       security:
         - clientKey: [archive:read]
         - sandboxKey: [archive:read]
@@ -2657,7 +2659,7 @@ webhooks:
       operationId: onDocumentReceived
       security: []
       summary: A document arrived for one of the company's participants
-      description: A new received document passed validation. Fetch it with `GET /v1/documents/{id}`, then acknowledge it.
+      description: A new received document passed validation. Fetch it with `GET /v1/documents/{id}/xml`, and acknowledge it once you have it.
       parameters:
         - $ref: '#/components/parameters/X-ASP-Event'
         - $ref: '#/components/parameters/X-ASP-Delivery'
@@ -3384,8 +3386,8 @@ components:
             message: this Idempotency-Key was already used for a different document
     PayloadTooLarge:
       description: >-
-        `payload_too_large`: the body (or, for a JSON document, the UBL written from it) is over its limit. One that is
-        over the limit for documents is read to its end first, however long it is, so that the answer arrives; if that
+        `payload_too_large`: the body (or, for a JSON document, the UBL written from it) is over its limit. A document that is
+        over the limit is read to its end first, however long it is, so that the answer arrives; if that
         takes too long, the connection is closed with the answer. Not worth retrying.
       headers:
         X-Request-Id:

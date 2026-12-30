@@ -62,6 +62,7 @@ published.
 | Cancellations and rejections that are made in the MyInvois portal | the first Malaysian operator |
 | A check that every stored document still opens, and sealing old ones with a new key | the first restore in production |
 | Events of all companies of a partner in one feed | software that cannot take webhooks |
+| `deploy/k8s` and the Compose file without an SMP of one's own (until then: [DEPLOYMENT.md](DEPLOYMENT.md#the-services)) | the first operator for Malaysia, Oman, Singapore or Slovakia alone |
 | Invoice Response | an operator in Singapore, or bookkeeping software in Denmark |
 | ZUGFeRD and CII | a German operator |
 | EN 16931:2026 | CEN's and KoSIT's files; accepted beside the 2017 edition from 2027-10-01 |

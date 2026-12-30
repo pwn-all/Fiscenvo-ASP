@@ -483,7 +483,9 @@ async fn a_report_on_its_way_keeps_its_clock_when_the_document_is_sent_again() {
     // It sleeps after its first attempt. Or corner 5 has answered another one, which woke it. Or its worker was stopped
     // during that attempt, and the next one found no turn at corner 5: none counts then.
     let untried = "attempts = 0, first_attempt_at = NULL";
-    for (n, now) in [(1, "attempts = 1"), (2, "attempts = 0, woken = 1"), (3, untried)] {
+    for (n, now, one) in
+        [(1, "attempts = 1", true), (2, "attempts = 0, woken = 1", true), (3, untried, true), (4, untried, false)]
+    {
         w.down(true);
         w.env.c5.down.store(true, Relaxed);
         let id = w.accepted(&document("AE", n)).await;
@@ -501,7 +503,19 @@ async fn a_report_on_its_way_keeps_its_clock_when_the_document_is_sent_again() {
         let began = clock().await;
         w.down(false);
         w.env.c5.down.store(false, Relaxed);
-        w.retry(&id).await.unwrap();
+        // The operator reads what has happened: the document goes again, and the report, which was asleep, now as well; or,
+        // with many documents, only what was given up.
+        let many = ["--failed-since", "2026-01-01", "--yes", "--json"].map(str::to_string);
+        let args = if one { vec![id.clone(), "--json".into()] } else { many.to_vec() };
+        let done = fiscenvo_asp::ops::cli(&w.env.st, "document-retry", &args, "operator").await.unwrap();
+        let done: Value = serde_json::from_str(&done).unwrap();
+        let (jobs, asleep) = if one { (json!(["send", "report"]), 0) } else { (json!(["send"]), 1) };
+        assert_eq!((&done["queued"][0]["jobs"], done["queued"].as_array().unwrap().len()), (&jobs, 1), "{now}: {done}");
+        let entry = "SELECT detail->'queued' FROM audit_log WHERE action = 'document.retry' AND target = $1 ORDER BY id DESC LIMIT 1";
+        let entry: Value = sqlx::query_scalar(entry).bind(&id).fetch_one(&w.env.st.db).await.unwrap();
+        assert_eq!(entry, json!(["send"]), "{now}");
+        let report = format!("SELECT count(*) FROM jobs WHERE ref_id = '{id}' AND kind = 'report' AND run_at > now()");
+        assert_eq!(w.env.count(&report).await, asleep, "{now}");
         assert_eq!(clock().await, began, "{now}");
         w.reaches(&id, "sent", "accepted").await;
         assert_eq!((clock().await, w.reported(&id).await.0.as_str()), (began, "S"), "{now}");
@@ -1081,6 +1095,9 @@ async fn what_waits_for_a_busy_receiver_stands_in_line() {
     for n in 1..=20 {
         w.accepted(&document("AE", n)).await;
     }
+    // (Whatever kept them from corner 5 the last time is over.)
+    let before = "UPDATE jobs SET attempts = 3, waits_for = 'smp:elsewhere', last_error = 'no SMP', created_at = now() - interval '2 days' WHERE kind = 'report'";
+    sqlx::query(before).execute(&w.env.st.db).await.unwrap();
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let worker = tokio::spawn(fiscenvo_asp::jobs::worker(w.env.st.clone(), stopped));
     let until = async |what: &str, documents: &str| {
@@ -1100,6 +1117,10 @@ async fn what_waits_for_a_busy_receiver_stands_in_line() {
     // For each of the two places at corner 5 four times a second.
     let asked = in_vain() - before;
     assert!((8..=20).contains(&asked), "{asked}");
+    let status = fiscenvo_asp::ops::cli(&w.env.st, "status", &["--json".into()], "operator").await;
+    assert_eq!(status.unwrap_err(), "", "they have waited for two days");
+    let waiting = "SELECT count(*) FROM jobs WHERE kind = 'report' AND waits_for IS NULL AND last_error IS NULL AND attempts IN (3, 4)";
+    assert_eq!(w.env.count(waiting).await, 20);
     w.c5_busy(false).await;
     until("reported", "state = 'sent' AND fta_state = 'accepted'").await;
     stop.send(true).unwrap();
@@ -1161,6 +1182,10 @@ async fn a_document_retried_before_its_late_receipt_is_recorded_gets_its_new_rep
     let went_out = async || w.instance(&id, "concat_ws(' and ', as4_timestamp, send_tried_at)").await;
     let first = went_out().await;
     assert!(first.contains(" and "), "{first}");
+    assert!(w.retry(&id).await.unwrap_err().contains("or it is being tried, or about to be"));
+    let later =
+        "UPDATE jobs SET run_at = now() + interval '1 hour' WHERE ref_id = $1 AND kind = 'send' AND done_at IS NULL";
+    w.sql(later, &id).await;
     w.retry(&id).await.unwrap();
     w.reaches(&id, "sent", "reported").await;
     assert_eq!(went_out().await, first, "it is not sent again");
@@ -2573,6 +2598,11 @@ async fn the_access_point_that_a_receiver_has_left_may_have_the_document() {
             answered.map(|m| (&m["access_point"], &m["answer"], m["answered"].is_string())).collect();
         let who = json!(if from_the_first { "POP000333" } else { "POP000444" });
         assert_eq!(answered, [(&who, &json!("AP"), true)], "{then}: {shown:#}");
+        // Nor has anybody signed for it whose receipt never came, although it is known to be there.
+        let signed = "SELECT count(*) FROM documents WHERE id = $1::uuid AND receipt IS NOT NULL";
+        let signed: i64 = sqlx::query_scalar(signed).bind(&shown["id"].as_str()).fetch_one(&w.env.st.db).await.unwrap();
+        let its = shown["messages"].as_array().unwrap().iter().find(|m| m["message"] == "document").unwrap();
+        assert_eq!(its["receipt"].is_string(), signed == 1, "{then}: {shown:#}");
     }
     assert_eq!(w.service_report().await["documents_not_measured"], 2);
 }

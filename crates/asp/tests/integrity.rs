@@ -518,8 +518,12 @@ async fn a_document_whose_attempts_ran_out_is_sent_and_reported_once_the_operato
     .await;
     // Once is enough: nothing failed is left to retry.
     assert!(fiscenvo_asp::cli::command(&env.st, "document-retry", &[id.to_string()]).await.is_err());
-    let said = fiscenvo_asp::cli::command(&env.st, "document-retry", &[Uuid::new_v4().to_string()]).await.unwrap_err();
-    assert_eq!(said, "no document with this id", "a mistyped one is no good news");
+    // A mistyped id is no good news.
+    for json in [&[][..], &["--json".to_string()]] {
+        let args = [&[Uuid::new_v4().to_string()], json].concat();
+        let said = fiscenvo_asp::cli::command(&env.st, "document-retry", &args).await.unwrap_err();
+        assert_eq!(said, "no document with this id");
+    }
     // The flag may stand on either side of the id; two ids are no command.
     for (args, says) in [
         (["--confirm-c5-missing".to_string(), id.to_string()], "nothing to retry"),

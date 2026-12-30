@@ -168,10 +168,10 @@ document fail and be sent again. It keeps `state` `validated`, and as long as it
 You need do nothing: it is tried for three days, sooner than `next_attempt_at` once the receiver answers something else, and then it
 is `sent` like any other. (A sale to a Slovak buyer who is not on Peppol may be the exception: when an event says that it was only
 [reported](#oman-and-slovakia-reports-and-corrections), you give it to the buyer another way.) Tell the buyer, or his provider,
-when it is urgent, or give it up as below. One reason you can mend yourself: `the receiver's access point POP000123 takes no message
-of this size`. Unless their provider raises its limit in these three days, only a document with smaller attachments helps: issue it
-anew once you have cancelled this one or, where [that is not possible](#a-document-that-does-not-arrive), once it is `failed`. In the
-sandbox a document for
+when it is urgent, or give it up as below. `The receiver's access point POP000123 takes no message of this size` is for their provider to
+mend, who raises its limit: then the document arrives, or does so once you [send it again](#sending-it-again). Or you issue another one with
+smaller attachments: [cancel](#a-document-that-does-not-arrive) this one first, or the buyer may get both. Where you cannot, let your
+service provider know before, who would send the failed one along with others when the limit is raised. In the sandbox a document for
 `0235:1999999904` is delayed ([SANDBOX.md](SANDBOX.md#5-force-the-failures-your-software-must-handle)).
 
 ### Why a document has failed
@@ -262,7 +262,8 @@ sale that the buyer never got:
 * **You do not want to wait, or not have it sent any more:** in the UAE, Oman and Slovakia `POST /v1/documents/{id}/cancel` with a
   `reason`, also when it is `failed` already. Nobody can send it again then, and its report is withdrawn: do that before you
   invoice the same sale anew. (In Malaysia [MyInvois](#malaysia-myinvois-first) decides. Elsewhere it is tried until it is `sent` or
-  `failed`: until then the buyer may still get it.)
+  `failed`: until then the buyer may still get it, and after that when your service provider sends again what has failed. Tell him if you
+  have invoiced that sale anew.)
   Between two companies in the UAE that also goes for a document whose receiver signed for it and has not said what became of it by
   `MLS_DEADLINE_MINUTES` (10). The receiver may have a cancelled document all the same: tell them. An event says so when their access point confirms it
   later. The number of a document cancelled in the UAE stays taken.
@@ -499,14 +500,15 @@ repeats, and `GET /v1/documents/{id}` for the current state.
 `GET /v1/archive/export?from=&to=` streams every document of a range as NDJSON, one line per document with the
 UBL, the Tax Data Document, both receipts (base64), every event and where it went before: your own copy of the archive
 the service keeps for at least `RETENTION_YEARS`. A range is at most 366 days. A transfer that fails, for example because the
-service is restarted, has not brought all of it: export again. (Behind Caddy before 2.7.6 it looks like a whole one: see that the
-last line ends, and is the last document of the range.) `GET /v1/usage` counts documents sent, refused and
+service is restarted, has not brought all of it: export again. To be sure of a whole one (not every web server in front passes a break
+on), count: it has as many lines as the four figures under `total` in `GET /v1/usage` for the same range add up to. `GET /v1/usage` counts documents sent, refused and
 received per day, week or month.
 
 ## Errors and limits
 
 Errors are JSON, `{"error": "<code>", "message": "<text>"}`, malformed bodies and query strings included; the
-reference lists the codes and which answer can carry which. Every answer has an `X-Request-Id` (and a W3C
+reference lists the codes and which answer can carry which. (Only `408` and `503` of a service that is overloaded are plain text, with
+`Retry-After`.) Every answer has an `X-Request-Id` (and a W3C
 `traceparent`; send your own to join our trace): quote it when you report a problem. Each key has a rate limit per
 minute across every replica, each company a limit of requests in progress, each document one of retries, and bodies a
 size limit; the reference's "Limits" gives the settings and their defaults.

@@ -16,6 +16,10 @@ in [CONFIGURATION.md](CONFIGURATION.md); day-to-day operation in [OPERATIONS.md]
 
 Each binary reads only the secrets in its row (CONFIGURATION.md, "Scaling"): give it no others.
 
+The manifests and the Compose file have an SMP of your own in them. Where you need none, take `asp-smp` out in your overlay
+(and its certificate, the Secret `asp-peppol-smp`, out of `asp-worker` and `asp-operator`) or in your override file, and out
+of the lines under [Upgrades](#upgrades).
+
 All binaries are in one image (`docker build -t fiscenvo-asp .`, distroless, non-root, read-only); the command picks
 the service (`/usr/local/bin/asp-api` …). Each refuses to start on a schema older than its own (run `migrate` first)
 and on any inconsistent setting.
@@ -36,14 +40,16 @@ round. Newer workers know what older nodes write, not the other way round.
 * Be able to restore the database to this moment ([OPERATIONS.md](OPERATIONS.md#backups-and-restore)). You will hardly need it:
   migrations only add, and an older release runs on the newer schema.
 * No backup (`pg_dump`) or long report may be running: `migrate` waits five seconds for a table that is in use, the clients
-  wait with it, and then it gives up. What it has applied by then stays, and does no harm: run it again later.
+  wait with it, and then it gives up. What it has applied by then stays, and does no harm: run it again later. (Where it builds an
+  index it waits until that is over, and nobody waits with it.)
 
 **What others see:** nothing on Kubernetes, or where a load balancer has a second replica and looks at `/readyz`. On one host
 the web server in front answers `502` while a process is replaced: for 0.5 to 4 s with separate services or Compose, for a
-second or less with one process for everything (up to 15 s more while somebody still sends or fetches something large, or
-exports an archive, which is cut off then; and one of a release before 2.2.1 first ends its last job, up to a minute).
-Clients [repeat](API.md#retrying-safely), and so do other access points. A worker finishes what it has in hand, a large
-document in up to a minute; nothing else is sent meanwhile.
+second or less with one process for everything (one of a release before 2.2.1 first ends its last job, up to a minute). While
+somebody still sends or fetches something large, or exports an archive, it takes longer: up to a minute
+(`SHUTDOWN_DRAIN_SECS`), with one process 15 s; then that is cut off. Clients [repeat](API.md#retrying-safely), and so do
+other access points. A worker finishes what it has in hand, a large document in up to a minute; nothing else is sent
+meanwhile.
 
 **Each block is one chain,** for `bash`: it waits after each step until the new process is ready, what fails ends it, and what
 still runs goes on. Mend what it says, or what the log of a program says that does not start, and paste it again; or go back
@@ -96,13 +102,13 @@ read -rp 'To 2.1 or 2.0.1 only when the query is empty [Enter] ' &&
 install -m 0755 asp-worker fiscenvo-asp /usr/local/bin/ && systemctl restart asp-worker && ready 9094
 ```
 
-**The units** in `deploy/systemd` are those of 2.0.1 but for one line: since 2.2.1 `After=` also names PostgreSQL's. Where your database
-runs on the same host, take that line over into your units (`systemctl daemon-reload`). Without it a host that is shut down
+**The units** in `deploy/systemd` are those of 2.0.1 but for one line: since 2.2.1 `After=` also names PostgreSQL's and PgBouncer's. Where
+one of them runs on the same host, take that line over into your units (`systemctl daemon-reload`). Without it a host that is shut down
 stops the database while the service still ends its work, and what it cannot write down any more goes out twice.
 
 ### With Compose
 
-As root in the directory of your `docker-compose.yml`, with the variables exported that you start it with. The block replaces
+As root in the directory of your `docker-compose.yml`, with the variables that you start it with. The block replaces
 that file: what you have changed in it goes into [your override file](#docker-compose-the-prod-profile) first.
 
 ```sh
@@ -120,25 +126,28 @@ in any case: choose its hour.
 
 Back, with the older files in the place of the newer ones, so that every later command stays at the older release too. Those up
 to 2.2.0 know no variables for [the ports](#docker-compose-the-prod-profile). Nor have they a health check, and `--wait` is
-content with a container that runs: see before each step, and after the last one, that `docker compose --profile prod ps` does
-not say `Restarting`.
+content with a container that runs: so `ready` asks each one.
 
 ```sh
+ready() { for s; do for c in $(docker compose --profile prod ps -aq "$s"); do
+    c=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$c")
+    curl -fsS --retry 60 --retry-delay 1 --retry-max-time 60 --retry-connrefused "${c%% *}:9090/readyz" && echo " $s" || return 1
+  done; done; }
 \cp -r ../fiscenvo-asp-2.2.0/{docker-compose.yml,deploy} . &&
 export ASP_IMAGE=ghcr.io/pwn-all/fiscenvo-asp:2.2.0 &&                         # also where you keep it
-docker compose --profile prod up -d --no-deps --wait prod-api &&
+docker compose --profile prod up -d --no-deps --wait prod-api && ready prod-api &&
 read -rp 'To 2.0.1 only when the query is empty [Enter] ' &&
-docker compose --profile prod up -d --no-deps --wait prod-ap prod-smp &&
+docker compose --profile prod up -d --no-deps --wait prod-ap prod-smp && ready prod-ap prod-smp &&
 read -rp 'To 2.1 or 2.0.1 only when the query is empty [Enter] ' &&
-docker compose --profile prod up -d --no-deps --wait prod-worker
+docker compose --profile prod up -d --no-deps --wait prod-worker && ready prod-worker
 ```
 
 ### On Kubernetes
 
 `kubectl apply -k` alone would roll everything at once, so it finds the Deployments paused. `overlay` is [yours](#an-overlay),
 and names the manifests of the new release now. As long as the migration has not ended, its pods and the last line of their logs come
-every five seconds. A backup that is in its way: wait, the Job tries again by itself. An image that is not to be had, or settings that it
-refuses: Ctrl-C, mend it, and paste the block again.
+every five seconds. A backup that is in its way: wait, the Job tries again by itself, for ten minutes; after a longer one paste
+the block again. An image that is not to be had, or settings that it refuses: Ctrl-C, mend it, and paste the block again.
 
 ```sh
 k() { kubectl -n fiscenvo-asp "$@"; }
@@ -147,7 +156,8 @@ finished() { for d; do k rollout status "deployment/$d" || return; done    # the
   until pods=$(k get pods) && ! grep Terminating <<< "$pods"; do sleep 5; done; }
 migrated() { until k get job asp-migrate -o jsonpath='{.status.conditions[*].type}' | grep -Eq 'Complete|Failed'; do sleep 5
     k get pods -l job-name=asp-migrate --no-headers; k logs -l job-name=asp-migrate --tail 1; done
-  k logs job/asp-migrate; [ "$(k get job asp-migrate -o jsonpath='{.status.succeeded}')" = 1 ]; }
+  k logs "$(k get pods -l job-name=asp-migrate --sort-by=.metadata.creationTimestamp -o name | tail -1)"    # the last attempt's
+  [ "$(k get job asp-migrate -o jsonpath='{.status.succeeded}')" = 1 ]; }
 hold asp-worker asp-ap asp-smp asp-api &&
 k delete job asp-migrate --ignore-not-found && kubectl apply -k overlay && migrated &&
 k rollout resume deployment/asp-worker && finished asp-worker &&
@@ -178,18 +188,21 @@ they run as `asp-cli`, with the settings and files of `asp-api` and the SMP's ce
 E=/etc/fiscenvo-asp
 { id asp-cli || useradd --system --no-create-home --shell /usr/sbin/nologin asp-cli; } &&
 install -d -o root -g asp-cli -m 0750 $E/secrets/cli && install -o root -g asp-cli -m 0440 -t $E/secrets/cli $E/secrets/api/* &&
-install -o asp-cli -g asp-cli -m 0600 $E/api.env $E/cli.env && sed -i 's#/secrets/api/#/secrets/cli/#' $E/cli.env
-# only where you run an SMP of your own:
-install -o root -g asp-cli -m 0440 -t $E/secrets/cli $E/secrets/worker/smp.{pem,key} &&
-printf '\nSMP_CERT_PATH=%s/smp.pem\nSMP_KEY_PATH=%s/smp.key\n' $E/secrets/cli $E/secrets/cli >> $E/cli.env
+install -o asp-cli -g asp-cli -m 0600 $E/api.env $E/cli.env && sed -i 's#/secrets/api/#/secrets/cli/#' $E/cli.env &&
+if [ -e $E/secrets/worker/smp.key ]; then      # where you run an SMP of your own
+  install -o root -g asp-cli -m 0440 -t $E/secrets/cli $E/secrets/worker/smp.{pem,key} &&
+  printf '\nSMP_CERT_PATH=%s/smp.pem\nSMP_KEY_PATH=%s/smp.key\n' $E/secrets/cli $E/secrets/cli >> $E/cli.env
+fi
 ```
 
 With Compose:
 
 ```sh
 S=$ASP_SECRETS_DIR; install -d -o root -g 65532 -m 0750 "$S/cli" &&
-install -o root -g 65532 -m 0440 -t "$S/cli" "$S"/api/* && install -m 0600 "$S/api.env" "$S/cli.env"
-install -o root -g 65532 -m 0440 -t "$S/cli" "$S"/worker/smp.{pem,key}   # where you run an SMP of your own
+install -o root -g 65532 -m 0440 -t "$S/cli" "$S"/api/* && install -m 0600 "$S/api.env" "$S/cli.env" &&
+if [ -e "$S/worker/smp.key" ]; then            # where you run an SMP of your own
+  install -o root -g 65532 -m 0440 -t "$S/cli" "$S"/worker/smp.{pem,key}
+fi
 ```
 
 The Compose file and the manifests take [documents of 100 MB](#what-peppol-asks-for) now: see to the memory, and to what stands
@@ -309,7 +322,8 @@ k rollout restart deployment/asp-api && finished asp-api
 participant outside the sandbox, or while a `report` or `report_withdraw` job of a sandbox account is open; nor `pint-om`, or
 `bis-billing-3` with `SK_C5_PARTICIPANT`, once there was an Omani or a Slovak participant):
 
-1. `participant-tax-id <id> exempt` for those whose sales go to MyInvois or IRAS, once their documents are through.
+1. `participant-tax-id <id> exempt` for those whose sales go to MyInvois or IRAS, once their documents are through, also those that have
+   failed (`document-retry --failed-since …` counts them): after that they cannot be sent again.
 2. Take it out of `asp-api` and of your operator's commands, and wait until the old `asp-api` processes are gone. With `pint-my` or
    `pint-sg` go, here and in each service below, all settings of MyInvois or IRAS, which do not start without it. (Where you run its
    SMP, `status` says from now on that nothing is published for its participants. That is so only after step 4.)
@@ -321,6 +335,21 @@ participant outside the sandbox, or while a `report` or `report_withdraw` job of
 5. Remove or migrate the participants that have no other (`participant-list --status registered` names the specifications of
    each): senders would find nothing for them. Then take it out of `asp-ap` and `asp-worker`.
 
+On Kubernetes all four read one ConfigMap, and a pod that starts while you wait (the autoscaler's, one of a drained node) would
+have the new list already and refuse its documents for good. So three of them get the present list for themselves first (with
+the functions [above](#on-kubernetes)):
+
+```sh
+k set env deployment/asp-smp deployment/asp-ap deployment/asp-worker PEPPOL_SPECIFICATIONS=pint-ae,bis-billing-3 &&   # as it is now
+finished asp-smp asp-ap asp-worker
+# step 2, with the shorter list in the overlay:
+kubectl apply -k overlay && k rollout restart deployment/asp-api && finished asp-api
+# step 4:
+k set env deployment/asp-smp PEPPOL_SPECIFICATIONS- && finished asp-smp
+# step 5:
+k set env deployment/asp-ap deployment/asp-worker PEPPOL_SPECIFICATIONS- && finished asp-ap asp-worker
+```
+
 One process for everything does it all at once: have the clients stop, and stop every old process before the first new one
 starts. To turn one off without refusing documents of senders with a cached lookup, run `asp-smp` on its own for the change.
 
@@ -330,7 +359,8 @@ a participant of the UAE, see the guide of 2.0.0 at its tag.)
 **The reports of Oman** (`pint-om`) **or Slovakia** (`SK_C5_PARTICIPANT`): set the corner 5 in every service, `asp-worker`
 first and `asp-api` last. Only documents submitted from then on are reported. Once there was such a participant outside the
 sandbox no service starts without the setting, as with `pint-ae`. MyInvois and IRAS, and their specifications, can be turned
-off once every participant's `tax_id` is `exempt`, no `clear` or `iras` job is open and no sale for IRAS is still to be sent.
+off once every participant's `tax_id` is `exempt`, no `clear` or `iras` job is open and no sale for IRAS is still to be sent. (Without
+the connection nobody can cancel here what MyInvois has validated in the last 72 hours: only in its portal.)
 
 **`pint-ae` in a service that ran without it:** as above, with the UAE settings (`FTA_C5_PARTICIPANT`, `FTA_REPORTING`,
 `MLS_TYPE`, `RETENTION_YEARS` of at least `7`, and in the worker `SML_SMP_ID` with the certificate and key of your own SMP) in
@@ -403,7 +433,8 @@ of each address:
 
 * nginx takes the whole request by default: `client_max_body_size 201m; client_body_timeout 120s; proxy_read_timeout 310s;`.
 * Caddy with `request_buffers 201MiB` in `reverse_proxy`; before 2.6.4 (Debian 13 has 2.6.2) with `buffer_requests` and
-  `max_buffer_size 201MiB` in its place.
+  `max_buffer_size 201MiB` in its place. Better a newer one: before 2.7.6 it ends an answer that broke off as if it were whole, and a
+  client takes half an archive export for all of it.
 * ingress-nginx, for which `deploy/k8s/ingress.yaml` is made, also needs `client-body-timeout: "120"` in the controller's ConfigMap (it
   has 60). It is retired: [another controller](#another-ingress-controller).
 
@@ -454,10 +485,17 @@ archive key and no access point key. Three things are named, none has a default:
 With `EDELIVERY_PARTNERS_PATH` all of them but `smp` need that file and the partners' certificates, `ap` and `worker` also your
 own certificate and key with a partner, where it is not the access point's.
 
+Keep them in a file `.env` beside `docker-compose.yml`, which Compose reads by itself, for every command and after the next
+login. (What your shell has exported counts more.)
+
 ```sh
-ASP_PROD_ENV_FILE=/etc/fiscenvo-asp/asp.env ASP_SECRETS_DIR=/etc/fiscenvo-asp/secrets \
-  ASP_IMAGE=registry/fiscenvo-asp:2.2.1 docker compose --profile prod up -d
-docker compose run --rm prod-cli status   # with the same three variables
+ASP_PROD_ENV_FILE=/etc/fiscenvo-asp/asp.env
+ASP_SECRETS_DIR=/etc/fiscenvo-asp/secrets
+ASP_IMAGE=ghcr.io/pwn-all/fiscenvo-asp:2.2.1
+```
+
+```sh
+docker compose --profile prod up -d && docker compose run --rm prod-cli status
 ```
 
 * **A value with a `$`** (a password in `DATABASE_URL`) stands in single quotes in these files: Compose takes what follows the `$`
@@ -475,6 +513,9 @@ docker compose run --rm prod-cli status   # with the same three variables
     default: { name: my-database, external: true }
   ```
 
+* **After a restart of the host, or of Docker,** what ran runs again by itself, where Docker starts with the host (`systemctl
+  enable docker`): the services wait for the database, also one in a container beside them, and `prod-migrate` stays `Exited (0)` and
+  is not needed. What you have stopped yourself (`docker compose stop`) stays stopped.
 * **Logs:** a container that is replaced takes its log with it. Before an upgrade `docker compose --profile prod logs > before.log`
   keeps it; or collect the logs, for example with `logging: { driver: journald }` for each service in the override file.
 

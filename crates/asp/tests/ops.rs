@@ -192,8 +192,7 @@ async fn status_names_what_needs_somebody_until_it_is_settled() {
     quiet("a Slovak buyer who is not on Peppol").await;
     exec(&w.env, "UPDATE jobs SET created_at = now() - interval '2 days' WHERE kind = 'send'").await;
     assert_eq!(status(st).await.1, ["waiting"], "a day is too long");
-    let said = cli::command(st, "status", &[]).await.unwrap_err();
-    assert!(said.contains("1 of these need somebody"), "{said}");
+    assert_eq!(cli::command(st, "status", &[]).await.unwrap_err(), "", "the exit code; the answer has the rest");
 
     exec(&w.env, "UPDATE jobs SET max_attempts = attempts + 1, run_at = now() WHERE kind = 'send'").await;
     for id in &ids {

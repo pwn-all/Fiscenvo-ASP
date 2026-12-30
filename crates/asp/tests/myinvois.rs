@@ -1294,6 +1294,38 @@ async fn a_worker_without_the_new_archive_key_fails_no_clearance() {
     env.until("sent", async || env.doc(&key, id).await["state"] == "sent").await;
 }
 
+/// The operator has ended the connection to MyInvois, as nothing was open: nobody would take what is queued for it now, and
+/// with that no service would start any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_is_queued_for_a_myinvois_that_is_gone() {
+    let (env, _, key) = need_db!(malaysia("my_gone").await);
+    let submitted = async |n| env.submit(&key, &malaysian(n), None).await.1["id"].as_str().unwrap().to_string();
+    let valid = submitted(1).await;
+    env.until("sent", async || env.doc(&key, &valid).await["state"] == "sent").await;
+    // (Nobody has tried this one: as if MyInvois had been away for as long as its attempts last.)
+    let uncleared = submitted(2).await;
+    let given_up = format!(
+        "UPDATE documents SET state = 'failed' WHERE id = '{uncleared}';
+         UPDATE jobs SET done_at = now() WHERE ref_id = '{uncleared}'"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(given_up)).execute(&env.st.db).await.unwrap();
+    let cfg = fiscenvo_asp::config::Config { myinvois: None, ..(*env.st.cfg).clone() };
+    let gone = AppState::with_pool(cfg, env.st.db.clone()).unwrap();
+    let (l, api) = bind().await;
+    serve(l, fiscenvo_asp::api_app(gone.clone()));
+    let cancel = env.http.post(format!("{api}/v1/documents/{valid}/cancel")).bearer_auth(&key);
+    let answer = cancel.json(&json!({ "reason": "Wrong buyer" })).send().await.unwrap();
+    let (code, said) = (answer.status(), answer.text().await.unwrap());
+    assert!(code == 409 && said.contains("not connected to MyInvois any more"), "{code} {said}");
+    let said = cli(&gone, "document-retry", &[&uncleared]).await.unwrap_err();
+    assert!(said.contains("MyInvois is not connected here any more"), "{said}");
+    assert_eq!(env.count("SELECT count(*) FROM jobs WHERE kind = 'clear' AND done_at IS NULL").await, 0);
+    // (With it the same two go through.)
+    cli(&env.st, "document-retry", &[&uncleared]).await.unwrap();
+    let cancel = json!({ "reason": "Wrong buyer" });
+    assert_eq!(env.call(&key, M::POST, &format!("/v1/documents/{valid}/cancel"), Some(cancel)).await.0, 202);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_validated_document_can_be_cancelled() {
     let (env, irbm, key) = need_db!(malaysia("my_cancel").await);
