@@ -313,8 +313,9 @@ pub async fn migrate_with(
         }
         Err(x) => Err(e(&x)),
     };
-    // Close the session now so the advisory lock is released before returning (close_on_drop still covers early
-    // returns and cancelled futures).
+    // Let go of the lock before returning: PostgreSQL ends a session, and lets go of what it holds, some time after the
+    // client has closed it. (After an early return or in a cancelled future that is soon enough: close_on_drop.)
+    let _ = sqlx::query("SELECT pg_advisory_unlock($1)").bind(LOCK).execute(&mut *conn).await;
     let _ = conn.close().await;
     ran
 }

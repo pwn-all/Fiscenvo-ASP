@@ -555,7 +555,9 @@ async fn services_start_only_on_a_current_schema_and_production_refuses_developm
     AppState::connect(cfg.clone(), Service::Api).await.unwrap();
     // The next release migrated first (a rolling upgrade), or was rolled back: this release still starts and
     // migrates on the newer schema.
-    let migrated = connect(cfg.cluster.database_direct_url.as_ref().unwrap().0.as_str()).await;
+    let mut direct = url::Url::parse(&cfg.cluster.database_direct_url.as_ref().unwrap().0).unwrap();
+    direct.query_pairs_mut().append_pair("application_name", "svc_migrated");
+    let migrated = connect(direct.as_str()).await;
     sqlx::query("INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (99999, 'a later release', true, '\\x00', 0)")
         .execute(&migrated)
         .await
@@ -605,14 +607,10 @@ async fn services_start_only_on_a_current_schema_and_production_refuses_developm
     assert!(e.contains("migration lock"), "{e}");
     other.close().await.unwrap();
     fiscenvo_asp::migrate(&migrated, None).await.unwrap();
-    // The migration session is closed before migrate returns, so the advisory lock is free at once.
-    let mut check = migrated.acquire().await.unwrap();
-    let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(x'6173705f6d696772'::bigint)")
-        .fetch_one(&mut *check)
-        .await
-        .unwrap();
-    assert!(got, "migration lock still held after migrate returned");
-    check.close().await.unwrap();
+    // `migrate` has let go of the lock when it returns. (Another test may be migrating: only this pool's sessions count.)
+    let held = "SELECT count(*) FROM pg_locks JOIN pg_stat_activity USING (pid) WHERE locktype = 'advisory' AND application_name = 'svc_migrated'";
+    let held: i64 = sqlx::query_scalar(held).fetch_one(&migrated).await.unwrap();
+    assert_eq!(held, 0, "migration lock still held after migrate returned");
     // Production: our own certificate must chain to the configured Peppol CA (a development certificate does not).
     let mut prod = cfg.clone();
     prod.stage = fiscenvo_asp::config::Stage::Production;

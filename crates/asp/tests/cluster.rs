@@ -155,24 +155,22 @@ async fn wait_for(what: &str, secs: u64, mut done: impl AsyncFnMut() -> bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_document_is_sent_and_reported_once_with_concurrent_workers_and_a_crash() {
-    let mut cl = need_db!(cluster("cl_once", 3, |_| {}).await);
+    let mut cl = need_db!(cluster("cl_once", 1, |_| {}).await);
     let ((_, a), (_, _b)) = cl.apis[0].seller_and_buyer().await;
-    // Corner 5 takes 1.5 s to answer: reports are in flight when a worker dies.
-    cl.c5.delay_ms.store(1500, Ordering::Relaxed);
+    // Corner 5 takes the reports and does not answer yet: some are in flight when a worker dies.
+    cl.c5.delay_ms.store(60_000, Ordering::Relaxed);
     const N: u32 = 24;
     for i in 0..N {
         let api = &cl.apis[(i % 2) as usize];
         let (code, v) = api.submit(&a, &invoice(i + 1), None).await;
         assert_eq!(code, 202, "{v}");
     }
-    // Wait until worker 0 holds leases on jobs it is running, then kill it.
-    wait_for("worker 0 running jobs", 20, async || {
-        cl.workers[0].st.metrics.jobs_done.load(Ordering::Relaxed) > 0
-            && cl.count("SELECT count(*) FROM jobs WHERE done_at IS NULL AND locked_until > now()").await > 0
-    })
-    .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Worker 0 is alone until corner 5 has a report, which is its own then. Two more join, and it is killed.
+    wait_for("a report at corner 5", 20, async || !cl.c5.received.lock().unwrap().is_empty()).await;
+    cl.start_worker().await;
+    cl.start_worker().await;
     cl.crash(0);
+    cl.c5.delay_ms.store(1500, Ordering::Relaxed);
     // ... and start it again (a restarted pod: a new process, the old leases still held until they expire).
     cl.start_worker().await;
     wait_for("all documents sent and accepted by the FTA", 120, async || {

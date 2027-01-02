@@ -516,7 +516,9 @@ async fn the_way_of_a_document_is_shown_without_what_it_says() {
     for part in ["EVENTS", "MESSAGES", "JOBS", "Falcon Trading (", "INV-2026-0001", "POP000333", "POP000773"] {
         assert!(text.contains(part), "{part}: {text}");
     }
-    for said in ["1050", "Installation service", "Sheikh Zayed Road", "AE070331234567890123456", "PO-7781", "<cbc:"] {
+    // (The amount with its decimals: its digits alone are in an id or a port now and then.)
+    for said in ["1050.00", "Installation service", "Sheikh Zayed Road", "AE070331234567890123456", "PO-7781", "<cbc:"]
+    {
         assert!(!text.contains(said) && !shown.to_string().contains(said), "{said}");
     }
 
